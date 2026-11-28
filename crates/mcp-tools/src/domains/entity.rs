@@ -765,6 +765,41 @@ fn fields_added_by_tool(given: &[String], sent: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// A field of the API's answer about the write (`ignored_fields`,
+/// `unchanged`): on the entity, or beside it when the entity is wrapped.
+fn answer_field<'a>(kind: &str, result: &'a Value, field: &str) -> Option<&'a Value> {
+    extract_entity_object(kind, result)
+        .get(field)
+        .or_else(|| result.get(field))
+}
+
+/// The body fields the API named in `ignored_fields`, as it named them.
+fn ignored_field_names<'a>(kind: &str, result: &'a Value) -> Vec<&'a str> {
+    answer_field(kind, result, "ignored_fields")
+        .and_then(Value::as_array)
+        .map(|names| names.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+/// Whether an update wrote nothing: the API answered `unchanged: true`, or
+/// every field the update sent is in `ignored_fields` (an answer that does
+/// not carry `unchanged`). Either way the answer is the entity as it was.
+fn update_changed_nothing(kind: &str, body: &Value, result: &Value) -> bool {
+    if answer_field(kind, result, "unchanged").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    let ignored = ignored_field_names(kind, result);
+    body.as_object().is_some_and(|fields| {
+        !fields.is_empty() && fields.keys().all(|field| ignored.contains(&field.as_str()))
+    })
+}
+
+/// Where a note on a ticket goes, for a ticket update that sent fields a
+/// ticket does not have: agents put notes in invented fields, which the API
+/// ignores.
+const TICKET_NOTE_HINT: &str = "To add a note to a ticket, update it with \
+     body.description_append: the API adds it to the description after a blank line.";
+
 /// What the API said it did not save. A create or update answer names in
 /// `ignored_fields` each body field the kind does not have (reviews answer it:
 /// `description`, or `reviewers[0].slug` for a key inside a reviewer entry),
@@ -772,12 +807,8 @@ fn fields_added_by_tool(given: &[String], sent: &Value) -> Vec<String> {
 /// caller did not send it, so there is nothing for them to correct. `None`
 /// when nothing is left to say.
 fn ignored_fields_note(kind: &str, result: &Value, added_by_tool: &[String]) -> Option<String> {
-    let names: Vec<String> = extract_entity_object(kind, result)
-        .get("ignored_fields")
-        .or_else(|| result.get("ignored_fields"))
-        .and_then(Value::as_array)?
-        .iter()
-        .filter_map(Value::as_str)
+    let names: Vec<String> = ignored_field_names(kind, result)
+        .into_iter()
         .map(|name| {
             // A name is a key the caller sent: one line, cut short.
             name.split_whitespace()
@@ -1118,7 +1149,7 @@ fn format_entity_list(kind: &str, result: &Value) -> String {
 }
 
 /// Routing summary advertised as the tool description (<= 1024 chars).
-const ENTITY_TOOL_DESCRIPTION: &str = "Tickets, handoffs, incidents, releases, experiments, goals, sprints, reviews, risks, backlog_views. USE THIS TOOL for: 'create a handoff' / 'prepare a handoff' / 'hand this over' / 'continue with another agent' (kind=handoff, body={title, summary, scope, next_steps}; add to_user_id only when known and never invent it) · 'create a ticket' / 'file a bug' (kind=ticket; file in the project that owns the code: target_project) · 'log an incident' · 'track this release' · 'start an experiment' · 'create an OKR' (kind=goal/key_result) · 'plan a sprint' · 'design review' (reviewers: [{entity_type: team, handle}, {email}]) · 'log a risk'.\n\nNot this tool: memory(action=create_task) (todo), memory(action=create_doc, ...) (a runbook is a doc), session(action=capture, ...) (events). A handoff always creates entity(kind=handoff); additionally call capsule for a portable bundle or share link. HANDOFF.md or prose: local text is NOT the canonical handoff.\n\nActions: list | get | create | update; per-kind fields: see `action`.";
+const ENTITY_TOOL_DESCRIPTION: &str = "USE THIS TOOL for: 'create a handoff' / 'prepare a handoff' / 'hand this over' / 'continue with another agent' (kind=handoff, body={title, summary, scope, next_steps}; add to_user_id only when known and never invent it) · 'create a ticket' / 'file a bug' (kind=ticket; file in the project that owns the code: target_project) · 'add a note to a ticket' (update body.description_append, not with description) · 'log an incident' · 'track this release' · 'start an experiment' · 'create an OKR' (kind=goal/key_result) · 'plan a sprint' · 'design review' (reviewers: [{entity_type: team, handle}, {email}]) · 'log a risk' · 'save a backlog filter'.\n\nNot this tool: memory(action=create_task) (todo), memory(action=create_doc) (a runbook is a doc), session(action=capture) (events). A handoff always creates entity(kind=handoff); additionally call capsule for a portable bundle or share link. HANDOFF.md or prose: local text is NOT the canonical handoff.\n\nActions: list | get | create | update; per-kind fields: see `action`.";
 
 /// Complete tool reference, advertised on the main parameter; see
 /// [`crate::schema::with_full_reference`].
@@ -1141,6 +1172,12 @@ const ENTITY_TOOL_REFERENCE: &str = "Structured taxonomy entities — tickets, h
                 body.assignees=[{user_id?, email?, handle?, name?, entity_type=human|agent|team, role?}] (an agent is {entity_type: agent, handle, name}; a team is {entity_type: team, handle}; [] clears them); \
                 body.linked_items=[{kind=doc|diagram|plan|task|todo|handoff|runbook|capsule, id, \
                 title_snapshot?, status_snapshot?, updated_at?}]) · \
+                'add a note to a ticket' / 'record what was found' (kind=ticket, action=update, \
+                body.description_append=\"...\": the API adds the note to the description after a \
+                blank line, or makes it the description when there is none; never with description \
+                in the same update, never blank, at most 20,000 characters. Do not re-send the whole \
+                description to add a line, and do not put a note in a field a ticket does not have: \
+                the API ignores it) · \
                 'log an incident' / 'open a sev1' (kind=incident; body.started_at, detected_at, \
                 mitigated_at, resolved_at, closed_at take RFC3339 times, else they follow the status) · \
                 'track this release' / 'log a deployment' (kind=release) · \
@@ -1175,7 +1212,8 @@ const ENTITY_TOOL_REFERENCE: &str = "Structured taxonomy entities — tickets, h
                 project. Pass target_project (a project name, e.g. \"mcp-server\") or \
                 project_id. When both are omitted, the item goes to the session's project; \
                 the reply names the project it was filed in. Updates send is_personal only \
-                when you set it."
+                when you set it. An update that names no field the kind has changes nothing: \
+                the reply begins \"Nothing changed\" and names each field that was not saved."
                 ;
 
 /// `output` with a scope `note`, when there is one, as its first line.
@@ -1522,13 +1560,22 @@ impl ToolHandler for EntityTool {
                         });
                     }
                 };
+                // An update that names no field the kind has is answered with
+                // the entity as it was (`unchanged`, `ignored_fields`): the
+                // reply must not say it was updated.
+                let changed = !update_changed_nothing(&kind, &body, &result);
                 let summary = format_entity_summary(&kind, &result);
-                let mut text = if summary.is_empty() {
-                    format!("Updated {} {}.", kind, id)
+                let done = if changed {
+                    "Updated"
                 } else {
-                    format!("Updated {}: {}", kind, summary)
+                    "Nothing changed in"
                 };
-                if moved_to.is_some() {
+                let mut text = if summary.is_empty() {
+                    format!("{done} {kind} {id}.")
+                } else {
+                    format!("{done} {kind}: {summary}")
+                };
+                if changed && moved_to.is_some() {
                     let location = self
                         .describe_location(
                             stored_scope_id(&kind, &result, &body, "workspace_id").as_deref(),
@@ -1541,6 +1588,22 @@ impl ToolHandler for EntityTool {
                 }
                 // An update sends the body as given: every field is the caller's.
                 append_reply_notes(&mut text, &kind, &body, &[], &result);
+                let ignored = ignored_field_names(&kind, &result);
+                if !changed && ignored.is_empty() {
+                    text.push_str(
+                        "\nThe API changed nothing (unchanged): no field sent had a value to \
+                         store (null leaves a field as it is).",
+                    );
+                }
+                // A field the caller sent at the top level that a ticket does
+                // not have is most often a note under an invented name.
+                let sent_unknown_field = ignored
+                    .iter()
+                    .any(|name| *name != "description_append" && body.get(*name).is_some());
+                if kind == "ticket" && sent_unknown_field {
+                    text.push('\n');
+                    text.push_str(TICKET_NOTE_HINT);
+                }
                 Ok(with_scope_note(
                     found.tool_result(text, result),
                     &default_project_note,
@@ -1671,6 +1734,8 @@ impl ToolHandler for EntityTool {
                  For kind=ticket: assignees (hybrid user_id/email/handle plus name, entity_type human|agent|team; [] clears them) \
                  and linked_items (indexed refs: kind+id+title_snapshot+status_snapshot+updated_at; \
                  no URLs). Linked kinds: doc, diagram, plan, task, todo, handoff, runbook, capsule. \
+                 To add a note to a ticket, update with description_append (added to the description \
+                 after a blank line; not with description). \
                  For kind=review: reviewers (objects in the assignee shape; a team is {entity_type: team, handle}). \
                  For kind=incident: title, summary, severity (sev1-4), status, services_affected, \
                  and the times started_at, detected_at, mitigated_at, resolved_at, closed_at \
@@ -2356,6 +2421,196 @@ mod tests {
         assert!(text.contains("A review has no such fields"), "{text}");
         let text = result_text(&saved);
         assert!(!text.contains("Not saved"), "{text}");
+    }
+
+    /// A ticket as the API answers an update: `ignored_fields` names the body
+    /// fields a ticket does not have (left out when there are none), and
+    /// `unchanged: true` says the update wrote nothing.
+    fn ticket_update_answer(ignored_fields: &[&str], unchanged: bool) -> Value {
+        let mut ticket = stored_ticket(false, MCP_SERVER_PROJECT_ID);
+        if !ignored_fields.is_empty() {
+            ticket["ignored_fields"] = serde_json::json!(ignored_fields);
+        }
+        if unchanged {
+            ticket["unchanged"] = Value::Bool(true);
+        }
+        ticket
+    }
+
+    /// Update one entity with `body` against an API that answers `answer`:
+    /// the reply text and the body the API received.
+    async fn update_reply(kind: &str, id: &str, body: Value, answer: Value) -> (String, Value) {
+        let (tool, server) = entity_tool_with_http_sequence(vec![("200 OK", answer)]).await;
+        let result = tool
+            .execute(serde_json::json!({
+                "kind": kind,
+                "action": "update",
+                "id": id,
+                "workspace_id": WORKSPACE_ID,
+                "body": body,
+            }))
+            .await
+            .expect("update succeeds");
+        let requests = server.await.expect("entity request server");
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        let path = entity_kind_to_path(kind).expect("a kind the API serves");
+        assert!(
+            requests[0].starts_with(&format!("PATCH /api/v1/{path}/{id} ")),
+            "{}",
+            requests[0]
+        );
+        (result_text(&result).to_string(), request_body(&requests[0]))
+    }
+
+    #[tokio::test]
+    async fn an_update_the_api_left_unchanged_does_not_say_updated() {
+        // An agent sent its notes as fields a ticket does not have. The API
+        // saved nothing, named them in ignored_fields and answered
+        // `unchanged: true`, and the reply still began "Updated ticket".
+        let body = serde_json::json!({
+            "note": "Seen again after the restart.",
+            "evidence": ["the hook log"],
+        });
+        let (text, sent) = update_reply(
+            "ticket",
+            TICKET_ID,
+            body.clone(),
+            ticket_update_answer(&["evidence", "note"], true),
+        )
+        .await;
+        assert_eq!(sent, body, "the body is sent as given");
+        let first = text.lines().next().unwrap_or_default();
+        assert!(first.starts_with("Nothing changed in ticket"), "{text}");
+        assert!(!text.contains("Updated"), "{text}");
+        assert!(text.contains("Not saved: evidence, note."), "{text}");
+        assert!(text.contains("A ticket has no such fields"), "{text}");
+        // Where a note goes instead.
+        assert!(text.contains("description_append"), "{text}");
+
+        // `unchanged` with nothing ignored: every field sent was null, which
+        // leaves a field as it is.
+        let (text, _) = update_reply(
+            "ticket",
+            TICKET_ID,
+            serde_json::json!({"assignee_id": null}),
+            ticket_update_answer(&[], true),
+        )
+        .await;
+        assert!(
+            text.lines()
+                .next()
+                .unwrap_or_default()
+                .starts_with("Nothing changed in ticket"),
+            "{text}"
+        );
+        assert!(!text.contains("Updated"), "{text}");
+        assert!(text.contains("(unchanged)"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn an_update_naming_only_fields_the_kind_lacks_does_not_say_updated() {
+        // The answer carries no `unchanged`, but every field the update named
+        // was ignored: nothing of it was saved, whatever kind it is.
+        let incident_id = "77777777-7777-7777-7777-777777777777";
+        let (text, _) = update_reply(
+            "incident",
+            incident_id,
+            serde_json::json!({"description": "Root cause found.", "owner": "platform"}),
+            serde_json::json!({
+                "id": incident_id,
+                "title": "Queue stalls",
+                "severity": "sev2",
+                "status": "investigating",
+                "ignored_fields": ["description", "owner"],
+            }),
+        )
+        .await;
+        assert!(
+            text.lines()
+                .next()
+                .unwrap_or_default()
+                .starts_with("Nothing changed in incident"),
+            "{text}"
+        );
+        assert!(!text.contains("Updated"), "{text}");
+        assert!(text.contains("Not saved: description, owner."), "{text}");
+        assert!(
+            !text.contains("description_append"),
+            "only a ticket takes a note: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_update_that_saved_a_field_still_says_updated() {
+        // A status was saved and a note in an unknown field was not: the
+        // reply says both.
+        let (text, _) = update_reply(
+            "ticket",
+            TICKET_ID,
+            serde_json::json!({"status": "in_progress", "note": "Started."}),
+            ticket_update_answer(&["note"], false),
+        )
+        .await;
+        assert!(
+            text.lines()
+                .next()
+                .unwrap_or_default()
+                .starts_with("Updated ticket: **Fix the hook**"),
+            "{text}"
+        );
+        assert!(text.contains("Not saved: note."), "{text}");
+        assert!(text.contains("description_append"), "{text}");
+
+        // A note sent as description_append goes to the API as given.
+        let (text, sent) = update_reply(
+            "ticket",
+            TICKET_ID,
+            serde_json::json!({"description_append": "Seen again after the restart."}),
+            ticket_update_answer(&[], false),
+        )
+        .await;
+        assert_eq!(
+            sent,
+            serde_json::json!({"description_append": "Seen again after the restart."})
+        );
+        assert!(
+            text.starts_with("Updated ticket: **Fix the hook**"),
+            "{text}"
+        );
+        assert!(!text.contains("Not saved"), "{text}");
+        assert!(!text.contains("Nothing changed"), "{text}");
+    }
+
+    #[test]
+    fn the_tool_text_says_how_to_add_a_note_to_a_ticket() {
+        // Agents re-sent a whole description to add a line, or invented a
+        // field the API ignored (seven notes were lost that way).
+        let session = Arc::new(SessionManager::new(
+            ContextStreamClient::new(Config::default()),
+            Config::default(),
+        ));
+        let tool = EntityTool::new(ContextStreamClient::new(Config::default()), session);
+
+        let desc = tool.metadata().description.as_str();
+        assert!(desc.chars().count() <= 1024, "{}", desc.chars().count());
+        assert!(desc.contains("'add a note to a ticket'"), "{desc}");
+        assert!(desc.contains("body.description_append"), "{desc}");
+
+        let schema = tool.input_schema();
+        let reference = schema["properties"]["action"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        for said in [
+            "body.description_append",
+            "after a blank line",
+            "never with description",
+        ] {
+            assert!(reference.contains(said), "{said}: {reference}");
+        }
+        let body = schema["properties"]["body"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(body.contains("description_append"), "{body}");
     }
 
     #[test]

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.116
+
+- A run the server ended as lost comes back when the session works again. The server now ends a run that says it works but has reported nothing for two hours, whatever heartbeats arrive. The session hooks used to drop such a run once its keep-alive was answered that the run was lost, so a session whose model never calls `progress` stayed off the floor after a long turn. Now a run answered as lost (`lost: true`) is kept and no longer beaten, and the session's next prompt or tool call reports that it works, which brings the run back. A turn's end reports nothing for it, a session's end does not overwrite the server's ending, and a run someone ended on purpose is dropped as before.
+
 ## 1.0.115
 
 - Handoffs list the fields they keep, including verified facts, eliminated hypotheses, blockers, validation and environment. Reading a handoff displays each of those lists on its own line, with up to 6,000 characters per value.

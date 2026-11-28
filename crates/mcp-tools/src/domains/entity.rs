@@ -2358,6 +2358,196 @@ mod tests {
         assert!(!text.contains("Not saved"), "{text}");
     }
 
+    /// A ticket as the API answers an update: `ignored_fields` names the body
+    /// fields a ticket does not have (left out when there are none), and
+    /// `unchanged: true` says the update wrote nothing.
+    fn ticket_update_answer(ignored_fields: &[&str], unchanged: bool) -> Value {
+        let mut ticket = stored_ticket(false, MCP_SERVER_PROJECT_ID);
+        if !ignored_fields.is_empty() {
+            ticket["ignored_fields"] = serde_json::json!(ignored_fields);
+        }
+        if unchanged {
+            ticket["unchanged"] = Value::Bool(true);
+        }
+        ticket
+    }
+
+    /// Update one entity with `body` against an API that answers `answer`:
+    /// the reply text and the body the API received.
+    async fn update_reply(kind: &str, id: &str, body: Value, answer: Value) -> (String, Value) {
+        let (tool, server) = entity_tool_with_http_sequence(vec![("200 OK", answer)]).await;
+        let result = tool
+            .execute(serde_json::json!({
+                "kind": kind,
+                "action": "update",
+                "id": id,
+                "workspace_id": WORKSPACE_ID,
+                "body": body,
+            }))
+            .await
+            .expect("update succeeds");
+        let requests = server.await.expect("entity request server");
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        let path = entity_kind_to_path(kind).expect("a kind the API serves");
+        assert!(
+            requests[0].starts_with(&format!("PATCH /api/v1/{path}/{id} ")),
+            "{}",
+            requests[0]
+        );
+        (result_text(&result).to_string(), request_body(&requests[0]))
+    }
+
+    #[tokio::test]
+    async fn an_update_the_api_left_unchanged_does_not_say_updated() {
+        // An agent sent its notes as fields a ticket does not have. The API
+        // saved nothing, named them in ignored_fields and answered
+        // `unchanged: true`, and the reply still began "Updated ticket".
+        let body = serde_json::json!({
+            "note": "Seen again after the restart.",
+            "evidence": ["the hook log"],
+        });
+        let (text, sent) = update_reply(
+            "ticket",
+            TICKET_ID,
+            body.clone(),
+            ticket_update_answer(&["evidence", "note"], true),
+        )
+        .await;
+        assert_eq!(sent, body, "the body is sent as given");
+        let first = text.lines().next().unwrap_or_default();
+        assert!(first.starts_with("Nothing changed in ticket"), "{text}");
+        assert!(!text.contains("Updated"), "{text}");
+        assert!(text.contains("Not saved: evidence, note."), "{text}");
+        assert!(text.contains("A ticket has no such fields"), "{text}");
+        // Where a note goes instead.
+        assert!(text.contains("description_append"), "{text}");
+
+        // `unchanged` with nothing ignored: every field sent was null, which
+        // leaves a field as it is.
+        let (text, _) = update_reply(
+            "ticket",
+            TICKET_ID,
+            serde_json::json!({"assignee_id": null}),
+            ticket_update_answer(&[], true),
+        )
+        .await;
+        assert!(
+            text.lines()
+                .next()
+                .unwrap_or_default()
+                .starts_with("Nothing changed in ticket"),
+            "{text}"
+        );
+        assert!(!text.contains("Updated"), "{text}");
+        assert!(text.contains("(unchanged)"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn an_update_naming_only_fields_the_kind_lacks_does_not_say_updated() {
+        // The answer carries no `unchanged`, but every field the update named
+        // was ignored: nothing of it was saved, whatever kind it is.
+        let incident_id = "77777777-7777-7777-7777-777777777777";
+        let (text, _) = update_reply(
+            "incident",
+            incident_id,
+            serde_json::json!({"description": "Root cause found.", "owner": "platform"}),
+            serde_json::json!({
+                "id": incident_id,
+                "title": "Queue stalls",
+                "severity": "sev2",
+                "status": "investigating",
+                "ignored_fields": ["description", "owner"],
+            }),
+        )
+        .await;
+        assert!(
+            text.lines()
+                .next()
+                .unwrap_or_default()
+                .starts_with("Nothing changed in incident"),
+            "{text}"
+        );
+        assert!(!text.contains("Updated"), "{text}");
+        assert!(text.contains("Not saved: description, owner."), "{text}");
+        assert!(
+            !text.contains("description_append"),
+            "only a ticket takes a note: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_update_that_saved_a_field_still_says_updated() {
+        // A status was saved and a note in an unknown field was not: the
+        // reply says both.
+        let (text, _) = update_reply(
+            "ticket",
+            TICKET_ID,
+            serde_json::json!({"status": "in_progress", "note": "Started."}),
+            ticket_update_answer(&["note"], false),
+        )
+        .await;
+        assert!(
+            text.lines()
+                .next()
+                .unwrap_or_default()
+                .starts_with("Updated ticket: **Fix the hook**"),
+            "{text}"
+        );
+        assert!(text.contains("Not saved: note."), "{text}");
+        assert!(text.contains("description_append"), "{text}");
+
+        // A note sent as description_append goes to the API as given.
+        let (text, sent) = update_reply(
+            "ticket",
+            TICKET_ID,
+            serde_json::json!({"description_append": "Seen again after the restart."}),
+            ticket_update_answer(&[], false),
+        )
+        .await;
+        assert_eq!(
+            sent,
+            serde_json::json!({"description_append": "Seen again after the restart."})
+        );
+        assert!(
+            text.starts_with("Updated ticket: **Fix the hook**"),
+            "{text}"
+        );
+        assert!(!text.contains("Not saved"), "{text}");
+        assert!(!text.contains("Nothing changed"), "{text}");
+    }
+
+    #[test]
+    fn the_tool_text_says_how_to_add_a_note_to_a_ticket() {
+        // Agents re-sent a whole description to add a line, or invented a
+        // field the API ignored (seven notes were lost that way).
+        let session = Arc::new(SessionManager::new(
+            ContextStreamClient::new(Config::default()),
+            Config::default(),
+        ));
+        let tool = EntityTool::new(ContextStreamClient::new(Config::default()), session);
+
+        let desc = tool.metadata().description.as_str();
+        assert!(desc.chars().count() <= 1024, "{}", desc.chars().count());
+        assert!(desc.contains("'add a note to a ticket'"), "{desc}");
+        assert!(desc.contains("body.description_append"), "{desc}");
+
+        let schema = tool.input_schema();
+        let reference = schema["properties"]["action"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        for said in [
+            "body.description_append",
+            "after a blank line",
+            "never with description",
+        ] {
+            assert!(reference.contains(said), "{said}: {reference}");
+        }
+        let body = schema["properties"]["body"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(body.contains("description_append"), "{body}");
+    }
+
     #[test]
     fn the_ignored_fields_note_reads_any_kind_and_stays_short() {
         // Under the kind's own key, and for a kind that takes "an".

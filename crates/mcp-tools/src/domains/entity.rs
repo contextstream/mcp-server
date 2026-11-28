@@ -765,6 +765,41 @@ fn fields_added_by_tool(given: &[String], sent: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// A field of the API's answer about the write (`ignored_fields`,
+/// `unchanged`): on the entity, or beside it when the entity is wrapped.
+fn answer_field<'a>(kind: &str, result: &'a Value, field: &str) -> Option<&'a Value> {
+    extract_entity_object(kind, result)
+        .get(field)
+        .or_else(|| result.get(field))
+}
+
+/// The body fields the API named in `ignored_fields`, as it named them.
+fn ignored_field_names<'a>(kind: &str, result: &'a Value) -> Vec<&'a str> {
+    answer_field(kind, result, "ignored_fields")
+        .and_then(Value::as_array)
+        .map(|names| names.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+/// Whether an update wrote nothing: the API answered `unchanged: true`, or
+/// every field the update sent is in `ignored_fields` (an answer that does
+/// not carry `unchanged`). Either way the answer is the entity as it was.
+fn update_changed_nothing(kind: &str, body: &Value, result: &Value) -> bool {
+    if answer_field(kind, result, "unchanged").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    let ignored = ignored_field_names(kind, result);
+    body.as_object().is_some_and(|fields| {
+        !fields.is_empty() && fields.keys().all(|field| ignored.contains(&field.as_str()))
+    })
+}
+
+/// Where a note on a ticket goes, for a ticket update that sent fields a
+/// ticket does not have: agents put notes in invented fields, which the API
+/// ignores.
+const TICKET_NOTE_HINT: &str = "To add a note to a ticket, update it with \
+     body.description_append: the API adds it to the description after a blank line.";
+
 /// What the API said it did not save. A create or update answer names in
 /// `ignored_fields` each body field the kind does not have (reviews answer it:
 /// `description`, or `reviewers[0].slug` for a key inside a reviewer entry),
@@ -772,12 +807,8 @@ fn fields_added_by_tool(given: &[String], sent: &Value) -> Vec<String> {
 /// caller did not send it, so there is nothing for them to correct. `None`
 /// when nothing is left to say.
 fn ignored_fields_note(kind: &str, result: &Value, added_by_tool: &[String]) -> Option<String> {
-    let names: Vec<String> = extract_entity_object(kind, result)
-        .get("ignored_fields")
-        .or_else(|| result.get("ignored_fields"))
-        .and_then(Value::as_array)?
-        .iter()
-        .filter_map(Value::as_str)
+    let names: Vec<String> = ignored_field_names(kind, result)
+        .into_iter()
         .map(|name| {
             // A name is a key the caller sent: one line, cut short.
             name.split_whitespace()
@@ -1118,7 +1149,7 @@ fn format_entity_list(kind: &str, result: &Value) -> String {
 }
 
 /// Routing summary advertised as the tool description (<= 1024 chars).
-const ENTITY_TOOL_DESCRIPTION: &str = "Tickets, handoffs, incidents, releases, experiments, goals, sprints, reviews, risks, backlog_views. USE THIS TOOL for: 'create a handoff' / 'prepare a handoff' / 'hand this over' / 'continue with another agent' (kind=handoff, body={title, summary, scope, next_steps}; add to_user_id only when known and never invent it) · 'create a ticket' / 'file a bug' (kind=ticket; file in the project that owns the code: target_project) · 'log an incident' · 'track this release' · 'start an experiment' · 'create an OKR' (kind=goal/key_result) · 'plan a sprint' · 'design review' (reviewers: [{entity_type: team, handle}, {email}]) · 'log a risk'.\n\nNot this tool: memory(action=create_task) (todo), memory(action=create_doc, ...) (a runbook is a doc), session(action=capture, ...) (events). A handoff always creates entity(kind=handoff); additionally call capsule for a portable bundle or share link. HANDOFF.md or prose: local text is NOT the canonical handoff.\n\nActions: list | get | create | update; per-kind fields: see `action`.";
+const ENTITY_TOOL_DESCRIPTION: &str = "USE THIS TOOL for: 'create a handoff' / 'prepare a handoff' / 'hand this over' / 'continue with another agent' (kind=handoff, body={title, summary, scope, next_steps}; add to_user_id only when known and never invent it) · 'create a ticket' / 'file a bug' (kind=ticket; file in the project that owns the code: target_project) · 'add a note to a ticket' (update body.description_append, not with description) · 'log an incident' · 'track this release' · 'start an experiment' · 'create an OKR' (kind=goal/key_result) · 'plan a sprint' · 'design review' (reviewers: [{entity_type: team, handle}, {email}]) · 'log a risk' · 'save a backlog filter'.\n\nNot this tool: memory(action=create_task) (todo), memory(action=create_doc) (a runbook is a doc), session(action=capture) (events). A handoff always creates entity(kind=handoff); additionally call capsule for a portable bundle or share link. HANDOFF.md or prose: local text is NOT the canonical handoff.\n\nActions: list | get | create | update; per-kind fields: see `action`.";
 
 /// Complete tool reference, advertised on the main parameter; see
 /// [`crate::schema::with_full_reference`].
@@ -1141,6 +1172,12 @@ const ENTITY_TOOL_REFERENCE: &str = "Structured taxonomy entities — tickets, h
                 body.assignees=[{user_id?, email?, handle?, name?, entity_type=human|agent|team, role?}] (an agent is {entity_type: agent, handle, name}; a team is {entity_type: team, handle}; [] clears them); \
                 body.linked_items=[{kind=doc|diagram|plan|task|todo|handoff|runbook|capsule, id, \
                 title_snapshot?, status_snapshot?, updated_at?}]) · \
+                'add a note to a ticket' / 'record what was found' (kind=ticket, action=update, \
+                body.description_append=\"...\": the API adds the note to the description after a \
+                blank line, or makes it the description when there is none; never with description \
+                in the same update, never blank, at most 20,000 characters. Do not re-send the whole \
+                description to add a line, and do not put a note in a field a ticket does not have: \
+                the API ignores it) · \
                 'log an incident' / 'open a sev1' (kind=incident; body.started_at, detected_at, \
                 mitigated_at, resolved_at, closed_at take RFC3339 times, else they follow the status) · \
                 'track this release' / 'log a deployment' (kind=release) · \
@@ -1175,7 +1212,8 @@ const ENTITY_TOOL_REFERENCE: &str = "Structured taxonomy entities — tickets, h
                 project. Pass target_project (a project name, e.g. \"mcp-server\") or \
                 project_id. When both are omitted, the item goes to the session's project; \
                 the reply names the project it was filed in. Updates send is_personal only \
-                when you set it."
+                when you set it. An update that names no field the kind has changes nothing: \
+                the reply begins \"Nothing changed\" and names each field that was not saved."
                 ;
 
 /// `output` with a scope `note`, when there is one, as its first line.
@@ -1522,13 +1560,22 @@ impl ToolHandler for EntityTool {
                         });
                     }
                 };
+                // An update that names no field the kind has is answered with
+                // the entity as it was (`unchanged`, `ignored_fields`): the
+                // reply must not say it was updated.
+                let changed = !update_changed_nothing(&kind, &body, &result);
                 let summary = format_entity_summary(&kind, &result);
-                let mut text = if summary.is_empty() {
-                    format!("Updated {} {}.", kind, id)
+                let done = if changed {
+                    "Updated"
                 } else {
-                    format!("Updated {}: {}", kind, summary)
+                    "Nothing changed in"
                 };
-                if moved_to.is_some() {
+                let mut text = if summary.is_empty() {
+                    format!("{done} {kind} {id}.")
+                } else {
+                    format!("{done} {kind}: {summary}")
+                };
+                if changed && moved_to.is_some() {
                     let location = self
                         .describe_location(
                             stored_scope_id(&kind, &result, &body, "workspace_id").as_deref(),
@@ -1541,6 +1588,22 @@ impl ToolHandler for EntityTool {
                 }
                 // An update sends the body as given: every field is the caller's.
                 append_reply_notes(&mut text, &kind, &body, &[], &result);
+                let ignored = ignored_field_names(&kind, &result);
+                if !changed && ignored.is_empty() {
+                    text.push_str(
+                        "\nThe API changed nothing (unchanged): no field sent had a value to \
+                         store (null leaves a field as it is).",
+                    );
+                }
+                // A field the caller sent at the top level that a ticket does
+                // not have is most often a note under an invented name.
+                let sent_unknown_field = ignored
+                    .iter()
+                    .any(|name| *name != "description_append" && body.get(*name).is_some());
+                if kind == "ticket" && sent_unknown_field {
+                    text.push('\n');
+                    text.push_str(TICKET_NOTE_HINT);
+                }
                 Ok(with_scope_note(
                     found.tool_result(text, result),
                     &default_project_note,
@@ -1671,6 +1734,8 @@ impl ToolHandler for EntityTool {
                  For kind=ticket: assignees (hybrid user_id/email/handle plus name, entity_type human|agent|team; [] clears them) \
                  and linked_items (indexed refs: kind+id+title_snapshot+status_snapshot+updated_at; \
                  no URLs). Linked kinds: doc, diagram, plan, task, todo, handoff, runbook, capsule. \
+                 To add a note to a ticket, update with description_append (added to the description \
+                 after a blank line; not with description). \
                  For kind=review: reviewers (objects in the assignee shape; a team is {entity_type: team, handle}). \
                  For kind=incident: title, summary, severity (sev1-4), status, services_affected, \
                  and the times started_at, detected_at, mitigated_at, resolved_at, closed_at \

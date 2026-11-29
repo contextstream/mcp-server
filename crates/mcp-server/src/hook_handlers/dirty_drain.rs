@@ -2821,6 +2821,35 @@ mod tests {
     }
 
     #[test]
+    fn review2_load_prunes_empty_targeted_reservations_but_keeps_dirty_versions() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("dirty-files.json");
+        let mut ledger = json!({"workspaces":{"root":{
+            "files":{"root/file.rs":{"version":"new"}},
+            "pending_submissions":{
+                "empty":{"mode":"targeted","path_versions":{},"reserved":true},
+                "full":{"mode":"full","path_versions":{},"reserved":true}
+            }
+        }}});
+        assert!(persist_dirty_ledger(&path, &ledger));
+        let loaded =
+            with_locked_dirty_ledger_at_path(&path, |ledger| (ledger.clone(), false)).unwrap();
+        assert_eq!(
+            loaded["workspaces"]["root"]["files"]["root/file.rs"]["version"],
+            "new"
+        );
+        ledger["workspaces"]["root"]["pending_submissions"]
+            .as_object_mut()
+            .unwrap()
+            .remove("empty");
+        assert_eq!(loaded, ledger);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap(),
+            ledger
+        );
+    }
+
+    #[test]
     fn drain_budget_prioritizes_a_file_over_earlier_tombstones() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().to_str().unwrap();

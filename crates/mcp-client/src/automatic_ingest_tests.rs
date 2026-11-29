@@ -5,6 +5,12 @@ use std::collections::BTreeMap;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 #[derive(Default)]
+struct UploadPause {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[derive(Default)]
 struct FakeIndex {
     files: BTreeMap<String, String>,
     uploads: Vec<Value>,
@@ -12,6 +18,8 @@ struct FakeIndex {
     status_checks: usize,
     graph_posts: usize,
     next_job: Option<Uuid>,
+    pause_upload: Option<(usize, Arc<UploadPause>)>,
+    reject_upload_number: Option<usize>,
     job_completed: bool,
     reject_deletion: bool,
     lose_ack: bool,
@@ -55,12 +63,18 @@ impl FakeServer {
                 reader.read_exact(&mut body).await.unwrap();
                 let mut http_status = "200 OK";
                 let mut lose_ack = false;
+                let mut pause = None;
                 let reply = {
                     let mut state = state.lock().unwrap();
                     if request.contains("/files/ingest ") {
                         let payload: Value = serde_json::from_slice(&body).unwrap();
                         lose_ack = state.lose_ack;
-                        if state.reject_deletion && payload["deleted_paths"].is_array() {
+                        let attempt = state.uploads.len() + 1;
+                        if let Some((_, gate)) = state.pause_upload.as_ref().filter(|(number, _)| *number == attempt) {
+                            pause = Some(gate.clone());
+                        }
+                        if state.reject_upload_number == Some(attempt)
+                            || (state.reject_deletion && payload["deleted_paths"].is_array()) {
                             state.uploads.push(payload);
                             http_status = "400 Bad Request";
                             json!({"error": "fixture refusal"})
@@ -106,6 +120,10 @@ impl FakeServer {
                         json!({"id": project_id, "workspace_id": workspace_id, "name": "fixture"})
                     }
                 };
+                if let Some(gate) = pause {
+                    gate.reached.notify_one();
+                    gate.release.notified().await;
+                }
                 if lose_ack { continue; }
                 let reply = raw_response(http_status, "", &reply.to_string());
                 let _ = reader.get_mut().write_all(reply.as_bytes()).await;
@@ -702,3 +720,209 @@ async fn review_migration_acks_survive_a_partial_scan() {
         })
         .await;
     }
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review2_empty_exact_cannot_clear_a_version_while_bulk_holds_the_lease() {
+    use std::sync::mpsc;
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    for unknown in [false, true] {
+        let f = ReviewFixture::new();
+        let name = if unknown { "new.rs" } else { "lib.rs" };
+        let path = f.root.join(name);
+        let original = std::fs::read_to_string(&path).ok();
+        std::fs::write(&path, "fn bulk_version() {}\n").unwrap();
+        let server = f.server(FakeIndex::default()).await;
+        let client = server.client.clone();
+        let params = f.params(Some("keep_warm_daemon"));
+        let (scanned, reached) = tokio::sync::oneshot::channel();
+        let mut scanned = Some(scanned);
+        let (release, resume) = mpsc::channel();
+        let bulk = tokio::spawn(async move {
+            client.ingest_local_with_progress(params, move |event| {
+                if matches!(event, IngestProgressEvent::ScanComplete { .. }) {
+                    if let Some(scanned) = scanned.take() {
+                        scanned.send(()).unwrap();
+                        resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                    }
+                }
+            }).await
+        });
+        reached.await.unwrap();
+        let root = f.root.to_str().unwrap();
+        let filter = ContextStreamClient::checkout_ingest_filter(root, f.project, f.workspace).unwrap();
+        if let Some(original) = original {
+            std::fs::write(&path, original).unwrap();
+            assert!(filter.file_is_acknowledged(&f.file(name)));
+        } else {
+            std::fs::remove_file(&path).unwrap();
+            assert!(filter.deletion_is_acknowledged(name));
+        }
+        let attempted = server.client.ingest_files_from_hook(
+            f.project, f.workspace, vec![], vec![], true, Some("dirty_drain"), Some(root), false, false,
+        ).await;
+        release.send(()).unwrap();
+        bulk.await.unwrap().unwrap();
+        assert!(attempted.is_err_and(|error| is_ingest_in_progress_error(&error)));
+    }
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn review2_accepted_job_is_durable_while_a_later_post_waits() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    for bulk in [false, true] {
+        let f = ReviewFixture::new();
+        let job = Uuid::new_v4();
+        let gate = Arc::new(UploadPause::default());
+        let server = f.server(FakeIndex {
+            next_job: Some(job), pause_upload: Some((2, gate.clone())),
+            reject_upload_number: Some(2), ..FakeIndex::default()
+        }).await;
+        let client = server.client.clone();
+        let params = f.params(None);
+        let root = f.root.to_str().unwrap().to_owned();
+        let (project, workspace) = (f.project, f.workspace);
+        std::fs::write(f.root.join("edited.rs"), "fn edit() {}\n").unwrap();
+        let prepared = f.file("edited.rs");
+        std::fs::remove_file(f.root.join("lib.rs")).unwrap();
+        if bulk {
+            for n in 0..22 {
+                std::fs::write(f.root.join(format!("module_{n:02}.rs")), "fn other() {}\n").unwrap();
+            }
+        }
+        let sending = tokio::spawn(async move {
+            if bulk {
+                let _ = client.ingest_local(params).await;
+            } else {
+                let _ = client.ingest_files_from_hook(
+                    project, workspace, vec![prepared], vec!["lib.rs".into()], true,
+                    Some("watch"), Some(&root), false, false,
+                ).await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), gate.reached.notified()).await.unwrap();
+        let path = ContextStreamClient::pending_scan_receipt_path(f.root.to_str().unwrap(), project, workspace).unwrap();
+        let saved = ContextStreamClient::read_pending_scan_receipt(&path).unwrap();
+        sending.abort();
+        let _ = sending.await;
+        gate.release.notify_one();
+        let receipt = saved.expect("the first accepted response must have been saved");
+        assert!(receipt.job_ids.contains(&job));
+        assert!(receipt.job_paths.as_ref().unwrap()[&job].contains(&"edited.rs".into()));
+        assert!(receipt.manifest_patch.iter().any(|entry| entry.path == "edited.rs" && entry.after.hash.is_some()));
+    }
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn review2_status_alone_cannot_confirm_a_submission() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let f = ReviewFixture::new();
+    let server = f.server(FakeIndex::default()).await;
+    assert!(!server.client.confirm_ingest_completion(f.root.to_str().unwrap(), f.project, f.workspace).await.unwrap());
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn review2_recreation_during_file_post_cancels_the_tombstone() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    for bulk in [false, true] {
+        let f = ReviewFixture::new();
+        let gate = Arc::new(UploadPause::default());
+        let server = f.server(FakeIndex { pause_upload: Some((1, gate.clone())), ..FakeIndex::default() }).await;
+        std::fs::remove_file(f.root.join("lib.rs")).unwrap();
+        std::fs::write(f.root.join("new.rs"), "fn new() {}\n").unwrap();
+        let client = server.client.clone();
+        let params = f.params(Some("watch"));
+        let root = f.root.to_str().unwrap().to_owned();
+        let prepared = f.file("new.rs");
+        let (project, workspace) = (f.project, f.workspace);
+        let sending = tokio::spawn(async move {
+            if bulk {
+                client.ingest_local(params).await.unwrap();
+            } else {
+                let actual = client.ingest_files_from_hook(
+                    project, workspace, vec![prepared], vec!["lib.rs".into()], true,
+                    Some("watch"), Some(&root), false, true,
+                ).await.unwrap();
+                assert_eq!(actual.deferred_paths, ["lib.rs"]);
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), gate.reached.notified()).await.unwrap();
+        std::fs::write(f.root.join("lib.rs"), "fn recreated() {}\n").unwrap();
+        gate.release.notify_one();
+        sending.await.unwrap();
+        assert_eq!(server.uploads().len(), 1);
+        let scope = bound_manifest_scope(&f.root, project, workspace);
+        assert!(!crate::client::automatic_ingest::read(&scope).unwrap().deletion_held("lib.rs"));
+    }
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn review2_a_stalled_job_blocks_only_its_paths() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let f = ReviewFixture::new();
+    let server = f.server(FakeIndex { next_job: Some(Uuid::new_v4()), ..FakeIndex::default() }).await;
+    std::fs::write(f.root.join("lib.rs"), "fn pending() {}\n").unwrap();
+    server.hook(&f.root, f.project, f.workspace, vec![f.file("lib.rs")], vec![]).await;
+    std::fs::write(f.root.join("lib.rs"), "fn after_pending() {}\n").unwrap();
+    std::fs::write(f.root.join("free.rs"), "fn unrelated() {}\n").unwrap();
+    let outcome = server.client.ingest_files_from_hook(
+        f.project, f.workspace, vec![f.file("lib.rs"), f.file("free.rs")], vec![],
+        true, Some("watch"), f.root.to_str(), false, true,
+    ).await.unwrap();
+    assert_eq!(outcome.deferred_paths, ["lib.rs"]);
+    assert_eq!(server.uploads()[1]["files"][0]["path"], "free.rs");
+    std::fs::write(f.root.join("bulk.rs"), "fn bulk_unrelated() {}\n").unwrap();
+    server.scan(&f.root, f.project, f.workspace, "keep_warm_daemon").await;
+    assert_eq!(server.uploads()[2]["files"][0]["path"], "bulk.rs");
+}
+
+#[test]
+fn review2_lease_fails_closed_without_shared_lock_storage() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let f = ReviewFixture::new();
+    let lease = ProjectIngestLease::lock_path(f.project).unwrap();
+    std::fs::create_dir_all(lease.parent().unwrap().parent().unwrap()).unwrap();
+    std::fs::write(lease.parent().unwrap(), "fixture obstructs the lock directory").unwrap();
+    assert!(ProjectIngestLease::acquire(f.project).is_err());
+}
+
+#[test]
+fn review2_corrupt_journal_recovers_uncertain_only_paths() {
+    use crate::client::automatic_ingest::{begin_post, read};
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let f = ReviewFixture::new();
+    let scope = bound_manifest_scope(&f.root, f.project, f.workspace);
+    begin_post(&scope, ["untracked.rs".to_owned()].iter()).unwrap();
+    let journal = ContextStreamClient::hash_manifest_path(&scope).unwrap().with_extension("ingest-state.json");
+    std::fs::write(journal, b"{").unwrap();
+    assert!(read(&scope).unwrap().uncertain.contains("untracked.rs"));
+}
+
+#[tokio::test]
+async fn review2_backward_clock_step_keeps_a_bounded_deletion_streak() {
+    use crate::client::automatic_ingest::{claim_deletions, read};
+    with_test_clock(async {
+        let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        let f = ReviewFixture::new();
+        let scope = bound_manifest_scope(&f.root, f.project, f.workspace);
+        let journal = ContextStreamClient::hash_manifest_path(&scope).unwrap().with_extension("ingest-state.json");
+        let path = "lib.rs";
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        std::fs::write(journal, serde_json::to_vec(&json!({
+            "uncertain": [], "divergence": {},
+            "deletions": { path: {"delay_secs":300,"deadline_ms":now+301_000} }
+        })).unwrap()).unwrap();
+        let mut deletes = vec![path.to_owned()];
+        assert_eq!(claim_deletions(&scope, &mut deletes, [] as [&str; 0]).unwrap(), [path]);
+        advance_test_clock(Duration::from_secs(300));
+        assert!(!read(&scope).unwrap().deletion_held(path));
+        let mut deletes = vec![path.to_owned()];
+        assert!(claim_deletions(&scope, &mut deletes, [] as [&str; 0]).unwrap().is_empty());
+        advance_test_clock(Duration::from_secs(16));
+        assert!(read(&scope).unwrap().deletion_held(path), "retry must remain at its cap");
+    }).await;
+}

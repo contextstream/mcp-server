@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.120
+
+- A running `contextstream-mcp watch` now stops within about 5 to 10 seconds once its `~/.contextstream` folder is gone or was re-created, or once its own binary has stayed missing from its path. Before, the watcher's ledger and heartbeat writes re-created the folder, so a watcher whose home was deleted kept running. `CONTEXTSTREAM_WATCH_ENABLED=false` (also `0`, `off` or `no`) now turns the watcher off, alongside `CONTEXTSTREAM_WATCH=0`.
+
 ## 1.0.119
 
 - The graph tool's resolve_drift action now reads `resolution` (resolve or dismiss), the word its description uses, as well as `status` (resolved, dismissed or open). Before, `resolution=resolve` was ignored and a fixed finding was recorded as a false positive. A call with neither still records the finding as dismissed, and unknown or conflicting values are refused with the allowed values.

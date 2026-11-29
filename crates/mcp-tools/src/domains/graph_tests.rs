@@ -1637,6 +1637,7 @@ mod resolve_drift_status_tests {
         assert!(tokens <= GRAPH_TOKEN_BUDGET, "{tokens} tokens");
     }
 
-    /// 1,808 before ticket 71d7a561.
+    /// 1,808 before ticket 71d7a561; 1,826 once `status` and `resolution`
+    /// name their resolve_drift values.
     const GRAPH_TOKEN_BUDGET: usize = 1_850;
 }

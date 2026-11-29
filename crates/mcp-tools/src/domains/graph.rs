@@ -2880,18 +2880,8 @@ impl GraphTool {
                             Error::Validation("finding_id must be a valid UUID".to_string())
                         })
                     })?;
-                let status = input
-                    .status
-                    .as_deref()
-                    .map(str::trim)
-                    .map(str::to_ascii_lowercase)
-                    .unwrap_or_else(|| "dismissed".to_string());
-                if !matches!(status.as_str(), "dismissed" | "resolved" | "open") {
-                    return Err(Error::Validation(
-                        "status for resolve_drift must be one of: dismissed, resolved, open"
-                            .to_string(),
-                    ));
-                }
+                let status =
+                    resolve_drift_status(input.status.as_deref(), input.resolution.as_deref())?;
                 let scope = resolve_read_scope(
                     &self.client,
                     self.session.as_ref(),
@@ -2901,7 +2891,7 @@ impl GraphTool {
                 .await?;
                 let result = self
                     .client
-                    .graph_resolve_drift(scope.workspace_id, scope.project_id, finding_id, &status)
+                    .graph_resolve_drift(scope.workspace_id, scope.project_id, finding_id, status)
                     .await?;
                 let text = format_resolve_drift_text(&result);
                 let mut output = ToolResult::with_structured(text, result);
@@ -3938,7 +3928,7 @@ impl ToolHandler for GraphTool {
             .array("aliases", "Entity aliases (entity_upsert)", "string", false)
             .object("external_refs", "External refs e.g. file_path, figma_key, sku_code (entity_upsert)", false)
             .object("attributes", "Live entity state attributes (entity_upsert)", false)
-            .string("status", "Entity status: active, at_risk, blocked, archived", false)
+            .string("status", "Entity status: active, at_risk, blocked, archived; resolve_drift: resolved, dismissed, open", false)
             .uuid("from_entity_id", "Source entity UUID (relation_upsert)", false)
             .uuid("to_entity_id", "Target entity UUID (relation_upsert)", false)
             .string("relation_type", "Typed relation e.g. OWNS, IMPLEMENTED_BY, STOCKOUT_RISK, DELAYED_BY", false)
@@ -3961,7 +3951,7 @@ impl ToolHandler for GraphTool {
             .array("changed_files", "Repository-relative changed file paths (pr_brief)", "string", false)
             .integer("pull_number", "Optional pull request number for header metadata (pr_brief)", false)
             .uuid("relation_id", "Contradiction relation UUID (resolve_contradiction)", false)
-            .string("resolution", "Contradiction resolution: supersede_older, supersede_newer, or dismiss (resolve_contradiction)", false)
+            .string("resolution", "Contradiction resolution: supersede_older, supersede_newer, or dismiss (resolve_contradiction); resolve or dismiss (resolve_drift)", false)
             .string("reason", "Optional reason for contradiction resolution (resolve_contradiction)", false)
             .boolean("trigger_drift_scan", "Whether to trigger an incremental code-drift scan after supersede (resolve_contradiction, default true)", false)
             .uuid("finding_id", "Code drift finding UUID (resolve_drift)", false)
@@ -4359,6 +4349,62 @@ pub(crate) fn format_code_drift_text(result: &Value) -> String {
         );
     }
     text
+}
+
+/// The values `graph(action="resolve_drift")` takes, for its refusals.
+const RESOLVE_DRIFT_VALUES: &str =
+    "resolution: resolve, dismiss; or status: resolved, dismissed, open";
+
+/// The status `graph(action="resolve_drift")` records: from `resolution`
+/// (`resolve|dismiss`, the words the tool description uses) or `status`
+/// (`resolved|dismissed|open`, the API's words). Neither given, a value
+/// outside these, or the two disagreeing is refused: a guessed status would
+/// record a fixed finding as a false positive, or the reverse (ticket 71d7a561).
+pub(crate) fn resolve_drift_status(
+    status: Option<&str>,
+    resolution: Option<&str>,
+) -> Result<&'static str> {
+    let given = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_ascii_lowercase)
+    };
+    let from_status = match given(status) {
+        None => None,
+        Some(v) => Some(match v.as_str() {
+            "resolved" => "resolved",
+            "dismissed" => "dismissed",
+            "open" => "open",
+            _ => {
+                return Err(Error::Validation(format!(
+                    "status \"{v}\" is not a resolve_drift value. Use {RESOLVE_DRIFT_VALUES}."
+                )))
+            }
+        }),
+    };
+    let from_resolution = match given(resolution) {
+        None => None,
+        Some(v) => Some(match v.as_str() {
+            "resolve" => "resolved",
+            "dismiss" => "dismissed",
+            _ => {
+                return Err(Error::Validation(format!(
+                    "resolution \"{v}\" is not a resolve_drift value. Use {RESOLVE_DRIFT_VALUES}."
+                )))
+            }
+        }),
+    };
+    match (from_status, from_resolution) {
+        (Some(s), Some(r)) if s != r => Err(Error::Validation(format!(
+            "status \"{s}\" and resolution \"{}\" disagree for resolve_drift. Pass one of them: {RESOLVE_DRIFT_VALUES}.",
+            given(resolution).unwrap_or_default()
+        ))),
+        (Some(s), _) | (None, Some(s)) => Ok(s),
+        (None, None) => Err(Error::Validation(format!(
+            "resolve_drift needs what to record for the finding: {RESOLVE_DRIFT_VALUES}."
+        ))),
+    }
 }
 
 /// Format `graph(action="resolve_drift")` confirmation output.

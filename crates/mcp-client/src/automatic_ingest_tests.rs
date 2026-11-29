@@ -21,7 +21,6 @@ struct FakeIndex {
     pause_upload: Option<(usize, Arc<UploadPause>)>,
     reject_upload_number: Option<usize>,
     job_completed: bool,
-    snapshot_job: Option<Uuid>,
     reject_deletion: bool,
     lose_ack: bool,
     // Reconciliation restores this path and drops the branch-only path.
@@ -92,12 +91,9 @@ impl FakeServer {
                         for path in payload["deleted_paths"].as_array().into_iter().flatten() {
                             state.files.remove(path.as_str().unwrap());
                         }
-                        let snapshot_job = if let Some(paths) = payload["authoritative_snapshot"]["paths"].as_array() {
+                        if let Some(paths) = payload["authoritative_snapshot"]["paths"].as_array() {
                             state.files.retain(|path, _| paths.iter().any(|retained| retained.as_str() == Some(path)));
-                            state.snapshot_job.take()
-                        } else {
-                            None
-                        };
+                        }
                         state.uploads.push(payload);
                         state.generation += 1;
                         if state.reconcile {
@@ -105,7 +101,7 @@ impl FakeServer {
                             state.files.remove("branch_only.rs");
                             state.generation += 1;
                         }
-                        if let Some(job) = snapshot_job.or_else(|| state.next_job.take()) {
+                        if let Some(job) = state.next_job.take() {
                             http_status = "202 Accepted";
                             json!({"committed": false, "job_id": job})
                         } else {
@@ -1269,14 +1265,11 @@ fn review4_journal_parse_diagnostic_omits_its_value() {
         &journal,
         &serde_json::to_vec(&json!({"divergence":private,"deletions":{},"uncertain":[]})).unwrap(),
     );
-    let diagnostic = ContextStreamClient::checkout_ingest_filter(
-        f.root.to_str().unwrap(),
-        f.project,
-        f.workspace,
-    )
-    .err()
-    .unwrap()
-    .to_string();
+    use crate::client::automatic_ingest::{read_state_copy, CheckoutIngestState};
+    let Err(diagnostic) = read_state_copy::<CheckoutIngestState>(&journal) else {
+        panic!("malformed journal parsed successfully");
+    };
+    let diagnostic = diagnostic.to_string();
     assert!(!diagnostic.contains(private));
     assert!(diagnostic.contains("invalid JSON"));
 }
@@ -1291,7 +1284,10 @@ fn review4_receipt_parse_diagnostic_omits_its_value() {
         &receipt,
         &serde_json::to_vec(&json!({"version":private})).unwrap(),
     );
-    let diagnostic = ContextStreamClient::read_pending_scan_receipt(&receipt).unwrap_err();
+    let diagnostic =
+        crate::client::automatic_ingest::read_state_copy::<PendingScanPageReceipt>(&receipt)
+            .unwrap_err()
+            .to_string();
     assert!(!diagnostic.contains(private));
     assert!(diagnostic.contains("invalid JSON"));
 }

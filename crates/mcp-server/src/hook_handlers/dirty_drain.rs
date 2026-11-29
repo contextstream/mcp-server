@@ -1242,9 +1242,6 @@ pub(crate) fn finish_exact_ingest(
     reservation: &PendingSubmissionReservation,
     outcome: &mcp_client::client::HookIngestOutcome,
 ) -> bool {
-    if outcome.rebuilding_baseline {
-        let _ = mark_watch_force_full(root);
-    }
     if !outcome.deferred_paths.is_empty() {
         let deferred: HashSet<&str> = outcome.deferred_paths.iter().map(String::as_str).collect();
         let trimmed = with_locked_dirty_ledger(|ledger| {

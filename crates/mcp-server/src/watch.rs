@@ -1756,12 +1756,7 @@ async fn flush_project_targeted(
             } else {
                 let _ = dirty_drain::cancel_pending_submission(&target.folder_path, &reservation);
             }
-            if outcome.rebuilding_baseline {
-                remaining.mode = PendingSubmissionMode::Full;
-            }
-            let remaining = (!remaining.paths.is_empty()
-                || remaining.mode == PendingSubmissionMode::Full)
-                .then_some(remaining);
+            let remaining = (!remaining.paths.is_empty()).then_some(remaining);
             if outcome.submitted {
                 tracing::info!(
                     "watch: targeted ingest for {} ({} indexed, {} pending job(s))",

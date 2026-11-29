@@ -353,8 +353,6 @@ struct PendingScanPageReceipt {
     cursor_update: ScanCursorUpdate,
     job_ids: Vec<Uuid>,
     scan_complete: bool,
-    #[serde(default)]
-    completes_baseline_rebuild: bool,
     sensitive_cleanup_pending: bool,
     #[serde(default)]
     preserve_manifest_on_failure: bool,
@@ -2919,116 +2917,16 @@ impl ContextStreamClient {
         path: &Path,
     ) -> std::result::Result<Option<PendingScanPageReceipt>, String> {
         use automatic_ingest::StateCopies;
-        match automatic_ingest::read_state_copies(path) {
+        match automatic_ingest::read_state_copies(path, "pending upload receipt")
+            .map_err(|error| format!("Could not archive pending upload receipt: {error}"))?
+        {
             StateCopies::Primary(receipt) => Ok(Some(receipt)),
             StateCopies::Replica(receipt) => {
                 Self::write_pending_receipt(path, &receipt)?;
                 Ok(Some(receipt))
             }
             StateCopies::Missing => Ok(None),
-            StateCopies::Unreadable(error) => {
-                Err(format!("Pending upload receipt is unreadable: {error}"))
-            }
         }
-    }
-
-    /// Establish an empty baseline before any ingest can use damaged state.
-    /// The project lease covers the reset. A durable intent lets a later
-    /// process finish it if this one exits between moving the file copies.
-    fn prepare_checkout_ingest_state(
-        scope: &HashManifestScope,
-        guard: Option<&str>,
-    ) -> Result<bool> {
-        use automatic_ingest::StateCopies;
-        let manifest_path = Self::hash_manifest_path(scope)
-            .ok_or_else(|| Error::Validation("Could not locate the checkout manifest".into()))?;
-        let receipt_path = Self::pending_scan_receipt_path(
-            &scope.checkout_root,
-            scope.project_id,
-            scope.workspace_id,
-        )
-        .ok_or_else(|| Error::Validation("Could not locate pending ingest receipts".into()))?;
-        let marker = manifest_path.with_extension("baseline-reset");
-        let state_error = |error: std::io::Error| {
-            Error::Validation(format!("Could not reset local ingest state: {error}"))
-        };
-        let interrupted = match std::fs::read(&marker) {
-            Ok(raw) => Some(
-                std::str::from_utf8(&raw)
-                    .ok()
-                    .and_then(|value| Uuid::parse_str(value).ok())
-                    .unwrap_or_else(Uuid::new_v4),
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(state_error(error)),
-        };
-        let (rebuilding, journal_reason) = automatic_ingest::journal_baseline_status(scope)?;
-        let (receipt_reason, receipt) =
-            Self::with_local_state_lock(
-                &receipt_path,
-                || match automatic_ingest::read_state_copies::<PendingScanPageReceipt>(
-                    &receipt_path,
-                ) {
-                    StateCopies::Primary(receipt) | StateCopies::Replica(receipt) => {
-                        (None, Some(receipt))
-                    }
-                    StateCopies::Missing => (None, None),
-                    StateCopies::Unreadable(error) => (Some(error.to_string()), None),
-                },
-            )
-            .ok_or_else(|| Error::Validation("Could not lock pending ingest receipts".into()))?;
-        if interrupted.is_none() && journal_reason.is_none() && receipt_reason.is_none() {
-            return Ok(rebuilding);
-        }
-        let reset = interrupted.unwrap_or_else(Uuid::new_v4);
-        Self::write_local_state_atomic(&marker, reset.to_string().as_bytes())
-            .map_err(state_error)?;
-        let mut archived = Self::with_local_state_lock(&receipt_path, || {
-            if let Some(mut receipt) = receipt {
-                // Preserve the order of known accepted jobs. Their old deltas
-                // and coverage cannot contribute to the replacement baseline.
-                receipt.manifest_patch.clear();
-                receipt.cursor_update = ScanCursorUpdate::Keep;
-                receipt.scan_complete = false;
-                receipt.completes_baseline_rebuild = false;
-                receipt.preserve_manifest_on_failure = true;
-                Self::write_pending_receipt(&receipt_path, &receipt).map_err(Error::Validation)?;
-                Ok(Vec::new())
-            } else {
-                automatic_ingest::archive_state_copies(&receipt_path, reset).map_err(state_error)
-            }
-        })
-        .ok_or_else(|| Error::Validation("Could not lock pending ingest receipts".into()))??;
-        archived.extend(automatic_ingest::reset_baseline(scope, reset)?);
-        let cursor_scope = Self::scan_cursor_scope(scope.project_id, scope.workspace_id, guard);
-        if let Some(path) = Self::scan_cursor_path(&scope.checkout_root, &cursor_scope) {
-            if !Self::apply_scan_cursor_update_once(
-                &ScanCursorUpdate::Clear {
-                    seen_path: Self::scan_epoch_seen_path(&path),
-                    path,
-                },
-                None,
-            ) {
-                return Err(Error::Validation(
-                    "Could not clear the previous checkout scan cursor".into(),
-                ));
-            }
-        }
-        Self::clear_server_index_attestation(&scope.checkout_root, scope.project_id);
-        std::fs::remove_file(&marker).map_err(state_error)?;
-        let archived: Vec<_> = dirs::home_dir()
-            .into_iter()
-            .flat_map(|home| {
-                archived.iter().filter_map(move |path| {
-                    path.strip_prefix(&home)
-                        .ok()
-                        .map(|relative| format!("~/{}", relative.display()))
-                })
-            })
-            .collect();
-        tracing::warn!(?archived, journal = journal_reason.as_deref(), receipt = receipt_reason.as_deref(),
-            "Local ingest state was reset. Only file content is sent until a complete checkout walk is acknowledged");
-        Ok(true)
     }
 
     fn write_pending_receipt(
@@ -3159,7 +3057,6 @@ impl ContextStreamClient {
                 cursor_update: ScanCursorUpdate::Keep,
                 job_ids: Vec::new(),
                 scan_complete: false,
-                completes_baseline_rebuild: false,
                 sensitive_cleanup_pending: false,
                 preserve_manifest_on_failure: true,
                 job_paths: Some(Default::default()),
@@ -3181,7 +3078,6 @@ impl ContextStreamClient {
             }
             // A new physical POST invalidates any earlier whole-page claim.
             receipt.scan_complete = false;
-            receipt.completes_baseline_rebuild = false;
             receipt.cursor_update = ScanCursorUpdate::Keep;
             Ok(((), Some(receipt)))
         })
@@ -3193,7 +3089,6 @@ impl ContextStreamClient {
         manifest_patch: Vec<HashManifestPatchEntry>,
         cursor_update: ScanCursorUpdate,
         scan_complete: bool,
-        completes_baseline_rebuild: bool,
     ) -> Result<Option<PendingScanPageReceipt>> {
         Self::update_pending_receipt(path, |current| {
             let Some(mut current) = current else {
@@ -3207,7 +3102,6 @@ impl ContextStreamClient {
             current.manifest_patch = manifest_patch;
             current.cursor_update = cursor_update;
             current.scan_complete = scan_complete;
-            current.completes_baseline_rebuild = completes_baseline_rebuild;
             Ok((Some(current.clone()), Some(current)))
         })
     }
@@ -3281,10 +3175,6 @@ impl ContextStreamClient {
             }
             if let Some(jobs) = &receipt.job_paths {
                 Self::acknowledge_ingest_paths(&receipt.manifest_scope, jobs.values().flatten())
-                    .map_err(|error| error.to_string())?;
-            }
-            if receipt.completes_baseline_rebuild {
-                automatic_ingest::complete_baseline(&receipt.manifest_scope, None)
                     .map_err(|error| error.to_string())?;
             }
             if receipt.sensitive_cleanup_pending {
@@ -4291,8 +4181,8 @@ impl ContextStreamClient {
     /// sent (for the receipt that records it once the upload commits).
     ///
     /// The manifest records committed content, so a touch alone needs no
-    /// request. Every payload stays eligible while a baseline is rebuilding
-    /// or when the checkout scope or its manifest cannot be read.
+    /// request. Every payload stays eligible when the checkout scope or its
+    /// manifest cannot be read.
     pub fn partition_unchanged_exact_files(
         local_root: &str,
         project_id: Uuid,
@@ -4312,9 +4202,6 @@ impl ContextStreamClient {
             })
             .and_then(|scope| {
                 let state = automatic_ingest::read(&scope).ok()?;
-                if state.rebuilding_baseline {
-                    return None;
-                }
                 let mut hashes = Self::read_hash_manifest_data(&scope).hashes;
                 hashes.retain(|path, _| !state.uncertain.contains(path));
                 Some(hashes)
@@ -8202,7 +8089,6 @@ impl ContextStreamClient {
                 .collect();
             receipt.cursor_update = ScanCursorUpdate::Keep;
             receipt.scan_complete = false;
-            receipt.completes_baseline_rebuild = false;
             Self::update_pending_receipt(&receipt_path, |_| Ok(((), Some(receipt.clone()))))?;
             return Ok(PendingScanReceiptReconcile::pending(&receipt));
         }
@@ -8599,12 +8485,7 @@ impl ContextStreamClient {
         let include_media = params.include_media.unwrap_or(false);
         let background = params.background.unwrap_or(false);
         let origin = params.origin.clone();
-        let scope = manifest_scope.clone();
-        let guard = initial_checkout_guard.clone();
-        let rebuilding_at_entry = ingest_lease
-            .run_blocking(move || Self::prepare_checkout_ingest_state(&scope, guard.as_deref()))
-            .await?;
-        let reroot = params.reroot.unwrap_or(false) && !rebuilding_at_entry;
+        let reroot = params.reroot.unwrap_or(false);
         let mut force = params.force.unwrap_or(false);
         let automatic_delta =
             background && !force && !reroot && Self::is_background_ingest_origin(origin.as_deref());
@@ -8615,7 +8496,7 @@ impl ContextStreamClient {
                 &params.path,
                 initial_checkout_guard.as_deref(),
                 &manifest_scope,
-                automatic_delta || rebuilding_at_entry,
+                automatic_delta,
             )
             .await?
         {
@@ -8645,7 +8526,7 @@ impl ContextStreamClient {
             }
             PendingScanReceiptReconcile::Applied {
                 scan_complete: true,
-            } if rebuilding_at_entry || (origin.as_deref() != Some("watch") && !force) => {
+            } if origin.as_deref() != Some("watch") && !force => {
                 on_progress(IngestProgressEvent::Complete {
                     files_uploaded: 0,
                     files_indexed: 0,
@@ -8683,8 +8564,6 @@ impl ContextStreamClient {
         let (manifest, ingest_state) = ingest_lease
             .run_blocking(move || automatic_ingest::read_with_manifest(&scope))
             .await?;
-        let rebuilding = ingest_state.rebuilding_baseline;
-        force |= rebuilding;
         let manifest_base_data = Arc::new(manifest);
         let mut primary_attestation_task = if !automatic_delta
             && !force
@@ -8720,7 +8599,7 @@ impl ContextStreamClient {
                 .fingerprints
                 .retain(|path, _| !ingest_state.uncertain.contains(path));
         }
-        let mut scan = tokio::task::spawn_blocking(move || {
+        let scan = tokio::task::spawn_blocking(move || {
             scan_client.read_local_files_scoped(
                 &scan_path,
                 max_files,
@@ -8765,7 +8644,7 @@ impl ContextStreamClient {
             Self::reusable_fingerprints_for_scan(&manifest_base_data.fingerprints);
         let mut changed_files: Vec<&serde_json::Value> = Vec::new();
         let mut skipped = 0usize;
-        let mut deleted_paths = if scan.complete && !rebuilding {
+        let mut deleted_paths = if scan.complete {
             let observed_paths = scan.observed_paths.as_ref();
             let mut deleted = old_hashes
                 .keys()
@@ -8803,20 +8682,18 @@ impl ContextStreamClient {
         // Only send automatic tombstones for paths this checkout actually indexed.
         // Policy exclusions are reported by the walker even when the path was
         // never indexed, or a prior pass already removed it.
-        if !rebuilding {
-            deleted_paths.extend(
-                scan.policy_deleted_paths
-                    .iter()
-                    .filter(|path| {
-                        !automatic_delta
-                            || old_hashes.contains_key(*path)
-                            || ingest_state.uncertain.contains(*path)
-                    })
-                    .cloned(),
-            );
-            if scan.complete && stalled_paths.is_none() {
-                deleted_paths.extend(Self::remaining_sensitive_cleanup(project_id));
-            }
+        deleted_paths.extend(
+            scan.policy_deleted_paths
+                .iter()
+                .filter(|path| {
+                    !automatic_delta
+                        || old_hashes.contains_key(*path)
+                        || ingest_state.uncertain.contains(*path)
+                })
+                .cloned(),
+        );
+        if scan.complete && stalled_paths.is_none() {
+            deleted_paths.extend(Self::remaining_sensitive_cleanup(project_id));
         }
         deleted_paths.sort();
         deleted_paths.dedup();
@@ -8964,7 +8841,6 @@ impl ContextStreamClient {
             && deleted_paths.is_empty()
             && !reroot
             && stalled_paths.is_none()
-            && !rebuilding
         {
             if deferred_due_to_payload > 0 {
                 if let Some(task) = primary_attestation_task.take() {
@@ -9519,25 +9395,6 @@ impl ContextStreamClient {
                 }
             }
         }
-        if rebuilding && deferred_due_to_payload > 0 {
-            // A later page cannot certify files that could not be sent here.
-            if let ScanCursorUpdate::Set { valid, .. } = &mut scan.cursor_update {
-                *valid = false;
-            }
-        }
-        if rebuilding && effective_scan_complete {
-            // Every member belongs to the acknowledged walk. A path absent
-            // from that walk does not become an inferred remote deletion.
-            for path in &scan.policy_deleted_paths {
-                new_hashes.remove(path);
-            }
-            new_hashes.retain(|path, _| {
-                scan.observed_paths.as_ref().map_or_else(
-                    || scan_fingerprints.contains_key(path),
-                    |observed| observed.contains(path),
-                )
-            });
-        }
         new_fingerprints.retain(|path, _| new_hashes.contains_key(path));
         let desired_manifest = HashManifestData {
             hashes: new_hashes,
@@ -9577,7 +9434,6 @@ impl ContextStreamClient {
                         manifest_patch,
                         cursor,
                         effective_scan_complete,
-                        rebuilding && effective_scan_complete,
                     )
                     .map(|receipt| receipt.map(|receipt| (path, receipt)))
                 })
@@ -9728,27 +9584,6 @@ impl ContextStreamClient {
         if wait_summary.pending_jobs > 0 {
             Self::write_indexing_started(&params.path, project_id);
         } else if !receipt_finalized && total_job_ids.is_empty() && stalled_paths.is_none() {
-            if rebuilding && effective_scan_complete {
-                if !Self::apply_scan_cursor_update_once(&scan.cursor_update, None) {
-                    return Err(Error::Validation(
-                        "Could not finalize the rebuilt checkout walk".into(),
-                    ));
-                }
-                let scope = manifest_scope.clone();
-                let inventory = desired_manifest.clone();
-                ingest_lease
-                    .run_blocking(move || {
-                        automatic_ingest::complete_baseline(&scope, Some(&inventory))
-                    })
-                    .await?;
-            } else {
-                let _ = Self::merge_hash_manifest_data_three_way(
-                    &manifest_scope,
-                    &manifest_base_data,
-                    &desired_manifest,
-                );
-                Self::apply_scan_cursor_update(&scan.cursor_update);
-            }
             if effective_scan_complete {
                 match self
                     .scoped_primary_index_attestation_status(project_id, expected_workspace_id)
@@ -9762,6 +9597,12 @@ impl ContextStreamClient {
                     None => Self::write_index_status(&params.path, project_id),
                 }
             }
+            let _ = Self::merge_hash_manifest_data_three_way(
+                &manifest_scope,
+                &manifest_base_data,
+                &desired_manifest,
+            );
+            Self::apply_scan_cursor_update(&scan.cursor_update);
         }
         // A complete forced or hosted refresh also tells the server which
         // paths this checkout holds, so rows the checkout no longer has (a file
@@ -9769,8 +9610,7 @@ impl ContextStreamClient {
         // removed. Sent only after every content batch committed: a partial,
         // failed or still-pending scan never sends one, or the server would
         // delete real files.
-        let authoritative_snapshot = if !rebuilding
-            && scan.whole_checkout
+        let authoritative_snapshot = if scan.whole_checkout
             && Self::authoritative_snapshot_eligible(
                 force,
                 origin.as_deref(),
@@ -10346,7 +10186,6 @@ impl ContextStreamClient {
                 submitted: false,
                 deferred_paths: Vec::new(),
                 stalled_job_paths: Vec::new(),
-                rebuilding_baseline: false,
                 submitted_paths: 0,
                 committed: true,
                 files_indexed: 0,
@@ -10376,20 +10215,6 @@ impl ContextStreamClient {
             None => None,
         };
 
-        let rebuilding_at_entry = match manifest_scope.as_ref() {
-            Some(scope) => {
-                let scope = scope.clone();
-                let guard = initial_checkout_guard.clone();
-                ingest_lease
-                    .run_blocking(move || {
-                        Self::prepare_checkout_ingest_state(&scope, guard.as_deref())
-                    })
-                    .await?
-            }
-            None => false,
-        };
-        let reroot = reroot && !rebuilding_at_entry;
-
         // Filter under the same lease as the send. A keep-warm scan can commit
         // between the hook reading the file and this call acquiring the lease.
         let prepared_file_paths: std::collections::HashSet<_> = files
@@ -10398,7 +10223,6 @@ impl ContextStreamClient {
             .collect();
         let mut deferred_paths = Vec::new();
         let mut stalled_job_paths = Vec::new();
-        let mut rebuilding_baseline = false;
         deleted_paths.retain(|path| !prepared_file_paths.contains(path));
         let shared_manifest = manifest_scope.as_ref().filter(|_| !reroot);
         if let Some(scope) = manifest_scope.as_ref() {
@@ -10443,7 +10267,7 @@ impl ContextStreamClient {
             }
             let root = root.to_owned();
             let scope = scope.clone();
-            (files, deleted_paths, deferred_paths, rebuilding_baseline) = ingest_lease
+            (files, deleted_paths, deferred_paths) = ingest_lease
                 .run_blocking(move || {
                     Self::revalidate_exact_ingest(
                         &root,
@@ -10452,9 +10276,7 @@ impl ContextStreamClient {
                         &mut deferred_paths,
                     );
                     let (manifest, state) = automatic_ingest::read_with_manifest(&scope)?;
-                    if state.rebuilding_baseline {
-                        deferred_paths.append(&mut deleted_paths);
-                    } else if !reroot {
+                    if !reroot {
                         let mut acknowledged = manifest.hashes.clone();
                         acknowledged.retain(|path, _| !state.uncertain.contains(path));
                         let partition = Self::partition_exact_files(&acknowledged, files);
@@ -10484,12 +10306,7 @@ impl ContextStreamClient {
                     if deleted_paths.len() > deletion_budget {
                         deferred_paths.extend(deleted_paths.drain(deletion_budget..));
                     }
-                    Ok((
-                        files,
-                        deleted_paths,
-                        deferred_paths,
-                        state.rebuilding_baseline,
-                    ))
+                    Ok((files, deleted_paths, deferred_paths))
                 })
                 .await?;
         }
@@ -10498,7 +10315,6 @@ impl ContextStreamClient {
                 submitted: false,
                 deferred_paths,
                 stalled_job_paths,
-                rebuilding_baseline,
                 submitted_paths: 0,
                 committed: true,
                 files_indexed: 0,
@@ -10646,7 +10462,6 @@ impl ContextStreamClient {
             submitted_paths: batches.iter().map(|batch| batch.paths().count()).sum(),
             deferred_paths,
             stalled_job_paths,
-            rebuilding_baseline,
             committed,
             files_indexed,
             job_ids,
@@ -24388,8 +24203,7 @@ impl CheckoutIngestFilter {
         let Some(path) = file["path"].as_str() else {
             return false;
         };
-        !self.state.rebuilding_baseline
-            && !self.state.uncertain.contains(path)
+        !self.state.uncertain.contains(path)
             && self.hashes.get(path).is_some_and(|hash| {
                 file["content"]
                     .as_str()
@@ -24415,8 +24229,6 @@ pub struct HookIngestOutcome {
     pub deferred_paths: Vec<String>,
     /// Relative paths held by a prior nonterminal ingest job.
     pub stalled_job_paths: Vec<String>,
-    /// A complete ordinary scan is still needed to establish an acknowledged baseline.
-    pub rebuilding_baseline: bool,
     /// File and deletion paths actually submitted to the server.
     pub submitted_paths: usize,
     /// True when the server committed synchronously (HTTP 200, no async job):
@@ -29492,7 +29304,6 @@ mod tests {
             },
             job_ids: vec![Uuid::new_v4()],
             scan_complete: false,
-            completes_baseline_rebuild: false,
             sensitive_cleanup_pending: false,
             preserve_manifest_on_failure: false,
             job_paths: None,
@@ -29958,7 +29769,6 @@ mod tests {
             },
             job_ids: vec![job_id],
             scan_complete: true,
-            completes_baseline_rebuild: false,
             sensitive_cleanup_pending: false,
             preserve_manifest_on_failure: false,
             job_paths: None,

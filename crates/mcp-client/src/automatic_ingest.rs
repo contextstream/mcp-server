@@ -53,11 +53,6 @@ pub(super) struct CheckoutIngestState {
     /// Journaled before a POST and removed only after a definitive result.
     /// There is no expiry: elapsed time alone cannot resolve an ambiguous write.
     pub(super) uncertain: HashSet<String>,
-    // Recognize blocked state written by older clients.
-    #[serde(default)]
-    reconciliation_required: bool,
-    #[serde(default)]
-    pub(super) rebuilding_baseline: bool,
 }
 
 impl CheckoutIngestState {
@@ -149,60 +144,75 @@ pub(super) enum StateCopies<T> {
     Primary(T),
     Replica(T),
     Missing,
-    Unreadable(io::Error),
 }
 
-pub(super) fn read_state_copies<T: serde::de::DeserializeOwned>(path: &Path) -> StateCopies<T> {
-    fn read<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
-        let bytes = std::fs::read(path)?;
-        serde_json::from_slice(&bytes).map_err(|error| {
-            // A serde diagnostic can include literal values from local state.
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "invalid JSON at line {}, column {}",
-                    error.line(),
-                    error.column()
-                ),
-            )
-        })
+pub(super) fn read_state_copy<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+    let read_error = |error: io::Error| io::Error::new(error.kind(), "could not read state file");
+    if !std::fs::metadata(path).map_err(read_error)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "state entry is not a regular file",
+        ));
     }
-    match read(path) {
-        Ok(state) => StateCopies::Primary(state),
-        Err(primary) => match read(&path.with_extension("backup.json")) {
-            Ok(state) => StateCopies::Replica(state),
-            Err(backup)
-                if primary.kind() == io::ErrorKind::NotFound
-                    && backup.kind() == io::ErrorKind::NotFound =>
-            {
-                StateCopies::Missing
-            }
-            Err(backup) => StateCopies::Unreadable(if primary.kind() == io::ErrorKind::NotFound {
-                backup
-            } else {
-                primary
-            }),
-        },
-    }
+    let bytes = std::fs::read(path).map_err(read_error)?;
+    serde_json::from_slice(&bytes).map_err(|error| {
+        // A serde diagnostic can include literal values from local state.
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "invalid JSON at line {}, column {}",
+                error.line(),
+                error.column()
+            ),
+        )
+    })
 }
 
-pub(super) fn archive_state_copies(path: &Path, reset: uuid::Uuid) -> io::Result<Vec<PathBuf>> {
+/// Read the pair under its existing state lock. A damaged copy never changes
+/// the manifest. Rename the entry itself so even a directory is preserved
+/// without reading or removing anything within it.
+pub(super) fn read_state_copies<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    state: &'static str,
+) -> io::Result<StateCopies<T>> {
+    let backup_path = path.with_extension("backup.json");
+    let primary = read_state_copy(path);
+    let backup = read_state_copy(&backup_path);
     let mut archived = Vec::new();
-    for source in [path.to_owned(), path.with_extension("backup.json")] {
-        let target = source.with_extension(format!("damaged-{reset}"));
-        if !target.try_exists()? {
-            match std::fs::symlink_metadata(&source) {
-                Ok(metadata) if metadata.is_dir() => {
-                    return Err(io::Error::other("expected an ingest state file"));
-                }
-                Ok(_) => std::fs::rename(source, &target)?,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            }
+
+    for (source, result) in [(path, &primary), (backup_path.as_path(), &backup)] {
+        let Err(error) = result else { continue };
+        if error.kind() == io::ErrorKind::NotFound {
+            continue;
         }
-        archived.push(target);
+        let archive = source.with_extension(format!("damaged-{}", uuid::Uuid::new_v4()));
+        match std::fs::rename(source, &archive) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+        let relative = dirs::home_dir().and_then(|home| {
+            archive
+                .strip_prefix(home)
+                .ok()
+                .map(|path| format!("~/{}", path.display()))
+        });
+        archived.push((relative, error.to_string()));
     }
-    Ok(archived)
+    if !archived.is_empty() {
+        tracing::warn!(
+            state,
+            ?archived,
+            usable_copy = primary.is_ok() || backup.is_ok(),
+            "Archived unreadable local ingest state"
+        );
+    }
+
+    Ok(match (primary, backup) {
+        (Ok(state), _) => StateCopies::Primary(state),
+        (Err(_), Ok(state)) => StateCopies::Replica(state),
+        (Err(_), Err(_)) => StateCopies::Missing,
+    })
 }
 
 fn checkout_state_paths(scope: &HashManifestScope) -> Result<(PathBuf, PathBuf)> {
@@ -210,67 +220,6 @@ fn checkout_state_paths(scope: &HashManifestScope) -> Result<(PathBuf, PathBuf)>
         .ok_or_else(|| state_error("no state path"))?;
     let journal = manifest.with_extension("ingest-state.json");
     Ok((manifest, journal))
-}
-
-pub(super) fn journal_baseline_status(scope: &HashManifestScope) -> Result<(bool, Option<String>)> {
-    let (manifest, journal) = checkout_state_paths(scope)?;
-    ContextStreamClient::with_local_state_lock(&manifest, || {
-        match read_state_copies::<CheckoutIngestState>(&journal) {
-            StateCopies::Primary(state) | StateCopies::Replica(state) => {
-                let reason = state
-                    .reconciliation_required
-                    .then(|| "previous repair did not establish an acknowledged baseline".into());
-                (state.rebuilding_baseline, reason)
-            }
-            StateCopies::Unreadable(error) => (false, Some(error.to_string())),
-            StateCopies::Missing => (false, None),
-        }
-    })
-    .ok_or_else(|| state_error("could not acquire the checkout state lock"))
-}
-
-pub(super) fn reset_baseline(scope: &HashManifestScope, reset: uuid::Uuid) -> Result<Vec<PathBuf>> {
-    let (manifest, journal) = checkout_state_paths(scope)?;
-    ContextStreamClient::with_local_state_lock(&manifest, || {
-        let archived = archive_state_copies(&journal, reset)
-            .map_err(|error| state_error(&error.to_string()))?;
-        ContextStreamClient::write_hash_manifest_data_unlocked_checked(
-            &manifest,
-            scope,
-            &HashManifestData::default(),
-        )
-        .map_err(|error| state_error(&error.to_string()))?;
-        save_journal(
-            &journal,
-            &CheckoutIngestState {
-                rebuilding_baseline: true,
-                ..Default::default()
-            },
-        )?;
-        Ok(archived)
-    })
-    .ok_or_else(|| state_error("could not acquire the checkout state lock"))?
-}
-
-pub(super) fn complete_baseline(
-    scope: &HashManifestScope,
-    inventory: Option<&HashManifestData>,
-) -> Result<()> {
-    let (manifest, _) = checkout_state_paths(scope)?;
-    access(scope, |state| {
-        if !state.rebuilding_baseline {
-            return (Ok(()), false);
-        }
-        if let Some(data) = inventory {
-            if let Err(error) = ContextStreamClient::write_hash_manifest_data_unlocked_checked(
-                &manifest, scope, data,
-            ) {
-                return (Err(state_error(&error.to_string())), false);
-            }
-        }
-        state.rebuilding_baseline = false;
-        (Ok(()), true)
-    })?
 }
 
 fn save_journal(path: &std::path::Path, state: &CheckoutIngestState) -> Result<()> {
@@ -290,17 +239,14 @@ fn access<T>(
 ) -> Result<T> {
     let (manifest, journal) = checkout_state_paths(scope)?;
     ContextStreamClient::with_local_state_lock(&manifest, || {
-        let (mut state, recovered) = match read_state_copies::<CheckoutIngestState>(&journal) {
-            StateCopies::Primary(state) => (state, false),
-            StateCopies::Replica(state) => (state, true),
-            StateCopies::Missing => (CheckoutIngestState::default(), false),
-            StateCopies::Unreadable(error) => return Err(state_error(&error.to_string())),
-        };
-        if state.reconciliation_required {
-            return Err(state_error(
-                "previous repair did not establish an acknowledged baseline",
-            ));
-        }
+        let (mut state, recovered) =
+            match read_state_copies::<CheckoutIngestState>(&journal, "journal").map_err(
+                |error| state_error(&format!("could not archive damaged state: {error}")),
+            )? {
+                StateCopies::Primary(state) => (state, false),
+                StateCopies::Replica(state) => (state, true),
+                StateCopies::Missing => (CheckoutIngestState::default(), false),
+            };
         let mut rebased = false;
         let now = now_ms();
         for retry in state

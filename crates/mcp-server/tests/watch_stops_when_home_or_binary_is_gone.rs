@@ -116,7 +116,8 @@ impl Machine {
     /// checkout.
     fn start_watch(&mut self) {
         let log = std::fs::File::create(&self.log).expect("log");
-        let child = Command::new(&self.binary)
+        let mut command = Command::new(&self.binary);
+        command
             .arg("watch")
             .env_clear()
             .env("HOME", &self.home)
@@ -127,9 +128,23 @@ impl Machine {
             .current_dir(&self.root)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()
-            .expect("start watch");
+            .stderr(log);
+        // The binary was copied in a moment ago. A child that another test
+        // thread forked while that copy's write handle was open holds the
+        // handle until it execs, and exec of the binary fails with "text file
+        // busy" (ETXTBSY) until then. That clears within milliseconds.
+        let mut tries = 0;
+        let child = loop {
+            match command.spawn() {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 =>
+                {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                spawned => break spawned.expect("start watch"),
+            }
+        };
         self.child = Some(child);
         let deadline = Instant::now() + Duration::from_secs(60);
         while !self.said().contains("monitoring 1 mapped project") {

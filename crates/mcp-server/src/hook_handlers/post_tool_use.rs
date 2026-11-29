@@ -445,7 +445,7 @@ pub(crate) fn record_dirty_file(
         .unwrap_or_else(|_| PathBuf::from(checkout_root))
         .to_string_lossy()
         .to_string();
-    super::dirty_drain::record_dirty_paths(&root, &[absolute_path.to_string()])
+    super::dirty_drain::record_hook_dirty_paths(&root, &[absolute_path.to_string()])
 }
 
 /// Build an authenticated client targeting the resolved project. Used by the
@@ -1419,7 +1419,7 @@ async fn capture_exit_plan_mode(
 }
 
 /// Push one written file to the project index (the checkout-scoped,
-/// ownership-verified targeted ingest). Every failure is silent. Returns
+/// ownership-verified targeted ingest). Returns
 /// whether the push ran to the end, where the turn's dirty-file drain follows.
 async fn index_written_file(cwd: &str, absolute_path: &str) -> bool {
     let cwd = cwd.to_string();
@@ -1437,7 +1437,19 @@ async fn index_written_file(cwd: &str, absolute_path: &str) -> bool {
     // Capture the exact opaque edit version before reading bytes or sending a
     // request. A newer edit during the upload receives a different version and
     // therefore cannot be cleared by this completion.
-    let submitted_versions = record_dirty_file(&ledger_root, &absolute_path);
+    let recording_root = ledger_root.clone();
+    let recording_path = absolute_path.clone();
+    let submitted_versions = match tokio::task::spawn_blocking(move || {
+        record_dirty_file(&recording_root, &recording_path)
+    })
+    .await
+    {
+        Ok(versions) => versions,
+        Err(error) => {
+            tracing::warn!(%error, "Could not record a hook edit in the dirty ledger");
+            return false;
+        }
+    };
 
     if !should_index(&absolute_path) {
         return false;
@@ -1472,13 +1484,6 @@ async fn index_written_file(cwd: &str, absolute_path: &str) -> bool {
                     return false;
                 }
             };
-            if super::dirty_drain::has_pending_submission_for_scope(
-                &ledger_root,
-                config.project_id,
-                config.workspace_id,
-            ) {
-                return false;
-            }
             let Some(reservation) = super::dirty_drain::reserve_pending_submission(
                 &ledger_root,
                 config.project_id,
@@ -1522,7 +1527,7 @@ async fn index_written_file(cwd: &str, absolute_path: &str) -> bool {
             // Automatic edits are checkout-scoped and never replace another
             // machine/worktree overlay.
             let reroot = should_reroot_push(&tracked_root);
-            if let Ok(outcome) = client
+            let sent = client
                 .ingest_files_from_hook(
                     fresh_config.project_id,
                     fresh_config.workspace_id,
@@ -1534,34 +1539,16 @@ async fn index_written_file(cwd: &str, absolute_path: &str) -> bool {
                     reroot,
                     false,
                 )
-                .await
-            {
-                if outcome.committed {
-                    if super::dirty_drain::complete_reserved_submission(
-                        &ledger_root,
-                        &reservation,
-                        true,
-                    )
-                    .is_none()
-                    {
-                        let _ = super::dirty_drain::cancel_pending_submission(
-                            &ledger_root,
-                            &reservation,
-                        );
-                    }
-                } else if !outcome.job_ids.is_empty() {
-                    let _ = super::dirty_drain::finalize_pending_submission(
-                        &ledger_root,
-                        &reservation,
-                        &outcome.job_ids,
-                        false,
-                        Some(true),
-                    );
-                } else {
-                    let _ =
-                        super::dirty_drain::cancel_pending_submission(&ledger_root, &reservation);
-                }
-            } else {
+                .await;
+            let finished = sent.is_ok_and(|outcome| {
+                super::dirty_drain::finish_exact_ingest(
+                    &ledger_root,
+                    &tracked_root,
+                    &reservation,
+                    &outcome,
+                )
+            });
+            if !finished {
                 let _ = super::dirty_drain::cancel_pending_submission(&ledger_root, &reservation);
             }
         }

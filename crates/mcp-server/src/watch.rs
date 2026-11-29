@@ -46,7 +46,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::hook_handlers::dirty_drain::{
-    self, PendingSubmissionMode, PendingSubmissionReservation, WatchSubmissionRetry,
+    self, PendingSubmissionMode, PendingSubmissionReservation, WatchSubmissionRetry, WATCH_ORIGIN,
 };
 use crate::hook_handlers::post_tool_use::should_index;
 
@@ -105,10 +105,6 @@ const WATCH_MAX_FILES: usize = 20_000;
 /// streams + mtime-filters + diffs deletions far more efficiently than reading
 /// thousands of files into one request.
 const WATCH_TARGETED_MAX: usize = 256;
-
-/// Origin tag forwarded to the API (`x-contextstream-ingest-origin`) so the
-/// backend classifies watcher ingests into the system/watch lane.
-const WATCH_ORIGIN: &str = "watch";
 
 /// Bounded channel between the (sync) notify callback and the async loop.
 const EVENT_CHANNEL_CAP: usize = 4096;
@@ -1480,17 +1476,6 @@ async fn flush_project(
         mode,
     };
 
-    // Never enqueue a second generation while an older watcher/hook receipt is
-    // still unresolved for this project. New path versions remain durable and
-    // are retried after the prior generation reaches a terminal state.
-    if dirty_drain::has_pending_submission_for_scope(
-        &target.folder_path,
-        target.project_id,
-        workspace_id,
-    ) {
-        return WatchFlushOutcome::NotSent(Some(retry()));
-    }
-
     // A full scan owns a durable epoch even when overflow/error recovery has
     // only a root obligation and no retained path versions. The epoch lets a
     // concurrent edit force another pass instead of being cleared by this one.
@@ -1557,6 +1542,10 @@ async fn flush_project(
     if mode == PendingSubmissionMode::Full {
         flush_project_full(client, target, submitted_versions, reservation).await
     } else {
+        // Paths withheld by the reservation stay durable and the receipt
+        // reconciler makes them eligible when the older job settles.
+        let submitted_versions = reservation.path_versions.clone();
+        let changed = submitted_versions.keys().map(PathBuf::from).collect();
         flush_project_targeted(client, target, changed, submitted_versions, reservation).await
     }
 }
@@ -1616,6 +1605,14 @@ async fn flush_project_full(
     };
     match client.ingest_local(watch_ingest_params(target)).await {
         Ok(result) => {
+            if result
+                .get("reconciled_pending_scan")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                let _ = dirty_drain::cancel_pending_submission(&target.folder_path, &reservation);
+                return WatchFlushOutcome::NotSent(Some(retry()));
+            }
             let files = result
                 .get("files_indexed")
                 .and_then(|v| v.as_i64())
@@ -1634,6 +1631,13 @@ async fn flush_project_full(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let job_ids = ingest_result_job_ids(&result);
+            if !committed || !scan_complete {
+                // The client preserves the actual job paths. Keep the watch
+                // epoch dirty for a fresh scan without reserving unrelated paths.
+                let _ = dirty_drain::cancel_pending_submission(&target.folder_path, &reservation);
+                return WatchFlushOutcome::Sent(Some(retry()));
+            }
+
             let retry_required = finalize_reserved_watch_submission(
                 &target.folder_path,
                 &reservation,
@@ -1734,15 +1738,25 @@ async fn flush_project_targeted(
         .await
     {
         Ok(outcome) => {
-            let retry_required = finalize_reserved_watch_submission(
+            let mut remaining = retry();
+            if dirty_drain::finish_exact_ingest(
+                &target.folder_path,
                 &target.folder_path,
                 &reservation,
-                outcome.committed,
-                &outcome.job_ids,
-                true,
-            )
-            .unwrap_or(true);
-            let remaining = retry_required.then(retry);
+                &outcome,
+            ) {
+                remaining.paths.retain(|path| {
+                    ContextStreamClient::safe_project_relative_path(
+                        &target.folder_path,
+                        path,
+                        false,
+                    )
+                    .is_none_or(|relative| outcome.deferred_paths.contains(&relative))
+                });
+            } else {
+                let _ = dirty_drain::cancel_pending_submission(&target.folder_path, &reservation);
+            }
+            let remaining = (!remaining.paths.is_empty()).then_some(remaining);
             if outcome.submitted {
                 tracing::info!(
                     "watch: targeted ingest for {} ({} indexed, {} pending job(s))",
@@ -2037,22 +2051,12 @@ async fn reconcile_watch_targets(
             enqueue_watch_retry(&pending, &target, retry);
         }
 
-        // Dirty versions can outlive the in-memory debounce queue when the
-        // process crashes before submission, or when a newer edit lands while
-        // an older receipt is in flight. Once no receipt protects the scope,
-        // seed those durable paths back into the watcher. Crossing the targeted
-        // cap restores full-scan semantics after restart.
-        if !dirty_drain::has_pending_submission_for_scope(
-            &target.folder_path,
-            target.project_id,
-            workspace_id,
-        ) {
-            enqueue_watch_snapshot(
-                &pending,
-                &target,
-                dirty_drain::snapshot_watch_dirty(&target.folder_path),
-            );
-        }
+        // Restore durable work that the current receipts leave unprotected.
+        enqueue_watch_snapshot(
+            &pending,
+            &target,
+            dirty_drain::watch_retry_snapshot(&target.folder_path, target.project_id, workspace_id),
+        );
     }
 }
 

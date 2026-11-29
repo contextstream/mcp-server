@@ -1151,6 +1151,150 @@ fn format_entity_list(kind: &str, result: &Value) -> String {
 /// Routing summary advertised as the tool description (<= 1024 chars).
 const ENTITY_TOOL_DESCRIPTION: &str = "USE THIS TOOL for: 'create a handoff' / 'prepare a handoff' / 'hand this over' / 'continue with another agent' (kind=handoff, body={title, summary, scope, next_steps}; add to_user_id only when known and never invent it) · 'create a ticket' / 'file a bug' (kind=ticket; file in the project that owns the code: target_project) · 'add a note to a ticket' (update body.description_append, not with description) · 'log an incident' · 'track this release' · 'start an experiment' · 'create an OKR' (kind=goal/key_result) · 'plan a sprint' · 'design review' (reviewers: [{entity_type: team, handle}, {email}]) · 'log a risk' · 'save a backlog filter'.\n\nNot this tool: memory(action=create_task) (todo), memory(action=create_doc) (a runbook is a doc), session(action=capture) (events). A handoff always creates entity(kind=handoff); additionally call capsule for a portable bundle or share link. HANDOFF.md or prose: local text is NOT the canonical handoff.\n\nActions: list | get | create | update; per-kind fields: see `action`.";
 
+/// A kind's fixed-value fields: (field, the values it takes).
+type FixedFields = &'static [(&'static str, &'static [&'static str])];
+
+/// Each kind's status values, and an incident's severity, as the API's
+/// `EnumField` tables name them (ticket 872d0f37: an agent sent status
+/// "planned", a release's, for an experiment). Other fixed-value fields are
+/// left to the API, whose 400 names the values it takes. The API is another
+/// repository: `entity_fixed_values_tests` pins these with the handler each
+/// list comes from, so a change is made on purpose.
+const ENTITY_FIXED_VALUES: &[(&str, FixedFields)] = &[
+    (
+        "ticket",
+        &[(
+            "status",
+            &[
+                "open",
+                "in_progress",
+                "blocked",
+                "in_review",
+                "resolved",
+                "closed",
+                "cancelled",
+            ],
+        )],
+    ),
+    (
+        "handoff",
+        &[(
+            "status",
+            &["draft", "pending", "accepted", "completed", "cancelled"],
+        )],
+    ),
+    (
+        "incident",
+        &[
+            ("severity", &["sev1", "sev2", "sev3", "sev4"]),
+            (
+                "status",
+                &[
+                    "detected",
+                    "investigating",
+                    "mitigated",
+                    "resolved",
+                    "postmortem_pending",
+                    "closed",
+                ],
+            ),
+        ],
+    ),
+    (
+        "release",
+        &[(
+            "status",
+            &[
+                "planned",
+                "in_progress",
+                "released",
+                "rolled_back",
+                "cancelled",
+            ],
+        )],
+    ),
+    (
+        "experiment",
+        &[(
+            "status",
+            &[
+                "draft",
+                "running",
+                "paused",
+                "completed",
+                "shipped",
+                "discarded",
+            ],
+        )],
+    ),
+    (
+        "goal/key_result",
+        &[(
+            "status",
+            &[
+                "draft",
+                "active",
+                "on_track",
+                "at_risk",
+                "off_track",
+                "achieved",
+                "missed",
+                "cancelled",
+            ],
+        )],
+    ),
+    (
+        "sprint",
+        &[("status", &["planned", "active", "completed", "cancelled"])],
+    ),
+    (
+        "review",
+        &[(
+            "status",
+            &[
+                "requested",
+                "in_progress",
+                "changes_requested",
+                "approved",
+                "rejected",
+                "cancelled",
+            ],
+        )],
+    ),
+    (
+        "risk",
+        &[(
+            "status",
+            &[
+                "open",
+                "mitigating",
+                "accepted",
+                "transferred",
+                "avoided",
+                "closed",
+            ],
+        )],
+    ),
+];
+
+/// "Fixed values (others are refused): ticket status open|...; handoff status
+/// draft|...; ...": one line for the body parameter.
+fn entity_fixed_values_text() -> String {
+    let kinds = ENTITY_FIXED_VALUES
+        .iter()
+        .map(|(kind, fields)| {
+            let fields = fields
+                .iter()
+                .map(|(field, values)| format!("{field} {}", values.join("|")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{kind} {fields}")
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!("Fixed values (others are refused): {kinds}.")
+}
+
 /// Complete tool reference, advertised on the main parameter; see
 /// [`crate::schema::with_full_reference`].
 const ENTITY_TOOL_REFERENCE: &str = "Structured taxonomy entities — tickets, handoffs, incidents, \
@@ -1168,7 +1312,7 @@ const ENTITY_TOOL_REFERENCE: &str = "Structured taxonomy entities — tickets, h
                 reply names it) · \
                 'create a ticket' / 'file a bug' / 'track a feature' / 'log a chore' / \
                 'assign a ticket' / 'link a doc or plan to a ticket' \
-                (kind=ticket, body.kind=bug|feature|task|chore|epic; \
+                (kind=ticket, body.kind=bug|feature|task|chore|incident|epic; \
                 body.assignees=[{user_id?, email?, handle?, name?, entity_type=human|agent|team, role?}] (an agent is {entity_type: agent, handle, name}; a team is {entity_type: team, handle}; [] clears them); \
                 body.linked_items=[{kind=doc|diagram|plan|task|todo|handoff|runbook|capsule, id, \
                 title_snapshot?, status_snapshot?, updated_at?}]) · \
@@ -1184,7 +1328,7 @@ const ENTITY_TOOL_REFERENCE: &str = "Structured taxonomy entities — tickets, h
                 'start an experiment' / 'A/B test' (kind=experiment) · \
                 'create an OKR' / 'new goal this quarter' (kind=goal, then kind=key_result for KRs) · \
                 'plan a sprint' (kind=sprint) · 'request a review' / 'design review' \
-                (kind=review, body={title, summary, kind=pr|code|design|security|architecture|product, subject_ref}; \
+                (kind=review, body={title, summary, kind=pr|code|design|security|architecture|product|other, subject_ref}; \
                 body.reviewers=[{entity_type=human|agent|team, user_id?, email?, handle?, name?, role?}] are objects like ticket assignees, e.g. \
                 [{entity_type: team, handle: \"@example-org/platform\"}, {email: \"ada@example.com\"}]; \
                 a CODEOWNERS team is entity_type team, never human; [] clears them. A field a review does not have \
@@ -1683,7 +1827,7 @@ impl ToolHandler for EntityTool {
             )
             .string_enum(
                 "kind",
-                "Entity kind: ticket (bug/feature/task/chore/epic — see body.kind), \
+                "Entity kind: ticket (bug/feature/task/chore/incident/epic — see body.kind), \
                  handoff (canonical durable agent/session handoff; capsule is an optional \
                  additional portable artifact), \
                  incident (sev1-4, status timeline), release (versioned deploy), \
@@ -1725,7 +1869,7 @@ impl ToolHandler for EntityTool {
             )
             .object(
                 "body",
-                "JSON body for create / update. Free-form; see API schema per kind. \
+                &format!("{} {}", "JSON body for create / update. Free-form; see API schema per kind. \
                  For kind=handoff create: title, summary, scope, and next_steps preserve the \
                  handoff; to_user_id is optional and must be omitted rather than invented. \
                  A handoff also takes open_questions, artifacts and the lists verified_facts, \
@@ -1740,7 +1884,7 @@ impl ToolHandler for EntityTool {
                  For kind=incident: title, summary, severity (sev1-4), status, services_affected, \
                  and the times started_at, detected_at, mitigated_at, resolved_at, closed_at \
                  (RFC3339) on create and update; a lifecycle time left out follows the status \
-                 (status=resolved stamps resolved_at).",
+                 (status=resolved stamps resolved_at).", entity_fixed_values_text()),
                 false,
             )
             .object(
@@ -3679,3 +3823,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "entity_fixed_values_tests.rs"]
+mod entity_fixed_values_tests;

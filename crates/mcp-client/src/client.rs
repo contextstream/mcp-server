@@ -5077,8 +5077,8 @@ impl ContextStreamClient {
                 options.unwrap_or_default(),
             )
             .await?;
-        self.send_prepared_request(request, body, allow_auth_refresh_replay)
-            .await
+        // Keep the request/replay state out of enclosing tool-dispatch futures.
+        Box::pin(self.send_prepared_request(request, body, allow_auth_refresh_replay)).await
     }
 
     async fn prepare_request(

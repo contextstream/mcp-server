@@ -388,7 +388,18 @@ fn record_dirty_paths_in_ledger(
 /// process. The returned versions are immutable receipts for exactly these
 /// edits and must be used when clearing or attaching job IDs.
 pub(crate) fn record_dirty_paths(root: &str, paths: &[String]) -> BTreeMap<String, String> {
-    with_locked_dirty_ledger(|ledger| {
+    let Some(path) = dirty_ledger_path() else {
+        return BTreeMap::new();
+    };
+    record_dirty_paths_at_path(&path, root, paths)
+}
+
+fn record_dirty_paths_at_path(
+    path: &Path,
+    root: &str,
+    paths: &[String],
+) -> BTreeMap<String, String> {
+    with_locked_dirty_ledger_at_path(path, |ledger| {
         let versions = record_dirty_paths_in_ledger(ledger, root, paths, Utc::now());
         prune_all_empty_roots(ledger);
         // The root generation/full-scan obligation can change even when the
@@ -996,78 +1007,105 @@ pub(crate) fn reserve_pending_submission(
     checkout_guard: Option<&str>,
     scan_complete: bool,
 ) -> Option<PendingSubmissionReservation> {
-    if root.trim().is_empty() || (path_versions.is_empty() && mode != PendingSubmissionMode::Full) {
-        return None;
-    }
     with_locked_dirty_ledger(|ledger| {
-        let _ = ensure_watch_root_entry(ledger, root);
-        if pending_submissions_for_root(ledger, root)
-            .into_iter()
-            .any(|submission| {
-                submission.project_id == project_id
-                    && submission.workspace_id == workspace_id
-                    && if submission.reserved {
-                        mode == PendingSubmissionMode::Full
-                            || submission.mode == PendingSubmissionMode::Full
-                            || path_versions
-                                .keys()
-                                .any(|path| submission.path_versions.contains_key(path))
-                    } else {
-                        submission.mode == PendingSubmissionMode::Targeted
-                            && mode == PendingSubmissionMode::Targeted
-                            && path_versions
-                                .keys()
-                                .any(|path| submission.path_versions.contains_key(path))
-                    }
-            })
-        {
-            return (None, false);
-        }
-        let Some(entry) = ledger
-            .get_mut("workspaces")
-            .and_then(Value::as_object_mut)
-            .and_then(|workspaces| workspaces.get_mut(root))
-            .and_then(Value::as_object_mut)
-        else {
-            return (None, false);
-        };
-        if entry
-            .get("pending_submissions")
-            .and_then(Value::as_object)
-            .is_none()
-        {
-            entry.insert("pending_submissions".to_string(), serde_json::json!({}));
-        }
-        if mode == PendingSubmissionMode::Full {
-            entry.insert("force_full".to_string(), Value::Bool(true));
-        }
-        let Some(submissions) = entry
-            .get_mut("pending_submissions")
-            .and_then(Value::as_object_mut)
-        else {
-            return (None, false);
-        };
-        let key = Uuid::new_v4().to_string();
-        submissions.insert(
-            key.clone(),
-            serde_json::json!({
-                "project_id": project_id,
-                "workspace_id": workspace_id,
-                "job_ids": [],
-                "path_versions": path_versions,
-                "origin": origin,
-                "mode": mode.as_str(),
-                "root_version": root_version,
-                "checkout_guard": checkout_guard,
-                "scan_complete": scan_complete,
-                "jobs_completed": false,
-                "reserved": true,
-                "submitted_at": Utc::now().to_rfc3339(),
-            }),
-        );
-        (Some(PendingSubmissionReservation { key }), true)
+        reserve_pending_submission_in_ledger(
+            ledger,
+            root,
+            project_id,
+            workspace_id,
+            path_versions,
+            origin,
+            mode,
+            root_version,
+            checkout_guard,
+            scan_complete,
+        )
     })
     .flatten()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reserve_pending_submission_in_ledger(
+    ledger: &mut Value,
+    root: &str,
+    project_id: Uuid,
+    workspace_id: Uuid,
+    path_versions: &BTreeMap<String, String>,
+    origin: &str,
+    mode: PendingSubmissionMode,
+    root_version: Option<&str>,
+    checkout_guard: Option<&str>,
+    scan_complete: bool,
+) -> (Option<PendingSubmissionReservation>, bool) {
+    if root.trim().is_empty() || (path_versions.is_empty() && mode != PendingSubmissionMode::Full) {
+        return (None, false);
+    }
+    let _ = ensure_watch_root_entry(ledger, root);
+    if pending_submissions_for_root(ledger, root)
+        .into_iter()
+        .any(|submission| {
+            submission.project_id == project_id
+                && submission.workspace_id == workspace_id
+                && if submission.reserved {
+                    mode == PendingSubmissionMode::Full
+                        || submission.mode == PendingSubmissionMode::Full
+                        || path_versions
+                            .keys()
+                            .any(|path| submission.path_versions.contains_key(path))
+                } else {
+                    submission.mode == PendingSubmissionMode::Targeted
+                        && mode == PendingSubmissionMode::Targeted
+                        && path_versions
+                            .keys()
+                            .any(|path| submission.path_versions.contains_key(path))
+                }
+        })
+    {
+        return (None, false);
+    }
+    let Some(entry) = ledger
+        .get_mut("workspaces")
+        .and_then(Value::as_object_mut)
+        .and_then(|workspaces| workspaces.get_mut(root))
+        .and_then(Value::as_object_mut)
+    else {
+        return (None, false);
+    };
+    if entry
+        .get("pending_submissions")
+        .and_then(Value::as_object)
+        .is_none()
+    {
+        entry.insert("pending_submissions".to_string(), serde_json::json!({}));
+    }
+    if mode == PendingSubmissionMode::Full {
+        entry.insert("force_full".to_string(), Value::Bool(true));
+    }
+    let Some(submissions) = entry
+        .get_mut("pending_submissions")
+        .and_then(Value::as_object_mut)
+    else {
+        return (None, false);
+    };
+    let key = Uuid::new_v4().to_string();
+    submissions.insert(
+        key.clone(),
+        serde_json::json!({
+            "project_id": project_id,
+            "workspace_id": workspace_id,
+            "job_ids": [],
+            "path_versions": path_versions,
+            "origin": origin,
+            "mode": mode.as_str(),
+            "root_version": root_version,
+            "checkout_guard": checkout_guard,
+            "scan_complete": scan_complete,
+            "jobs_completed": false,
+            "reserved": true,
+            "submitted_at": Utc::now().to_rfc3339(),
+        }),
+    );
+    (Some(PendingSubmissionReservation { key }), true)
 }
 
 pub(crate) fn finalize_pending_submission(
@@ -1432,18 +1470,37 @@ fn apply_pending_resolution(
     (applied, applied && retry_required)
 }
 
-pub(crate) fn has_pending_submission_for_scope(
+pub(crate) fn watch_retry_snapshot(
     root: &str,
     project_id: Uuid,
     workspace_id: Uuid,
-) -> bool {
-    read_dirty_ledger().is_some_and(|ledger| {
-        pending_submissions_for_root(&ledger, root)
-            .into_iter()
-            .any(|submission| {
-                submission.project_id == project_id && submission.workspace_id == workspace_id
-            })
+) -> WatchDirtySnapshot {
+    with_locked_dirty_ledger(|ledger| {
+        let changed = ensure_watch_root_generation(ledger, root);
+        (
+            watch_retry_snapshot_in_ledger(ledger, root, project_id, workspace_id),
+            changed,
+        )
     })
+    .unwrap_or_default()
+}
+
+fn watch_retry_snapshot_in_ledger(
+    ledger: &Value,
+    root: &str,
+    project_id: Uuid,
+    workspace_id: Uuid,
+) -> WatchDirtySnapshot {
+    if pending_submissions_for_root(ledger, root)
+        .iter()
+        .any(|submission| {
+            submission.project_id == project_id && submission.workspace_id == workspace_id
+        })
+    {
+        WatchDirtySnapshot::default()
+    } else {
+        watch_dirty_snapshot_for_root(ledger, root)
+    }
 }
 
 fn ingest_job_terminal_state(progress: &Value) -> JobTerminalState {
@@ -2938,6 +2995,105 @@ mod tests {
         assert!(batch
             .completed
             .contains(&invalid.to_string_lossy().into_owned()));
+    }
+
+    #[tokio::test]
+    async fn review3_recording_keeps_an_edit_across_ledger_contention() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("dirty-files.json");
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.path().join("dirty-files.lock"))
+            .unwrap();
+        fs2::FileExt::lock_exclusive(&lock).unwrap();
+        let path = ledger.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let recording = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            record_dirty_paths_at_path(&path, "/checkout", &["/checkout/edit.rs".into()])
+        });
+        ready.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        fs2::FileExt::unlock(&lock).unwrap();
+        let recorded = recording.await.unwrap();
+        assert!(recorded.contains_key("/checkout/edit.rs"));
+        let saved = with_locked_dirty_ledger_at_path(&ledger, |data| {
+            (
+                watch_dirty_snapshot_for_root(data, "/checkout").path_versions,
+                false,
+            )
+        })
+        .unwrap();
+        assert_eq!(recorded, saved);
+    }
+
+    fn review3_stalled_watch_fixture() -> (Value, Uuid, Uuid, BTreeMap<String, String>) {
+        let mut ledger = json!({"workspaces":{}});
+        let (project, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+        let root = "/checkout";
+        let paths = ["/checkout/a.rs".to_owned(), "/checkout/b.rs".to_owned()];
+        let versions = record_dirty_paths_in_ledger(&mut ledger, root, &paths, Utc::now());
+        assert!(add_pending_submission_with_versions(
+            &mut ledger,
+            root,
+            project,
+            workspace,
+            &[Uuid::new_v4()],
+            &BTreeMap::from([(paths[0].clone(), versions[&paths[0]].clone())]),
+            "watch",
+            PendingSubmissionMode::Targeted,
+            None,
+            None,
+            true,
+            false,
+        ));
+        // The pending job has the old a.rs version while both files are dirty.
+        let edits = record_dirty_paths_in_ledger(&mut ledger, root, &paths, Utc::now());
+        (ledger, project, workspace, edits)
+    }
+
+    #[test]
+    fn review3_stalled_watch_job_reserves_the_unprotected_subset() {
+        let (mut ledger, project, workspace, versions) = review3_stalled_watch_fixture();
+        let (reservation, persisted) = reserve_pending_submission_in_ledger(
+            &mut ledger,
+            "/checkout",
+            project,
+            workspace,
+            &versions,
+            "watch",
+            PendingSubmissionMode::Targeted,
+            None,
+            None,
+            true,
+        );
+        assert!(persisted);
+        let key = reservation.unwrap().key;
+        let reservations = pending_submissions_for_root(&ledger, "/checkout");
+        let sent = reservations.iter().find(|item| item.key == key).unwrap();
+        assert_eq!(
+            sent.path_versions,
+            BTreeMap::from([(
+                "/checkout/b.rs".to_owned(),
+                versions["/checkout/b.rs"].clone()
+            ),])
+        );
+    }
+
+    #[test]
+    fn review3_watch_restart_restores_disjoint_durable_edits() {
+        let (ledger, project, workspace, versions) = review3_stalled_watch_fixture();
+        let restart = watch_retry_snapshot_in_ledger(&ledger, "/checkout", project, workspace);
+        assert_eq!(
+            restart.path_versions,
+            BTreeMap::from([(
+                "/checkout/b.rs".to_owned(),
+                versions["/checkout/b.rs"].clone()
+            ),])
+        );
     }
 
     #[test]

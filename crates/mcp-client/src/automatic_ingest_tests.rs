@@ -21,6 +21,7 @@ struct FakeIndex {
     pause_upload: Option<(usize, Arc<UploadPause>)>,
     reject_upload_number: Option<usize>,
     job_completed: bool,
+    snapshot_job: Option<Uuid>,
     reject_deletion: bool,
     lose_ack: bool,
     // Reconciliation restores this path and drops the branch-only path.
@@ -91,6 +92,12 @@ impl FakeServer {
                         for path in payload["deleted_paths"].as_array().into_iter().flatten() {
                             state.files.remove(path.as_str().unwrap());
                         }
+                        let snapshot_job = if let Some(paths) = payload["authoritative_snapshot"]["paths"].as_array() {
+                            state.files.retain(|path, _| paths.iter().any(|retained| retained.as_str() == Some(path)));
+                            state.snapshot_job.take()
+                        } else {
+                            None
+                        };
                         state.uploads.push(payload);
                         state.generation += 1;
                         if state.reconcile {
@@ -98,7 +105,7 @@ impl FakeServer {
                             state.files.remove("branch_only.rs");
                             state.generation += 1;
                         }
-                        if let Some(job) = state.next_job.take() {
+                        if let Some(job) = snapshot_job.or_else(|| state.next_job.take()) {
                             http_status = "202 Accepted";
                             json!({"committed": false, "job_id": job})
                         } else {
@@ -1056,4 +1063,184 @@ async fn review2_backward_clock_step_keeps_a_bounded_deletion_streak() {
         );
     })
     .await;
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn review3_capped_force_cannot_publish_an_authoritative_snapshot() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let f = ReviewFixture::new();
+    std::fs::write(f.root.join("extra.rs"), "fn extra() {}").unwrap();
+    let server = f.server(FakeIndex::default()).await;
+    for _ in 0..3 {
+        let mut params = f.params(None);
+        params.force = Some(true);
+        params.max_files = Some(1);
+        server.client.ingest_local(params).await.unwrap();
+    }
+    assert!(server.uploads().iter().all(|upload| upload["authoritative_snapshot"].is_null()));
+}
+
+fn damage_review_journal(f: &ReviewFixture) -> (std::path::PathBuf, Vec<u8>) {
+    let scope = bound_manifest_scope(&f.root, f.project, f.workspace);
+    crate::client::automatic_ingest::begin_post(&scope, ["lib.rs".to_owned()].iter()).unwrap();
+    let journal = ContextStreamClient::hash_manifest_path(&scope).unwrap().with_extension("ingest-state.json");
+    let clean = std::fs::read(&journal).unwrap();
+    for path in [&journal, &journal.with_extension("backup.json")] {
+        std::fs::write(path, b"{").unwrap();
+    }
+    (journal, clean)
+}
+
+async fn review3_repaired_absence(recreate: bool, queued: bool) {
+    let f = ReviewFixture::new();
+    let source = f.root.join("lib.rs");
+    let original = std::fs::read_to_string(&source).unwrap();
+    std::fs::remove_file(&source).unwrap();
+    std::fs::write(f.root.join("kept.rs"), "fn kept() {}").unwrap();
+    let (journal, clean) = damage_review_journal(&f);
+    let server = f.server(FakeIndex {
+        files: BTreeMap::from([("lib.rs".into(), original.clone())]),
+        snapshot_job: queued.then(Uuid::new_v4),
+        ..FakeIndex::default()
+    }).await;
+    let mut params = f.params(None);
+    params.force = Some(true);
+    match server.client.ingest_local(params.clone()).await {
+        Ok(_) if queued => {
+            server.index.lock().unwrap().job_completed = true;
+            server.client.ingest_local(params.clone()).await.unwrap();
+        }
+        Ok(_) => {}
+        Err(error) => {
+            // A checkout can safely resume after its matching journal is restored.
+            assert!(error.to_string().contains("restore"), "{error}");
+            assert!(server.uploads().is_empty());
+            assert_eq!(std::fs::read(&journal).unwrap(), b"{");
+            assert_eq!(std::fs::read(journal.with_extension("backup.json")).unwrap(), b"{");
+            std::fs::write(&journal, clean).unwrap();
+            server.client.ingest_local(params).await.unwrap();
+        }
+    }
+    assert!(!server.index.lock().unwrap().files.contains_key("lib.rs"));
+    let count = server.uploads().len();
+    if recreate {
+        std::fs::write(&source, &original).unwrap();
+        server.hook(&f.root, f.project, f.workspace, vec![f.file("lib.rs")], vec![]).await;
+        assert_eq!(server.index.lock().unwrap().files.get("lib.rs"), Some(&original));
+        assert_eq!(server.uploads().len(), count + 1);
+    } else {
+        server.hook(&f.root, f.project, f.workspace, vec![], vec!["lib.rs".into()]).await;
+        assert_eq!(server.uploads().len(), count);
+    }
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn review3_same_bytes_recreation_after_sync_snapshot() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    review3_repaired_absence(true, false).await;
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn review3_same_bytes_recreation_after_queued_snapshot() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    review3_repaired_absence(true, true).await;
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn review3_pruned_path_is_not_sent_as_a_second_tombstone() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    review3_repaired_absence(false, false).await;
+    review3_repaired_absence(false, true).await;
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn review3_damaged_state_in_an_empty_checkout_gives_a_recovery_action() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let f = ReviewFixture::new();
+    let (journal, _) = damage_review_journal(&f);
+    std::fs::remove_file(f.root.join("lib.rs")).unwrap();
+    let server = f.server(FakeIndex::default()).await;
+    let mut params = f.params(None);
+    params.force = Some(true);
+    let error = server.client.ingest_local(params).await.unwrap_err().to_string();
+    assert!(error.contains("restore") && error.contains("support"), "{error}");
+    assert!(server.uploads().is_empty());
+    assert_eq!(std::fs::read(journal).unwrap(), b"{");
+}
+
+fn pause_review3_journal(
+    scope: &HashManifestScope,
+    checkpoint: crate::client::automatic_ingest::JournalCheckpoint,
+) -> (tokio::sync::oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (arrived, reached) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    crate::client::automatic_ingest::pause_journal_at(scope, checkpoint, move || {
+        arrived.send(()).unwrap();
+        resume.recv_timeout(Duration::from_secs(10)).unwrap();
+    });
+    (reached, release)
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn review3_cancelled_refusal_keeps_its_lease_until_cleanup_finishes() {
+    use crate::client::automatic_ingest::JournalCheckpoint;
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let f = ReviewFixture::new();
+    let scope = bound_manifest_scope(&f.root, f.project, f.workspace);
+    let (reached, release) = pause_review3_journal(&scope, JournalCheckpoint::Refusal);
+    let server = f.server(FakeIndex { reject_deletion: true, ..FakeIndex::default() }).await;
+    std::fs::remove_file(f.root.join("lib.rs")).unwrap();
+    let (project, workspace) = (f.project, f.workspace);
+    let root = f.root.to_str().unwrap().to_owned();
+    let client = server.client.clone();
+    let sending = tokio::spawn(async move {
+        client.ingest_files_from_hook(project, workspace, vec![], vec!["lib.rs".into()], false,
+            None, Some(&root), false, true).await
+    });
+    tokio::time::timeout(Duration::from_secs(10), reached).await.unwrap().unwrap();
+    sending.abort();
+    assert!(sending.await.unwrap_err().is_cancelled());
+    let rival = ProjectIngestLease::acquire(project);
+    release.send(()).unwrap();
+    assert!(rival.is_err_and(|error| is_ingest_in_progress_error(&error)));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while ProjectIngestLease::acquire(project).is_err() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn review3_recreation_after_journaling_withdraws_the_unsent_tombstone() {
+    use crate::client::automatic_ingest::{read, JournalCheckpoint};
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let f = ReviewFixture::new();
+    let scope = bound_manifest_scope(&f.root, f.project, f.workspace);
+    std::fs::remove_file(f.root.join("lib.rs")).unwrap();
+    let (reached, release) = pause_review3_journal(&scope, JournalCheckpoint::Written);
+    let server = f.server(FakeIndex::default()).await;
+    let (project, workspace) = (f.project, f.workspace);
+    let root = f.root.to_str().unwrap().to_owned();
+    let client = server.client.clone();
+    let sending = tokio::spawn(async move {
+        client.ingest_files_from_hook(project, workspace, vec![], vec!["lib.rs".into()], true,
+            Some("watch"), Some(&root), false, true).await
+    });
+    tokio::time::timeout(Duration::from_secs(10), reached).await.unwrap().unwrap();
+    assert!(read(&scope).unwrap().deletion_held("lib.rs"));
+    std::fs::write(f.root.join("lib.rs"), "fn recreated() {}").unwrap();
+    release.send(()).unwrap();
+    let outcome = sending.await.unwrap().unwrap();
+    assert!(server.uploads().is_empty());
+    assert_eq!(outcome.deferred_paths, ["lib.rs"]);
+    let state = read(&scope).unwrap();
+    assert!(!state.deletion_held("lib.rs"));
+    assert!(!state.uncertain.contains("lib.rs"));
 }

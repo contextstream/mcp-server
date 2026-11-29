@@ -2056,17 +2056,11 @@ async fn reconcile_watch_targets(
         // an older receipt is in flight. Once no receipt protects the scope,
         // seed those durable paths back into the watcher. Crossing the targeted
         // cap restores full-scan semantics after restart.
-        if !dirty_drain::has_pending_submission_for_scope(
-            &target.folder_path,
-            target.project_id,
-            workspace_id,
-        ) {
-            enqueue_watch_snapshot(
-                &pending,
-                &target,
-                dirty_drain::snapshot_watch_dirty(&target.folder_path),
-            );
-        }
+        enqueue_watch_snapshot(
+            &pending,
+            &target,
+            dirty_drain::watch_retry_snapshot(&target.folder_path, target.project_id, workspace_id),
+        );
     }
 }
 

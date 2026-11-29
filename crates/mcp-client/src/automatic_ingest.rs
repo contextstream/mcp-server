@@ -356,12 +356,51 @@ pub(super) fn begin_post<'a>(
     begin_mutation(scope, paths, &[])
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum JournalCheckpoint {
+    Written,
+    Refusal,
+}
+
+#[cfg(test)]
+fn journal_checkpoints(
+) -> &'static std::sync::Mutex<HashMap<(uuid::Uuid, JournalCheckpoint), Box<dyn FnOnce() + Send>>> {
+    type Checkpoints =
+        std::sync::Mutex<HashMap<(uuid::Uuid, JournalCheckpoint), Box<dyn FnOnce() + Send>>>;
+    static CHECKPOINTS: std::sync::OnceLock<Checkpoints> = std::sync::OnceLock::new();
+    CHECKPOINTS.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+pub(super) fn pause_journal_at(
+    scope: &HashManifestScope,
+    checkpoint: JournalCheckpoint,
+    pause: impl FnOnce() + Send + 'static,
+) {
+    journal_checkpoints()
+        .lock()
+        .unwrap()
+        .insert((scope.project_id, checkpoint), Box::new(pause));
+}
+
+#[cfg(test)]
+fn journal_checkpoint(scope: &HashManifestScope, checkpoint: JournalCheckpoint) {
+    let pause = journal_checkpoints()
+        .lock()
+        .unwrap()
+        .remove(&(scope.project_id, checkpoint));
+    if let Some(pause) = pause {
+        pause();
+    }
+}
+
 pub(super) fn begin_mutation<'a>(
     scope: &HashManifestScope,
     files: impl Iterator<Item = &'a String>,
     deletions: &'a [String],
 ) -> Result<Vec<String>> {
-    access(scope, |state| {
+    let mutation = access(scope, |state| {
         let added: Vec<_> = files
             .chain(deletions)
             .filter(|path| state.uncertain.insert((*path).clone()))
@@ -380,10 +419,15 @@ pub(super) fn begin_mutation<'a>(
         }
         let changed = !added.is_empty() || !deletions.is_empty();
         (added, changed)
-    })
+    })?;
+    #[cfg(test)]
+    journal_checkpoint(scope, JournalCheckpoint::Written);
+    Ok(mutation)
 }
 
 pub(super) fn reject_post(scope: &HashManifestScope, newly_uncertain: &[String]) -> Result<()> {
+    #[cfg(test)]
+    journal_checkpoint(scope, JournalCheckpoint::Refusal);
     access(scope, |state| {
         let mut changed = false;
         for path in newly_uncertain {

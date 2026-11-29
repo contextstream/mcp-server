@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.121
+
+- Automatic index uploads from `watch`, the keep-warm daemon and the dirty-file drain no longer re-send files whose content has not changed: the three share one checkout-scoped record of content hashes and accepted uploads, so a touched but unchanged file, or a file one of them already sent, is not uploaded again.
+- A deletion is declared once. A temporary file that appears and disappears before an upload is no longer reported as deleted, and a path that comes back after a committed deletion uploads again.
+- Automatic uploads are paced: at most 20 files per batch, at least three seconds apart for each project.
+
 ## 1.0.120
 
 - A running `contextstream-mcp watch` now stops within about 5 to 10 seconds once its `~/.contextstream` folder is gone or was re-created, or once its own binary has stayed missing from its path. Before, the watcher's ledger and heartbeat writes re-created the folder, so a watcher whose home was deleted kept running. `CONTEXTSTREAM_WATCH_ENABLED=false` (also `0`, `off` or `no`) now turns the watcher off, alongside `CONTEXTSTREAM_WATCH=0`.

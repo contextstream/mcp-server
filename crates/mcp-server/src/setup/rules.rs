@@ -4582,6 +4582,9 @@ mod tests {
             "\"reviewers\": [",
             "{\"entity_type\": \"team\", \"handle\": \"@example-org/platform\"}",
             "{\"email\": \"ada@example.com\"}",
+            // Every review kind the API takes (its review KIND table), as the
+            // entity tool's reference names them (ticket 574e8c81).
+            "\"kind\": \"pr|code|design|security|architecture|product|other\"",
         ] {
             assert!(line.contains(said), "{said}: {line}");
         }

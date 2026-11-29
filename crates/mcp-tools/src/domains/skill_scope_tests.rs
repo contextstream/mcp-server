@@ -642,3 +642,51 @@ fn an_import_conflict_without_a_name_or_reason_is_still_named() {
         "{text}"
     );
 }
+
+/// A list in a project shows that project's skills and the skills of no
+/// project, never another project's (ticket 408d8976): the merged list of
+/// "account-level" skills was listed with no project, which the API reads as
+/// the whole workspace.
+#[tokio::test]
+async fn a_list_in_a_project_never_shows_another_projects_skills() {
+    let store = vec![
+        skill(OTHER_SKILL, "deploy-notes", Some(OTHER)),
+        skill(HERE_SKILL, "deploy-notes", Some(HERE)),
+        skill(LOOSE_SKILL, "release-notes", None),
+    ];
+    for api in [Api::Old, Api::Scoped] {
+        for input in [
+            json!({"action": "list", "project_id": HERE}),
+            json!({"action": "list", "project_id": HERE, "query": "notes"}),
+        ] {
+            let (base_url, _recorded) = spawn_api(api, store.clone()).await;
+            let tool = tool_in(base_url, Some(HERE)).await;
+            let text = outcome(tool.execute(input.clone()).await);
+            assert!(
+                text.contains(HERE_SKILL) && text.contains(LOOSE_SKILL),
+                "{api:?} {input}: this project's and the projectless skills are listed\n{text}"
+            );
+            assert!(
+                !text.contains(OTHER_SKILL),
+                "{api:?} {input}: another project's skill is listed\n{text}"
+            );
+        }
+    }
+}
+
+/// A list with no project is the workspace's: every skill the caller may see,
+/// as before.
+#[tokio::test]
+async fn a_list_with_no_project_is_still_the_whole_workspace() {
+    let store = vec![
+        skill(OTHER_SKILL, "deploy-notes", Some(OTHER)),
+        skill(HERE_SKILL, "deploy-notes", Some(HERE)),
+        skill(LOOSE_SKILL, "release-notes", None),
+    ];
+    let (base_url, _recorded) = spawn_api(Api::Scoped, store).await;
+    let tool = tool_in(base_url, Some(HERE)).await;
+    let text = outcome(tool.execute(json!({"action": "list"})).await);
+    for id in [OTHER_SKILL, HERE_SKILL, LOOSE_SKILL] {
+        assert!(text.contains(id), "{id}\n{text}");
+    }
+}

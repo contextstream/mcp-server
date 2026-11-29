@@ -27,12 +27,20 @@ impl Retry {
     }
 
     fn held(&self, now: u64) -> bool {
-        self.deadline_ms > now && self.deadline_ms - now <= MAX_RETRY_SECS * 1000
+        self.deadline_ms > now
     }
 
     fn recent(&self, now: u64) -> bool {
-        self.deadline_ms <= now.saturating_add(MAX_RETRY_SECS * 1000)
-            && now.saturating_sub(self.deadline_ms) < RETRY_HISTORY_MS
+        now.saturating_sub(self.deadline_ms) < RETRY_HISTORY_MS
+    }
+
+    fn rebase(&mut self, now: u64) -> bool {
+        let delay = self.delay_secs.clamp(FIRST_RETRY_SECS, MAX_RETRY_SECS);
+        let deadline = self.deadline_ms.min(now.saturating_add(delay * 1000));
+        let changed = delay != self.delay_secs || deadline != self.deadline_ms;
+        self.deadline_ms = deadline;
+        self.delay_secs = delay;
+        changed
     }
 }
 
@@ -43,6 +51,10 @@ pub(super) struct CheckoutIngestState {
     /// Journaled before a POST and removed only after a definitive result.
     /// There is no expiry: elapsed time alone cannot resolve an ambiguous write.
     pub(super) uncertain: HashSet<String>,
+    #[serde(default)]
+    pub(super) reconciliation_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reconciliation_job: Option<uuid::Uuid>,
 }
 
 impl CheckoutIngestState {
@@ -71,10 +83,17 @@ fn now_ms() -> u64 {
     if let Ok((_, millis)) = TEST_CLOCK.try_with(std::cell::Cell::get) {
         return millis;
     }
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    // Keep elapsed time monotonic within each sender. Across restarts, the
+    // on-disk deadline is bounded by its recorded retry delay.
+    static CLOCK: std::sync::OnceLock<(std::time::Instant, u64)> = std::sync::OnceLock::new();
+    let (started, epoch_ms) = CLOCK.get_or_init(|| {
+        let epoch_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        (std::time::Instant::now(), epoch_ms)
+    });
+    epoch_ms.saturating_add(started.elapsed().as_millis() as u64)
 }
 
 pub(super) async fn sleep(duration: Duration) {
@@ -101,35 +120,137 @@ pub(super) fn advance_test_clock(elapsed: Duration) {
     });
 }
 
+pub(super) async fn blocking<T: Send + 'static>(
+    operation: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    #[cfg(test)]
+    let clock = TEST_CLOCK.try_with(std::cell::Cell::get).ok();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        if let Some(clock) = clock {
+            return TEST_CLOCK.sync_scope(std::cell::Cell::new(clock), operation);
+        }
+        operation()
+    })
+    .await
+    .map_err(|error| Error::Validation(format!("Local ingest state task failed: {error}")))?
+}
+
+fn state_error(message: &str) -> Error {
+    Error::Validation(format!(
+        "Local ingest journal unavailable: {message}. Check that the ContextStream state directory is writable and supports shared file locks. If the journal is corrupt, run an explicit checkout index with force enabled to reconcile it."
+    ))
+}
+
+fn read_journal(path: &std::path::Path) -> std::io::Result<CheckoutIngestState> {
+    let bytes = std::fs::read(path)?;
+    serde_json::from_slice(&bytes).map_err(std::io::Error::other)
+}
+
+fn save_journal(path: &std::path::Path, state: &CheckoutIngestState) -> Result<()> {
+    let bytes = serde_json::to_vec(state).map_err(|error| state_error(&error.to_string()))?;
+    // The replica must cover every mutation we could have sent. Write it
+    // before the primary and only proceed once both copies reach disk.
+    ContextStreamClient::write_local_state_atomic(&path.with_extension("backup.json"), &bytes)
+        .and_then(|()| ContextStreamClient::write_local_state_atomic(path, &bytes))
+        .map_err(|error| state_error(&error.to_string()))
+}
+
 /// Use the lock for the checkout's hash manifest, even though the journal has
 /// its own file. A restart can recover the journal without rewriting hashes.
 fn access<T>(
     scope: &HashManifestScope,
     update: impl FnOnce(&mut CheckoutIngestState) -> (T, bool),
 ) -> Result<T> {
-    let unavailable = || Error::Validation("Could not lock local ingest state".into());
-    let manifest = ContextStreamClient::hash_manifest_path(scope).ok_or_else(unavailable)?;
+    let manifest = ContextStreamClient::hash_manifest_path(scope)
+        .ok_or_else(|| state_error("no state path"))?;
     let journal = manifest.with_extension("ingest-state.json");
     ContextStreamClient::with_local_state_lock(&manifest, || {
-        let invalid = |error: &dyn std::fmt::Display| {
-            Error::Validation(format!("Could not update local ingest state: {error}"))
+        let backup = journal.with_extension("backup.json");
+        let (mut state, recovered) = match read_journal(&journal) {
+            Ok(state) => (state, false),
+            Err(error) => match read_journal(&backup) {
+                Ok(state) => (state, true),
+                Err(other)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && other.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    (CheckoutIngestState::default(), false)
+                }
+                Err(_) => return Err(state_error(&error.to_string())),
+            },
         };
-        let mut state = match std::fs::read(&journal) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| invalid(&error))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                CheckoutIngestState::default()
-            }
-            Err(error) => return Err(invalid(&error)),
-        };
+        let mut rebased = false;
+        let now = now_ms();
+        for retry in state
+            .deletions
+            .values_mut()
+            .chain(state.divergence.values_mut().map(|(_, retry)| retry))
+        {
+            rebased |= retry.rebase(now);
+        }
+        // Read-only closures may move the loaded state to their result.
+        if recovered || rebased {
+            save_journal(&journal, &state)?;
+        }
         let (value, changed) = update(&mut state);
         if changed {
-            let bytes = serde_json::to_vec(&state).map_err(|error| invalid(&error))?;
-            ContextStreamClient::write_local_state_atomic(&journal, &bytes)
-                .map_err(|error| invalid(&error))?;
+            save_journal(&journal, &state)?;
         }
         Ok(value)
     })
-    .ok_or_else(unavailable)?
+    .ok_or_else(|| state_error("could not acquire the checkout state lock"))?
+}
+
+pub(super) fn require_reconciliation(scope: &HashManifestScope) -> Result<CheckoutIngestState> {
+    let manifest = ContextStreamClient::hash_manifest_path(scope)
+        .ok_or_else(|| state_error("no state path"))?;
+    let journal = manifest.with_extension("ingest-state.json");
+    ContextStreamClient::with_local_state_lock(&manifest, || {
+        let mut state = match read_journal(&journal)
+            .or_else(|_| read_journal(&journal.with_extension("backup.json")))
+        {
+            Ok(state) => state,
+            Err(_) => {
+                // Retain both unreadable copies for manual recovery. The
+                // snapshot must cover unknown paths before dedup resumes.
+                for path in [&journal, &journal.with_extension("backup.json")] {
+                    match std::fs::read(path) {
+                        Ok(bytes) => ContextStreamClient::write_local_state_atomic(
+                            &path.with_extension(format!("unreadable-{}", uuid::Uuid::new_v4())),
+                            &bytes,
+                        )
+                        .map_err(|error| state_error(&error.to_string()))?,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(state_error(&error.to_string())),
+                    }
+                }
+                CheckoutIngestState::default()
+            }
+        };
+        state.reconciliation_required = true;
+        save_journal(&journal, &state)?;
+        Ok(state)
+    })
+    .ok_or_else(|| state_error("could not acquire the checkout state lock"))?
+}
+
+pub(super) fn record_reconciliation_job(
+    scope: &HashManifestScope,
+    job: Option<uuid::Uuid>,
+) -> Result<()> {
+    access(scope, |state| {
+        state.reconciliation_job = job;
+        ((), true)
+    })
+}
+
+pub(super) fn finish_reconciliation(scope: &HashManifestScope) -> Result<()> {
+    access(scope, |state| {
+        state.reconciliation_required = false;
+        state.reconciliation_job = None;
+        ((), true)
+    })
 }
 
 pub(super) fn read(scope: &HashManifestScope) -> Result<CheckoutIngestState> {
@@ -190,7 +311,7 @@ pub(super) fn record_probe(
     })
 }
 
-pub(super) fn claim_deletions(
+pub(super) fn filter_deletions(
     scope: &HashManifestScope,
     deletes: &mut Vec<String>,
     present_paths: impl IntoIterator<Item = impl AsRef<str>>,
@@ -202,7 +323,7 @@ pub(super) fn claim_deletions(
         for path in present_paths {
             state.deletions.remove(path.as_ref());
         }
-        let mut changed = before != state.deletions.len();
+        let changed = before != state.deletions.len();
         let mut deferred = Vec::new();
         deletes.retain(|path| {
             let previous = state.deletions.get(path);
@@ -210,26 +331,54 @@ pub(super) fn claim_deletions(
                 deferred.push(path.clone());
                 return false;
             }
-            state
-                .deletions
-                .insert(path.clone(), Retry::next(previous, now));
-            changed = true;
             true
         });
         (deferred, changed)
     })
 }
 
+#[cfg(test)]
+pub(super) fn claim_deletions(
+    scope: &HashManifestScope,
+    deletes: &mut Vec<String>,
+    present_paths: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Result<Vec<String>> {
+    let deferred = filter_deletions(scope, deletes, present_paths)?;
+    begin_mutation(scope, std::iter::empty(), deletes)?;
+    Ok(deferred)
+}
+
+#[cfg(test)]
 pub(super) fn begin_post<'a>(
     scope: &HashManifestScope,
     paths: impl Iterator<Item = &'a String>,
 ) -> Result<Vec<String>> {
+    begin_mutation(scope, paths, &[])
+}
+
+pub(super) fn begin_mutation<'a>(
+    scope: &HashManifestScope,
+    files: impl Iterator<Item = &'a String>,
+    deletions: &'a [String],
+) -> Result<Vec<String>> {
     access(scope, |state| {
-        let added: Vec<_> = paths
+        let added: Vec<_> = files
+            .chain(deletions)
             .filter(|path| state.uncertain.insert((*path).clone()))
             .cloned()
             .collect();
-        let changed = !added.is_empty();
+        let now = now_ms();
+        for path in deletions {
+            let previous = state.deletions.get(path);
+            // A physical retry caused by an adaptive payload split belongs to
+            // the same attempt window and should not grow the delay again.
+            if previous.is_none_or(|retry| !retry.held(now)) {
+                state
+                    .deletions
+                    .insert(path.clone(), Retry::next(previous, now));
+            }
+        }
+        let changed = !added.is_empty() || !deletions.is_empty();
         (added, changed)
     })
 }

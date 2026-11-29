@@ -1472,13 +1472,6 @@ async fn index_written_file(cwd: &str, absolute_path: &str) -> bool {
                     return false;
                 }
             };
-            if super::dirty_drain::has_pending_submission_for_scope(
-                &ledger_root,
-                config.project_id,
-                config.workspace_id,
-            ) {
-                return false;
-            }
             let Some(reservation) = super::dirty_drain::reserve_pending_submission(
                 &ledger_root,
                 config.project_id,

@@ -1480,17 +1480,6 @@ async fn flush_project(
         mode,
     };
 
-    // Never enqueue a second generation while an older watcher/hook receipt is
-    // still unresolved for this project. New path versions remain durable and
-    // are retried after the prior generation reaches a terminal state.
-    if dirty_drain::has_pending_submission_for_scope(
-        &target.folder_path,
-        target.project_id,
-        workspace_id,
-    ) {
-        return WatchFlushOutcome::NotSent(Some(retry()));
-    }
-
     // A full scan owns a durable epoch even when overflow/error recovery has
     // only a root obligation and no retained path versions. The epoch lets a
     // concurrent edit force another pass instead of being cleared by this one.
@@ -1642,6 +1631,13 @@ async fn flush_project_full(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let job_ids = ingest_result_job_ids(&result);
+            if !committed || !scan_complete {
+                // The client preserves the actual job paths. Keep the watch
+                // epoch dirty for a fresh scan without reserving unrelated paths.
+                let _ = dirty_drain::cancel_pending_submission(&target.folder_path, &reservation);
+                return WatchFlushOutcome::Sent(Some(retry()));
+            }
+
             let retry_required = finalize_reserved_watch_submission(
                 &target.folder_path,
                 &reservation,

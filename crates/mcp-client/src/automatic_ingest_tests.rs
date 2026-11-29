@@ -739,18 +739,21 @@ async fn review2_empty_exact_cannot_clear_a_version_while_bulk_holds_the_lease()
         let mut scanned = Some(scanned);
         let (release, resume) = mpsc::channel();
         let bulk = tokio::spawn(async move {
-            client.ingest_local_with_progress(params, move |event| {
-                if matches!(event, IngestProgressEvent::ScanComplete { .. }) {
-                    if let Some(scanned) = scanned.take() {
-                        scanned.send(()).unwrap();
-                        resume.recv_timeout(Duration::from_secs(10)).unwrap();
+            client
+                .ingest_local_with_progress(params, move |event| {
+                    if matches!(event, IngestProgressEvent::ScanComplete { .. }) {
+                        if let Some(scanned) = scanned.take() {
+                            scanned.send(()).unwrap();
+                            resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                        }
                     }
-                }
-            }).await
+                })
+                .await
         });
         reached.await.unwrap();
         let root = f.root.to_str().unwrap();
-        let filter = ContextStreamClient::checkout_ingest_filter(root, f.project, f.workspace).unwrap();
+        let filter =
+            ContextStreamClient::checkout_ingest_filter(root, f.project, f.workspace).unwrap();
         if let Some(original) = original {
             std::fs::write(&path, original).unwrap();
             assert!(filter.file_is_acknowledged(&f.file(name)));
@@ -758,12 +761,41 @@ async fn review2_empty_exact_cannot_clear_a_version_while_bulk_holds_the_lease()
             std::fs::remove_file(&path).unwrap();
             assert!(filter.deletion_is_acknowledged(name));
         }
-        let attempted = server.client.ingest_files_from_hook(
-            f.project, f.workspace, vec![], vec![], true, Some("dirty_drain"), Some(root), false, false,
-        ).await;
+        let (files, deletions) = if unknown {
+            (Vec::new(), vec![name.to_owned()])
+        } else {
+            (vec![ContextStreamClient::exact_file_observation(&f.file(name))], Vec::new())
+        };
+        let attempted = server
+            .client
+            .ingest_files_from_hook(
+                f.project,
+                f.workspace,
+                vec![],
+                vec![],
+                true,
+                Some("dirty_drain"),
+                Some(root),
+                false,
+                false,
+            )
+            .await;
         release.send(()).unwrap();
         bulk.await.unwrap().unwrap();
         assert!(attempted.is_err_and(|error| is_ingest_in_progress_error(&error)));
+        let corrected = server.client.ingest_files_from_hook_with_budget(
+            f.project, f.workspace, files, deletions, true, Some("dirty_drain"), Some(root),
+            false, true, 1,
+        ).await.unwrap();
+        assert_eq!(corrected.submitted_paths, 1);
+        let uploads = server.uploads();
+        let correction = uploads.last().unwrap();
+        if unknown {
+            assert_eq!(correction["deleted_paths"], json!([name]));
+        } else {
+            assert_eq!(correction["files"][0]["content"], f.file(name)["content"]);
+        }
+
     }
 }
 
@@ -775,10 +807,14 @@ async fn review2_accepted_job_is_durable_while_a_later_post_waits() {
         let f = ReviewFixture::new();
         let job = Uuid::new_v4();
         let gate = Arc::new(UploadPause::default());
-        let server = f.server(FakeIndex {
-            next_job: Some(job), pause_upload: Some((2, gate.clone())),
-            reject_upload_number: Some(2), ..FakeIndex::default()
-        }).await;
+        let server = f
+            .server(FakeIndex {
+                next_job: Some(job),
+                pause_upload: Some((2, gate.clone())),
+                reject_upload_number: Some(2),
+                ..FakeIndex::default()
+            })
+            .await;
         let client = server.client.clone();
         let params = f.params(None);
         let root = f.root.to_str().unwrap().to_owned();
@@ -788,21 +824,38 @@ async fn review2_accepted_job_is_durable_while_a_later_post_waits() {
         std::fs::remove_file(f.root.join("lib.rs")).unwrap();
         if bulk {
             for n in 0..22 {
-                std::fs::write(f.root.join(format!("module_{n:02}.rs")), "fn other() {}\n").unwrap();
+                std::fs::write(f.root.join(format!("module_{n:02}.rs")), "fn other() {}\n")
+                    .unwrap();
             }
         }
         let sending = tokio::spawn(async move {
             if bulk {
                 let _ = client.ingest_local(params).await;
             } else {
-                let _ = client.ingest_files_from_hook(
-                    project, workspace, vec![prepared], vec!["lib.rs".into()], true,
-                    Some("watch"), Some(&root), false, false,
-                ).await;
+                let _ = client
+                    .ingest_files_from_hook(
+                        project,
+                        workspace,
+                        vec![prepared],
+                        vec!["lib.rs".into()],
+                        true,
+                        Some("watch"),
+                        Some(&root),
+                        false,
+                        false,
+                    )
+                    .await;
             }
         });
-        tokio::time::timeout(Duration::from_secs(10), gate.reached.notified()).await.unwrap();
-        let path = ContextStreamClient::pending_scan_receipt_path(f.root.to_str().unwrap(), project, workspace).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
+            .await
+            .unwrap();
+        let path = ContextStreamClient::pending_scan_receipt_path(
+            f.root.to_str().unwrap(),
+            project,
+            workspace,
+        )
+        .unwrap();
         let saved = ContextStreamClient::read_pending_scan_receipt(&path).unwrap();
         sending.abort();
         let _ = sending.await;
@@ -810,7 +863,10 @@ async fn review2_accepted_job_is_durable_while_a_later_post_waits() {
         let receipt = saved.expect("the first accepted response must have been saved");
         assert!(receipt.job_ids.contains(&job));
         assert!(receipt.job_paths.as_ref().unwrap()[&job].contains(&"edited.rs".into()));
-        assert!(receipt.manifest_patch.iter().any(|entry| entry.path == "edited.rs" && entry.after.hash.is_some()));
+        assert!(receipt
+            .manifest_patch
+            .iter()
+            .any(|entry| entry.path == "edited.rs" && entry.after.hash.is_some()));
     }
 }
 
@@ -820,7 +876,11 @@ async fn review2_status_alone_cannot_confirm_a_submission() {
     let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
     let f = ReviewFixture::new();
     let server = f.server(FakeIndex::default()).await;
-    assert!(!server.client.confirm_ingest_completion(f.root.to_str().unwrap(), f.project, f.workspace).await.unwrap());
+    assert!(!server
+        .client
+        .confirm_ingest_completion(f.root.to_str().unwrap(), f.project, f.workspace)
+        .await
+        .unwrap());
 }
 
 #[allow(clippy::await_holding_lock)]
@@ -830,7 +890,12 @@ async fn review2_recreation_during_file_post_cancels_the_tombstone() {
     for bulk in [false, true] {
         let f = ReviewFixture::new();
         let gate = Arc::new(UploadPause::default());
-        let server = f.server(FakeIndex { pause_upload: Some((1, gate.clone())), ..FakeIndex::default() }).await;
+        let server = f
+            .server(FakeIndex {
+                pause_upload: Some((1, gate.clone())),
+                ..FakeIndex::default()
+            })
+            .await;
         std::fs::remove_file(f.root.join("lib.rs")).unwrap();
         std::fs::write(f.root.join("new.rs"), "fn new() {}\n").unwrap();
         let client = server.client.clone();
@@ -842,20 +907,34 @@ async fn review2_recreation_during_file_post_cancels_the_tombstone() {
             if bulk {
                 client.ingest_local(params).await.unwrap();
             } else {
-                let actual = client.ingest_files_from_hook(
-                    project, workspace, vec![prepared], vec!["lib.rs".into()], true,
-                    Some("watch"), Some(&root), false, true,
-                ).await.unwrap();
+                let actual = client
+                    .ingest_files_from_hook(
+                        project,
+                        workspace,
+                        vec![prepared],
+                        vec!["lib.rs".into()],
+                        true,
+                        Some("watch"),
+                        Some(&root),
+                        false,
+                        true,
+                    )
+                    .await
+                    .unwrap();
                 assert_eq!(actual.deferred_paths, ["lib.rs"]);
             }
         });
-        tokio::time::timeout(Duration::from_secs(10), gate.reached.notified()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
+            .await
+            .unwrap();
         std::fs::write(f.root.join("lib.rs"), "fn recreated() {}\n").unwrap();
         gate.release.notify_one();
         sending.await.unwrap();
         assert_eq!(server.uploads().len(), 1);
         let scope = bound_manifest_scope(&f.root, project, workspace);
-        assert!(!crate::client::automatic_ingest::read(&scope).unwrap().deletion_held("lib.rs"));
+        assert!(!crate::client::automatic_ingest::read(&scope)
+            .unwrap()
+            .deletion_held("lib.rs"));
     }
 }
 
@@ -864,19 +943,46 @@ async fn review2_recreation_during_file_post_cancels_the_tombstone() {
 async fn review2_a_stalled_job_blocks_only_its_paths() {
     let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
     let f = ReviewFixture::new();
-    let server = f.server(FakeIndex { next_job: Some(Uuid::new_v4()), ..FakeIndex::default() }).await;
+    let server = f
+        .server(FakeIndex {
+            next_job: Some(Uuid::new_v4()),
+            ..FakeIndex::default()
+        })
+        .await;
     std::fs::write(f.root.join("lib.rs"), "fn pending() {}\n").unwrap();
-    server.hook(&f.root, f.project, f.workspace, vec![f.file("lib.rs")], vec![]).await;
+    server
+        .hook(
+            &f.root,
+            f.project,
+            f.workspace,
+            vec![f.file("lib.rs")],
+            vec![],
+        )
+        .await;
     std::fs::write(f.root.join("lib.rs"), "fn after_pending() {}\n").unwrap();
     std::fs::write(f.root.join("free.rs"), "fn unrelated() {}\n").unwrap();
-    let outcome = server.client.ingest_files_from_hook(
-        f.project, f.workspace, vec![f.file("lib.rs"), f.file("free.rs")], vec![],
-        true, Some("watch"), f.root.to_str(), false, true,
-    ).await.unwrap();
+    let outcome = server
+        .client
+        .ingest_files_from_hook(
+            f.project,
+            f.workspace,
+            vec![f.file("lib.rs"), f.file("free.rs")],
+            vec![],
+            true,
+            Some("watch"),
+            f.root.to_str(),
+            false,
+            true,
+        )
+        .await
+        .unwrap();
     assert_eq!(outcome.deferred_paths, ["lib.rs"]);
+    assert_eq!(outcome.stalled_job_paths, ["lib.rs"]);
     assert_eq!(server.uploads()[1]["files"][0]["path"], "free.rs");
     std::fs::write(f.root.join("bulk.rs"), "fn bulk_unrelated() {}\n").unwrap();
-    server.scan(&f.root, f.project, f.workspace, "keep_warm_daemon").await;
+    server
+        .scan(&f.root, f.project, f.workspace, "keep_warm_daemon")
+        .await;
     assert_eq!(server.uploads()[2]["files"][0]["path"], "bulk.rs");
 }
 
@@ -886,7 +992,11 @@ fn review2_lease_fails_closed_without_shared_lock_storage() {
     let f = ReviewFixture::new();
     let lease = ProjectIngestLease::lock_path(f.project).unwrap();
     std::fs::create_dir_all(lease.parent().unwrap().parent().unwrap()).unwrap();
-    std::fs::write(lease.parent().unwrap(), "fixture obstructs the lock directory").unwrap();
+    std::fs::write(
+        lease.parent().unwrap(),
+        "fixture obstructs the lock directory",
+    )
+    .unwrap();
     assert!(ProjectIngestLease::acquire(f.project).is_err());
 }
 
@@ -897,7 +1007,9 @@ fn review2_corrupt_journal_recovers_uncertain_only_paths() {
     let f = ReviewFixture::new();
     let scope = bound_manifest_scope(&f.root, f.project, f.workspace);
     begin_post(&scope, ["untracked.rs".to_owned()].iter()).unwrap();
-    let journal = ContextStreamClient::hash_manifest_path(&scope).unwrap().with_extension("ingest-state.json");
+    let journal = ContextStreamClient::hash_manifest_path(&scope)
+        .unwrap()
+        .with_extension("ingest-state.json");
     std::fs::write(journal, b"{").unwrap();
     assert!(read(&scope).unwrap().uncertain.contains("untracked.rs"));
 }
@@ -909,20 +1021,39 @@ async fn review2_backward_clock_step_keeps_a_bounded_deletion_streak() {
         let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
         let f = ReviewFixture::new();
         let scope = bound_manifest_scope(&f.root, f.project, f.workspace);
-        let journal = ContextStreamClient::hash_manifest_path(&scope).unwrap().with_extension("ingest-state.json");
+        let journal = ContextStreamClient::hash_manifest_path(&scope)
+            .unwrap()
+            .with_extension("ingest-state.json");
         let path = "lib.rs";
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
-        std::fs::write(journal, serde_json::to_vec(&json!({
-            "uncertain": [], "divergence": {},
-            "deletions": { path: {"delay_secs":300,"deadline_ms":now+301_000} }
-        })).unwrap()).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        std::fs::write(
+            journal,
+            serde_json::to_vec(&json!({
+                "uncertain": [], "divergence": {},
+                "deletions": { path: {"delay_secs":300,"deadline_ms":now+301_000} }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         let mut deletes = vec![path.to_owned()];
-        assert_eq!(claim_deletions(&scope, &mut deletes, [] as [&str; 0]).unwrap(), [path]);
+        assert_eq!(
+            claim_deletions(&scope, &mut deletes, [] as [&str; 0]).unwrap(),
+            [path]
+        );
         advance_test_clock(Duration::from_secs(300));
         assert!(!read(&scope).unwrap().deletion_held(path));
         let mut deletes = vec![path.to_owned()];
-        assert!(claim_deletions(&scope, &mut deletes, [] as [&str; 0]).unwrap().is_empty());
+        assert!(claim_deletions(&scope, &mut deletes, [] as [&str; 0])
+            .unwrap()
+            .is_empty());
         advance_test_clock(Duration::from_secs(16));
-        assert!(read(&scope).unwrap().deletion_held(path), "retry must remain at its cap");
-    }).await;
+        assert!(
+            read(&scope).unwrap().deletion_held(path),
+            "retry must remain at its cap"
+        );
+    })
+    .await;
 }

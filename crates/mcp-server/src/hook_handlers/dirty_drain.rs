@@ -207,8 +207,31 @@ fn with_locked_dirty_ledger_at_path<T>(
         .read(true)
         .write(true)
         .open(lock_path)
+        .inspect_err(|error| tracing::warn!(%error,
+            "Could not open the dirty ledger lock; check permissions on the local state directory"
+        ))
         .ok()?;
-    fs2::FileExt::lock_exclusive(&lock_file).ok()?;
+    let mut locked = false;
+    for _ in 0..8 {
+        match fs2::FileExt::try_lock_exclusive(&lock_file) {
+            Ok(()) => {
+                locked = true;
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Could not lock the dirty ledger; check local state directory permissions and filesystem locking");
+                return None;
+            }
+        }
+    }
+
+    if !locked {
+        tracing::debug!("Dirty ledger stayed busy; will retry on the next pass");
+        return None;
+    }
 
     let mut ledger = std::fs::read_to_string(state_path)
         .ok()
@@ -222,8 +245,26 @@ fn with_locked_dirty_ledger_at_path<T>(
         ledger["workspaces"] = serde_json::json!({});
     }
 
+    let mut pruned = false;
+    if let Some(roots) = ledger["workspaces"].as_object_mut() {
+        for entry in roots.values_mut() {
+            if let Some(pending) = entry
+                .get_mut("pending_submissions")
+                .and_then(Value::as_object_mut)
+            {
+                let before = pending.len();
+                pending.retain(|_, item| {
+                    item["mode"].as_str() != Some("targeted")
+                        || !item["path_versions"]
+                            .as_object()
+                            .is_some_and(serde_json::Map::is_empty)
+                });
+                pruned |= pending.len() != before;
+            }
+        }
+    }
     let (output, mutated) = operation(&mut ledger);
-    let persisted = !mutated || persist_dirty_ledger(state_path, &ledger);
+    let persisted = (!mutated && !pruned) || persist_dirty_ledger(state_path, &ledger);
     let _ = fs2::FileExt::unlock(&lock_file);
     persisted.then_some(output)
 }
@@ -963,7 +1004,21 @@ pub(crate) fn reserve_pending_submission(
         if pending_submissions_for_root(ledger, root)
             .into_iter()
             .any(|submission| {
-                submission.project_id == project_id && submission.workspace_id == workspace_id
+                submission.project_id == project_id
+                    && submission.workspace_id == workspace_id
+                    && if submission.reserved {
+                        mode == PendingSubmissionMode::Full
+                            || submission.mode == PendingSubmissionMode::Full
+                            || path_versions
+                                .keys()
+                                .any(|path| submission.path_versions.contains_key(path))
+                    } else {
+                        submission.mode == PendingSubmissionMode::Targeted
+                            && mode == PendingSubmissionMode::Targeted
+                            && path_versions
+                                .keys()
+                                .any(|path| submission.path_versions.contains_key(path))
+                    }
             })
         {
             return (None, false);
@@ -1115,11 +1170,16 @@ pub(crate) fn finish_exact_ingest(
                 ContextStreamClient::safe_project_relative_path(checkout, path, false)
                     .is_some_and(|relative| !deferred.contains(relative.as_str()))
             });
-            (Some(versions.is_empty()), true)
+            let empty = versions.is_empty();
+            if empty {
+                remove_pending_submission(ledger, root, &reservation.key);
+                prune_empty_root(ledger, root);
+            }
+            (Some(empty), true)
         })
         .flatten();
         match trimmed {
-            Some(true) => return cancel_pending_submission(root, reservation),
+            Some(true) => return true,
             Some(false) => {}
             None => return false,
         }
@@ -1496,6 +1556,7 @@ struct BuiltIngestBatch {
     files: Vec<Value>,
     deleted_paths: Vec<String>,
     completed: Vec<String>,
+    eligible: usize,
 }
 
 /// Build an exact delta using the shared canonical containment, ignore,
@@ -1509,13 +1570,18 @@ fn build_ingest_batch(
     let mut batch = BuiltIngestBatch::default();
     let mut deletions = Vec::new();
     for abs in selected {
-        if batch.files.len() >= budget {
+        if batch.eligible >= budget {
             break;
         }
         let deletion = match ContextStreamClient::targeted_text_file_decision(project_root, abs) {
             TargetedFileDecision::Upload(payload) => {
-                if filter.is_none_or(|filter| !filter.file_is_acknowledged(&payload)) {
+                if filter.is_some_and(|filter| filter.file_is_acknowledged(&payload)) {
+                    batch
+                        .files
+                        .push(ContextStreamClient::exact_file_observation(&payload));
+                } else {
                     batch.files.push(payload);
+                    batch.eligible += 1;
                 }
                 batch.completed.push(abs.clone());
                 continue;
@@ -1528,6 +1594,7 @@ fn build_ingest_batch(
         };
         if let Some(relative) = deletion {
             if filter.is_some_and(|filter| filter.deletion_is_acknowledged(&relative)) {
+                batch.deleted_paths.push(relative);
                 batch.completed.push(abs.clone());
             } else if deletions.len() < budget
                 && filter.is_none_or(|filter| !filter.deletion_is_held(&relative))
@@ -1536,10 +1603,12 @@ fn build_ingest_batch(
             }
         }
     }
-    // A due tombstone should not crowd out an edit later in the ledger.
-    for (relative, absolute) in deletions.into_iter().take(budget - batch.files.len()) {
+    // Apparent no-ops must cross the project lease too. Only the provisional
+    // work spends the budget here; the client applies it again under the lease.
+    for (relative, absolute) in deletions.into_iter().take(budget - batch.eligible) {
         batch.deleted_paths.push(relative);
         batch.completed.push(absolute.clone());
+        batch.eligible += 1;
     }
     batch
 }
@@ -1572,14 +1641,26 @@ async fn reconcile_pending_submissions(
     ledger_root: &str,
     tracked_root: &str,
 ) -> ReconcileSummary {
-    let submissions = read_dirty_ledger()
-        .map(|ledger| pending_submissions_for_root(&ledger, ledger_root))
-        .unwrap_or_default();
+    let ledger_root_owned = ledger_root.to_owned();
+    let tracked_root_owned = tracked_root.to_owned();
+    let Ok((submissions, checkout_guard)) = tokio::task::spawn_blocking(move || {
+        let submissions = read_dirty_ledger()
+            .map(|ledger| pending_submissions_for_root(&ledger, &ledger_root_owned))
+            .unwrap_or_default();
+        let checkout_guard = ContextStreamClient::checkout_guard_for_scope(
+            &tracked_root_owned,
+            project_id,
+            workspace_id,
+        );
+        (submissions, checkout_guard)
+    })
+    .await
+    else {
+        return ReconcileSummary::default();
+    };
     let mut summary = ReconcileSummary::default();
 
     for submission in submissions {
-        let checkout_guard =
-            ContextStreamClient::checkout_guard_for_scope(tracked_root, project_id, workspace_id);
         let receipt_expired = submission.submitted_at.is_none_or(|submitted_at| {
             let age = Utc::now().signed_duration_since(submitted_at);
             if submission.reserved {
@@ -1595,45 +1676,48 @@ async fn reconcile_pending_submissions(
                 // leave all dirty paths available for a scoped retry.
                 Some(PendingResolution::Retry)
             } else if receipt_expired
-                || checkout_guard.as_ref().ok() != Some(&submission.checkout_guard)
+                || checkout_guard
+                    .as_ref()
+                    .is_ok_and(|guard| *guard != submission.checkout_guard)
             {
                 // A receipt belongs to one physical checkout identity. Legacy
                 // receipts without a guard are deliberately retried rather
                 // than trusted after an upgrade.
                 Some(PendingResolution::Retry)
+            } else if submission.reserved || checkout_guard.is_err() {
+                None
+            } else if submission.job_ids.is_empty() {
+                Some(PendingResolution::Retry)
             } else {
-                let mut all_completed = submission.jobs_completed;
+                let mut all_completed = true;
                 let mut terminal_failure = false;
-                let mut transient_poll_failure = false;
-                if !submission.jobs_completed {
-                    all_completed = true;
-                    for job_id in &submission.job_ids {
-                        match client.ingest_job_progress(project_id, *job_id).await {
-                            Ok(progress) => match ingest_job_terminal_state(&progress) {
-                                JobTerminalState::Completed => {}
-                                JobTerminalState::Failed | JobTerminalState::Unknown => {
-                                    terminal_failure = true;
-                                    note_credit_failed_job(&progress, project_id, workspace_id);
-                                }
-                                JobTerminalState::Pending => all_completed = false,
-                            },
-                            Err(error) if poll_error_is_terminal_unknown(&error) => {
+                for job_id in &submission.job_ids {
+                    match client.ingest_job_progress(project_id, *job_id).await {
+                        Ok(progress) => match ingest_job_terminal_state(&progress) {
+                            JobTerminalState::Completed => {}
+                            JobTerminalState::Failed | JobTerminalState::Unknown => {
                                 terminal_failure = true;
+                                note_credit_failed_job(&progress, project_id, workspace_id);
                             }
-                            Err(_) => {
-                                all_completed = false;
-                                transient_poll_failure = true;
-                            }
+                            JobTerminalState::Pending => all_completed = false,
+                        },
+                        Err(error) if poll_error_is_terminal_unknown(&error) => {
+                            terminal_failure = true;
                         }
+                        Err(_) => all_completed = false,
                     }
                 }
 
                 if terminal_failure {
                     Some(PendingResolution::Retry)
                 } else if all_completed
-                    && !transient_poll_failure
                     && client
-                        .confirm_ingest_completion(tracked_root, project_id, workspace_id)
+                        .confirm_ingest_jobs(
+                            tracked_root,
+                            project_id,
+                            workspace_id,
+                            &submission.job_ids,
+                        )
                         .await
                         .unwrap_or(false)
                 {
@@ -1650,31 +1734,47 @@ async fn reconcile_pending_submissions(
             continue;
         };
         let completed = matches!(resolution, PendingResolution::Completed);
-        let (applied, retry_required) = with_locked_dirty_ledger(|ledger| {
-            // Older clients stored the content delta in the dirty ledger.
-            // Record it before removing that last durable copy. New clients
-            // settle the shared manifest receipt inside confirm_ingest_completion.
-            if completed
-                && pending_submission_is_current(ledger, ledger_root, &submission)
-                && !ContextStreamClient::record_committed_exact_upload(
-                    tracked_root,
-                    project_id,
-                    workspace_id,
-                    &submission.content_hashes,
-                    &submission.deleted_paths,
-                )
-            {
-                return ((false, false), false);
-            }
-            let outcome = apply_pending_resolution(ledger, ledger_root, &submission, resolution);
-            (outcome, outcome.0)
+        let ledger_root = ledger_root.to_owned();
+        let tracked_root = tracked_root.to_owned();
+        let paths = submission.path_versions.keys().cloned().collect();
+        let mode = submission.mode;
+        let (applied, retry_required) = tokio::task::spawn_blocking(move || {
+            with_locked_dirty_ledger(|ledger| {
+                // Older clients stored the content delta in the dirty ledger.
+                // Record it before removing that last durable copy. New clients
+                // settle the shared manifest receipt before clearing versions.
+                if completed
+                    && pending_submission_is_current(ledger, &ledger_root, &submission)
+                    && (ContextStreamClient::checkout_guard_for_scope(
+                        &tracked_root,
+                        project_id,
+                        workspace_id,
+                    )
+                    .ok()
+                        != Some(submission.checkout_guard.clone())
+                        || !ContextStreamClient::record_committed_exact_upload(
+                            &tracked_root,
+                            project_id,
+                            workspace_id,
+                            &submission.content_hashes,
+                            &submission.deleted_paths,
+                        ))
+                {
+                    return ((false, false), false);
+                }
+                let outcome =
+                    apply_pending_resolution(ledger, &ledger_root, &submission, resolution);
+                (outcome, outcome.0)
+            })
         })
+        .await
+        .ok()
+        .flatten()
         .unwrap_or((false, false));
         if applied && retry_required {
-            summary.watch_retries.push(WatchSubmissionRetry {
-                paths: submission.path_versions.keys().cloned().collect(),
-                mode: submission.mode,
-            });
+            summary
+                .watch_retries
+                .push(WatchSubmissionRetry { paths, mode });
         }
     }
 
@@ -1751,8 +1851,8 @@ pub async fn drain_now_sync(root: &str, budget: Duration) {
 /// Best-effort: per-root failures are skipped, and the ledger is only rewritten
 /// when entries were actually committed.
 async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
-    let Some(ledger) = read_dirty_ledger() else {
-        return; // no writable home/ledger scope
+    let Ok(Some(ledger)) = tokio::task::spawn_blocking(read_dirty_ledger).await else {
+        return;
     };
 
     let roots = parse_dirty_ledger(&ledger);
@@ -1829,9 +1929,6 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
             &tracked_root,
         )
         .await;
-        if has_pending_submission_for_scope(&root, fresh_cfg.project_id, fresh_cfg.workspace_id) {
-            continue;
-        }
         // Out of credits: the edits stay in the ledger and are sent when the
         // hold's recheck comes (the client would refuse the request anyway).
         if mcp_client::credit_hold::active_hold(fresh_cfg.project_id).is_some() {
@@ -1841,7 +1938,7 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
         // Reload after reconciliation so concurrent watcher/hook writes and
         // terminal job resolutions are reflected in selection. Every later
         // mutation is an exact locked delta against the latest disk state.
-        let Some(latest_ledger) = read_dirty_ledger() else {
+        let Ok(Some(latest_ledger)) = tokio::task::spawn_blocking(read_dirty_ledger).await else {
             continue;
         };
         let entries = parse_dirty_ledger(&latest_ledger)
@@ -1853,6 +1950,7 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
             .filter(|submission| {
                 submission.project_id == fresh_cfg.project_id
                     && submission.workspace_id == fresh_cfg.workspace_id
+                    && (submission.reserved || submission.mode == PendingSubmissionMode::Targeted)
             })
             .flat_map(|submission| submission.path_versions.into_keys())
             .collect::<HashSet<_>>();
@@ -1870,29 +1968,43 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
         // Capture immutable edit identities before reading a single byte. If a
         // newer edit lands during payload construction or upload, exact-version
         // clearing leaves that newer obligation intact.
-        let captured_versions = snapshot_dirty_path_versions(&root, &selected);
-        let captured_paths = selected
-            .into_iter()
-            .filter(|path| captured_versions.contains_key(path))
-            .collect::<Vec<_>>();
-        if captured_paths.is_empty() {
-            continue;
-        }
-        let Ok(checkout_guard) = ContextStreamClient::checkout_guard_for_scope(
-            &tracked_root,
-            fresh_cfg.project_id,
-            fresh_cfg.workspace_id,
-        ) else {
+        let root_for_scan = root.clone();
+        let checkout_for_scan = tracked_root.clone();
+        let project_id = fresh_cfg.project_id;
+        let workspace_id = fresh_cfg.workspace_id;
+        let Ok(Some((captured_versions, checkout_guard, batch))) =
+            tokio::task::spawn_blocking(move || {
+                let captured_versions = snapshot_dirty_path_versions(&root_for_scan, &selected);
+                let captured_paths = selected
+                    .into_iter()
+                    .filter(|path| captured_versions.contains_key(path))
+                    .collect::<Vec<_>>();
+                if captured_paths.is_empty() {
+                    return None;
+                }
+                let checkout_guard = ContextStreamClient::checkout_guard_for_scope(
+                    &checkout_for_scan,
+                    project_id,
+                    workspace_id,
+                )
+                .ok()?;
+                let filter = ContextStreamClient::checkout_ingest_filter(
+                    &checkout_for_scan,
+                    project_id,
+                    workspace_id,
+                )
+                .inspect_err(
+                    |error| tracing::warn!(%error, "Could not read automatic ingest eligibility"),
+                )
+                .ok()?;
+                let batch =
+                    build_ingest_batch(&captured_paths, &checkout_for_scan, Some(&filter), budget);
+                Some((captured_versions, checkout_guard, batch))
+            })
+            .await
+        else {
             continue;
         };
-        let Ok(filter) = ContextStreamClient::checkout_ingest_filter(
-            &tracked_root,
-            fresh_cfg.project_id,
-            fresh_cfg.workspace_id,
-        ) else {
-            continue;
-        };
-        let batch = build_ingest_batch(&captured_paths, &tracked_root, Some(&filter), budget);
         if batch.completed.is_empty() {
             continue;
         }
@@ -1910,8 +2022,7 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
             continue;
         };
         let reroot = super::post_tool_use::should_reroot_push(&tracked_root);
-        let wait_committed =
-            use_sync_commit(force_sync, batch.files.len() + batch.deleted_paths.len());
+        let wait_committed = use_sync_commit(force_sync, batch.eligible);
         let submitted_versions = batch
             .completed
             .iter()
@@ -1921,38 +2032,45 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
                     .map(|version| (path.clone(), version.clone()))
             })
             .collect::<BTreeMap<_, _>>();
-        let Some(reservation) = reserve_pending_submission(
-            &root,
-            fresh_cfg.project_id,
-            fresh_cfg.workspace_id,
-            &submitted_versions,
-            DRAIN_ORIGIN,
-            PendingSubmissionMode::Targeted,
-            None,
-            checkout_guard.as_deref(),
-            true,
-        ) else {
+        let root_for_reservation = root.clone();
+        let Ok(Some(reservation)) = tokio::task::spawn_blocking(move || {
+            reserve_pending_submission(
+                &root_for_reservation,
+                project_id,
+                workspace_id,
+                &submitted_versions,
+                DRAIN_ORIGIN,
+                PendingSubmissionMode::Targeted,
+                None,
+                checkout_guard.as_deref(),
+                true,
+            )
+        })
+        .await
+        else {
             continue;
         };
-        match post_ingest_batch(
+        let result = post_ingest_batch(
             &fresh_cfg,
             batch.files,
             batch.deleted_paths,
             reroot,
             wait_committed,
+            budget,
         )
-        .await
-        {
-            Ok(outcome) => {
-                budget = budget.saturating_sub(outcome.submitted_paths);
-                if !finish_exact_ingest(&root, &tracked_root, &reservation, &outcome) {
-                    let _ = cancel_pending_submission(&root, &reservation);
+        .await;
+        if let Ok(outcome) = &result {
+            budget = budget.saturating_sub(outcome.submitted_paths);
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(outcome) = result {
+                if finish_exact_ingest(&root, &tracked_root, &reservation, &outcome) {
+                    return;
                 }
             }
-            Err(_) => {
-                let _ = cancel_pending_submission(&root, &reservation);
-            }
-        }
+            let _ = cancel_pending_submission(&root, &reservation);
+        })
+        .await;
     }
 }
 
@@ -1962,6 +2080,7 @@ async fn post_ingest_batch(
     deleted_paths: Vec<String>,
     reroot: bool,
     wait_committed: bool,
+    budget: usize,
 ) -> mcp_types::Result<mcp_client::client::HookIngestOutcome> {
     let Some(root) = cfg.project_root.as_deref() else {
         return Err(mcp_types::Error::Validation(
@@ -1990,7 +2109,7 @@ async fn post_ingest_batch(
     }
     let client = super::post_tool_use::build_hook_client(&fresh_cfg);
     client
-        .ingest_files_from_hook(
+        .ingest_files_from_hook_with_budget(
             cfg.project_id,
             cfg.workspace_id,
             files,
@@ -2000,6 +2119,7 @@ async fn post_ingest_batch(
             cfg.project_root.as_deref(),
             reroot,
             wait_committed,
+            budget,
         )
         .await
 }

@@ -2,11 +2,14 @@
 //! sent status "planned" for an experiment, a release's status, because the
 //! tool named no kind's statuses.
 //!
-//! The lists below are the API's own: each kind's `EnumField` table (and the
-//! ticket constants) in its handlers, the values a refusal names (file and
-//! table named per field). Synonyms the API also reads are not offered. The API is another repository, so this test
-//! cannot call its parsers: it pins the values the tool advertises, and a
-//! change to the API's lists has to be made here on purpose.
+//! Every kind's status values and an incident's severity are advertised;
+//! other fixed-value fields are left to the API, whose 400 names the values
+//! it takes. The lists below are the API's own: each kind's `EnumField`
+//! table (and the ticket constants) in its handlers, the values a refusal
+//! names (file and table named per field). Synonyms the API also reads are
+//! not offered. The API is another repository, so this test cannot call its
+//! parsers: it pins the values the tool advertises, and a change to the API's
+//! lists has to be made here on purpose.
 
 use super::*;
 use mcp_client::ContextStreamClient;
@@ -22,31 +25,19 @@ type Pinned = (
 const API_FIXED_VALUES: &[Pinned] = &[
     (
         "ticket",
-        &[
-            (
-                "kind",
-                &["bug", "feature", "task", "chore", "incident", "epic"],
-                "handlers/tickets.rs KINDS",
-            ),
-            (
-                "status",
-                &[
-                    "open",
-                    "in_progress",
-                    "blocked",
-                    "in_review",
-                    "resolved",
-                    "closed",
-                    "cancelled",
-                ],
-                "handlers/tickets.rs STATUSES",
-            ),
-            (
-                "priority",
-                &["low", "medium", "high", "urgent"],
-                "handlers/tickets.rs PRIORITIES",
-            ),
-        ],
+        &[(
+            "status",
+            &[
+                "open",
+                "in_progress",
+                "blocked",
+                "in_review",
+                "resolved",
+                "closed",
+                "cancelled",
+            ],
+            "handlers/tickets.rs STATUSES",
+        )],
     ),
     (
         "handoff",
@@ -109,27 +100,20 @@ const API_FIXED_VALUES: &[Pinned] = &[
     ),
     (
         "goal/key_result",
-        &[
-            (
-                "status",
-                &[
-                    "draft",
-                    "active",
-                    "on_track",
-                    "at_risk",
-                    "off_track",
-                    "achieved",
-                    "missed",
-                    "cancelled",
-                ],
-                "handlers/goals.rs GOAL_STATUS (goals and key results)",
-            ),
-            (
-                "unit",
-                &["number", "percent", "currency", "boolean"],
-                "handlers/goals.rs KR_UNIT (key results)",
-            ),
-        ],
+        &[(
+            "status",
+            &[
+                "draft",
+                "active",
+                "on_track",
+                "at_risk",
+                "off_track",
+                "achieved",
+                "missed",
+                "cancelled",
+            ],
+            "handlers/goals.rs GOAL_STATUS (goals and key results)",
+        )],
     ),
     (
         "sprint",
@@ -141,60 +125,33 @@ const API_FIXED_VALUES: &[Pinned] = &[
     ),
     (
         "review",
-        &[
-            (
-                "kind",
-                &[
-                    "pr",
-                    "code",
-                    "design",
-                    "security",
-                    "architecture",
-                    "product",
-                    "other",
-                ],
-                "handlers/reviews.rs KIND",
-            ),
-            (
-                "status",
-                &[
-                    "requested",
-                    "in_progress",
-                    "changes_requested",
-                    "approved",
-                    "rejected",
-                    "cancelled",
-                ],
-                "handlers/reviews.rs STATUS",
-            ),
-        ],
+        &[(
+            "status",
+            &[
+                "requested",
+                "in_progress",
+                "changes_requested",
+                "approved",
+                "rejected",
+                "cancelled",
+            ],
+            "handlers/reviews.rs STATUS",
+        )],
     ),
     (
         "risk",
-        &[
-            (
-                "likelihood",
-                &["rare", "unlikely", "possible", "likely", "almost_certain"],
-                "handlers/risks.rs LIKELIHOOD",
-            ),
-            (
-                "impact",
-                &["negligible", "minor", "moderate", "major", "severe"],
-                "handlers/risks.rs IMPACT",
-            ),
-            (
-                "status",
-                &[
-                    "open",
-                    "mitigating",
-                    "accepted",
-                    "transferred",
-                    "avoided",
-                    "closed",
-                ],
-                "handlers/risks.rs STATUS",
-            ),
-        ],
+        &[(
+            "status",
+            &[
+                "open",
+                "mitigating",
+                "accepted",
+                "transferred",
+                "avoided",
+                "closed",
+            ],
+            "handlers/risks.rs STATUS",
+        )],
     ),
 ];
 
@@ -323,6 +280,7 @@ fn the_entity_tool_definition_stays_within_its_token_budget() {
         "entity tool definition: {tokens} o200k tokens, {} bytes; body description {body_tokens} tokens",
         definition.len()
     );
-    // 2,251 before the fixed values (ticket 872d0f37), 2,503 with them.
-    assert!(tokens <= 2_600, "{tokens} tokens");
+    // 2,251 before the fixed values (ticket 872d0f37), 2,435 with every
+    // kind's statuses and an incident's severity.
+    assert!(tokens <= 2_500, "{tokens} tokens");
 }

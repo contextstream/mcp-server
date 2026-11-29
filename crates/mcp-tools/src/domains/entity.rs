@@ -1154,32 +1154,27 @@ const ENTITY_TOOL_DESCRIPTION: &str = "USE THIS TOOL for: 'create a handoff' / '
 /// A kind's fixed-value fields: (field, the values it takes).
 type FixedFields = &'static [(&'static str, &'static [&'static str])];
 
-/// Each kind's fixed-value fields, the values the API's `EnumField` tables name (ticket
-/// 872d0f37: an agent sent status "planned", a release's, for an experiment).
-/// The API is another repository: `entity_fixed_values_tests` pins these with
-/// the handler each list comes from, so a change is made on purpose.
+/// Each kind's status values, and an incident's severity, as the API's
+/// `EnumField` tables name them (ticket 872d0f37: an agent sent status
+/// "planned", a release's, for an experiment). Other fixed-value fields are
+/// left to the API, whose 400 names the values it takes. The API is another
+/// repository: `entity_fixed_values_tests` pins these with the handler each
+/// list comes from, so a change is made on purpose.
 const ENTITY_FIXED_VALUES: &[(&str, FixedFields)] = &[
     (
         "ticket",
-        &[
-            (
-                "kind",
-                &["bug", "feature", "task", "chore", "incident", "epic"],
-            ),
-            (
-                "status",
-                &[
-                    "open",
-                    "in_progress",
-                    "blocked",
-                    "in_review",
-                    "resolved",
-                    "closed",
-                    "cancelled",
-                ],
-            ),
-            ("priority", &["low", "medium", "high", "urgent"]),
-        ],
+        &[(
+            "status",
+            &[
+                "open",
+                "in_progress",
+                "blocked",
+                "in_review",
+                "resolved",
+                "closed",
+                "cancelled",
+            ],
+        )],
     ),
     (
         "handoff",
@@ -1234,22 +1229,19 @@ const ENTITY_FIXED_VALUES: &[(&str, FixedFields)] = &[
     ),
     (
         "goal/key_result",
-        &[
-            (
-                "status",
-                &[
-                    "draft",
-                    "active",
-                    "on_track",
-                    "at_risk",
-                    "off_track",
-                    "achieved",
-                    "missed",
-                    "cancelled",
-                ],
-            ),
-            ("unit", &["number", "percent", "currency", "boolean"]),
-        ],
+        &[(
+            "status",
+            &[
+                "draft",
+                "active",
+                "on_track",
+                "at_risk",
+                "off_track",
+                "achieved",
+                "missed",
+                "cancelled",
+            ],
+        )],
     ),
     (
         "sprint",
@@ -1257,60 +1249,36 @@ const ENTITY_FIXED_VALUES: &[(&str, FixedFields)] = &[
     ),
     (
         "review",
-        &[
-            (
-                "kind",
-                &[
-                    "pr",
-                    "code",
-                    "design",
-                    "security",
-                    "architecture",
-                    "product",
-                    "other",
-                ],
-            ),
-            (
-                "status",
-                &[
-                    "requested",
-                    "in_progress",
-                    "changes_requested",
-                    "approved",
-                    "rejected",
-                    "cancelled",
-                ],
-            ),
-        ],
+        &[(
+            "status",
+            &[
+                "requested",
+                "in_progress",
+                "changes_requested",
+                "approved",
+                "rejected",
+                "cancelled",
+            ],
+        )],
     ),
     (
         "risk",
-        &[
-            (
-                "likelihood",
-                &["rare", "unlikely", "possible", "likely", "almost_certain"],
-            ),
-            (
-                "impact",
-                &["negligible", "minor", "moderate", "major", "severe"],
-            ),
-            (
-                "status",
-                &[
-                    "open",
-                    "mitigating",
-                    "accepted",
-                    "transferred",
-                    "avoided",
-                    "closed",
-                ],
-            ),
-        ],
+        &[(
+            "status",
+            &[
+                "open",
+                "mitigating",
+                "accepted",
+                "transferred",
+                "avoided",
+                "closed",
+            ],
+        )],
     ),
 ];
 
-/// "Fixed values (others are refused): ticket kind bug|feature|..., status
-/// open|...; handoff status draft|...; ...": one line for the body parameter.
+/// "Fixed values (others are refused): ticket status open|...; handoff status
+/// draft|...; ...": one line for the body parameter.
 fn entity_fixed_values_text() -> String {
     let kinds = ENTITY_FIXED_VALUES
         .iter()
@@ -1344,7 +1312,7 @@ const ENTITY_TOOL_REFERENCE: &str = "Structured taxonomy entities — tickets, h
                 reply names it) · \
                 'create a ticket' / 'file a bug' / 'track a feature' / 'log a chore' / \
                 'assign a ticket' / 'link a doc or plan to a ticket' \
-                (kind=ticket, body.kind=bug|feature|task|chore|epic; \
+                (kind=ticket, body.kind=bug|feature|task|chore|incident|epic; \
                 body.assignees=[{user_id?, email?, handle?, name?, entity_type=human|agent|team, role?}] (an agent is {entity_type: agent, handle, name}; a team is {entity_type: team, handle}; [] clears them); \
                 body.linked_items=[{kind=doc|diagram|plan|task|todo|handoff|runbook|capsule, id, \
                 title_snapshot?, status_snapshot?, updated_at?}]) · \
@@ -1360,7 +1328,7 @@ const ENTITY_TOOL_REFERENCE: &str = "Structured taxonomy entities — tickets, h
                 'start an experiment' / 'A/B test' (kind=experiment) · \
                 'create an OKR' / 'new goal this quarter' (kind=goal, then kind=key_result for KRs) · \
                 'plan a sprint' (kind=sprint) · 'request a review' / 'design review' \
-                (kind=review, body={title, summary, kind=pr|code|design|security|architecture|product, subject_ref}; \
+                (kind=review, body={title, summary, kind=pr|code|design|security|architecture|product|other, subject_ref}; \
                 body.reviewers=[{entity_type=human|agent|team, user_id?, email?, handle?, name?, role?}] are objects like ticket assignees, e.g. \
                 [{entity_type: team, handle: \"@example-org/platform\"}, {email: \"ada@example.com\"}]; \
                 a CODEOWNERS team is entity_type team, never human; [] clears them. A field a review does not have \
@@ -1859,7 +1827,7 @@ impl ToolHandler for EntityTool {
             )
             .string_enum(
                 "kind",
-                "Entity kind: ticket (bug/feature/task/chore/epic — see body.kind), \
+                "Entity kind: ticket (bug/feature/task/chore/incident/epic — see body.kind), \
                  handoff (canonical durable agent/session handoff; capsule is an optional \
                  additional portable artifact), \
                  incident (sev1-4, status timeline), release (versioned deploy), \

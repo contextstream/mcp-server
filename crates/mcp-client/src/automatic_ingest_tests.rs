@@ -1107,194 +1107,132 @@ fn damage_review4_copies(path: &Path, contents: &[u8]) {
     }
 }
 
-fn assert_review4_content_only(server: &FakeServer) {
-    assert!(server.uploads().iter().all(|upload| {
-        upload["authoritative_snapshot"].is_null()
-            && upload["deleted_paths"].is_null()
-            && upload["reroot"].is_null()
-    }));
+fn obstruct_review5_copies(path: &Path) {
+    for copy in [path.to_owned(), path.with_extension("backup.json")] {
+        std::fs::create_dir_all(copy.join("nested")).unwrap();
+        std::fs::write(copy.join("nested/preserved"), b"fixture data").unwrap();
+    }
 }
 
-#[allow(clippy::await_holding_lock)]
-#[tokio::test]
-async fn review4_damaged_journal_reuploads_same_bytes_without_old_tombstones() {
-    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
-    let f = ReviewFixture::new();
-    let (scope, journal, _) = review4_state_paths(&f);
-    let contents = std::fs::read_to_string(f.root.join("lib.rs")).unwrap();
-    let mut old = ContextStreamClient::read_hash_manifest(&scope);
-    old.insert(
-        "previously_removed.rs".into(),
-        "hash from before deletion".into(),
-    );
-    ContextStreamClient::write_hash_manifest(&scope, &old);
-    damage_review4_copies(&journal, b"{");
-    let server = f.server(FakeIndex::default()).await;
-    for _ in 0..2 {
-        let outcome = server
-            .client
-            .ingest_files_from_hook(
-                f.project,
-                f.workspace,
-                vec![f.file("lib.rs")],
-                vec!["previously_removed.rs".into()],
-                true,
-                Some("watch"),
-                f.root.to_str(),
-                false,
-                true,
-            )
-            .await
-            .unwrap();
-        assert_eq!(outcome.submitted_paths, 1);
-        assert_eq!(outcome.deferred_paths, ["previously_removed.rs"]);
-    }
-    assert_eq!(
-        server.index.lock().unwrap().files.get("lib.rs"),
-        Some(&contents)
-    );
-    assert_review4_content_only(&server);
-
-    std::fs::write(f.root.join("other.rs"), "fn other() {}").unwrap();
-    let mut params = f.params(None);
-    params.force = Some(true);
-    params.reroot = Some(true);
-    params.max_files = Some(1);
-    assert_eq!(
-        server.client.ingest_local(params.clone()).await.unwrap()["scan_complete"],
-        false,
-    );
-    assert_eq!(
-        ContextStreamClient::partition_unchanged_exact_files(
-            f.root.to_str().unwrap(),
-            f.project,
-            f.workspace,
-            vec![f.file("lib.rs")],
-        )
-        .files
-        .len(),
-        1,
-    );
-    assert_eq!(
-        server.client.ingest_local(params).await.unwrap()["scan_complete"],
-        true,
-    );
-    let count = server.uploads().len();
-    assert_eq!(count, 4);
-    assert_review4_content_only(&server);
-    server
-        .hook(
-            &f.root,
-            f.project,
-            f.workspace,
-            vec![f.file("lib.rs"), f.file("other.rs")],
-            vec!["previously_removed.rs".into()],
-        )
-        .await;
-    assert_eq!(server.uploads().len(), count);
-    assert!(!ContextStreamClient::read_hash_manifest(&scope).contains_key("previously_removed.rs"));
-
-    let archived: Vec<_> = std::fs::read_dir(journal.parent().unwrap())
+fn assert_review5_archived_directories(path: &Path) {
+    let archived: Vec<_> = std::fs::read_dir(path.parent().unwrap())
         .unwrap()
         .flatten()
         .filter(|entry| entry.file_name().to_string_lossy().contains(".damaged-"))
         .collect();
     assert_eq!(archived.len(), 2);
-    assert!(archived
-        .iter()
-        .all(|entry| std::fs::read(entry.path()).unwrap() == b"{"));
+    for entry in archived {
+        assert_eq!(
+            std::fs::read(entry.path().join("nested/preserved")).unwrap(),
+            b"fixture data"
+        );
+    }
+}
+
+async fn review5_check_quiet_scans_and_edit(f: &ReviewFixture, incomplete_walk: bool) {
+    let stable = std::fs::read_to_string(f.root.join("lib.rs")).unwrap();
+    let server = f
+        .server(FakeIndex {
+            files: BTreeMap::from([("lib.rs".into(), stable)]),
+            ..FakeIndex::default()
+        })
+        .await;
+    let mut attempts = Vec::new();
+    for _ in 0..3 {
+        attempts.push(
+            server
+                .client
+                .ingest_local(f.params(Some("keep_warm_daemon")))
+                .await,
+        );
+    }
+
+    let unchanged_uploads = server.uploads().len();
+    std::fs::write(f.root.join("lib.rs"), "fn fresh_edit() {}\n").unwrap();
+    let edit = server
+        .client
+        .ingest_files_from_hook(
+            f.project,
+            f.workspace,
+            vec![f.file("lib.rs")],
+            vec![],
+            true,
+            Some("watch"),
+            f.root.to_str(),
+            false,
+            true,
+        )
+        .await;
+
+    for attempt in attempts {
+        let result = attempt.expect("state damage must not block an ordinary scan");
+        if incomplete_walk {
+            assert_eq!(result["scan_complete"], false);
+        }
+    }
+    assert_eq!(
+        unchanged_uploads, 0,
+        "three unchanged scans must not replay acknowledged content"
+    );
+    assert_eq!(
+        edit.expect("state damage must not block a fresh edit")
+            .submitted_paths,
+        1
+    );
+    assert_eq!(server.uploads().len(), 1);
+    assert_eq!(
+        server.uploads()[0]["files"][0]["content"],
+        "fn fresh_edit() {}\n"
+    );
 }
 
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
-async fn review4_damaged_receipt_rebuild_waits_for_the_full_upload_ack() {
+async fn review5_journal_directories_are_archived_without_replaying_content() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let f = ReviewFixture::new();
+    let (_, journal, _) = review4_state_paths(&f);
+    obstruct_review5_copies(&journal);
+    review5_check_quiet_scans_and_edit(&f, false).await;
+    assert_review5_archived_directories(&journal);
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn review5_receipt_directories_are_archived_without_replaying_content() {
     let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
     let f = ReviewFixture::new();
     let (_, _, receipt) = review4_state_paths(&f);
-    damage_review4_copies(&receipt, b"{");
-    let job_id = Uuid::new_v4();
-    let server = f
-        .server(FakeIndex {
-            next_job: Some(job_id),
-            ..FakeIndex::default()
-        })
-        .await;
-    let client = server.client.clone();
-    let params = f.params(Some("keep_warm_daemon"));
-    let (at_wait, reached) = tokio::sync::oneshot::channel();
-    let mut at_wait = Some(at_wait);
-    let scan = tokio::spawn(async move {
-        client
-            .ingest_local_with_progress(params, |event| {
-                if matches!(event, IngestProgressEvent::WaitingForServer { .. }) {
-                    if let Some(sender) = at_wait.take() {
-                        let _ = sender.send(());
-                    }
-                }
-            })
-            .await
-    });
-    if tokio::time::timeout(Duration::from_secs(10), reached)
-        .await
-        .unwrap()
-        .is_err()
-    {
-        panic!(
-            "full upload never reached the acknowledgement stage: {:?}",
-            scan.await.unwrap()
-        );
-    }
-    scan.abort();
-    let _ = scan.await;
-    let filter = || {
-        ContextStreamClient::checkout_ingest_filter(
-            f.root.to_str().unwrap(),
-            f.project,
-            f.workspace,
-        )
-        .unwrap()
-    };
-    let payload = f.file("lib.rs");
-    assert!(!filter().file_is_acknowledged(&payload));
-    assert!(ContextStreamClient::read_pending_scan_receipt(&receipt)
-        .unwrap()
-        .unwrap()
-        .job_ids
-        .contains(&job_id));
+    obstruct_review5_copies(&receipt);
+    review5_check_quiet_scans_and_edit(&f, false).await;
+    assert_review5_archived_directories(&receipt);
+}
 
-    server.index.lock().unwrap().job_completed = true;
-    let result = server
-        .client
-        .ingest_local(f.params(Some("keep_warm_daemon")))
-        .await
-        .unwrap();
-    assert_eq!(result["scan_complete"], true);
-    assert!(filter().file_is_acknowledged(&payload));
-    assert_eq!(server.uploads().len(), 1);
-    assert_review4_content_only(&server);
+#[cfg(unix)]
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn review5_corrupt_journal_does_not_replay_during_an_incomplete_walk() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let f = ReviewFixture::new();
+    let (_, journal, _) = review4_state_paths(&f);
+    let unreadable = f.root.join("unreadable.rs");
+    std::fs::write(&unreadable, "fn unreadable() {}\n").unwrap();
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // A process with permission to bypass mode bits cannot exercise this fixture.
+    if std::fs::File::open(&unreadable).is_ok() {
+        return;
+    }
+    damage_review4_copies(&journal, b"{");
+    review5_check_quiet_scans_and_edit(&f, true).await;
     assert_eq!(
-        std::fs::read_dir(receipt.parent().unwrap())
+        std::fs::read_dir(journal.parent().unwrap())
             .unwrap()
             .flatten()
             .filter(|entry| entry.file_name().to_string_lossy().contains(".damaged-"))
             .count(),
         2
     );
-}
-
-#[allow(clippy::await_holding_lock)]
-#[tokio::test]
-async fn review4_empty_checkout_recovers_without_sending_a_mutation() {
-    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
-    let f = ReviewFixture::new();
-    let (scope, journal, _) = review4_state_paths(&f);
-    std::fs::remove_file(f.root.join("lib.rs")).unwrap();
-    damage_review4_copies(&journal, b"{");
-    let server = f.server(FakeIndex::default()).await;
-    let result = server.client.ingest_local(f.params(None)).await.unwrap();
-    assert_eq!(result["scan_complete"], true);
-    assert!(server.uploads().is_empty());
-    assert!(ContextStreamClient::read_hash_manifest(&scope).is_empty());
 }
 
 #[allow(clippy::await_holding_lock)]

@@ -2805,7 +2805,6 @@ impl ToolHandler for ProjectTool {
                     })?;
 
                 let mapping_removed = mcp_session::auto_init::remove_global_mapping(&target).await;
-                ContextStreamClient::clear_index_status(&target);
                 // Also clear the per-folder .contextstream/config.json project
                 // scope — it's a fallback the PostToolUse persist path uses to
                 // re-resolve scope, so leaving it would let the mapping be
@@ -2813,6 +2812,15 @@ impl ToolHandler for ProjectTool {
                 // re-seed this action is meant to close).
                 let local_config_cleared =
                     mcp_session::auto_init::clear_local_config_project(&target).await;
+                let ingest_state_pruned = if local_config_cleared {
+                    let root = target.clone();
+                    tokio::task::spawn_blocking(move || {
+                        ContextStreamClient::prune_retired_checkout_ingest_state(&root)
+                    }).await.unwrap_or(false)
+                } else {
+                    false
+                };
+                ContextStreamClient::clear_index_status(&target);
 
                 // If the active session points at this folder, clear its project
                 // scope so the in-session aging tick stops treating it as a
@@ -2849,6 +2857,7 @@ impl ToolHandler for ProjectTool {
                         "folder_path": target,
                         "mapping_removed": mapping_removed,
                         "index_status_cleared": true,
+                        "ingest_state_pruned": ingest_state_pruned,
                         "local_config_cleared": local_config_cleared,
                         "session_scope_cleared": session_scope_cleared,
                     }),

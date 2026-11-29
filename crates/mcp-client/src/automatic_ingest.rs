@@ -9,6 +9,7 @@ use tokio::time::Instant;
 
 const FIRST_RETRY_SECS: u64 = 15;
 const MAX_RETRY_SECS: u64 = 5 * 60;
+const MAX_DELETION_RETRIES: usize = 4096;
 const RETRY_HISTORY_MS: u64 = 30 * 60 * 1000;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -48,7 +49,12 @@ impl Retry {
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct CheckoutIngestState {
-    divergence: HashMap<String, (String, Retry)>,
+    #[serde(default, rename = "divergence")]
+    legacy_divergence: HashMap<String, (String, Retry)>,
+    #[serde(default)]
+    probe_retry: Option<Retry>,
+    #[serde(default)]
+    deletion_overflow: Option<Retry>,
     deletions: HashMap<String, Retry>,
     /// Journaled before a POST and removed only after a definitive result.
     /// There is no expiry: elapsed time alone cannot resolve an ambiguous write.
@@ -59,7 +65,49 @@ impl CheckoutIngestState {
     pub(super) fn deletion_held(&self, path: &str) -> bool {
         self.deletions
             .get(path)
+            .or(self.deletion_overflow.as_ref())
             .is_some_and(|retry| retry.held(now_ms()))
+    }
+
+    pub(super) fn should_probe(&self) -> bool {
+        self.probe_retry
+            .as_ref()
+            .is_none_or(|retry| !retry.held(now_ms()))
+    }
+
+    fn sweep_retries(&mut self, now: u64) -> bool {
+        let mut changed = !self.legacy_divergence.is_empty();
+        self.legacy_divergence.clear();
+        let before = self.deletions.len();
+        self.deletions.retain(|_, retry| {
+            changed |= retry.rebase(now);
+            retry.recent(now)
+        });
+        for retry in [&mut self.probe_retry, &mut self.deletion_overflow] {
+            if let Some(entry) = retry {
+                changed |= entry.rebase(now);
+                if !entry.recent(now) {
+                    *retry = None;
+                    changed = true;
+                }
+            }
+        }
+        if self.deletions.len() > MAX_DELETION_RETRIES {
+            // Migrate oversized journals without losing the holds of removed paths.
+            let mut entries: Vec<_> = std::mem::take(&mut self.deletions).into_iter().collect();
+            entries.sort_unstable_by_key(|(_, retry)| std::cmp::Reverse(retry.deadline_ms));
+            let overflow = &entries[MAX_DELETION_RETRIES].1;
+            if self
+                .deletion_overflow
+                .as_ref()
+                .is_none_or(|retry| retry.deadline_ms < overflow.deadline_ms)
+            {
+                self.deletion_overflow = Some(overflow.clone());
+            }
+            entries.truncate(MAX_DELETION_RETRIES);
+            self.deletions.extend(entries);
+        }
+        changed || before != self.deletions.len()
     }
 }
 
@@ -247,17 +295,9 @@ fn access<T>(
                 StateCopies::Replica(state) => (state, true),
                 StateCopies::Missing => (CheckoutIngestState::default(), false),
             };
-        let mut rebased = false;
-        let now = now_ms();
-        for retry in state
-            .deletions
-            .values_mut()
-            .chain(state.divergence.values_mut().map(|(_, retry)| retry))
-        {
-            rebased |= retry.rebase(now);
-        }
+        let swept = state.sweep_retries(now_ms());
         // Read-only closures may move the loaded state to their result.
-        if recovered || rebased {
+        if recovered || swept {
             save_journal(&journal, &state)?;
         }
         let (value, changed) = update(&mut state);
@@ -267,6 +307,32 @@ fn access<T>(
         Ok(value)
     })
     .ok_or_else(|| state_error("could not acquire the checkout state lock"))?
+}
+
+pub(super) fn prune_retired_journal(manifest: &Path) -> bool {
+    let journal = manifest.with_extension("ingest-state.json");
+    let copies = [journal.with_extension("backup.json"), journal];
+    if !copies
+        .iter()
+        .all(|path| match read_state_copy::<CheckoutIngestState>(path) {
+            Ok(state) => state.uncertain.is_empty(),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        })
+    {
+        return false;
+    }
+    copies.iter().all(|path| match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    })
+}
+
+pub(super) fn sweep_existing(scope: &HashManifestScope) -> Result<()> {
+    let (_, path) = checkout_state_paths(scope)?;
+    if path.exists() || path.with_extension("backup.json").exists() {
+        access(scope, |_| ((), false))?;
+    }
+    Ok(())
 }
 
 pub(super) fn read(scope: &HashManifestScope) -> Result<CheckoutIngestState> {
@@ -284,45 +350,12 @@ pub(super) fn read_with_manifest(
     })
 }
 
-pub(super) fn should_probe(state: &CheckoutIngestState, hashes: &HashMap<String, String>) -> bool {
-    let now = now_ms();
-    hashes.is_empty()
-        || hashes.iter().any(|(path, hash)| {
-            state
-                .divergence
-                .get(path)
-                .is_none_or(|(held_hash, retry)| held_hash != hash || !retry.held(now))
-        })
-}
-
-pub(super) fn record_probe(
-    scope: &HashManifestScope,
-    hashes: &HashMap<String, String>,
-    verified: bool,
-) -> Result<()> {
+pub(super) fn record_probe(scope: &HashManifestScope, verified: bool) -> Result<()> {
     access(scope, |state| {
         if verified {
-            let changed = !state.divergence.is_empty();
-            state.divergence.clear();
-            return ((), changed);
+            return ((), state.probe_retry.take().is_some());
         }
-        let now = now_ms();
-        state
-            .divergence
-            .retain(|path, (_, retry)| hashes.contains_key(path) && retry.recent(now));
-        if state.divergence.is_empty() && !hashes.is_empty() {
-            tracing::warn!(
-                path_count = hashes.len(),
-                "Automatic ingest is backing off verification of locally acknowledged files because the server's generation no longer verifies this checkout"
-            );
-        }
-        for (path, hash) in hashes {
-            let previous = state.divergence.get(path).filter(|(held, _)| held == hash);
-            if previous.is_none_or(|(_, retry)| !retry.held(now)) {
-                let retry = Retry::next(previous.map(|(_, retry)| retry), now);
-                state.divergence.insert(path.clone(), (hash.clone(), retry));
-            }
-        }
+        state.probe_retry = Some(Retry::next(state.probe_retry.as_ref(), now_ms()));
         ((), true)
     })
 }
@@ -333,17 +366,14 @@ pub(super) fn filter_deletions(
     present_paths: impl IntoIterator<Item = impl AsRef<str>>,
 ) -> Result<Vec<String>> {
     access(scope, |state| {
-        let now = now_ms();
         let before = state.deletions.len();
-        state.deletions.retain(|_, retry| retry.recent(now));
         for path in present_paths {
             state.deletions.remove(path.as_ref());
         }
         let changed = before != state.deletions.len();
         let mut deferred = Vec::new();
         deletes.retain(|path| {
-            let previous = state.deletions.get(path);
-            if previous.is_some_and(|retry| retry.held(now)) {
+            if state.deletion_held(path) {
                 deferred.push(path.clone());
                 return false;
             }
@@ -377,6 +407,7 @@ pub(super) fn begin_post<'a>(
 pub(super) enum JournalCheckpoint {
     Written,
     Refusal,
+    RequestPrepared,
 }
 
 #[cfg(test)]
@@ -412,10 +443,29 @@ fn journal_checkpoint(scope: &HashManifestScope, checkpoint: JournalCheckpoint) 
     }
 }
 
+#[cfg(test)]
+pub(super) fn request_prepared(path: &str) {
+    if let Some(project) = path
+        .strip_prefix("/projects/")
+        .and_then(|path| path.strip_suffix("/files/ingest"))
+        .and_then(|project| uuid::Uuid::parse_str(project).ok())
+    {
+        let pause = journal_checkpoints()
+            .lock()
+            .unwrap()
+            .remove(&(project, JournalCheckpoint::RequestPrepared));
+        if let Some(pause) = pause {
+            pause();
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct MutationAttempt {
     pub(super) newly_uncertain: Vec<String>,
     previous_deletions: HashMap<String, Option<Retry>>,
+    overflow_paths: HashSet<String>,
+    previous_overflow: Option<Retry>,
 }
 
 impl MutationAttempt {
@@ -433,15 +483,21 @@ impl MutationAttempt {
                     true
                 }
             });
+            let had_overflow = !self.overflow_paths.is_empty();
             for path in withdrawn {
-                match self.previous_deletions.remove(path).flatten() {
-                    Some(previous) => {
+                self.overflow_paths.remove(path);
+                match self.previous_deletions.remove(path) {
+                    Some(Some(previous)) => {
                         state.deletions.insert(path.clone(), previous);
                     }
-                    None => {
+                    Some(None) => {
                         state.deletions.remove(path);
                     }
+                    None => {}
                 }
+            }
+            if had_overflow && self.overflow_paths.is_empty() {
+                state.deletion_overflow = self.previous_overflow.take();
             }
             ((), true)
         })
@@ -461,8 +517,14 @@ pub(super) fn begin_mutation<'a>(
             .collect();
         let now = now_ms();
         let mut previous_deletions = HashMap::new();
+        let mut overflow_paths = HashSet::new();
+        let previous_overflow = state.deletion_overflow.clone();
         for path in deletions {
             let previous = state.deletions.get(path);
+            if previous.is_none() && state.deletions.len() >= MAX_DELETION_RETRIES {
+                overflow_paths.insert(path.clone());
+                continue;
+            }
             previous_deletions.insert(path.clone(), previous.cloned());
             // A physical retry caused by an adaptive payload split belongs to
             // the same attempt window and should not grow the delay again.
@@ -472,11 +534,20 @@ pub(super) fn begin_mutation<'a>(
                     .insert(path.clone(), Retry::next(previous, now));
             }
         }
-        let changed = !newly_uncertain.is_empty() || !previous_deletions.is_empty();
+        if !overflow_paths.is_empty()
+            && previous_overflow
+                .as_ref()
+                .is_none_or(|retry| !retry.held(now))
+        {
+            state.deletion_overflow = Some(Retry::next(previous_overflow.as_ref(), now));
+        }
+        let changed = !newly_uncertain.is_empty() || !deletions.is_empty();
         (
             MutationAttempt {
                 newly_uncertain,
                 previous_deletions,
+                overflow_paths,
+                previous_overflow,
             },
             changed,
         )

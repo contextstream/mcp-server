@@ -2309,6 +2309,17 @@ pub struct MemorySearchResponse {
 pub type SessionRefreshHook = Arc<
     dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync,
 >;
+struct PreparedRequest {
+    builder: reqwest::RequestBuilder,
+    config: Config,
+    auth: Option<AuthOverride>,
+    api_path: String,
+    url: String,
+    options: RequestOptions,
+    is_write: bool,
+    resend_unsafe: bool,
+    review_cred_only: bool,
+}
 
 /// ContextStream API client.
 #[derive(Clone)]
@@ -5058,13 +5069,33 @@ impl ContextStreamClient {
         options: Option<RequestOptions>,
         allow_auth_refresh_replay: bool,
     ) -> Result<T> {
-        let options = options.unwrap_or_default();
+        let request = self
+            .prepare_request(
+                method,
+                path,
+                infer_workspace_id_from_body(&body),
+                options.unwrap_or_default(),
+            )
+            .await?;
+        self.send_prepared_request(request, body, allow_auth_refresh_replay)
+            .await
+    }
+
+    async fn prepare_request(
+        &self,
+        method: &str,
+        path: &str,
+        body_workspace: Option<Uuid>,
+        options: RequestOptions,
+    ) -> Result<PreparedRequest> {
         let config = self.config().await;
 
         // Resolve per-request auth: explicit options > task-local > config
-        let task_auth = get_task_auth_override();
-        let effective_auth: Option<&AuthOverride> =
-            options.auth_override.as_ref().or(task_auth.as_ref());
+        let auth = options
+            .auth_override
+            .clone()
+            .or_else(get_task_auth_override);
+        let effective_auth = auth.as_ref();
         let review_cred_only = is_review_credential_only_request(effective_auth, &config);
 
         // Build URL (enforcing strict path + method + parsed URL allowlist before send in review-credential mode)
@@ -5096,9 +5127,9 @@ impl ContextStreamClient {
         req = req.header("Content-Type", "application/json");
         req = req.header("User-Agent", &config.user_agent);
 
-        let auth = effective_auth;
+        let header_auth = effective_auth;
         if review_cred_only {
-            let cred = effective_review_credential(auth, &config).ok_or_else(|| {
+            let cred = effective_review_credential(header_auth, &config).ok_or_else(|| {
                 Error::Tool(
                     "Missing review capsule credential for X-Capsule-Credential request."
                         .to_string(),
@@ -5111,30 +5142,33 @@ impl ContextStreamClient {
             req = with_api_forwarder_header(req);
         } else {
             // Add auth
-            if let Some(key) = auth
+            if let Some(key) = header_auth
                 .and_then(|a| a.api_key.as_ref())
                 .or(config.api_key.as_ref())
             {
                 req = req.header("X-API-Key", key);
-            } else if let Some(jwt) = auth.and_then(|a| a.jwt.as_ref()).or(config.jwt.as_ref()) {
+            } else if let Some(jwt) = header_auth
+                .and_then(|a| a.jwt.as_ref())
+                .or(config.jwt.as_ref())
+            {
                 req = req.header("Authorization", format!("Bearer {}", jwt));
             }
 
             // Add workspace ID header (matches TypeScript: authOverride, options, body, path, default)
-            let workspace_id: Option<Uuid> = auth
+            let workspace_id: Option<Uuid> = header_auth
                 .and_then(|a| a.workspace_id)
                 .or(options.workspace_id)
-                .or(infer_workspace_id_from_body(&body))
+                .or(body_workspace)
                 .or(infer_workspace_id_from_path(&api_path))
                 .or(config.default_workspace_id);
             if let Some(id) = workspace_id {
                 req = req.header("X-Workspace-Id", id.to_string());
             }
 
-            if let Some(traffic_class) = auth.and_then(|value| value.traffic_class) {
+            if let Some(traffic_class) = header_auth.and_then(|value| value.traffic_class) {
                 req = req.header(TrafficClass::HEADER_NAME, traffic_class.as_header_value());
             }
-            if let Some(client) = auth.and_then(|value| value.client) {
+            if let Some(client) = header_auth.and_then(|value| value.client) {
                 if !request_options_has_header(&options, CLIENT_HEADER) {
                     req = req.header(CLIENT_HEADER, client.as_str());
                 }
@@ -5181,16 +5215,51 @@ impl ContextStreamClient {
             req = req.header(IDEMPOTENCY_KEY_HEADER, Uuid::new_v4().to_string());
         }
 
+        #[cfg(test)]
+        automatic_ingest::request_prepared(path);
+
+        Ok(PreparedRequest {
+            builder: req,
+            config,
+            auth,
+            api_path,
+            url,
+            options,
+            is_write,
+            resend_unsafe,
+            review_cred_only,
+        })
+    }
+
+    async fn send_prepared_request<T: DeserializeOwned, B: Serialize>(
+        &self,
+        request: PreparedRequest,
+        body: Option<B>,
+        allow_auth_refresh_replay: bool,
+    ) -> Result<T> {
+        let PreparedRequest {
+            builder: mut req,
+            config,
+            auth,
+            api_path,
+            url,
+            options,
+            is_write,
+            resend_unsafe,
+            review_cred_only,
+        } = request;
+        let effective_auth = auth.as_ref();
+
         // Add body
         if let Some(ref b) = body {
             if review_cred_only {
-                debug!("{} {} (review-credential mode)", method, api_path);
+                debug!("{} (review-credential mode)", api_path);
             } else if let Ok(body_json) = serde_json::to_value(b) {
-                debug!("{} {} body: {}", method, url, body_json);
+                debug!("{} body: {}", url, body_json);
             }
             req = req.json(b);
         } else {
-            debug!("{} {} (no body)", method, url);
+            debug!("{} (no body)", url);
         }
 
         // Default 30s for most API calls; 10s for agent writes. Long-running
@@ -7781,11 +7850,11 @@ impl ContextStreamClient {
     /// may use a replica for inexpensive UI polling; zero-batch ingest must not
     /// refresh local readiness from replica-lagged pre-move/pre-purge state.
     async fn project_index_status_primary(&self, id: Uuid) -> Result<serde_json::Value> {
-        self.get(&format!(
-            "/projects/{}/index/status?consistency=primary&view=attestation",
-            id
-        ))
-        .await
+        self.get(&Self::primary_attestation_path(id)).await
+    }
+
+    fn primary_attestation_path(id: Uuid) -> String {
+        format!("/projects/{id}/index/status?consistency=primary&view=attestation")
     }
 
     fn validate_primary_index_attestation_scope(
@@ -8884,9 +8953,33 @@ impl ContextStreamClient {
             // local manifest and repair the current checkout in this same
             // invocation. Proven terminal targeted commits refresh the stored
             // attestation, avoiding a full repair after ordinary edits.
-            let probe =
-                !automatic_delta || automatic_ingest::should_probe(&ingest_state, &new_hashes);
-            let status = if probe {
+            let probe = !automatic_delta || ingest_state.should_probe();
+            let status = if automatic_delta {
+                if probe {
+                    // A single opportunistic read. A failed read is paced here
+                    // without putting the checkout's content writes in backoff.
+                    self.get_without_session_refresh(
+                        &Self::primary_attestation_path(project_id),
+                        RequestOptions {
+                            timeout: Some(Duration::from_secs(5)),
+                            retries: Some(0),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .ok()
+                    .filter(|status| {
+                        Self::validate_primary_index_attestation_scope(
+                            status,
+                            project_id,
+                            expected_workspace_id,
+                        )
+                        .is_ok()
+                    })
+                } else {
+                    None
+                }
+            } else {
                 let result = match primary_attestation_task.take() {
                     Some(task) => task.await.map_err(|error| {
                         Error::Validation(format!("Primary attestation task failed: {error}"))
@@ -8902,21 +8995,21 @@ impl ContextStreamClient {
                 match result {
                     Ok(status) => Some(status),
                     Err(error) => {
-                        if !automatic_delta {
-                            Self::clear_index_status(&params.path);
-                            let _ = Self::invalidate_hash_manifest_data_three_way(
-                                &manifest_scope,
-                                &manifest_base_data,
-                            );
-                        }
+                        Self::clear_index_status(&params.path);
+                        let _ = Self::invalidate_hash_manifest_data_three_way(
+                            &manifest_scope,
+                            &manifest_base_data,
+                        );
                         return Err(error);
                     }
                 }
-            } else {
-                None
             };
             let remote_attestation = status.as_ref().and_then(Self::committed_index_attestation);
-            let local_attestation = Self::local_server_index_attestation(&params.path);
+            let local_attestation = if automatic_delta {
+                Self::last_checkout_index_attestation(&params.path, &manifest_scope)
+            } else {
+                Self::local_server_index_attestation(&params.path)
+            };
             let cached_fingerprints_stable = Self::cached_scan_fingerprints_still_match(
                 &local_root_abs,
                 &content_paths,
@@ -8929,9 +9022,8 @@ impl ContextStreamClient {
             {
                 if automatic_delta {
                     let scope = manifest_scope.clone();
-                    let hashes = new_hashes.clone();
                     ingest_lease
-                        .run_blocking(move || automatic_ingest::record_probe(&scope, &hashes, true))
+                        .run_blocking(move || automatic_ingest::record_probe(&scope, true))
                         .await?;
                 }
                 if scan_complete {
@@ -8980,12 +9072,19 @@ impl ContextStreamClient {
             if automatic_delta {
                 if probe {
                     let scope = manifest_scope.clone();
-                    let hashes = new_hashes.clone();
                     ingest_lease
-                        .run_blocking(move || {
-                            automatic_ingest::record_probe(&scope, &hashes, false)
-                        })
+                        .run_blocking(move || automatic_ingest::record_probe(&scope, false))
                         .await?;
+                }
+                if probe && scan_complete {
+                    Self::mutate_index_status_entry(&params.path, project_id, |entry| {
+                        if let Some(proof) = entry.remove("server_index_attestation") {
+                            entry.insert(
+                                "last_verified_server_index_attestation".to_string(),
+                                proof,
+                            );
+                        }
+                    });
                 }
                 if cached_fingerprints_stable {
                     let desired_manifest = HashManifestData {
@@ -8998,9 +9097,6 @@ impl ContextStreamClient {
                         &desired_manifest,
                     );
                     Self::apply_scan_cursor_update(&scan.cursor_update);
-                    if probe && scan_complete {
-                        Self::write_unverified_index_status(&params.path, project_id);
-                    }
                 }
                 on_progress(IngestProgressEvent::Complete {
                     files_uploaded: 0,
@@ -10875,6 +10971,20 @@ impl ContextStreamClient {
             ProjectIngestLease::pace_automatic_upload(project_id).await;
         }
         let no_replay = automatic || manifest_scope.is_some();
+        let request = self
+            .prepare_request(
+                "POST",
+                &ingest_path,
+                Some(expected_workspace_id),
+                RequestOptions {
+                    extra_headers: Some(extra_headers),
+                    timeout: Some(Duration::from_secs(60)),
+                    // A timeout may already have enqueued a job.
+                    retries: no_replay.then_some(0),
+                    ..Default::default()
+                },
+            )
+            .await?;
         let newly_uncertain = if let Some(context) = receipt_context {
             let scope = context.scope.clone();
             let files = file_paths.clone();
@@ -10888,22 +10998,26 @@ impl ContextStreamClient {
                         deletes.as_deref().unwrap_or_default(),
                     )?;
                     if let Some(paths) = deletes.as_mut() {
-                        while !paths.is_empty() {
-                            let mut withdrawn = std::collections::HashSet::new();
-                            paths.retain(|path| {
-                                if Self::is_current_tombstone(&scope.checkout_root, path) {
-                                    true
-                                } else {
-                                    withdrawn.insert(path.clone());
-                                    false
-                                }
-                            });
-                            if withdrawn.is_empty() {
-                                break;
+                        let mut withdrawn = std::collections::HashSet::new();
+                        paths.retain(|path| {
+                            if Self::is_current_tombstone(&scope.checkout_root, path) {
+                                true
+                            } else {
+                                withdrawn.insert(path.clone());
+                                false
                             }
-                            // A rollback also writes the journal, so check survivors
-                            // again before returning to the HTTP dispatch.
+                        });
+                        if !withdrawn.is_empty() {
                             attempt.withdraw_unsent_deletions(&scope, &withdrawn)?;
+                            // One rollback can itself take time. If more paths
+                            // changed, defer the remaining tombstones together.
+                            if paths
+                                .iter()
+                                .any(|path| !Self::is_current_tombstone(&scope.checkout_root, path))
+                            {
+                                let remaining = paths.drain(..).collect();
+                                attempt.withdraw_unsent_deletions(&scope, &remaining)?;
+                            }
                         }
                     }
                     Ok((attempt.newly_uncertain, deletes))
@@ -10936,24 +11050,7 @@ impl ContextStreamClient {
             }
         }
         let result = self
-            .request_with_replay::<serde_json::Value, _>(
-                "POST",
-                &ingest_path,
-                Some(body),
-                Some(RequestOptions {
-                    extra_headers: if extra_headers.is_empty() {
-                        None
-                    } else {
-                        Some(extra_headers)
-                    },
-                    timeout: Some(Duration::from_secs(60)),
-                    // An ambiguous timeout can already have enqueued a job.
-                    // Leave retries to the slower checkout-level pass.
-                    retries: no_replay.then_some(0),
-                    ..Default::default()
-                }),
-                !no_replay,
-            )
+            .send_prepared_request::<serde_json::Value, _>(request, Some(body), !no_replay)
             .await;
         match &result {
             Ok(_) => {
@@ -11937,6 +12034,23 @@ impl ContextStreamClient {
             .map(ToString::to_string)
     }
 
+    fn last_checkout_index_attestation(
+        folder_path: &str,
+        scope: &HashManifestScope,
+    ) -> Option<String> {
+        let (folder, info) = Self::best_local_index_entry(folder_path)?;
+        if Self::normalize_match_path(Path::new(&folder)) != Path::new(&scope.checkout_root)
+            || info["hash_manifest_scope"].as_str() != Some(scope.scope_id.as_str())
+        {
+            return None;
+        }
+        info["server_index_attestation"]
+            .as_str()
+            .or_else(|| info["last_verified_server_index_attestation"].as_str())
+            .filter(|proof| !proof.trim().is_empty())
+            .map(ToString::to_string)
+    }
+
     fn parse_index_entry_time(
         info: &serde_json::Value,
         key: &str,
@@ -11954,8 +12068,7 @@ impl ContextStreamClient {
 
     fn index_entry_is_ready(info: &serde_json::Value) -> bool {
         Self::index_entry_age_secs(info, "indexed_at")
-            .map(|secs| secs <= LOCAL_INDEX_READY_MAX_AGE_SECS)
-            .unwrap_or(false)
+            .is_some_and(|secs| secs <= LOCAL_INDEX_READY_MAX_AGE_SECS)
     }
 
     fn index_entry_is_recently_started(info: &serde_json::Value) -> bool {
@@ -12002,6 +12115,7 @@ impl ContextStreamClient {
         let indexed_commit = Self::git_head_sha(folder_path);
         let now = Utc::now();
         Self::mutate_index_status_entry(folder_path, project_id, |entry| {
+            entry.remove("last_verified_server_index_attestation");
             entry.insert(
                 "indexed_at".to_string(),
                 serde_json::json!(now.to_rfc3339()),
@@ -12032,6 +12146,7 @@ impl ContextStreamClient {
         server_index_attestation: &str,
     ) {
         Self::mutate_index_status_entry(folder_path, project_id, |entry| {
+            entry.remove("last_verified_server_index_attestation");
             entry.insert(
                 "server_index_attestation".to_string(),
                 serde_json::json!(server_index_attestation),
@@ -12043,6 +12158,7 @@ impl ContextStreamClient {
         let indexed_commit = Self::git_head_sha(folder_path);
         let now = Utc::now();
         Self::mutate_index_status_entry(folder_path, project_id, |entry| {
+            entry.remove("last_verified_server_index_attestation");
             entry.insert(
                 "indexed_at".to_string(),
                 serde_json::json!(now.to_rfc3339()),
@@ -12062,6 +12178,7 @@ impl ContextStreamClient {
 
     fn clear_server_index_attestation(folder_path: &str, project_id: Uuid) {
         Self::mutate_index_status_entry(folder_path, project_id, |entry| {
+            entry.remove("last_verified_server_index_attestation");
             entry.remove("server_index_attestation");
         });
     }
@@ -12104,6 +12221,7 @@ impl ContextStreamClient {
                 serde_json::json!(indexed_at.to_rfc3339()),
             );
             entry.remove("server_index_attestation");
+            entry.remove("last_verified_server_index_attestation");
             entry.remove("indexing_started_at");
         });
     }
@@ -12169,6 +12287,14 @@ impl ContextStreamClient {
 
     fn register_hash_manifest_scope(folder_path: &str, scope: &HashManifestScope) {
         Self::mutate_index_status_entry(folder_path, scope.project_id, |entry| {
+            if entry
+                .get("hash_manifest_scope")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|previous| previous != scope.scope_id)
+            {
+                entry.remove("server_index_attestation");
+                entry.remove("last_verified_server_index_attestation");
+            }
             entry.insert(
                 "workspace_id".to_string(),
                 serde_json::json!(scope.workspace_id.to_string()),
@@ -12187,6 +12313,88 @@ impl ContextStreamClient {
                 let _ = std::fs::remove_file(&legacy_path);
             });
         }
+    }
+
+    /// Sweep the current checkout's retry deadlines once when its watcher starts.
+    pub fn sweep_checkout_ingest_retries(folder_path: &str, project_id: Uuid, workspace_id: Uuid) {
+        if local_files_denied() {
+            return;
+        }
+        let Ok(guard) = Self::local_checkout_guard(folder_path, project_id, workspace_id) else {
+            return;
+        };
+        if let Ok(scope) =
+            Self::hash_manifest_scope(folder_path, project_id, workspace_id, guard.as_deref())
+        {
+            let _ = automatic_ingest::sweep_existing(&scope);
+        }
+    }
+
+    /// Called only after an explicit local binding removal. Preserve all state
+    /// if a sender owns the project lease or an upload receipt still exists.
+    pub fn prune_retired_checkout_ingest_state(folder_path: &str) -> bool {
+        let prune = || -> Option<bool> {
+            let (indexed_folder, entry) = Self::best_local_index_entry(folder_path)?;
+            let root = std::fs::canonicalize(folder_path).ok()?;
+            if Self::normalize_match_path(Path::new(&indexed_folder)) != root {
+                return None;
+            }
+            let project = Uuid::parse_str(entry["project_id"].as_str()?).ok()?;
+            let workspace = Uuid::parse_str(entry["workspace_id"].as_str()?).ok()?;
+            let scope_id = entry["hash_manifest_scope"].as_str()?;
+            if scope_id.len() != 64 || !scope_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return None;
+            }
+            let _lease = ProjectIngestLease::acquire(project).ok()?;
+            let config =
+                Self::bounded_text_file(&root.join(".contextstream/config.json"), 1024 * 1024)
+                    .ok()?;
+            let config = crate::json::parse_value_without_duplicate_keys(&config).ok()?;
+            if config.as_object()?.contains_key("project_id") {
+                return None;
+            }
+            let receipt = Self::pending_scan_receipt_path(folder_path, project, workspace)?;
+            let absent = |path: &Path| {
+                std::fs::symlink_metadata(path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            };
+            if !absent(&receipt) || !absent(&receipt.with_extension("backup.json")) {
+                return None;
+            }
+
+            let manifest_path = Self::legacy_hash_manifest_path(project)?
+                .with_extension("")
+                .join(format!("{scope_id}.json"));
+            // Recover the old checkout identity from the manifest: the
+            // workspace-only config can no longer authorize that identity.
+            let manifest: ScopedHashManifest =
+                automatic_ingest::read_state_copy(&manifest_path).ok()?;
+            let scope = Self::hash_manifest_scope(
+                folder_path,
+                project,
+                workspace,
+                Some(&manifest.checkout_identity),
+            )
+            .ok()?;
+            if scope.scope_id != scope_id
+                || manifest.project_id != project
+                || manifest.workspace_id != workspace
+                || manifest.checkout_root != scope.checkout_root
+            {
+                return None;
+            }
+            let non_git = Self::hash_manifest_scope(folder_path, project, workspace, None).ok()?;
+            let guard = (scope != non_git).then_some(scope.checkout_identity.as_str());
+            let removed = Self::with_local_state_lock(&manifest_path, || {
+                automatic_ingest::prune_retired_journal(&manifest_path)
+                    && std::fs::remove_file(&manifest_path).is_ok()
+            })?;
+            if removed {
+                Self::reset_scan_cursor_for_scope(folder_path, project, workspace, guard);
+            }
+            Some(removed)
+        };
+        prune().unwrap_or(false)
     }
 
     /// Remove a folder's readiness entry from indexed-projects.json.

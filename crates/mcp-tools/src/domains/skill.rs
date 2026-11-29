@@ -3018,3 +3018,7 @@ mod import_forwarding_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "skill_scope_tests.rs"]
+mod skill_scope_tests;

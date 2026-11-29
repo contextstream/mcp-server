@@ -130,21 +130,6 @@ fn use_sync_commit(force_sync: bool, file_count: usize) -> bool {
     force_sync || file_count <= SYNC_COMMIT_MAX_FILES
 }
 
-/// Outcome of pushing one drained batch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PushOutcome {
-    /// Server committed synchronously (HTTP 200, no async job): the files are
-    /// searchable now, so the ledger entries can be cleared.
-    Committed,
-    /// Server enqueued an async job (HTTP 202): the edit is still pending, so
-    /// the ledger entries are retained for a later drain.
-    Pending(Vec<Uuid>),
-    /// Network/transport failure: retain and retry on the next drain.
-    Failed,
-    /// Retry windows are still open for some of the batch's deletions.
-    Deferred,
-}
-
 /// Run the drain, bounded by `deadline`. Best-effort: swallows all errors and
 /// never blocks the hook longer than `deadline`. Safe to call concurrently
 /// with the hook's context fetch (e.g. inside `tokio::join!`).
@@ -1106,6 +1091,46 @@ pub(crate) fn complete_reserved_submission(
     .flatten()
 }
 
+/// Finish only the paths the client settled or has a durable job for.
+pub(crate) fn finish_exact_ingest(
+    root: &str,
+    checkout: &str,
+    reservation: &PendingSubmissionReservation,
+    outcome: &mcp_client::client::HookIngestOutcome,
+) -> bool {
+    if !outcome.deferred_paths.is_empty() {
+        let deferred: HashSet<&str> = outcome.deferred_paths.iter().map(String::as_str).collect();
+        let trimmed = with_locked_dirty_ledger(|ledger| {
+            let Some(versions) = ledger
+                .get_mut("workspaces")
+                .and_then(|roots| roots.get_mut(root))
+                .and_then(|entry| entry.get_mut("pending_submissions"))
+                .and_then(|pending| pending.get_mut(&reservation.key))
+                .and_then(|receipt| receipt.get_mut("path_versions"))
+                .and_then(Value::as_object_mut)
+            else {
+                return (None, false);
+            };
+            versions.retain(|path, _| {
+                ContextStreamClient::safe_project_relative_path(checkout, path, false)
+                    .is_some_and(|relative| !deferred.contains(relative.as_str()))
+            });
+            (Some(versions.is_empty()), true)
+        })
+        .flatten();
+        match trimmed {
+            Some(true) => return cancel_pending_submission(root, reservation),
+            Some(false) => {}
+            None => return false,
+        }
+    }
+    if outcome.committed {
+        complete_reserved_submission(root, reservation, true).is_some()
+    } else {
+        finalize_pending_submission(root, reservation, &outcome.job_ids, false, Some(true))
+    }
+}
+
 #[cfg(test)]
 fn set_submission_content(
     data: &mut Value,
@@ -1475,28 +1500,46 @@ struct BuiltIngestBatch {
 
 /// Build an exact delta using the shared canonical containment, ignore,
 /// secret-name, size, UTF-8, and TOCTOU policy.
-fn build_ingest_batch(selected: &[String], project_root: &str) -> BuiltIngestBatch {
+fn build_ingest_batch(
+    selected: &[String],
+    project_root: &str,
+    filter: Option<&mcp_client::client::CheckoutIngestFilter>,
+    budget: usize,
+) -> BuiltIngestBatch {
     let mut batch = BuiltIngestBatch::default();
+    let mut deletions = Vec::new();
     for abs in selected {
-        match ContextStreamClient::targeted_text_file_decision(project_root, abs) {
-            TargetedFileDecision::Upload(payload) => {
-                batch.files.push(payload);
-                batch.completed.push(abs.clone());
-            }
-            TargetedFileDecision::Delete(relative) => {
-                batch.deleted_paths.push(relative);
-                batch.completed.push(abs.clone());
-            }
-            TargetedFileDecision::Reject if !Path::new(abs).exists() => {
-                if let Some(relative) =
-                    ContextStreamClient::safe_project_relative_path(project_root, abs, false)
-                {
-                    batch.deleted_paths.push(relative);
-                    batch.completed.push(abs.clone());
-                }
-            }
-            TargetedFileDecision::Reject => {}
+        if batch.files.len() >= budget {
+            break;
         }
+        let deletion = match ContextStreamClient::targeted_text_file_decision(project_root, abs) {
+            TargetedFileDecision::Upload(payload) => {
+                if filter.is_none_or(|filter| !filter.file_is_acknowledged(&payload)) {
+                    batch.files.push(payload);
+                }
+                batch.completed.push(abs.clone());
+                continue;
+            }
+            TargetedFileDecision::Delete(relative) => Some(relative),
+            TargetedFileDecision::Reject if !Path::new(abs).exists() => {
+                ContextStreamClient::safe_project_relative_path(project_root, abs, false)
+            }
+            TargetedFileDecision::Reject => None,
+        };
+        if let Some(relative) = deletion {
+            if filter.is_some_and(|filter| filter.deletion_is_acknowledged(&relative)) {
+                batch.completed.push(abs.clone());
+            } else if deletions.len() < budget
+                && filter.is_none_or(|filter| !filter.deletion_is_held(&relative))
+            {
+                deletions.push((relative, abs));
+            }
+        }
+    }
+    // A due tombstone should not crowd out an edit later in the ledger.
+    for (relative, absolute) in deletions.into_iter().take(budget - batch.files.len()) {
+        batch.deleted_paths.push(relative);
+        batch.completed.push(absolute.clone());
     }
     batch
 }
@@ -1818,7 +1861,7 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
             &entries,
             None,
             |path| !protected_paths.contains(path) && super::post_tool_use::should_index(path),
-            budget,
+            usize::MAX,
         );
         if selected.is_empty() {
             continue;
@@ -1842,8 +1885,15 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
         ) else {
             continue;
         };
-        let batch = build_ingest_batch(&captured_paths, &tracked_root);
-        if batch.files.is_empty() && batch.deleted_paths.is_empty() {
+        let Ok(filter) = ContextStreamClient::checkout_ingest_filter(
+            &tracked_root,
+            fresh_cfg.project_id,
+            fresh_cfg.workspace_id,
+        ) else {
+            continue;
+        };
+        let batch = build_ingest_batch(&captured_paths, &tracked_root, Some(&filter), budget);
+        if batch.completed.is_empty() {
             continue;
         }
 
@@ -1860,7 +1910,8 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
             continue;
         };
         let reroot = super::post_tool_use::should_reroot_push(&tracked_root);
-        let wait_committed = use_sync_commit(force_sync, batch.completed.len());
+        let wait_committed =
+            use_sync_commit(force_sync, batch.files.len() + batch.deleted_paths.len());
         let submitted_versions = batch
             .completed
             .iter()
@@ -1892,64 +1943,53 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
         )
         .await
         {
-            PushOutcome::Committed => {
-                // Searchable now. Targeted writes update server attestation but
-                // never claim folder-wide coverage/indexed_at.
-                budget = budget.saturating_sub(batch.completed.len());
-                if complete_reserved_submission(&root, &reservation, true).is_none() {
+            Ok(outcome) => {
+                budget = budget.saturating_sub(outcome.submitted_paths);
+                if !finish_exact_ingest(&root, &tracked_root, &reservation, &outcome) {
                     let _ = cancel_pending_submission(&root, &reservation);
                 }
             }
-            PushOutcome::Pending(job_ids) => {
-                // Accepted but not yet committed (202): persist the exact job
-                // IDs + path versions so later drains poll rather than resend.
-                // The files remain dirty until terminal success is attested.
-                budget = budget.saturating_sub(batch.completed.len());
-                let _ =
-                    finalize_pending_submission(&root, &reservation, &job_ids, false, Some(true));
-            }
-            PushOutcome::Deferred | PushOutcome::Failed => {
-                // Retain entries and let the next drain retry.
+            Err(_) => {
                 let _ = cancel_pending_submission(&root, &reservation);
             }
         }
     }
 }
 
-/// Push a drained batch through the client on the non-billed system lane
-/// (`background=true` + `origin=dirty_drain`), carrying validated checkout
-/// provenance and per-file machine identity. When `wait_committed`, the server runs the
-/// synchronous commit lane so a 2xx means the files are searchable now.
-///
-/// Returns [`PushOutcome::Committed`] only on a synchronous 200 (no async job),
-/// [`PushOutcome::Pending`] on a 202 enqueue, and [`PushOutcome::Failed`] on a
-/// transport error.
 async fn post_ingest_batch(
     cfg: &super::post_tool_use::ProjectConfig,
     files: Vec<Value>,
     deleted_paths: Vec<String>,
     reroot: bool,
     wait_committed: bool,
-) -> PushOutcome {
+) -> mcp_types::Result<mcp_client::client::HookIngestOutcome> {
     let Some(root) = cfg.project_root.as_deref() else {
-        return PushOutcome::Failed;
+        return Err(mcp_types::Error::Validation(
+            "Dirty drain checkout binding is unavailable".into(),
+        ));
     };
     if mcp_client::validate_ingest_root(Path::new(root), &mcp_client::IngestRootOptions::from_env())
         .is_err()
     {
-        return PushOutcome::Failed;
+        return Err(mcp_types::Error::Validation(
+            "Dirty drain checkout binding is unavailable".into(),
+        ));
     }
     let Some(fresh_cfg) = super::post_tool_use::find_project_config(root, root) else {
-        return PushOutcome::Failed;
+        return Err(mcp_types::Error::Validation(
+            "Dirty drain checkout binding is unavailable".into(),
+        ));
     };
     if fresh_cfg.project_id != cfg.project_id
         || fresh_cfg.workspace_id != cfg.workspace_id
         || fresh_cfg.project_root != cfg.project_root
     {
-        return PushOutcome::Failed;
+        return Err(mcp_types::Error::Validation(
+            "Dirty drain checkout binding is unavailable".into(),
+        ));
     }
     let client = super::post_tool_use::build_hook_client(&fresh_cfg);
-    match client
+    client
         .ingest_files_from_hook(
             cfg.project_id,
             cfg.workspace_id,
@@ -1962,15 +2002,6 @@ async fn post_ingest_batch(
             wait_committed,
         )
         .await
-    {
-        // Accepted jobs have a shared receipt. Keep the dirty versions so
-        // the next drain can retry deletions that were held back.
-        Ok(outcome) if outcome.deletions_deferred => PushOutcome::Deferred,
-        Ok(outcome) if outcome.committed => PushOutcome::Committed,
-        Ok(outcome) if !outcome.job_ids.is_empty() => PushOutcome::Pending(outcome.job_ids),
-        Ok(_) => PushOutcome::Failed,
-        Err(_) => PushOutcome::Failed,
-    }
 }
 
 #[cfg(test)]
@@ -2769,7 +2800,7 @@ mod tests {
             invalid.to_string_lossy().into_owned(),
         ];
 
-        let batch = build_ingest_batch(&selected, dir.path().to_str().unwrap());
+        let batch = build_ingest_batch(&selected, dir.path().to_str().unwrap(), None, usize::MAX);
 
         assert_eq!(batch.files.len(), 1);
         assert_eq!(batch.files[0]["path"], "keep.rs");
@@ -2789,6 +2820,28 @@ mod tests {
             .contains(&invalid.to_string_lossy().into_owned()));
     }
 
+    #[test]
+    fn drain_budget_prioritizes_a_file_over_earlier_tombstones() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_str().unwrap();
+        let mut paths: Vec<_> = (0..40)
+            .map(|index| {
+                directory
+                    .path()
+                    .join(format!("earlier_{index}.rs"))
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let edit = directory.path().join("new.rs");
+        std::fs::write(&edit, "fn edit() {}").unwrap();
+        paths.push(edit.to_string_lossy().into_owned());
+        let batch = build_ingest_batch(&paths, root, None, 40);
+        assert_eq!(batch.files[0]["path"], "new.rs");
+        assert_eq!(batch.deleted_paths.len(), 39);
+        assert_eq!(batch.completed.len(), 40);
+    }
+
     #[cfg(unix)]
     #[test]
     fn batch_rejects_symlink_escape_without_clearing_ledger() {
@@ -2803,6 +2856,8 @@ mod tests {
         let batch = build_ingest_batch(
             &[escaped.to_string_lossy().into_owned()],
             dir.path().to_str().unwrap(),
+            None,
+            usize::MAX,
         );
 
         assert!(batch.files.is_empty());

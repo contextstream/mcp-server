@@ -10,6 +10,7 @@ struct FakeIndex {
     uploads: Vec<Value>,
     generation: u64,
     status_checks: usize,
+    graph_posts: usize,
     next_job: Option<Uuid>,
     job_completed: bool,
     reject_deletion: bool,
@@ -90,6 +91,9 @@ impl FakeServer {
                             json!({"committed": true, "files_indexed": indexed})
                         }
                         }
+                    } else if request.starts_with("POST ") && request.contains("/graph/ingest/") {
+                        state.graph_posts += 1;
+                        json!({"status": "queued"})
                     } else if request.contains("/ingest/jobs/") {
                         json!({"status": if state.job_completed { "completed" } else { "running" }, "files_failed": 0})
                     } else if request.contains("/index/status?") {
@@ -207,11 +211,11 @@ async fn automatic_ingest_touch_is_quiet_and_an_edit_sends_immediately() {
     assert_eq!(uploads.len(), 1);
     assert_eq!(uploads[0]["files"][0]["content"], "pub fn edited() {}\n");
 
-    let before = tokio::time::Instant::now();
+    let before = crate::client::automatic_ingest::clock_instant();
     std::fs::write(&path, "pub fn edited_again() {}\n").unwrap();
     server.hook(&root, project_id, workspace_id, vec![payload()], vec![]).await;
     assert_eq!(server.uploads()[1]["files"][0]["content"], "pub fn edited_again() {}\n");
-    assert!(before.elapsed() < Duration::from_secs(3), "a real edit has no project-wide cooldown");
+    assert_eq!(crate::client::automatic_ingest::clock_instant(), before, "a real edit has no project-wide cooldown");
     }).await;
 }
 
@@ -420,7 +424,7 @@ async fn automatic_ingest_backs_off_a_failed_deletion_without_holding_an_edit() 
         project_id, workspace_id, files, vec!["lib.rs".into()], true,
         Some("watch"), root.to_str(), false, true,
     );
-    assert!(attempt(vec![]).await.is_err());
+    assert_eq!(attempt(vec![]).await.unwrap().deferred_paths, ["lib.rs"]);
     let edit = root.join("edit.rs");
     std::fs::write(&edit, "fn changed() {}\n").unwrap();
     let payload = ContextStreamClient::targeted_text_file_payload(
@@ -555,6 +559,12 @@ async fn review_due_deletion_isolated_from_content() {
     assert_eq!(uploads.len(), 2);
     assert_eq!(uploads[0]["files"][0]["path"], "new.rs");
     assert_eq!(uploads[1]["deleted_paths"], json!(["lib.rs"]));
+    let fresh = ReviewFixture::new();
+    std::fs::remove_file(fresh.root.join("lib.rs")).unwrap();
+    let bulk = fresh.server(FakeIndex { reject_deletion: true, ..FakeIndex::default() }).await;
+    bulk.scan(&fresh.root, fresh.project, fresh.workspace, "keep_warm_daemon").await;
+    assert_eq!(bulk.index.lock().unwrap().graph_posts, 0, "rejected deletions do not request a graph build");
+
 }
 
 #[allow(clippy::await_holding_lock)]
@@ -647,3 +657,48 @@ async fn review_migration_acks_survive_a_partial_scan() {
         }
     }).await;
 }
+
+    #[tokio::test]
+    async fn deletion_attempts_double_up_to_the_cap_and_a_reappearance_resets_them() {
+        use crate::client::automatic_ingest::claim_deletions;
+        with_test_clock(async {
+            let _env = env_test_mutex()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let home = tempfile::tempdir().unwrap();
+            let _home = HomeEnvGuard(std::env::var_os("HOME"));
+            std::env::set_var("HOME", home.path());
+            let scope = ContextStreamClient::hash_manifest_scope(
+                home.path().to_str().unwrap(),
+                uuid::Uuid::new_v4(),
+                uuid::Uuid::new_v4(),
+                None,
+            )
+            .unwrap();
+            for delay in [15, 30, 60, 120, 240, 300, 300] {
+                let mut first = vec!["gone.rs".to_owned()];
+                assert!(claim_deletions(&scope, &mut first, [] as [&str; 0])
+                    .unwrap()
+                    .is_empty());
+                assert_eq!(first, ["gone.rs"]);
+
+                advance_test_clock(Duration::from_secs(delay - 1));
+                let mut again = vec!["gone.rs".to_owned()];
+                assert_eq!(
+                    claim_deletions(&scope, &mut again, [] as [&str; 0]).unwrap(),
+                    ["gone.rs"]
+                );
+                assert!(again.is_empty());
+                advance_test_clock(Duration::from_secs(1));
+            }
+            let mut deletes = vec!["gone.rs".to_owned()];
+            assert!(claim_deletions(&scope, &mut deletes, [] as [&str; 0])
+                .unwrap()
+                .is_empty());
+            claim_deletions(&scope, &mut Vec::new(), ["gone.rs"]).unwrap();
+            assert!(claim_deletions(&scope, &mut deletes, [] as [&str; 0])
+                .unwrap()
+                .is_empty());
+        })
+        .await;
+    }

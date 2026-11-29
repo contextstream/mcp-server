@@ -1616,6 +1616,14 @@ async fn flush_project_full(
     };
     match client.ingest_local(watch_ingest_params(target)).await {
         Ok(result) => {
+            if result
+                .get("reconciled_pending_scan")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                let _ = dirty_drain::cancel_pending_submission(&target.folder_path, &reservation);
+                return WatchFlushOutcome::NotSent(Some(retry()));
+            }
             let files = result
                 .get("files_indexed")
                 .and_then(|v| v.as_i64())
@@ -1734,22 +1742,25 @@ async fn flush_project_targeted(
         .await
     {
         Ok(outcome) => {
-            let remaining = if outcome.deletions_deferred {
-                // The shared client receipt already tracks accepted jobs.
-                // Leave these dirty versions for another pass through the filter.
-                let _ = dirty_drain::cancel_pending_submission(&target.folder_path, &reservation);
-                Some(retry())
+            let mut remaining = retry();
+            if dirty_drain::finish_exact_ingest(
+                &target.folder_path,
+                &target.folder_path,
+                &reservation,
+                &outcome,
+            ) {
+                remaining.paths.retain(|path| {
+                    ContextStreamClient::safe_project_relative_path(
+                        &target.folder_path,
+                        path,
+                        false,
+                    )
+                    .is_none_or(|relative| outcome.deferred_paths.contains(&relative))
+                });
             } else {
-                finalize_reserved_watch_submission(
-                    &target.folder_path,
-                    &reservation,
-                    outcome.committed,
-                    &outcome.job_ids,
-                    true,
-                )
-                .unwrap_or(true)
-                .then(retry)
-            };
+                let _ = dirty_drain::cancel_pending_submission(&target.folder_path, &reservation);
+            }
+            let remaining = (!remaining.paths.is_empty()).then_some(remaining);
             if outcome.submitted {
                 tracing::info!(
                     "watch: targeted ingest for {} ({} indexed, {} pending job(s))",

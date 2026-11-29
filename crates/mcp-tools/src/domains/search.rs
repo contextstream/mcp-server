@@ -6395,7 +6395,10 @@ async fn maybe_repair_active_index_before_search(
         Ok(Ok(result)) => {
             status.succeeded = true;
             let committed = result.committed;
-            status.complete = delta.complete() && targeted_all_known && committed;
+            status.complete = delta.complete()
+                && targeted_all_known
+                && committed
+                && result.deferred_paths.is_empty();
             if status.complete {
                 ContextStreamClient::write_index_status(folder_path, project_id);
             } else {
@@ -6600,7 +6603,7 @@ fn spawn_active_index_background_retry(
                 .await
             {
                 Ok(result) => {
-                    complete &= result.committed;
+                    complete &= result.committed && result.deferred_paths.is_empty();
                 }
                 Err(err) => {
                     hold_active_index_ingest(project_id, &folder_path, &err);

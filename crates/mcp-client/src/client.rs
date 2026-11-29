@@ -667,7 +667,9 @@ impl ProjectIngestLease {
             .unwrap_or_else(|error| error.into_inner())
             .get(&project_id)
             .map_or(Duration::ZERO, |last| {
-                INTERVAL.saturating_sub(last.elapsed())
+                INTERVAL.saturating_sub(
+                    automatic_ingest::clock_instant().saturating_duration_since(*last),
+                )
             });
         let stamp = Self::lock_path(project_id).map(|path| path.with_extension("last-upload"));
         let disk_wait = stamp
@@ -679,14 +681,15 @@ impl ProjectIngestLease {
             });
         let wait = local_wait.max(disk_wait);
         if !wait.is_zero() {
-            tokio::time::sleep(wait).await;
+            automatic_ingest::sleep(wait).await;
         }
         if let Some(stamp) = stamp {
             let _ = std::fs::write(stamp, b"1");
         }
         let mut recent = recent.lock().unwrap_or_else(|error| error.into_inner());
-        recent.retain(|_, last| last.elapsed() < INTERVAL);
-        recent.insert(project_id, tokio::time::Instant::now());
+        let now = automatic_ingest::clock_instant();
+        recent.retain(|_, last| now.saturating_duration_since(*last) < INTERVAL);
+        recent.insert(project_id, now);
     }
 
     /// Whether `error` is a refusal because another ingest of the project is
@@ -2501,20 +2504,74 @@ impl ContextStreamClient {
         })
     }
 
-    fn sensitive_cleanup_completed(project_id: Uuid) -> bool {
-        Self::sensitive_cleanup_marker_path(project_id).is_some_and(|path| path.is_file())
+    fn read_sensitive_cleanup(path: &Path) -> std::collections::HashSet<String> {
+        match std::fs::read(path) {
+            Ok(bytes) if bytes == b"sensitive-index-cleanup-v1\n" => {
+                Self::SENSITIVE_INDEX_TOMBSTONES.map(str::to_owned).into()
+            }
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Err(_) => Default::default(),
+        }
+    }
+
+    fn remaining_sensitive_cleanup(project_id: Uuid) -> Vec<String> {
+        let acknowledged = Self::sensitive_cleanup_marker_path(project_id)
+            .and_then(|path| {
+                Self::with_local_state_lock(&path, || Self::read_sensitive_cleanup(&path))
+            })
+            .unwrap_or_default();
+        Self::SENSITIVE_INDEX_TOMBSTONES
+            .into_iter()
+            .filter(|path| !acknowledged.contains(*path))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn acknowledge_ingest_paths<'a>(
+        scope: &HashManifestScope,
+        paths: impl IntoIterator<Item = &'a String>,
+    ) -> Result<()> {
+        let paths: Vec<_> = paths.into_iter().collect();
+        let cleanup: Vec<_> = paths
+            .iter()
+            .copied()
+            .filter(|path| Self::SENSITIVE_INDEX_TOMBSTONES.contains(&path.as_str()))
+            .collect();
+        if !cleanup.is_empty() {
+            Self::record_sensitive_cleanup(scope.project_id, cleanup)?;
+        }
+        automatic_ingest::acknowledge(scope, paths)
+    }
+
+    fn record_sensitive_cleanup<'a>(
+        project_id: Uuid,
+        paths: impl IntoIterator<Item = &'a String>,
+    ) -> Result<()> {
+        let lock_error = || Error::Validation("Could not lock migration acknowledgements".into());
+        let path = Self::sensitive_cleanup_marker_path(project_id).ok_or_else(lock_error)?;
+        Self::with_local_state_lock(&path, || {
+            let mut acknowledged = Self::read_sensitive_cleanup(&path);
+            let before = acknowledged.len();
+            acknowledged.extend(paths.into_iter().cloned());
+            if before != acknowledged.len() {
+                let bytes = serde_json::to_vec(&acknowledged)
+                    .map_err(|error| Error::Validation(error.to_string()))?;
+                Self::write_local_state_atomic(&path, &bytes).map_err(|error| {
+                    Error::Validation(format!(
+                        "Could not persist migration acknowledgements: {error}"
+                    ))
+                })?;
+            }
+            Ok(())
+        })
+        .ok_or_else(lock_error)?
     }
 
     fn mark_sensitive_cleanup_completed(project_id: Uuid) {
-        let Some(path) = Self::sensitive_cleanup_marker_path(project_id) else {
-            return;
-        };
-        let Some(parent) = path.parent() else {
-            return;
-        };
-        if std::fs::create_dir_all(parent).is_ok() {
-            let _ = std::fs::write(path, b"sensitive-index-cleanup-v1\n");
-        }
+        let _ = Self::record_sensitive_cleanup(
+            project_id,
+            &Self::SENSITIVE_INDEX_TOMBSTONES.map(str::to_owned),
+        );
     }
 
     fn scan_cursor_path(root_path: &str, cursor_scope: &str) -> Option<std::path::PathBuf> {
@@ -2938,6 +2995,10 @@ impl ContextStreamClient {
                 Some(receipt.receipt_id),
             ) {
                 return Err("could not commit pending scan cursor".to_string());
+            }
+            if let Some(jobs) = &receipt.job_paths {
+                Self::acknowledge_ingest_paths(&receipt.manifest_scope, jobs.values().flatten())
+                    .map_err(|error| error.to_string())?;
             }
             if receipt.sensitive_cleanup_pending {
                 Self::mark_sensitive_cleanup_completed(receipt.project_id);
@@ -3964,7 +4025,12 @@ impl ContextStreamClient {
                 )
                 .ok()
             })
-            .map(|scope| Self::read_hash_manifest_data(&scope).hashes)
+            .and_then(|scope| {
+                let state = automatic_ingest::read(&scope).ok()?;
+                let mut hashes = Self::read_hash_manifest_data(&scope).hashes;
+                hashes.retain(|path, _| !state.uncertain.contains(path));
+                Some(hashes)
+            })
             .unwrap_or_default();
         Self::partition_exact_files(&manifest, files)
     }
@@ -7827,6 +7893,7 @@ impl ContextStreamClient {
             let mut patch = receipt.manifest_patch;
             patch.retain(|entry| completed_paths.contains(&entry.path));
             if (!patch.is_empty() && !Self::apply_hash_manifest_patch(manifest_scope, &patch))
+                || Self::acknowledge_ingest_paths(manifest_scope, completed_paths).is_err()
                 || !Self::remove_pending_scan_receipt(&receipt_path, Some(receipt.receipt_id))
             {
                 return Err(Error::Validation(
@@ -8214,7 +8281,7 @@ impl ContextStreamClient {
         let reroot = params.reroot.unwrap_or(false);
         let mut force = params.force.unwrap_or(false);
         let automatic_delta =
-            background && !force && !reroot && origin.as_deref() != Some("hosted_refresh");
+            background && !force && !reroot && Self::is_background_ingest_origin(origin.as_deref());
         match self
             .reconcile_pending_scan_receipt(
                 &params.path,
@@ -8243,7 +8310,7 @@ impl ContextStreamClient {
             }
             PendingScanReceiptReconcile::Applied {
                 scan_complete: true,
-            } => {
+            } if origin.as_deref() != Some("watch") => {
                 on_progress(IngestProgressEvent::Complete {
                     files_uploaded: 0,
                     files_indexed: 0,
@@ -8264,9 +8331,7 @@ impl ContextStreamClient {
                     "reconciled_pending_scan": true,
                 }));
             }
-            PendingScanReceiptReconcile::Applied {
-                scan_complete: false,
-            } => {}
+            PendingScanReceiptReconcile::Applied { .. } => {}
             PendingScanReceiptReconcile::Reset => {
                 if automatic_delta {
                     Self::clear_server_index_attestation(&params.path, project_id);
@@ -8279,6 +8344,7 @@ impl ContextStreamClient {
                 force |= !automatic_delta;
             }
         }
+        let ingest_state = automatic_ingest::read(&manifest_scope)?;
         let manifest_base_data = Arc::new(Self::read_hash_manifest_data(&manifest_scope));
         let mut primary_attestation_task = if !automatic_delta
             && !force
@@ -8308,7 +8374,12 @@ impl ContextStreamClient {
         let scan_client = self.clone();
         let scan_path = params.path.clone();
         let scan_cursor_scope = cursor_scope.clone();
-        let scan_manifest = Arc::clone(&manifest_base_data);
+        let mut scan_manifest = Arc::clone(&manifest_base_data);
+        if !ingest_state.uncertain.is_empty() {
+            Arc::make_mut(&mut scan_manifest)
+                .fingerprints
+                .retain(|path, _| !ingest_state.uncertain.contains(path));
+        }
         let scan = tokio::task::spawn_blocking(move || {
             scan_client.read_local_files_scoped(
                 &scan_path,
@@ -8358,6 +8429,7 @@ impl ContextStreamClient {
             let observed_paths = scan.observed_paths.as_ref();
             let mut deleted = old_hashes
                 .keys()
+                .chain(&ingest_state.uncertain)
                 .filter(|path| {
                     !observed_paths
                         .map(|observed| observed.contains(*path))
@@ -8394,29 +8466,32 @@ impl ContextStreamClient {
         deleted_paths.extend(
             scan.policy_deleted_paths
                 .iter()
-                .filter(|path| !automatic_delta || old_hashes.contains_key(*path))
+                .filter(|path| {
+                    !automatic_delta
+                        || old_hashes.contains_key(*path)
+                        || ingest_state.uncertain.contains(*path)
+                })
                 .cloned(),
         );
-        let sensitive_cleanup_pending =
-            scan.complete && !Self::sensitive_cleanup_completed(project_id);
-        if sensitive_cleanup_pending {
-            deleted_paths.extend(Self::SENSITIVE_INDEX_TOMBSTONES.map(str::to_string));
+        if scan.complete {
+            deleted_paths.extend(Self::remaining_sensitive_cleanup(project_id));
         }
         deleted_paths.sort();
         deleted_paths.dedup();
-        let deletions_deferred = automatic_delta
-            && automatic_ingest::claim_deletions(
-                &manifest_scope.scope_id,
+        let deletions_deferred = if automatic_delta {
+            automatic_ingest::claim_deletions(
+                &manifest_scope,
                 &mut deleted_paths,
                 scan_fingerprints.keys(),
-            );
-        let scan_complete = scan.complete && !deletions_deferred;
-        let sensitive_cleanup_pending = sensitive_cleanup_pending && !deletions_deferred;
+            )?
+        } else {
+            Vec::new()
+        };
+        let scan_complete = scan.complete && deletions_deferred.is_empty();
         for deleted_path in &deleted_paths {
             new_hashes.remove(deleted_path);
             new_fingerprints.remove(deleted_path);
         }
-        let deleted_path_count = deleted_paths.len();
 
         // Emit one ScanProgress at the start so the wizard can switch from
         // its initial spinner to a real bar before the hash loop begins —
@@ -8438,8 +8513,12 @@ impl ContextStreamClient {
         for (idx, file) in files.iter().enumerate() {
             let path = file.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let content = file.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            let (hash, content_changed) =
-                Self::current_content_hash_and_change(old_hashes, path, content, force);
+            let (hash, content_changed) = Self::current_content_hash_and_change(
+                old_hashes,
+                path,
+                content,
+                force || ingest_state.uncertain.contains(path),
+            );
             new_hashes.insert(path.to_string(), hash.clone());
             Self::apply_scanned_fingerprint(&mut new_fingerprints, &scan_fingerprints, path);
 
@@ -8575,8 +8654,8 @@ impl ContextStreamClient {
             // local manifest and repair the current checkout in this same
             // invocation. Proven terminal targeted commits refresh the stored
             // attestation, avoiding a full repair after ordinary edits.
-            let probe = !automatic_delta
-                || automatic_ingest::should_probe(&manifest_scope.scope_id, &new_hashes);
+            let probe =
+                !automatic_delta || automatic_ingest::should_probe(&ingest_state, &new_hashes);
             let status = if probe {
                 let result = match primary_attestation_task.take() {
                     Some(task) => task.await.map_err(|error| {
@@ -8619,7 +8698,7 @@ impl ContextStreamClient {
                 .filter(|_| cached_fingerprints_stable)
             {
                 if automatic_delta {
-                    automatic_ingest::record_probe(&manifest_scope.scope_id, &new_hashes, true);
+                    automatic_ingest::record_probe(&manifest_scope, &new_hashes, true)?;
                 }
                 if scan_complete {
                     Self::write_verified_index_status(&params.path, project_id, attestation);
@@ -8634,9 +8713,6 @@ impl ContextStreamClient {
                     &desired_manifest,
                 );
                 Self::apply_scan_cursor_update(&scan.cursor_update);
-                if scan_complete {
-                    Self::mark_sensitive_cleanup_completed(project_id);
-                }
                 on_progress(IngestProgressEvent::Complete {
                     files_uploaded: 0,
                     files_indexed: 0,
@@ -8669,7 +8745,7 @@ impl ContextStreamClient {
             // Explicit refreshes can still repair a purged server index.
             if automatic_delta {
                 if probe {
-                    automatic_ingest::record_probe(&manifest_scope.scope_id, &new_hashes, false);
+                    automatic_ingest::record_probe(&manifest_scope, &new_hashes, false)?;
                 }
                 if cached_fingerprints_stable {
                     let desired_manifest = HashManifestData {
@@ -8803,7 +8879,7 @@ impl ContextStreamClient {
 
         // Every mutation batch below carries `expected_scope`; the server
         // validates it atomically on the primary database with the write.
-        let effective_scan_complete = scan_complete && deferred_due_to_payload == 0;
+        let mut effective_scan_complete = scan_complete && deferred_due_to_payload == 0;
 
         let mut total_uploaded = 0i64;
         let mut files_failed = 0i64;
@@ -8847,6 +8923,7 @@ impl ContextStreamClient {
             Some(deleted_paths)
         };
 
+        let mut refused_deletions = false;
         for file in &changed_files {
             let file_size = Self::estimated_payload_size(file.as_ref());
 
@@ -8855,7 +8932,9 @@ impl ContextStreamClient {
                 && (current_batch_size + file_size > MAX_BATCH_BYTES
                     || current_batch.len() >= MAX_INGEST_BATCH_FILES)
             {
-                let deleted_payload = deleted_paths_payload.take();
+                let deleted_payload = (!automatic_delta)
+                    .then(|| deleted_paths_payload.take())
+                    .flatten();
                 match self
                     .send_ingest_batch_adaptive(
                         project_id,
@@ -8870,6 +8949,7 @@ impl ContextStreamClient {
                         reroot,
                         false,
                         scan_for_batch(files_sent),
+                        Some(&manifest_scope),
                     )
                     .await
                 {
@@ -8915,7 +8995,9 @@ impl ContextStreamClient {
         if halted.is_some() {
             // Nothing more is sent once the project refused a batch.
         } else if !current_batch.is_empty() {
-            let deleted_payload = deleted_paths_payload.take();
+            let deleted_payload = (!automatic_delta)
+                .then(|| deleted_paths_payload.take())
+                .flatten();
             match self
                 .send_ingest_batch_adaptive(
                     project_id,
@@ -8930,6 +9012,7 @@ impl ContextStreamClient {
                     reroot,
                     false,
                     scan_for_batch(files_sent),
+                    Some(&manifest_scope),
                 )
                 .await
             {
@@ -8963,7 +9046,10 @@ impl ContextStreamClient {
                     }
                 }
             }
-        } else if deleted_paths_payload.is_some() || reroot {
+        }
+        if halted.is_none()
+            && (deleted_paths_payload.is_some() || (reroot && changed_files.is_empty()))
+        {
             // Deletion-only / reroot-only ingest. Use the same adaptive sender
             // as content batches so a policy migration with tens of thousands
             // of historical cache paths can split on an HTTP 413 instead of
@@ -8983,6 +9069,7 @@ impl ContextStreamClient {
                     reroot,
                     false,
                     None,
+                    Some(&manifest_scope),
                 )
                 .await
             {
@@ -9001,7 +9088,23 @@ impl ContextStreamClient {
                         uploaded_batches.append(&mut accepted);
                     }
                     tracing::warn!("Deletion-only ingest error: {}", e);
-                    files_failed += 1;
+                    if automatic_delta && Self::deletion_refused(&e) {
+                        refused_deletions = true;
+                        effective_scan_complete = false;
+                        let accepted: std::collections::HashSet<_> = uploaded_batches
+                            .iter()
+                            .flat_map(|batch| &batch.deleted_paths)
+                            .collect();
+                        for path in deleted_payload.iter().flatten() {
+                            if !accepted.contains(path) {
+                                if let Some(hash) = manifest_base_data.hashes.get(path) {
+                                    new_hashes.insert(path.clone(), hash.clone());
+                                }
+                            }
+                        }
+                    } else {
+                        files_failed += 1;
+                    }
                     if crate::IngestFailure::classify(&e).halts_project() {
                         halted = Some(e);
                     }
@@ -9015,16 +9118,14 @@ impl ContextStreamClient {
             fingerprints: new_fingerprints,
         };
         let mut manifest_patch = Self::hash_manifest_patch(&manifest_base_data, &desired_manifest);
-        if automatic_delta {
-            if files_failed > 0 {
-                let accepted_paths = uploaded_batches
-                    .iter()
-                    .flat_map(BatchUploadResult::paths)
-                    .collect::<std::collections::HashSet<_>>();
-                manifest_patch.retain(|entry| accepted_paths.contains(&entry.path));
-            }
-            Self::remember_committed_batches(&manifest_scope, &manifest_patch, &uploaded_batches)?;
+        if files_failed > 0 {
+            let accepted_paths = uploaded_batches
+                .iter()
+                .flat_map(BatchUploadResult::paths)
+                .collect::<std::collections::HashSet<_>>();
+            manifest_patch.retain(|entry| accepted_paths.contains(&entry.path));
         }
+        Self::remember_committed_batches(&manifest_scope, &manifest_patch, &uploaded_batches)?;
         let pending_scan_receipt = if files_failed == 0 || automatic_delta {
             let job_ids = uploaded_batches
                 .iter()
@@ -9059,10 +9160,10 @@ impl ContextStreamClient {
                     } else {
                         ScanCursorUpdate::Keep
                     },
-                    job_paths: automatic_delta.then(|| Self::ingest_job_paths(&uploaded_batches)),
+                    job_paths: Some(Self::ingest_job_paths(&uploaded_batches)),
                     job_ids,
                     scan_complete: effective_scan_complete && files_failed == 0,
-                    sensitive_cleanup_pending: sensitive_cleanup_pending && files_failed == 0,
+                    sensitive_cleanup_pending: false,
                     preserve_manifest_on_failure: automatic_delta,
                     created_at: Utc::now().to_rfc3339(),
                 };
@@ -9219,9 +9320,6 @@ impl ContextStreamClient {
                 &desired_manifest,
             );
             Self::apply_scan_cursor_update(&scan.cursor_update);
-            if effective_scan_complete {
-                Self::mark_sensitive_cleanup_completed(project_id);
-            }
         }
         // A complete forced or hosted refresh also tells the server which
         // paths this checkout holds, so rows the checkout no longer has (a file
@@ -9272,6 +9370,10 @@ impl ContextStreamClient {
         // uploaded and deleted nothing has nothing new to graph: asking anyway rebuilt the same
         // revision after every watch scan, and each rebuild was charged (2026-10-23, QuantKenobi:
         // 50 credits every 2-5 minutes).
+        let deleted_path_count = uploaded_batches
+            .iter()
+            .map(|batch| batch.deleted_paths.len())
+            .sum();
         let project_changed = Self::ingest_run_changed_project(
             total_uploaded,
             deleted_path_count,
@@ -9355,6 +9457,7 @@ impl ContextStreamClient {
             "scan_complete": effective_scan_complete,
             "authoritative_snapshot": authoritative_snapshot,
             "deleted_paths_sent": deleted_path_count,
+            "deletions_deferred": refused_deletions || !deletions_deferred.is_empty(),
             "job_ids": total_job_ids,
             "progress_urls": progress_urls,
             "graph_ingest": graph_status,
@@ -9717,6 +9820,7 @@ impl ContextStreamClient {
                 false,
                 wait_committed,
                 None,
+                None,
             )
             .await
             .map_err(|(_, error)| error)?;
@@ -9772,7 +9876,8 @@ impl ContextStreamClient {
         if files.is_empty() && deleted_paths.is_empty() && !reroot {
             return Ok(HookIngestOutcome {
                 submitted: false,
-                deletions_deferred: false,
+                deferred_paths: Vec::new(),
+                submitted_paths: 0,
                 committed: true,
                 files_indexed: 0,
                 job_ids: Vec::new(),
@@ -9803,7 +9908,7 @@ impl ContextStreamClient {
 
         // Filter under the same lease as the send. A keep-warm scan can commit
         // between the hook reading the file and this call acquiring the lease.
-        let mut deletions_deferred = false;
+        let mut deferred_paths = Vec::new();
         let shared_manifest = if let Some(scope) = manifest_scope.as_ref().filter(|_| !reroot) {
             let root = local_root.expect("manifest scope requires a local root");
             if let PendingScanReceiptReconcile::Pending { .. } = self
@@ -9819,24 +9924,36 @@ impl ContextStreamClient {
                     "ingest already in progress for project {project_id}; waiting for accepted jobs"
                 )));
             }
+            Self::revalidate_exact_ingest(
+                root,
+                &mut files,
+                &mut deleted_paths,
+                &mut deferred_paths,
+            );
+            let state = automatic_ingest::read(scope)?;
             let manifest = Self::read_hash_manifest_data(scope);
-            let partition = Self::partition_exact_files(&manifest.hashes, files);
-            deleted_paths.retain(|path| manifest.hashes.contains_key(path));
+            let mut acknowledged = manifest.hashes.clone();
+            acknowledged.retain(|path, _| !state.uncertain.contains(path));
+            let partition = Self::partition_exact_files(&acknowledged, files);
+            deleted_paths.retain(|path| {
+                manifest.hashes.contains_key(path) || state.uncertain.contains(path)
+            });
             deleted_paths.sort_unstable();
             deleted_paths.dedup();
-            deletions_deferred = automatic_ingest::claim_deletions(
-                &scope.scope_id,
+            deferred_paths.extend(automatic_ingest::claim_deletions(
+                scope,
                 &mut deleted_paths,
                 partition
                     .unchanged_paths
                     .iter()
                     .chain(partition.content_hashes.keys()),
-            );
+            )?);
             files = partition.files;
             if files.is_empty() && deleted_paths.is_empty() {
                 return Ok(HookIngestOutcome {
                     submitted: false,
-                    deletions_deferred,
+                    deferred_paths,
+                    submitted_paths: 0,
                     committed: true,
                     files_indexed: 0,
                     job_ids: Vec::new(),
@@ -9848,32 +9965,79 @@ impl ContextStreamClient {
         };
 
         let file_refs: Vec<&serde_json::Value> = files.iter().collect();
-        let deleted = if deleted_paths.is_empty() {
-            None
-        } else {
-            Some(deleted_paths.as_slice())
-        };
-
         if let Some(root) = local_root {
             crate::validate_ingest_root(Path::new(root), &crate::IngestRootOptions::from_env())
                 .map_err(|rejection| Error::Validation(rejection.message()))?;
         }
-        let sent = self
-            .send_ingest_batch_adaptive(
+        let checkout = initial_checkout_snapshot
+            .as_ref()
+            .map(|snapshot| &snapshot.provenance);
+        let scope = manifest_scope.as_ref();
+        let deleted = (!deleted_paths.is_empty()).then_some(deleted_paths.as_slice());
+        let split = shared_manifest.is_some() && deleted.is_some();
+        let mut sent = if split && file_refs.is_empty() {
+            Ok(Vec::new())
+        } else {
+            self.send_ingest_batch_adaptive(
                 project_id,
                 expected_workspace_id,
                 &file_refs,
                 background,
-                deleted,
+                if split { None } else { deleted },
                 origin,
-                initial_checkout_snapshot
-                    .as_ref()
-                    .map(|snapshot| &snapshot.provenance),
+                checkout,
                 reroot,
                 wait_committed,
                 None,
+                scope,
             )
-            .await;
+            .await
+        };
+        if split {
+            if let Ok(mut batches) = sent {
+                sent = match self
+                    .send_ingest_batch_adaptive(
+                        project_id,
+                        expected_workspace_id,
+                        &[],
+                        background,
+                        deleted,
+                        origin,
+                        checkout,
+                        reroot,
+                        wait_committed,
+                        None,
+                        scope,
+                    )
+                    .await
+                {
+                    Ok(accepted) => {
+                        batches.extend(accepted);
+                        Ok(batches)
+                    }
+                    Err((accepted, error)) if Self::deletion_refused(&error) => {
+                        let paths: std::collections::HashSet<_> = accepted
+                            .iter()
+                            .flat_map(|batch| &batch.deleted_paths)
+                            .cloned()
+                            .collect();
+                        deleted_paths.retain(|path| {
+                            if paths.contains(path) {
+                                return true;
+                            }
+                            deferred_paths.push(path.clone());
+                            false
+                        });
+                        batches.extend(accepted);
+                        Ok(batches)
+                    }
+                    Err((accepted, error)) => {
+                        batches.extend(accepted);
+                        Err((batches, error))
+                    }
+                };
+            }
+        }
         let (batches, failure) = match sent {
             Ok(batches) => (batches, None),
             Err((batches, error)) if shared_manifest.is_some() && !batches.is_empty() => {
@@ -9958,13 +10122,18 @@ impl ContextStreamClient {
             }
         } else {
             if let Some(scope) = manifest_scope.as_ref() {
-                if !Self::patch_hash_manifest(scope, &files, &deleted_paths) {
+                if !batches.is_empty() && !Self::patch_hash_manifest(scope, &files, &deleted_paths)
+                {
                     return Err(Error::Validation(
                         "Could not record committed targeted ingest".to_string(),
                     ));
                 }
+                Self::acknowledge_ingest_paths(
+                    scope,
+                    batches.iter().flat_map(BatchUploadResult::paths),
+                )?;
             }
-            if let Some(root) = local_root {
+            if let Some(root) = local_root.filter(|_| !batches.is_empty()) {
                 if let Some(attestation) = self
                     .scoped_primary_index_attestation_status(project_id, expected_workspace_id)
                     .await
@@ -9980,12 +10149,68 @@ impl ContextStreamClient {
             return Err(error);
         }
         Ok(HookIngestOutcome {
-            submitted: true,
-            deletions_deferred,
+            submitted: !batches.is_empty(),
+            submitted_paths: batches.iter().map(|batch| batch.paths().count()).sum(),
+            deferred_paths,
             committed,
             files_indexed,
             job_ids,
         })
+    }
+
+    /// Read a checkout's eligibility before applying a dirty-drain budget.
+    /// The send path repeats its checks under the project lease.
+    pub fn checkout_ingest_filter(
+        local_root: &str,
+        project_id: Uuid,
+        workspace_id: Uuid,
+    ) -> Result<CheckoutIngestFilter> {
+        let guard = Self::local_checkout_guard(local_root, project_id, workspace_id)?;
+        let scope =
+            Self::hash_manifest_scope(local_root, project_id, workspace_id, guard.as_deref())?;
+        let (manifest, state) = automatic_ingest::read_with_manifest(&scope)?;
+        Ok(CheckoutIngestFilter {
+            hashes: manifest.hashes,
+            state,
+        })
+    }
+
+    fn revalidate_exact_ingest(
+        root: &str,
+        files: &mut Vec<serde_json::Value>,
+        deletions: &mut Vec<String>,
+        deferred: &mut Vec<String>,
+    ) {
+        files.retain_mut(|file| {
+            let Some(path) = file.get("path").and_then(serde_json::Value::as_str) else {
+                return false;
+            };
+            if let TargetedFileDecision::Upload(current) =
+                Self::targeted_text_file_decision(root, path)
+            {
+                if current.get("path") == file.get("path")
+                    && current.get("content") == file.get("content")
+                {
+                    *file = current;
+                    return true;
+                }
+            }
+            deferred.push(path.to_owned());
+            false
+        });
+        deletions.retain(|path| {
+            let current = Self::targeted_text_file_decision(root, path);
+            let safe_absence = matches!(std::fs::symlink_metadata(Path::new(root).join(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+                && Self::safe_project_relative_path(root, path, false).as_ref() == Some(path);
+            if matches!(current, TargetedFileDecision::Delete(relative) if relative == *path)
+                || safe_absence
+            {
+                return true;
+            }
+            deferred.push(path.clone());
+            false
+        });
     }
 
     /// Stable per-machine identifier, created once at
@@ -10138,6 +10363,28 @@ impl ContextStreamClient {
         Ok(body)
     }
 
+    fn definitive_ingest_refusal(error: &Error) -> bool {
+        matches!(
+            error,
+            Error::Http {
+                status: 400 | 401 | 403 | 404 | 413 | 415 | 422 | 429,
+                ..
+            } | Error::InsufficientCredits { .. }
+                | Error::RateLimited { .. }
+                | Error::MissingCredentials
+        )
+    }
+
+    fn deletion_refused(error: &Error) -> bool {
+        matches!(
+            error,
+            Error::Http {
+                status: 400 | 413 | 422,
+                ..
+            }
+        )
+    }
+
     async fn send_ingest_batch(
         &self,
         project_id: Uuid,
@@ -10150,6 +10397,7 @@ impl ContextStreamClient {
         reroot: bool,
         wait_committed: bool,
         scan: Option<ScanDeclaration>,
+        manifest_scope: Option<&HashManifestScope>,
     ) -> Result<BatchUploadResult> {
         let file_paths = files
             .iter()
@@ -10216,6 +10464,14 @@ impl ContextStreamClient {
         if automatic && checkout.is_none() {
             ProjectIngestLease::pace_automatic_upload(project_id).await;
         }
+        let no_replay = automatic || manifest_scope.is_some();
+        let newly_uncertain = match manifest_scope {
+            Some(scope) => automatic_ingest::begin_post(
+                scope,
+                file_paths.iter().chain(deleted_paths.into_iter().flatten()),
+            )?,
+            None => Vec::new(),
+        };
         let result = self
             .request_with_replay::<serde_json::Value, _>(
                 "POST",
@@ -10230,10 +10486,10 @@ impl ContextStreamClient {
                     timeout: Some(Duration::from_secs(60)),
                     // An ambiguous timeout can already have enqueued a job.
                     // Leave retries to the slower checkout-level pass.
-                    retries: automatic.then_some(0),
+                    retries: no_replay.then_some(0),
                     ..Default::default()
                 }),
-                !automatic,
+                !no_replay,
             )
             .await;
         match &result {
@@ -10255,6 +10511,11 @@ impl ContextStreamClient {
             }
             Err(_) => {}
         }
+        if let (Some(scope), Err(error)) = (manifest_scope, &result) {
+            if Self::definitive_ingest_refusal(error) {
+                automatic_ingest::reject_post(scope, &newly_uncertain)?;
+            }
+        }
         let result = result?;
 
         let mut batch = Self::parse_ingest_batch_result(result, project_id, file_paths)?;
@@ -10274,6 +10535,7 @@ impl ContextStreamClient {
         reroot: bool,
         wait_committed: bool,
         scan: Option<ScanDeclaration>,
+        manifest_scope: Option<&HashManifestScope>,
     ) -> std::result::Result<Vec<BatchUploadResult>, (Vec<BatchUploadResult>, Error)> {
         let mut pending: Vec<(Vec<&serde_json::Value>, Option<Vec<String>>)> = if background
             && Self::is_background_ingest_origin(origin)
@@ -10311,6 +10573,7 @@ impl ContextStreamClient {
                         sent_before: scan.sent_before + sent_in_call,
                         ..scan
                     }),
+                    manifest_scope,
                 )
                 .await
             {
@@ -11476,8 +11739,6 @@ impl ContextStreamClient {
 
                 for project_id in project_ids {
                     let _ = Self::legacy_hash_manifest_path(project_id).map(std::fs::remove_file);
-                    let _ =
-                        Self::sensitive_cleanup_marker_path(project_id).map(std::fs::remove_file);
                 }
             }
 
@@ -11823,7 +12084,7 @@ impl ContextStreamClient {
                 "Could not record committed ingest batches".to_string(),
             ));
         }
-        Ok(())
+        Self::acknowledge_ingest_paths(scope, committed_paths)
     }
 
     fn hash_manifest_patch(
@@ -23463,13 +23724,43 @@ impl BatchUploadResult {
     }
 }
 
+/// Local eligibility for a bounded dirty drain.
+pub struct CheckoutIngestFilter {
+    hashes: std::collections::HashMap<String, String>,
+    state: automatic_ingest::CheckoutIngestState,
+}
+
+impl CheckoutIngestFilter {
+    pub fn file_is_acknowledged(&self, file: &serde_json::Value) -> bool {
+        let Some(path) = file["path"].as_str() else {
+            return false;
+        };
+        !self.state.uncertain.contains(path)
+            && self.hashes.get(path).is_some_and(|hash| {
+                file["content"]
+                    .as_str()
+                    .is_some_and(|content| *hash == ContextStreamClient::sha256_hex(content))
+            })
+    }
+
+    pub fn deletion_is_acknowledged(&self, path: &str) -> bool {
+        !self.hashes.contains_key(path) && !self.state.uncertain.contains(path)
+    }
+
+    pub fn deletion_is_held(&self, path: &str) -> bool {
+        self.state.deletion_held(path)
+    }
+}
+
 /// Result of a hook-driven ingest push ([`ContextStreamClient::ingest_files_from_hook`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookIngestOutcome {
     /// Whether the client sent a request after filtering the checkout delta.
     pub submitted: bool,
-    /// Some unacknowledged deletions are still in their retry window.
-    pub deletions_deferred: bool,
+    /// Relative paths that were held for retry or whose prepared observation changed.
+    pub deferred_paths: Vec<String>,
+    /// File and deletion paths actually submitted to the server.
+    pub submitted_paths: usize,
     /// True when the server committed synchronously (HTTP 200, no async job):
     /// the files are searchable immediately and the dirty-ledger entry can be
     /// cleared. False when the server enqueued an async job (HTTP 202): the
@@ -26502,6 +26793,7 @@ mod tests {
                         None,
                         false,
                         false,
+                        None,
                         None,
                     )
                     .await
@@ -30305,60 +30597,78 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test(flavor = "current_thread")]
     async fn automatic_ingest_preserves_an_accepted_deletion_after_a_later_batch_fails() {
-        let _guard = env_test_mutex()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
-        let home = tempfile::tempdir().unwrap();
-        std::env::set_var("HOME", home.path());
-        let project_id = Uuid::new_v4();
-        let workspace_id = Uuid::new_v4();
-        let root = initialize_bound_ingest_fixture(home.path(), project_id, workspace_id).unwrap();
-        let root_str = root.to_str().unwrap();
-        std::fs::remove_file(root.join("lib.rs")).unwrap();
-        let files = (0..21)
-            .map(|index| {
-                serde_json::json!({
-                    "path": format!("file{index}.rs"), "content": "fn fixture() {}"
-                })
-            })
-            .collect::<Vec<_>>();
-        let status = primary_attestation_fixture(project_id, workspace_id, 99, 'b');
-        let (client, server) = client_with_http_sequence(vec![
-            accepted_batch(78),
-            ("400 Bad Request", r#"{"error":"batch refused"}"#.into()),
-            (
-                "200 OK",
-                r#"{"status":"completed","files_failed":0}"#.into(),
-            ),
-            ("200 OK", status.to_string()),
-            ("200 OK", r#"{"committed":true,"files_indexed":1}"#.into()),
-            ("200 OK", status.to_string()),
-        ])
-        .await;
-        let submit = || {
-            client.ingest_files_from_hook(
+        crate::client::automatic_ingest::with_test_clock(async {
+            let _guard = env_test_mutex()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+            let home = tempfile::tempdir().unwrap();
+            std::env::set_var("HOME", home.path());
+            let project_id = Uuid::new_v4();
+            let workspace_id = Uuid::new_v4();
+            let root =
+                initialize_bound_ingest_fixture(home.path(), project_id, workspace_id).unwrap();
+            let root_str = root.to_str().unwrap();
+            std::fs::remove_file(root.join("lib.rs")).unwrap();
+            assert!(ContextStreamClient::record_committed_exact_upload(
+                root_str,
                 project_id,
                 workspace_id,
-                files.clone(),
-                vec!["lib.rs".into()],
-                true,
-                Some("watch"),
-                Some(root_str),
-                false,
-                false,
-            )
-        };
-        assert!(submit().await.is_err());
-        assert_eq!(submit().await.unwrap().files_indexed, 1);
-        let requests = tokio::time::timeout(Duration::from_secs(2), server)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(requests[0].contains("\"deleted_paths\":[\"lib.rs\"]"));
-        assert!(requests[4].starts_with("POST "));
-        assert!(requests[4].contains("file20.rs"));
-        assert!(!requests[4].contains("deleted_paths"));
+                &std::collections::BTreeMap::from([("other.rs".into(), "previous".into())]),
+                &[],
+            ));
+            std::fs::write(root.join("new.rs"), "fn fixture() {}").unwrap();
+            let file = ContextStreamClient::targeted_text_file_payload(root_str, "new.rs").unwrap();
+            let status = primary_attestation_fixture(project_id, workspace_id, 99, 'b');
+            let terminal = (
+                "200 OK",
+                r#"{"status":"completed","files_failed":0}"#.into(),
+            );
+            let (client, server) = client_with_http_sequence(vec![
+                accepted_batch(78),
+                (
+                    "413 Payload Too Large",
+                    r#"{"error":"split deletions"}"#.into(),
+                ),
+                accepted_batch(79),
+                (
+                    "400 Bad Request",
+                    r#"{"error":"one deletion refused"}"#.into(),
+                ),
+                terminal.clone(),
+                terminal,
+                ("200 OK", status.to_string()),
+                ("200 OK", r#"{"committed":true,"files_indexed":0}"#.into()),
+                ("200 OK", status.to_string()),
+            ])
+            .await;
+            let submit = || {
+                client.ingest_files_from_hook(
+                    project_id,
+                    workspace_id,
+                    vec![file.clone()],
+                    vec!["lib.rs".into(), "other.rs".into()],
+                    true,
+                    Some("watch"),
+                    Some(root_str),
+                    false,
+                    false,
+                )
+            };
+            assert_eq!(submit().await.unwrap().deferred_paths, ["other.rs"]);
+            crate::client::automatic_ingest::advance_test_clock(Duration::from_secs(15));
+            assert!(submit().await.unwrap().committed);
+            let requests = tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(requests[0].contains("new.rs"));
+            assert!(!requests[0].contains("deleted_paths"));
+            assert!(requests[2].contains("\"deleted_paths\":[\"lib.rs\"]"));
+            assert!(requests[7].contains("\"deleted_paths\":[\"other.rs\"]"));
+            assert!(!requests[7].contains("new.rs"));
+        })
+        .await;
     }
 
     // keep_warm_daemon re-sent whole checkouts whenever another writer had

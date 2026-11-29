@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.117
+
+- A skill name now means a skill of the current project or one with no project, never another project's. Updating, running, reading, sharing, deleting, superseding or exporting a skill by name stays in the session's project, and creating a skill is refused when you can see a skill of that name in another project, instead of moving that skill.
+- The entity tool now lists each kind's allowed status values, and an incident's severity values, the same values the API accepts.
+- The entity tool says how to add a note to a ticket (description_append), and an update that saves nothing says "Nothing changed".
+
 ## 1.0.116
 
 - A run the server ended as lost comes back when the session works again. The server now ends a run that says it works but has reported nothing for two hours, whatever heartbeats arrive. The session hooks used to drop such a run once its keep-alive was answered that the run was lost, so a session whose model never calls `progress` stayed off the floor after a long turn. Now a run answered as lost (`lost: true`) is kept and no longer beaten, and the session's next prompt or tool call reports that it works, which brings the run back. A turn's end reports nothing for it, a session's end does not overwrite the server's ending, and a run someone ended on purpose is dropped as before.

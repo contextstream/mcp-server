@@ -1072,30 +1072,39 @@ pub(crate) fn finalize_pending_submission(
     .unwrap_or(false)
 }
 
-/// Keep the exact content a reserved submission sends (content hashes of
-/// its files and the paths it deletes). When its jobs complete,
-/// `reconcile_pending_submissions` records them in the checkout's hash
-/// manifest; before, files sent by the watcher or a hook asynchronously were
-/// unknown to the manifest and the next full scan (keep_warm) sent them again.
-pub(crate) fn record_pending_submission_content(
+/// Complete a reservation whose client call committed or settled locally.
+/// Returns whether another full pass is required, or None if the reservation
+/// disappeared or could not be persisted.
+pub(crate) fn complete_reserved_submission(
     root: &str,
     reservation: &PendingSubmissionReservation,
-    content_hashes: &BTreeMap<String, String>,
-    deleted_paths: &[String],
-) -> bool {
+    scan_complete: bool,
+) -> Option<bool> {
     with_locked_dirty_ledger(|ledger| {
-        let changed = set_submission_content(
+        let submission = pending_submissions_for_root(ledger, root)
+            .into_iter()
+            .find(|submission| submission.key == reservation.key && submission.reserved);
+        let Some(submission) = submission else {
+            return (None, false);
+        };
+        let retry = apply_committed_watch_versions(
             ledger,
             root,
-            &reservation.key,
-            content_hashes,
-            deleted_paths,
+            &submission.path_versions,
+            submission.mode,
+            submission.root_version.as_deref(),
+            scan_complete,
         );
-        (changed, changed)
+        let applied = remove_pending_submission(ledger, root, &submission.key);
+        if applied {
+            prune_empty_root(ledger, root);
+        }
+        (applied.then_some(retry), applied)
     })
-    .unwrap_or(false)
+    .flatten()
 }
 
+#[cfg(test)]
 fn set_submission_content(
     data: &mut Value,
     root: &str,
@@ -1510,7 +1519,7 @@ fn poll_error_is_terminal_unknown(error: &mcp_types::Error) -> bool {
 /// transient poll failures protect their paths from resubmission. Failed,
 /// canceled, missing, or unknown jobs remove only the durable receipt and leave
 /// the exact dirty versions available for retry. Completed jobs clear those
-/// versions only after a fresh primary attestation succeeds.
+/// versions once the shared ingest receipt is settled and scope is confirmed.
 async fn reconcile_pending_submissions(
     client: &ContextStreamClient,
     project_id: Uuid,
@@ -1579,7 +1588,7 @@ async fn reconcile_pending_submissions(
                 } else if all_completed
                     && !transient_poll_failure
                     && client
-                        .refresh_verified_index_attestation(tracked_root, project_id, workspace_id)
+                        .confirm_ingest_completion(tracked_root, project_id, workspace_id)
                         .await
                         .unwrap_or(false)
                 {
@@ -1597,21 +1606,25 @@ async fn reconcile_pending_submissions(
         };
         let completed = matches!(resolution, PendingResolution::Completed);
         let (applied, retry_required) = with_locked_dirty_ledger(|ledger| {
+            // Older clients stored the content delta in the dirty ledger.
+            // Record it before removing that last durable copy. New clients
+            // settle the shared manifest receipt inside confirm_ingest_completion.
+            if completed
+                && pending_submission_is_current(ledger, ledger_root, &submission)
+                && !ContextStreamClient::record_committed_exact_upload(
+                    tracked_root,
+                    project_id,
+                    workspace_id,
+                    &submission.content_hashes,
+                    &submission.deleted_paths,
+                )
+            {
+                return ((false, false), false);
+            }
             let outcome = apply_pending_resolution(ledger, ledger_root, &submission, resolution);
             (outcome, outcome.0)
         })
         .unwrap_or((false, false));
-        if applied && completed {
-            // The server committed exactly these bytes; record them so the
-            // next full scan of this checkout does not send them again.
-            let _ = ContextStreamClient::record_committed_exact_upload(
-                tracked_root,
-                project_id,
-                workspace_id,
-                &submission.content_hashes,
-                &submission.deleted_paths,
-            );
-        }
         if applied && retry_required {
             summary.watch_retries.push(WatchSubmissionRetry {
                 paths: submission.path_versions.keys().cloned().collect(),
@@ -1868,13 +1881,6 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
         ) else {
             continue;
         };
-        let _ = record_pending_submission_content(
-            &root,
-            &reservation,
-            &ContextStreamClient::exact_upload_content_hashes(&batch.files),
-            &batch.deleted_paths,
-        );
-
         match post_ingest_batch(
             &fresh_cfg,
             batch.files,
@@ -1888,15 +1894,8 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
                 // Searchable now. Targeted writes update server attestation but
                 // never claim folder-wide coverage/indexed_at.
                 budget = budget.saturating_sub(batch.completed.len());
-                if finalize_pending_submission(&root, &reservation, &[], true, Some(true)) {
-                    let _ = reconcile_pending_submissions(
-                        &client,
-                        fresh_cfg.project_id,
-                        fresh_cfg.workspace_id,
-                        &root,
-                        &tracked_root,
-                    )
-                    .await;
+                if complete_reserved_submission(&root, &reservation, true).is_none() {
+                    let _ = cancel_pending_submission(&root, &reservation);
                 }
             }
             PushOutcome::Pending(job_ids) => {

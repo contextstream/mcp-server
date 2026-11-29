@@ -24,9 +24,9 @@
 //!   additionally honors `.gitignore` / `.p4ignore` / `.contextignore`, a
 //!   Plastic workspace's `ignore.conf`, git excludes and the file-size cap
 //!   (via `read_local_files`).
-//! - **Non-billed.** Ingests are marked `background: true` + `origin: "watch"`,
-//!   landing in the system lane (mirrors the keep-warm daemon's
-//!   `keep_warm_daemon` origin) so the watcher never charges user credits.
+//! - **Background ingest.** Watch, keep-warm and the dirty drain share committed
+//!   checkout hashes, in-flight receipts and a per-project upload rate on this
+//!   machine.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -1572,24 +1572,31 @@ fn ingest_result_job_ids(result: &Value) -> Vec<Uuid> {
         .collect()
 }
 
-/// Convert a pre-request reservation into a durable async or attestation-only
-/// receipt. Contradictory/rejected outcomes cancel the reservation but leave
-/// its dirty versions (and full-scan obligation) available for retry.
+/// Keep accepted async jobs durable, or settle committed work immediately.
 fn finalize_reserved_watch_submission(
     root: &str,
     reservation: &PendingSubmissionReservation,
     committed: bool,
     job_ids: &[Uuid],
-    scan_complete: Option<bool>,
-) -> bool {
+    scan_complete: bool,
+) -> Option<bool> {
     let finalized = if committed && job_ids.is_empty() {
-        dirty_drain::finalize_pending_submission(root, reservation, &[], true, scan_complete)
-    } else if !committed && !job_ids.is_empty() {
-        dirty_drain::finalize_pending_submission(root, reservation, job_ids, false, scan_complete)
+        dirty_drain::complete_reserved_submission(root, reservation, scan_complete)
+    } else if !committed
+        && !job_ids.is_empty()
+        && dirty_drain::finalize_pending_submission(
+            root,
+            reservation,
+            job_ids,
+            false,
+            Some(scan_complete),
+        )
+    {
+        Some(false)
     } else {
-        false
+        None
     };
-    if !finalized {
+    if finalized.is_none() {
         let _ = dirty_drain::cancel_pending_submission(root, reservation);
     }
     finalized
@@ -1627,17 +1634,15 @@ async fn flush_project_full(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let job_ids = ingest_result_job_ids(&result);
-            if finalize_reserved_watch_submission(
+            let retry_required = finalize_reserved_watch_submission(
                 &target.folder_path,
                 &reservation,
                 committed,
                 &job_ids,
-                Some(scan_complete),
-            ) {
-                WatchFlushOutcome::Sent(None)
-            } else {
-                WatchFlushOutcome::Sent(Some(retry()))
-            }
+                scan_complete,
+            )
+            .unwrap_or(true);
+            WatchFlushOutcome::Sent(retry_required.then(retry))
         }
         Err(e) => {
             tracing::debug!(
@@ -1712,51 +1717,13 @@ async fn flush_project_targeted(
         return WatchFlushOutcome::NotSent(None);
     };
 
-    // Send only content the checkout's committed manifest does not already
-    // record. A save that keeps the bytes, or a touch, sends nothing: such
-    // no-ops were 98.1% of watcher jobs over 7 days (2026-10-23). Deletions
-    // are always sent.
-    let partition = ContextStreamClient::partition_unchanged_exact_files(
-        &target.folder_path,
-        target.project_id,
-        expected_workspace_id,
-        delta.files,
-    );
-    let unchanged = partition.unchanged_paths.len();
-    if partition.files.is_empty() && delta.deleted_paths.is_empty() {
-        tracing::debug!(
-            "watch: {} reported file(s) in {} already hold their committed content; nothing sent",
-            unchanged,
-            target.folder_path
-        );
-        // Settle the observed versions as committed: the server holds exactly
-        // these bytes.
-        return if finalize_reserved_watch_submission(
-            &target.folder_path,
-            &reservation,
-            true,
-            &[],
-            Some(true),
-        ) {
-            WatchFlushOutcome::NotSent(None)
-        } else {
-            WatchFlushOutcome::NotSent(Some(retry()))
-        };
-    }
-    let _ = dirty_drain::record_pending_submission_content(
-        &target.folder_path,
-        &reservation,
-        &partition.content_hashes,
-        &delta.deleted_paths,
-    );
-
-    let uploaded = partition.files.len();
-    let deletions = delta.deleted_paths.len();
+    // The client filters under the project ingest lease and durably records
+    // accepted jobs for the next watch, drain, or keep-warm pass.
     match client
         .ingest_files_from_hook(
             target.project_id,
             expected_workspace_id,
-            partition.files,
+            delta.files,
             delta.deleted_paths,
             true,
             Some(WATCH_ORIGIN),
@@ -1767,26 +1734,25 @@ async fn flush_project_targeted(
         .await
     {
         Ok(outcome) => {
-            let committed = outcome.committed;
-            tracing::info!(
-                "watch: pushed {} changed + {} deleted file(s) for {} ({} unchanged not sent, {} rejected, committed={})",
-                uploaded,
-                deletions,
-                target.folder_path,
-                unchanged,
-                delta.rejected,
-                committed
-            );
-            if finalize_reserved_watch_submission(
+            let retry_required = finalize_reserved_watch_submission(
                 &target.folder_path,
                 &reservation,
-                committed,
+                outcome.committed,
                 &outcome.job_ids,
-                Some(true),
-            ) {
-                WatchFlushOutcome::Sent(None)
+                true,
+            )
+            .unwrap_or(true);
+            let remaining = retry_required.then(retry);
+            if outcome.submitted {
+                tracing::info!(
+                    "watch: targeted ingest for {} ({} indexed, {} pending job(s))",
+                    target.folder_path,
+                    outcome.files_indexed,
+                    outcome.job_ids.len(),
+                );
+                WatchFlushOutcome::Sent(remaining)
             } else {
-                WatchFlushOutcome::Sent(Some(retry()))
+                WatchFlushOutcome::NotSent(remaining)
             }
         }
         Err(e) => {

@@ -3,7 +3,7 @@
 //! A debounced filesystem watcher over the user's mapped project folders
 //! (read from `~/.contextstream/mappings.json` and
 //! `~/.contextstream/indexed-projects.json`). On change it pushes an exact delta
-//! ([`ContextStreamClient::ingest_files_content`]) with a full-scan fallback
+//! ([`ContextStreamClient::ingest_files_from_hook`]) with a full-scan fallback
 //! ([`ContextStreamClient::ingest_local`]), but editor-agnostic and continuous —
 //! so editors *without* ContextStream hooks (Codex, Kilo,
 //! Antigravity, ...) still get their local edits indexed automatically.
@@ -24,9 +24,8 @@
 //!   additionally honors `.gitignore` / `.p4ignore` / `.contextignore`, a
 //!   Plastic workspace's `ignore.conf`, git excludes and the file-size cap
 //!   (via `read_local_files`).
-//! - **Non-billed.** Ingests are marked `background: true` + `origin: "watch"`,
-//!   landing in the system lane (mirrors the keep-warm daemon's
-//!   `keep_warm_daemon` origin) so the watcher never charges user credits.
+//! - **System ingest lane.** Ingests carry `background: true` and
+//!   `origin: "watch"`, like the keep-warm daemon's `keep_warm_daemon` origin.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -1626,6 +1625,14 @@ async fn flush_project_full(
                 .get("scan_complete")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            if result.get("no_upload_needed").and_then(Value::as_bool) == Some(true) {
+                let finished = dirty_drain::finish_watch_scan_without_upload(
+                    &target.folder_path,
+                    &reservation,
+                    scan_complete,
+                );
+                return WatchFlushOutcome::NotSent((finished != Some(false)).then(retry));
+            }
             let job_ids = ingest_result_job_ids(&result);
             if finalize_reserved_watch_submission(
                 &target.folder_path,
@@ -1646,6 +1653,9 @@ async fn flush_project_full(
                 e
             );
             let _ = dirty_drain::cancel_pending_submission(&target.folder_path, &reservation);
+            if mcp_client::client::is_ingest_in_progress_error(&e) {
+                return WatchFlushOutcome::NotSent(Some(retry()));
+            }
             WatchFlushOutcome::Failed(retry(), IngestFailure::classify(&e))
         }
     }
@@ -1712,51 +1722,11 @@ async fn flush_project_targeted(
         return WatchFlushOutcome::NotSent(None);
     };
 
-    // Send only content the checkout's committed manifest does not already
-    // record. A save that keeps the bytes, or a touch, sends nothing: such
-    // no-ops were 98.1% of watcher jobs over 7 days (2026-10-23). Deletions
-    // are always sent.
-    let partition = ContextStreamClient::partition_unchanged_exact_files(
-        &target.folder_path,
-        target.project_id,
-        expected_workspace_id,
-        delta.files,
-    );
-    let unchanged = partition.unchanged_paths.len();
-    if partition.files.is_empty() && delta.deleted_paths.is_empty() {
-        tracing::debug!(
-            "watch: {} reported file(s) in {} already hold their committed content; nothing sent",
-            unchanged,
-            target.folder_path
-        );
-        // Settle the observed versions as committed: the server holds exactly
-        // these bytes.
-        return if finalize_reserved_watch_submission(
-            &target.folder_path,
-            &reservation,
-            true,
-            &[],
-            Some(true),
-        ) {
-            WatchFlushOutcome::NotSent(None)
-        } else {
-            WatchFlushOutcome::NotSent(Some(retry()))
-        };
-    }
-    let _ = dirty_drain::record_pending_submission_content(
-        &target.folder_path,
-        &reservation,
-        &partition.content_hashes,
-        &delta.deleted_paths,
-    );
-
-    let uploaded = partition.files.len();
-    let deletions = delta.deleted_paths.len();
     match client
         .ingest_files_from_hook(
             target.project_id,
             expected_workspace_id,
-            partition.files,
+            delta.files,
             delta.deleted_paths,
             true,
             Some(WATCH_ORIGIN),
@@ -1767,26 +1737,48 @@ async fn flush_project_targeted(
         .await
     {
         Ok(outcome) => {
-            let committed = outcome.committed;
-            tracing::info!(
-                "watch: pushed {} changed + {} deleted file(s) for {} ({} unchanged not sent, {} rejected, committed={})",
-                uploaded,
-                deletions,
-                target.folder_path,
-                unchanged,
-                delta.rejected,
-                committed
-            );
-            if finalize_reserved_watch_submission(
+            let finished = dirty_drain::finish_exact_submission(
+                &target.folder_path,
                 &target.folder_path,
                 &reservation,
-                committed,
-                &outcome.job_ids,
-                Some(true),
-            ) {
-                WatchFlushOutcome::Sent(None)
+                &outcome,
+            );
+            let next = if !finished {
+                Some(retry())
+            } else if outcome.deferred_deletions.is_empty() {
+                None
             } else {
-                WatchFlushOutcome::Sent(Some(retry()))
+                let deferred: HashSet<&str> = outcome
+                    .deferred_deletions
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                Some(WatchSubmissionRetry {
+                    paths: delta
+                        .completed_paths
+                        .iter()
+                        .filter(|path| {
+                            ContextStreamClient::safe_project_relative_path(
+                                &target.folder_path,
+                                path,
+                                false,
+                            )
+                            .is_some_and(|relative| deferred.contains(relative.as_str()))
+                        })
+                        .cloned()
+                        .collect(),
+                    mode: PendingSubmissionMode::Targeted,
+                })
+            };
+            if outcome.no_upload_needed {
+                WatchFlushOutcome::NotSent(next)
+            } else {
+                tracing::debug!(
+                    files_indexed = outcome.files_indexed,
+                    committed = outcome.committed,
+                    "watch: submitted file changes"
+                );
+                WatchFlushOutcome::Sent(next)
             }
         }
         Err(e) => {
@@ -1796,6 +1788,9 @@ async fn flush_project_targeted(
                 e
             );
             let _ = dirty_drain::cancel_pending_submission(&target.folder_path, &reservation);
+            if mcp_client::client::is_ingest_in_progress_error(&e) {
+                return WatchFlushOutcome::NotSent(Some(retry()));
+            }
             WatchFlushOutcome::Failed(retry(), IngestFailure::classify(&e))
         }
     }

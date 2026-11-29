@@ -130,19 +130,6 @@ fn use_sync_commit(force_sync: bool, file_count: usize) -> bool {
     force_sync || file_count <= SYNC_COMMIT_MAX_FILES
 }
 
-/// Outcome of pushing one drained batch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PushOutcome {
-    /// Server committed synchronously (HTTP 200, no async job): the files are
-    /// searchable now, so the ledger entries can be cleared.
-    Committed,
-    /// Server enqueued an async job (HTTP 202): the edit is still pending, so
-    /// the ledger entries are retained for a later drain.
-    Pending(Vec<Uuid>),
-    /// Network/transport failure: retain and retry on the next drain.
-    Failed,
-}
-
 /// Run the drain, bounded by `deadline`. Best-effort: swallows all errors and
 /// never blocks the hook longer than `deadline`. Safe to call concurrently
 /// with the hook's context fetch (e.g. inside `tokio::join!`).
@@ -1072,30 +1059,85 @@ pub(crate) fn finalize_pending_submission(
     .unwrap_or(false)
 }
 
-/// Keep the exact content a reserved submission sends (content hashes of
-/// its files and the paths it deletes). When its jobs complete,
-/// `reconcile_pending_submissions` records them in the checkout's hash
-/// manifest; before, files sent by the watcher or a hook asynchronously were
-/// unknown to the manifest and the next full scan (keep_warm) sent them again.
-pub(crate) fn record_pending_submission_content(
-    root: &str,
+/// Finish the dirty-ledger side of an exact upload. The client owns the
+/// content acknowledgement, even when the watcher and daemon run separately.
+pub(crate) fn finish_exact_submission(
+    ledger_root: &str,
+    checkout_root: &str,
     reservation: &PendingSubmissionReservation,
-    content_hashes: &BTreeMap<String, String>,
-    deleted_paths: &[String],
+    outcome: &mcp_client::client::HookIngestOutcome,
 ) -> bool {
     with_locked_dirty_ledger(|ledger| {
-        let changed = set_submission_content(
-            ledger,
-            root,
-            &reservation.key,
-            content_hashes,
-            deleted_paths,
-        );
-        (changed, changed)
+        let Some(mut submission) = pending_submissions_for_root(ledger, ledger_root)
+            .into_iter()
+            .find(|submission| submission.key == reservation.key && submission.reserved)
+        else {
+            return (false, false);
+        };
+        if !outcome.deferred_deletions.is_empty() {
+            submission.path_versions.retain(|path, _| {
+                ContextStreamClient::safe_project_relative_path(checkout_root, path, false)
+                    .is_none_or(|relative| !outcome.deferred_deletions.contains(&relative))
+            });
+        }
+
+        let content_pending = !outcome.committed && !outcome.job_ids.is_empty();
+        if outcome.committed {
+            remove_drained_path_versions(ledger, ledger_root, &submission.path_versions);
+        } else if content_pending {
+            let receipt = ledger["workspaces"][ledger_root]["pending_submissions"]
+                [&reservation.key]
+                .as_object_mut()
+                .expect("parsed reserved submission is an object");
+            receipt.insert(
+                "path_versions".into(),
+                serde_json::json!(submission.path_versions),
+            );
+            receipt.insert("job_ids".into(), serde_json::json!(outcome.job_ids));
+            receipt.insert("scan_complete".into(), Value::Bool(true));
+            receipt.insert("reserved".into(), Value::Bool(false));
+            receipt.insert(
+                "submitted_at".into(),
+                Value::String(Utc::now().to_rfc3339()),
+            );
+            return (true, true);
+        }
+        let removed = remove_pending_submission(ledger, ledger_root, &reservation.key);
+        prune_empty_root(ledger, ledger_root);
+        (removed && outcome.committed, removed)
     })
     .unwrap_or(false)
 }
 
+pub(crate) fn finish_watch_scan_without_upload(
+    root: &str,
+    reservation: &PendingSubmissionReservation,
+    scan_complete: bool,
+) -> Option<bool> {
+    with_locked_dirty_ledger(|ledger| {
+        let Some(submission) = pending_submissions_for_root(ledger, root)
+            .into_iter()
+            .find(|submission| submission.key == reservation.key && submission.reserved)
+        else {
+            return (None, false);
+        };
+        let retry = apply_committed_watch_versions(
+            ledger,
+            root,
+            &submission.path_versions,
+            submission.mode,
+            submission.root_version.as_deref(),
+            scan_complete,
+        );
+        let removed = remove_pending_submission(ledger, root, &reservation.key);
+        prune_empty_root(ledger, root);
+        (removed.then_some(retry), removed)
+    })
+    .flatten()
+}
+
+// Read support for older receipts remains during upgrades.
+#[cfg(test)]
 fn set_submission_content(
     data: &mut Value,
     root: &str,
@@ -1579,7 +1621,7 @@ async fn reconcile_pending_submissions(
                 } else if all_completed
                     && !transient_poll_failure
                     && client
-                        .refresh_verified_index_attestation(tracked_root, project_id, workspace_id)
+                        .verify_completed_upload(tracked_root, project_id, workspace_id)
                         .await
                         .unwrap_or(false)
                 {
@@ -1597,21 +1639,22 @@ async fn reconcile_pending_submissions(
         };
         let completed = matches!(resolution, PendingResolution::Completed);
         let (applied, retry_required) = with_locked_dirty_ledger(|ledger| {
+            if completed
+                && pending_submission_is_current(ledger, ledger_root, &submission)
+                && !ContextStreamClient::record_committed_exact_upload(
+                    tracked_root,
+                    project_id,
+                    workspace_id,
+                    &submission.content_hashes,
+                    &submission.deleted_paths,
+                )
+            {
+                return ((false, false), false);
+            }
             let outcome = apply_pending_resolution(ledger, ledger_root, &submission, resolution);
             (outcome, outcome.0)
         })
         .unwrap_or((false, false));
-        if applied && completed {
-            // The server committed exactly these bytes; record them so the
-            // next full scan of this checkout does not send them again.
-            let _ = ContextStreamClient::record_committed_exact_upload(
-                tracked_root,
-                project_id,
-                workspace_id,
-                &submission.content_hashes,
-                &submission.deleted_paths,
-            );
-        }
         if applied && retry_required {
             summary.watch_retries.push(WatchSubmissionRetry {
                 paths: submission.path_versions.keys().cloned().collect(),
@@ -1868,13 +1911,6 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
         ) else {
             continue;
         };
-        let _ = record_pending_submission_content(
-            &root,
-            &reservation,
-            &ContextStreamClient::exact_upload_content_hashes(&batch.files),
-            &batch.deleted_paths,
-        );
-
         match post_ingest_batch(
             &fresh_cfg,
             batch.files,
@@ -1884,71 +1920,41 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
         )
         .await
         {
-            PushOutcome::Committed => {
-                // Searchable now. Targeted writes update server attestation but
-                // never claim folder-wide coverage/indexed_at.
-                budget = budget.saturating_sub(batch.completed.len());
-                if finalize_pending_submission(&root, &reservation, &[], true, Some(true)) {
-                    let _ = reconcile_pending_submissions(
-                        &client,
-                        fresh_cfg.project_id,
-                        fresh_cfg.workspace_id,
-                        &root,
-                        &tracked_root,
-                    )
-                    .await;
+            Some(outcome) => {
+                if finish_exact_submission(&root, &tracked_root, &reservation, &outcome) {
+                    budget = budget.saturating_sub(batch.completed.len());
                 }
             }
-            PushOutcome::Pending(job_ids) => {
-                // Accepted but not yet committed (202): persist the exact job
-                // IDs + path versions so later drains poll rather than resend.
-                // The files remain dirty until terminal success is attested.
-                budget = budget.saturating_sub(batch.completed.len());
-                let _ =
-                    finalize_pending_submission(&root, &reservation, &job_ids, false, Some(true));
-            }
-            PushOutcome::Failed => {
-                // Retain entries and let the next drain retry.
+            None => {
                 let _ = cancel_pending_submission(&root, &reservation);
             }
         }
     }
 }
 
-/// Push a drained batch through the client on the non-billed system lane
-/// (`background=true` + `origin=dirty_drain`), carrying validated checkout
-/// provenance and per-file machine identity. When `wait_committed`, the server runs the
-/// synchronous commit lane so a 2xx means the files are searchable now.
-///
-/// Returns [`PushOutcome::Committed`] only on a synchronous 200 (no async job),
-/// [`PushOutcome::Pending`] on a 202 enqueue, and [`PushOutcome::Failed`] on a
-/// transport error.
+/// Submit a drained batch with the checkout binding verified again after file reads.
 async fn post_ingest_batch(
     cfg: &super::post_tool_use::ProjectConfig,
     files: Vec<Value>,
     deleted_paths: Vec<String>,
     reroot: bool,
     wait_committed: bool,
-) -> PushOutcome {
-    let Some(root) = cfg.project_root.as_deref() else {
-        return PushOutcome::Failed;
-    };
+) -> Option<mcp_client::client::HookIngestOutcome> {
+    let root = cfg.project_root.as_deref()?;
     if mcp_client::validate_ingest_root(Path::new(root), &mcp_client::IngestRootOptions::from_env())
         .is_err()
     {
-        return PushOutcome::Failed;
+        return None;
     }
-    let Some(fresh_cfg) = super::post_tool_use::find_project_config(root, root) else {
-        return PushOutcome::Failed;
-    };
+    let fresh_cfg = super::post_tool_use::find_project_config(root, root)?;
     if fresh_cfg.project_id != cfg.project_id
         || fresh_cfg.workspace_id != cfg.workspace_id
         || fresh_cfg.project_root != cfg.project_root
     {
-        return PushOutcome::Failed;
+        return None;
     }
     let client = super::post_tool_use::build_hook_client(&fresh_cfg);
-    match client
+    client
         .ingest_files_from_hook(
             cfg.project_id,
             cfg.workspace_id,
@@ -1961,12 +1967,7 @@ async fn post_ingest_batch(
             wait_committed,
         )
         .await
-    {
-        Ok(outcome) if outcome.committed => PushOutcome::Committed,
-        Ok(outcome) if !outcome.job_ids.is_empty() => PushOutcome::Pending(outcome.job_ids),
-        Ok(_) => PushOutcome::Failed,
-        Err(_) => PushOutcome::Failed,
-    }
+        .ok()
 }
 
 #[cfg(test)]

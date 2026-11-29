@@ -9,6 +9,8 @@ struct FakeIndex {
     uploads: Vec<Value>,
     generation: u64,
     status_checks: usize,
+    next_job: Option<Uuid>,
+    job_completed: bool,
     // Reconciliation restores this path and drops the branch-only path.
     reconcile: bool,
 }
@@ -47,6 +49,7 @@ impl FakeServer {
                         .unwrap_or(0)
                 ];
                 reader.read_exact(&mut body).await.unwrap();
+                let mut http_status = "200 OK";
                 let reply = {
                     let mut state = state.lock().unwrap();
                     if request.contains("/files/ingest ") {
@@ -70,7 +73,14 @@ impl FakeServer {
                             state.files.remove("branch_only.rs");
                             state.generation += 1;
                         }
-                        json!({"committed": true, "files_indexed": indexed})
+                        if let Some(job) = state.next_job.take() {
+                            http_status = "202 Accepted";
+                            json!({"committed": false, "job_id": job})
+                        } else {
+                            json!({"committed": true, "files_indexed": indexed})
+                        }
+                    } else if request.contains("/ingest/jobs/") {
+                        json!({"status": if state.job_completed { "completed" } else { "running" }, "files_failed": 0})
                     } else if request.contains("/index/status?") {
                         state.status_checks += 1;
                         let mut status =
@@ -87,7 +97,7 @@ impl FakeServer {
                         json!({"id": project_id, "workspace_id": workspace_id, "name": "fixture"})
                     }
                 };
-                let reply = raw_response("200 OK", "", &reply.to_string());
+                let reply = raw_response(http_status, "", &reply.to_string());
                 let _ = reader.get_mut().write_all(reply.as_bytes()).await;
             }
         });
@@ -287,14 +297,16 @@ async fn automatic_ingest_paces_reconciliation_and_keeps_other_edits_moving() {
 
     tokio::time::advance(Duration::from_secs(1)).await;
     server.scan(&root, project_id, workspace_id, "keep_warm_daemon").await;
-    let checks_after_conflict = server.index.lock().unwrap().status_checks;
     for _ in 0..3 {
+        let checks_before = server.index.lock().unwrap().status_checks;
         server.scan(&root, project_id, workspace_id, "watch").await;
-        server.scan(&second, project_id, workspace_id, "keep_warm_daemon").await;
+        assert_eq!(server.index.lock().unwrap().status_checks, checks_before);
+        server
+            .scan(&second, project_id, workspace_id, "keep_warm_daemon")
+            .await;
         tokio::time::advance(Duration::from_secs(1)).await;
     }
     assert_eq!(server.uploads().len(), initial_uploads);
-    assert!(server.index.lock().unwrap().status_checks - checks_after_conflict <= 2);
 
     std::fs::write(root.join("another_edit.rs"), "fn new_edit() {}\n").unwrap();
     server.scan(&root, project_id, workspace_id, "keep_warm_daemon").await;
@@ -302,4 +314,50 @@ async fn automatic_ingest_paces_reconciliation_and_keeps_other_edits_moving() {
     assert_eq!(uploads.len(), initial_uploads + 1);
     assert_eq!(uploads.last().unwrap()["files"].as_array().unwrap().len(), 1);
     assert_eq!(uploads.last().unwrap()["files"][0]["path"], "another_edit.rs");
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(start_paused = true)]
+async fn automatic_ingest_waits_for_a_pending_exact_upload_instead_of_resending_it() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("HOME", home.path());
+    let project_id = Uuid::new_v4();
+    let workspace_id = Uuid::new_v4();
+    let root = initialize_bound_ingest_fixture(home.path(), project_id, workspace_id).unwrap();
+    let path = root.join("lib.rs");
+    std::fs::write(&path, "fn first_edit() {}\n").unwrap();
+    let job = Uuid::new_v4();
+    let server = FakeServer::start(
+        project_id,
+        workspace_id,
+        FakeIndex {
+            next_job: Some(job),
+            ..FakeIndex::default()
+        },
+    )
+    .await;
+    let payload = ContextStreamClient::targeted_text_file_payload(
+        root.to_str().unwrap(),
+        path.to_str().unwrap(),
+    )
+    .unwrap();
+    let queued = server.client.ingest_files_from_hook(
+        project_id, workspace_id, vec![payload], vec![], true,
+        Some("watch"), root.to_str(), false, false,
+    ).await.unwrap();
+    assert_eq!(queued.job_ids, [job]);
+    assert!(!queued.committed);
+
+    server.scan(&root, project_id, workspace_id, "keep_warm_daemon").await;
+    assert_eq!(server.uploads().len(), 1);
+    server.index.lock().unwrap().job_completed = true;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    server.scan(&root, project_id, workspace_id, "keep_warm_daemon").await;
+    assert_eq!(server.uploads().len(), 1);
+
+    std::fs::write(&path, "fn second_edit() {}\n").unwrap();
+    server.scan(&root, project_id, workspace_id, "keep_warm_daemon").await;
+    assert_eq!(server.uploads()[1]["files"][0]["content"], "fn second_edit() {}\n");
 }

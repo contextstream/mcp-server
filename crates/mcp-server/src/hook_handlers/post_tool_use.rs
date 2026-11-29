@@ -1519,13 +1519,6 @@ async fn index_written_file(cwd: &str, absolute_path: &str) -> bool {
                 return false;
             };
             let client = build_hook_client(&fresh_config);
-            let _ = super::dirty_drain::record_pending_submission_content(
-                &ledger_root,
-                &reservation,
-                &ContextStreamClient::exact_upload_content_hashes(&files),
-                &deleted_paths,
-            );
-
             // Automatic edits are checkout-scoped and never replace another
             // machine/worktree overlay.
             let reroot = should_reroot_push(&tracked_root);
@@ -1543,34 +1536,12 @@ async fn index_written_file(cwd: &str, absolute_path: &str) -> bool {
                 )
                 .await
             {
-                if outcome.committed {
-                    if super::dirty_drain::finalize_pending_submission(
-                        &ledger_root,
-                        &reservation,
-                        &[],
-                        true,
-                        Some(true),
-                    ) {
-                        let _ = super::dirty_drain::reconcile_watch_submissions(
-                            &client,
-                            &ledger_root,
-                            fresh_config.project_id,
-                            fresh_config.workspace_id,
-                        )
-                        .await;
-                    }
-                } else if !outcome.job_ids.is_empty() {
-                    let _ = super::dirty_drain::finalize_pending_submission(
-                        &ledger_root,
-                        &reservation,
-                        &outcome.job_ids,
-                        false,
-                        Some(true),
-                    );
-                } else {
-                    let _ =
-                        super::dirty_drain::cancel_pending_submission(&ledger_root, &reservation);
-                }
+                let _ = super::dirty_drain::finish_exact_submission(
+                    &ledger_root,
+                    &tracked_root,
+                    &reservation,
+                    &outcome,
+                );
             } else {
                 let _ = super::dirty_drain::cancel_pending_submission(&ledger_root, &reservation);
             }

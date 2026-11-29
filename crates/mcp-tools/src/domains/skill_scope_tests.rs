@@ -10,6 +10,13 @@
 //! - `Api::Scoped`, as the API with the scoped search: with `project_id` it
 //!   answers that project's skills and the projectless ones, and a create of a
 //!   name another of the writer's skills holds answers 409.
+//!
+//! On both, a list without a query keeps to the project asked, as the real
+//! one does. The old API's create is an upsert on the name: it rewrites the
+//! skill of that name wherever it is. A skill marked `_hidden` is one the
+//! caller cannot see (another visibility): it is never listed or read, but a
+//! create still conflicts with it. A skill marked `_patch_conflict` answers an
+//! update with 409.
 
 use super::*;
 use serde_json::json;
@@ -34,6 +41,7 @@ enum Api {
 struct Request {
     method: String,
     target: String,
+    body: Value,
 }
 
 fn skill(id: &str, name: &str, project: Option<&str>) -> Value {
@@ -72,15 +80,19 @@ fn answer(api: Api, store: &[Value], method: &str, target: &str, body: &Value) -
             let project = query_param(target, "project_id");
             let items: Vec<Value> = store
                 .iter()
+                .filter(|item| item.get("_hidden").is_none())
                 .filter(|item| {
                     let name = item["name"].as_str().unwrap_or("").to_lowercase();
                     query.is_empty() || name.contains(&query)
                 })
+                // A list (no query) with project_id answers that project's skills and the
+                // projectless ones on both APIs; only the old search ignores project_id.
                 .filter(|item| match (api, project) {
-                    (Api::Scoped, Some(project)) => {
+                    (Api::Old, Some(_)) if !query.is_empty() => true,
+                    (_, Some(project)) => {
                         item["project_id"].is_null() || item["project_id"].as_str() == Some(project)
                     }
-                    _ => true,
+                    (_, None) => true,
                 })
                 .cloned()
                 .collect();
@@ -88,22 +100,34 @@ fn answer(api: Api, store: &[Value], method: &str, target: &str, body: &Value) -
             ok(json!({"items": items, "total": total, "page": 1, "per_page": 25}))
         }
         ("POST", "/api/v1/skills/match") => ok(json!([])),
+        ("POST", "/api/v1/skills/export") => ok(json!({
+            "content": format!("exported {}", body["skill_ids"]),
+        })),
         ("POST", "/api/v1/skills") => {
             let name = body["name"].as_str().unwrap_or("");
             let project = body["project_id"].as_str();
-            let held_elsewhere = store.iter().any(|item| {
-                item["name"].as_str() == Some(name) && item["project_id"].as_str() != project
-            });
-            if matches!(api, Api::Scoped) && held_elsewhere {
-                return (
+            let held = store
+                .iter()
+                .find(|item| item["name"].as_str() == Some(name));
+            match (api, held) {
+                // The upsert on (workspace, name, creator): the skill of that name is rewritten
+                // in place and moved to the writer's project, and the answer is "created".
+                (Api::Old, Some(held)) => {
+                    let id = held["id"].as_str().unwrap_or("");
+                    (
+                        201,
+                        json!({"success": true, "data": skill(id, name, project)}),
+                    )
+                }
+                (Api::Scoped, Some(held)) if held["project_id"].as_str() != project => (
                     409,
                     json!({"error": {"code": "CONFLICT", "message": format!("Conflict: {CONFLICT_REASON}")}}),
-                );
+                ),
+                _ => (
+                    201,
+                    json!({"success": true, "data": skill("dddddddd-dddd-4ddd-8ddd-dddddddddddd", name, project)}),
+                ),
             }
-            (
-                201,
-                json!({"success": true, "data": skill("dddddddd-dddd-4ddd-8ddd-dddddddddddd", name, project)}),
-            )
         }
         ("GET", p) if p.starts_with("/api/v1/projects/") => {
             let id = p.trim_start_matches("/api/v1/projects/");
@@ -114,13 +138,17 @@ fn answer(api: Api, store: &[Value], method: &str, target: &str, body: &Value) -
             };
             ok(json!({"id": id, "name": name}))
         }
+        ("POST", p) if p.ends_with("/share") => ok(json!({"scope": "team"})),
         ("POST", p) if p.ends_with("/run") => ok(json!({
             "execution_id": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
             "status": "completed",
         })),
         ("GET", p) if p.starts_with("/api/v1/skills/") => {
             let id = p.trim_start_matches("/api/v1/skills/");
-            match store.iter().find(|item| item["id"].as_str() == Some(id)) {
+            match store
+                .iter()
+                .find(|item| item["id"].as_str() == Some(id) && item.get("_hidden").is_none())
+            {
                 Some(item) => ok(item.clone()),
                 None => (
                     404,
@@ -130,6 +158,15 @@ fn answer(api: Api, store: &[Value], method: &str, target: &str, body: &Value) -
         }
         ("PATCH", p) if p.starts_with("/api/v1/skills/") => {
             let id = p.trim_start_matches("/api/v1/skills/");
+            let conflict = store.iter().any(|item| {
+                item["id"].as_str() == Some(id) && item.get("_patch_conflict").is_some()
+            });
+            if conflict {
+                return (
+                    409,
+                    json!({"error": {"code": "CONFLICT", "message": "Conflict: another of your skills is named 'deploy-notes' where this change would move it; nothing was changed."}}),
+                );
+            }
             ok(json!({"id": id, "version": 2}))
         }
         ("DELETE", p) if p.starts_with("/api/v1/skills/") => ok(json!({"deleted": true})),
@@ -183,6 +220,7 @@ async fn spawn_api(api: Api, store: Vec<Value>) -> (String, Arc<Mutex<Vec<Reques
                 recorded.lock().unwrap().push(Request {
                     method: method.clone(),
                     target: target.clone(),
+                    body: body.clone(),
                 });
                 let (status, payload) = answer(api, &store, &method, &target, &body);
                 let payload = payload.to_string();
@@ -373,13 +411,42 @@ fn create_input() -> Value {
     })
 }
 
+/// The API before the per-project names stores a create as an upsert on the
+/// name: a create here would rewrite the caller's skill of that name in
+/// another project and answer "created". Until the API's 409 is live the
+/// tool refuses, naming that skill.
 #[tokio::test]
-async fn create_is_not_refused_for_another_projects_skill_of_that_name() {
-    let (base_url, recorded) = spawn_api(
-        Api::Old,
-        vec![skill(OTHER_SKILL, "deploy-notes", Some(OTHER))],
-    )
-    .await;
+async fn create_is_refused_while_the_api_would_replace_another_projects_skill() {
+    for api in [Api::Old, Api::Scoped] {
+        let (base_url, recorded) =
+            spawn_api(api, vec![skill(OTHER_SKILL, "deploy-notes", Some(OTHER))]).await;
+        let tool = tool_in(base_url, Some(HERE)).await;
+        let text = outcome(tool.execute(create_input()).await);
+        assert!(
+            writes(&recorded).is_empty(),
+            "{api:?}: the create was sent and would replace another project's skill: {:?}\n{text}",
+            writes(&recorded)
+        );
+        assert!(
+            text.contains("Skill 'deploy-notes' was not created: another project of this workspace has a skill of that name"),
+            "{api:?}: {text}"
+        );
+        assert!(
+            text.contains("A skill named 'deploy-notes' exists in project billing-service")
+                && text.contains(&format!("skill_id=\"{OTHER_SKILL}\"")),
+            "{api:?}: {text}"
+        );
+    }
+}
+
+/// A skill the caller cannot see (another visibility) holds the name: the
+/// tool cannot know, the API answers 409, and the tool says so in plain words
+/// without naming anything of that skill.
+#[tokio::test]
+async fn the_apis_409_on_create_is_said_in_plain_words() {
+    let mut hidden = skill(OTHER_SKILL, "deploy-notes", Some(OTHER));
+    hidden["_hidden"] = json!(true);
+    let (base_url, recorded) = spawn_api(Api::Scoped, vec![hidden]).await;
     let tool = tool_in(base_url, Some(HERE)).await;
     let text = outcome(tool.execute(create_input()).await);
     assert_eq!(
@@ -387,18 +454,6 @@ async fn create_is_not_refused_for_another_projects_skill_of_that_name() {
         vec!["POST /api/v1/skills".to_string()],
         "{text}"
     );
-    assert!(text.contains("Skill 'deploy-notes' created"), "{text}");
-}
-
-#[tokio::test]
-async fn the_apis_409_on_create_is_said_in_plain_words() {
-    let (base_url, _recorded) = spawn_api(
-        Api::Scoped,
-        vec![skill(OTHER_SKILL, "deploy-notes", Some(OTHER))],
-    )
-    .await;
-    let tool = tool_in(base_url, Some(HERE)).await;
-    let text = outcome(tool.execute(create_input()).await);
     assert!(
         text.contains(
             "Skill 'deploy-notes' was not created: another of your skills is named 'deploy-notes'"
@@ -408,8 +463,8 @@ async fn the_apis_409_on_create_is_said_in_plain_words() {
     assert!(!text.contains("HTTP error"), "{text}");
     assert!(!text.contains("Conflict: "), "{text}");
     assert!(
-        text.contains("A skill named 'deploy-notes' exists in project billing-service"),
-        "{text}"
+        !text.contains(OTHER_SKILL) && !text.contains("billing-service"),
+        "a skill the caller cannot see is not named: {text}"
     );
 }
 
@@ -466,4 +521,124 @@ fn an_import_names_each_section_it_did_not_store_and_why() {
     let old =
         import_result_text(&json!({"imported": 1, "skipped": 0, "rejected": 0, "skills": []}));
     assert_eq!(old, "Import complete: 1 imported, 0 skipped as duplicates.");
+}
+
+fn recorded_requests(recorded: &Arc<Mutex<Vec<Request>>>) -> Vec<Request> {
+    recorded.lock().unwrap().clone()
+}
+
+/// get, share and export by name keep to the project too.
+#[tokio::test]
+async fn get_share_and_export_by_name_keep_to_the_project() {
+    let inputs = [
+        json!({"action": "get", "name": "deploy-notes"}),
+        json!({"action": "share", "name": "deploy-notes", "scope": "team"}),
+        json!({"action": "export", "name": "deploy-notes"}),
+    ];
+    for api in [Api::Old, Api::Scoped] {
+        for input in &inputs {
+            // Only another project has it: named, not read, shared or exported.
+            let (base_url, recorded) =
+                spawn_api(api, vec![skill(OTHER_SKILL, "deploy-notes", Some(OTHER))]).await;
+            let tool = tool_in(base_url, Some(HERE)).await;
+            let text = outcome(tool.execute(input.clone()).await);
+            assert!(
+                text.contains("A skill named 'deploy-notes' exists in project billing-service"),
+                "{api:?} {input}: {text}"
+            );
+            let touched: Vec<String> = recorded_requests(&recorded)
+                .into_iter()
+                .filter(|r| {
+                    r.target.contains(OTHER_SKILL) || r.body.to_string().contains(OTHER_SKILL)
+                })
+                .map(|r| format!("{} {}", r.method, r.target))
+                .collect();
+            assert!(touched.is_empty(), "{api:?} {input}: {touched:?}");
+
+            // Both projects have it: this project's is the one used.
+            let (base_url, recorded) = spawn_api(
+                api,
+                vec![
+                    skill(OTHER_SKILL, "deploy-notes", Some(OTHER)),
+                    skill(HERE_SKILL, "deploy-notes", Some(HERE)),
+                ],
+            )
+            .await;
+            let tool = tool_in(base_url, Some(HERE)).await;
+            let text = outcome(tool.execute(input.clone()).await);
+            let requests = recorded_requests(&recorded);
+            let used_here = requests.iter().any(|r| {
+                r.target.contains(HERE_SKILL) || r.body["skill_ids"] == json!([HERE_SKILL])
+            });
+            let used_other = requests.iter().any(|r| {
+                r.target.contains(OTHER_SKILL) || r.body.to_string().contains(OTHER_SKILL)
+            });
+            assert!(used_here && !used_other, "{api:?} {input}: {text}");
+        }
+    }
+}
+
+/// Two skills of one name in this project: the name is ambiguous, nothing
+/// is written, and both are named.
+#[tokio::test]
+async fn two_skills_of_one_name_in_this_project_are_not_guessed_between() {
+    let twin = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+    for api in [Api::Old, Api::Scoped] {
+        for action in ["update", "delete"] {
+            let (base_url, recorded) = spawn_api(
+                api,
+                vec![
+                    skill(HERE_SKILL, "deploy-notes", Some(HERE)),
+                    skill(twin, "deploy-notes", Some(HERE)),
+                ],
+            )
+            .await;
+            let tool = tool_in(base_url, Some(HERE)).await;
+            let text = outcome(tool.execute(by_name(action)).await);
+            assert!(writes(&recorded).is_empty(), "{api:?} {action}: {text}");
+            assert!(
+                text.contains(HERE_SKILL) && text.contains(twin),
+                "{api:?} {action}: {text}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_apis_409_on_update_is_said_in_plain_words() {
+    let mut held = skill(HERE_SKILL, "deploy-notes", Some(HERE));
+    held["_patch_conflict"] = json!(true);
+    let (base_url, _recorded) = spawn_api(Api::Scoped, vec![held]).await;
+    let tool = tool_in(base_url, Some(HERE)).await;
+    let text = outcome(tool.execute(by_name("update")).await);
+    assert!(
+        text.contains(&format!(
+            "Skill {HERE_SKILL} was not updated: another of your skills is named 'deploy-notes'"
+        )),
+        "{text}"
+    );
+    assert!(
+        !text.contains("HTTP error") && !text.contains("Conflict: "),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_import_conflict_without_a_name_or_reason_is_still_named() {
+    let text = import_result_text(&json!({
+        "imported": 0, "skipped": 0, "rejected": 0, "skills": [],
+        "conflicts": [{}, {"name": "deploy-notes", "reason": "  "}],
+    }));
+    assert!(
+        text.starts_with("Import complete: 0 imported, 0 skipped as duplicates, 2 not stored because the name is taken."),
+        "{text}"
+    );
+    assert!(
+        text.contains("\nNot stored: ?: another of your skills has that name."),
+        "{text}"
+    );
+    assert!(
+        text.contains("\nNot stored: deploy-notes: another of your skills has that name."),
+        "{text}"
+    );
 }

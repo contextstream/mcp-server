@@ -2,6 +2,8 @@ use super::{ContextStreamClient, HashManifestData, HashManifestScope};
 use mcp_types::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::io;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 
@@ -54,6 +56,8 @@ pub(super) struct CheckoutIngestState {
     // Recognize blocked state written by older clients.
     #[serde(default)]
     reconciliation_required: bool,
+    #[serde(default)]
+    pub(super) rebuilding_baseline: bool,
 }
 
 impl CheckoutIngestState {
@@ -141,12 +145,132 @@ fn state_error(message: &str) -> Error {
     ))
 }
 
-pub(super) const DAMAGED_STATE_REMEDIATION: &str =
-    "Stop automatic indexing for this checkout and restore its matching files under ~/.contextstream/file-hashes and ~/.contextstream/pending-scan-pages from a known-good backup. Keep the damaged files for recovery. If no backup exists, contact ContextStream support for a checkout-scoped index repair.";
+pub(super) enum StateCopies<T> {
+    Primary(T),
+    Replica(T),
+    Missing,
+    Unreadable(io::Error),
+}
 
-fn read_journal(path: &std::path::Path) -> std::io::Result<CheckoutIngestState> {
-    let bytes = std::fs::read(path)?;
-    serde_json::from_slice(&bytes).map_err(std::io::Error::other)
+pub(super) fn read_state_copies<T: serde::de::DeserializeOwned>(path: &Path) -> StateCopies<T> {
+    fn read<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+        let bytes = std::fs::read(path)?;
+        serde_json::from_slice(&bytes).map_err(|error| {
+            // A serde diagnostic can include literal values from local state.
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "invalid JSON at line {}, column {}",
+                    error.line(),
+                    error.column()
+                ),
+            )
+        })
+    }
+    match read(path) {
+        Ok(state) => StateCopies::Primary(state),
+        Err(primary) => match read(&path.with_extension("backup.json")) {
+            Ok(state) => StateCopies::Replica(state),
+            Err(backup)
+                if primary.kind() == io::ErrorKind::NotFound
+                    && backup.kind() == io::ErrorKind::NotFound =>
+            {
+                StateCopies::Missing
+            }
+            Err(backup) => StateCopies::Unreadable(if primary.kind() == io::ErrorKind::NotFound {
+                backup
+            } else {
+                primary
+            }),
+        },
+    }
+}
+
+pub(super) fn archive_state_copies(path: &Path, reset: uuid::Uuid) -> io::Result<Vec<PathBuf>> {
+    let mut archived = Vec::new();
+    for source in [path.to_owned(), path.with_extension("backup.json")] {
+        let target = source.with_extension(format!("damaged-{reset}"));
+        if !target.try_exists()? {
+            match std::fs::symlink_metadata(&source) {
+                Ok(metadata) if metadata.is_dir() => {
+                    return Err(io::Error::other("expected an ingest state file"));
+                }
+                Ok(_) => std::fs::rename(source, &target)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        archived.push(target);
+    }
+    Ok(archived)
+}
+
+fn checkout_state_paths(scope: &HashManifestScope) -> Result<(PathBuf, PathBuf)> {
+    let manifest = ContextStreamClient::hash_manifest_path(scope)
+        .ok_or_else(|| state_error("no state path"))?;
+    let journal = manifest.with_extension("ingest-state.json");
+    Ok((manifest, journal))
+}
+
+pub(super) fn journal_baseline_status(scope: &HashManifestScope) -> Result<(bool, Option<String>)> {
+    let (manifest, journal) = checkout_state_paths(scope)?;
+    ContextStreamClient::with_local_state_lock(&manifest, || {
+        match read_state_copies::<CheckoutIngestState>(&journal) {
+            StateCopies::Primary(state) | StateCopies::Replica(state) => {
+                let reason = state
+                    .reconciliation_required
+                    .then(|| "previous repair did not establish an acknowledged baseline".into());
+                (state.rebuilding_baseline, reason)
+            }
+            StateCopies::Unreadable(error) => (false, Some(error.to_string())),
+            StateCopies::Missing => (false, None),
+        }
+    })
+    .ok_or_else(|| state_error("could not acquire the checkout state lock"))
+}
+
+pub(super) fn reset_baseline(scope: &HashManifestScope, reset: uuid::Uuid) -> Result<Vec<PathBuf>> {
+    let (manifest, journal) = checkout_state_paths(scope)?;
+    ContextStreamClient::with_local_state_lock(&manifest, || {
+        let archived = archive_state_copies(&journal, reset)
+            .map_err(|error| state_error(&error.to_string()))?;
+        ContextStreamClient::write_hash_manifest_data_unlocked_checked(
+            &manifest,
+            scope,
+            &HashManifestData::default(),
+        )
+        .map_err(|error| state_error(&error.to_string()))?;
+        save_journal(
+            &journal,
+            &CheckoutIngestState {
+                rebuilding_baseline: true,
+                ..Default::default()
+            },
+        )?;
+        Ok(archived)
+    })
+    .ok_or_else(|| state_error("could not acquire the checkout state lock"))?
+}
+
+pub(super) fn complete_baseline(
+    scope: &HashManifestScope,
+    inventory: Option<&HashManifestData>,
+) -> Result<()> {
+    let (manifest, _) = checkout_state_paths(scope)?;
+    access(scope, |state| {
+        if !state.rebuilding_baseline {
+            return (Ok(()), false);
+        }
+        if let Some(data) = inventory {
+            if let Err(error) = ContextStreamClient::write_hash_manifest_data_unlocked_checked(
+                &manifest, scope, data,
+            ) {
+                return (Err(state_error(&error.to_string())), false);
+            }
+        }
+        state.rebuilding_baseline = false;
+        (Ok(()), true)
+    })?
 }
 
 fn save_journal(path: &std::path::Path, state: &CheckoutIngestState) -> Result<()> {
@@ -164,30 +288,18 @@ fn access<T>(
     scope: &HashManifestScope,
     update: impl FnOnce(&mut CheckoutIngestState) -> (T, bool),
 ) -> Result<T> {
-    let manifest = ContextStreamClient::hash_manifest_path(scope)
-        .ok_or_else(|| state_error("no state path"))?;
-    let journal = manifest.with_extension("ingest-state.json");
+    let (manifest, journal) = checkout_state_paths(scope)?;
     ContextStreamClient::with_local_state_lock(&manifest, || {
-        let backup = journal.with_extension("backup.json");
-        let (mut state, recovered) = match read_journal(&journal) {
-            Ok(state) => (state, false),
-            Err(error) => match read_journal(&backup) {
-                Ok(state) => (state, true),
-                Err(other)
-                    if error.kind() == std::io::ErrorKind::NotFound
-                        && other.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    (CheckoutIngestState::default(), false)
-                }
-                Err(_) => return Err(Error::Validation(format!(
-                    "Local ingest journal is unreadable: {error}. {DAMAGED_STATE_REMEDIATION}"
-                ))),
-            },
+        let (mut state, recovered) = match read_state_copies::<CheckoutIngestState>(&journal) {
+            StateCopies::Primary(state) => (state, false),
+            StateCopies::Replica(state) => (state, true),
+            StateCopies::Missing => (CheckoutIngestState::default(), false),
+            StateCopies::Unreadable(error) => return Err(state_error(&error.to_string())),
         };
         if state.reconciliation_required {
-            return Err(Error::Validation(format!(
-                "Local ingest journal has unresolved mutations from an interrupted repair. {DAMAGED_STATE_REMEDIATION}"
-            )));
+            return Err(state_error(
+                "previous repair did not establish an acknowledged baseline",
+            ));
         }
         let mut rebased = false;
         let now = now_ms();

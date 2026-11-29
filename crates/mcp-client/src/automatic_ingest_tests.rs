@@ -1155,22 +1155,39 @@ async fn review4_damaged_journal_reuploads_same_bytes_without_old_tombstones() {
     );
     assert_review4_content_only(&server);
 
+    std::fs::write(f.root.join("other.rs"), "fn other() {}").unwrap();
     let mut params = f.params(None);
     params.force = Some(true);
     params.reroot = Some(true);
+    params.max_files = Some(1);
+    assert_eq!(
+        server.client.ingest_local(params.clone()).await.unwrap()["scan_complete"],
+        false,
+    );
+    assert_eq!(
+        ContextStreamClient::partition_unchanged_exact_files(
+            f.root.to_str().unwrap(),
+            f.project,
+            f.workspace,
+            vec![f.file("lib.rs")],
+        )
+        .files
+        .len(),
+        1,
+    );
     assert_eq!(
         server.client.ingest_local(params).await.unwrap()["scan_complete"],
-        true
+        true,
     );
     let count = server.uploads().len();
-    assert_eq!(count, 3);
+    assert_eq!(count, 4);
     assert_review4_content_only(&server);
     server
         .hook(
             &f.root,
             f.project,
             f.workspace,
-            vec![f.file("lib.rs")],
+            vec![f.file("lib.rs"), f.file("other.rs")],
             vec!["previously_removed.rs".into()],
         )
         .await;

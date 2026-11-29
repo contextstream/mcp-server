@@ -249,7 +249,17 @@ fn access_dirty_ledger<T>(
 
     let mut ledger = std::fs::read_to_string(state_path)
         .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|raw| {
+            serde_json::from_str::<Value>(&raw)
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        line = error.line(),
+                        column = error.column(),
+                        "Invalid dirty-ledger JSON"
+                    )
+                })
+                .ok()
+        })
         .unwrap_or_else(|| serde_json::json!({ "workspaces": {} }));
     if ledger
         .get("workspaces")
@@ -1232,6 +1242,9 @@ pub(crate) fn finish_exact_ingest(
     reservation: &PendingSubmissionReservation,
     outcome: &mcp_client::client::HookIngestOutcome,
 ) -> bool {
+    if outcome.rebuilding_baseline {
+        let _ = mark_watch_force_full(root);
+    }
     if !outcome.deferred_paths.is_empty() {
         let deferred: HashSet<&str> = outcome.deferred_paths.iter().map(String::as_str).collect();
         let trimmed = with_locked_dirty_ledger(|ledger| {
@@ -2098,12 +2111,10 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
                     project_id,
                     workspace_id,
                 )
-                .inspect_err(
-                    |error| tracing::warn!(%error, "Could not read automatic ingest eligibility"),
-                )
-                .ok()?;
+                .inspect_err(|_| tracing::warn!("Automatic ingest eligibility unavailable; checking paths under the project lease"))
+                .ok();
                 let batch =
-                    build_ingest_batch(&captured_paths, &checkout_for_scan, Some(&filter), budget);
+                    build_ingest_batch(&captured_paths, &checkout_for_scan, filter.as_ref(), budget);
                 Some((captured_versions, checkout_guard, batch))
             })
             .await

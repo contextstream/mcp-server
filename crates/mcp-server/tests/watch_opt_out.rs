@@ -77,6 +77,19 @@ impl Machine {
 
     /// Run the CLI here, with `CONTEXTSTREAM_WATCH` set to `watch` if given.
     fn run(&self, args: &[&str], watch: Option<&str>) -> Output {
+        match watch {
+            Some(value) => self.run_with(args, &[("CONTEXTSTREAM_WATCH", value)]),
+            None => self.run_with(args, &[]),
+        }
+    }
+
+    /// Run the CLI here with these extra environment variables.
+    fn run_with(&self, args: &[&str], vars: &[(&str, &str)]) -> Output {
+        self.command(args, vars).output().expect("run the CLI")
+    }
+
+    /// The CLI command here, with these extra environment variables.
+    fn command(&self, args: &[&str], vars: &[(&str, &str)]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"));
         command
             .args(args)
@@ -88,10 +101,8 @@ impl Machine {
             .env("NO_COLOR", "1")
             .current_dir(&self.repo)
             .stdin(Stdio::null());
-        if let Some(value) = watch {
-            command.env("CONTEXTSTREAM_WATCH", value);
-        }
-        command.output().expect("run the CLI")
+        command.envs(vars.iter().copied());
+        command
     }
 
     fn service_manager_calls(&self) -> String {
@@ -195,4 +206,65 @@ fn without_the_opt_out_a_refresh_starts_a_watcher_this_test_sees() {
         watchers::stop(watcher.pid);
     }
     assert!(watchers::watchers_for(&machine.home).is_empty());
+}
+
+/// `CONTEXTSTREAM_WATCH_ENABLED=false` reads as the opt-out it looks like.
+/// Test harnesses set it expecting no watcher; before, nothing read it and
+/// every refresh started one in their temporary homes.
+#[test]
+fn watch_enabled_false_is_an_opt_out_too() {
+    let machine = Machine::new();
+    let repo = machine.repo.to_string_lossy().into_owned();
+    for value in ["false", "0", "off", "no"] {
+        let commands: [&[&str]; 3] = [
+            &["update-hooks", "--scope=global", "--editors=claude"],
+            &["link"],
+            &["connect", "--token", TOKEN, "--path", &repo],
+        ];
+        for args in commands {
+            let output = machine.run_with(args, &[("CONTEXTSTREAM_WATCH_ENABLED", value)]);
+            std::thread::sleep(Duration::from_millis(500));
+            let left = watchers::watchers_for(&machine.home);
+            assert!(
+                left.is_empty(),
+                "CONTEXTSTREAM_WATCH_ENABLED={value} {args:?} started {left:?}:\n{}",
+                said(&output)
+            );
+            assert_eq!(
+                machine.service_manager_calls(),
+                "",
+                "CONTEXTSTREAM_WATCH_ENABLED={value} {args:?} reached the service manager:\n{}",
+                said(&output)
+            );
+            assert!(
+                !machine.service_file().exists(),
+                "CONTEXTSTREAM_WATCH_ENABLED={value} {args:?} registered the service:\n{}",
+                said(&output)
+            );
+        }
+
+        // `watch` itself declines to run.
+        let mut watch = machine
+            .command(&["watch"], &[("CONTEXTSTREAM_WATCH_ENABLED", value)])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start watch");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = watch.try_wait().expect("try_wait") {
+                break Some(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = watch.kill();
+                let _ = watch.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert!(
+            status.is_some_and(|status| status.success()),
+            "CONTEXTSTREAM_WATCH_ENABLED={value} `watch` ran anyway ({status:?})"
+        );
+    }
 }

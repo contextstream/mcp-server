@@ -74,6 +74,10 @@ const LINK_AUDIT_REQUEST_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 /// How often the singleton lock's heartbeat timestamp is refreshed.
 const LOCK_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
+/// How often a running watcher checks that the home it serves and the binary
+/// it runs are still there (see [`WatcherLiveness`]).
+const LIVENESS_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
 /// A checkout whose ingest was refused (403: no write access; 401: rejected
 /// credentials) is rechecked after this long, then at the slower ceiling.
 /// A managed reload rechecks at once.
@@ -186,18 +190,21 @@ fn link_audit_enabled() -> bool {
 }
 
 /// Whether the watcher (the hosted sync bridge) is enabled. On by default;
-/// `CONTEXTSTREAM_WATCH=0` (also false/off/no) is the one opt-out: no
-/// command starts a watcher or registers its service then (see
-/// [`spawn_watch_helper`] and `register_managed_sync_bridge`).
+/// `CONTEXTSTREAM_WATCH=0` (also false/off/no) turns it off, and so does
+/// `CONTEXTSTREAM_WATCH_ENABLED=false` (also 0/off/no), the spelling test
+/// harnesses reach for: no command starts a watcher or registers its service
+/// then (see [`spawn_watch_helper`] and `register_managed_sync_bridge`).
 pub fn watch_enabled() -> bool {
-    !matches!(
-        std::env::var("CONTEXTSTREAM_WATCH")
-            .ok()
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref(),
-        Some("0") | Some("false") | Some("off") | Some("no")
-    )
+    let turned_off = |name: &str| {
+        matches!(
+            std::env::var(name)
+                .ok()
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    };
+    !turned_off("CONTEXTSTREAM_WATCH") && !turned_off("CONTEXTSTREAM_WATCH_ENABLED")
 }
 
 /// A watcher whose `~/.contextstream` is gone has nothing left to keep
@@ -206,6 +213,161 @@ pub fn watch_enabled() -> bool {
 /// inotify instance, until the host ran out (#457).
 fn contextstream_dir_is_gone(dir: Option<&Path>) -> bool {
     dir.is_some_and(|dir| !dir.is_dir())
+}
+
+/// Why a running watcher stops on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LivenessLoss {
+    /// `~/.contextstream` is gone.
+    StateDirGone,
+    /// `~/.contextstream` is there, but it is not the folder the watcher
+    /// started in: it was removed and something wrote a new one.
+    StateDirReplaced,
+    /// The binary the watcher runs is gone from its path.
+    BinaryGone,
+}
+
+impl LivenessLoss {
+    fn describe(self) -> &'static str {
+        match self {
+            Self::StateDirGone => "~/.contextstream is gone",
+            Self::StateDirReplaced => "~/.contextstream was removed and re-created",
+            Self::BinaryGone => "its binary is gone",
+        }
+    }
+}
+
+/// What a watcher checks to know it still serves someone: the
+/// `~/.contextstream` it started in, and the binary it runs.
+///
+/// Test suites start watchers in temporary homes, often from a copy of the
+/// binary installed into that home, then remove the home. Checking only that
+/// `~/.contextstream` exists (#457) was not enough: a watcher writes into it
+/// (its dirty-file ledger, its heartbeat), and a write that lands while the
+/// folder is being removed re-creates it, so the check passed forever. 141
+/// such watchers, each holding hundreds of MB, piled up on one host. So the
+/// folder must be the same one, and the binary must still be at its path.
+///
+/// "The same one" is its device and inode. The watcher keeps the folder open
+/// for that: an open directory's inode cannot be handed to a new folder, so a
+/// re-created `~/.contextstream` always reads as another inode. (Without the
+/// handle, a filesystem may give the new folder the old number at once.)
+///
+/// A binary an update replaced in place is still there; only one missing on
+/// two checks in a row counts, so a replace that is not atomic does not stop
+/// the watcher.
+struct WatcherLiveness {
+    state_dir: Option<PathBuf>,
+    /// Held open for as long as the watcher runs; see above.
+    _state_dir_handle: Option<File>,
+    state_dir_identity: Option<(u64, u64)>,
+    binary: Option<PathBuf>,
+    binary_missing_once: bool,
+}
+
+impl WatcherLiveness {
+    /// Remember the state folder and binary as they are now.
+    fn capture(state_dir: Option<PathBuf>, binary: Option<PathBuf>) -> Self {
+        let handle = state_dir.as_deref().and_then(open_dir_handle);
+        let state_dir_identity = handle.as_ref().and_then(handle_identity);
+        Self {
+            state_dir,
+            _state_dir_handle: handle,
+            state_dir_identity,
+            binary,
+            binary_missing_once: false,
+        }
+    }
+
+    /// The running process's own state folder and binary.
+    fn current() -> Self {
+        Self::capture(contextstream_dir(), running_binary_path())
+    }
+
+    /// Whether the state folder is still the one the watcher started in.
+    /// Cheap (one `stat`), so it runs before each write into that folder.
+    fn state_dir_loss(&self) -> Option<LivenessLoss> {
+        let dir = self.state_dir.as_deref()?;
+        if contextstream_dir_is_gone(Some(dir)) {
+            return Some(LivenessLoss::StateDirGone);
+        }
+        match (self.state_dir_identity, dir_identity(dir)) {
+            (Some(started), Some(now)) if started != now => Some(LivenessLoss::StateDirReplaced),
+            _ => None,
+        }
+    }
+
+    /// The periodic check: the state folder, then the binary.
+    fn check(&mut self) -> Option<LivenessLoss> {
+        if let Some(loss) = self.state_dir_loss() {
+            return Some(loss);
+        }
+        let binary = self.binary.as_deref()?;
+        if binary.exists() {
+            self.binary_missing_once = false;
+            return None;
+        }
+        if std::mem::replace(&mut self.binary_missing_once, true) {
+            return Some(LivenessLoss::BinaryGone);
+        }
+        None
+    }
+}
+
+/// An open handle on a directory, where the platform allows one.
+fn open_dir_handle(dir: &Path) -> Option<File> {
+    #[cfg(unix)]
+    {
+        File::open(dir)
+            .ok()
+            .filter(|handle| handle.metadata().is_ok_and(|metadata| metadata.is_dir()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// The device and inode behind an open handle.
+fn handle_identity(handle: &File) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        handle
+            .metadata()
+            .ok()
+            .map(|metadata| (metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = handle;
+        None
+    }
+}
+
+/// The device and inode of the directory at `dir` now.
+fn dir_identity(dir: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(dir)
+            .ok()
+            .filter(std::fs::Metadata::is_dir)
+            .map(|metadata| (metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// The path of the binary this process runs. On Linux a binary already
+/// removed reads as `<path> (deleted)`, a path that does not exist, so a
+/// watcher started from a removed binary stops at its second check.
+fn running_binary_path() -> Option<PathBuf> {
+    std::env::current_exe().ok()
 }
 
 fn contextstream_dir() -> Option<PathBuf> {
@@ -1043,7 +1205,7 @@ fn sync_bridge_health_at(dir: &Path, now: chrono::DateTime<chrono::Utc>) -> Sync
             refreshed_at: None,
             role: WATCH_HEARTBEAT_ROLE,
             version: None,
-            detail: "the hosted sync bridge is disabled by CONTEXTSTREAM_WATCH".to_string(),
+            detail: "the hosted sync bridge is disabled by CONTEXTSTREAM_WATCH or CONTEXTSTREAM_WATCH_ENABLED".to_string(),
         };
     }
 
@@ -2003,7 +2165,9 @@ fn is_launchd_sync_bridge_job(xpc_service_name: Option<&str>) -> bool {
 
 pub async fn run_watch() -> Result<()> {
     if !watch_enabled() {
-        eprintln!("ContextStream watch is disabled (CONTEXTSTREAM_WATCH=0).");
+        eprintln!(
+            "ContextStream watch is disabled (CONTEXTSTREAM_WATCH=0 or CONTEXTSTREAM_WATCH_ENABLED=false)."
+        );
         return Ok(());
     }
 
@@ -2021,7 +2185,7 @@ pub async fn run_watch() -> Result<()> {
             );
             loop {
                 tokio::time::sleep(SUPERVISED_LOCK_POLL).await;
-                if !watch_enabled() {
+                if !watch_enabled() || contextstream_dir_is_gone(contextstream_dir().as_deref()) {
                     return Ok(());
                 }
                 if let Some(lock) = acquire_singleton_lock() {
@@ -2049,6 +2213,7 @@ pub async fn run_watch() -> Result<()> {
         }
     };
     let client = ContextStreamClient::new(config);
+    let mut liveness = WatcherLiveness::current();
 
     let mut targets = enumerate_targets();
     lock.write_heartbeat(targets.len());
@@ -2135,6 +2300,8 @@ pub async fn run_watch() -> Result<()> {
     let mut last_requested_link_audit: Option<Instant> = None;
     let mut lock_tick = tokio::time::interval(LOCK_REFRESH_INTERVAL);
     lock_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut liveness_tick = tokio::time::interval(LIVENESS_CHECK_INTERVAL);
+    liveness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut bridge_heartbeat_tick = tokio::time::interval(BRIDGE_CONTROL_HEARTBEAT_INTERVAL);
     bridge_heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut bridge_claim_tick = tokio::time::interval(BRIDGE_CONTROL_CLAIM_INTERVAL);
@@ -2154,6 +2321,12 @@ pub async fn run_watch() -> Result<()> {
                 if let Some(target) = resolve_target_for_path(&path, &targets) {
                     if path_is_pruned_for_target(&path, target) {
                         continue;
+                    }
+                    // Recording the change writes into ~/.contextstream; a
+                    // write while the home is being removed would re-create it.
+                    if let Some(loss) = liveness.state_dir_loss() {
+                        tracing::info!("watch: {}; stopping", loss.describe());
+                        break;
                     }
                     let path_string = path.to_string_lossy().into_owned();
                     let requires_full_repair = dirty_drain::record_dirty_paths(
@@ -2265,6 +2438,10 @@ pub async fn run_watch() -> Result<()> {
                 }
             }
             _ = reenumerate_tick.tick() => {
+                if let Some(loss) = liveness.state_dir_loss() {
+                    tracing::info!("watch: {}; stopping", loss.describe());
+                    break;
+                }
                 targets = enumerate_targets();
                 refresh_ingest_holds(&holds, &targets, false);
                 *notify_roots
@@ -2276,11 +2453,17 @@ pub async fn run_watch() -> Result<()> {
                 lock.write_heartbeat(targets.len());
             }
             _ = lock_tick.tick() => {
-                if contextstream_dir_is_gone(contextstream_dir().as_deref()) {
-                    tracing::info!("watch: ~/.contextstream is gone; stopping");
+                if let Some(loss) = liveness.state_dir_loss() {
+                    tracing::info!("watch: {}; stopping", loss.describe());
                     break;
                 }
                 lock.write_heartbeat(targets.len());
+            }
+            _ = liveness_tick.tick() => {
+                if let Some(loss) = liveness.check() {
+                    tracing::info!("watch: {}; stopping", loss.describe());
+                    break;
+                }
             }
             _ = link_audit_tick.tick() => {
                 if link_audit_enabled() {
@@ -3873,6 +4056,120 @@ mod tests {
             Some(v) => std::env::set_var("CONTEXTSTREAM_WATCH", v),
             None => std::env::remove_var("CONTEXTSTREAM_WATCH"),
         }
+    }
+
+    #[test]
+    fn watch_enabled_false_is_an_opt_out_too() {
+        let _guard = crate::env_test_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_watch = std::env::var("CONTEXTSTREAM_WATCH").ok();
+        let prev_enabled = std::env::var("CONTEXTSTREAM_WATCH_ENABLED").ok();
+        std::env::remove_var("CONTEXTSTREAM_WATCH");
+
+        for off in ["false", "FALSE", " 0 ", "off", "no"] {
+            std::env::set_var("CONTEXTSTREAM_WATCH_ENABLED", off);
+            assert!(!watch_enabled(), "CONTEXTSTREAM_WATCH_ENABLED={off:?}");
+        }
+        for on in ["true", "1", ""] {
+            std::env::set_var("CONTEXTSTREAM_WATCH_ENABLED", on);
+            assert!(watch_enabled(), "CONTEXTSTREAM_WATCH_ENABLED={on:?}");
+        }
+        // Either variable turning it off wins.
+        std::env::set_var("CONTEXTSTREAM_WATCH", "1");
+        std::env::set_var("CONTEXTSTREAM_WATCH_ENABLED", "false");
+        assert!(!watch_enabled());
+        std::env::set_var("CONTEXTSTREAM_WATCH", "0");
+        std::env::set_var("CONTEXTSTREAM_WATCH_ENABLED", "true");
+        assert!(!watch_enabled());
+
+        for (name, prev) in [
+            ("CONTEXTSTREAM_WATCH", prev_watch),
+            ("CONTEXTSTREAM_WATCH_ENABLED", prev_enabled),
+        ] {
+            match prev {
+                Some(v) => std::env::set_var(name, v),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+
+    /// A home with `.contextstream` and an installed binary, as a test makes.
+    fn liveness_home() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let home = tempdir().expect("tempdir");
+        let state = home.path().join(".contextstream");
+        std::fs::create_dir_all(state.join("bin")).unwrap();
+        let binary = state.join("bin/contextstream-mcp");
+        std::fs::write(&binary, b"binary").unwrap();
+        (home, state, binary)
+    }
+
+    #[test]
+    fn liveness_holds_while_home_and_binary_are_there() {
+        let (_home, state, binary) = liveness_home();
+        let mut liveness = WatcherLiveness::capture(Some(state), Some(binary));
+        for _ in 0..3 {
+            assert_eq!(liveness.check(), None);
+        }
+    }
+
+    #[test]
+    fn liveness_is_lost_once_the_home_is_removed() {
+        let (home, state, binary) = liveness_home();
+        let mut liveness = WatcherLiveness::capture(Some(state), Some(binary));
+        drop(home);
+        assert_eq!(liveness.state_dir_loss(), Some(LivenessLoss::StateDirGone));
+        assert_eq!(liveness.check(), Some(LivenessLoss::StateDirGone));
+    }
+
+    /// The case #457 missed: the watcher's own write re-creates
+    /// `~/.contextstream` while its home is being removed.
+    #[cfg(unix)]
+    #[test]
+    fn liveness_is_lost_once_the_state_dir_is_re_created() {
+        let (_home, state, binary) = liveness_home();
+        let mut liveness = WatcherLiveness::capture(Some(state.clone()), Some(binary));
+        std::fs::remove_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("dirty-files.json"), "{}").unwrap();
+        assert!(!contextstream_dir_is_gone(Some(&state)));
+        assert_eq!(
+            liveness.state_dir_loss(),
+            Some(LivenessLoss::StateDirReplaced)
+        );
+        assert_eq!(liveness.check(), Some(LivenessLoss::StateDirReplaced));
+    }
+
+    #[test]
+    fn liveness_is_lost_once_the_binary_stays_gone() {
+        let (_home, state, binary) = liveness_home();
+        let mut liveness = WatcherLiveness::capture(Some(state), Some(binary.clone()));
+        std::fs::remove_file(&binary).unwrap();
+        // The first miss may be an update between remove and write.
+        assert_eq!(liveness.check(), None);
+        assert_eq!(liveness.check(), Some(LivenessLoss::BinaryGone));
+    }
+
+    #[test]
+    fn liveness_survives_a_binary_replaced_in_place_or_briefly_missing() {
+        let (_home, state, binary) = liveness_home();
+        let mut liveness = WatcherLiveness::capture(Some(state), Some(binary.clone()));
+        let staged = binary.with_extension("new");
+        std::fs::write(&staged, b"newer binary").unwrap();
+        std::fs::rename(&staged, &binary).unwrap();
+        assert_eq!(liveness.check(), None);
+        std::fs::remove_file(&binary).unwrap();
+        assert_eq!(liveness.check(), None);
+        std::fs::write(&binary, b"newer binary").unwrap();
+        assert_eq!(liveness.check(), None);
+        assert_eq!(liveness.check(), None);
+    }
+
+    #[test]
+    fn liveness_without_a_known_home_or_binary_never_stops_the_watcher() {
+        let mut liveness = WatcherLiveness::capture(None, None);
+        assert_eq!(liveness.check(), None);
+        assert_eq!(liveness.state_dir_loss(), None);
     }
 
     #[test]

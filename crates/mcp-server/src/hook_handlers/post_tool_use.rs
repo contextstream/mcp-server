@@ -434,20 +434,6 @@ fn normalize_project_folder(path: &str, cwd: &str) -> Option<String> {
         })
 }
 
-pub(crate) fn record_dirty_file(
-    checkout_root: &str,
-    absolute_path: &str,
-) -> std::collections::BTreeMap<String, String> {
-    if checkout_root.trim().is_empty() || absolute_path.trim().is_empty() {
-        return std::collections::BTreeMap::new();
-    }
-    let root = std::fs::canonicalize(checkout_root)
-        .unwrap_or_else(|_| PathBuf::from(checkout_root))
-        .to_string_lossy()
-        .to_string();
-    super::dirty_drain::record_hook_dirty_paths(&root, &[absolute_path.to_string()])
-}
-
 /// Build an authenticated client targeting the resolved project. Used by the
 /// hook ingest paths so pushes go through [`ContextStreamClient::ingest_files_from_hook`]
 /// (carrying validated checkout + machine provenance) instead of a hand-rolled
@@ -1178,18 +1164,11 @@ pub async fn handle() -> Result<()> {
         write_stdout_json(&HookOutput::empty())?;
         return Ok(());
     }
-    let index_files = async {
-        let mut reached_drain = false;
-        for absolute_path in &absolute_paths {
-            reached_drain |= index_written_file(&cwd, absolute_path).await;
-        }
-        reached_drain
-    };
     let host_session = host_session_id(&input);
     let working_set_host = super::common::host_session_key(&input);
     let (mut mirror_notes, reached_drain, working_set_note) = tokio::join!(
         mirror_repo_docs(&absolute_paths, host_session.as_deref()),
-        index_files,
+        index_written_files(&cwd, &absolute_paths),
         super::working_set::observe_edits(working_set_host.as_deref(), &cwd, &absolute_paths)
     );
     // Edits in another project's checkout: say so before anything else.
@@ -1418,40 +1397,67 @@ async fn capture_exit_plan_mode(
     Ok(())
 }
 
-/// Push one written file to the project index (the checkout-scoped,
-/// ownership-verified targeted ingest). Returns
-/// whether the push ran to the end, where the turn's dirty-file drain follows.
-async fn index_written_file(cwd: &str, absolute_path: &str) -> bool {
-    let cwd = cwd.to_string();
-    let absolute_path = absolute_path.to_string();
+async fn index_written_files(cwd: &str, paths: &[String]) -> bool {
+    use std::collections::{BTreeMap, HashSet};
 
-    // Resolve the checkout before recording. Keying by raw cwd fragments one
-    // checkout into unreconcilable subdirectory roots.
-    let project_config = find_project_config(&absolute_path, &cwd);
-    let ledger_root = project_config
-        .as_ref()
-        .and_then(|config| config.project_root.as_deref())
-        .unwrap_or(cwd.as_str())
-        .to_string();
-
-    // Capture the exact opaque edit version before reading bytes or sending a
-    // request. A newer edit during the upload receives a different version and
-    // therefore cannot be cleared by this completion.
-    let recording_root = ledger_root.clone();
-    let recording_path = absolute_path.clone();
-    let submitted_versions = match tokio::task::spawn_blocking(move || {
-        record_dirty_file(&recording_root, &recording_path)
+    let mut bound_roots = HashSet::new();
+    let mut checkouts = BTreeMap::<String, Vec<String>>::new();
+    let targets: Vec<_> = paths
+        .iter()
+        .map(|path| {
+            // Resolve the checkout before recording so subdirectories share
+            // a ledger entry and a patch can span independently bound roots.
+            let config = find_project_config(path, cwd);
+            let root = config
+                .as_ref()
+                .and_then(|config| config.project_root.as_deref())
+                .unwrap_or(cwd);
+            let root = std::fs::canonicalize(root)
+                .unwrap_or_else(|_| PathBuf::from(root))
+                .to_string_lossy()
+                .into_owned();
+            if config
+                .as_ref()
+                .is_some_and(|config| config.project_root.is_some())
+            {
+                bound_roots.insert(root.clone());
+            }
+            checkouts
+                .entry(root.clone())
+                .or_default()
+                .push(path.clone());
+            (root, config)
+        })
+        .collect();
+    let versions = match tokio::task::spawn_blocking(move || {
+        super::dirty_drain::record_hook_dirty_paths(&checkouts, &bound_roots)
     })
     .await
     {
         Ok(versions) => versions,
         Err(error) => {
-            tracing::warn!(%error, "Could not record a hook edit in the dirty ledger");
+            tracing::warn!(%error, "Could not record hook edits in the dirty ledger");
             return false;
         }
     };
 
-    if !should_index(&absolute_path) {
+    let mut reached_drain = false;
+    for (path, (root, config)) in paths.iter().zip(targets) {
+        reached_drain |= index_written_file(cwd, path, &root, config, versions.get(path)).await;
+    }
+    reached_drain
+}
+
+/// Push one recorded edit. The exact saved version is used to finish its
+/// submission so a newer edit made during the upload remains dirty.
+async fn index_written_file(
+    cwd: &str,
+    absolute_path: &str,
+    ledger_root: &str,
+    project_config: Option<ProjectConfig>,
+    version: Option<&String>,
+) -> bool {
+    if !should_index(absolute_path) {
         return false;
     }
 
@@ -1463,9 +1469,11 @@ async fn index_written_file(cwd: &str, absolute_path: &str) -> bool {
         // project — a cross-folder leak. A real project checkout always resolves a
         // root here.
         if let Some(tracked_root) = config.project_root.clone() {
-            if submitted_versions.is_empty() {
+            let Some(version) = version else {
                 return false;
-            }
+            };
+            let submitted_versions =
+                std::collections::BTreeMap::from([(absolute_path.to_owned(), version.clone())]);
             if mcp_client::validate_ingest_root(
                 Path::new(&tracked_root),
                 &mcp_client::IngestRootOptions::from_env(),
@@ -1485,7 +1493,7 @@ async fn index_written_file(cwd: &str, absolute_path: &str) -> bool {
                 }
             };
             let Some(reservation) = super::dirty_drain::reserve_pending_submission(
-                &ledger_root,
+                ledger_root,
                 config.project_id,
                 config.workspace_id,
                 &submitted_versions,
@@ -1500,13 +1508,13 @@ async fn index_written_file(cwd: &str, absolute_path: &str) -> bool {
 
             let (files, deleted_paths) = match ContextStreamClient::targeted_text_file_decision(
                 &tracked_root,
-                &absolute_path,
+                absolute_path,
             ) {
                 TargetedFileDecision::Upload(payload) => (vec![payload], Vec::new()),
                 TargetedFileDecision::Delete(relative) => (Vec::new(), vec![relative]),
                 TargetedFileDecision::Reject => {
                     let _ =
-                        super::dirty_drain::cancel_pending_submission(&ledger_root, &reservation);
+                        super::dirty_drain::cancel_pending_submission(ledger_root, &reservation);
                     return false;
                 }
             };
@@ -1515,12 +1523,12 @@ async fn index_written_file(cwd: &str, absolute_path: &str) -> bool {
             // afterwards to close a config/symlink TOCTOU window. The client
             // then performs an uncached API ownership check immediately before
             // sending the prepared payload.
-            let Some(fresh_config) = find_project_config(&absolute_path, &cwd).filter(|fresh| {
+            let Some(fresh_config) = find_project_config(absolute_path, cwd).filter(|fresh| {
                 fresh.project_id == config.project_id
                     && fresh.workspace_id == config.workspace_id
                     && fresh.project_root.as_deref() == Some(tracked_root.as_str())
             }) else {
-                let _ = super::dirty_drain::cancel_pending_submission(&ledger_root, &reservation);
+                let _ = super::dirty_drain::cancel_pending_submission(ledger_root, &reservation);
                 return false;
             };
             let client = build_hook_client(&fresh_config);
@@ -1542,14 +1550,14 @@ async fn index_written_file(cwd: &str, absolute_path: &str) -> bool {
                 .await;
             let finished = sent.is_ok_and(|outcome| {
                 super::dirty_drain::finish_exact_ingest(
-                    &ledger_root,
+                    ledger_root,
                     &tracked_root,
                     &reservation,
                     &outcome,
                 )
             });
             if !finished {
-                let _ = super::dirty_drain::cancel_pending_submission(&ledger_root, &reservation);
+                let _ = super::dirty_drain::cancel_pending_submission(ledger_root, &reservation);
             }
         }
     }
@@ -1737,6 +1745,73 @@ mod tests {
         )
         .unwrap();
         workspace_id
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review541_records_the_whole_patch_while_the_ledger_is_held() {
+        const CHILD: &str = "REVIEW541_PATCH_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "hook_handlers::post_tool_use::tests::review541_records_the_whole_patch_while_the_ledger_is_held"])
+                .env("HOME", home.path())
+                .env(CHILD, "1")
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+
+        let home = dirs::home_dir().unwrap();
+        let state = home.join(".contextstream");
+        let root = home.join("checkout");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let lock = std::fs::File::create(state.join("dirty-files.lock")).unwrap();
+        fs2::FileExt::lock_exclusive(&lock).unwrap();
+
+        let mut patch = "*** Begin Patch\n".to_owned();
+        for i in 0..34 {
+            patch.push_str(&format!("*** Add File: edit-{i}.rs\n+fn edited() {{}}\n"));
+        }
+        patch.push_str("*** End Patch\n");
+        let cwd = root.to_str().unwrap();
+        let paths = edited_paths(
+            cwd,
+            "apply_patch",
+            &Value::Null,
+            &serde_json::json!({"command": patch}),
+        );
+        assert_eq!(paths.len(), 34);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            index_written_files(cwd, &paths),
+        )
+        .await
+        .expect("the entire patch must be recorded within one lock wait");
+
+        let recorded: std::collections::HashSet<_> =
+            std::fs::read_dir(state.join("dirty-hook-retries"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_none())
+                .flat_map(|path| {
+                    let record: Value =
+                        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                    record["paths"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|path| path.as_str().unwrap().to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+        assert_eq!(recorded, paths.into_iter().collect());
+        fs2::FileExt::unlock(&lock).unwrap();
     }
 
     #[test]

@@ -42,7 +42,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use mcp_client::{ContextStreamClient, TargetedFileDecision};
@@ -170,10 +170,14 @@ fn persist_dirty_ledger(path: &Path, ledger: &Value) -> bool {
 }
 
 fn write_dirty_state(path: &Path, temporary: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(temporary)?;
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(temporary)?;
     let result = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     let result = result.and_then(|()| std::fs::rename(temporary, path));
@@ -200,19 +204,24 @@ fn lock_conflict(error: &io::Error) -> bool {
     error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
 }
 
-fn lock_dirty_ledger(state_path: &Path, attempts: usize) -> io::Result<File> {
+fn lock_dirty_ledger(state_path: &Path, wait: Duration) -> io::Result<File> {
+    let deadline = Instant::now() + wait;
     let parent = state_path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     std::fs::create_dir_all(parent)?;
     let file = lock_file(&parent.join("dirty-files.lock"))?;
-    for _ in 0..attempts {
+    loop {
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => return Ok(file),
-            Err(error) if lock_conflict(&error) => std::thread::sleep(Duration::from_millis(5)),
+            Err(error) if lock_conflict(&error) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(5)));
+            }
             Err(error) => return Err(error),
         }
     }
-    fs2::FileExt::try_lock_exclusive(&file)?;
-    Ok(file)
 }
 
 /// Serialize each read/modify/write across processes. The operation runs on
@@ -221,7 +230,7 @@ fn with_locked_dirty_ledger_at_path<T>(
     state_path: &Path,
     operation: impl FnOnce(&mut Value) -> (T, bool),
 ) -> Option<T> {
-    let lock = lock_dirty_ledger(state_path, 8).ok()?;
+    let lock = lock_dirty_ledger(state_path, Duration::from_millis(40)).ok()?;
     access_dirty_ledger(state_path, lock, operation)
 }
 
@@ -284,8 +293,19 @@ fn with_locked_dirty_ledger<T>(operation: impl FnOnce(&mut Value) -> (T, bool)) 
 #[derive(Serialize, Deserialize)]
 struct HookRetry {
     root: String,
-    path: String,
+    paths: Vec<String>,
     version: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredHookRetry {
+    Batch(HookRetry),
+    Single {
+        root: String,
+        path: String,
+        version: String,
+    },
 }
 
 fn hook_retry_dir(ledger: &Path) -> PathBuf {
@@ -305,22 +325,30 @@ fn read_hook_retry(path: &Path) -> Option<HookRetry> {
     if bytes.len() as u64 > MAX_HOOK_RETRY_BYTES {
         return None;
     }
-    serde_json::from_slice(&bytes).ok()
+    match serde_json::from_slice(&bytes).ok()? {
+        StoredHookRetry::Batch(retry) => Some(retry),
+        StoredHookRetry::Single {
+            root,
+            path,
+            version,
+        } => Some(HookRetry {
+            root,
+            paths: vec![path],
+            version,
+        }),
+    }
 }
 
-fn spool_hook_retry(ledger: &Path, root: &str, path: &str) -> io::Result<()> {
-    let retry = HookRetry {
-        root: root.to_owned(),
-        path: path.to_owned(),
-        version: Uuid::new_v4().to_string(),
-    };
-    let bytes = serde_json::to_vec(&retry)?;
+fn write_hook_retry(
+    dir: &Path,
+    slots: &mut impl Iterator<Item = usize>,
+    retry: &HookRetry,
+) -> io::Result<()> {
+    let bytes = serde_json::to_vec(retry)?;
     if bytes.len() as u64 > MAX_HOOK_RETRY_BYTES {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let dir = hook_retry_dir(ledger);
-    std::fs::create_dir_all(&dir)?;
-    for slot in 0..MAX_HOOK_RETRIES {
+    for slot in slots {
         let record = dir.join(slot.to_string());
         let lock = lock_file(&record.with_extension("lock"))?;
         match fs2::FileExt::try_lock_exclusive(&lock) {
@@ -328,23 +356,72 @@ fn spool_hook_retry(ledger: &Path, root: &str, path: &str) -> io::Result<()> {
             Err(error) if lock_conflict(&error) => continue,
             Err(error) => return Err(error),
         }
-        if record.try_exists()?
-            && !read_hook_retry(&record)
-                .is_some_and(|saved| saved.root == root && saved.path == path)
-        {
+        if record.try_exists()? {
+            let _ = fs2::FileExt::unlock(&lock);
             continue;
         }
-        // The fixed staging name belongs to this locked slot, including any
-        // incomplete write left by a process that exited before publication.
+        // A fixed staging name keeps publication atomic and bounded even if
+        // the previous writer stopped before renaming it.
         let staging = record.with_extension("tmp");
         match std::fs::remove_file(&staging) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        return write_dirty_state(&record, &staging, &bytes);
+        let written = write_dirty_state(&record, &staging, &bytes);
+        let _ = fs2::FileExt::unlock(&lock);
+        return written;
     }
     Err(io::Error::other("hook retry spool is full or busy"))
+}
+
+fn spool_hook_retries(
+    ledger: &Path,
+    checkouts: &BTreeMap<String, Vec<String>>,
+    bound_roots: &HashSet<String>,
+    remaining: &mut usize,
+) -> io::Result<()> {
+    let dir = hook_retry_dir(ledger);
+    std::fs::create_dir_all(&dir)?;
+    let mut slots = 0..MAX_HOOK_RETRIES;
+    // Protect drain-eligible paths across all checkouts before using any
+    // slots for other dirty hints.
+    for eligible in [true, false] {
+        for (root, paths) in checkouts {
+            let bound = bound_roots.contains(root);
+            let mut retry = HookRetry {
+                root: root.clone(),
+                paths: Vec::new(),
+                version: Uuid::new_v4().to_string(),
+            };
+            let empty_size = serde_json::to_vec(&retry)?.len() as u64;
+            let mut size = empty_size;
+            for path in paths
+                .iter()
+                .filter(|path| (bound && super::post_tool_use::should_index(path)) == eligible)
+            {
+                let path_size = serde_json::to_vec(path)?.len() as u64;
+                if empty_size + path_size > MAX_HOOK_RETRY_BYTES {
+                    continue;
+                }
+                // The empty record already includes both array brackets.
+                let separator = u64::from(!retry.paths.is_empty());
+                if size + separator + path_size > MAX_HOOK_RETRY_BYTES {
+                    write_hook_retry(&dir, &mut slots, &retry)?;
+                    *remaining -= retry.paths.len();
+                    retry.paths.clear();
+                    size = empty_size;
+                }
+                size += u64::from(!retry.paths.is_empty()) + path_size;
+                retry.paths.push(path.clone());
+            }
+            if !retry.paths.is_empty() {
+                write_hook_retry(&dir, &mut slots, &retry)?;
+                *remaining -= retry.paths.len();
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_dirty_ledger() -> Option<Value> {
@@ -369,24 +446,31 @@ fn read_dirty_ledger_at_path(state_path: &Path) -> Option<Value> {
                     continue;
                 }
                 let Some(retry) = read_hook_retry(&record) else {
+                    let _ = fs2::FileExt::unlock(&lock);
                     continue;
                 };
-                let already_folded = ledger["workspaces"][&retry.root]["files"]
-                    .get(&retry.path)
-                    .and_then(dirty_file_version)
-                    == Some(retry.version.as_str());
-                if !already_folded {
-                    let now = Utc::now();
-                    let value = serde_json::json!({
-                        "version": retry.version,
-                        "modified_at": now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
-                    });
-                    record_dirty_versions_in_ledger(
-                        ledger,
-                        &retry.root,
-                        [(retry.path.as_str(), value)],
-                        now,
-                    );
+                let now = Utc::now();
+                let modified_at = now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+                let files = &ledger["workspaces"][&retry.root]["files"];
+                let edits: Vec<_> = retry
+                    .paths
+                    .iter()
+                    .filter(|path| {
+                        files.get(path.as_str()).and_then(dirty_file_version)
+                            != Some(retry.version.as_str())
+                    })
+                    .map(|path| {
+                        (
+                            path.as_str(),
+                            serde_json::json!({
+                                "version": retry.version,
+                                "modified_at": modified_at,
+                            }),
+                        )
+                    })
+                    .collect();
+                if !edits.is_empty() {
+                    record_dirty_versions_in_ledger(ledger, &retry.root, edits, now);
                     changed = true;
                 }
                 folded.push((record, lock));
@@ -396,8 +480,9 @@ fn read_dirty_ledger_at_path(state_path: &Path) -> Option<Value> {
     })?;
     // Keep these slots locked until persistence is confirmed, so a newer
     // hook cannot replace a file that this drain is about to unlink.
-    for (record, _lock) in folded {
+    for (record, lock) in folded {
         let _ = std::fs::remove_file(record);
+        let _ = fs2::FileExt::unlock(&lock);
     }
     Some(ledger)
 }
@@ -502,7 +587,12 @@ fn record_dirty_versions_in_ledger<'a>(
             || retention_evicted
             || capacity_evicted;
         if ordinary.len() > MAX_DIRTY_FILES_PER_WORKSPACE {
-            ordinary.sort_by_key(|(_, timestamp)| std::cmp::Reverse(*timestamp));
+            ordinary.sort_by_key(|(path, timestamp)| {
+                (
+                    !super::post_tool_use::should_index(path),
+                    std::cmp::Reverse(*timestamp),
+                )
+            });
             let keep = ordinary
                 .into_iter()
                 .take(MAX_DIRTY_FILES_PER_WORKSPACE)
@@ -535,30 +625,40 @@ pub(crate) fn record_dirty_paths(root: &str, paths: &[String]) -> BTreeMap<Strin
     with_locked_dirty_ledger(|ledger| record_dirty_edit(ledger, root, paths)).unwrap_or_default()
 }
 
-pub(super) fn record_hook_dirty_paths(root: &str, paths: &[String]) -> BTreeMap<String, String> {
+pub(super) fn record_hook_dirty_paths(
+    checkouts: &BTreeMap<String, Vec<String>>,
+    bound_roots: &HashSet<String>,
+) -> BTreeMap<String, String> {
     let Some(path) = dirty_ledger_path() else {
         tracing::warn!(
-            "Could not record a hook edit because the ContextStream state directory is unavailable"
+            "Could not record hook edits because the ContextStream state directory is unavailable"
         );
         return BTreeMap::new();
     };
-    record_dirty_paths_at_path(&path, root, paths)
+    record_hook_dirty_paths_at_path(&path, checkouts, bound_roots)
 }
 
-fn record_dirty_paths_at_path(
+fn record_hook_dirty_paths_at_path(
     path: &Path,
-    root: &str,
-    paths: &[String],
+    checkouts: &BTreeMap<String, Vec<String>>,
+    bound_roots: &HashSet<String>,
 ) -> BTreeMap<String, String> {
-    let recorded = match lock_dirty_ledger(path, 60) {
-        Ok(lock) => {
-            access_dirty_ledger(path, lock, |ledger| record_dirty_edit(ledger, root, paths))
-        }
+    let recorded = match lock_dirty_ledger(path, Duration::from_millis(300)) {
+        Ok(lock) => access_dirty_ledger(path, lock, |ledger| {
+            let mut recorded = BTreeMap::new();
+            let mut changed = false;
+            for (root, paths) in checkouts {
+                let (versions, updated) = record_dirty_edit(ledger, root, paths);
+                recorded.extend(versions);
+                changed |= updated;
+            }
+            (recorded, changed)
+        }),
         Err(error) if lock_conflict(&error) => {
-            for edited in paths {
-                if spool_hook_retry(path, root, edited).is_err() {
-                    tracing::warn!("Could not persist a hook retry; the local retry spool is full or unavailable");
-                }
+            let mut remaining = checkouts.values().map(Vec::len).sum();
+            let _ = spool_hook_retries(path, checkouts, bound_roots, &mut remaining);
+            if remaining > 0 {
+                tracing::warn!(remaining_paths = remaining, "Could not persist all hook retries; the local retry spool is full or unavailable");
             }
             // Retry records have no ledger version until the next drain.
             return BTreeMap::new();
@@ -566,7 +666,7 @@ fn record_dirty_paths_at_path(
         Err(_) => None,
     };
     recorded.unwrap_or_else(|| {
-        tracing::warn!("Could not persist a hook edit. Check the ContextStream state directory and re-index the checkout after restoring access.");
+        tracing::warn!("Could not persist hook edits. Check the ContextStream state directory and re-index the checkout after restoring access.");
         BTreeMap::new()
     })
 }
@@ -3203,7 +3303,11 @@ mod tests {
         let (started, ready) = tokio::sync::oneshot::channel();
         let recording = tokio::task::spawn_blocking(move || {
             started.send(()).unwrap();
-            record_dirty_paths_at_path(&path, "/checkout", &["/checkout/edit.rs".into()])
+            record_hook_dirty_paths_at_path(
+                &path,
+                &BTreeMap::from([("/checkout".into(), vec!["/checkout/edit.rs".into()])]),
+                &HashSet::new(),
+            )
         });
         ready.await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -3236,7 +3340,11 @@ mod tests {
         let recorded = tokio::time::timeout(
             Duration::from_secs(2),
             tokio::task::spawn_blocking(move || {
-                record_dirty_paths_at_path(&path, "/checkout", &["/checkout/hook.rs".into()])
+                record_hook_dirty_paths_at_path(
+                    &path,
+                    &BTreeMap::from([("/checkout".into(), vec!["/checkout/hook.rs".into()])]),
+                    &HashSet::new(),
+                )
             }),
         )
         .await;
@@ -3255,6 +3363,119 @@ mod tests {
             first,
             watch_dirty_snapshot_for_root(&saved, "/checkout").path_versions
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review541_publishes_private_ledger_and_retry_files() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "REVIEW541_UMASK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new("sh")
+                .args(["-c", "umask 022; exec \"$@\"", "sh"])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "hook_handlers::dirty_drain::tests::review541_publishes_private_ledger_and_retry_files"])
+                .env(CHILD, "1")
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("dirty-files.json");
+        assert!(persist_dirty_ledger(&ledger, &json!({"workspaces": {}})));
+        let mut remaining = 1;
+        spool_hook_retries(
+            &ledger,
+            &BTreeMap::from([("/checkout".into(), vec!["/checkout/edit.rs".into()])]),
+            &HashSet::new(),
+            &mut remaining,
+        )
+        .unwrap();
+        assert_eq!(remaining, 0);
+        for path in [hook_retry_dir(&ledger).join("0"), ledger] {
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn review541_saturated_spool_fits_drain_paths_before_other_hints() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("dirty-files.json");
+        let spool = hook_retry_dir(&ledger);
+        std::fs::create_dir(&spool).unwrap();
+        for slot in 0..MAX_HOOK_RETRIES - 1 {
+            std::fs::write(
+                spool.join(slot.to_string()),
+                json!({
+                    "root": "/history",
+                    "path": format!("/history/old-{slot}.rs"),
+                    "version": Uuid::new_v4().to_string(),
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let lock = lock_dirty_ledger(&ledger, Duration::ZERO).unwrap();
+        let eligible: Vec<_> = (0..34).map(|i| format!("/checkout/edit-{i}.rs")).collect();
+        let checkouts = BTreeMap::from([
+            ("/before".to_string(), vec!["/before/hint.rs".to_string()]),
+            ("/checkout".to_string(), eligible.clone()),
+        ]);
+        let log = dir.path().join("diagnostics");
+        let diagnostic = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(std::sync::Mutex::new(File::create(&log).unwrap()))
+            .finish();
+        tracing::subscriber::with_default(diagnostic, || {
+            assert!(record_hook_dirty_paths_at_path(
+                &ledger,
+                &checkouts,
+                &HashSet::from(["/checkout".into()])
+            )
+            .is_empty());
+        });
+        fs2::FileExt::unlock(&lock).unwrap();
+        let saved = read_dirty_ledger_at_path(&ledger).unwrap();
+        let versions = watch_dirty_snapshot_for_root(&saved, "/checkout").path_versions;
+        assert!(eligible.iter().all(|path| versions.contains_key(path)));
+        let warning = std::fs::read_to_string(log).unwrap();
+        assert!(warning.contains("remaining_paths=1"));
+        assert!(!warning.contains("/before") && !warning.contains("/checkout"));
+    }
+
+    #[test]
+    fn review541_packed_retry_records_respect_the_serialized_byte_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("dirty-files.json");
+        let paths: Vec<_> = (0..100)
+            .map(|i| format!("/checkout/{i}-{}.rs", "\"".repeat(600)))
+            .collect();
+        let mut remaining = paths.len();
+        spool_hook_retries(
+            &ledger,
+            &BTreeMap::from([("/checkout".into(), paths.clone())]),
+            &HashSet::new(),
+            &mut remaining,
+        )
+        .unwrap();
+        assert_eq!(remaining, 0);
+        let spool = hook_retry_dir(&ledger);
+        let mut recovered = Vec::new();
+        for slot in 0..2 {
+            let record = spool.join(slot.to_string());
+            assert!(std::fs::metadata(&record).unwrap().len() <= MAX_HOOK_RETRY_BYTES);
+            recovered.extend(read_hook_retry(&record).unwrap().paths);
+        }
+        assert!(!spool.join("2").exists());
+        assert_eq!(recovered, paths);
     }
 
     fn review3_stalled_watch_fixture() -> (Value, Uuid, Uuid, BTreeMap<String, String>) {

@@ -53,8 +53,6 @@ pub(super) struct CheckoutIngestState {
     legacy_divergence: HashMap<String, (String, Retry)>,
     #[serde(default)]
     probe_retry: Option<Retry>,
-    #[serde(default)]
-    deletion_overflow: Option<Retry>,
     deletions: HashMap<String, Retry>,
     /// Journaled before a POST and removed only after a definitive result.
     /// There is no expiry: elapsed time alone cannot resolve an ambiguous write.
@@ -65,7 +63,6 @@ impl CheckoutIngestState {
     pub(super) fn deletion_held(&self, path: &str) -> bool {
         self.deletions
             .get(path)
-            .or(self.deletion_overflow.as_ref())
             .is_some_and(|retry| retry.held(now_ms()))
     }
 
@@ -83,27 +80,21 @@ impl CheckoutIngestState {
             changed |= retry.rebase(now);
             retry.recent(now)
         });
-        for retry in [&mut self.probe_retry, &mut self.deletion_overflow] {
-            if let Some(entry) = retry {
-                changed |= entry.rebase(now);
-                if !entry.recent(now) {
-                    *retry = None;
-                    changed = true;
-                }
+        if let Some(retry) = &mut self.probe_retry {
+            changed |= retry.rebase(now);
+            if !retry.recent(now) {
+                self.probe_retry = None;
+                changed = true;
             }
         }
         if self.deletions.len() > MAX_DELETION_RETRIES {
-            // Migrate oversized journals without losing the holds of removed paths.
             let mut entries: Vec<_> = std::mem::take(&mut self.deletions).into_iter().collect();
-            entries.sort_unstable_by_key(|(_, retry)| std::cmp::Reverse(retry.deadline_ms));
-            let overflow = &entries[MAX_DELETION_RETRIES].1;
-            if self
-                .deletion_overflow
-                .as_ref()
-                .is_none_or(|retry| retry.deadline_ms < overflow.deadline_ms)
-            {
-                self.deletion_overflow = Some(overflow.clone());
-            }
+            entries.sort_unstable_by(|(left_path, left), (right_path, right)| {
+                right
+                    .deadline_ms
+                    .cmp(&left.deadline_ms)
+                    .then_with(|| left_path.cmp(right_path))
+            });
             entries.truncate(MAX_DELETION_RETRIES);
             self.deletions.extend(entries);
         }
@@ -408,6 +399,7 @@ pub(super) enum JournalCheckpoint {
     Written,
     Refusal,
     RequestPrepared,
+    SenderReady,
 }
 
 #[cfg(test)]
@@ -433,7 +425,7 @@ pub(super) fn pause_journal_at(
 }
 
 #[cfg(test)]
-fn journal_checkpoint(scope: &HashManifestScope, checkpoint: JournalCheckpoint) {
+pub(super) fn journal_checkpoint(scope: &HashManifestScope, checkpoint: JournalCheckpoint) {
     let pause = journal_checkpoints()
         .lock()
         .unwrap()
@@ -464,8 +456,6 @@ pub(super) fn request_prepared(path: &str) {
 pub(super) struct MutationAttempt {
     pub(super) newly_uncertain: Vec<String>,
     previous_deletions: HashMap<String, Option<Retry>>,
-    overflow_paths: HashSet<String>,
-    previous_overflow: Option<Retry>,
 }
 
 impl MutationAttempt {
@@ -483,9 +473,7 @@ impl MutationAttempt {
                     true
                 }
             });
-            let had_overflow = !self.overflow_paths.is_empty();
             for path in withdrawn {
-                self.overflow_paths.remove(path);
                 match self.previous_deletions.remove(path) {
                     Some(Some(previous)) => {
                         state.deletions.insert(path.clone(), previous);
@@ -495,9 +483,6 @@ impl MutationAttempt {
                     }
                     None => {}
                 }
-            }
-            if had_overflow && self.overflow_paths.is_empty() {
-                state.deletion_overflow = self.previous_overflow.take();
             }
             ((), true)
         })
@@ -517,37 +502,41 @@ pub(super) fn begin_mutation<'a>(
             .collect();
         let now = now_ms();
         let mut previous_deletions = HashMap::new();
-        let mut overflow_paths = HashSet::new();
-        let previous_overflow = state.deletion_overflow.clone();
-        for path in deletions {
-            let previous = state.deletions.get(path);
-            if previous.is_none() && state.deletions.len() >= MAX_DELETION_RETRIES {
-                overflow_paths.insert(path.clone());
-                continue;
-            }
-            previous_deletions.insert(path.clone(), previous.cloned());
-            // A physical retry caused by an adaptive payload split belongs to
-            // the same attempt window and should not grow the delay again.
-            if previous.is_none_or(|retry| !retry.held(now)) {
+        let mut expired =
+            if state.deletions.len().saturating_add(deletions.len()) > MAX_DELETION_RETRIES {
+                let attempted: HashSet<&String> = deletions.iter().collect();
                 state
                     .deletions
-                    .insert(path.clone(), Retry::next(previous, now));
+                    .iter()
+                    .filter(|(path, retry)| !retry.held(now) && !attempted.contains(path))
+                    .map(|(path, _)| path.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        for path in deletions {
+            let previous = state.deletions.get(path).cloned();
+            if previous.is_none() && state.deletions.len() == MAX_DELETION_RETRIES {
+                let Some(reusable) = expired.pop() else {
+                    // The timer budget bounds metadata. This deletion remains eligible.
+                    continue;
+                };
+                state.deletions.remove(&reusable);
             }
-        }
-        if !overflow_paths.is_empty()
-            && previous_overflow
-                .as_ref()
-                .is_none_or(|retry| !retry.held(now))
-        {
-            state.deletion_overflow = Some(Retry::next(previous_overflow.as_ref(), now));
+            // A physical retry caused by an adaptive payload split belongs to
+            // the same attempt window and should not grow the delay again.
+            if previous.as_ref().is_none_or(|retry| !retry.held(now)) {
+                state
+                    .deletions
+                    .insert(path.clone(), Retry::next(previous.as_ref(), now));
+            }
+            previous_deletions.entry(path.clone()).or_insert(previous);
         }
         let changed = !newly_uncertain.is_empty() || !deletions.is_empty();
         (
             MutationAttempt {
                 newly_uncertain,
                 previous_deletions,
-                overflow_paths,
-                previous_overflow,
             },
             changed,
         )

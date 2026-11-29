@@ -2804,23 +2804,19 @@ impl ToolHandler for ProjectTool {
                         )
                     })?;
 
-                let mapping_removed = mcp_session::auto_init::remove_global_mapping(&target).await;
-                // Also clear the per-folder .contextstream/config.json project
-                // scope — it's a fallback the PostToolUse persist path uses to
-                // re-resolve scope, so leaving it would let the mapping be
-                // re-seeded right after we removed it (re-opening the keep-warm
-                // re-seed this action is meant to close).
+                let retirement = ContextStreamClient::prepare_checkout_retirement(&target)?;
+                let ingest_state_pruned = retirement.as_ref().is_some_and(|state| state.state_pruned);
+                // Both local writes run before any cancellation point. The lease
+                // spans pruning and binding removal so ingest cannot intervene.
                 let local_config_cleared =
                     mcp_session::auto_init::clear_local_config_project(&target).await;
-                let ingest_state_pruned = if local_config_cleared {
-                    let root = target.clone();
-                    tokio::task::spawn_blocking(move || {
-                        ContextStreamClient::prune_retired_checkout_ingest_state(&root)
-                    }).await.unwrap_or(false)
-                } else {
-                    false
-                };
-                ContextStreamClient::clear_index_status(&target);
+                if retirement.is_some() && !local_config_cleared {
+                    return Err(Error::Validation(
+                        "Could not remove the local checkout binding, retry forget_local.".into(),
+                    ));
+                }
+                let mapping_removed = mcp_session::auto_init::remove_global_mapping(&target).await;
+                ContextStreamClient::clear_index_registration_only(&target);
 
                 // If the active session points at this folder, clear its project
                 // scope so the in-session aging tick stops treating it as a
@@ -2837,8 +2833,15 @@ impl ToolHandler for ProjectTool {
                         .await;
                 }
 
+                drop(retirement);
+
+                let pruning = if ingest_state_pruned {
+                    ""
+                } else {
+                    " Durable ingest state pruning was skipped."
+                };
                 let text = format!(
-                    "Forgot local indexing state for {target}: global mapping {}, local index registry cleared{}{}. Server-side index/content is unchanged — run delete(action=\"project.purge\") to remove the indexed content too.",
+                    "Forgot local indexing state for {target}: global mapping {}, local index registry cleared{}{}. Server-side index/content is unchanged — run delete(action=\"project.purge\") to remove the indexed content too.{pruning}",
                     if mapping_removed { "removed" } else { "not found" },
                     if local_config_cleared {
                         ", per-folder config project scope cleared"

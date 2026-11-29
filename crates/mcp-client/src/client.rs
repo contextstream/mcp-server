@@ -636,6 +636,12 @@ struct ProjectIngestLease {
     _lock: Option<std::fs::File>,
 }
 
+/// Keeps ingest writers out until the explicit local binding removal finishes.
+pub struct CheckoutRetirement {
+    _lease: ProjectIngestLease,
+    pub state_pruned: bool,
+}
+
 impl ProjectIngestLease {
     /// Where the project's cross-process lock lives: `~/.contextstream/
     /// ingest-leases/<project id>.lock`. `None` when there is no home.
@@ -10988,44 +10994,54 @@ impl ContextStreamClient {
         let newly_uncertain = if let Some(context) = receipt_context {
             let scope = context.scope.clone();
             let files = file_paths.clone();
-            let mut deletes = current_deletions.take();
-            let (newly_uncertain, deletions) = context
+            let deletes = current_deletions.take();
+            let (mut attempt, mut deletions) = context
                 .lease
                 .run_blocking(move || {
-                    let mut attempt = automatic_ingest::begin_mutation(
+                    let attempt = automatic_ingest::begin_mutation(
                         &scope,
                         files.iter(),
                         deletes.as_deref().unwrap_or_default(),
                     )?;
-                    if let Some(paths) = deletes.as_mut() {
-                        let mut withdrawn = std::collections::HashSet::new();
-                        paths.retain(|path| {
-                            if Self::is_current_tombstone(&scope.checkout_root, path) {
-                                true
-                            } else {
-                                withdrawn.insert(path.clone());
-                                false
-                            }
-                        });
-                        if !withdrawn.is_empty() {
-                            attempt.withdraw_unsent_deletions(&scope, &withdrawn)?;
-                            // One rollback can itself take time. If more paths
-                            // changed, defer the remaining tombstones together.
-                            if paths
-                                .iter()
-                                .any(|path| !Self::is_current_tombstone(&scope.checkout_root, path))
-                            {
-                                let remaining = paths.drain(..).collect();
-                                attempt.withdraw_unsent_deletions(&scope, &remaining)?;
-                            }
-                        }
-                    }
-                    Ok((attempt.newly_uncertain, deletes))
+                    Ok((attempt, deletes))
                 })
                 .await
                 .map_err(Self::local_ingest_write_error)?;
+            #[cfg(test)]
+            automatic_ingest::journal_checkpoint(
+                context.scope,
+                automatic_ingest::JournalCheckpoint::SenderReady,
+            );
+
+            // The journal worker has finished. From here through serialization,
+            // the sender must not yield with an old observation of a tombstone.
+            if let Some(paths) = deletions.as_mut().filter(|paths| !paths.is_empty()) {
+                let root = &context.scope.checkout_root;
+                let binding_matches =
+                    Self::local_checkout_guard(root, project_id, expected_workspace_id)
+                        .is_ok_and(|guard| guard.as_deref() == context.checkout_guard);
+                if !binding_matches
+                    || paths
+                        .iter()
+                        .any(|path| !Self::is_current_tombstone(root, path))
+                {
+                    let withheld = paths.drain(..).collect();
+                    attempt
+                        .withdraw_unsent_deletions(context.scope, &withheld)
+                        .map_err(Self::local_ingest_write_error)?;
+                    if !binding_matches {
+                        if !attempt.newly_uncertain.is_empty() {
+                            automatic_ingest::reject_post(context.scope, &attempt.newly_uncertain)
+                                .map_err(Self::local_ingest_write_error)?;
+                        }
+                        return Err(Self::local_ingest_write_error(
+                            "the checkout identity changed before the deletion request",
+                        ));
+                    }
+                }
+            }
             current_deletions = deletions;
-            newly_uncertain
+            attempt.newly_uncertain
         } else {
             Vec::new()
         };
@@ -12330,71 +12346,98 @@ impl ContextStreamClient {
         }
     }
 
-    /// Called only after an explicit local binding removal. Preserve all state
-    /// if a sender owns the project lease or an upload receipt still exists.
-    pub fn prune_retired_checkout_ingest_state(folder_path: &str) -> bool {
-        let prune = || -> Option<bool> {
-            let (indexed_folder, entry) = Self::best_local_index_entry(folder_path)?;
-            let root = std::fs::canonicalize(folder_path).ok()?;
-            if Self::normalize_match_path(Path::new(&indexed_folder)) != root {
-                return None;
-            }
-            let project = Uuid::parse_str(entry["project_id"].as_str()?).ok()?;
-            let workspace = Uuid::parse_str(entry["workspace_id"].as_str()?).ok()?;
-            let scope_id = entry["hash_manifest_scope"].as_str()?;
-            if scope_id.len() != 64 || !scope_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return None;
-            }
-            let _lease = ProjectIngestLease::acquire(project).ok()?;
-            let config =
-                Self::bounded_text_file(&root.join(".contextstream/config.json"), 1024 * 1024)
-                    .ok()?;
-            let config = crate::json::parse_value_without_duplicate_keys(&config).ok()?;
-            if config.as_object()?.contains_key("project_id") {
-                return None;
-            }
-            let receipt = Self::pending_scan_receipt_path(folder_path, project, workspace)?;
-            let absent = |path: &Path| {
-                std::fs::symlink_metadata(path)
-                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            };
-            if !absent(&receipt) || !absent(&receipt.with_extension("backup.json")) {
-                return None;
-            }
-
-            let manifest_path = Self::legacy_hash_manifest_path(project)?
-                .with_extension("")
-                .join(format!("{scope_id}.json"));
-            // Recover the old checkout identity from the manifest: the
-            // workspace-only config can no longer authorize that identity.
-            let manifest: ScopedHashManifest =
-                automatic_ingest::read_state_copy(&manifest_path).ok()?;
-            let scope = Self::hash_manifest_scope(
-                folder_path,
-                project,
-                workspace,
-                Some(&manifest.checkout_identity),
-            )
-            .ok()?;
-            if scope.scope_id != scope_id
-                || manifest.project_id != project
-                || manifest.workspace_id != workspace
-                || manifest.checkout_root != scope.checkout_root
-            {
-                return None;
-            }
-            let non_git = Self::hash_manifest_scope(folder_path, project, workspace, None).ok()?;
-            let guard = (scope != non_git).then_some(scope.checkout_identity.as_str());
-            let removed = Self::with_local_state_lock(&manifest_path, || {
-                automatic_ingest::prune_retired_journal(&manifest_path)
-                    && std::fs::remove_file(&manifest_path).is_ok()
-            })?;
-            if removed {
-                Self::reset_scan_cursor_for_scope(folder_path, project, workspace, guard);
-            }
-            Some(removed)
+    /// Prune settled ingest state for an explicit forget and retain the project
+    /// lease while the caller removes the local binding and its registry entries.
+    pub fn prepare_checkout_retirement(folder_path: &str) -> Result<Option<CheckoutRetirement>> {
+        if local_files_denied() {
+            return Ok(None);
+        }
+        let config_path = Path::new(folder_path).join(".contextstream/config.json");
+        let absent = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         };
-        prune().unwrap_or(false)
+        let Ok(config) = Self::bounded_text_file(&config_path, 1024 * 1024) else {
+            return Ok(None);
+        };
+        let Ok(config) = crate::json::parse_value_without_duplicate_keys(&config) else {
+            return Ok(None);
+        };
+        let Some(project) = config["project_id"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok())
+        else {
+            return Ok(None);
+        };
+        let busy = || {
+            Error::Validation(
+                "Local indexing is busy, retry forget_local after pending work settles.".into(),
+            )
+        };
+        let lease = match ProjectIngestLease::acquire(project) {
+            Ok(lease) => lease,
+            Err(error) if is_ingest_in_progress_error(&error) => return Err(busy()),
+            Err(_) => return Ok(None),
+        };
+        let mut retirement = CheckoutRetirement {
+            _lease: lease,
+            state_pruned: false,
+        };
+        let Some(workspace) = config["workspace_id"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok())
+        else {
+            return Ok(Some(retirement));
+        };
+
+        let Ok(guard) = Self::local_checkout_guard(folder_path, project, workspace) else {
+            return Ok(Some(retirement));
+        };
+        let Ok(scope) =
+            Self::hash_manifest_scope(folder_path, project, workspace, guard.as_deref())
+        else {
+            return Ok(Some(retirement));
+        };
+        let Some(receipt) = Self::pending_scan_receipt_path(folder_path, project, workspace) else {
+            return Ok(Some(retirement));
+        };
+        let backup = receipt.with_extension("backup.json");
+        if !absent(&receipt) || !absent(&backup) {
+            // Keep an association only when a verified receipt can be reconciled
+            // by the existing ingest path. Leave unresolved copies intact.
+            let pending = automatic_ingest::read_state_copy::<PendingScanPageReceipt>(&receipt)
+                .or_else(|_| automatic_ingest::read_state_copy(&backup));
+            if pending.is_ok_and(|pending| {
+                Self::pending_scan_receipt_matches_scope(
+                    &pending,
+                    project,
+                    workspace,
+                    &scope.checkout_root,
+                    guard.as_deref(),
+                    &scope,
+                ) && Self::pending_scan_receipt_cursor_is_valid(&pending)
+            }) {
+                return Err(busy());
+            }
+            return Ok(Some(retirement));
+        }
+        let cursor_scope = Self::scan_cursor_scope(project, workspace, guard.as_deref());
+        let (Some(manifest), Some(cursor)) = (
+            Self::hash_manifest_path(&scope),
+            Self::scan_cursor_path(folder_path, &cursor_scope),
+        ) else {
+            return Ok(Some(retirement));
+        };
+        let remove = |path: &Path| std::fs::remove_file(path).is_ok() || absent(path);
+        let pruned = Self::with_local_state_lock(&manifest, || {
+            automatic_ingest::prune_retired_journal(&manifest)
+                && Self::with_local_state_lock(&cursor, || {
+                    remove(&cursor) && remove(&Self::scan_epoch_seen_path(&cursor))
+                }) == Some(true)
+                && remove(&manifest)
+        });
+        retirement.state_pruned = pruned == Some(true);
+        Ok(Some(retirement))
     }
 
     /// Remove a folder's readiness entry from indexed-projects.json.
@@ -12404,6 +12447,15 @@ impl ContextStreamClient {
     /// whole manifest would erase that proven delta. Full-scan callers that
     /// have a baseline invalidate only unchanged entries via a three-way merge.
     pub fn clear_index_status(folder_path: &str) {
+        Self::clear_index_registration(folder_path, true);
+    }
+
+    /// Clear the local association while retaining any durable ingest files.
+    pub fn clear_index_registration_only(folder_path: &str) {
+        Self::clear_index_registration(folder_path, false);
+    }
+
+    fn clear_index_registration(folder_path: &str, remove_legacy_manifest: bool) {
         if local_files_denied() {
             return;
         }
@@ -12433,23 +12485,18 @@ impl ContextStreamClient {
                     .cloned()
                     .collect::<Vec<_>>();
 
-                let project_ids = matching_keys
-                    .iter()
-                    .filter_map(|project_path| {
-                        projects
-                            .get(project_path)
-                            .and_then(|info| info.get("project_id"))
-                            .and_then(|value| value.as_str())
-                            .and_then(|value| Uuid::parse_str(value).ok())
-                    })
-                    .collect::<std::collections::HashSet<_>>();
-
                 for key in matching_keys {
-                    projects.remove(&key);
-                }
-
-                for project_id in project_ids {
-                    let _ = Self::legacy_hash_manifest_path(project_id).map(std::fs::remove_file);
+                    let entry = projects.remove(&key);
+                    if remove_legacy_manifest {
+                        if let Some(project_id) = entry
+                            .as_ref()
+                            .and_then(|info| info["project_id"].as_str())
+                            .and_then(|id| Uuid::parse_str(id).ok())
+                        {
+                            let _ = Self::legacy_hash_manifest_path(project_id)
+                                .map(std::fs::remove_file);
+                        }
+                    }
                 }
             }
 

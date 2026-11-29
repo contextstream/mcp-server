@@ -10,7 +10,7 @@ use uuid::Uuid;
 const TOKEN_ENV: &str = "CONTEXTSTREAM_BRIDGE_TOKEN";
 const READY_WAIT: Duration = Duration::from_secs(120);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
-const WATCH_OFF: &str = "The sync bridge is turned off on this machine (CONTEXTSTREAM_WATCH=0), and connecting a checkout starts it. Nothing was changed and the connection link is still unused. Unset CONTEXTSTREAM_WATCH and run the command again.";
+const WATCH_OFF: &str = "The sync bridge is turned off on this machine (CONTEXTSTREAM_WATCH=0 or CONTEXTSTREAM_WATCH_ENABLED=false), and connecting a checkout starts it. Nothing was changed and the connection link is still unused. Unset the variable and run the command again.";
 
 fn resolve_token(explicit: Option<String>) -> Result<String> {
     let token = explicit

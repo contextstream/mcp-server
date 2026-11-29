@@ -197,6 +197,9 @@ const API_FIXED_VALUES: &[Pinned] = &[
     ),
 ];
 
+/// (kind, [(field, values)]), owned, to compare two tables.
+type Table = Vec<(String, Vec<(String, Vec<String>)>)>;
+
 fn tool() -> EntityTool {
     let session = Arc::new(mcp_session::SessionManager::new(
         ContextStreamClient::new(Config::default()),
@@ -241,6 +244,48 @@ fn the_body_names_every_kinds_fixed_values_as_the_api_takes_them() {
 }
 
 #[test]
+fn the_advertised_values_are_exactly_the_pinned_ones() {
+    // Every kind and field the tool advertises is pinned here, so a value
+    // added or dropped in the tool alone fails, as one changed in the API
+    // alone must be changed here too.
+    let advertised: Table = ENTITY_FIXED_VALUES
+        .iter()
+        .map(|(kind, fields)| {
+            (
+                kind.to_string(),
+                fields
+                    .iter()
+                    .map(|(field, values)| {
+                        (
+                            field.to_string(),
+                            values.iter().map(|v| v.to_string()).collect(),
+                        )
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    let pinned: Table = API_FIXED_VALUES
+        .iter()
+        .map(|(kind, fields)| {
+            (
+                kind.to_string(),
+                fields
+                    .iter()
+                    .map(|(field, values, _)| {
+                        (
+                            field.to_string(),
+                            values.iter().map(|v| v.to_string()).collect(),
+                        )
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    assert_eq!(advertised, pinned);
+}
+
+#[test]
 fn an_experiment_is_never_offered_planned() {
     let body = body_description();
     let experiment = body
@@ -277,5 +322,6 @@ fn the_entity_tool_definition_stays_within_its_token_budget() {
         "entity tool definition: {tokens} o200k tokens, {} bytes; body description {body_tokens} tokens",
         definition.len()
     );
-    assert!(tokens <= 3_000, "{tokens} tokens");
+    // 2,251 before the fixed values (ticket 872d0f37), 2,503 with them.
+    assert!(tokens <= 2_600, "{tokens} tokens");
 }

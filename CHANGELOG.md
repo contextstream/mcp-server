@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.119
+
+- The graph tool's resolve_drift action now reads `resolution` (resolve or dismiss), the word its description uses, as well as `status` (resolved, dismissed or open). Before, `resolution=resolve` was ignored and a fixed finding was recorded as a false positive. A call with neither still records the finding as dismissed, and unknown or conflicting values are refused with the allowed values.
+
 ## 1.0.118
 
 - A skill list in a project now shows only that project's skills and skills with no project, in the merged account-level list and in a cached result too. Before, other projects' skills could appear in it as if they were account-level. When this narrowing leaves skills out, the list does not give a total.

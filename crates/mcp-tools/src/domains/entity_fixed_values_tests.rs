@@ -2,8 +2,9 @@
 //! sent status "planned" for an experiment, a release's status, because the
 //! tool named no kind's statuses.
 //!
-//! The lists below are the API's own, read from its handlers' parsers (file
-//! and function named per field). The API is another repository, so this test
+//! The lists below are the API's own: each kind's `EnumField` table (and the
+//! ticket constants) in its handlers, the values a refusal names (file and
+//! table named per field). Synonyms the API also reads are not offered. The API is another repository, so this test
 //! cannot call its parsers: it pins the values the tool advertises, and a
 //! change to the API's lists has to be made here on purpose.
 
@@ -25,7 +26,7 @@ const API_FIXED_VALUES: &[Pinned] = &[
             (
                 "kind",
                 &["bug", "feature", "task", "chore", "incident", "epic"],
-                "handlers/tickets.rs parse_kind",
+                "handlers/tickets.rs KINDS",
             ),
             (
                 "status",
@@ -38,12 +39,12 @@ const API_FIXED_VALUES: &[Pinned] = &[
                     "closed",
                     "cancelled",
                 ],
-                "handlers/tickets.rs parse_status",
+                "handlers/tickets.rs STATUSES",
             ),
             (
                 "priority",
                 &["low", "medium", "high", "urgent"],
-                "handlers/tickets.rs parse_priority",
+                "handlers/tickets.rs PRIORITIES",
             ),
         ],
     ),
@@ -52,7 +53,7 @@ const API_FIXED_VALUES: &[Pinned] = &[
         &[(
             "status",
             &["draft", "pending", "accepted", "completed", "cancelled"],
-            "handlers/handoffs.rs parse_status",
+            "handlers/handoffs.rs STATUS",
         )],
     ),
     (
@@ -61,7 +62,7 @@ const API_FIXED_VALUES: &[Pinned] = &[
             (
                 "severity",
                 &["sev1", "sev2", "sev3", "sev4"],
-                "handlers/incidents.rs parse_severity",
+                "handlers/incidents.rs SEVERITY",
             ),
             (
                 "status",
@@ -73,7 +74,7 @@ const API_FIXED_VALUES: &[Pinned] = &[
                     "postmortem_pending",
                     "closed",
                 ],
-                "handlers/incidents.rs parse_status",
+                "handlers/incidents.rs STATUS",
             ),
         ],
     ),
@@ -88,7 +89,7 @@ const API_FIXED_VALUES: &[Pinned] = &[
                 "rolled_back",
                 "cancelled",
             ],
-            "handlers/releases.rs parse_status",
+            "handlers/releases.rs STATUS",
         )],
     ),
     (
@@ -103,7 +104,7 @@ const API_FIXED_VALUES: &[Pinned] = &[
                 "shipped",
                 "discarded",
             ],
-            "handlers/experiments.rs parse_status",
+            "handlers/experiments.rs STATUS (planned is also read, as draft; not offered)",
         )],
     ),
     (
@@ -121,12 +122,12 @@ const API_FIXED_VALUES: &[Pinned] = &[
                     "missed",
                     "cancelled",
                 ],
-                "handlers/goals.rs parse_goal_status (goals and key results)",
+                "handlers/goals.rs GOAL_STATUS (goals and key results)",
             ),
             (
                 "unit",
                 &["number", "percent", "currency", "boolean"],
-                "handlers/goals.rs parse_kr_unit (key results)",
+                "handlers/goals.rs KR_UNIT (key results)",
             ),
         ],
     ),
@@ -135,7 +136,7 @@ const API_FIXED_VALUES: &[Pinned] = &[
         &[(
             "status",
             &["planned", "active", "completed", "cancelled"],
-            "handlers/sprints.rs parse_status",
+            "handlers/sprints.rs STATUS",
         )],
     ),
     (
@@ -152,7 +153,7 @@ const API_FIXED_VALUES: &[Pinned] = &[
                     "product",
                     "other",
                 ],
-                "handlers/reviews.rs parse_kind",
+                "handlers/reviews.rs KIND",
             ),
             (
                 "status",
@@ -164,7 +165,7 @@ const API_FIXED_VALUES: &[Pinned] = &[
                     "rejected",
                     "cancelled",
                 ],
-                "handlers/reviews.rs parse_status",
+                "handlers/reviews.rs STATUS",
             ),
         ],
     ),
@@ -174,12 +175,12 @@ const API_FIXED_VALUES: &[Pinned] = &[
             (
                 "likelihood",
                 &["rare", "unlikely", "possible", "likely", "almost_certain"],
-                "handlers/risks.rs parse_likelihood",
+                "handlers/risks.rs LIKELIHOOD",
             ),
             (
                 "impact",
                 &["negligible", "minor", "moderate", "major", "severe"],
-                "handlers/risks.rs parse_impact",
+                "handlers/risks.rs IMPACT",
             ),
             (
                 "status",
@@ -191,7 +192,7 @@ const API_FIXED_VALUES: &[Pinned] = &[
                     "avoided",
                     "closed",
                 ],
-                "handlers/risks.rs parse_status",
+                "handlers/risks.rs STATUS",
             ),
         ],
     ),

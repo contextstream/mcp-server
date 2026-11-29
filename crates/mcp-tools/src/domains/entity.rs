@@ -1154,7 +1154,7 @@ const ENTITY_TOOL_DESCRIPTION: &str = "USE THIS TOOL for: 'create a handoff' / '
 /// A kind's fixed-value fields: (field, the values it takes).
 type FixedFields = &'static [(&'static str, &'static [&'static str])];
 
-/// Each kind's fixed-value fields, as the API's parsers take them (ticket
+/// Each kind's fixed-value fields, the values the API's `EnumField` tables name (ticket
 /// 872d0f37: an agent sent status "planned", a release's, for an experiment).
 /// The API is another repository: `entity_fixed_values_tests` pins these with
 /// the handler each list comes from, so a change is made on purpose.

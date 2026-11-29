@@ -2738,3 +2738,169 @@ fn index_history_lists_each_entry_and_where_the_page_is() {
     let all = json!({"entries": [{"file_path": "a"}], "pagination": {"total_count": 1}});
     assert!(format_index_history_text(&all, 0, 50).starts_with("Found 1 index history entry."));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn review541_forget_local_keeps_a_busy_binding_then_prunes_on_retry() {
+    use sha2::{Digest, Sha256};
+    const CHILD: &str = "REVIEW541_FORGET_CHILD";
+    let Ok(scenario) = std::env::var(CHILD) else {
+        let mut failed = Vec::new();
+        for scenario in ["busy", "origin", "ambiguous"] {
+            let home = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "domains::project::tests::review541_forget_local_keeps_a_busy_binding_then_prunes_on_retry"])
+                .env("HOME", home.path())
+                .env(CHILD, scenario)
+                .output().unwrap();
+            if !output.status.success() {
+                failed.push(format!(
+                    "{scenario}: {}",
+                    String::from_utf8_lossy(&output.stdout)
+                ));
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+        return;
+    };
+
+    let home = dirs::home_dir().unwrap();
+    let root = home.join("checkout");
+    std::fs::create_dir(&root).unwrap();
+    let git = |args: &[&str]| {
+        assert!(std::process::Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    };
+    let remote = Uuid::new_v4().simple().to_string();
+    if scenario == "origin" {
+        git(&["init", "-q"]);
+        git(&["remote", "add", "origin", &format!("{remote}:original.git")]);
+    }
+    let canonical_root = root.canonicalize().unwrap();
+    let folder = canonical_root.to_str().unwrap();
+    let (project, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+    mcp_session::auto_init::establish_folder_binding(
+        folder,
+        workspace,
+        "fixture",
+        Some(project),
+        None,
+    )
+    .await
+    .unwrap();
+    let guard = ContextStreamClient::checkout_guard_for_scope(folder, project, workspace)
+        .unwrap()
+        .unwrap();
+    let scope = hex::encode(Sha256::digest(format!(
+        "hash-manifest-v2\0{project}\0{workspace}\0{folder}\0{guard}"
+    )));
+    let state_dir = home.join(".contextstream");
+    let registry = state_dir.join("indexed-projects.json");
+    std::fs::write(
+        &registry,
+        json!({"projects": {(folder): {
+            "project_id": project, "workspace_id": workspace, "hash_manifest_scope": scope
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let manifest = state_dir
+        .join("file-hashes")
+        .join(project.to_string())
+        .join(format!("{scope}.json"));
+    std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    std::fs::write(
+        &manifest,
+        json!({
+            "version": 3, "project_id": project, "workspace_id": workspace,
+            "checkout_root": folder, "checkout_identity": guard, "hashes": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let client = create_mock_client();
+    let session = create_mock_session(&client);
+    session
+        .replace_scope(Some(workspace), Some(project), Some(folder.to_owned()))
+        .await;
+    let tool = ProjectTool::new(client, session.clone());
+    let input = json!({"action": "forget_local", "folder_path": folder});
+    let journal = manifest.with_extension("ingest-state.json");
+    if scenario == "origin" {
+        git(&[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("{remote}:replacement.git"),
+        ]);
+    } else if scenario == "ambiguous" {
+        std::fs::write(
+            &journal,
+            json!({"deletions": {}, "uncertain": ["edit.rs"]}).to_string(),
+        )
+        .unwrap();
+    }
+    if scenario != "busy" {
+        let legacy = state_dir
+            .join("file-hashes")
+            .join(format!("{project}.json"));
+        std::fs::write(&legacy, "{}").unwrap();
+        let forgotten = tool.execute(input).await.unwrap();
+        assert!(tool_result_text(&forgotten).contains("pruning was skipped"));
+        let result = forgotten.structured_content.unwrap();
+        for field in [
+            "mapping_removed",
+            "index_status_cleared",
+            "local_config_cleared",
+            "session_scope_cleared",
+        ] {
+            assert_eq!(result[field], true, "{field}");
+        }
+        assert_eq!(result["ingest_state_pruned"], false);
+        let config: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.join(".contextstream/config.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(config.get("project_id").is_none());
+        assert!(manifest.is_file() && legacy.is_file());
+        assert_eq!(journal.exists(), scenario == "ambiguous");
+        assert!(session.state().await.project_id.is_none());
+        return;
+    }
+
+    let leases = state_dir.join("ingest-leases");
+    std::fs::create_dir_all(&leases).unwrap();
+    let lease = std::fs::File::create(leases.join(format!("{project}.lock"))).unwrap();
+    lease.lock().unwrap();
+    let blocked = tool.execute(input.clone()).await;
+    assert!(
+        mcp_session::auto_init::checkout_binding_matches(folder, Some(workspace), project),
+        "a busy forget must keep the checkout binding"
+    );
+    let blocked_message = blocked
+        .as_ref()
+        .map(tool_result_text)
+        .map(str::to_owned)
+        .unwrap_or_else(|e| e.to_string());
+    assert!(blocked_message.contains("busy") && blocked_message.contains("retry"));
+    assert_eq!(session.state().await.project_id, Some(project));
+    assert!(manifest.is_file());
+    lease.unlock().unwrap();
+
+    let forgotten = tool.execute(input).await.unwrap();
+    assert_eq!(
+        forgotten.structured_content.unwrap()["ingest_state_pruned"],
+        true
+    );
+    assert!(!manifest.exists());
+    assert!(!mcp_session::auto_init::checkout_binding_matches(
+        folder,
+        Some(workspace),
+        project
+    ));
+    assert!(session.state().await.project_id.is_none());
+}

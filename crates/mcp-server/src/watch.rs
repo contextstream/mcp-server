@@ -2187,6 +2187,18 @@ pub async fn run_watch() -> Result<()> {
 
     let mut targets = enumerate_targets();
     lock.write_heartbeat(targets.len());
+    let starting_targets = targets.clone();
+    tokio::task::spawn_blocking(move || {
+        for target in starting_targets {
+            if let Some(workspace_id) = target.workspace_id {
+                ContextStreamClient::sweep_checkout_ingest_retries(
+                    &target.folder_path,
+                    target.project_id,
+                    workspace_id,
+                );
+            }
+        }
+    });
     eprintln!(
         "ContextStream watch started — monitoring {} mapped project(s). Edits re-ingest automatically (debounce {:?}).",
         targets.len(),

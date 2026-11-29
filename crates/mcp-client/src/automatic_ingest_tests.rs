@@ -16,6 +16,7 @@ struct FakeIndex {
     uploads: Vec<Value>,
     generation: u64,
     status_checks: usize,
+    status_reply: Option<&'static str>,
     graph_posts: usize,
     next_job: Option<Uuid>,
     pause_upload: Option<(usize, Arc<UploadPause>)>,
@@ -118,6 +119,13 @@ impl FakeServer {
                         let mut status =
                             primary_attestation_fixture(project_id, workspace_id, state.generation, 'c');
                         status["indexed_files"] = json!(state.files.len());
+                        match state.status_reply {
+                            Some("absent") => status.as_object_mut().unwrap().retain(|key, _| {
+                                matches!(key.as_str(), "project_id" | "workspace_id" | "consistency" | "view" | "attestation_version" | "project_active" | "workspace_active")
+                            }),
+                            Some(error) => http_status = error,
+                            None => {}
+                        }
                         status
                     } else {
                         json!({"id": project_id, "workspace_id": workspace_id, "name": "fixture"})
@@ -1400,4 +1408,399 @@ async fn review3_recreation_after_journaling_withdraws_the_unsent_tombstone() {
     let state = read(&scope).unwrap();
     assert!(!state.deletion_held("lib.rs"));
     assert!(!state.uncertain.contains("lib.rs"));
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn followup_unverified_status_preserves_the_baseline() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    with_test_clock(async {
+        let f = ReviewFixture::new();
+        std::fs::write(f.root.join("lib.rs"), "fn current() {}").unwrap();
+        let server = f.server(FakeIndex::default()).await;
+        server.scan(&f.root, f.project, f.workspace, "watch").await;
+        let scan = || server.client.ingest_local(f.params(Some("watch")));
+        assert_eq!(scan().await.unwrap()["server_generation_verified"], true);
+        {
+            let mut index = server.index.lock().unwrap();
+            index.status_reply = Some("absent");
+        }
+        assert_eq!(scan().await.unwrap()["server_generation_verified"], false);
+        let (_, readiness) =
+            ContextStreamClient::best_local_index_entry(f.root.to_str().unwrap()).unwrap();
+        assert!(readiness.get("server_index_attestation").is_none());
+        assert!(readiness["last_verified_server_index_attestation"].is_string());
+        server.index.lock().unwrap().status_reply = None;
+        let checks = server.index.lock().unwrap().status_checks;
+        assert_eq!(scan().await.unwrap()["server_generation_verified"], false);
+        assert_eq!(server.index.lock().unwrap().status_checks, checks);
+        advance_test_clock(Duration::from_secs(15));
+        assert_eq!(scan().await.unwrap()["server_generation_verified"], true);
+        assert_eq!(server.uploads().len(), 1);
+    })
+    .await;
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn followup_failed_empty_status_is_paced_without_holding_content() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    with_test_clock(async {
+        let f = ReviewFixture::new();
+        std::fs::remove_file(f.root.join("lib.rs")).unwrap();
+        let scope = bound_manifest_scope(&f.root, f.project, f.workspace);
+        assert!(ContextStreamClient::reset_hash_manifest_scope(&scope));
+        let server = f
+            .server(FakeIndex {
+                status_reply: Some("400 Bad Request"),
+                ..FakeIndex::default()
+            })
+            .await;
+        let scan = || server.client.ingest_local(f.params(Some("watch")));
+        scan().await.unwrap();
+        let checks = server.index.lock().unwrap().status_checks;
+        assert_eq!(checks, 1);
+        scan().await.unwrap();
+        assert_eq!(server.index.lock().unwrap().status_checks, checks);
+        server.index.lock().unwrap().status_reply = None;
+        std::fs::write(f.root.join("lib.rs"), "fn new_edit() {}").unwrap();
+        scan().await.unwrap();
+        let uploads = server.uploads();
+        let writes: Vec<_> = uploads
+            .iter()
+            .filter(|upload| upload["files"][0]["path"] == "lib.rs")
+            .collect();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0]["files"][0]["content"], "fn new_edit() {}");
+    })
+    .await;
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn followup_retry_state_is_bounded_and_expires_on_read() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    with_test_clock(async {
+        let f = ReviewFixture::new();
+        let scope = bound_manifest_scope(&f.root, f.project, f.workspace);
+        let path = ContextStreamClient::hash_manifest_path(&scope)
+            .unwrap()
+            .with_extension("ingest-state.json");
+        let start = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let deletes: BTreeMap<_, _> = (0..24_000)
+            .map(|i| {
+                (
+                    format!("gone-{i}.rs"),
+                    json!({"delay_secs":15,"deadline_ms":start+15_000}),
+                )
+            })
+            .collect();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                "uncertain": ["ambiguous.rs"], "divergence": {}, "deletions": deletes
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let read_disk = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
+        crate::client::automatic_ingest::read(&scope).unwrap();
+        assert!(read_disk()["deletions"].as_object().unwrap().len() <= 4096);
+        advance_test_clock(Duration::from_secs(31 * 60));
+        crate::client::automatic_ingest::read(&scope).unwrap();
+        assert!(read_disk()["deletions"].as_object().unwrap().is_empty());
+        assert_eq!(read_disk()["uncertain"], json!(["ambiguous.rs"]));
+    })
+    .await;
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn followup_recreation_during_request_preparation_withdraws_the_tombstone() {
+    use crate::client::automatic_ingest::{read, JournalCheckpoint};
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let f = ReviewFixture::new();
+    let scope = bound_manifest_scope(&f.root, f.project, f.workspace);
+    let server = f
+        .server(FakeIndex {
+            files: BTreeMap::from([(
+                "lib.rs".into(),
+                std::fs::read_to_string(f.root.join("lib.rs")).unwrap(),
+            )]),
+            ..FakeIndex::default()
+        })
+        .await;
+    let (reached, release) = pause_review3_journal(&scope, JournalCheckpoint::RequestPrepared);
+    std::fs::remove_file(f.root.join("lib.rs")).unwrap();
+    let (project, workspace) = (f.project, f.workspace);
+    let root = f.root.to_str().unwrap().to_owned();
+    let client = server.client.clone();
+    let sending = tokio::spawn(async move {
+        client
+            .ingest_files_from_hook(
+                project,
+                workspace,
+                vec![],
+                vec!["lib.rs".into()],
+                true,
+                Some("watch"),
+                Some(&root),
+                false,
+                true,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), reached)
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::write(f.root.join("lib.rs"), "fn recreated() {}").unwrap();
+    release.send(()).unwrap();
+    assert_eq!(sending.await.unwrap().unwrap().deferred_paths, ["lib.rs"]);
+    assert!(server.uploads().is_empty());
+    assert!(server.index.lock().unwrap().files.contains_key("lib.rs"));
+    let state = read(&scope).unwrap();
+    assert!(!state.deletion_held("lib.rs"));
+    assert!(!state.uncertain.contains("lib.rs"));
+}
+
+#[test]
+fn followup_prunes_only_retired_checkout_state_without_pending_work() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let f = ReviewFixture::new();
+    let root = f.root.to_str().unwrap();
+    let guard = ContextStreamClient::local_checkout_guard(root, f.project, f.workspace).unwrap();
+    let scope = bound_manifest_scope(&f.root, f.project, f.workspace);
+    let manifest = ContextStreamClient::hash_manifest_path(&scope).unwrap();
+    let cursor_scope =
+        ContextStreamClient::scan_cursor_scope(f.project, f.workspace, guard.as_deref());
+    let cursor = ContextStreamClient::scan_cursor_path(root, &cursor_scope).unwrap();
+    std::fs::create_dir_all(cursor.parent().unwrap()).unwrap();
+    std::fs::write(&cursor, "fixture-cursor").unwrap();
+    ContextStreamClient::sweep_checkout_ingest_retries(root, f.project, f.workspace);
+    assert!(
+        manifest.is_file(),
+        "starting the watcher preserves acknowledgements"
+    );
+    let lease = ProjectIngestLease::acquire(f.project).unwrap();
+    assert!(ContextStreamClient::prepare_checkout_retirement(root).is_err());
+    drop(lease);
+
+    let path =
+        ContextStreamClient::pending_scan_receipt_path(root, f.project, f.workspace).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "{}").unwrap();
+    let skipped = ContextStreamClient::prepare_checkout_retirement(root)
+        .unwrap()
+        .unwrap();
+    assert!(!skipped.state_pruned);
+    drop(skipped);
+    assert!(manifest.is_file() && cursor.is_file() && path.is_file());
+
+    let (path, mut receipt) = pending_scan_receipt_fixture(
+        &f.root,
+        f.project,
+        f.workspace,
+        &HashManifestData::default(),
+        &HashManifestData::default(),
+        vec![],
+    );
+    receipt.checkout_guard = guard;
+    receipt.manifest_scope = scope.clone();
+    receipt.cursor_update = ScanCursorUpdate::Keep;
+    ContextStreamClient::write_pending_receipt(&path, &receipt).unwrap();
+    assert!(ContextStreamClient::prepare_checkout_retirement(root).is_err());
+    std::fs::remove_file(&path).unwrap();
+    assert!(ContextStreamClient::prepare_checkout_retirement(root).is_err());
+    std::fs::remove_file(path.with_extension("backup.json")).unwrap();
+
+    let pending = "unsettled.rs".to_string();
+    crate::client::automatic_ingest::begin_post(&scope, std::iter::once(&pending)).unwrap();
+    let skipped = ContextStreamClient::prepare_checkout_retirement(root)
+        .unwrap()
+        .unwrap();
+    assert!(!skipped.state_pruned);
+    drop(skipped);
+    crate::client::automatic_ingest::acknowledge(&scope, std::iter::once(&pending)).unwrap();
+    let retirement = ContextStreamClient::prepare_checkout_retirement(root)
+        .unwrap()
+        .unwrap();
+    assert!(retirement.state_pruned);
+    assert!(ProjectIngestLease::acquire(f.project).is_err());
+    drop(retirement);
+    assert!(!manifest.exists() && !cursor.exists());
+    assert!(!manifest.with_extension("ingest-state.json").exists());
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review541_sender_withholds_tombstones_when_a_path_or_binding_changes() {
+    use crate::client::automatic_ingest::{read, JournalCheckpoint};
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    for change_binding in [false, true] {
+        let f = ReviewFixture::new();
+        let scope = bound_manifest_scope(&f.root, f.project, f.workspace);
+        let mut manifest = ContextStreamClient::read_hash_manifest_data(&scope);
+        manifest.hashes.insert(
+            "gone.rs".into(),
+            ContextStreamClient::sha256_hex("fn gone() {}"),
+        );
+        ContextStreamClient::write_hash_manifest(&scope, &manifest.hashes);
+        let server = f
+            .server(FakeIndex {
+                files: BTreeMap::from([
+                    (
+                        "lib.rs".into(),
+                        std::fs::read_to_string(f.root.join("lib.rs")).unwrap(),
+                    ),
+                    ("gone.rs".into(), "fn gone() {}".into()),
+                ]),
+                ..FakeIndex::default()
+            })
+            .await;
+        let (reached, release) = pause_review3_journal(&scope, JournalCheckpoint::SenderReady);
+        std::fs::remove_file(f.root.join("lib.rs")).unwrap();
+        let (project, workspace) = (f.project, f.workspace);
+        let root = f.root.to_str().unwrap().to_owned();
+        let client = server.client.clone();
+        let sending = tokio::spawn(async move {
+            client
+                .ingest_files_from_hook(
+                    project,
+                    workspace,
+                    vec![],
+                    vec!["gone.rs".into(), "lib.rs".into()],
+                    true,
+                    Some("watch"),
+                    Some(&root),
+                    false,
+                    true,
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), reached)
+            .await
+            .unwrap()
+            .unwrap();
+        if change_binding {
+            std::fs::remove_file(f.root.join(".contextstream/config.json")).unwrap();
+        } else {
+            std::fs::write(f.root.join("lib.rs"), "fn recreated() {}").unwrap();
+        }
+        release.send(()).unwrap();
+        let result = sending.await.unwrap();
+        if change_binding {
+            assert!(
+                result.is_err_and(|error| error.to_string().contains("checkout identity changed"))
+            );
+        } else {
+            assert_eq!(result.unwrap().deferred_paths, ["gone.rs", "lib.rs"]);
+        }
+        assert!(server.uploads().is_empty());
+        assert_eq!(server.index.lock().unwrap().files.len(), 2);
+        let state = read(&scope).unwrap();
+        for path in ["gone.rs", "lib.rs"] {
+            assert!(!state.deletion_held(path));
+            assert!(!state.uncertain.contains(path));
+        }
+    }
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn review541_deletion_capacity_does_not_hold_an_untracked_path() {
+    use crate::client::automatic_ingest::{
+        advance_test_clock, begin_mutation, filter_deletions, read, with_test_clock,
+    };
+    let _env = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    with_test_clock(async {
+        let f = ReviewFixture::new();
+        let scope = bound_manifest_scope(&f.root, f.project, f.workspace);
+        let journal = ContextStreamClient::hash_manifest_path(&scope)
+            .unwrap()
+            .with_extension("ingest-state.json");
+        let start = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let deletions: BTreeMap<_, _> = (0..4096)
+            .map(|i| {
+                (
+                    format!("path-{i}.rs"),
+                    json!({"delay_secs":15,"deadline_ms":start+if i==0 { 1000 } else { 15000 }}),
+                )
+            })
+            .collect();
+        std::fs::write(
+            &journal,
+            json!({"deletions":deletions,"uncertain":[]}).to_string(),
+        )
+        .unwrap();
+
+        begin_mutation(&scope, std::iter::empty(), &["overflow.rs".to_string()]).unwrap();
+        let mut unrelated = vec!["unrelated.rs".to_string()];
+        assert!(filter_deletions(&scope, &mut unrelated, [] as [&str; 0])
+            .unwrap()
+            .is_empty());
+        assert_eq!(unrelated, ["unrelated.rs"]);
+
+        advance_test_clock(Duration::from_secs(2));
+        begin_mutation(&scope, std::iter::empty(), &unrelated).unwrap();
+        let payload: Value = serde_json::from_slice(&std::fs::read(journal).unwrap()).unwrap();
+        let timers = payload["deletions"].as_object().unwrap();
+        assert_eq!(timers.len(), 4096);
+        assert!(!timers.contains_key("path-0.rs") && timers.contains_key("unrelated.rs"));
+        assert!(read(&scope).unwrap().deletion_held("unrelated.rs"));
+    })
+    .await;
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn review541_retirement_preserves_a_receiptless_lost_post() {
+    let _env = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let f = ReviewFixture::new();
+    let root = f.root.to_str().unwrap();
+    let scope = bound_manifest_scope(&f.root, f.project, f.workspace);
+    std::fs::write(f.root.join("lib.rs"), "fn changed() {}").unwrap();
+    let server = f
+        .server(FakeIndex {
+            lose_ack: true,
+            ..FakeIndex::default()
+        })
+        .await;
+    assert!(server
+        .client
+        .ingest_files_from_hook(
+            f.project,
+            f.workspace,
+            vec![f.file("lib.rs")],
+            vec![],
+            true,
+            Some("watch"),
+            Some(root),
+            false,
+            true,
+        )
+        .await
+        .is_err());
+    assert_eq!(server.uploads().len(), 1);
+    assert!(
+        !ContextStreamClient::pending_scan_receipt_path(root, f.project, f.workspace)
+            .unwrap()
+            .exists()
+    );
+    let manifest = ContextStreamClient::hash_manifest_path(&scope).unwrap();
+    let journal = manifest.with_extension("ingest-state.json");
+    let before = std::fs::read(&journal).unwrap();
+    let retirement = ContextStreamClient::prepare_checkout_retirement(root)
+        .unwrap()
+        .unwrap();
+    assert!(!retirement.state_pruned);
+    assert_eq!(std::fs::read(journal).unwrap(), before);
+    assert!(manifest.is_file());
 }

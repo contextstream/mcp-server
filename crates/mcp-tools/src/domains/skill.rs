@@ -517,6 +517,9 @@ impl SkillTool {
         }
         if ranked.is_empty() {
             if let Some(workspace_id) = workspace_id {
+                // No project_id is sent: the API's matcher then answers only
+                // skills of no project, never another project's. This fallback
+                // keeps to the rule above only while that holds (ticket 757fd65a).
                 let matched = self
                     .client
                     .match_skills(workspace_id, name, Some(5))
@@ -969,8 +972,7 @@ impl SkillTool {
         // workspace by replacing it in place: same id, still version 1, the
         // old instructions gone, while the reply said "created" (#360). The
         // name is checked where it would be looked up: this project and the
-        // skills of no project, never another project's (ticket 757fd65a);
-        // a name held elsewhere is the API's to refuse (409).
+        // skills of no project (ticket 757fd65a).
         let lookup_project_id = self.resolve_lookup_project_id(input).await?;
         if let Some(workspace) = workspace_id {
             let listed = self
@@ -982,6 +984,21 @@ impl SkillTool {
                     .unwrap_or_default();
                 return Err(Error::Validation(format!(
                     "Skill '{name}' already exists (id {id}{version}). Use skill(action=\"update\", name=\"{name}\", ...) to change it, or create it under another name."
+                )));
+            }
+            // Another project's skill of that name is refused too, for now. The
+            // API before the per-project skill names (contextstream ticket
+            // 4b248ce2) stores a create as an upsert on (workspace, name,
+            // creator) that rewrites the caller's skill of that name in another
+            // project in place, moving it here. This refusal can be lifted once
+            // that API, which answers 409 instead, is live everywhere.
+            if let Some(elsewhere) = self
+                .named_elsewhere(Some(workspace), lookup_project_id, name)
+                .await
+            {
+                return Err(Error::Validation(format!(
+                    "Skill '{}' was not created: another project of this workspace has a skill of that name, and creating it here could replace that one.\n{elsewhere}\nUpdate that skill by its id, or create this one under another name.",
+                    name.trim()
                 )));
             }
         }

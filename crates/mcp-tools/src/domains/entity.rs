@@ -3679,3 +3679,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "entity_fixed_values_tests.rs"]
+mod entity_fixed_values_tests;

@@ -143,6 +143,20 @@ fn import_result_text(result: &Value) -> String {
     if rejected > 0 {
         text.push_str(&format!(", {rejected} refused by the quality check"));
     }
+    // Sections another of the importer's skills holds the name of (in another
+    // project, or with another visibility): not stored, that skill left as it
+    // was (ticket 757fd65a). An API before this answers no `conflicts`.
+    let conflicts = result
+        .get("conflicts")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if !conflicts.is_empty() {
+        text.push_str(&format!(
+            ", {} not stored because the name is taken",
+            conflicts.len()
+        ));
+    }
     text.push('.');
     let skills = result
         .get("skills")
@@ -185,7 +199,17 @@ fn import_result_text(result: &Value) -> String {
             "\nDrafts do not trigger until activated: skill(action=\"update\", name=\"{first}\", status=\"active\")."
         ));
     }
-    if imported == 0 && skipped == 0 && rejected == 0 {
+    for conflict in conflicts.iter().take(20) {
+        let name = conflict.get("name").and_then(Value::as_str).unwrap_or("?");
+        let reason = conflict
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .unwrap_or("another of your skills has that name.");
+        text.push_str(&format!("\nNot stored: {name}: {reason}"));
+    }
+    if imported == 0 && skipped == 0 && rejected == 0 && conflicts.is_empty() {
         text.push_str(
             "\nNo skill could be read from the content. Markdown makes one skill per \"## \" section; json takes {\"skills\": [...]}.",
         );
@@ -336,6 +360,126 @@ impl SkillTool {
         self.session.state().await.session_id.clone()
     }
 
+    /// The project a skill name is looked up in (ticket 757fd65a): the one the
+    /// call names (project_id or target_project), else the session's while the
+    /// call stays in the session's workspace. `None`: no project, so a name means
+    /// a skill of no project.
+    async fn resolve_lookup_project_id(&self, input: &SkillInput) -> Result<Option<Uuid>> {
+        if let Some(project_id) = self.resolve_target_project_id(input).await? {
+            return Ok(Some(project_id));
+        }
+        let state = self.session.state().await;
+        let same_workspace = Self::parse_explicit_uuid(&input.workspace_id)
+            .is_none_or(|workspace| Some(workspace) == state.workspace_id);
+        Ok(if same_workspace {
+            state.project_id
+        } else {
+            None
+        })
+    }
+
+    /// The skills a name search answers that the name may mean here: those of
+    /// `project_id` and those of no project, never another project's. The API
+    /// before the scoped name search ignored project_id and answered every
+    /// project's skills; they are left out here.
+    async fn skills_named_here(
+        &self,
+        workspace_id: Option<Uuid>,
+        project_id: Option<Uuid>,
+        name: &str,
+    ) -> Result<Value> {
+        let listed = self
+            .client
+            .list_skills(
+                workspace_id,
+                project_id,
+                None,
+                None,
+                None,
+                Some(name.to_string()),
+                None,
+                Some(25),
+            )
+            .await?;
+        Ok(keep_skills_in_project(listed, project_id))
+    }
+
+    /// The skills of exactly this name the caller can see in other projects of
+    /// the workspace, each with its project and id and how to reach it; `None`
+    /// when there is none. Only what the API answered this caller is named.
+    async fn named_elsewhere(
+        &self,
+        workspace_id: Option<Uuid>,
+        project_id: Option<Uuid>,
+        name: &str,
+    ) -> Option<String> {
+        let listed = self
+            .client
+            .list_skills(
+                workspace_id,
+                None,
+                None,
+                None,
+                None,
+                Some(name.to_string()),
+                None,
+                Some(25),
+            )
+            .await
+            .ok()?;
+        let mut lines = Vec::new();
+        for item in skill_items(&listed) {
+            if skill_in_project(&item, project_id) || !skill_named_exactly(&item, name) {
+                continue;
+            }
+            let (Some(id), Some(project)) = (
+                item.get("id").and_then(Value::as_str),
+                item.get("project_id").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let label = match Uuid::parse_str(project) {
+                Ok(project_uuid) => self
+                    .client
+                    .get_project(project_uuid)
+                    .await
+                    .map(|found| found.name)
+                    .ok()
+                    .filter(|found| !found.trim().is_empty())
+                    .unwrap_or_else(|| project.to_string()),
+                Err(_) => project.to_string(),
+            };
+            lines.push(format!(
+                "A skill named '{}' exists in project {label}: pass skill_id=\"{id}\" to use it, or switch to that project (init in its folder, or pass project_id=\"{project}\").",
+                name.trim()
+            ));
+            if lines.len() == 5 {
+                break;
+            }
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    /// The refusal of a name that means no skill here but names one of another
+    /// project; `None` when no other project has one either.
+    async fn held_elsewhere_error(
+        &self,
+        workspace_id: Option<Uuid>,
+        project_id: Option<Uuid>,
+        name: &str,
+    ) -> Option<Error> {
+        let elsewhere = self.named_elsewhere(workspace_id, project_id, name).await?;
+        let here = if project_id.is_some() {
+            "in this project or among the skills of no project"
+        } else {
+            "among the skills of no project (this session has no project)"
+        };
+        Some(Error::Validation(format!(
+            "No skill named '{}' {here}.\n{elsewhere}",
+            name.trim()
+        )))
+    }
+
     async fn resolve_skill_id_for_action(&self, input: &SkillInput, action: &str) -> Result<Uuid> {
         if let Some(id) = Self::parse_uuid(&input.skill_id, "skill_id")? {
             return Ok(id);
@@ -353,41 +497,29 @@ impl SkillTool {
                 ))
             })?;
 
+        // A name means a skill of this project or of no project, never another
+        // project's (ticket 757fd65a): the search carries the project, and an
+        // answer that ignored it is narrowed here.
         let workspace_id = self.resolve_workspace_id(&input.workspace_id).await;
-        let project_id = self.resolve_target_project_id(input).await?;
+        let project_id = self.resolve_lookup_project_id(input).await?;
         let result = self
-            .client
-            .list_skills(
-                workspace_id,
-                project_id,
-                None,
-                None,
-                None,
-                Some(name.to_string()),
-                None,
-                Some(25),
-            )
+            .skills_named_here(workspace_id, project_id, name)
             .await?;
 
-        let mut ranked = rank_skill_candidates(name, &result);
-        if ranked.is_empty() && project_id.is_some() && input.target_project.is_none() {
-            let account_result = self
-                .client
-                .list_skills(
-                    workspace_id,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(name.to_string()),
-                    None,
-                    Some(25),
-                )
-                .await?;
-            ranked = rank_skill_candidates(name, &account_result);
+        let ranked = rank_skill_candidates(name, &result);
+        if !ranked.iter().any(|candidate| candidate.score <= 1) {
+            if let Some(error) = self
+                .held_elsewhere_error(workspace_id, project_id, name)
+                .await
+            {
+                return Err(error);
+            }
         }
         if ranked.is_empty() {
             if let Some(workspace_id) = workspace_id {
+                // No project_id is sent: the API's matcher then answers only
+                // skills of no project, never another project's. This fallback
+                // keeps to the rule above only while that holds (ticket 757fd65a).
                 let matched = self
                     .client
                     .match_skills(workspace_id, name, Some(5))
@@ -480,39 +612,22 @@ impl SkillTool {
                 ))
             })?;
 
+        // The project's skills and those of no project: a second skill of that
+        // name of no project makes it ambiguous, another project's never does
+        // (ticket 757fd65a).
         let workspace_id = self.resolve_workspace_id(&input.workspace_id).await;
-        let project_id = self.resolve_target_project_id(input).await?;
+        let project_id = self.resolve_lookup_project_id(input).await?;
         let listed = self
-            .client
-            .list_skills(
-                workspace_id,
-                project_id,
-                None,
-                None,
-                None,
-                Some(name.to_string()),
-                None,
-                Some(25),
-            )
+            .skills_named_here(workspace_id, project_id, name)
             .await?;
-        let mut candidates = skill_lookup_candidates(&listed);
-        if project_id.is_some() && input.target_project.is_none() {
-            // The project's skills are not the only ones the name can mean: a
-            // second skill of that name at account level makes it ambiguous.
-            let account = self
-                .client
-                .list_skills(
-                    workspace_id,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(name.to_string()),
-                    None,
-                    Some(25),
-                )
-                .await?;
-            candidates.extend(skill_lookup_candidates(&account));
+        let candidates = skill_lookup_candidates(&listed);
+        if lookup::exact_matches(name, &candidates).is_empty() {
+            if let Some(error) = self
+                .held_elsewhere_error(workspace_id, project_id, name)
+                .await
+            {
+                return Err(error);
+            }
         }
 
         let retry =
@@ -853,22 +968,15 @@ impl SkillTool {
         } else {
             Self::parse_explicit_uuid(&input.workspace_id)
         };
-        // The API stores a skill under a name already in use in that
+        // The API stored a skill under a name already in use in that
         // workspace by replacing it in place: same id, still version 1, the
-        // old instructions gone, while the reply said "created" (#360).
+        // old instructions gone, while the reply said "created" (#360). The
+        // name is checked where it would be looked up: this project and the
+        // skills of no project (ticket 757fd65a).
+        let lookup_project_id = self.resolve_lookup_project_id(input).await?;
         if let Some(workspace) = workspace_id {
             let listed = self
-                .client
-                .list_skills(
-                    Some(workspace),
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(name.trim().to_string()),
-                    None,
-                    Some(25),
-                )
+                .skills_named_here(Some(workspace), lookup_project_id, name.trim())
                 .await?;
             if let Some((id, version)) = existing_skill_named(name, &listed) {
                 let version = version
@@ -878,9 +986,24 @@ impl SkillTool {
                     "Skill '{name}' already exists (id {id}{version}). Use skill(action=\"update\", name=\"{name}\", ...) to change it, or create it under another name."
                 )));
             }
+            // Another project's skill of that name is refused too, for now. The
+            // API before the per-project skill names (contextstream ticket
+            // 4b248ce2) stores a create as an upsert on (workspace, name,
+            // creator) that rewrites the caller's skill of that name in another
+            // project in place, moving it here. This refusal can be lifted once
+            // that API, which answers 409 instead, is live everywhere.
+            if let Some(elsewhere) = self
+                .named_elsewhere(Some(workspace), lookup_project_id, name)
+                .await
+            {
+                return Err(Error::Validation(format!(
+                    "Skill '{}' was not created: another project of this workspace has a skill of that name, and creating it here could replace that one.\n{elsewhere}\nUpdate that skill by its id, or create this one under another name.",
+                    name.trim()
+                )));
+            }
         }
 
-        let result = self
+        let created = self
             .client
             .create_skill(CreateSkillParams {
                 name: name.clone(),
@@ -901,7 +1024,26 @@ impl SkillTool {
                 workspace_id,
                 project_id,
             })
-            .await?;
+            .await;
+        let result = match created {
+            Ok(result) => result,
+            // Another of the caller's skills holds the name (in another project,
+            // or with another visibility): the API refuses and leaves it as it was.
+            Err(error) => match conflict_reason(&error) {
+                Some(reason) => {
+                    let mut text = format!("Skill '{}' was not created: {reason}", name.trim());
+                    if let Some(elsewhere) = self
+                        .named_elsewhere(workspace_id, lookup_project_id, name)
+                        .await
+                    {
+                        text.push('\n');
+                        text.push_str(&elsewhere);
+                    }
+                    return Err(Error::Validation(text));
+                }
+                None => return Err(error),
+            },
+        };
 
         let id = result.get("id").and_then(|v| v.as_str()).unwrap_or("?");
 
@@ -947,7 +1089,13 @@ impl SkillTool {
                     change_summary: input.change_summary.clone(),
                 },
             )
-            .await?;
+            .await
+            .map_err(|error| match conflict_reason(&error) {
+                Some(reason) => {
+                    Error::Validation(format!("Skill {skill_id} was not updated: {reason}"))
+                }
+                None => error,
+            })?;
 
         let version = result.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
 
@@ -1359,6 +1507,76 @@ fn existing_skill_named(name: &str, listed: &Value) -> Option<(String, Option<i6
     })
 }
 
+/// Whether a listed skill is one a name may mean in `project_id`: a skill of
+/// that project or of no project (ticket 757fd65a). An item without a
+/// `project_id` field, from an API that does not send it, is kept.
+fn skill_in_project(item: &Value, project_id: Option<Uuid>) -> bool {
+    match item.get("project_id") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(project)) if project.trim().is_empty() => true,
+        Some(Value::String(project)) => {
+            project_id.is_some_and(|wanted| Uuid::parse_str(project.trim()) == Ok(wanted))
+        }
+        Some(_) => false,
+    }
+}
+
+/// `listed` with only the skills a name may mean in `project_id`.
+fn keep_skills_in_project(listed: Value, project_id: Option<Uuid>) -> Value {
+    let items: Vec<Value> = skill_items(&listed)
+        .into_iter()
+        .filter(|item| skill_in_project(item, project_id))
+        .collect();
+    let mut kept = match listed {
+        Value::Object(object) => Value::Object(object),
+        _ => serde_json::json!({}),
+    };
+    if let Some(object) = kept.as_object_mut() {
+        object.insert("items".to_string(), Value::Array(items));
+    }
+    kept
+}
+
+/// Whether a listed skill's name or title is `name`, letter case and spacing aside.
+fn skill_named_exactly(item: &Value, name: &str) -> bool {
+    let key = |text: &str| {
+        text.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let wanted = key(name);
+    !wanted.is_empty()
+        && ["name", "title"].iter().any(|field| {
+            item.get(*field)
+                .and_then(Value::as_str)
+                .is_some_and(|value| key(value) == wanted)
+        })
+}
+
+/// The API's reason for a 409 on a skill write: another of the caller's skills
+/// holds the name (ticket 757fd65a). `None` for any other error.
+fn conflict_reason(error: &Error) -> Option<String> {
+    let Error::Http {
+        status: 409,
+        message,
+        ..
+    } = error
+    else {
+        return None;
+    };
+    let message = message.trim();
+    let reason = message
+        .get(..9)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("conflict:"))
+        .map_or(message, |_| message[9..].trim_start());
+    Some(if reason.is_empty() {
+        "another skill holds that name.".to_string()
+    } else {
+        reason.to_string()
+    })
+}
+
 /// Adds the skill's instructions to a run's text and returns them; `None`
 /// when the skill has none (#359).
 fn append_skill_instructions(text: &mut String, skill: &Value) -> Option<String> {
@@ -1626,7 +1844,11 @@ impl ToolHandler for SkillTool {
                 true,
             )
             .string("skill_id", "Skill ID (UUID)", false)
-            .string("name", "Skill name (slug, e.g. 'deploy-checker')", false)
+            .string(
+                "name",
+                "Skill name (slug, e.g. 'deploy-checker'). Means a skill of the current project or of no project; another project's skill takes skill_id.",
+                false,
+            )
             .string("title", "Skill display title", false)
             .string("description", "Skill description", false)
             .string(
@@ -3018,3 +3240,7 @@ mod import_forwarding_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "skill_scope_tests.rs"]
+mod skill_scope_tests;

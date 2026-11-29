@@ -1084,130 +1084,261 @@ async fn review3_capped_force_cannot_publish_an_authoritative_snapshot() {
         .all(|upload| upload["authoritative_snapshot"].is_null()));
 }
 
-fn damage_review_journal(f: &ReviewFixture) -> (std::path::PathBuf, Vec<u8>) {
+fn review4_state_paths(
+    f: &ReviewFixture,
+) -> (HashManifestScope, std::path::PathBuf, std::path::PathBuf) {
     let scope = bound_manifest_scope(&f.root, f.project, f.workspace);
-    crate::client::automatic_ingest::begin_post(&scope, ["lib.rs".to_owned()].iter()).unwrap();
     let journal = ContextStreamClient::hash_manifest_path(&scope)
         .unwrap()
         .with_extension("ingest-state.json");
-    let clean = std::fs::read(&journal).unwrap();
-    for path in [&journal, &journal.with_extension("backup.json")] {
-        std::fs::write(path, b"{").unwrap();
-    }
-    (journal, clean)
+    let receipt = ContextStreamClient::pending_scan_receipt_path(
+        f.root.to_str().unwrap(),
+        f.project,
+        f.workspace,
+    )
+    .unwrap();
+    (scope, journal, receipt)
 }
 
-async fn review3_repaired_absence(recreate: bool, queued: bool) {
+fn damage_review4_copies(path: &Path, contents: &[u8]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    for copy in [path.to_owned(), path.with_extension("backup.json")] {
+        std::fs::write(copy, contents).unwrap();
+    }
+}
+
+fn assert_review4_content_only(server: &FakeServer) {
+    assert!(server.uploads().iter().all(|upload| {
+        upload["authoritative_snapshot"].is_null()
+            && upload["deleted_paths"].is_null()
+            && upload["reroot"].is_null()
+    }));
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn review4_damaged_journal_reuploads_same_bytes_without_old_tombstones() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
     let f = ReviewFixture::new();
-    let source = f.root.join("lib.rs");
-    let original = std::fs::read_to_string(&source).unwrap();
-    std::fs::remove_file(&source).unwrap();
-    std::fs::write(f.root.join("kept.rs"), "fn kept() {}").unwrap();
-    let (journal, clean) = damage_review_journal(&f);
+    let (scope, journal, _) = review4_state_paths(&f);
+    let contents = std::fs::read_to_string(f.root.join("lib.rs")).unwrap();
+    let mut old = ContextStreamClient::read_hash_manifest(&scope);
+    old.insert(
+        "previously_removed.rs".into(),
+        "hash from before deletion".into(),
+    );
+    ContextStreamClient::write_hash_manifest(&scope, &old);
+    damage_review4_copies(&journal, b"{");
+    let server = f.server(FakeIndex::default()).await;
+    for _ in 0..2 {
+        let outcome = server
+            .client
+            .ingest_files_from_hook(
+                f.project,
+                f.workspace,
+                vec![f.file("lib.rs")],
+                vec!["previously_removed.rs".into()],
+                true,
+                Some("watch"),
+                f.root.to_str(),
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.submitted_paths, 1);
+        assert_eq!(outcome.deferred_paths, ["previously_removed.rs"]);
+    }
+    assert_eq!(
+        server.index.lock().unwrap().files.get("lib.rs"),
+        Some(&contents)
+    );
+    assert_review4_content_only(&server);
+
+    let mut params = f.params(None);
+    params.force = Some(true);
+    params.reroot = Some(true);
+    assert_eq!(
+        server.client.ingest_local(params).await.unwrap()["scan_complete"],
+        true
+    );
+    let count = server.uploads().len();
+    assert_eq!(count, 3);
+    assert_review4_content_only(&server);
+    server
+        .hook(
+            &f.root,
+            f.project,
+            f.workspace,
+            vec![f.file("lib.rs")],
+            vec!["previously_removed.rs".into()],
+        )
+        .await;
+    assert_eq!(server.uploads().len(), count);
+    assert!(!ContextStreamClient::read_hash_manifest(&scope).contains_key("previously_removed.rs"));
+
+    let archived: Vec<_> = std::fs::read_dir(journal.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".damaged-"))
+        .collect();
+    assert_eq!(archived.len(), 2);
+    assert!(archived
+        .iter()
+        .all(|entry| std::fs::read(entry.path()).unwrap() == b"{"));
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn review4_damaged_receipt_rebuild_waits_for_the_full_upload_ack() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let f = ReviewFixture::new();
+    let (_, _, receipt) = review4_state_paths(&f);
+    damage_review4_copies(&receipt, b"{");
+    let job_id = Uuid::new_v4();
     let server = f
         .server(FakeIndex {
-            files: BTreeMap::from([("lib.rs".into(), original.clone())]),
-            snapshot_job: queued.then(Uuid::new_v4),
+            next_job: Some(job_id),
+            ..FakeIndex::default()
+        })
+        .await;
+    let client = server.client.clone();
+    let params = f.params(Some("keep_warm_daemon"));
+    let (at_wait, reached) = tokio::sync::oneshot::channel();
+    let mut at_wait = Some(at_wait);
+    let scan = tokio::spawn(async move {
+        client
+            .ingest_local_with_progress(params, |event| {
+                if matches!(event, IngestProgressEvent::WaitingForServer { .. }) {
+                    if let Some(sender) = at_wait.take() {
+                        let _ = sender.send(());
+                    }
+                }
+            })
+            .await
+    });
+    if tokio::time::timeout(Duration::from_secs(10), reached)
+        .await
+        .unwrap()
+        .is_err()
+    {
+        panic!(
+            "full upload never reached the acknowledgement stage: {:?}",
+            scan.await.unwrap()
+        );
+    }
+    scan.abort();
+    let _ = scan.await;
+    let filter = || {
+        ContextStreamClient::checkout_ingest_filter(
+            f.root.to_str().unwrap(),
+            f.project,
+            f.workspace,
+        )
+        .unwrap()
+    };
+    let payload = f.file("lib.rs");
+    assert!(!filter().file_is_acknowledged(&payload));
+    assert!(ContextStreamClient::read_pending_scan_receipt(&receipt)
+        .unwrap()
+        .unwrap()
+        .job_ids
+        .contains(&job_id));
+
+    server.index.lock().unwrap().job_completed = true;
+    let result = server
+        .client
+        .ingest_local(f.params(Some("keep_warm_daemon")))
+        .await
+        .unwrap();
+    assert_eq!(result["scan_complete"], true);
+    assert!(filter().file_is_acknowledged(&payload));
+    assert_eq!(server.uploads().len(), 1);
+    assert_review4_content_only(&server);
+    assert_eq!(
+        std::fs::read_dir(receipt.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".damaged-"))
+            .count(),
+        2
+    );
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn review4_empty_checkout_recovers_without_sending_a_mutation() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let f = ReviewFixture::new();
+    let (scope, journal, _) = review4_state_paths(&f);
+    std::fs::remove_file(f.root.join("lib.rs")).unwrap();
+    damage_review4_copies(&journal, b"{");
+    let server = f.server(FakeIndex::default()).await;
+    let result = server.client.ingest_local(f.params(None)).await.unwrap();
+    assert_eq!(result["scan_complete"], true);
+    assert!(server.uploads().is_empty());
+    assert!(ContextStreamClient::read_hash_manifest(&scope).is_empty());
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn review4_unused_limit_allows_a_single_pass_snapshot() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let f = ReviewFixture::new();
+    let server = f
+        .server(FakeIndex {
+            files: BTreeMap::from([("remote_only.rs".into(), "fn stale() {}".into())]),
             ..FakeIndex::default()
         })
         .await;
     let mut params = f.params(None);
     params.force = Some(true);
-    match server.client.ingest_local(params.clone()).await {
-        Ok(_) if queued => {
-            server.index.lock().unwrap().job_completed = true;
-            server.client.ingest_local(params.clone()).await.unwrap();
-        }
-        Ok(_) => {}
-        Err(error) => {
-            // A checkout can safely resume after its matching journal is restored.
-            assert!(error.to_string().contains("restore"), "{error}");
-            assert!(server.uploads().is_empty());
-            assert_eq!(std::fs::read(&journal).unwrap(), b"{");
-            assert_eq!(
-                std::fs::read(journal.with_extension("backup.json")).unwrap(),
-                b"{"
-            );
-            std::fs::write(&journal, clean).unwrap();
-            server.client.ingest_local(params).await.unwrap();
-        }
-    }
-    assert!(!server.index.lock().unwrap().files.contains_key("lib.rs"));
-    let count = server.uploads().len();
-    if recreate {
-        std::fs::write(&source, &original).unwrap();
-        server
-            .hook(
-                &f.root,
-                f.project,
-                f.workspace,
-                vec![f.file("lib.rs")],
-                vec![],
-            )
-            .await;
-        assert_eq!(
-            server.index.lock().unwrap().files.get("lib.rs"),
-            Some(&original)
-        );
-        assert_eq!(server.uploads().len(), count + 1);
-    } else {
-        server
-            .hook(
-                &f.root,
-                f.project,
-                f.workspace,
-                vec![],
-                vec!["lib.rs".into()],
-            )
-            .await;
-        assert_eq!(server.uploads().len(), count);
-    }
+    params.max_files = Some(20_000);
+    let result = server.client.ingest_local(params).await.unwrap();
+    assert_eq!(result["authoritative_snapshot"]["sent"], true, "{result}");
+    assert!(!server
+        .index
+        .lock()
+        .unwrap()
+        .files
+        .contains_key("remote_only.rs"));
 }
 
-#[allow(clippy::await_holding_lock)]
-#[tokio::test]
-async fn review3_same_bytes_recreation_after_sync_snapshot() {
-    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
-    review3_repaired_absence(true, false).await;
-}
-
-#[allow(clippy::await_holding_lock)]
-#[tokio::test]
-async fn review3_same_bytes_recreation_after_queued_snapshot() {
-    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
-    review3_repaired_absence(true, true).await;
-}
-
-#[allow(clippy::await_holding_lock)]
-#[tokio::test]
-async fn review3_pruned_path_is_not_sent_as_a_second_tombstone() {
-    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
-    review3_repaired_absence(false, false).await;
-    review3_repaired_absence(false, true).await;
-}
-
-#[allow(clippy::await_holding_lock)]
-#[tokio::test]
-async fn review3_damaged_state_in_an_empty_checkout_gives_a_recovery_action() {
+#[test]
+fn review4_journal_parse_diagnostic_omits_its_value() {
     let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
     let f = ReviewFixture::new();
-    let (journal, _) = damage_review_journal(&f);
-    std::fs::remove_file(f.root.join("lib.rs")).unwrap();
-    let server = f.server(FakeIndex::default()).await;
-    let mut params = f.params(None);
-    params.force = Some(true);
-    let error = server
-        .client
-        .ingest_local(params)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("restore") && error.contains("support"),
-        "{error}"
+    let (_, journal, _) = review4_state_paths(&f);
+    let private = "/home/fixture-owner/private-checkout";
+    damage_review4_copies(
+        &journal,
+        &serde_json::to_vec(&json!({"divergence":private,"deletions":{},"uncertain":[]})).unwrap(),
     );
-    assert!(server.uploads().is_empty());
-    assert_eq!(std::fs::read(journal).unwrap(), b"{");
+    let diagnostic = ContextStreamClient::checkout_ingest_filter(
+        f.root.to_str().unwrap(),
+        f.project,
+        f.workspace,
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(!diagnostic.contains(private));
+    assert!(diagnostic.contains("invalid JSON"));
+}
+
+#[test]
+fn review4_receipt_parse_diagnostic_omits_its_value() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let f = ReviewFixture::new();
+    let (_, _, receipt) = review4_state_paths(&f);
+    let private = "/home/fixture-owner/private-checkout";
+    damage_review4_copies(
+        &receipt,
+        &serde_json::to_vec(&json!({"version":private})).unwrap(),
+    );
+    let diagnostic = ContextStreamClient::read_pending_scan_receipt(&receipt).unwrap_err();
+    assert!(!diagnostic.contains(private));
+    assert!(diagnostic.contains("invalid JSON"));
 }
 
 fn pause_review3_journal(

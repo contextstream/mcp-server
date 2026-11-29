@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.118
+
+- A skill list in a project now shows only that project's skills and skills with no project, in the merged account-level list and in a cached result too. Before, other projects' skills could appear in it as if they were account-level. When this narrowing leaves skills out, the list does not give a total.
+
 ## 1.0.117
 
 - A skill name now means a skill of the current project or one with no project, never another project's. Updating, running, reading, sharing, deleting, superseding or exporting a skill by name stays in the session's project, and creating a skill is refused when you can see a skill of that name in another project, instead of moving that skill.

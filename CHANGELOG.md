@@ -3,6 +3,7 @@
 ## 1.0.120
 
 - A running `contextstream-mcp watch` now stops within about 5 to 10 seconds once its `~/.contextstream` folder is gone or was re-created, or once its own binary has stayed missing from its path. Before, the watcher's ledger and heartbeat writes re-created the folder, so a watcher whose home was deleted kept running. `CONTEXTSTREAM_WATCH_ENABLED=false` (also `0`, `off` or `no`) now turns the watcher off, alongside `CONTEXTSTREAM_WATCH=0`.
+- Rust dependency updates: notify 9.0.0 (the file watcher), hyper 1.13.0, clap 4.6.10, toml_edit 0.25.21, anyhow 1.0.105, sha2 0.11.2, ignore 0.4.35, walkdir 2.5.1, regex 1.13.2 and globset 0.4.22.
 
 ## 1.0.119
 

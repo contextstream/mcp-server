@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.122
+
+- Automatic uploads from `watch`, the keep-warm daemon, the dirty-file drain and the PostToolUse hook no longer resend content the server already has, and no longer repeat deletions. This builds on 1.0.121's shared record of content hashes.
+- Automatic retries back off per path, from 15 seconds up to 5 minutes. Real edits are never delayed by the backoff.
+- A deletion is declared once, and retry deadlines are shared across processes under the checkout lock. File edits are sent separately from deletions, so a refused deletion never holds back an edit.
+- An upload whose answer was lost is kept in a journal and is not counted as sent until it settles. Accepted job ids are saved before the next request, and paths and deletions are checked again under the project lease before they are sent.
+- A full snapshot is sent only after one complete pass over the checkout. Unreadable local state is archived whole and ingest carries on with what it has, instead of rebuilding it.
+
 ## 1.0.121
 
 - Automatic index uploads from `watch`, the keep-warm daemon and the dirty-file drain no longer re-send files whose content has not changed: the three share one checkout-scoped record of content hashes and accepted uploads, so a touched but unchanged file, or a file one of them already sent, is not uploaded again.

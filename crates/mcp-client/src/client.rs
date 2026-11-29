@@ -25366,6 +25366,10 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    mod automatic_ingest {
+        include!("automatic_ingest_tests.rs");
+    }
+
     #[tokio::test]
     async fn an_api_url_that_does_not_parse_is_an_error_not_a_panic() {
         // #369: CONTEXTSTREAM_API_URL=not-a-url aborted the process.

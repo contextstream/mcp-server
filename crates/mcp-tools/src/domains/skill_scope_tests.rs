@@ -263,7 +263,9 @@ fn name_searches(recorded: &Arc<Mutex<Vec<Request>>>) -> Vec<String> {
 
 fn by_name(action: &str) -> Value {
     match action {
-        "update" => json!({"action": "update", "name": "deploy-notes", "instruction_body": "Read the deploy notes before every deploy, then post a summary."}),
+        "update" => {
+            json!({"action": "update", "name": "deploy-notes", "instruction_body": "Read the deploy notes before every deploy, then post a summary."})
+        }
         other => json!({"action": other, "name": "deploy-notes"}),
     }
 }
@@ -317,8 +319,7 @@ async fn a_name_both_projects_hold_means_this_projects_skill() {
             );
             let searches = name_searches(&recorded);
             assert!(
-                !searches.is_empty()
-                    && query_param(&searches[0], "project_id") == Some(HERE),
+                !searches.is_empty() && query_param(&searches[0], "project_id") == Some(HERE),
                 "{api:?} {action}: the name search must carry the session project: {searches:?}"
             );
         }
@@ -348,8 +349,11 @@ async fn a_skill_of_no_project_is_still_found_by_name_from_a_project() {
 
 #[tokio::test]
 async fn with_no_project_a_name_means_a_skill_of_no_project() {
-    let (base_url, recorded) =
-        spawn_api(Api::Old, vec![skill(OTHER_SKILL, "deploy-notes", Some(OTHER))]).await;
+    let (base_url, recorded) = spawn_api(
+        Api::Old,
+        vec![skill(OTHER_SKILL, "deploy-notes", Some(OTHER))],
+    )
+    .await;
     let tool = tool_in(base_url, None).await;
     let text = outcome(tool.execute(by_name("update")).await);
     assert!(writes(&recorded).is_empty(), "{text}");
@@ -396,7 +400,9 @@ async fn the_apis_409_on_create_is_said_in_plain_words() {
     let tool = tool_in(base_url, Some(HERE)).await;
     let text = outcome(tool.execute(create_input()).await);
     assert!(
-        text.contains("Skill 'deploy-notes' was not created: another of your skills is named 'deploy-notes'"),
+        text.contains(
+            "Skill 'deploy-notes' was not created: another of your skills is named 'deploy-notes'"
+        ),
         "{text}"
     );
     assert!(!text.contains("HTTP error"), "{text}");
@@ -422,7 +428,9 @@ async fn create_still_refuses_a_name_this_project_already_has() {
         let text = outcome(tool.execute(create_input()).await);
         assert!(writes(&recorded).is_empty(), "{api:?}: {text}");
         assert!(
-            text.contains(&format!("Skill 'deploy-notes' already exists (id {HERE_SKILL}")),
+            text.contains(&format!(
+                "Skill 'deploy-notes' already exists (id {HERE_SKILL}"
+            )),
             "{api:?}: {text}"
         );
     }
@@ -455,6 +463,7 @@ fn an_import_names_each_section_it_did_not_store_and_why() {
     );
 
     // An API without `conflicts` answers as before.
-    let old = import_result_text(&json!({"imported": 1, "skipped": 0, "rejected": 0, "skills": []}));
+    let old =
+        import_result_text(&json!({"imported": 1, "skipped": 0, "rejected": 0, "skills": []}));
     assert_eq!(old, "Import complete: 1 imported, 0 skipped as duplicates.");
 }

@@ -582,7 +582,7 @@ async fn get_share_and_export_by_name_keep_to_the_project() {
 /// is written, and both are named.
 #[tokio::test]
 async fn two_skills_of_one_name_in_this_project_are_not_guessed_between() {
-    let twin = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+    let twin = "ffffffff-ffff-4fff-bfff-ffffffffffff";
     for api in [Api::Old, Api::Scoped] {
         for action in ["update", "delete"] {
             let (base_url, recorded) = spawn_api(

@@ -8953,12 +8953,10 @@ impl ContextStreamClient {
             // A zero-batch scan has no atomic ingest POST to validate current
             // ownership or prove that the backend generation still exists.
             // The primary attestation response proves exact project/workspace
-            // scope and a stable current server generation in one RTT. Refresh
-            // local readiness only when that proof matches the
-            // previously proven local baseline. Otherwise invalidate the
-            // local manifest and repair the current checkout in this same
-            // invocation. Proven terminal targeted commits refresh the stored
-            // attestation, avoiding a full repair after ordinary edits.
+            // scope and a stable current server generation in one RTT.
+            // Explicit refreshes require a match with the prior proof to keep
+            // the local manifest. Proven terminal targeted commits refresh
+            // that proof, avoiding a full repair after ordinary edits.
             let probe = !automatic_delta || ingest_state.should_probe();
             let status = if automatic_delta {
                 if probe {
@@ -9103,6 +9101,11 @@ impl ContextStreamClient {
                         &desired_manifest,
                     );
                     Self::apply_scan_cursor_update(&scan.cursor_update);
+                    if scan_complete {
+                        // Startup uses local coverage to decide when to repair.
+                        // Keep it fresh while the saved generation proof remains separate.
+                        Self::write_index_status(&params.path, project_id);
+                    }
                 }
                 on_progress(IngestProgressEvent::Complete {
                     files_uploaded: 0,

@@ -23,6 +23,9 @@ use std::time::Duration;
 use tokio::sync::RwLock;
 use tracing::{debug, warn};
 
+#[path = "automatic_ingest.rs"]
+mod automatic_ingest;
+
 #[derive(Debug)]
 struct LocalFileScan {
     files: Vec<serde_json::Value>,
@@ -8211,7 +8214,7 @@ impl ContextStreamClient {
         let reroot = params.reroot.unwrap_or(false);
         let mut force = params.force.unwrap_or(false);
         let automatic_delta =
-            background && !force && !reroot && Self::is_background_ingest_origin(origin.as_deref());
+            background && !force && !reroot && origin.as_deref() != Some("hosted_refresh");
         match self
             .reconcile_pending_scan_receipt(
                 &params.path,
@@ -8277,7 +8280,8 @@ impl ContextStreamClient {
             }
         }
         let manifest_base_data = Arc::new(Self::read_hash_manifest_data(&manifest_scope));
-        let mut primary_attestation_task = if !force
+        let mut primary_attestation_task = if !automatic_delta
+            && !force
             && !reroot
             && !manifest_base_data.hashes.is_empty()
             && Self::local_server_index_attestation(&params.path).is_some()
@@ -8400,6 +8404,14 @@ impl ContextStreamClient {
         }
         deleted_paths.sort();
         deleted_paths.dedup();
+        let deletions_deferred = automatic_delta
+            && automatic_ingest::claim_deletions(
+                &manifest_scope.scope_id,
+                &mut deleted_paths,
+                scan_fingerprints.keys(),
+            );
+        let scan_complete = scan.complete && !deletions_deferred;
+        let sensitive_cleanup_pending = sensitive_cleanup_pending && !deletions_deferred;
         for deleted_path in &deleted_paths {
             new_hashes.remove(deleted_path);
             new_fingerprints.remove(deleted_path);
@@ -8563,29 +8575,38 @@ impl ContextStreamClient {
             // local manifest and repair the current checkout in this same
             // invocation. Proven terminal targeted commits refresh the stored
             // attestation, avoiding a full repair after ordinary edits.
-            let status_result = match primary_attestation_task.take() {
-                Some(task) => task.await.map_err(|error| {
-                    Error::Validation(format!("Primary attestation task failed: {error}"))
-                })?,
-                None => {
-                    self.scoped_primary_index_attestation_status(project_id, expected_workspace_id)
+            let probe = !automatic_delta
+                || automatic_ingest::should_probe(&manifest_scope.scope_id, &new_hashes);
+            let status = if probe {
+                let result = match primary_attestation_task.take() {
+                    Some(task) => task.await.map_err(|error| {
+                        Error::Validation(format!("Primary attestation task failed: {error}"))
+                    })?,
+                    None => {
+                        self.scoped_primary_index_attestation_status(
+                            project_id,
+                            expected_workspace_id,
+                        )
                         .await
-                }
-            };
-            let status = match status_result {
-                Ok(status) => status,
-                Err(error) => {
-                    if !automatic_delta {
-                        Self::clear_index_status(&params.path);
-                        let _ = Self::invalidate_hash_manifest_data_three_way(
-                            &manifest_scope,
-                            &manifest_base_data,
-                        );
                     }
-                    return Err(error);
+                };
+                match result {
+                    Ok(status) => Some(status),
+                    Err(error) => {
+                        if !automatic_delta {
+                            Self::clear_index_status(&params.path);
+                            let _ = Self::invalidate_hash_manifest_data_three_way(
+                                &manifest_scope,
+                                &manifest_base_data,
+                            );
+                        }
+                        return Err(error);
+                    }
                 }
+            } else {
+                None
             };
-            let remote_attestation = Self::committed_index_attestation(&status);
+            let remote_attestation = status.as_ref().and_then(Self::committed_index_attestation);
             let local_attestation = Self::local_server_index_attestation(&params.path);
             let cached_fingerprints_stable = Self::cached_scan_fingerprints_still_match(
                 &local_root_abs,
@@ -8597,7 +8618,10 @@ impl ContextStreamClient {
                 .filter(|remote| local_attestation.as_deref() == Some(*remote))
                 .filter(|_| cached_fingerprints_stable)
             {
-                if scan.complete {
+                if automatic_delta {
+                    automatic_ingest::record_probe(&manifest_scope.scope_id, &new_hashes, true);
+                }
+                if scan_complete {
                     Self::write_verified_index_status(&params.path, project_id, attestation);
                 }
                 let desired_manifest = HashManifestData {
@@ -8610,7 +8634,7 @@ impl ContextStreamClient {
                     &desired_manifest,
                 );
                 Self::apply_scan_cursor_update(&scan.cursor_update);
-                if scan.complete {
+                if scan_complete {
                     Self::mark_sensitive_cleanup_completed(project_id);
                 }
                 on_progress(IngestProgressEvent::Complete {
@@ -8631,7 +8655,7 @@ impl ContextStreamClient {
                     "files_hashed": content_files_read,
                     "content_bytes_read": content_bytes_read,
                     "metadata_reused_files": reused_files,
-                    "scan_complete": scan.complete,
+                    "scan_complete": scan_complete,
                     "committed": true,
                     "pending_jobs": 0,
                     "server_generation_verified": true,
@@ -8644,6 +8668,9 @@ impl ContextStreamClient {
             // Neither changes the last committed bytes for this checkout.
             // Explicit refreshes can still repair a purged server index.
             if automatic_delta {
+                if probe {
+                    automatic_ingest::record_probe(&manifest_scope.scope_id, &new_hashes, false);
+                }
                 if cached_fingerprints_stable {
                     let desired_manifest = HashManifestData {
                         hashes: new_hashes,
@@ -8655,7 +8682,7 @@ impl ContextStreamClient {
                         &desired_manifest,
                     );
                     Self::apply_scan_cursor_update(&scan.cursor_update);
-                    if scan.complete {
+                    if probe && scan_complete {
                         Self::write_unverified_index_status(&params.path, project_id);
                     }
                 }
@@ -8677,7 +8704,7 @@ impl ContextStreamClient {
                     "files_hashed": content_files_read,
                     "content_bytes_read": content_bytes_read,
                     "metadata_reused_files": reused_files,
-                    "scan_complete": scan.complete && cached_fingerprints_stable,
+                    "scan_complete": scan_complete && cached_fingerprints_stable,
                     "committed": true,
                     "pending_jobs": 0,
                     "server_generation_verified": false,
@@ -8776,7 +8803,7 @@ impl ContextStreamClient {
 
         // Every mutation batch below carries `expected_scope`; the server
         // validates it atomically on the primary database with the write.
-        let effective_scan_complete = scan.complete && deferred_due_to_payload == 0;
+        let effective_scan_complete = scan_complete && deferred_due_to_payload == 0;
 
         let mut total_uploaded = 0i64;
         let mut files_failed = 0i64;
@@ -9192,7 +9219,7 @@ impl ContextStreamClient {
                 &desired_manifest,
             );
             Self::apply_scan_cursor_update(&scan.cursor_update);
-            if scan.complete {
+            if effective_scan_complete {
                 Self::mark_sensitive_cleanup_completed(project_id);
             }
         }
@@ -9745,6 +9772,7 @@ impl ContextStreamClient {
         if files.is_empty() && deleted_paths.is_empty() && !reroot {
             return Ok(HookIngestOutcome {
                 submitted: false,
+                deletions_deferred: false,
                 committed: true,
                 files_indexed: 0,
                 job_ids: Vec::new(),
@@ -9775,6 +9803,7 @@ impl ContextStreamClient {
 
         // Filter under the same lease as the send. A keep-warm scan can commit
         // between the hook reading the file and this call acquiring the lease.
+        let mut deletions_deferred = false;
         let shared_manifest = if let Some(scope) = manifest_scope.as_ref().filter(|_| !reroot) {
             let root = local_root.expect("manifest scope requires a local root");
             if let PendingScanReceiptReconcile::Pending { .. } = self
@@ -9791,13 +9820,23 @@ impl ContextStreamClient {
                 )));
             }
             let manifest = Self::read_hash_manifest_data(scope);
-            files = Self::partition_exact_files(&manifest.hashes, files).files;
+            let partition = Self::partition_exact_files(&manifest.hashes, files);
             deleted_paths.retain(|path| manifest.hashes.contains_key(path));
             deleted_paths.sort_unstable();
             deleted_paths.dedup();
+            deletions_deferred = automatic_ingest::claim_deletions(
+                &scope.scope_id,
+                &mut deleted_paths,
+                partition
+                    .unchanged_paths
+                    .iter()
+                    .chain(partition.content_hashes.keys()),
+            );
+            files = partition.files;
             if files.is_empty() && deleted_paths.is_empty() {
                 return Ok(HookIngestOutcome {
                     submitted: false,
+                    deletions_deferred,
                     committed: true,
                     files_indexed: 0,
                     job_ids: Vec::new(),
@@ -9942,6 +9981,7 @@ impl ContextStreamClient {
         }
         Ok(HookIngestOutcome {
             submitted: true,
+            deletions_deferred,
             committed,
             files_indexed,
             job_ids,
@@ -10170,8 +10210,10 @@ impl ContextStreamClient {
                 ));
             }
         }
-        let paced = background && Self::is_background_ingest_origin(origin);
-        if paced {
+        let automatic = background && Self::is_background_ingest_origin(origin);
+        // Scoped writers already coalesce acknowledged files and pace failed
+        // deletions by path. Keep the conservative rate for unscoped callers.
+        if automatic && checkout.is_none() {
             ProjectIngestLease::pace_automatic_upload(project_id).await;
         }
         let result = self
@@ -10188,10 +10230,10 @@ impl ContextStreamClient {
                     timeout: Some(Duration::from_secs(60)),
                     // An ambiguous timeout can already have enqueued a job.
                     // Leave retries to the slower checkout-level pass.
-                    retries: paced.then_some(0),
+                    retries: automatic.then_some(0),
                     ..Default::default()
                 }),
-                !paced,
+                !automatic,
             )
             .await;
         match &result {
@@ -23426,6 +23468,8 @@ impl BatchUploadResult {
 pub struct HookIngestOutcome {
     /// Whether the client sent a request after filtering the checkout delta.
     pub submitted: bool,
+    /// Some unacknowledged deletions are still in their retry window.
+    pub deletions_deferred: bool,
     /// True when the server committed synchronously (HTTP 200, no async job):
     /// the files are searchable immediately and the dirty-ledger entry can be
     /// cleared. False when the server enqueued an async job (HTTP 202): the
@@ -30067,11 +30111,8 @@ mod tests {
             // and a moved generation do not invalidate machine-local content hashes.
             let mut status = primary_attestation_fixture(project_id, workspace_id, 99, 'b');
             status["project_index_state"] = serde_json::json!("partial");
-            let (client, server) = client_with_http_sequence(vec![
-                ("200 OK", status.to_string()),
-                ("200 OK", status.to_string()),
-            ])
-            .await;
+            let (client, server) =
+                client_with_http_sequence(vec![("200 OK", status.to_string())]).await;
             for _ in 0..2 {
                 let result = client
                     .ingest_local(IngestLocalParams {
@@ -30090,7 +30131,8 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(requests.iter().all(|request| request.starts_with("GET ")));
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].starts_with("GET "));
             assert_eq!(ContextStreamClient::read_hash_manifest(&scope).len(), 2);
             installation_homes.push(home);
         }

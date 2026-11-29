@@ -1734,15 +1734,22 @@ async fn flush_project_targeted(
         .await
     {
         Ok(outcome) => {
-            let retry_required = finalize_reserved_watch_submission(
-                &target.folder_path,
-                &reservation,
-                outcome.committed,
-                &outcome.job_ids,
-                true,
-            )
-            .unwrap_or(true);
-            let remaining = retry_required.then(retry);
+            let remaining = if outcome.deletions_deferred {
+                // The shared client receipt already tracks accepted jobs.
+                // Leave these dirty versions for another pass through the filter.
+                let _ = dirty_drain::cancel_pending_submission(&target.folder_path, &reservation);
+                Some(retry())
+            } else {
+                finalize_reserved_watch_submission(
+                    &target.folder_path,
+                    &reservation,
+                    outcome.committed,
+                    &outcome.job_ids,
+                    true,
+                )
+                .unwrap_or(true)
+                .then(retry)
+            };
             if outcome.submitted {
                 tracing::info!(
                     "watch: targeted ingest for {} ({} indexed, {} pending job(s))",

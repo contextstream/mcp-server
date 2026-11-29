@@ -1536,7 +1536,10 @@ async fn index_written_file(cwd: &str, absolute_path: &str) -> bool {
                 )
                 .await
             {
-                if outcome.committed {
+                if outcome.deletions_deferred {
+                    let _ =
+                        super::dirty_drain::cancel_pending_submission(&ledger_root, &reservation);
+                } else if outcome.committed {
                     if super::dirty_drain::complete_reserved_submission(
                         &ledger_root,
                         &reservation,

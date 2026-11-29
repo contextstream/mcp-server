@@ -1,4 +1,5 @@
 use super::*;
+use crate::client::automatic_ingest::{advance_test_clock, with_test_clock};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -162,8 +163,9 @@ impl Drop for FakeServer {
 }
 
 #[allow(clippy::await_holding_lock)]
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn automatic_ingest_touch_is_quiet_and_an_edit_sends_immediately() {
+    with_test_clock(async {
     let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
     let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
     let home = tempfile::tempdir().unwrap();
@@ -206,11 +208,13 @@ async fn automatic_ingest_touch_is_quiet_and_an_edit_sends_immediately() {
     server.hook(&root, project_id, workspace_id, vec![payload()], vec![]).await;
     assert_eq!(server.uploads()[1]["files"][0]["content"], "pub fn edited_again() {}\n");
     assert!(before.elapsed() < Duration::from_secs(3), "a real edit has no project-wide cooldown");
+    }).await;
 }
 
 #[allow(clippy::await_holding_lock)]
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn automatic_ingest_deletes_once_and_ignores_vanished_unindexed_paths() {
+    with_test_clock(async {
     let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
     let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
     let home = tempfile::tempdir().unwrap();
@@ -237,7 +241,7 @@ async fn automatic_ingest_deletes_once_and_ignores_vanished_unindexed_paths() {
             .hook(&root, project_id, workspace_id, vec![], vec!["lib.rs".into(), "temporary.rs".into()])
             .await;
         server.index.lock().unwrap().files.insert("lib.rs".into(), "fn restored() {}\n".into());
-        tokio::time::advance(Duration::from_secs(1)).await;
+        advance_test_clock(Duration::from_secs(1));
     }
     assert_eq!(server.uploads().len(), 1);
     assert_eq!(server.uploads()[0]["deleted_paths"], json!(["lib.rs"]));
@@ -252,11 +256,13 @@ async fn automatic_ingest_deletes_once_and_ignores_vanished_unindexed_paths() {
         .filter_map(|upload| upload.get("deleted_paths").cloned())
         .collect::<Vec<_>>();
     assert_eq!(deletions, [json!(["lib.rs"]), json!(["lib.rs"])]);
+    }).await;
 }
 
 #[allow(clippy::await_holding_lock)]
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn automatic_ingest_sends_policy_tombstones_once_across_scan_origins() {
+    with_test_clock(async {
     let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
     let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
     let home = tempfile::tempdir().unwrap();
@@ -269,16 +275,18 @@ async fn automatic_ingest_sends_policy_tombstones_once_across_scan_origins() {
     std::fs::write(root.join("lib.rs"), [0, 255]).unwrap();
     for origin in ["keep_warm_daemon", "watch", "keep_warm_daemon"] {
         server.scan(&root, project_id, workspace_id, origin).await;
-        tokio::time::advance(Duration::from_secs(1)).await;
+        advance_test_clock(Duration::from_secs(1));
     }
 
     assert_eq!(server.uploads().len(), 1);
     assert_eq!(server.uploads()[0]["deleted_paths"], json!(["lib.rs"]));
+    }).await;
 }
 
 #[allow(clippy::await_holding_lock)]
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn automatic_ingest_paces_reconciliation_and_keeps_other_edits_moving() {
+    with_test_clock(async {
     let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
     let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
     let home = tempfile::tempdir().unwrap();
@@ -305,7 +313,7 @@ async fn automatic_ingest_paces_reconciliation_and_keeps_other_edits_moving() {
     let initial_uploads = server.uploads().len();
     assert_eq!(initial_uploads, 2);
 
-    tokio::time::advance(Duration::from_secs(1)).await;
+    advance_test_clock(Duration::from_secs(1));
     server.scan(&root, project_id, workspace_id, "keep_warm_daemon").await;
     for _ in 0..3 {
         let checks_before = server.index.lock().unwrap().status_checks;
@@ -314,7 +322,7 @@ async fn automatic_ingest_paces_reconciliation_and_keeps_other_edits_moving() {
         server
             .scan(&second, project_id, workspace_id, "keep_warm_daemon")
             .await;
-        tokio::time::advance(Duration::from_secs(1)).await;
+        advance_test_clock(Duration::from_secs(1));
     }
     assert_eq!(server.uploads().len(), initial_uploads);
 
@@ -324,11 +332,13 @@ async fn automatic_ingest_paces_reconciliation_and_keeps_other_edits_moving() {
     assert_eq!(uploads.len(), initial_uploads + 1);
     assert_eq!(uploads.last().unwrap()["files"].as_array().unwrap().len(), 1);
     assert_eq!(uploads.last().unwrap()["files"][0]["path"], "another_edit.rs");
+    }).await;
 }
 
 #[allow(clippy::await_holding_lock)]
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn automatic_ingest_waits_for_a_pending_exact_upload_instead_of_resending_it() {
+    with_test_clock(async {
     let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
     let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
     let home = tempfile::tempdir().unwrap();
@@ -363,18 +373,20 @@ async fn automatic_ingest_waits_for_a_pending_exact_upload_instead_of_resending_
     server.scan(&root, project_id, workspace_id, "keep_warm_daemon").await;
     assert_eq!(server.uploads().len(), 1);
     server.index.lock().unwrap().job_completed = true;
-    tokio::time::advance(Duration::from_secs(1)).await;
+    advance_test_clock(Duration::from_secs(1));
     server.scan(&root, project_id, workspace_id, "keep_warm_daemon").await;
     assert_eq!(server.uploads().len(), 1);
 
     std::fs::write(&path, "fn second_edit() {}\n").unwrap();
     server.scan(&root, project_id, workspace_id, "keep_warm_daemon").await;
     assert_eq!(server.uploads()[1]["files"][0]["content"], "fn second_edit() {}\n");
+    }).await;
 }
 
 #[allow(clippy::await_holding_lock)]
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn automatic_ingest_backs_off_a_failed_deletion_without_holding_an_edit() {
+    with_test_clock(async {
     let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
     let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
     let home = tempfile::tempdir().unwrap();
@@ -403,7 +415,8 @@ async fn automatic_ingest_backs_off_a_failed_deletion_without_holding_an_edit() 
     assert!(server.uploads()[1].get("deleted_paths").is_none());
 
     server.index.lock().unwrap().reject_deletion = false;
-    tokio::time::advance(Duration::from_secs(15)).await;
+    advance_test_clock(Duration::from_secs(15));
     attempt(vec![]).await.expect("the deletion is retried when the hold expires");
     assert_eq!(server.uploads()[2]["deleted_paths"], json!(["lib.rs"]));
+    }).await;
 }

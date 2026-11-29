@@ -141,6 +141,8 @@ enum PushOutcome {
     Pending(Vec<Uuid>),
     /// Network/transport failure: retain and retry on the next drain.
     Failed,
+    /// Retry windows are still open for some of the batch's deletions.
+    Deferred,
 }
 
 /// Run the drain, bounded by `deadline`. Best-effort: swallows all errors and
@@ -1906,7 +1908,7 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
                 let _ =
                     finalize_pending_submission(&root, &reservation, &job_ids, false, Some(true));
             }
-            PushOutcome::Failed => {
+            PushOutcome::Deferred | PushOutcome::Failed => {
                 // Retain entries and let the next drain retry.
                 let _ = cancel_pending_submission(&root, &reservation);
             }
@@ -1961,6 +1963,9 @@ async fn post_ingest_batch(
         )
         .await
     {
+        // Accepted jobs have a shared receipt. Keep the dirty versions so
+        // the next drain can retry deletions that were held back.
+        Ok(outcome) if outcome.deletions_deferred => PushOutcome::Deferred,
         Ok(outcome) if outcome.committed => PushOutcome::Committed,
         Ok(outcome) if !outcome.job_ids.is_empty() => PushOutcome::Pending(outcome.job_ids),
         Ok(_) => PushOutcome::Failed,

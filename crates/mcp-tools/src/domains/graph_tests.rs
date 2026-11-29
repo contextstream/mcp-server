@@ -1371,3 +1371,270 @@ fn format_resolve_contradiction_summarizes_supersede_and_dismiss() {
         "Dismissed contradiction relation rel-2."
     );
 }
+
+// ============================================================================
+// resolve_drift: the status it records (ticket 71d7a561)
+// ============================================================================
+
+/// `graph(action="resolve_drift")` run through `GraphTool::execute` against a
+/// local API that records what reached it. The tool description names the
+/// action's values as `resolve|dismiss` (the `resolution` parameter), the
+/// project rules name them as `status="resolved|dismissed"`; both must record
+/// what the caller asked for, and nothing else.
+mod resolve_drift_status_tests {
+    use super::{json, GraphTool, TestFixtures, ToolHandler};
+    use crate::testing::within_real_time;
+    use mcp_client::ContextStreamClient;
+    use serde_json::Value;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const WORKSPACE: &str = "11111111-1111-4111-8111-111111111111";
+    const FINDING: &str = "22222222-2222-4222-8222-222222222222";
+    const RESOLVE_ROUTE: &str = "/graph/code-drift/resolve";
+
+    /// Runs one `resolve_drift` call with `extra` merged into the arguments.
+    /// Returns the tool's answer (its text, or the refusal) and the bodies of
+    /// the requests that reached the resolve route.
+    async fn resolve_drift(extra: Value) -> (Result<String, String>, Vec<Value>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind resolve_drift listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let recorded = recorded.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let (head, body) = loop {
+                        let mut chunk = [0u8; 4096];
+                        let n = socket.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                        let len: usize = head
+                            .lines()
+                            .filter_map(|l| l.split_once(':'))
+                            .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, v)| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        if buf.len() >= end + 4 + len {
+                            break (head, buf[end + 4..end + 4 + len].to_vec());
+                        }
+                    };
+                    let request_line = head.lines().next().unwrap_or_default();
+                    let reply = if request_line.starts_with("POST ")
+                        && request_line.contains(RESOLVE_ROUTE)
+                    {
+                        let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        let status = body["status"].clone();
+                        recorded.lock().unwrap().push(body);
+                        json!({"finding_id": FINDING, "status": status})
+                    } else {
+                        json!({})
+                    }
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut config = TestFixtures::test_config();
+        config.api_url = format!("http://{addr}");
+        config.api_key = Some("test-key".to_string());
+        // Scope comes from the call's workspace_id alone, not a fixture default.
+        config.default_workspace_id = None;
+        config.default_project_id = None;
+        let tool = GraphTool::new(ContextStreamClient::new(config));
+        let mut args = json!({
+            "action": "resolve_drift",
+            "finding_id": FINDING,
+            "workspace_id": WORKSPACE,
+        });
+        for (key, value) in extra.as_object().expect("extra arguments").clone() {
+            args[key] = value;
+        }
+        let outcome = within_real_time(
+            Duration::from_secs(60),
+            "graph resolve_drift",
+            tool.execute(args),
+        )
+        .await;
+        server.abort();
+        let answer = outcome
+            .map(|result| {
+                result
+                    .content
+                    .iter()
+                    .filter_map(|item| match item {
+                        mcp_types::tool::ContentItem::Text { text } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .map_err(|err| err.to_string());
+        let bodies = seen.lock().unwrap().clone();
+        (answer, bodies)
+    }
+
+    async fn records(extra: Value, expected: &str) {
+        let (answer, bodies) = resolve_drift(extra.clone()).await;
+        let text = answer.unwrap_or_else(|err| panic!("{extra} was refused: {err}"));
+        assert_eq!(
+            bodies.len(),
+            1,
+            "{extra}: one resolve request expected, got {bodies:?}"
+        );
+        assert_eq!(
+            bodies[0]["status"], expected,
+            "{extra} must record the finding as {expected}; the API was sent {}",
+            bodies[0]
+        );
+        assert_eq!(bodies[0]["finding_id"], FINDING);
+        assert!(text.contains(&format!("as {expected}")), "{extra}: {text}");
+    }
+
+    async fn refused(extra: Value) -> String {
+        let (answer, bodies) = resolve_drift(extra.clone()).await;
+        assert!(
+            bodies.is_empty(),
+            "{extra} must not reach the API; it sent {bodies:?} (answer: {answer:?})"
+        );
+        answer.expect_err(&format!("{extra} must be refused"))
+    }
+
+    #[tokio::test]
+    async fn resolution_resolve_records_resolved() {
+        records(json!({"resolution": "resolve"}), "resolved").await;
+    }
+
+    #[tokio::test]
+    async fn resolution_dismiss_records_dismissed() {
+        records(json!({"resolution": "dismiss"}), "dismissed").await;
+    }
+
+    #[tokio::test]
+    async fn status_resolved_and_dismissed_still_work() {
+        records(json!({"status": "resolved"}), "resolved").await;
+        records(json!({"status": "dismissed"}), "dismissed").await;
+    }
+
+    #[tokio::test]
+    async fn agreeing_status_and_resolution_are_accepted() {
+        records(
+            json!({"status": "resolved", "resolution": "resolve"}),
+            "resolved",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_unknown_resolution_is_refused_with_the_allowed_values() {
+        let err = refused(json!({"resolution": "fixed"})).await;
+        for allowed in ["resolve", "dismiss", "resolved", "dismissed"] {
+            assert!(
+                err.contains(allowed),
+                "refusal must name `{allowed}`: {err}"
+            );
+        }
+        assert!(err.contains("fixed"), "refusal must quote the value: {err}");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_status_is_refused_with_the_allowed_values() {
+        let err = refused(json!({"status": "fixed"})).await;
+        for allowed in ["resolve", "dismiss", "resolved", "dismissed"] {
+            assert!(
+                err.contains(allowed),
+                "refusal must name `{allowed}`: {err}"
+            );
+        }
+        assert!(err.contains("fixed"), "refusal must quote the value: {err}");
+    }
+
+    #[tokio::test]
+    async fn conflicting_status_and_resolution_are_refused() {
+        let err = refused(json!({"status": "dismissed", "resolution": "resolve"})).await;
+        assert!(
+            err.contains("dismissed") && err.contains("resolve"),
+            "refusal must name both values: {err}"
+        );
+        refused(json!({"status": "resolved", "resolution": "dismiss"})).await;
+    }
+
+    #[tokio::test]
+    async fn neither_status_nor_resolution_keeps_the_documented_dismissed_default() {
+        // CHANGELOG (resolve_drift's first entry): "dismissed (the default,
+        // for a false positive)". Callers may rely on it.
+        records(json!({}), "dismissed").await;
+        records(json!({"status": " ", "resolution": ""}), "dismissed").await;
+    }
+
+    #[test]
+    fn the_schema_names_resolve_drift_values_on_status_and_resolution() {
+        let tool = GraphTool::new(super::create_mock_client());
+        let schema = tool.input_schema();
+        let status = schema["properties"]["status"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        let resolution = schema["properties"]["resolution"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        for (param, description) in [("status", status), ("resolution", resolution)] {
+            assert!(
+                description.contains("resolve_drift"),
+                "`{param}` must say what it means for resolve_drift: {description}"
+            );
+        }
+        assert!(
+            status.contains("resolved") && status.contains("dismissed"),
+            "{status}"
+        );
+        assert!(
+            resolution.contains("resolve") && resolution.contains("dismiss"),
+            "{resolution}"
+        );
+    }
+
+    /// The tool's definition as tools/list sends it, in o200k tokens: it is
+    /// paid for in every session, so its growth is a decision. Printed with
+    /// `--nocapture`.
+    #[test]
+    fn the_graph_tool_definition_stays_within_its_token_budget() {
+        let tool = GraphTool::new(super::create_mock_client());
+        let definition = json!({
+            "name": tool.metadata().name,
+            "description": tool.metadata().description,
+            "inputSchema": tool.input_schema(),
+        })
+        .to_string();
+        let tokens = tiktoken_rs::o200k_base_singleton()
+            .encode_ordinary(&definition)
+            .len();
+        println!(
+            "graph tool definition: {tokens} o200k tokens, {} bytes",
+            definition.len()
+        );
+        assert!(tokens <= GRAPH_TOKEN_BUDGET, "{tokens} tokens");
+    }
+
+    /// 1,808 before ticket 71d7a561; 1,828 once `status` and `resolution`
+    /// name their resolve_drift values and `status` its default.
+    const GRAPH_TOKEN_BUDGET: usize = 1_850;
+}

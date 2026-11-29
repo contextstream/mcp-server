@@ -3604,7 +3604,7 @@ mod tests {
             // Wave 4 additive action: `pr_brief` (`changed_files`, `pull_number`).
             // Wave 5 additive action: `hotspots` (risk-weighted code & knowledge hotspots).
             // Wave 9 additive write action: `resolve_contradiction` (`relation_id`, `resolution`, `reason`, `trigger_drift_scan`).
-            // Wave 10 additive write action: `resolve_drift` (`finding_id`, `status`).
+            // Wave 10 additive write action: `resolve_drift` (`finding_id`, `status` or `resolution`).
             "graph",
             "5fee513f7c5686aeae4c894f0a9510e83e1df71131fa22f4a445e54ff682cdf9",
         ),

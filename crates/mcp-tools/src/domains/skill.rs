@@ -793,7 +793,11 @@ impl SkillTool {
             )
             .await
             {
-                let cached_result = bundle.payload;
+                let mut cached_result = bundle.payload;
+                if project_id.is_some() {
+                    // A result kept before ticket 408d8976 may hold other projects' skills.
+                    cached_result = keep_skills_in_project(cached_result, project_id);
+                }
                 return Ok(format_skills_list_result(&cached_result));
             }
         }
@@ -820,7 +824,18 @@ impl SkillTool {
                 Some(page),
             )
             .await?;
-        let listed_total = result.get("total").and_then(Value::as_u64);
+        let mut listed_total = result.get("total").and_then(Value::as_u64);
+        if project_id.is_some() {
+            // A list in a project shows that project's skills and those of no
+            // project, never another project's (ticket 408d8976). The API before
+            // the scoped search ignored project_id when a query was given.
+            let before = skill_items(&result).len();
+            result = keep_skills_in_project(result, project_id);
+            if skill_items(&result).len() != before {
+                // The API's total counted the skills left out: it is not this list's.
+                listed_total = None;
+            }
+        }
         let listed_shown = result
             .get("items")
             .and_then(Value::as_array)
@@ -828,7 +843,10 @@ impl SkillTool {
 
         // Agents often pass the current project_id as ambient scope, but skills
         // are portable by default. Merge account-level skills so a project-scoped
-        // list cannot hide personal/team operational skills.
+        // list cannot hide personal/team operational skills. Listed with no
+        // project, which the API reads as the whole workspace, so only the
+        // skills of no project are kept: another project's skill is not
+        // account-level (ticket 408d8976).
         if page == 1 && project_id.is_some() && input.target_project.is_none() {
             let account_result = self
                 .client
@@ -843,6 +861,7 @@ impl SkillTool {
                     input.limit,
                 )
                 .await?;
+            let account_result = keep_skills_in_project(account_result, project_id);
             merge_skill_items(&mut result, &account_result, input);
         }
 

@@ -3928,7 +3928,7 @@ impl ToolHandler for GraphTool {
             .array("aliases", "Entity aliases (entity_upsert)", "string", false)
             .object("external_refs", "External refs e.g. file_path, figma_key, sku_code (entity_upsert)", false)
             .object("attributes", "Live entity state attributes (entity_upsert)", false)
-            .string("status", "Entity status: active, at_risk, blocked, archived; resolve_drift: resolved, dismissed, open", false)
+            .string("status", "Entity status: active, at_risk, blocked, archived; resolve_drift: resolved, dismissed (default), open", false)
             .uuid("from_entity_id", "Source entity UUID (relation_upsert)", false)
             .uuid("to_entity_id", "Target entity UUID (relation_upsert)", false)
             .string("relation_type", "Typed relation e.g. OWNS, IMPLEMENTED_BY, STOCKOUT_RISK, DELAYED_BY", false)
@@ -4357,9 +4357,11 @@ const RESOLVE_DRIFT_VALUES: &str =
 
 /// The status `graph(action="resolve_drift")` records: from `resolution`
 /// (`resolve|dismiss`, the words the tool description uses) or `status`
-/// (`resolved|dismissed|open`, the API's words). Neither given, a value
-/// outside these, or the two disagreeing is refused: a guessed status would
-/// record a fixed finding as a false positive, or the reverse (ticket 71d7a561).
+/// (`resolved|dismissed|open`, the API's words). Neither given records
+/// `dismissed`, the documented default (CHANGELOG 1.0.10x). A value outside
+/// these, or the two disagreeing, is refused rather than guessed: a guess
+/// would record a fixed finding as a false positive, or the reverse
+/// (ticket 71d7a561).
 pub(crate) fn resolve_drift_status(
     status: Option<&str>,
     resolution: Option<&str>,
@@ -4401,9 +4403,7 @@ pub(crate) fn resolve_drift_status(
             given(resolution).unwrap_or_default()
         ))),
         (Some(s), _) | (None, Some(s)) => Ok(s),
-        (None, None) => Err(Error::Validation(format!(
-            "resolve_drift needs what to record for the finding: {RESOLVE_DRIFT_VALUES}."
-        ))),
+        (None, None) => Ok("dismissed"),
     }
 }
 

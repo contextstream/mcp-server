@@ -1579,14 +1579,11 @@ mod resolve_drift_status_tests {
     }
 
     #[tokio::test]
-    async fn neither_status_nor_resolution_is_refused_instead_of_dismissing() {
-        let err = refused(json!({})).await;
-        for allowed in ["resolve", "dismiss"] {
-            assert!(
-                err.contains(allowed),
-                "refusal must name `{allowed}`: {err}"
-            );
-        }
+    async fn neither_status_nor_resolution_keeps_the_documented_dismissed_default() {
+        // CHANGELOG (resolve_drift's first entry): "dismissed (the default,
+        // for a false positive)". Callers may rely on it.
+        records(json!({}), "dismissed").await;
+        records(json!({"status": " ", "resolution": ""}), "dismissed").await;
     }
 
     #[test]
@@ -1637,7 +1634,7 @@ mod resolve_drift_status_tests {
         assert!(tokens <= GRAPH_TOKEN_BUDGET, "{tokens} tokens");
     }
 
-    /// 1,808 before ticket 71d7a561; 1,826 once `status` and `resolution`
-    /// name their resolve_drift values.
+    /// 1,808 before ticket 71d7a561; 1,828 once `status` and `resolution`
+    /// name their resolve_drift values and `status` its default.
     const GRAPH_TOKEN_BUDGET: usize = 1_850;
 }

@@ -74,8 +74,7 @@ pub(crate) const DRAIN_ORIGIN: &str = "dirty_drain";
 /// Watcher submissions share the durable dirty ledger but retain their origin
 /// so the long-lived watcher can restore full-scan retry semantics after a
 /// restart. Hook/drain submissions continue to use [`DRAIN_ORIGIN`].
-#[cfg(test)]
-const WATCH_ORIGIN: &str = "watch";
+pub(crate) const WATCH_ORIGIN: &str = "watch";
 
 /// Retain exact local dirty-file receipts for this many hours. Any eviction
 /// first persists a covering full-scan obligation; pending paths are protected
@@ -198,6 +197,14 @@ fn with_locked_dirty_ledger_at_path<T>(
     state_path: &Path,
     operation: impl FnOnce(&mut Value) -> (T, bool),
 ) -> Option<T> {
+    access_dirty_ledger(state_path, false, operation)
+}
+
+fn access_dirty_ledger<T>(
+    state_path: &Path,
+    wait_for_recording: bool,
+    operation: impl FnOnce(&mut Value) -> (T, bool),
+) -> Option<T> {
     let parent = state_path.parent()?;
     std::fs::create_dir_all(parent).ok()?;
     let lock_path = parent.join("dirty-files.lock");
@@ -211,26 +218,33 @@ fn with_locked_dirty_ledger_at_path<T>(
             "Could not open the dirty ledger lock; check permissions on the local state directory"
         ))
         .ok()?;
-    let mut locked = false;
-    for _ in 0..8 {
-        match fs2::FileExt::try_lock_exclusive(&lock_file) {
-            Ok(()) => {
-                locked = true;
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            Err(error) => {
-                tracing::warn!(%error, "Could not lock the dirty ledger; check local state directory permissions and filesystem locking");
-                return None;
+    if wait_for_recording {
+        // Hook-only edits have no other owner. This call runs on the blocking
+        // pool and waits for the current writer's fsync before recording them.
+        fs2::FileExt::lock_exclusive(&lock_file)
+            .inspect_err(|error| tracing::warn!(%error, "Could not lock the dirty ledger for recording; check local state directory permissions and filesystem locking"))
+            .ok()?;
+    } else {
+        let mut locked = false;
+        for _ in 0..8 {
+            match fs2::FileExt::try_lock_exclusive(&lock_file) {
+                Ok(()) => {
+                    locked = true;
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "Could not lock the dirty ledger; check local state directory permissions and filesystem locking");
+                    return None;
+                }
             }
         }
-    }
-
-    if !locked {
-        tracing::debug!("Dirty ledger stayed busy; will retry on the next pass");
-        return None;
+        if !locked {
+            tracing::debug!("Dirty ledger stayed busy; will retry on the next pass");
+            return None;
+        }
     }
 
     let mut ledger = std::fs::read_to_string(state_path)
@@ -388,7 +402,14 @@ fn record_dirty_paths_in_ledger(
 /// process. The returned versions are immutable receipts for exactly these
 /// edits and must be used when clearing or attaching job IDs.
 pub(crate) fn record_dirty_paths(root: &str, paths: &[String]) -> BTreeMap<String, String> {
+    with_locked_dirty_ledger(|ledger| record_dirty_edit(ledger, root, paths)).unwrap_or_default()
+}
+
+pub(super) fn record_hook_dirty_paths(root: &str, paths: &[String]) -> BTreeMap<String, String> {
     let Some(path) = dirty_ledger_path() else {
+        tracing::warn!(
+            "Could not record a hook edit because the ContextStream state directory is unavailable"
+        );
         return BTreeMap::new();
     };
     record_dirty_paths_at_path(&path, root, paths)
@@ -399,16 +420,22 @@ fn record_dirty_paths_at_path(
     root: &str,
     paths: &[String],
 ) -> BTreeMap<String, String> {
-    with_locked_dirty_ledger_at_path(path, |ledger| {
-        let versions = record_dirty_paths_in_ledger(ledger, root, paths, Utc::now());
-        prune_all_empty_roots(ledger);
-        // The root generation/full-scan obligation can change even when the
-        // bounded path map immediately evicts the newly observed path. Always
-        // persist a non-empty recording attempt; callers still get an empty
-        // receipt and defer if the exact version could not be retained.
-        (versions, !root.trim().is_empty() && !paths.is_empty())
-    })
-    .unwrap_or_default()
+    access_dirty_ledger(path, true, |ledger| record_dirty_edit(ledger, root, paths))
+        .unwrap_or_else(|| {
+            tracing::warn!("Could not persist a hook edit. Check the ContextStream state directory and re-index the checkout after restoring access.");
+            BTreeMap::new()
+        })
+}
+
+fn record_dirty_edit(
+    ledger: &mut Value,
+    root: &str,
+    paths: &[String],
+) -> (BTreeMap<String, String>, bool) {
+    let versions = record_dirty_paths_in_ledger(ledger, root, paths, Utc::now());
+    prune_all_empty_roots(ledger);
+    // An evicted edit may still change the root's covering scan obligation.
+    (versions, !root.trim().is_empty() && !paths.is_empty())
 }
 
 pub(crate) fn snapshot_dirty_path_versions(
@@ -989,6 +1016,7 @@ fn add_pending_submission_with_versions(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingSubmissionReservation {
     key: String,
+    pub(crate) path_versions: BTreeMap<String, String>,
 }
 
 /// Atomically reserve the single in-flight slot for one checkout scope before
@@ -1041,26 +1069,33 @@ fn reserve_pending_submission_in_ledger(
         return (None, false);
     }
     let _ = ensure_watch_root_entry(ledger, root);
-    if pending_submissions_for_root(ledger, root)
+    let mut versions = path_versions.clone();
+    for submission in pending_submissions_for_root(ledger, root)
         .into_iter()
-        .any(|submission| {
-            submission.project_id == project_id
-                && submission.workspace_id == workspace_id
-                && if submission.reserved {
-                    mode == PendingSubmissionMode::Full
-                        || submission.mode == PendingSubmissionMode::Full
-                        || path_versions
-                            .keys()
-                            .any(|path| submission.path_versions.contains_key(path))
-                } else {
-                    submission.mode == PendingSubmissionMode::Targeted
-                        && mode == PendingSubmissionMode::Targeted
-                        && path_versions
-                            .keys()
-                            .any(|path| submission.path_versions.contains_key(path))
-                }
+        .filter(|submission| {
+            submission.project_id == project_id && submission.workspace_id == workspace_id
         })
     {
+        if submission.reserved
+            && (mode == PendingSubmissionMode::Full
+                || submission.mode == PendingSubmissionMode::Full)
+        {
+            return (None, false);
+        }
+        if mode == PendingSubmissionMode::Targeted
+            && submission.mode == PendingSubmissionMode::Targeted
+        {
+            if origin == WATCH_ORIGIN {
+                versions.retain(|path, _| !submission.path_versions.contains_key(path));
+            } else if versions
+                .keys()
+                .any(|path| submission.path_versions.contains_key(path))
+            {
+                return (None, false);
+            }
+        }
+    }
+    if mode == PendingSubmissionMode::Targeted && versions.is_empty() {
         return (None, false);
     }
     let Some(entry) = ledger
@@ -1094,7 +1129,7 @@ fn reserve_pending_submission_in_ledger(
             "project_id": project_id,
             "workspace_id": workspace_id,
             "job_ids": [],
-            "path_versions": path_versions,
+            "path_versions": versions,
             "origin": origin,
             "mode": mode.as_str(),
             "root_version": root_version,
@@ -1105,7 +1140,13 @@ fn reserve_pending_submission_in_ledger(
             "submitted_at": Utc::now().to_rfc3339(),
         }),
     );
-    (Some(PendingSubmissionReservation { key }), true)
+    (
+        Some(PendingSubmissionReservation {
+            key,
+            path_versions: versions,
+        }),
+        true,
+    )
 }
 
 pub(crate) fn finalize_pending_submission(
@@ -1491,16 +1532,23 @@ fn watch_retry_snapshot_in_ledger(
     project_id: Uuid,
     workspace_id: Uuid,
 ) -> WatchDirtySnapshot {
-    if pending_submissions_for_root(ledger, root)
-        .iter()
-        .any(|submission| {
+    let mut snapshot = watch_dirty_snapshot_for_root(ledger, root);
+    for submission in pending_submissions_for_root(ledger, root)
+        .into_iter()
+        .filter(|submission| {
             submission.project_id == project_id && submission.workspace_id == workspace_id
         })
     {
-        WatchDirtySnapshot::default()
-    } else {
-        watch_dirty_snapshot_for_root(ledger, root)
+        if submission.reserved && submission.mode == PendingSubmissionMode::Full {
+            return WatchDirtySnapshot::default();
+        }
+        if submission.mode == PendingSubmissionMode::Targeted {
+            snapshot
+                .path_versions
+                .retain(|path, _| !submission.path_versions.contains_key(path));
+        }
     }
+    snapshot
 }
 
 fn ingest_job_terminal_state(progress: &Value) -> JobTerminalState {

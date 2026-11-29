@@ -46,7 +46,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::hook_handlers::dirty_drain::{
-    self, PendingSubmissionMode, PendingSubmissionReservation, WatchSubmissionRetry,
+    self, PendingSubmissionMode, PendingSubmissionReservation, WatchSubmissionRetry, WATCH_ORIGIN,
 };
 use crate::hook_handlers::post_tool_use::should_index;
 
@@ -105,10 +105,6 @@ const WATCH_MAX_FILES: usize = 20_000;
 /// streams + mtime-filters + diffs deletions far more efficiently than reading
 /// thousands of files into one request.
 const WATCH_TARGETED_MAX: usize = 256;
-
-/// Origin tag forwarded to the API (`x-contextstream-ingest-origin`) so the
-/// backend classifies watcher ingests into the system/watch lane.
-const WATCH_ORIGIN: &str = "watch";
 
 /// Bounded channel between the (sync) notify callback and the async loop.
 const EVENT_CHANNEL_CAP: usize = 4096;
@@ -1546,6 +1542,10 @@ async fn flush_project(
     if mode == PendingSubmissionMode::Full {
         flush_project_full(client, target, submitted_versions, reservation).await
     } else {
+        // Paths withheld by the reservation stay durable and the receipt
+        // reconciler makes them eligible when the older job settles.
+        let submitted_versions = reservation.path_versions.clone();
+        let changed = submitted_versions.keys().map(PathBuf::from).collect();
         flush_project_targeted(client, target, changed, submitted_versions, reservation).await
     }
 }
@@ -2051,11 +2051,7 @@ async fn reconcile_watch_targets(
             enqueue_watch_retry(&pending, &target, retry);
         }
 
-        // Dirty versions can outlive the in-memory debounce queue when the
-        // process crashes before submission, or when a newer edit lands while
-        // an older receipt is in flight. Once no receipt protects the scope,
-        // seed those durable paths back into the watcher. Crossing the targeted
-        // cap restores full-scan semantics after restart.
+        // Restore durable work that the current receipts leave unprotected.
         enqueue_watch_snapshot(
             &pending,
             &target,

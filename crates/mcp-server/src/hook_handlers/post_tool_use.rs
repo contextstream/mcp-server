@@ -445,7 +445,7 @@ pub(crate) fn record_dirty_file(
         .unwrap_or_else(|_| PathBuf::from(checkout_root))
         .to_string_lossy()
         .to_string();
-    super::dirty_drain::record_dirty_paths(&root, &[absolute_path.to_string()])
+    super::dirty_drain::record_hook_dirty_paths(&root, &[absolute_path.to_string()])
 }
 
 /// Build an authenticated client targeting the resolved project. Used by the
@@ -1419,7 +1419,7 @@ async fn capture_exit_plan_mode(
 }
 
 /// Push one written file to the project index (the checkout-scoped,
-/// ownership-verified targeted ingest). Every failure is silent. Returns
+/// ownership-verified targeted ingest). Returns
 /// whether the push ran to the end, where the turn's dirty-file drain follows.
 async fn index_written_file(cwd: &str, absolute_path: &str) -> bool {
     let cwd = cwd.to_string();
@@ -1437,7 +1437,19 @@ async fn index_written_file(cwd: &str, absolute_path: &str) -> bool {
     // Capture the exact opaque edit version before reading bytes or sending a
     // request. A newer edit during the upload receives a different version and
     // therefore cannot be cleared by this completion.
-    let submitted_versions = record_dirty_file(&ledger_root, &absolute_path);
+    let recording_root = ledger_root.clone();
+    let recording_path = absolute_path.clone();
+    let submitted_versions = match tokio::task::spawn_blocking(move || {
+        record_dirty_file(&recording_root, &recording_path)
+    })
+    .await
+    {
+        Ok(versions) => versions,
+        Err(error) => {
+            tracing::warn!(%error, "Could not record a hook edit in the dirty ledger");
+            return false;
+        }
+    };
 
     if !should_index(&absolute_path) {
         return false;

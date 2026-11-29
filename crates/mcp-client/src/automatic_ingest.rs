@@ -9,7 +9,7 @@ const FIRST_RETRY_SECS: u64 = 15;
 const MAX_RETRY_SECS: u64 = 5 * 60;
 const RETRY_HISTORY_MS: u64 = 30 * 60 * 1000;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Retry {
     delay_secs: u64,
     deadline_ms: u64,
@@ -51,10 +51,9 @@ pub(super) struct CheckoutIngestState {
     /// Journaled before a POST and removed only after a definitive result.
     /// There is no expiry: elapsed time alone cannot resolve an ambiguous write.
     pub(super) uncertain: HashSet<String>,
+    // Recognize blocked state written by older clients.
     #[serde(default)]
-    pub(super) reconciliation_required: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) reconciliation_job: Option<uuid::Uuid>,
+    reconciliation_required: bool,
 }
 
 impl CheckoutIngestState {
@@ -138,9 +137,12 @@ pub(super) async fn blocking<T: Send + 'static>(
 
 fn state_error(message: &str) -> Error {
     Error::Validation(format!(
-        "Local ingest journal unavailable: {message}. Check that the ContextStream state directory is writable and supports shared file locks. If the journal is corrupt, run an explicit checkout index with force enabled to reconcile it."
+        "Local ingest journal unavailable: {message}. Check that the ContextStream state directory is writable and supports shared file locks."
     ))
 }
+
+pub(super) const DAMAGED_STATE_REMEDIATION: &str =
+    "Stop automatic indexing for this checkout and restore its matching files under ~/.contextstream/file-hashes and ~/.contextstream/pending-scan-pages from a known-good backup. Keep the damaged files for recovery. If no backup exists, contact ContextStream support for a checkout-scoped index repair.";
 
 fn read_journal(path: &std::path::Path) -> std::io::Result<CheckoutIngestState> {
     let bytes = std::fs::read(path)?;
@@ -177,9 +179,16 @@ fn access<T>(
                 {
                     (CheckoutIngestState::default(), false)
                 }
-                Err(_) => return Err(state_error(&error.to_string())),
+                Err(_) => return Err(Error::Validation(format!(
+                    "Local ingest journal is unreadable: {error}. {DAMAGED_STATE_REMEDIATION}"
+                ))),
             },
         };
+        if state.reconciliation_required {
+            return Err(Error::Validation(format!(
+                "Local ingest journal has unresolved mutations from an interrupted repair. {DAMAGED_STATE_REMEDIATION}"
+            )));
+        }
         let mut rebased = false;
         let now = now_ms();
         for retry in state
@@ -200,57 +209,6 @@ fn access<T>(
         Ok(value)
     })
     .ok_or_else(|| state_error("could not acquire the checkout state lock"))?
-}
-
-pub(super) fn require_reconciliation(scope: &HashManifestScope) -> Result<CheckoutIngestState> {
-    let manifest = ContextStreamClient::hash_manifest_path(scope)
-        .ok_or_else(|| state_error("no state path"))?;
-    let journal = manifest.with_extension("ingest-state.json");
-    ContextStreamClient::with_local_state_lock(&manifest, || {
-        let mut state = match read_journal(&journal)
-            .or_else(|_| read_journal(&journal.with_extension("backup.json")))
-        {
-            Ok(state) => state,
-            Err(_) => {
-                // Retain both unreadable copies for manual recovery. The
-                // snapshot must cover unknown paths before dedup resumes.
-                for path in [&journal, &journal.with_extension("backup.json")] {
-                    match std::fs::read(path) {
-                        Ok(bytes) => ContextStreamClient::write_local_state_atomic(
-                            &path.with_extension(format!("unreadable-{}", uuid::Uuid::new_v4())),
-                            &bytes,
-                        )
-                        .map_err(|error| state_error(&error.to_string()))?,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(state_error(&error.to_string())),
-                    }
-                }
-                CheckoutIngestState::default()
-            }
-        };
-        state.reconciliation_required = true;
-        save_journal(&journal, &state)?;
-        Ok(state)
-    })
-    .ok_or_else(|| state_error("could not acquire the checkout state lock"))?
-}
-
-pub(super) fn record_reconciliation_job(
-    scope: &HashManifestScope,
-    job: Option<uuid::Uuid>,
-) -> Result<()> {
-    access(scope, |state| {
-        state.reconciliation_job = job;
-        ((), true)
-    })
-}
-
-pub(super) fn finish_reconciliation(scope: &HashManifestScope) -> Result<()> {
-    access(scope, |state| {
-        state.reconciliation_required = false;
-        state.reconciliation_job = None;
-        ((), true)
-    })
 }
 
 pub(super) fn read(scope: &HashManifestScope) -> Result<CheckoutIngestState> {
@@ -353,7 +311,7 @@ pub(super) fn begin_post<'a>(
     scope: &HashManifestScope,
     paths: impl Iterator<Item = &'a String>,
 ) -> Result<Vec<String>> {
-    begin_mutation(scope, paths, &[])
+    begin_mutation(scope, paths, &[]).map(|attempt| attempt.newly_uncertain)
 }
 
 #[cfg(test)]
@@ -364,11 +322,12 @@ pub(super) enum JournalCheckpoint {
 }
 
 #[cfg(test)]
-fn journal_checkpoints(
-) -> &'static std::sync::Mutex<HashMap<(uuid::Uuid, JournalCheckpoint), Box<dyn FnOnce() + Send>>> {
-    type Checkpoints =
-        std::sync::Mutex<HashMap<(uuid::Uuid, JournalCheckpoint), Box<dyn FnOnce() + Send>>>;
-    static CHECKPOINTS: std::sync::OnceLock<Checkpoints> = std::sync::OnceLock::new();
+type JournalCheckpoints =
+    std::sync::Mutex<HashMap<(uuid::Uuid, JournalCheckpoint), Box<dyn FnOnce() + Send>>>;
+
+#[cfg(test)]
+fn journal_checkpoints() -> &'static JournalCheckpoints {
+    static CHECKPOINTS: std::sync::OnceLock<JournalCheckpoints> = std::sync::OnceLock::new();
     CHECKPOINTS.get_or_init(Default::default)
 }
 
@@ -395,20 +354,58 @@ fn journal_checkpoint(scope: &HashManifestScope, checkpoint: JournalCheckpoint) 
     }
 }
 
+#[derive(Default)]
+pub(super) struct MutationAttempt {
+    pub(super) newly_uncertain: Vec<String>,
+    previous_deletions: HashMap<String, Option<Retry>>,
+}
+
+impl MutationAttempt {
+    pub(super) fn withdraw_unsent_deletions(
+        &mut self,
+        scope: &HashManifestScope,
+        withdrawn: &HashSet<String>,
+    ) -> Result<()> {
+        access(scope, |state| {
+            self.newly_uncertain.retain(|path| {
+                if withdrawn.contains(path) {
+                    state.uncertain.remove(path);
+                    false
+                } else {
+                    true
+                }
+            });
+            for path in withdrawn {
+                match self.previous_deletions.remove(path).flatten() {
+                    Some(previous) => {
+                        state.deletions.insert(path.clone(), previous);
+                    }
+                    None => {
+                        state.deletions.remove(path);
+                    }
+                }
+            }
+            ((), true)
+        })
+    }
+}
+
 pub(super) fn begin_mutation<'a>(
     scope: &HashManifestScope,
     files: impl Iterator<Item = &'a String>,
     deletions: &'a [String],
-) -> Result<Vec<String>> {
+) -> Result<MutationAttempt> {
     let mutation = access(scope, |state| {
-        let added: Vec<_> = files
+        let newly_uncertain: Vec<_> = files
             .chain(deletions)
             .filter(|path| state.uncertain.insert((*path).clone()))
             .cloned()
             .collect();
         let now = now_ms();
+        let mut previous_deletions = HashMap::new();
         for path in deletions {
             let previous = state.deletions.get(path);
+            previous_deletions.insert(path.clone(), previous.cloned());
             // A physical retry caused by an adaptive payload split belongs to
             // the same attempt window and should not grow the delay again.
             if previous.is_none_or(|retry| !retry.held(now)) {
@@ -417,8 +414,14 @@ pub(super) fn begin_mutation<'a>(
                     .insert(path.clone(), Retry::next(previous, now));
             }
         }
-        let changed = !added.is_empty() || !deletions.is_empty();
-        (added, changed)
+        let changed = !newly_uncertain.is_empty() || !previous_deletions.is_empty();
+        (
+            MutationAttempt {
+                newly_uncertain,
+                previous_deletions,
+            },
+            changed,
+        )
     })?;
     #[cfg(test)]
     journal_checkpoint(scope, JournalCheckpoint::Written);

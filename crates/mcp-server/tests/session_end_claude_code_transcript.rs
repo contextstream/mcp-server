@@ -240,6 +240,36 @@ async fn session_end_keeps_each_turn_and_leaves_out_meta_and_subagent_lines() {
             {"type": "text", "text": "Wrote it"}]}}),
         ),
         "not json".to_string(),
+        // Lines Claude Code writes on the person's side that the person did not type.
+        line(
+            json!({"type": "user", "isCompactSummary": true, "isVisibleInTranscriptOnly": true,
+            "message": {"role": "user", "content": "Placeholder compact summary of placeholder/c.rs"}}),
+        ),
+        line(
+            json!({"type": "user", "message": {"role": "user", "content":
+            "<task-notification><result>Placeholder subagent result</result>\
+             <output-file>placeholder/out.txt</output-file></task-notification>"}}),
+        ),
+        line(
+            json!({"type": "user", "message": {"role": "user", "content":
+            "<command-name>/placeholder-command</command-name>"}}),
+        ),
+        line(
+            json!({"type": "user", "message": {"role": "user", "content":
+            "<local-command-stdout>Placeholder command output</local-command-stdout>"}}),
+        ),
+        line(
+            json!({"type": "user", "message": {"role": "user", "content":
+            "<bash-input>placeholder</bash-input><bash-stdout>Placeholder shell output</bash-stdout>"}}),
+        ),
+        // A turn that edits a file and writes no text.
+        line(json!({"type": "user", "message": {"role": "user", "content": "Third request"}})),
+        line(
+            json!({"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "name": "Edit", "input": {"file_path": "secret/c.rs"}}]}}),
+        ),
+        // A prompt past the live capture's 16 KiB cap.
+        line(json!({"type": "user", "message": {"role": "user", "content": "x".repeat(20_000)}})),
     ];
     let path = sandbox.repo.join("turns.jsonl");
     std::fs::write(&path, lines.join("\n")).unwrap();
@@ -270,11 +300,43 @@ async fn session_end_keeps_each_turn_and_leaves_out_meta_and_subagent_lines() {
                 "Wrote it".into(),
                 json!([{"name": "Write"}])
             ),
+            ("user".into(), "Third request".into(), Value::Null),
+            (
+                "assistant".into(),
+                "(edited files)".into(),
+                json!([{"name": "Edit"}])
+            ),
+            (
+                "user".into(),
+                format!("{}...", "x".repeat(16 * 1024 - 3)),
+                Value::Null
+            ),
         ]
     );
-    let text = transcripts[0].to_string();
-    for private in ["secret/", "SECRET RESULT", "META CAVEAT", "SUBAGENT PROMPT"] {
-        assert!(!text.contains(private), "{private} was sent: {text}");
+    let events = posted(&captured, "POST /api/v1/memory/events");
+    assert_eq!(events.len(), 1, "{:?}", *captured.lock().unwrap());
+    let summary: Value = serde_json::from_str(events[0]["content"].as_str().unwrap()).unwrap();
+    assert!(
+        summary["files_modified"].is_number(),
+        "a count, never paths: {summary}"
+    );
+    for body in transcripts.iter().chain(events.iter()) {
+        let text = body.to_string();
+        for private in [
+            "secret/",
+            "SECRET RESULT",
+            "META CAVEAT",
+            "SUBAGENT PROMPT",
+            "Placeholder compact summary",
+            "Placeholder subagent result",
+            "placeholder/",
+            "Placeholder command output",
+            "Placeholder shell output",
+            "<command-name>",
+            "<bash-input>",
+        ] {
+            assert!(!text.contains(private), "{private} was sent: {text}");
+        }
     }
 
     server.abort();

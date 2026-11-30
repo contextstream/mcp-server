@@ -1,0 +1,123 @@
+{"type":"last-prompt"}
+{"type":"mode"}
+{"type":"permission-mode"}
+{"type":"session-owner"}
+{"type":"atis-latch"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:00:05.000Z"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:00:06.000Z"}
+{"type":"file-history-snapshot"}
+{"type":"user","isSidechain":false,"timestamp":"2026-01-01T00:00:08.000Z","message":{"role":"user","content":"Placeholder prompt 1"}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:00:09.000Z"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:00:10.000Z"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:00:11.000Z"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:00:12.000Z"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:00:13.000Z"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:00:14.000Z"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:00:15.000Z"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:00:16.000Z"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:00:17.000Z"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:00:18.000Z"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:00:19.000Z"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:00:20.000Z"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:00:21.000Z"}
+{"type":"api-request-shape","timestamp":"2026-01-01T00:00:22.000Z"}
+{"type":"api-request-blob","message":{"role":"user","content":[{"type":"text","text":"Placeholder text 2"},{"type":"text","text":"Placeholder text 3"},{"type":"text","text":"Placeholder text 4"},{"type":"text","text":"Placeholder text 5"}]}}
+{"type":"api-request-blob","message":{"role":"system","content":[{"type":"text","text":"Placeholder text 6"}]}}
+{"type":"api-request","timestamp":"2026-01-01T00:00:25.000Z"}
+{"type":"last-prompt"}
+{"type":"mode"}
+{"type":"permission-mode"}
+{"type":"session-owner"}
+{"type":"atis-latch"}
+{"type":"ai-title"}
+{"type":"tools-used"}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-01-01T00:00:33.000Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Placeholder thinking 7"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-01-01T00:00:34.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_8","name":"ToolSearch","input":{"placeholder":"Placeholder input 8"}}]}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:00:35.000Z"}
+{"type":"user","isSidechain":false,"timestamp":"2026-01-01T00:00:36.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_8","content":"Placeholder result 9"}]},"toolUseResult":"Placeholder tool use result 10"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:00:37.000Z"}
+{"type":"api-request-shape","timestamp":"2026-01-01T00:00:38.000Z"}
+{"type":"api-request-blob","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_10","content":"Placeholder result 11"},{"type":"text","text":"Placeholder text 12"}]}}
+{"type":"api-request","timestamp":"2026-01-01T00:00:40.000Z"}
+{"type":"last-prompt"}
+{"type":"ai-title"}
+{"type":"mode"}
+{"type":"permission-mode"}
+{"type":"session-owner"}
+{"type":"atis-latch"}
+{"type":"tools-used"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:00:48.000Z"}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-01-01T00:00:49.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_13","name":"Bash","input":{"placeholder":"Placeholder input 13"}}]}}
+{"type":"file-history-snapshot"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:00:51.000Z"}
+{"type":"user","isSidechain":false,"timestamp":"2026-01-01T00:00:52.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_13","content":"Placeholder result 14"}]},"toolUseResult":"Placeholder tool use result 15"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:00:53.000Z"}
+{"type":"api-request","timestamp":"2026-01-01T00:00:54.000Z"}
+{"type":"tools-used"}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-01-01T00:00:56.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_16","name":"mcp__contextstream__init","input":{"placeholder":"Placeholder input 16"}}]}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:00:57.000Z"}
+{"type":"user","isSidechain":false,"timestamp":"2026-01-01T00:00:58.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_16","content":"Placeholder result 17"}]},"toolUseResult":"Placeholder tool use result 18"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:00:59.000Z"}
+{"type":"api-request","timestamp":"2026-01-01T00:01:00.000Z"}
+{"type":"last-prompt"}
+{"type":"ai-title"}
+{"type":"mode"}
+{"type":"permission-mode"}
+{"type":"session-owner"}
+{"type":"atis-latch"}
+{"type":"tools-used"}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-01-01T00:01:08.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_19","name":"mcp__contextstream__context","input":{"placeholder":"Placeholder input 19"}}]}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:01:09.000Z"}
+{"type":"user","isSidechain":false,"timestamp":"2026-01-01T00:01:10.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_19","content":"Placeholder result 20"}]},"toolUseResult":"Placeholder tool use result 21"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:01:11.000Z"}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-01-01T00:01:12.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_22","name":"mcp__contextstream__search","input":{"placeholder":"Placeholder input 22"}}]}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:01:13.000Z"}
+{"type":"user","isSidechain":false,"timestamp":"2026-01-01T00:01:14.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_22","content":"Placeholder result 23"}]},"toolUseResult":"Placeholder tool use result 24"}
+{"type":"api-request-blob","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_25","name":"mcp__contextstream__context","input":{"placeholder":"Placeholder input 25"}},{"type":"tool_use","id":"toolu_26","name":"mcp__contextstream__search","input":{"placeholder":"Placeholder input 26"}}]}}
+{"type":"api-request-blob","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_26","content":"Placeholder result 27"},{"type":"tool_result","tool_use_id":"toolu_27","content":"Placeholder result 28"}]}}
+{"type":"api-request","timestamp":"2026-01-01T00:01:17.000Z"}
+{"type":"tools-used"}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-01-01T00:01:19.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_29","name":"Read","input":{"placeholder":"Placeholder input 29","file_path":"placeholder/file-1.txt"}}]}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:01:20.000Z"}
+{"type":"user","isSidechain":false,"timestamp":"2026-01-01T00:01:21.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_29","content":"Placeholder result 30"}]},"toolUseResult":"Placeholder tool use result 31"}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-01-01T00:01:22.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_32","name":"Read","input":{"placeholder":"Placeholder input 32","file_path":"placeholder/file-2.txt"}}]}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:01:23.000Z"}
+{"type":"user","isSidechain":false,"timestamp":"2026-01-01T00:01:24.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_32","content":"Placeholder result 33"}]},"toolUseResult":"Placeholder tool use result 34"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:01:25.000Z"}
+{"type":"api-request-blob","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_35","name":"Read","input":{"placeholder":"Placeholder input 35","file_path":"placeholder/file-1.txt"}},{"type":"tool_use","id":"toolu_36","name":"Read","input":{"placeholder":"Placeholder input 36","file_path":"placeholder/file-2.txt"}}]}}
+{"type":"api-request-blob","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_36","content":"Placeholder result 37"},{"type":"tool_result","tool_use_id":"toolu_37","content":"Placeholder result 38"}]}}
+{"type":"api-request-blob","message":{"role":"system","content":[{"type":"text","text":"Placeholder text 39"}]}}
+{"type":"api-request","timestamp":"2026-01-01T00:01:29.000Z"}
+{"type":"last-prompt"}
+{"type":"ai-title"}
+{"type":"mode"}
+{"type":"permission-mode"}
+{"type":"session-owner"}
+{"type":"atis-latch"}
+{"type":"file-history-delta","timestamp":"2026-01-01T00:01:36.000Z"}
+{"type":"tools-used"}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-01-01T00:01:38.000Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Placeholder thinking 40"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-01-01T00:01:39.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Placeholder text 41"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-01-01T00:01:40.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_42","name":"Edit","input":{"placeholder":"Placeholder input 42","file_path":"placeholder/file-1.txt"}}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-01-01T00:01:41.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_43","name":"Edit","input":{"placeholder":"Placeholder input 43","file_path":"placeholder/file-1.txt"}}]}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:01:42.000Z"}
+{"type":"user","isSidechain":false,"timestamp":"2026-01-01T00:01:43.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_43","content":"Placeholder result 44"}]},"toolUseResult":"Placeholder tool use result 45"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:01:44.000Z"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:01:45.000Z"}
+{"type":"user","isSidechain":false,"timestamp":"2026-01-01T00:01:46.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_45","content":"Placeholder result 46"}]},"toolUseResult":"Placeholder tool use result 47"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:01:47.000Z"}
+{"type":"api-request-blob","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Placeholder thinking 48"},{"type":"text","text":"Placeholder text 49"},{"type":"tool_use","id":"toolu_50","name":"Edit","input":{"placeholder":"Placeholder input 50","file_path":"placeholder/file-1.txt"}},{"type":"tool_use","id":"toolu_51","name":"Edit","input":{"placeholder":"Placeholder input 51","file_path":"placeholder/file-1.txt"}}]}}
+{"type":"api-request","timestamp":"2026-01-01T00:01:49.000Z"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:01:50.000Z"}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-01-01T00:01:51.000Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Placeholder thinking 52"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-01-01T00:01:52.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Placeholder text 53"}]}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-01-01T00:01:53.000Z"}
+{"type":"system","isSidechain":false,"timestamp":"2026-01-01T00:01:54.000Z"}
+{"type":"system","isMeta":false,"isSidechain":false,"timestamp":"2026-01-01T00:01:55.000Z"}
+{"type":"cost-state"}
+{"type":"last-prompt"}
+{"type":"ai-title"}
+{"type":"mode"}
+{"type":"permission-mode"}
+{"type":"session-owner"}
+{"type":"cost-state"}

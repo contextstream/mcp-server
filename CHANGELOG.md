@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.123
+
+- Resume now sees a session that edited files. The Claude Code `Stop` hook names the turn's file edits (`Edit`, `MultiEdit`, `Write`, `NotebookEdit`) on the reply it records, so `session(action="resume")` returns that session instead of skipping it as a short one. Only tool names are sent: never inputs, paths or results. A turn that only answered a question is recorded as before.
+- Automatic index uploads keep the proof they need to verify the next response when a status read is inconclusive, and unsuccessful idle reads are paced by one deadline per checkout.
+- Retry state stays bounded: one verification deadline per checkout, at most 4,096 deletion timers, swept on access and when the watcher starts.
+- A deletion for a path recreated while a request was being prepared is withdrawn before it is sent, and the path stays eligible for the next pass.
+- The PostToolUse hook no longer spends its whole budget waiting for the dirty-file ledger: after a bounded wait it saves the edit to a separate retry folder (files created with mode `0600`), and the next drain folds it in.
+- `forget_local` keeps the checkout bound while uploads are pending, and clears the local association when the checkout or the write outcome cannot be resolved.
+
 ## 1.0.122
 
 - Automatic uploads from `watch`, the keep-warm daemon, the dirty-file drain and the PostToolUse hook no longer resend content the server already has, and no longer repeat deletions. This builds on 1.0.121's shared record of content hashes.

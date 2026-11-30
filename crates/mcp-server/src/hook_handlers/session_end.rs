@@ -5,10 +5,9 @@
 
 use anyhow::Result;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-use super::common::prefix_within_bytes;
 use super::{read_stdin_json, write_stdout_json, HookOutput};
 
 /// Handle the Stop/SessionEnd hook.
@@ -149,39 +148,105 @@ fn load_config(cwd: &str) -> ApiConfig {
 
 #[derive(Default)]
 struct TranscriptStats {
-    #[allow(dead_code)]
-    message_count: usize,
     tool_call_count: usize,
+    /// Calls per tool name. Names and counts are all that is kept of tool calls.
+    tool_counts: BTreeMap<String, usize>,
     duration_seconds: i64,
-    files_modified: Vec<String>,
+    /// Distinct files the agent edited, counted from the edit inputs, which are never sent.
+    files_modified: usize,
     messages: Vec<Value>,
     started_at: String,
 }
 
+/// Tools that change files. A turn that called one did work (the live capture names them the
+/// same way on its reply).
+const FILE_EDIT_TOOLS: [&str; 4] = ["Edit", "MultiEdit", "Write", "NotebookEdit"];
+/// Most file edits named on one reply.
+const MAX_TURN_FILE_EDITS: usize = 64;
+
+/// One prompt and what the agent wrote back, as the live capture stores a turn.
+#[derive(Default)]
+struct Turn {
+    reply: Vec<String>,
+    edits: Vec<&'static str>,
+    timestamp: String,
+}
+
+impl Turn {
+    /// The reply as one message naming the turn's file edits, if the agent wrote or edited
+    /// anything.
+    fn flush(&mut self, messages: &mut Vec<Value>) {
+        let turn = std::mem::take(self);
+        if turn.reply.is_empty() && turn.edits.is_empty() {
+            return;
+        }
+        let mut message = serde_json::json!({
+            "role": "assistant",
+            "content": turn.reply.join("\n\n"),
+            "timestamp": turn.timestamp,
+        });
+        if !turn.edits.is_empty() {
+            message["tool_calls"] = Value::Array(
+                turn.edits
+                    .iter()
+                    .take(MAX_TURN_FILE_EDITS)
+                    .map(|name| serde_json::json!({ "name": name }))
+                    .collect(),
+            );
+        }
+        messages.push(message);
+    }
+}
+
+/// Parse a host session file: one user message per typed prompt and one assistant message per
+/// reply (its text joined, naming the turn's file edits). Tool inputs, tool results and thinking
+/// are never kept: of tool calls only their names and counts are.
+///
+/// Reads Claude Code's lines (`{"type": "user" | "assistant", "message": {"content": ...}}`, where
+/// the content is a string or text, thinking, `tool_use` and `tool_result` blocks), and the older
+/// flat lines (a top-level `content` string, top-level `tool_use` lines). Meta lines (a command's
+/// output, a caveat) and subagent lines are not the person's prompts and are left out.
 fn parse_transcript_stats(transcript_path: &str) -> TranscriptStats {
     let content = match std::fs::read_to_string(transcript_path) {
         Ok(c) => c,
         Err(_) => return TranscriptStats::default(),
     };
 
-    let mut message_count = 0usize;
-    let mut tool_call_count = 0usize;
+    let mut stats = TranscriptStats::default();
     let mut modified_files = HashSet::new();
-    let mut messages: Vec<Value> = Vec::new();
+    let mut turn = Turn::default();
     let mut first_timestamp: Option<chrono::DateTime<chrono::FixedOffset>> = None;
     let mut last_timestamp: Option<chrono::DateTime<chrono::FixedOffset>> = None;
-    let mut started_at = String::new();
+
+    let mut tool_call =
+        |stats: &mut TranscriptStats, turn: &mut Turn, name: &str, input: &Value| {
+            stats.tool_call_count += 1;
+            *stats.tool_counts.entry(name.to_string()).or_default() += 1;
+            if let Some(tool) = FILE_EDIT_TOOLS.iter().find(|tool| **tool == name) {
+                turn.edits.push(tool);
+                if let Some(path) = input
+                    .get("file_path")
+                    .or_else(|| input.get("notebook_path"))
+                    .and_then(Value::as_str)
+                {
+                    modified_files.insert(path.to_string());
+                }
+            }
+        };
 
     for line in content.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-
         let entry: Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(_) => continue,
         };
+        let flag = |key: &str| entry.get(key).and_then(Value::as_bool) == Some(true);
+        if flag("isSidechain") {
+            continue;
+        }
 
         let msg_type = entry.get("type").and_then(|t| t.as_str()).unwrap_or("");
         let timestamp = entry
@@ -189,147 +254,119 @@ fn parse_transcript_stats(transcript_path: &str) -> TranscriptStats {
             .and_then(|t| t.as_str())
             .unwrap_or("")
             .to_string();
-
-        // Track timestamps
-        if let Ok(ts) = chrono::DateTime::parse_from_rfc3339(&timestamp) {
-            if first_timestamp.is_none() || ts < first_timestamp.unwrap() {
-                first_timestamp = Some(ts);
-                started_at = timestamp.clone();
-            }
-            if last_timestamp.is_none() || ts > last_timestamp.unwrap() {
-                last_timestamp = Some(ts);
+        if matches!(msg_type, "user" | "assistant" | "tool_use" | "tool_result") {
+            if let Ok(ts) = chrono::DateTime::parse_from_rfc3339(&timestamp) {
+                if first_timestamp.is_none_or(|first| ts < first) {
+                    first_timestamp = Some(ts);
+                    stats.started_at = timestamp.clone();
+                }
+                if last_timestamp.is_none_or(|last| ts > last) {
+                    last_timestamp = Some(ts);
+                }
             }
         }
 
+        // Claude Code nests the content in `message`; older flat lines carry it at the top.
+        let content = entry
+            .get("message")
+            .and_then(|message| message.get("content"))
+            .or_else(|| entry.get("content"));
         match msg_type {
             "user" => {
-                message_count += 1;
-                if let Some(content) = extract_text(entry.get("content")) {
-                    if !content.is_empty() {
-                        messages.push(serde_json::json!({
-                            "role": "user",
-                            "content": content,
-                            "timestamp": timestamp,
-                        }));
-                    }
+                if flag("isMeta") {
+                    continue;
+                }
+                if let Some(prompt) = typed_prompt(content) {
+                    turn.flush(&mut stats.messages);
+                    stats.messages.push(serde_json::json!({
+                        "role": "user",
+                        "content": prompt,
+                        "timestamp": timestamp,
+                    }));
                 }
             }
             "assistant" => {
-                message_count += 1;
-                if let Some(content) = extract_text(entry.get("content")) {
-                    if !content.is_empty() {
-                        messages.push(serde_json::json!({
-                            "role": "assistant",
-                            "content": content,
-                            "timestamp": timestamp,
-                        }));
+                match content {
+                    Some(Value::String(text)) if !text.trim().is_empty() => {
+                        turn.reply.push(text.trim().to_string());
                     }
+                    Some(Value::Array(blocks)) => {
+                        for block in blocks {
+                            match block.get("type").and_then(Value::as_str) {
+                                Some("text") => {
+                                    if let Some(text) = block
+                                        .get("text")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|text| !text.is_empty())
+                                    {
+                                        turn.reply.push(text.to_string());
+                                    }
+                                }
+                                Some("tool_use") => {
+                                    let name = block.get("name").and_then(Value::as_str);
+                                    let input = block.get("input").unwrap_or(&Value::Null);
+                                    tool_call(&mut stats, &mut turn, name.unwrap_or(""), input);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
                 }
+                turn.timestamp = timestamp;
             }
             "tool_use" => {
-                tool_call_count += 1;
-                let tool_name = entry
-                    .get("name")
-                    .and_then(|n| n.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let tool_input = entry.get("input").cloned().unwrap_or(serde_json::json!({}));
-
-                // Track file modifications
-                if matches!(tool_name.as_str(), "Write" | "Edit" | "NotebookEdit") {
-                    if let Some(fp) = tool_input
-                        .get("file_path")
-                        .or_else(|| tool_input.get("notebook_path"))
-                        .and_then(|p| p.as_str())
-                    {
-                        modified_files.insert(fp.to_string());
-                    }
-                }
-
-                messages.push(serde_json::json!({
-                    "role": "assistant",
-                    "content": format!("[Tool: {}]", tool_name),
-                    "timestamp": timestamp,
-                    "tool_calls": { "name": tool_name, "input": tool_input },
-                }));
-            }
-            "tool_result" => {
-                let result_content = entry
-                    .get("content")
-                    .map(|c| {
-                        if let Some(s) = c.as_str() {
-                            prefix_within_bytes(s, 2000).to_string()
-                        } else {
-                            let s = c.to_string();
-                            prefix_within_bytes(&s, 2000).to_string()
-                        }
-                    })
-                    .unwrap_or_default();
-                messages.push(serde_json::json!({
-                    "role": "tool",
-                    "content": result_content,
-                    "timestamp": timestamp,
-                    "tool_results": { "name": entry.get("name").and_then(|n| n.as_str()).unwrap_or("") },
-                }));
+                let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+                let input = entry.get("input").unwrap_or(&Value::Null);
+                tool_call(&mut stats, &mut turn, name, input);
             }
             _ => {}
         }
     }
+    turn.flush(&mut stats.messages);
 
-    let duration_seconds = match (first_timestamp, last_timestamp) {
+    stats.duration_seconds = match (first_timestamp, last_timestamp) {
         (Some(first), Some(last)) => (last - first).num_seconds(),
         _ => 0,
     };
-
-    if started_at.is_empty() {
-        started_at = chrono::Utc::now().to_rfc3339();
+    stats.files_modified = modified_files.len();
+    if stats.started_at.is_empty() {
+        stats.started_at = chrono::Utc::now().to_rfc3339();
     }
 
     // Account-setup secrets (codes, phone numbers, keys) never enter a
-    // transcript; account tool inputs/results are redacted wholesale.
-    let messages = super::common::scrub_account_setup_messages_with_hint(
-        messages,
+    // transcript.
+    stats.messages = super::common::scrub_account_setup_messages_with_hint(
+        std::mem::take(&mut stats.messages),
         super::common::transcript_has_account_setup(&content),
     );
-
-    TranscriptStats {
-        message_count,
-        tool_call_count,
-        duration_seconds,
-        files_modified: modified_files.into_iter().collect(),
-        messages,
-        started_at,
-    }
+    stats
 }
 
-fn extract_text(content: Option<&Value>) -> Option<String> {
-    let value = content?;
-
-    if let Some(text) = value.as_str() {
-        return Some(text.to_string());
-    }
-
-    if let Some(array) = value.as_array() {
-        let mut parts = Vec::new();
-        for item in array {
-            if let Some(text) = item.get("text").and_then(|entry| entry.as_str()) {
-                parts.push(text.to_string());
-            } else if let Some(text) = item.as_str() {
-                parts.push(text.to_string());
+/// The words of a prompt the person typed: a string, or text blocks with no tool result.
+fn typed_prompt(content: Option<&Value>) -> Option<String> {
+    let text = match content? {
+        Value::String(text) => text.trim().to_string(),
+        Value::Array(blocks) => {
+            if blocks
+                .iter()
+                .any(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
+            {
+                return None;
             }
+            blocks
+                .iter()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
         }
-        if !parts.is_empty() {
-            return Some(parts.join("\n"));
-        }
-    }
-
-    if let Some(object) = value.as_object() {
-        if let Some(text) = object.get("text").and_then(|entry| entry.as_str()) {
-            return Some(text.to_string());
-        }
-    }
-
-    None
+        _ => return None,
+    };
+    (!text.is_empty()).then_some(text)
 }
 
 // ============================================================================
@@ -351,7 +388,8 @@ async fn save_full_transcript(
         "metadata": {
             "reason": reason,
             "tool_call_count": stats.tool_call_count,
-            "files_modified": &stats.files_modified[..stats.files_modified.len().min(20)],
+            "tool_counts": stats.tool_counts,
+            "files_modified_count": stats.files_modified,
             "duration_seconds": stats.duration_seconds,
         },
         "tags": ["session_end", reason],
@@ -396,9 +434,8 @@ async fn save_summary_event(
             "messages": stats.messages.len(),
             "tool_calls": stats.tool_call_count,
             "duration_seconds": stats.duration_seconds,
-            "files_modified": stats.files_modified.len(),
+            "files_modified": stats.files_modified,
         },
-        "files_modified": &stats.files_modified[..stats.files_modified.len().min(20)],
         "ended_at": chrono::Utc::now().to_rfc3339(),
     });
 
@@ -435,59 +472,53 @@ async fn save_summary_event(
 mod tests {
     use super::*;
 
-    /// An emoji (4 bytes), a CJK character (3) and an accented letter (2).
-    const MULTI_BYTE_CHARS: [&str; 3] = ["\u{1F600}", "\u{4E16}", "\u{E9}"];
-
-    /// The preview kept for the one `tool_result` entry in a transcript.
-    fn tool_result_preview(content: Value) -> String {
+    fn parse(lines: &[Value]) -> TranscriptStats {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("transcript.jsonl");
-        let entry = serde_json::json!({
-            "type": "tool_result",
-            "name": "Read",
-            "content": content,
-            "timestamp": "2026-01-01T00:00:02Z",
-        });
-        std::fs::write(&path, format!("{entry}\n")).unwrap();
-
-        let stats = parse_transcript_stats(path.to_str().unwrap());
-        assert_eq!(stats.messages.len(), 1);
-        stats.messages[0]["content"].as_str().unwrap().to_string()
+        let text: Vec<String> = lines.iter().map(Value::to_string).collect();
+        std::fs::write(&path, text.join("\n")).unwrap();
+        parse_transcript_stats(path.to_str().unwrap())
     }
 
     #[test]
-    fn tool_result_text_is_cut_on_a_character_boundary() {
-        for ch in MULTI_BYTE_CHARS {
-            for inside in 1..ch.len() {
-                let head = "a".repeat(2000 - inside);
-                let preview = tool_result_preview(Value::String(format!("{head}{ch}tail")));
-                assert_eq!(preview, head, "{ch:?} cut {inside} byte(s) in");
-            }
-        }
+    fn a_tool_result_is_never_kept() {
+        let stats = parse(&[
+            serde_json::json!({"type": "user", "content": "Read it"}),
+            serde_json::json!({"type": "tool_use", "name": "Read", "input": {"file_path": "a"}}),
+            serde_json::json!({"type": "tool_result", "name": "Read", "content": "RESULT"}),
+            serde_json::json!({"type": "assistant", "content": "Done"}),
+        ]);
+        let text = serde_json::to_string(&stats.messages).unwrap();
+        assert!(!text.contains("RESULT"), "{text}");
+        assert!(!text.contains("\"a\""), "{text}");
+        assert_eq!(stats.messages.len(), 2, "{text}");
+        assert_eq!(stats.tool_call_count, 1);
+        assert_eq!(stats.files_modified, 0);
     }
 
     #[test]
-    fn tool_result_json_is_cut_on_a_character_boundary() {
-        // Non-string content is stored as its JSON text: `{"text":"..."}`.
-        let wrapper = r#"{"text":""#;
-        for ch in MULTI_BYTE_CHARS {
-            for inside in 1..ch.len() {
-                let head = "a".repeat(2000 - wrapper.len() - inside);
-                let content = serde_json::json!({ "text": format!("{head}{ch}tail") });
-                let preview = tool_result_preview(content);
-                assert_eq!(
-                    preview,
-                    format!("{wrapper}{head}"),
-                    "{ch:?} cut {inside} byte(s) in"
-                );
-            }
-        }
+    fn flat_lines_keep_their_turns_and_count_distinct_edited_files() {
+        let stats = parse(&[
+            serde_json::json!({"type": "user", "content": "Fix both", "timestamp": "2026-01-01T00:00:00Z"}),
+            serde_json::json!({"type": "tool_use", "name": "Edit", "input": {"file_path": "a"}}),
+            serde_json::json!({"type": "tool_use", "name": "Edit", "input": {"file_path": "a"}}),
+            serde_json::json!({"type": "tool_use", "name": "NotebookEdit", "input": {"notebook_path": "b"}}),
+            serde_json::json!({"type": "assistant", "content": "Fixed", "timestamp": "2026-01-01T00:00:09Z"}),
+        ]);
+        assert_eq!(stats.files_modified, 2);
+        assert_eq!(stats.duration_seconds, 9);
+        assert_eq!(stats.started_at, "2026-01-01T00:00:00Z");
+        assert_eq!(
+            stats.messages[1]["tool_calls"],
+            serde_json::json!([{"name": "Edit"}, {"name": "Edit"}, {"name": "NotebookEdit"}])
+        );
+        assert_eq!(stats.tool_counts.get("Edit"), Some(&2));
     }
 
     #[test]
-    fn tool_result_output_for_ascii_is_unchanged() {
-        let long = "a".repeat(2500);
-        assert_eq!(tool_result_preview(Value::String(long)), "a".repeat(2000));
-        assert_eq!(tool_result_preview(Value::String("short".into())), "short");
+    fn a_missing_file_is_empty() {
+        let stats = parse_transcript_stats("/nonexistent/transcript.jsonl");
+        assert!(stats.messages.is_empty());
+        assert_eq!(stats.tool_call_count, 0);
     }
 }

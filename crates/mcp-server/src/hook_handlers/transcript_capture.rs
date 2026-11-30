@@ -82,6 +82,9 @@ struct PendingTranscriptMessage {
     timestamp: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client_name: Option<String>,
+    /// The turn's file edits, by tool name only (see [`turn_file_edits`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Value>,
     #[serde(default)]
     attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -294,6 +297,7 @@ fn enqueue_message(
     idempotency_key: String,
     timestamp: String,
     client_name: Option<String>,
+    tool_calls: Option<Value>,
 ) -> bool {
     let now = Utc::now();
     with_locked_json_within(
@@ -321,6 +325,7 @@ fn enqueue_message(
                 content,
                 timestamp,
                 client_name,
+                tool_calls,
                 attempts: 0,
                 last_error: None,
             });
@@ -366,12 +371,14 @@ pub(crate) async fn append_user_prompt(
         "user",
         prepared,
         client_name.map(str::to_string),
+        None,
         PROMPT_CAPTURE_BUDGET,
     )
     .await;
 }
 
-/// Append a final assistant reply from `Stop` to the session transcript.
+/// Append a final assistant reply from `Stop` to the session transcript, with
+/// the turn's file edits (see [`turn_file_edits`]).
 pub(crate) async fn append_assistant_reply(
     config: &TranscriptHookConfig,
     input: &Value,
@@ -383,17 +390,108 @@ pub(crate) async fn append_assistant_reply(
         "assistant",
         prepared_reply.to_string(),
         None,
+        turn_file_edits(input),
         STOP_CAPTURE_BUDGET,
     )
     .await;
 }
 
+/// Tools that change files. A turn that called one did work: it did not only
+/// answer a question.
+const FILE_EDIT_TOOLS: [&str; 4] = ["Edit", "MultiEdit", "Write", "NotebookEdit"];
+/// Most file edits named on one reply.
+const MAX_TURN_FILE_EDITS: usize = 64;
+
+/// The file edits the agent made in the turn that just ended, read from the
+/// host's session file (`transcript_path`), as `[{"name": "Edit"}, ...]`: the
+/// tool names only, never their inputs or results. `None` when the turn edited
+/// nothing or the file cannot be read.
+///
+/// Claude Code's live capture otherwise stores a turn as a prompt and a reply,
+/// so a session that edited files looked like a question to resume until a
+/// session-end row arrived, which may never happen (ticket c218ccdd).
+pub(crate) fn turn_file_edits(input: &Value) -> Option<Value> {
+    let path = input
+        .get("transcript_path")
+        .or_else(|| input.get("transcriptPath"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let edits = file_edits_in_last_turn(&raw);
+    (!edits.is_empty()).then(|| {
+        Value::Array(
+            edits
+                .into_iter()
+                .map(|name| serde_json::json!({ "name": name }))
+                .collect(),
+        )
+    })
+}
+
+/// File-edit tool names called after the last prompt the person typed, oldest
+/// first. Read from the end of the session file, so a long session costs only
+/// its last turn.
+fn file_edits_in_last_turn(raw: &str) -> Vec<&'static str> {
+    let mut edits = Vec::new();
+    for line in raw.lines().rev() {
+        let Ok(entry) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        let content = entry.get("message").and_then(|m| m.get("content"));
+        match entry.get("type").and_then(Value::as_str) {
+            // A meta line (a command's output, a caveat) is not a prompt:
+            // reading past it can only add edits, never hide them.
+            Some("user")
+                if is_typed_prompt(content)
+                    && entry.get("isMeta").and_then(Value::as_bool) != Some(true) =>
+            {
+                break;
+            }
+            Some("assistant") => {
+                let blocks = content.and_then(Value::as_array);
+                for block in blocks.into_iter().flatten().rev() {
+                    if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                        continue;
+                    }
+                    let name = block.get("name").and_then(Value::as_str);
+                    if let Some(tool) = FILE_EDIT_TOOLS.iter().find(|tool| Some(**tool) == name) {
+                        edits.push(*tool);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    edits.reverse();
+    edits.truncate(MAX_TURN_FILE_EDITS);
+    edits
+}
+
+/// A user line holding words the person typed, not tool results.
+fn is_typed_prompt(content: Option<&Value>) -> bool {
+    match content {
+        Some(Value::String(text)) => !text.trim().is_empty(),
+        Some(Value::Array(blocks)) => {
+            blocks
+                .iter()
+                .any(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                && !blocks
+                    .iter()
+                    .any(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn record_and_drain(
     config: &TranscriptHookConfig,
     input: &Value,
     role: &str,
     content: String,
     client_name: Option<String>,
+    tool_calls: Option<Value>,
     budget: Duration,
 ) {
     let candidates = candidate_session_ids(input);
@@ -418,6 +516,7 @@ async fn record_and_drain(
             &timestamp,
             &idempotency_key,
             client_name.as_deref(),
+            tool_calls,
             deadline,
         )
         .await;
@@ -431,6 +530,7 @@ async fn record_and_drain(
         idempotency_key,
         timestamp,
         client_name,
+        tool_calls,
     );
 
     let deadline = Instant::now() + budget;
@@ -649,6 +749,7 @@ async fn direct_send_without_state(
     timestamp: &str,
     idempotency_key: &str,
     client_name: Option<&str>,
+    tool_calls: Option<Value>,
     deadline: Instant,
 ) -> Result<(), ApiAttemptError> {
     let msg = PendingTranscriptMessage {
@@ -658,6 +759,7 @@ async fn direct_send_without_state(
         content: content.to_string(),
         timestamp: timestamp.to_string(),
         client_name: client_name.map(str::to_string),
+        tool_calls,
         attempts: 0,
         last_error: None,
     };
@@ -789,11 +891,7 @@ async fn create_transcript_with_retries(
         "session_id": session_id,
         "source_type": "hook",
         "started_at": first_message.timestamp,
-        "messages": [{
-            "role": first_message.role,
-            "content": first_message.content,
-            "timestamp": first_message.timestamp,
-        }],
+        "messages": [message_payload(first_message)],
     });
     if let Some(obj) = payload.as_object_mut() {
         if let Some(ref ws_id) = config.workspace_id {
@@ -849,17 +947,27 @@ async fn create_transcript_with_retries(
     .await
 }
 
+/// One message as the transcript API takes it; `tool_calls` only when the
+/// turn edited files.
+fn message_payload(message: &PendingTranscriptMessage) -> Value {
+    let mut payload = serde_json::json!({
+        "role": message.role,
+        "content": message.content,
+        "timestamp": message.timestamp,
+    });
+    if let Some(tool_calls) = &message.tool_calls {
+        payload["tool_calls"] = tool_calls.clone();
+    }
+    payload
+}
+
 async fn append_message_with_retries(
     config: &TranscriptHookConfig,
     transcript_id: &str,
     message: &PendingTranscriptMessage,
     deadline: Instant,
 ) -> Result<(), ApiAttemptError> {
-    let payload = serde_json::json!({
-        "role": message.role,
-        "content": message.content,
-        "timestamp": message.timestamp,
-    });
+    let payload = message_payload(message);
 
     run_with_retries(deadline, |timeout| {
         let payload = payload.clone();
@@ -979,6 +1087,7 @@ mod tests {
             "k1".to_string(),
             "2026-11-27T08:00:00Z".to_string(),
             Some("claude".to_string()),
+            None,
         ));
         assert!(!enqueue_message(
             &path,
@@ -987,6 +1096,7 @@ mod tests {
             "k1".to_string(),
             "2026-11-27T08:00:00Z".to_string(),
             Some("claude".to_string()),
+            None,
         ));
         assert!(enqueue_message(
             &path,
@@ -994,6 +1104,7 @@ mod tests {
             "Reply 1".to_string(),
             "k2".to_string(),
             "2026-11-27T08:00:01Z".to_string(),
+            None,
             None,
         ));
 
@@ -1017,6 +1128,79 @@ mod tests {
             "k1".to_string(),
             "2026-11-27T08:00:00Z".to_string(),
             Some("claude".to_string()),
+            None,
         ));
+    }
+
+    #[test]
+    fn a_queued_reply_keeps_its_file_edits_for_the_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let edits = serde_json::json!([{"name": "Edit"}, {"name": "Write"}]);
+        assert!(enqueue_message(
+            &path,
+            "assistant",
+            "Done.".to_string(),
+            "k-edit".to_string(),
+            "2026-11-30T17:23:54Z".to_string(),
+            None,
+            Some(edits.clone()),
+        ));
+        record_delivery_failure(&path, "k-edit", "HTTP 503", false);
+        let state = read_state_snapshot(&path);
+        let payload = message_payload(&state.pending[0]);
+        assert_eq!(payload["tool_calls"], edits);
+        assert_eq!(payload["content"], "Done.");
+    }
+
+    #[test]
+    fn only_the_last_turns_file_edits_are_named() {
+        let line = |kind: &str, content: Value| {
+            serde_json::json!({"type": kind, "message": {"content": content}}).to_string()
+        };
+        let tool = |name: &str| {
+            line(
+                "assistant",
+                serde_json::json!([{"type": "tool_use", "name": name, "input": {"file_path": "a"}}]),
+            )
+        };
+        let result = || {
+            line(
+                "user",
+                serde_json::json!([{"type": "tool_result", "content": "ok"}]),
+            )
+        };
+        let raw = [
+            line("user", serde_json::json!("first")),
+            tool("Write"),
+            result(),
+            line(
+                "user",
+                serde_json::json!([{"type": "text", "text": "second"}]),
+            ),
+            serde_json::json!({"type": "user", "isMeta": true, "message": {"content": "caveat"}})
+                .to_string(),
+            tool("Read"),
+            result(),
+            tool("MultiEdit"),
+            "not json".to_string(),
+            tool("mcp__contextstream__context"),
+            tool("NotebookEdit"),
+            line(
+                "assistant",
+                serde_json::json!([{"type": "text", "text": "done"}]),
+            ),
+        ]
+        .join("\n");
+        assert_eq!(
+            file_edits_in_last_turn(&raw),
+            vec!["MultiEdit", "NotebookEdit"]
+        );
+        assert!(file_edits_in_last_turn(&line("user", serde_json::json!("hi"))).is_empty());
+        assert_eq!(turn_file_edits(&serde_json::json!({})), None);
+        assert_eq!(
+            turn_file_edits(&serde_json::json!({"transcript_path": "/nonexistent/x.jsonl"})),
+            None
+        );
     }
 }

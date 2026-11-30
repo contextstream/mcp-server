@@ -669,3 +669,175 @@ async fn stop_hook_ignores_failed_or_missing_transcript_and_keeps_checkpoint() {
 
     empty_handle.abort();
 }
+
+/// One line of a Claude Code session file (`transcript_path`).
+fn session_line(kind: &str, content: Value) -> String {
+    let role = if kind == "assistant" {
+        "assistant"
+    } else {
+        "user"
+    };
+    json!({
+        "type": kind,
+        "message": {"role": role, "content": content},
+        "timestamp": "2026-11-30T17:23:30.000Z",
+    })
+    .to_string()
+}
+
+fn tool_use(name: &str, input: Value) -> String {
+    session_line(
+        "assistant",
+        json!([{"type": "tool_use", "id": format!("toolu_{name}"), "name": name, "input": input}]),
+    )
+}
+
+fn tool_result(text: &str) -> String {
+    session_line(
+        "user",
+        json!([{"type": "tool_result", "tool_use_id": "toolu_x", "content": text}]),
+    )
+}
+
+/// The session file of a one-prompt edit turn, shaped like the Claude Code session that edited
+/// RouteScreen.tsx four times (ticket c218ccdd): ContextStream calls, reads, four edits, an
+/// answer. An earlier turn edited another file.
+fn write_edit_session(path: &Path) {
+    let edit = |old: &str| {
+        tool_use(
+            "Edit",
+            json!({
+                "file_path": "apps/driver/src/screens/RouteScreen.tsx",
+                "old_string": old,
+                "new_string": "formatStopLabel(i, stops.length, stop)",
+            }),
+        )
+    };
+    let lines = [
+        session_line("user", json!("Rename the depot constant.")),
+        tool_use("Edit", json!({"file_path": "apps/driver/src/depot.ts"})),
+        tool_result("ok"),
+        session_line("assistant", json!([{"type": "text", "text": "Renamed it."}])),
+        session_line(
+            "user",
+            json!("Show the stop label on the route screen with formatStopLabel instead of the hand-built one."),
+        ),
+        session_line("assistant", json!([{"type": "thinking", "thinking": "plan"}])),
+        tool_use("mcp__contextstream__init", json!({"folder_path": "/work"})),
+        tool_result("{\"session_id\":\"api\"}"),
+        tool_use("mcp__contextstream__search", json!({"query": "formatStopLabel"})),
+        tool_result("apps/driver/src/utils/formatStopLabel.ts"),
+        tool_use("Read", json!({"file_path": "apps/driver/src/screens/RouteScreen.tsx"})),
+        tool_result("SECRET FILE BODY"),
+        edit("import a"),
+        tool_result("ok"),
+        edit("{i + 1}. {stop}"),
+        tool_result("ok"),
+        edit("key={stop}"),
+        tool_result("ok"),
+        edit("</Text>"),
+        tool_result("ok"),
+        session_line(
+            "assistant",
+            json!([{"type": "text", "text": "The route screen now uses formatStopLabel."}]),
+        ),
+    ];
+    std::fs::write(path, format!("{}\n", lines.join("\n"))).unwrap();
+}
+
+/// Ticket c218ccdd: the live capture stored a one-prompt edit session as a prompt and an answer
+/// with no tool calls, and no session-end row followed, so resume skipped it as a one-shot. The
+/// Stop hook names the turn's file edits on the reply: the tool names only, never their inputs or
+/// results, and not the reads, searches or ContextStream calls a question also makes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_hook_names_the_turns_file_edits_on_the_reply() {
+    let (api_url, captured, server_handle) = spawn_mock_api(TranscriptBehavior::MatchSession {
+        expected_session_id: Some("sess-edit-1".to_string()),
+        append_status: StatusCode::OK,
+    })
+    .await;
+    let sandbox = Sandbox::new(&api_url);
+    sandbox.write_hosted_mcp_headers("true", "true");
+    let transcript_path = sandbox.repo.join("edit-session.jsonl");
+    write_edit_session(&transcript_path);
+
+    let out = sandbox.run_hook(
+        "stop",
+        &json!({
+            "session_id": "sess-edit-1",
+            "cwd": sandbox.repo,
+            "transcript_path": transcript_path,
+            "last_assistant_message": "The route screen now uses formatStopLabel.",
+        }),
+        &[],
+    );
+    assert_empty_hook_output(&out, "stop after edits");
+    let appended = transcript_append_bodies(&captured);
+    assert_eq!(appended.len(), 1, "{:?}", *captured.lock().unwrap());
+    assert_eq!(
+        appended[0]["tool_calls"],
+        json!([{"name": "Edit"}, {"name": "Edit"}, {"name": "Edit"}, {"name": "Edit"}]),
+        "the four edits of this turn, by name only: {}",
+        appended[0]
+    );
+    let body = appended[0].to_string();
+    for private in ["RouteScreen.tsx", "old_string", "SECRET FILE BODY", "depot"] {
+        assert!(!body.contains(private), "{private} leaked into {body}");
+    }
+
+    server_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_hook_sends_no_tool_calls_for_a_turn_that_only_answered() {
+    let (api_url, captured, server_handle) = spawn_mock_api(TranscriptBehavior::MatchSession {
+        expected_session_id: Some("sess-question-1".to_string()),
+        append_status: StatusCode::OK,
+    })
+    .await;
+    let sandbox = Sandbox::new(&api_url);
+    sandbox.write_hosted_mcp_headers("true", "true");
+    let transcript_path = sandbox.repo.join("question-session.jsonl");
+    let lines = [
+        session_line("user", json!("Rename the depot constant.")),
+        tool_use("Write", json!({"file_path": "apps/driver/src/depot.ts"})),
+        tool_result("ok"),
+        session_line(
+            "user",
+            json!([{"type": "text", "text": "What did my agents get done today?"}]),
+        ),
+        tool_use(
+            "mcp__contextstream__context",
+            json!({"user_message": "today"}),
+        ),
+        tool_result("three runs"),
+        tool_use("Read", json!({"file_path": "README.md"})),
+        tool_result("readme"),
+        session_line(
+            "assistant",
+            json!([{"type": "text", "text": "Three runs finished."}]),
+        ),
+    ];
+    std::fs::write(&transcript_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+    let out = sandbox.run_hook(
+        "stop",
+        &json!({
+            "session_id": "sess-question-1",
+            "cwd": sandbox.repo,
+            "transcript_path": transcript_path,
+            "last_assistant_message": "Three runs finished.",
+        }),
+        &[],
+    );
+    assert_empty_hook_output(&out, "stop after a question");
+    let appended = transcript_append_bodies(&captured);
+    assert_eq!(appended.len(), 1, "{:?}", *captured.lock().unwrap());
+    assert!(
+        appended[0].get("tool_calls").is_none(),
+        "a turn that edited nothing names no tool calls: {}",
+        appended[0]
+    );
+
+    server_handle.abort();
+}

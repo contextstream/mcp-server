@@ -122,6 +122,12 @@ enum Commands {
         #[arg(long, short = 'y', alias = "non-interactive")]
         yes: bool,
 
+        /// Try ContextStream as a guest, with no sign-up, when no sign-in is
+        /// saved yet. The work is kept when you create a free account later
+        /// (`contextstream-mcp upgrade`).
+        #[arg(long, conflicts_with_all = ["profile", "profile_file"])]
+        guest: bool,
+
         /// Enable remote checks, including more engines when this project needs them.
         #[arg(long, conflicts_with = "no_remote_checks")]
         remote_checks: bool,
@@ -251,6 +257,14 @@ enum Commands {
 
     /// Show version, build, security, and connection info
     About,
+
+    /// Keep your guest trial's work as a free account (or Pro): prints and
+    /// opens a one-click link. Nothing to reinstall or reconnect.
+    Upgrade {
+        /// Continue to Pro instead of the free plan
+        #[arg(long)]
+        pro: bool,
+    },
 
     /// Run HTTP gateway mode
     #[command(hide = true)]
@@ -1257,6 +1271,7 @@ async fn run_command(command: Option<Commands>) -> Result<()> {
         }
         Some(Commands::Setup {
             yes,
+            guest,
             remote_checks,
             no_remote_checks,
             account_learning,
@@ -1273,10 +1288,18 @@ async fn run_command(command: Option<Commands>) -> Result<()> {
         }) => {
             setup::safe_edit::set_dry_run(dry_run);
             setup::set_keep_claude_auto_memory(keep_claude_auto_memory);
+            setup::set_guest_requested(guest);
             // `--yes` and a setup profile run unattended: they keep a key
             // that belongs to another account unless --switch-account is given.
             if yes || profile.is_some() || profile_file.is_some() {
                 setup::account_switch::set_questions_allowed(false);
+            }
+            if dry_run && guest {
+                eprintln!(
+                    "Setup failed: --dry-run cannot start a guest trial because starting one \
+                     creates server-side state. Run without --dry-run."
+                );
+                std::process::exit(1);
             }
             if dry_run && profile.is_some() {
                 eprintln!(
@@ -1350,6 +1373,13 @@ async fn run_command(command: Option<Commands>) -> Result<()> {
 
         Some(Commands::About) => {
             run_about().await;
+        }
+
+        Some(Commands::Upgrade { pro }) => {
+            if let Err(error) = setup::run_upgrade(pro).await {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
         }
 
         Some(Commands::Http { host, port }) => {
@@ -4600,7 +4630,7 @@ async fn run_limited_mode_server() -> Result<()> {
         config.clone(),
     ));
     let registry = mcp_server::limited_mode::build_limited_registry(&config, session.clone());
-    server::run_server_with_registry(config, client, session, registry).await
+    server::run_limited_server_with_registry(config, client, session, registry).await
 }
 
 const MCP_WIRE_TOKENIZER_WARM_LATENCY_MS_BUCKETS: [f64; 13] = [

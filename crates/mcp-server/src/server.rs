@@ -1103,14 +1103,36 @@ pub async fn run_server(
     run_server_with_registry(config, client, session, registry).await
 }
 
-/// Run the stdio transport with a caller-supplied registry. Limited mode
-/// (no credentials) passes a two-tool registry; the normal path passes the
-/// full `build_registry` output.
+/// Run the stdio transport with a caller-supplied registry (the full
+/// `build_registry` output).
 pub async fn run_server_with_registry(
     config: Config,
     client: ContextStreamClient,
     session: Arc<SessionManager>,
     registry: ToolRegistry,
+) -> Result<()> {
+    run_server_with_registry_mode(config, client, session, registry, false).await
+}
+
+/// Run the stdio transport in limited mode (no credentials yet) with the
+/// two-tool registry. Once `account` saves credentials the transport swaps in
+/// the full stack and, when the client was told at initialize that tools may
+/// change, sends `notifications/tools/list_changed`; no reconnect needed.
+pub async fn run_limited_server_with_registry(
+    config: Config,
+    client: ContextStreamClient,
+    session: Arc<SessionManager>,
+    registry: ToolRegistry,
+) -> Result<()> {
+    run_server_with_registry_mode(config, client, session, registry, true).await
+}
+
+async fn run_server_with_registry_mode(
+    config: Config,
+    client: ContextStreamClient,
+    session: Arc<SessionManager>,
+    registry: ToolRegistry,
+    limited: bool,
 ) -> Result<()> {
     // Record process start time for binary mtime comparison during auto-update exec
     record_process_start();
@@ -1165,10 +1187,124 @@ pub async fn run_server_with_registry(
     // Stdio is the only single-user local lane. Install its marker explicitly
     // so missing/lost task-local identity can fail closed instead of being
     // inferred as local by cache code.
+    // Guest-trial notices read local credentials: the local stdio server only.
+    crate::guest_trial::enable_result_notices();
+
     run_with_session_key(SessionKey::Local, || async move {
-        run_stdio_transport(registry, client, session, telemetry).await
+        run_stdio_transport(registry, client, session, telemetry, limited).await
     })
     .await
+}
+
+/// What the stdio transport serves with. Limited mode starts with the
+/// two-tool stack and swaps in the full one after an account is connected.
+struct StdioStack {
+    registry: Arc<ToolRegistry>,
+    client: Arc<ContextStreamClient>,
+    session: Arc<SessionManager>,
+    telemetry: AgenticTelemetry,
+}
+
+/// The stack shared by the reader loop and the tool-call task. Each request
+/// takes the current one; a swap affects the requests after it.
+#[derive(Clone)]
+struct SharedStack(Arc<std::sync::RwLock<Arc<StdioStack>>>);
+
+impl SharedStack {
+    fn new(stack: StdioStack) -> Self {
+        Self(Arc::new(std::sync::RwLock::new(Arc::new(stack))))
+    }
+
+    fn current(&self) -> Arc<StdioStack> {
+        self.0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn replace(&self, stack: StdioStack) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(stack);
+    }
+}
+
+/// Limited-mode bookkeeping for the live switch to the full tool set.
+#[derive(Default)]
+struct LimitedSwitch {
+    /// The client's initialize params, replayed on the full registry.
+    initialize_params: std::sync::Mutex<Option<serde_json::Value>>,
+    /// Whether the client was told `tools.listChanged: true`.
+    told_list_changed: std::sync::atomic::AtomicBool,
+    /// Whether the full stack is serving now.
+    switched: std::sync::atomic::AtomicBool,
+}
+
+/// Build the full stack from the credentials `account` just saved, exactly as
+/// a fresh start with credentials would (`load_config`, client, session,
+/// `build_registry`).
+async fn build_full_stdio_stack() -> Result<StdioStack> {
+    let config = crate::config::load_config()?;
+    if config.is_review_credential_only() {
+        anyhow::bail!("review-credential configuration cannot switch to the full tool set");
+    }
+    let client = ContextStreamClient::new(config.clone());
+    let session = Arc::new(SessionManager::new(client.clone(), config.clone()));
+    session.register_session_refresh_hook().await;
+    let registry = build_registry(&config, client.clone(), session.clone());
+    let telemetry = AgenticTelemetry::new(client.clone(), session.clone());
+    if config.api_key.is_some() || config.jwt.is_some() {
+        domains::index_keeper::spawn_keep_warm_daemon(client.clone());
+    }
+    Ok(StdioStack {
+        registry: Arc::new(registry),
+        client: Arc::new(client),
+        session,
+        telemetry,
+    })
+}
+
+/// After a limited-mode tool call: if `account` saved credentials, swap in
+/// the full stack. Returns whether the client should hear list_changed.
+async fn switch_to_full_stack_if_requested(shared: &SharedStack, switch: &LimitedSwitch) -> bool {
+    use std::sync::atomic::Ordering;
+    if switch.switched.load(Ordering::SeqCst) || !crate::limited_mode::take_full_mode_request() {
+        return false;
+    }
+    let stack = match build_full_stdio_stack().await {
+        Ok(stack) => stack,
+        Err(error) => {
+            // The account result already told the agent how to reconnect.
+            debug!(%error, "could not switch to the full tool set in place");
+            return false;
+        }
+    };
+    let params = switch
+        .initialize_params
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(params) = params.as_ref() {
+        stack
+            .registry
+            .apply_initialize_surface_profile(surface_profile_from_initialize_params(params));
+        stack.telemetry.update_initialize_hints(params).await;
+    }
+    shared.replace(stack);
+    switch.switched.store(true, Ordering::SeqCst);
+    crate::limited_mode::set_live_tool_swap_available(false);
+    info!("account connected; full tool set enabled in place");
+    switch.told_list_changed.load(Ordering::SeqCst)
+}
+
+/// A limited-mode initialize answer that says tools may change, so the
+/// client lists them again after the switch.
+fn with_tools_list_changed(response: &str) -> Option<String> {
+    let mut value: serde_json::Value = serde_json::from_str(response).ok()?;
+    let tools = value.pointer_mut("/result/capabilities/tools")?;
+    tools["listChanged"] = serde_json::Value::Bool(true);
+    serde_json::to_string(&value).ok()
 }
 
 /// Pinned-vocabulary warm-up for exact whole-wire token accounting.
@@ -1244,6 +1380,7 @@ async fn run_stdio_transport(
     client: ContextStreamClient,
     session: Arc<SessionManager>,
     telemetry: AgenticTelemetry,
+    limited: bool,
 ) -> Result<()> {
     use crate::transport::stdio_peer::{read_client, LineWriter, StdioPeer};
 
@@ -1256,15 +1393,18 @@ async fn run_stdio_transport(
         queue,
     ));
 
-    let registry = Arc::new(registry);
-    let client = Arc::new(client);
+    let shared = SharedStack::new(StdioStack {
+        registry: Arc::new(registry),
+        client: Arc::new(client),
+        session,
+        telemetry,
+    });
+    let switch = limited.then(|| Arc::new(LimitedSwitch::default()));
     let (tool_calls, queued_calls) = tokio::sync::mpsc::channel::<QueuedToolCall>(64);
     let tool_call_task = tokio::spawn(run_stdio_tool_calls(
         queued_calls,
-        registry.clone(),
-        client.clone(),
-        session.clone(),
-        telemetry.clone(),
+        shared.clone(),
+        switch.clone(),
         writer.clone(),
         peer.clone(),
     ));
@@ -1280,6 +1420,25 @@ async fn run_stdio_transport(
     let mut client_name: Option<String> = None;
 
     while let Some(line) = incoming.recv().await {
+        let stack = shared.current();
+        let StdioStack {
+            registry,
+            client,
+            session,
+            telemetry,
+        } = &*stack;
+        // After a live switch from limited mode, a client that was told
+        // tools may change hears the full stack's own changes too.
+        if let Some(switch) = switch.as_ref() {
+            use std::sync::atomic::Ordering;
+            if switch.switched.load(Ordering::SeqCst)
+                && switch.told_list_changed.load(Ordering::SeqCst)
+            {
+                announces_tool_changes = !registry.is_review_credential_only()
+                    && (registry.get(domains::slipstream::TOOL_NAME).is_some()
+                        || lists_hosted_tools(registry));
+            }
+        }
         // Parse JSON-RPC request
         let request: serde_json::Value = match serde_json::from_str(&line) {
             Ok(v) => v,
@@ -1339,15 +1498,35 @@ async fn run_stdio_transport(
         }
 
         let wire_observation = mcp_tools::wire_tokens::WireTokenObservation::default();
-        let response = handle_request(
-            &registry,
-            &client,
-            &session,
-            &telemetry,
+        let mut response = handle_request(
+            registry,
+            client,
+            session,
+            telemetry,
             request,
             wire_observation.clone(),
         )
         .await;
+
+        // Limited mode: say tools may change, so a connect can turn the full
+        // tool set on without a reconnect.
+        if legacy_initialize {
+            if let Some(switch) = switch.as_ref() {
+                use std::sync::atomic::Ordering;
+                if !switch.switched.load(Ordering::SeqCst) {
+                    if let Some(rewritten) = with_tools_list_changed(&response) {
+                        response = rewritten;
+                        *switch
+                            .initialize_params
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            Some(params.clone());
+                        switch.told_list_changed.store(true, Ordering::SeqCst);
+                        crate::limited_mode::set_live_tool_swap_available(true);
+                    }
+                }
+            }
+        }
 
         // Don't write empty responses (e.g. for notifications)
         if !response.is_empty() {
@@ -1369,7 +1548,7 @@ async fn run_stdio_transport(
         if legacy_initialize {
             announces_tool_changes = !registry.is_review_credential_only()
                 && (registry.get(domains::slipstream::TOOL_NAME).is_some()
-                    || lists_hosted_tools(&registry));
+                    || lists_hosted_tools(registry));
         }
     }
     debug!("Client disconnected");
@@ -1386,14 +1565,19 @@ async fn run_stdio_transport(
 /// ready, while the reader loop keeps answering everything else (#478).
 async fn run_stdio_tool_calls(
     mut calls: tokio::sync::mpsc::Receiver<QueuedToolCall>,
-    registry: Arc<ToolRegistry>,
-    client: Arc<ContextStreamClient>,
-    session: Arc<SessionManager>,
-    telemetry: AgenticTelemetry,
+    shared: SharedStack,
+    switch: Option<Arc<LimitedSwitch>>,
     writer: Arc<crate::transport::stdio_peer::LineWriter<tokio::io::Stdout>>,
     peer: Arc<crate::transport::stdio_peer::StdioPeer<tokio::io::Stdout>>,
 ) -> Result<()> {
     while let Some(call) = calls.recv().await {
+        let stack = shared.current();
+        let StdioStack {
+            registry,
+            client,
+            session,
+            telemetry,
+        } = &*stack;
         let QueuedToolCall {
             request,
             params,
@@ -1405,10 +1589,10 @@ async fn run_stdio_tool_calls(
         let wire_observation = mcp_tools::wire_tokens::WireTokenObservation::default();
         let request_id = request.get("id").cloned();
         let handled = handle_request(
-            &registry,
-            &client,
-            &session,
-            &telemetry,
+            registry,
+            client,
+            session,
+            telemetry,
             request,
             wire_observation.clone(),
         );
@@ -1448,13 +1632,21 @@ async fn run_stdio_tool_calls(
             writer.write_line(&response).await?;
         }
 
+        // Limited mode: `account` saved credentials, so serve the full tool
+        // set from now on and tell a client that listens to list it again.
+        if let Some(switch) = switch.as_ref() {
+            if switch_to_full_stack_if_requested(&shared, switch).await {
+                writer.write_line(TOOLS_LIST_CHANGED_NOTIFICATION).await?;
+            }
+        }
+
         // A call may have changed what tools/list would show of Slipstream (init moved
         // the session to another workspace, an agent was turned on): say so, and the
         // client lists tools again.
         if announces_tool_changes {
-            let notice = match slipstream_list_changed_notice(&registry, &client, &session).await {
+            let notice = match slipstream_list_changed_notice(registry, client, session).await {
                 Some(notice) => Some(notice),
-                None => hosted_tools_list_changed_notice(&registry, &client, &session).await,
+                None => hosted_tools_list_changed_notice(registry, client, session).await,
             };
             if let Some(notice) = notice {
                 writer.write_line(notice).await?;
@@ -2650,6 +2842,17 @@ async fn handle_request_dispatch(
                     let mut payload =
                         mcp_tools::wire_tokens::tool_result_payload(&result, &context);
                     with_input_required(&mut payload);
+                    // A guest trial: its limits become the upgrade result, and at
+                    // most one short trial notice rides along (local stdio only).
+                    if !review_cred_only {
+                        crate::guest_trial::decorate_tool_result(
+                            client,
+                            &mcp_client::auth::api_base(),
+                            tool_name,
+                            &mut payload,
+                        )
+                        .await;
+                    }
                     if !review_cred_only {
                         crate::hook_handlers::mid_run_notices::attach_to_tool_result(
                             &mut payload,
@@ -2673,16 +2876,30 @@ async fn handle_request_dispatch(
                     {
                         return json_rpc_error(id, -32602, &e.user_facing_message());
                     }
-                    let mut result = match &e {
-                        mcp_types::Error::InsufficientCredits {
-                            required,
-                            available,
-                            ..
-                        } => {
-                            let rich = mcp_types::tool::ToolResult::credits_exhausted(
-                                *required, *available,
-                            );
-                            let content: Vec<serde_json::Value> = rich.content.iter().map(|c| match c {
+                    // A guest trial's credit or project limit becomes the upgrade
+                    // result (local stdio only; never echoes the server's text).
+                    let guest_limit = if review_cred_only {
+                        None
+                    } else {
+                        crate::guest_trial::limit_result_for_error(
+                            &e,
+                            &mcp_client::auth::api_base(),
+                        )
+                        .await
+                    };
+                    let mut result = if let Some(payload) = guest_limit {
+                        payload
+                    } else {
+                        match &e {
+                            mcp_types::Error::InsufficientCredits {
+                                required,
+                                available,
+                                ..
+                            } => {
+                                let rich = mcp_types::tool::ToolResult::credits_exhausted(
+                                    *required, *available,
+                                );
+                                let content: Vec<serde_json::Value> = rich.content.iter().map(|c| match c {
                                 mcp_types::tool::ContentItem::Text { text } => serde_json::json!({"type": "text", "text": text}),
                                 mcp_types::tool::ContentItem::Image { data, mime_type } => serde_json::json!({"type": "image", "data": data, "mimeType": mime_type}),
                                 mcp_types::tool::ContentItem::Resource { uri, mime_type } => {
@@ -2694,25 +2911,26 @@ async fn handle_request_dispatch(
                                     serde_json::to_value(link).unwrap_or_default()
                                 }
                             }).collect();
-                            serde_json::json!({
-                                "content": content,
-                                "isError": true
-                            })
-                        }
-                        _ => {
-                            if e.is_non_blocking_parser_error() {
-                                tracing::debug!(
-                                    error = %e,
-                                    "suppressed non-blocking ParserError in stdio tool response"
-                                );
+                                serde_json::json!({
+                                    "content": content,
+                                    "isError": true
+                                })
                             }
-                            serde_json::json!({
-                                "content": [{
-                                    "type": "text",
-                                    "text": format!("[ERROR] {}", e.user_facing_message())
-                                }],
-                                "isError": true
-                            })
+                            _ => {
+                                if e.is_non_blocking_parser_error() {
+                                    tracing::debug!(
+                                        error = %e,
+                                        "suppressed non-blocking ParserError in stdio tool response"
+                                    );
+                                }
+                                serde_json::json!({
+                                    "content": [{
+                                        "type": "text",
+                                        "text": format!("[ERROR] {}", e.user_facing_message())
+                                    }],
+                                    "isError": true
+                                })
+                            }
                         }
                     };
                     if let Some(title) = call_title.as_ref() {
@@ -3370,6 +3588,48 @@ mod tests {
     use super::*;
     use mcp_types::MCP_PROTOCOL_2024_11_05;
 
+    #[test]
+    fn limited_initialize_answer_says_tools_may_change() {
+        let response = r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"tools":{"listChanged":false}},"protocolVersion":"2024-11-05"}}"#;
+        let rewritten = with_tools_list_changed(response).expect("an initialize answer");
+        let value: serde_json::Value = serde_json::from_str(&rewritten).unwrap();
+        assert_eq!(
+            value["result"]["capabilities"]["tools"]["listChanged"],
+            true
+        );
+        assert_eq!(value["result"]["protocolVersion"], "2024-11-05");
+        // Anything else is left alone.
+        assert!(with_tools_list_changed(r#"{"jsonrpc":"2.0","id":1,"error":{}}"#).is_none());
+    }
+
+    #[test]
+    fn a_switch_is_only_made_when_account_asked_for_it() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let config = Config {
+            api_key: None,
+            jwt: None,
+            ..Config::default()
+        };
+        let client = ContextStreamClient::new(config.clone());
+        let session = Arc::new(SessionManager::new(client.clone(), config.clone()));
+        let registry = crate::limited_mode::build_limited_registry(&config, session.clone());
+        let telemetry = AgenticTelemetry::new(client.clone(), session.clone());
+        let shared = SharedStack::new(StdioStack {
+            registry: Arc::new(registry),
+            client: Arc::new(client),
+            session,
+            telemetry,
+        });
+        let switch = LimitedSwitch::default();
+        let _ = crate::limited_mode::take_full_mode_request();
+        assert!(!rt.block_on(switch_to_full_stack_if_requested(&shared, &switch)));
+        assert!(!switch.switched.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(shared.current().registry.len(), 2);
+    }
+
     fn test_registry(mut config: Config) -> ToolRegistry {
         config.api_key = Some("test-api-key".to_string());
         let client = ContextStreamClient::new(config.clone());
@@ -3548,7 +3808,7 @@ mod tests {
     const EXPECTED_BROAD_SCHEMA_CONTRACTS: &[(&str, &str)] = &[
         (
             "account",
-            "78d98c93e037399612ec80b4843598b1a738a4f800f0d0029881c358357907b4",
+            "bcc1734e7d02906eebda146b502e0c27065acb2186e4599d2de959a45d994b15",
         ),
         (
             "answer",

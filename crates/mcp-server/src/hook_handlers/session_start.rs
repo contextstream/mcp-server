@@ -92,9 +92,19 @@ pub async fn handle() -> Result<()> {
     // Reconcile unflushed local edits (P6 content freshness): drain
     // `dirty-files.json` concurrently with the context fetch so it adds no
     // latency to the session-start budget. Best-effort + bounded + non-billed.
-    let ((restored_context, context, standing_rules, refreshed_hints), _) = tokio::join!(
+    // A guest trial on this machine: one compact status line (no network and
+    // no line without a saved trial; bounded and failure-tolerant otherwise).
+    let guest_fut = async {
+        if config.api_key.is_empty() {
+            None
+        } else {
+            crate::guest_trial::session_start_hook_line(&config.api_url, &config.api_key).await
+        }
+    };
+    let ((restored_context, context, standing_rules, refreshed_hints), _, guest_line) = tokio::join!(
         context_fut,
         super::dirty_drain::drain_best_effort(std::time::Duration::from_secs(8)),
+        guest_fut,
     );
 
     let mut output_text = String::from("\u{2b21} ContextStream \u{2014} Smart Context & Memory\n");
@@ -140,6 +150,12 @@ pub async fn handle() -> Result<()> {
         IndexInfo::BridgeStopped => {
             output_text.push_str("\n\u{26a0} This checkout is linked, but the ContextStream sync bridge is not running, so its changes are not uploaded and search can be out of date. Run `contextstream-mcp doctor --only-configured --repair --scope=all` to start it.\n");
         }
+    }
+
+    if let Some(line) = guest_line.as_deref() {
+        output_text.push_str("\n\n");
+        output_text.push_str(line);
+        output_text.push('\n');
     }
 
     // Indexing paused because the account is out of credits: told once.

@@ -1056,8 +1056,36 @@ fn is_boundary(c: Option<char>) -> bool {
 }
 
 /// Redact credential-shaped tokens that must never be persisted anywhere:
-/// API keys (`cbiq_…`) and setup tokens (`cbst_…`).
+/// API keys (`cbiq_…`), setup tokens (`cbst_…`), and the one-time secret in a
+/// guest claim link's fragment (`…/claim#h=<secret>`).
 pub fn scrub_credential_tokens(text: &str) -> String {
+    scrub_claim_fragments(&scrub_key_tokens(text))
+}
+
+/// `#h=<base64url>` (a guest trial's claim link) → `#h=[redacted]`.
+fn scrub_claim_fragments(text: &str) -> String {
+    const MARK: &str = "#h=";
+    if !text.contains(MARK) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find(MARK) {
+        let (before, after) = rest.split_at(index + MARK.len());
+        out.push_str(before);
+        let secret_len = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '='))
+            .unwrap_or(after.len());
+        if secret_len > 0 {
+            out.push_str("[redacted]");
+        }
+        rest = &after[secret_len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn scrub_key_tokens(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
@@ -1243,6 +1271,12 @@ mod account_scrub_tests {
         assert_eq!(
             scrub_credential_tokens("no secrets 123456"),
             "no secrets 123456"
+        );
+        assert_eq!(
+            scrub_credential_tokens(
+                "open https://contextstream.io/claim#h=AbC-12_x9&intent=free now"
+            ),
+            "open https://contextstream.io/claim#h=[redacted]&intent=free now"
         );
     }
 

@@ -22,6 +22,7 @@ pub mod auth;
 pub mod await_answer;
 pub mod config;
 pub mod connect;
+pub mod guest_trial;
 pub mod hook_handlers;
 pub mod hooks;
 pub mod hosted_run;

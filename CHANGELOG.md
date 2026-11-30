@@ -8,6 +8,7 @@
 - A deletion for a path recreated while a request was being prepared is withdrawn before it is sent, and the path stays eligible for the next pass.
 - The PostToolUse hook no longer spends its whole budget waiting for the dirty-file ledger: after a bounded wait it saves the edit to a separate retry folder (files created with mode `0600`), and the next drain folds it in.
 - `forget_local` keeps the checkout bound while uploads are pending, and clears the local association when the checkout or the write outcome cannot be resolved.
+- `sha2` is updated from 0.11.2, which was yanked, to 0.11.3.
 
 ## 1.0.122
 

@@ -39937,6 +39937,45 @@ mod tests {
         );
     }
 
+    /// A session capsule for anyone but its creator does not ask for the
+    /// creator's personal items on their behalf: the server reads an explicit
+    /// include_personal: true as the creator's choice for that audience.
+    #[test]
+    fn a_session_capsule_asks_for_personal_items_only_for_its_creator() {
+        let config = Config {
+            default_workspace_id: Some(Uuid::new_v4()),
+            ..Config::default()
+        };
+        let body = |audience: Option<&str>, include_personal: Option<bool>| {
+            CreateCapsuleParams {
+                scope: Some("session".to_string()),
+                session_id: Some("session-123".to_string()),
+                audience: audience.map(str::to_string),
+                include_personal,
+                ..CreateCapsuleParams::default()
+            }
+            .with_defaults(&config)
+        };
+        for audience in [None, Some("self")] {
+            assert_eq!(
+                body(audience, None).get("include_personal"),
+                Some(&serde_json::json!(true)),
+                "{audience:?}"
+            );
+        }
+        for audience in ["team", "external_agent", "public_link", "support"] {
+            assert!(
+                body(Some(audience), None).get("include_personal").is_none(),
+                "{audience}"
+            );
+            assert_eq!(
+                body(Some(audience), Some(true)).get("include_personal"),
+                Some(&serde_json::json!(true)),
+                "{audience}: the caller's own choice is sent"
+            );
+        }
+    }
+
     #[test]
     fn create_capsule_params_with_defaults_forwards_session_scope() {
         let workspace_id = Uuid::new_v4();

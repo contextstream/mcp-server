@@ -41,6 +41,7 @@ pub(crate) mod run_progress;
 pub(crate) mod run_step_labels;
 mod save_intent;
 pub mod session_end;
+mod session_file;
 pub mod session_start;
 pub(crate) mod speculative;
 pub mod stop;

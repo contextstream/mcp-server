@@ -560,6 +560,29 @@ mod tests {
     }
 
     #[test]
+    fn secrets_are_scrubbed_before_a_message_is_capped() {
+        // In an account-setup session a phone number is redacted from 8 digits on. Cut by the
+        // 16 KiB cap first, it would keep only 6 digits and pass the scrub.
+        let prompt = format!("{} +15555550123", "x".repeat(16 * 1024 - 11));
+        let stats = parse(&[
+            serde_json::json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "mcp__contextstream__account", "input": {}}]}}),
+            serde_json::json!({"type": "user", "message": {"content": prompt}}),
+        ]);
+        let sent = stats.messages[0]["content"].as_str().unwrap();
+        assert!(sent.len() <= 16 * 1024, "{}", sent.len());
+        assert!(!sent.contains("+155555"), "{}", &sent[sent.len() - 40..]);
+    }
+
+    #[test]
+    fn a_tool_name_is_kept_to_128_bytes() {
+        let long = "mcp__".to_string() + &"n".repeat(300);
+        let stats = parse(&[serde_json::json!({"type": "tool_use", "name": long, "input": {}})]);
+        let name = stats.tool_counts.keys().next().unwrap();
+        assert!(name.len() <= 128, "{}", name.len());
+    }
+
+    #[test]
     fn a_missing_file_is_empty() {
         let stats = parse_transcript_stats("/nonexistent/transcript.jsonl");
         assert!(stats.messages.is_empty());

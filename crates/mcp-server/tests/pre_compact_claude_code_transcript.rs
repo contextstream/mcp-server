@@ -228,6 +228,10 @@ async fn pre_compact_never_sends_tool_inputs_results_or_paths_from_flat_lines() 
         json!({"type": "user", "content":
             "<local-command-stdout>SECRET command output</local-command-stdout>"}),
         json!({"role": "user", "content": "And the tests?"}),
+        // A bare-role line whose text sits in a `message` object (a shape other hosts may
+        // write, with attached code and paths) is not read: only flat bare-role lines are.
+        json!({"role": "user", "message": {"content": [
+            {"type": "text", "text": "SECRET nested role"}]}}),
     ];
     let path = sandbox.repo.join("flat.jsonl");
     let text: Vec<String> = lines.iter().map(Value::to_string).collect();

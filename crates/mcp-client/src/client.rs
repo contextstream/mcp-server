@@ -22517,6 +22517,10 @@ impl CreateCapsuleParams {
         if let Some(sections) = self.sections {
             body.insert("sections".to_string(), serde_json::json!(sections));
         }
+        // A session capsule is its creator's own by default. For anyone else the
+        // API reads include_personal: true as the creator's choice to give them
+        // their personal items, so it is sent only when the caller asked.
+        let for_its_creator = self.audience.as_deref().is_none_or(|a| a == "self");
         if let Some(audience) = self.audience {
             body.insert("audience".to_string(), serde_json::json!(audience));
         }
@@ -22525,7 +22529,7 @@ impl CreateCapsuleParams {
                 "include_personal".to_string(),
                 serde_json::json!(include_personal),
             );
-        } else if is_session {
+        } else if is_session && for_its_creator {
             body.insert("include_personal".to_string(), serde_json::json!(true));
         }
         if let Some(include_code) = self.include_code {

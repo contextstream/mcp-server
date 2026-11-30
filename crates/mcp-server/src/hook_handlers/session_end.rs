@@ -165,6 +165,8 @@ const FILE_EDIT_TOOLS: [&str; 4] = ["Edit", "MultiEdit", "Write", "NotebookEdit"
 const MAX_TURN_FILE_EDITS: usize = 64;
 /// Most tool names counted in `tool_counts`; later new names are only in `tool_call_count`.
 const MAX_TOOL_COUNT_NAMES: usize = 64;
+/// Longest tool name kept, in bytes.
+const MAX_TOOL_NAME_BYTES: usize = 128;
 /// The reply of a turn that edited files and wrote no text.
 const EDITS_ONLY_REPLY: &str = "(edited files)";
 /// Tags of the lines Claude Code writes for slash commands and shell mode.
@@ -196,11 +198,11 @@ impl Turn {
         }
         let mut message = serde_json::json!({
             "role": "assistant",
-            "content": capped(&if turn.reply.is_empty() {
+            "content": if turn.reply.is_empty() {
                 EDITS_ONLY_REPLY.to_string()
             } else {
                 turn.reply.join("\n\n")
-            }),
+            },
             "timestamp": turn.timestamp,
         });
         if !turn.edits.is_empty() {
@@ -227,7 +229,8 @@ impl Turn {
 fn parse_transcript_stats(transcript_path: &str) -> TranscriptStats {
     // A file that is not all UTF-8 still yields its readable lines.
     let content = match std::fs::read(transcript_path) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Ok(bytes) => String::from_utf8(bytes)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
         Err(_) => return TranscriptStats::default(),
     };
 
@@ -242,6 +245,8 @@ fn parse_transcript_stats(transcript_path: &str) -> TranscriptStats {
                          name: &str,
                          input: &Value| {
         stats.tool_call_count += 1;
+        // A name is copied from the file as it is; MCP names carry the person's server names.
+        let name = super::common::prefix_within_bytes(name, MAX_TOOL_NAME_BYTES);
         if stats.tool_counts.len() < MAX_TOOL_COUNT_NAMES || stats.tool_counts.contains_key(name) {
             *stats.tool_counts.entry(name.to_string()).or_default() += 1;
         }
@@ -305,7 +310,7 @@ fn parse_transcript_stats(transcript_path: &str) -> TranscriptStats {
                     turn.flush(&mut stats.messages);
                     stats.messages.push(serde_json::json!({
                         "role": "user",
-                        "content": capped(&prompt),
+                        "content": prompt,
                         "timestamp": timestamp,
                     }));
                 }
@@ -361,11 +366,17 @@ fn parse_transcript_stats(transcript_path: &str) -> TranscriptStats {
     }
 
     // Account-setup secrets (codes, phone numbers, keys) never enter a
-    // transcript.
+    // transcript. Scrub whole messages, then cap them as the live capture
+    // does: a secret cut by the cap first could pass the scrub.
     stats.messages = super::common::scrub_account_setup_messages_with_hint(
         std::mem::take(&mut stats.messages),
         super::common::transcript_has_account_setup(&content),
     );
+    for message in &mut stats.messages {
+        if let Some(text) = message.get("content").and_then(Value::as_str) {
+            message["content"] = Value::String(capped(text));
+        }
+    }
     stats
 }
 

@@ -317,7 +317,7 @@ async fn session_end_keeps_each_turn_and_leaves_out_meta_and_subagent_lines() {
     assert_eq!(events.len(), 1, "{:?}", *captured.lock().unwrap());
     let summary: Value = serde_json::from_str(events[0]["content"].as_str().unwrap()).unwrap();
     assert!(
-        summary["files_modified"].is_number(),
+        summary.get("files_modified").is_none() && summary["stats"]["files_modified"] == 2,
         "a count, never paths: {summary}"
     );
     for body in transcripts.iter().chain(events.iter()) {

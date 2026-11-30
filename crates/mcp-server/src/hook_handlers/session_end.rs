@@ -163,6 +163,20 @@ struct TranscriptStats {
 const FILE_EDIT_TOOLS: [&str; 4] = ["Edit", "MultiEdit", "Write", "NotebookEdit"];
 /// Most file edits named on one reply.
 const MAX_TURN_FILE_EDITS: usize = 64;
+/// Most tool names counted in `tool_counts`; later new names are only in `tool_call_count`.
+const MAX_TOOL_COUNT_NAMES: usize = 64;
+/// The reply of a turn that edited files and wrote no text.
+const EDITS_ONLY_REPLY: &str = "(edited files)";
+/// Tags of the lines Claude Code writes for slash commands and shell mode.
+const HARNESS_TAGS: [&str; 7] = [
+    "<command-name>",
+    "<command-message>",
+    "<local-command-stdout>",
+    "<local-command-stderr>",
+    "<bash-input>",
+    "<bash-stdout>",
+    "<bash-stderr>",
+];
 
 /// One prompt and what the agent wrote back, as the live capture stores a turn.
 #[derive(Default)]
@@ -182,7 +196,11 @@ impl Turn {
         }
         let mut message = serde_json::json!({
             "role": "assistant",
-            "content": turn.reply.join("\n\n"),
+            "content": capped(&if turn.reply.is_empty() {
+                EDITS_ONLY_REPLY.to_string()
+            } else {
+                turn.reply.join("\n\n")
+            }),
             "timestamp": turn.timestamp,
         });
         if !turn.edits.is_empty() {
@@ -207,8 +225,9 @@ impl Turn {
 /// flat lines (a top-level `content` string, top-level `tool_use` lines). Meta lines (a command's
 /// output, a caveat) and subagent lines are not the person's prompts and are left out.
 fn parse_transcript_stats(transcript_path: &str) -> TranscriptStats {
-    let content = match std::fs::read_to_string(transcript_path) {
-        Ok(c) => c,
+    // A file that is not all UTF-8 still yields its readable lines.
+    let content = match std::fs::read(transcript_path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(_) => return TranscriptStats::default(),
     };
 
@@ -218,21 +237,25 @@ fn parse_transcript_stats(transcript_path: &str) -> TranscriptStats {
     let mut first_timestamp: Option<chrono::DateTime<chrono::FixedOffset>> = None;
     let mut last_timestamp: Option<chrono::DateTime<chrono::FixedOffset>> = None;
 
-    let mut tool_call =
-        |stats: &mut TranscriptStats, turn: &mut Turn, name: &str, input: &Value| {
-            stats.tool_call_count += 1;
+    let mut tool_call = |stats: &mut TranscriptStats,
+                         turn: &mut Turn,
+                         name: &str,
+                         input: &Value| {
+        stats.tool_call_count += 1;
+        if stats.tool_counts.len() < MAX_TOOL_COUNT_NAMES || stats.tool_counts.contains_key(name) {
             *stats.tool_counts.entry(name.to_string()).or_default() += 1;
-            if let Some(tool) = FILE_EDIT_TOOLS.iter().find(|tool| **tool == name) {
-                turn.edits.push(tool);
-                if let Some(path) = input
-                    .get("file_path")
-                    .or_else(|| input.get("notebook_path"))
-                    .and_then(Value::as_str)
-                {
-                    modified_files.insert(path.to_string());
-                }
+        }
+        if let Some(tool) = FILE_EDIT_TOOLS.iter().find(|tool| **tool == name) {
+            turn.edits.push(tool);
+            if let Some(path) = input
+                .get("file_path")
+                .or_else(|| input.get("notebook_path"))
+                .and_then(Value::as_str)
+            {
+                modified_files.insert(path.to_string());
             }
-        };
+        }
+    };
 
     for line in content.lines() {
         let line = line.trim();
@@ -273,14 +296,16 @@ fn parse_transcript_stats(transcript_path: &str) -> TranscriptStats {
             .or_else(|| entry.get("content"));
         match msg_type {
             "user" => {
-                if flag("isMeta") {
+                // Not the person's words: a command's output or a caveat (meta), and the
+                // compaction summary Claude Code writes as a user line (it holds paths and code).
+                if flag("isMeta") || flag("isCompactSummary") || flag("isVisibleInTranscriptOnly") {
                     continue;
                 }
                 if let Some(prompt) = typed_prompt(content) {
                     turn.flush(&mut stats.messages);
                     stats.messages.push(serde_json::json!({
                         "role": "user",
-                        "content": prompt,
+                        "content": capped(&prompt),
                         "timestamp": timestamp,
                     }));
                 }
@@ -366,7 +391,26 @@ fn typed_prompt(content: Option<&Value>) -> Option<String> {
         }
         _ => return None,
     };
-    (!text.is_empty()).then_some(text)
+    if text.is_empty() || is_harness_text(&text) {
+        return None;
+    }
+    Some(text)
+}
+
+/// Text the host wrote on the person's line: a task or subagent notification (its result and
+/// output file), or a slash command or shell-mode command with its output. The live capture never
+/// stores these either.
+fn is_harness_text(text: &str) -> bool {
+    super::transcript_capture::is_harness_notification(text)
+        || HARNESS_TAGS.iter().any(|tag| text.contains(tag))
+}
+
+/// A message as the live capture bounds it: at most 16 KiB, cut on a character boundary.
+fn capped(text: &str) -> String {
+    super::transcript_capture::cap_transcript_message(
+        text,
+        super::transcript_capture::MAX_TRANSCRIPT_MESSAGE_BYTES,
+    )
 }
 
 // ============================================================================

@@ -5324,7 +5324,7 @@ impl ContextStreamClient {
             };
             let attempt_started = std::time::Instant::now();
             let attempt_stage = crate::stage_timings::api_stage(&api_path);
-            let sent = attempt_request.send().await;
+            let sent = send_attempt(attempt_request, attempt > 0).await;
             attempt_stage.answered();
             record_api_attempt(attempt_started.elapsed());
             let response = match sent {
@@ -5626,7 +5626,7 @@ impl ContextStreamClient {
         }
 
         let timeout = options.timeout.unwrap_or(Duration::from_secs(30));
-        let response = req.timeout(timeout).send().await.map_err(|e| {
+        let response = send_attempt(req.timeout(timeout), false).await.map_err(|e| {
             if e.is_timeout() {
                 Error::Timeout(timeout.as_secs())
             } else if e.is_connect() {
@@ -5817,7 +5817,7 @@ impl ContextStreamClient {
             None => {}
         }
 
-        let response = req.timeout(timeout).send().await.map_err(|e| {
+        let response = send_attempt(req.timeout(timeout), false).await.map_err(|e| {
             if e.is_timeout() {
                 Error::Timeout(timeout.as_secs())
             } else if e.is_connect() {
@@ -25657,6 +25657,23 @@ fn with_api_forwarder_header(req: reqwest::RequestBuilder) -> reqwest::RequestBu
     }
 }
 
+/// Sends one attempt of an API request. A gateway that presents the forwarder
+/// secret also states when it gives up on the attempt
+/// (`crate::edge_deadline`), so that the API can tell this gateway's cut from
+/// a caller's cancel. `replay` says the same request was sent before.
+async fn send_attempt(
+    req: reqwest::RequestBuilder,
+    replay: bool,
+) -> reqwest::Result<reqwest::Response> {
+    let (client, request) = req.build_split();
+    let mut request = request?;
+    state_attempt_deadline(&mut request, replay);
+    client.execute(request).await
+}
+
+/// Red first: the attempt is sent as before, with no deadline stated.
+fn state_attempt_deadline(_request: &mut reqwest::Request, _replay: bool) {}
+
 /// The API's forwarder secret for a request to `url`, as headers to merge in:
 /// present only when one is configured and `url`'s host is loopback. That is
 /// the gateway embedded beside the API, whose origin gate answers 403 without
@@ -26720,6 +26737,147 @@ fn api_url_host_is_loopback(api_url: &str) -> bool {
     host.parse::<std::net::IpAddr>()
         .map(|ip| ip.is_loopback())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod attempt_deadline_tests {
+    use super::{send_attempt, state_attempt_deadline, API_FORWARDER_SECRET_HEADER};
+    use crate::edge_deadline::{verified_edge_deadline, EDGE_DEADLINE_HEADER};
+    use std::time::{Duration, SystemTime};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const SECRET: &str = "a-forwarder-secret-of-32-chars-ok";
+    const PATH: &str = "/api/v1/memory/events";
+
+    fn write(timeout: Option<Duration>, secret: Option<&str>) -> reqwest::Request {
+        let mut req = crate::http::client().post(format!("http://127.0.0.1:9{PATH}?limit=1"));
+        if let Some(secret) = secret {
+            req = req.header(API_FORWARDER_SECRET_HEADER, secret);
+        }
+        if let Some(timeout) = timeout {
+            req = req.timeout(timeout);
+        }
+        req.build().expect("request")
+    }
+
+    fn stated(request: &reqwest::Request) -> Option<&str> {
+        request
+            .headers()
+            .get(EDGE_DEADLINE_HEADER)
+            .map(|value| value.to_str().expect("text"))
+    }
+
+    #[test]
+    fn an_attempt_that_presents_the_forwarder_secret_states_when_it_gives_up() {
+        let ten = Duration::from_secs(10);
+        for replay in [false, true] {
+            let before = SystemTime::now();
+            let mut request = write(Some(ten), Some(SECRET));
+            state_attempt_deadline(&mut request, replay);
+            let value = stated(&request).expect("the attempt states its deadline");
+            assert_eq!(value.split('.').nth(1), Some(if replay { "1" } else { "0" }));
+            // Signed with the secret the attempt presents, over its method and
+            // its path without the query, as the API reads them.
+            let deadline = verified_edge_deadline(value, SECRET.as_bytes(), "POST", PATH, before)
+                .expect("the API can verify it");
+            let ahead = deadline.duration_since(before).expect("ahead");
+            assert!(ahead > ten - Duration::from_millis(2) && ahead <= ten + Duration::from_secs(1));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_attempt_made_for_a_request_the_edge_cuts_sooner_states_that_deadline() {
+        let before = SystemTime::now();
+        let caller = before + Duration::from_secs(3);
+        let mut request = write(Some(Duration::from_secs(30)), Some(SECRET));
+        crate::edge_deadline::run_with_caller_deadline(caller, || async {
+            state_attempt_deadline(&mut request, false);
+        })
+        .await;
+        let deadline = verified_edge_deadline(
+            stated(&request).expect("stated"),
+            SECRET.as_bytes(),
+            "POST",
+            PATH,
+            before,
+        )
+        .expect("verifies");
+        assert!(caller.duration_since(deadline).expect("not later") < Duration::from_millis(1));
+    }
+
+    #[test]
+    fn an_attempt_without_the_secret_or_without_a_timeout_states_nothing() {
+        let mut request = write(Some(Duration::from_secs(10)), None);
+        state_attempt_deadline(&mut request, false);
+        assert!(stated(&request).is_none(), "the edge router states its own");
+
+        let mut request = write(None, Some(SECRET));
+        state_attempt_deadline(&mut request, false);
+        assert!(stated(&request).is_none());
+    }
+
+    #[test]
+    fn a_deadline_already_on_the_request_is_replaced_never_kept_beside_the_attempts_own() {
+        let mut request = write(Some(Duration::from_secs(10)), Some(SECRET));
+        request.headers_mut().append(
+            EDGE_DEADLINE_HEADER,
+            reqwest::header::HeaderValue::from_static("1800000015000.0.00"),
+        );
+        state_attempt_deadline(&mut request, false);
+        let values: Vec<_> = request.headers().get_all(EDGE_DEADLINE_HEADER).iter().collect();
+        assert_eq!(values.len(), 1);
+        assert_ne!(values[0], "1800000015000.0.00");
+    }
+
+    /// What reaches the API: the header is on the wire, once, beside the
+    /// secret, and the attempt's connection is dropped at its timeout while
+    /// the API is still at work.
+    #[tokio::test]
+    async fn the_deadline_is_on_the_wire_and_the_connection_is_dropped_at_it() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let api = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            // The API never answers: read until the gateway hangs up.
+            let hung_up_at = loop {
+                match socket.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break SystemTime::now(),
+                    Ok(read) => received.extend_from_slice(&buffer[..read]),
+                }
+            };
+            let _ = socket.shutdown().await;
+            (String::from_utf8_lossy(&received).to_lowercase(), hung_up_at)
+        });
+
+        let timeout = Duration::from_millis(600);
+        let started = SystemTime::now();
+        let req = crate::http::client()
+            .post(format!("http://{address}{PATH}"))
+            .header(API_FORWARDER_SECRET_HEADER, SECRET)
+            .json(&serde_json::json!({"title": "t"}))
+            .timeout(timeout);
+        let error = send_attempt(req, false).await.expect_err("the API never answers");
+        assert!(error.is_timeout());
+
+        let (received, hung_up_at) = api.await.unwrap();
+        let lines: Vec<&str> = received
+            .lines()
+            .filter(|line| line.starts_with(EDGE_DEADLINE_HEADER))
+            .collect();
+        assert_eq!(lines.len(), 1, "one deadline on the wire: {received}");
+        let value = lines[0].split_once(':').unwrap().1.trim();
+        let deadline = verified_edge_deadline(value, SECRET.as_bytes(), "POST", PATH, started)
+            .expect("the API can verify it");
+        // The API counts a drop as this gateway's cut from 2 s before the
+        // stated deadline: the hang-up must not come earlier than that, and
+        // here it comes within moments of the deadline itself.
+        let early = deadline.duration_since(hung_up_at).unwrap_or_default();
+        let late = hung_up_at.duration_since(deadline).unwrap_or_default();
+        assert!(early < Duration::from_millis(250), "hung up {early:?} early");
+        assert!(late < Duration::from_secs(2), "hung up {late:?} late");
+    }
 }
 
 #[cfg(test)]

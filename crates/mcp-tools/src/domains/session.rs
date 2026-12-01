@@ -17881,6 +17881,15 @@ impl ToolHandler for SessionTool {
                     return Err(reserved_plan_event_error());
                 }
                 let event_type = checked_event_type(input.event_type, "uncategorized")?;
+                // The caller's visibility, else personal mode's default, as
+                // memory(action="create_event") stores the same event; an
+                // unstated team capture leaves it to the API.
+                let state = self.session.state().await;
+                let is_personal = crate::domains::account_mode::stated_or_personal_default(
+                    state.active_execution_mode,
+                    input.is_personal,
+                    state.team_context_degraded,
+                );
                 // A decision with structured fields is a typed decision:
                 // route it to memory(create_decision) (typed endpoint first,
                 // events fallback on 404 with a [PARTIAL] line).
@@ -17908,7 +17917,7 @@ impl ToolHandler for SessionTool {
                         category: input.category,
                         tags: input.tags,
                         session_id: input.session_id,
-                        is_personal: input.is_personal,
+                        is_personal,
                     };
                     return crate::domains::memory::execute_create_decision(
                         &self.client,
@@ -17935,7 +17944,7 @@ impl ToolHandler for SessionTool {
                     session_id: input.session_id,
                     provenance: input.provenance,
                     code_refs: input.code_refs,
-                    is_personal: input.is_personal,
+                    is_personal,
                 };
                 let tool = SessionCaptureTool::new(self.client.clone(), self.session.clone());
                 tool.execute(serde_json::to_value(&capture_input).unwrap())
@@ -19091,7 +19100,7 @@ impl ToolHandler for SessionTool {
             )
             .boolean(
                 "is_personal",
-                "For capture, capture_lesson and capture_plan: true keeps it to you, false shares it with the workspace's team. Omit for the default.",
+                "For capture, capture_lesson and capture_plan: true keeps it to you, false shares it with the workspace's team. Omit for the default (a capture in personal mode is personal).",
                 false,
             )
             .string_enum(

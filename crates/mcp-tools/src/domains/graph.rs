@@ -844,6 +844,8 @@ pub struct GraphInput {
     pub external_refs: Option<Value>,
     pub attributes: Option<Value>,
     pub status: Option<String>,
+    /// entity_upsert: the entity's visibility.
+    pub is_personal: Option<bool>,
     pub from_entity_id: Option<String>,
     pub to_entity_id: Option<String>,
     pub relation_type: Option<String>,
@@ -3395,7 +3397,7 @@ impl GraphTool {
                     input.project_id.as_deref(),
                 )
                 .await?;
-                let body = json!({
+                let mut body = json!({
                     "workspace_id": scope.workspace_id,
                     "project_id": scope.project_id,
                     "kind": kind,
@@ -3405,6 +3407,16 @@ impl GraphTool {
                     "attributes": input.attributes,
                     "status": input.status,
                 });
+                // The caller's visibility, else personal mode's default; an
+                // unstated team upsert leaves it to the API.
+                let state = self.session.state().await;
+                if let Some(is_personal) = crate::domains::account_mode::stated_or_personal_default(
+                    state.active_execution_mode,
+                    input.is_personal,
+                    state.team_context_degraded,
+                ) {
+                    body["is_personal"] = Value::Bool(is_personal);
+                }
                 let result: Value = self.client.post("/graph/entities", body).await?;
                 let id = result.get("id").and_then(Value::as_str).unwrap_or("unknown");
                 Ok(ToolResult::with_structured(
@@ -3928,6 +3940,7 @@ impl ToolHandler for GraphTool {
             .array("aliases", "Entity aliases (entity_upsert)", "string", false)
             .object("external_refs", "External refs e.g. file_path, figma_key, sku_code (entity_upsert)", false)
             .object("attributes", "Live entity state attributes (entity_upsert)", false)
+            .boolean("is_personal", "entity_upsert: true only you see it, false the team does; omit for the default", false)
             .string("status", "Entity status: active, at_risk, blocked, archived; resolve_drift: resolved, dismissed (default), open", false)
             .uuid("from_entity_id", "Source entity UUID (relation_upsert)", false)
             .uuid("to_entity_id", "Target entity UUID (relation_upsert)", false)

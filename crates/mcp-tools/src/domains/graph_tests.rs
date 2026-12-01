@@ -1635,6 +1635,7 @@ mod resolve_drift_status_tests {
     }
 
     /// 1,808 before ticket 71d7a561; 1,828 once `status` and `resolution`
-    /// name their resolve_drift values and `status` its default.
-    const GRAPH_TOKEN_BUDGET: usize = 1_850;
+    /// name their resolve_drift values and `status` its default; 1,859 with
+    /// entity_upsert's `is_personal` (ticket 89a3964a).
+    const GRAPH_TOKEN_BUDGET: usize = 1_860;
 }

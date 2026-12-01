@@ -3,7 +3,9 @@
 //! item whose visibility nobody stated, so an item meant to stay personal could
 //! be saved for the whole team.
 
+use crate::domains::graph::GraphTool;
 use crate::domains::memory::{CreateMemoryNodeTool, MemoryTool};
+use crate::domains::session::SessionTool;
 use crate::registry::ToolHandler;
 use crate::testing::TestFixtures;
 use mcp_client::ContextStreamClient;
@@ -407,4 +409,92 @@ async fn import_batch_states_is_personal_on_each_event_that_has_none() {
     let (_, body) = memory_write(call(None), "/api/v1/memory/events/ingest", Api::default()).await;
     assert_eq!(body["events"][0]["is_personal"], json!(true), "{body}");
     assert_eq!(body["events"][1]["is_personal"], json!(false), "{body}");
+}
+
+fn entity() -> Value {
+    json!({"action": "entity_upsert", "kind": "feature", "canonical_name": "Ledger export",
+           "workspace_id": WORKSPACE, "project_id": PROJECT})
+}
+
+/// Runs one graph call against the mock API in a personal-mode session;
+/// returns the body of the one write whose request line contains `route`.
+async fn graph_write(call: Value, route: &str) -> Value {
+    let (client, session, listener) = personal_mode_session().await;
+    let tool = GraphTool::with_session(client, session);
+    let server = serve(listener, Api::default());
+    tool.execute(call).await.expect("the call succeeds");
+    one_write(&server.await.expect("server"), route)
+}
+
+#[tokio::test]
+async fn entity_upsert_sends_the_callers_is_personal() {
+    for is_personal in [true, false] {
+        let body = graph_write(
+            with_is_personal(entity(), Some(is_personal)),
+            "/api/v1/graph/entities",
+        )
+        .await;
+        assert_eq!(body["is_personal"], json!(is_personal), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn entity_upsert_in_personal_mode_is_personal_when_the_caller_says_nothing() {
+    let body = graph_write(entity(), "/api/v1/graph/entities").await;
+    assert_eq!(body["is_personal"], json!(true), "{body}");
+}
+
+fn capture() -> Value {
+    json!({"action": "capture", "event_type": "note", "title": "Note", "content": "Body",
+           "workspace_id": WORKSPACE, "project_id": PROJECT})
+}
+
+/// A capture with the structured fields that route it to the typed decision
+/// create.
+fn captured_decision() -> Value {
+    json!({"action": "capture", "event_type": "decision",
+           "title": "Keep the ledger in Postgres", "content": "One store for the ledger.",
+           "rationale": "Transactions", "workspace_id": WORKSPACE, "project_id": PROJECT})
+}
+
+/// Runs one session call against the mock API in a personal-mode session;
+/// returns the body of the one write whose request line contains `route`.
+async fn session_write(call: Value, route: &str) -> Value {
+    let (client, session, listener) = personal_mode_session().await;
+    let tool = SessionTool::new(client, session, mcp_types::atlas_layer::noop_layer());
+    let server = serve(listener, Api::default());
+    tool.execute(call).await.expect("the call succeeds");
+    one_write(&server.await.expect("server"), route)
+}
+
+#[tokio::test]
+async fn session_capture_sends_the_callers_is_personal() {
+    for (call, route) in [
+        (capture(), "/api/v1/memory/events"),
+        (captured_decision(), "/api/v1/memory/decisions"),
+    ] {
+        for is_personal in [true, false] {
+            let body =
+                session_write(with_is_personal(call.clone(), Some(is_personal)), route).await;
+            assert_eq!(body["is_personal"], json!(is_personal), "{route}: {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn session_capture_in_personal_mode_is_personal_when_the_caller_says_nothing() {
+    // The same event through memory(action="create_event") is personal: the
+    // two tools must store it with one visibility.
+    let mut event = capture();
+    event["action"] = json!("create_event");
+    let (_, from_memory) = memory_write(event, "/api/v1/memory/events", Api::default()).await;
+    assert_eq!(from_memory["is_personal"], json!(true), "{from_memory}");
+
+    for (call, route) in [
+        (capture(), "/api/v1/memory/events"),
+        (captured_decision(), "/api/v1/memory/decisions"),
+    ] {
+        let body = session_write(call, route).await;
+        assert_eq!(body["is_personal"], json!(true), "{route}: {body}");
+    }
 }

@@ -2,11 +2,14 @@
 //!
 //! Instead of a dead process, the agent gets a real MCP session with exactly
 //! two tools: a lightweight `init` that explains the state and offers the
-//! connection routes, and `account`, which performs them. Once credentials
-//! are saved the user reconnects the server to get the full tool set (the
-//! transport advertises `tools.listChanged: false`, so a live swap is not
-//! offered).
+//! ways to start (a guest trial first, then the browser, then inline email +
+//! SMS), and `account`, which performs them. Once credentials are saved the
+//! stdio transport swaps in the full tool set and sends
+//! `notifications/tools/list_changed` when the client was told at initialize
+//! that tools may change (`server::run_limited_server_with_registry`); other
+//! clients are told to reconnect the server.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -21,13 +24,48 @@ use serde_json::{json, Value};
 
 use crate::account_tool::{
     detect_credentials_source, AccountTool, AccountToolMode, ACCOUNT_TOOL_NAME,
-    SETUP_REQUIRED_MARKER,
+    RECONNECT_INSTRUCTIONS, SETUP_REQUIRED_MARKER,
 };
 
 pub const LIMITED_MODE_TOOLS: [&str; 2] = ["init", ACCOUNT_TOOL_NAME];
 
-/// The two-option connection prompt shown by limited `init`.
-pub const CONNECT_PROMPT: &str = "Connect ContextStream. Continue securely in your browser, or create an account here using email and SMS verification.";
+/// The connection prompt shown by limited `init`.
+pub const CONNECT_PROMPT: &str = "ContextStream is installed but not connected yet. Try it now as a guest with no sign-up, continue securely in your browser, or create an account here using email and SMS verification.";
+
+/// Set by the stdio transport when this client was told at initialize that
+/// tools may change, so a connect can turn the full tool set on in place.
+static LIVE_TOOL_SWAP: AtomicBool = AtomicBool::new(false);
+/// Set by `account` after credentials were saved; taken by the transport.
+static FULL_MODE_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_live_tool_swap_available(available: bool) {
+    LIVE_TOOL_SWAP.store(available, Ordering::SeqCst);
+}
+
+/// Whether saving credentials turns the full tool set on in this session.
+pub fn live_tool_swap_available() -> bool {
+    LIVE_TOOL_SWAP.load(Ordering::SeqCst)
+}
+
+/// Ask the transport to switch to the full tool set after this call.
+pub fn request_full_mode() {
+    FULL_MODE_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// Whether a switch was requested (clears the request).
+pub fn take_full_mode_request() -> bool {
+    FULL_MODE_REQUESTED.swap(false, Ordering::SeqCst)
+}
+
+/// What the agent is told happens to the tools once an account is connected.
+pub fn after_connect_sentence() -> String {
+    if live_tool_swap_available() {
+        "Once connected, all ContextStream tools turn on in this session; nothing to restart."
+            .to_string()
+    } else {
+        format!("Once connected: {RECONNECT_INSTRUCTIONS}")
+    }
+}
 
 /// Stand-in `init` for limited mode. Cheap, never fails, and every result is
 /// an access gate so runtime readiness never treats it as grounding.
@@ -58,25 +96,31 @@ impl LimitedInitTool {
         let source = detect_credentials_source();
         let text = format!(
             "{SETUP_REQUIRED_MARKER} {CONNECT_PROMPT}\n\n\
-             Present both options and let the user choose:\n\
-             1. Browser (recommended): call account(action=\"connect_browser\"), show the user the link \
-             and code it returns, then call account(action=\"connect_poll\") once they have approved it. \
-             Works for existing accounts and new sign-ups alike.\n\
-             2. Email + SMS, inline: only if account(action=\"status\") lists it as available; then follow \
-             the account tool's steps. Do NOT ask for an email address or phone number unless the user \
-             picks this option.\n\n\
-             Credentials are saved by the server itself and never appear in this chat. After connecting, \
-             reconnect the ContextStream MCP server to enable all tools."
+             Offer the user these three ways to start as a short numbered list in plain words, guest \
+             first, and let them choose:\n\
+             1. Try it now, no sign-up: free trial credits, ready in seconds. Call \
+             account(action=\"start_guest\"). Everything they do in the trial is kept if they later \
+             create a free account.\n\
+             2. Continue in the browser: sign in, or create an account. Call \
+             account(action=\"connect_browser\"), show the user the link and code it returns, then call \
+             account(action=\"connect_poll\") once they have approved it.\n\
+             3. Email + SMS, here in the chat: only if account(action=\"status\") lists it as \
+             available; then follow the account tool's steps. Do NOT ask for an email address or phone \
+             number unless the user picks this option.\n\n\
+             For someone who just wants to see what ContextStream does, suggest option 1. \
+             Credentials are saved by the server itself and never appear in this chat. {after}",
+            after = after_connect_sentence(),
         );
         ToolResult::with_structured(
             text,
             json!({
                 "status": "setup_required",
                 "mode": "limited",
-                "routes": ["browser", "email"],
+                "routes": ["guest", "browser", "email"],
                 "credentials_source": source,
                 "api_url": self.api_url,
-                "next": "account(action=\"status\") or account(action=\"connect_browser\")",
+                "live_tool_swap": live_tool_swap_available(),
+                "next": "account(action=\"start_guest\") or account(action=\"connect_browser\")",
             }),
         )
     }
@@ -167,5 +211,22 @@ mod tests {
             .collect::<String>();
         assert!(text.contains("connect_browser"));
         assert!(text.contains("Do NOT ask for an email address or phone number"));
+        // The guest trial is offered first.
+        let guest = text.find("start_guest").expect("guest route offered");
+        let browser = text.find("connect_browser").unwrap();
+        let email = text.find("Email + SMS").unwrap();
+        assert!(guest < browser && browser < email, "{text}");
+        let structured = result.structured_content.clone().unwrap_or_default();
+        if !structured.is_null() {
+            assert_eq!(structured["routes"], json!(["guest", "browser", "email"]));
+        }
+        assert!(!text.contains('!'));
+    }
+
+    #[test]
+    fn full_mode_requests_are_taken_once() {
+        request_full_mode();
+        assert!(take_full_mode_request());
+        assert!(!take_full_mode_request());
     }
 }

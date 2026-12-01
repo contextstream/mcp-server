@@ -3278,14 +3278,25 @@ async fn run_setup_noninteractive(
     }
 
     // The key comes first: without one the banner announced an unattended
-    // setup that then stopped on the next line (#379).
-    let api_key = get_api_key_result()?.ok_or_else(|| {
-        anyhow::anyhow!(
+    // setup that then stopped on the next line (#379). `--guest` starts a
+    // guest trial when there is no key yet.
+    let api_key = match get_api_key_result()? {
+        Some(key) => key,
+        None if guest_requested() => authenticate_guest()
+            .await
+            .map(|(key, _)| key)
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "{error}\n\nTo sign in instead, run `contextstream-mcp setup` in a terminal and \
+                     continue in your browser, or set CONTEXTSTREAM_API_KEY."
+                )
+            })?,
+        None => anyhow::bail!(
             "--yes requires an API key. Set CONTEXTSTREAM_API_KEY, save one with \
-             `contextstream-mcp configure --api-key-stdin`, or run `contextstream-mcp setup` \
-             interactively once."
-        )
-    })?;
+             `contextstream-mcp configure --api-key-stdin`, add --guest to try ContextStream as a \
+             guest, or run `contextstream-mcp setup` interactively once."
+        ),
+    };
 
     print_welcome_banner();
     print_data_collection_disclosure(true);
@@ -3305,18 +3316,19 @@ async fn run_setup_noninteractive(
         })?
         .map_err(|e| unattended_key_check_failure(&e, &api_url))?;
     let credentials_saved = persist_setup_credentials(&api_key, &api_url)?;
+    let account = account_display(&user.email);
     if credentials_saved && !safe_edit::is_dry_run() {
         ui::say(
             ui::Mark::Ok,
             "Signed in",
             Some(&format!(
                 "{} · saved to {}",
-                user.email,
+                account,
                 wizard::display_path(&credentials_file_path())
             )),
         );
     } else {
-        ui::say(ui::Mark::Ok, "Signed in", Some(&user.email));
+        ui::say(ui::Mark::Ok, "Signed in", Some(&account));
     }
     let learning_hint = if explicit_learning_choice.is_some() {
         account_learning::SummaryLearningHint::None
@@ -3371,7 +3383,7 @@ async fn run_setup_noninteractive(
             safe_edit::is_dry_run(),
         );
         print_setup_outcome(
-            &user.email,
+            &account,
             false,
             &editors_to_configure,
             None,
@@ -3562,7 +3574,7 @@ async fn run_setup_noninteractive(
         safe_edit::is_dry_run(),
     );
     print_setup_outcome(
-        &user.email,
+        &account,
         false,
         &editors_to_configure,
         workspace.as_ref(),
@@ -4175,18 +4187,168 @@ async fn inline_signup_available() -> bool {
     .unwrap_or(false)
 }
 
-/// Sign in without reusing saved credentials.
+/// What setup shows instead of a guest's internal address.
+pub const GUEST_TRIAL_DISPLAY: &str = "Guest trial";
+
+static GUEST_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `setup --guest`: start a guest trial when no sign-in is saved yet.
+pub fn set_guest_requested(requested: bool) {
+    GUEST_REQUESTED.store(requested, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn guest_requested() -> bool {
+    GUEST_REQUESTED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The account to show for `email`: a guest trial is shown as such, never by
+/// its internal address.
+pub(crate) fn account_display(email: &str) -> String {
+    if crate::guest_trial::read_guest().is_some() || email.ends_with("@contextstream.local") {
+        GUEST_TRIAL_DISPLAY.to_string()
+    } else {
+        email.to_string()
+    }
+}
+
+/// Start a guest trial from setup: about a second, no browser. Saves the
+/// trial's key and session itself and returns `(api_key, "Guest trial")`.
+/// On failure the error says why in plain words.
+pub(crate) async fn authenticate_guest() -> Result<(String, String)> {
+    use crate::guest_trial::{format_credits, GuestSource};
+    let api = configured_api_url();
+    let started = ui::spin(
+        "Starting your guest trial",
+        crate::guest_trial::start(&api, GuestSource::Installer),
+    )
+    .await;
+    let guest = started.map_err(|failure| anyhow::anyhow!(failure.message))?;
+    let api_key = read_saved_credentials()?
+        .api_key
+        .filter(|key| !key.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("The guest trial started, but its sign-in was not saved.")
+        })?;
+    let credits = guest
+        .allowance
+        .map(|a| format!("{} free credits", format_credits(a)))
+        .unwrap_or_else(|| "free trial credits".to_string());
+    ui::say(
+        ui::Mark::Ok,
+        "Guest trial ready",
+        Some(&format!("{credits} · full tool set · no sign-up")),
+    );
+    let free = guest
+        .free_monthly_credits
+        .map(|c| format!(" with {} credits a month", format_credits(c)))
+        .unwrap_or_default();
+    println!(
+        "{}{}",
+        ui::GUTTER,
+        ui::ui().faint(&format!(
+            "Your work is kept when you create a free account{free}. Run `contextstream-mcp upgrade` anytime."
+        ))
+    );
+    Ok((api_key, GUEST_TRIAL_DISPLAY.to_string()))
+}
+
+/// Sign in without reusing saved credentials. A guest trial is offered first;
+/// if it cannot start, the reason is shown and the other routes remain.
 async fn authenticate_fresh(inline_signup_available: bool) -> Result<(String, String)> {
     require_terminal_to_sign_in()?;
-    let mut choices = vec!["Continue in your browser (recommended)", "Paste an API key"];
-    if inline_signup_available {
-        choices.push("Create an account with email and phone");
+    const GUEST: &str = "Try it now as a guest (no sign-up)";
+    const BROWSER: &str = "Continue in your browser";
+    const API_KEY: &str = "Paste an API key";
+    const EMAIL: &str = "Create an account with email and phone";
+    let mut offer_guest = true;
+    loop {
+        let mut choices = Vec::new();
+        if offer_guest {
+            choices.push(GUEST);
+        }
+        choices.extend([BROWSER, API_KEY]);
+        if inline_signup_available {
+            choices.push(EMAIL);
+        }
+        let picked = choices[prompts::select("How do you want to sign in?", &choices)?];
+        match picked {
+            GUEST => match authenticate_guest().await {
+                Ok(signed_in) => return Ok(signed_in),
+                Err(error) => {
+                    ui::say(
+                        ui::Mark::Warn,
+                        "The guest trial didn't start",
+                        Some(&error.to_string()),
+                    );
+                    offer_guest = false;
+                }
+            },
+            BROWSER => return authenticate_browser().await,
+            API_KEY => return authenticate_api_key().await,
+            _ => return authenticate_email_signup().await,
+        }
     }
+}
 
-    match prompts::select("How do you want to sign in?", &choices)? {
-        0 => authenticate_browser().await,
-        1 => authenticate_api_key().await,
-        _ => authenticate_email_signup().await,
+/// `contextstream-mcp upgrade [--pro]`: print (and open) the one-click link
+/// that turns this computer's guest trial into an account, keeping everything.
+pub async fn run_upgrade(pro: bool) -> Result<()> {
+    use crate::guest_trial::{create_upgrade_link, Intent, UpgradeOutcome};
+    let intent = if pro { Intent::Pro } else { Intent::Free };
+    let api = configured_api_url();
+    let outcome = ui::spin(
+        "Making your upgrade link",
+        create_upgrade_link(&api, intent),
+    )
+    .await;
+    match outcome {
+        UpgradeOutcome::Link(link) => {
+            let ui = ui::ui();
+            let opened = std::env::var_os("CONTEXTSTREAM_NO_BROWSER").is_none_or(|v| v.is_empty())
+                && std::env::var_os("CI").is_none()
+                && open::that(&link.url).is_ok();
+            let plan = if pro { "Pro" } else { "a free account" };
+            let rows = vec![
+                ui.kicker(&format!("Keep your trial work as {plan}")),
+                String::new(),
+                ui.row("Link", &ui.path(&link.url)),
+                String::new(),
+                ui.muted(&format!(
+                    "{}It works once and expires in {} minutes. Your workspace, project, memory and \
+                     decisions stay as they are, and your editor keeps working with nothing to \
+                     reinstall or reconnect.",
+                    if opened { "Your browser opened this page. " } else { "Open the link to continue. " },
+                    (link.expires_in / 60).max(1)
+                )),
+            ];
+            println!();
+            println!("{}", ui.card(&rows));
+            Ok(())
+        }
+        UpgradeOutcome::AlreadyAccount => {
+            ui::say(
+                ui::Mark::Ok,
+                "This trial is already an account",
+                Some("everything was kept; nothing to reconnect"),
+            );
+            Ok(())
+        }
+        UpgradeOutcome::NoGuest => {
+            ui::say(
+                ui::Mark::Info,
+                "No guest trial on this computer",
+                Some("plans and billing: https://contextstream.io/pricing"),
+            );
+            Ok(())
+        }
+        UpgradeOutcome::SessionExpired => anyhow::bail!(
+            "The trial's sign-in session has expired, so an upgrade link can't be made right now. \
+             The trial keeps working and nothing was lost."
+        ),
+        UpgradeOutcome::Failed => anyhow::bail!(
+            "The upgrade link couldn't be made right now (ContextStream didn't answer). Nothing was \
+             lost; try `contextstream-mcp upgrade` again in a moment."
+        ),
     }
 }
 

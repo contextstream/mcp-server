@@ -48,6 +48,25 @@ irm https://contextstream.io/scripts/mcp.ps1 | iex
 Paste the command into your terminal and follow onboarding to connect your
 project and supported editor. Restart your editor after setup.
 
+### Try it without signing up
+
+Choose **Try it now as a guest** during onboarding, or ask your agent to start a
+guest trial if ContextStream is not connected yet. The trial runs inside your
+editor with the full tool set and the same free trial credits as the web, with
+no browser and no account. When you want to keep going, create a free account
+(10,000 credits a month) or go Pro in one click: your workspace, project, memory
+and decisions stay, and there is nothing to reinstall or reconnect.
+
+For scripted installs, add `--yes --guest`:
+
+```sh
+curl -fsSL https://contextstream.io/scripts/mcp.sh | bash -s -- --yes --guest
+```
+
+`contextstream-mcp setup --yes --guest` does the same when the binary is already
+installed. To keep your trial work, run `contextstream-mcp upgrade` (add `--pro`
+for Pro), or ask your agent to upgrade; it opens a one-time link in your browser.
+
 [What gets installed and indexed?](docs/data-handling.md) ·
 [Supported clients](docs/clients.md) ·
 [Setup guide](https://contextstream.io/docs/editors/setup) ·

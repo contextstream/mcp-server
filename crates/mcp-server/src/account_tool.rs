@@ -1,5 +1,9 @@
 //! `account` tool: connect ContextStream from inside the agent.
 //!
+//! Guest route (offered first): `start_guest` starts a guest trial with no
+//! sign-up (`crate::guest_trial`); `upgrade` makes the one-click claim link
+//! that turns it into a free or Pro account and keeps everything.
+//!
 //! Browser route (default): start the device-login flow, show the user the
 //! link and code, poll once per call, then mint an API key with the JWT and
 //! save it with `write_saved_credentials`.
@@ -50,7 +54,7 @@ const CONNECT_POLL_WAIT: Duration = Duration::from_secs(20);
 
 /// Open the sign-in page locally unless this is CI, the user opted out, or a
 /// Linux session has no display to open it on.
-fn should_open_browser() -> bool {
+pub(crate) fn should_open_browser() -> bool {
     let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
     if set("CI") || set("CONTEXTSTREAM_NO_BROWSER") {
         return false;
@@ -152,6 +156,8 @@ struct AccountInput {
     user_response: Option<String>,
     #[serde(default)]
     channel: Option<String>,
+    #[serde(default)]
+    plan: Option<String>,
 }
 
 /// What the API said about the active credentials when `status` asked.
@@ -224,7 +230,9 @@ impl AccountTool {
                 name: ACCOUNT_TOOL_NAME.to_string(),
                 title: "Connect Account".to_string(),
                 description: "Connect ContextStream to an account without handling an API key manually. \
-                    Actions: status; connect_browser then connect_poll (browser sign-in or sign-up; show the user \
+                    Actions: status; start_guest (try ContextStream now as a guest, no sign-up; offer it first); \
+                    upgrade (plan free|pro: the one-click link that turns a guest trial into an account and keeps \
+                    everything); connect_browser then connect_poll (browser sign-in or sign-up; show the user \
                     the link and code); signup_start (email) → signup_verify_email (code) → \
                     signup_request_sms_consent (phone) → signup_confirm_sms_consent (the user's verbatim reply to \
                     the notice) → signup_verify_phone (code) for the inline email route, only when status says it \
@@ -317,6 +325,9 @@ impl AccountTool {
     }
 
     async fn status(&self) -> ToolResult {
+        if let Some(guest) = crate::guest_trial::active_guest() {
+            return self.guest_status(guest).await;
+        }
         let source = detect_credentials_source();
         let flow = self.flow.lock().await.clone();
         let inline = self.inline.lock().await.clone();
@@ -343,7 +354,11 @@ impl AccountTool {
             })
         });
         let connected = check == Some(CredentialCheck::Accepted);
-        let mut routes = vec!["browser"];
+        let mut routes = Vec::new();
+        if self.mode == AccountToolMode::Limited {
+            routes.push("guest");
+        }
+        routes.push("browser");
         if inline_available {
             routes.push("email");
         }
@@ -351,12 +366,14 @@ impl AccountTool {
             (AccountToolMode::Limited, _) => {
                 let mut text = format!(
                     "{SETUP_REQUIRED_MARKER} ContextStream is installed but not connected to an account. \
-                     Offer the user the routes and let them choose: (1) continue securely in the browser \
+                     Offer the user the routes and let them choose: (1) try it now as a guest, no sign-up, \
+                     free trial credits, ready in seconds, and the work is kept if they create an account \
+                     later (account action=start_guest); (2) continue securely in the browser \
                      (account action=connect_browser)"
                 );
                 if inline_available {
                     text.push_str(
-                        "; (2) create an account here with email + SMS verification (account action=signup_start).",
+                        "; (3) create an account here with email + SMS verification (account action=signup_start).",
                     );
                 } else {
                     text.push_str(". The inline email route is not available on this server.");
@@ -401,6 +418,8 @@ impl AccountTool {
                     Value::Null
                 } else if let Some(p) = &inline {
                     json!(next_inline_action(&p.stage))
+                } else if self.mode == AccountToolMode::Limited {
+                    json!("account(action=\"start_guest\") or account(action=\"connect_browser\")")
                 } else {
                     json!("account(action=\"connect_browser\")")
                 },
@@ -453,12 +472,18 @@ impl AccountTool {
         } else {
             ""
         };
+        let guest_note = if crate::guest_trial::active_guest().is_some() {
+            "\n\nNote for the user: signing in to another account here replaces the guest trial on this \
+             computer. To keep the trial's work, use account(action=\"upgrade\") instead."
+        } else {
+            ""
+        };
         let text = format!(
             "{SETUP_REQUIRED_MARKER} Browser sign-in started. {opened_note}Show the user this link and code exactly:\n\n\
              Open: {uri}\nCode: {code}\n\n\
              They can sign in to an existing account or create a new one there; the pending connection \
              is preserved. Call account(action=\"connect_poll\") now: it waits up to {wait} seconds \
-             for the approval. The code expires in {expires} seconds.",
+             for the approval. The code expires in {expires} seconds.{guest_note}",
             uri = flow.verification_uri,
             code = flow.user_code,
             wait = CONNECT_POLL_WAIT.as_secs(),
@@ -588,14 +613,36 @@ impl AccountTool {
         Ok(())
     }
 
+    /// In limited mode, ask the transport for the full tool set; the sentence
+    /// to tell the agent, and whether a reconnect is still required.
+    fn switch_to_full_tools(&self) -> (String, bool) {
+        crate::guest_trial::invalidate_cache();
+        if self.mode != AccountToolMode::Limited {
+            return (String::new(), false);
+        }
+        crate::limited_mode::request_full_mode();
+        if crate::limited_mode::live_tool_swap_available() {
+            (
+                format!(
+                    "All ContextStream tools are turning on in this session now. If the editor does not \
+                     list them within a few seconds: {RECONNECT_INSTRUCTIONS}"
+                ),
+                false,
+            )
+        } else {
+            (RECONNECT_INSTRUCTIONS.to_string(), true)
+        }
+    }
+
     fn connected_result(&self, email: &str) -> ToolResult {
         let source = detect_credentials_source();
         let env_override = source == CredentialsSource::EnvironmentOverride;
+        let (tools_note, reconnect_required) = self.switch_to_full_tools();
         let mut text = format!(
             "Connected as {}. Credentials were saved to {}. {}",
             email,
             credentials_file_path().display(),
-            RECONNECT_INSTRUCTIONS
+            tools_note
         );
         if env_override {
             text.push_str(
@@ -610,7 +657,7 @@ impl AccountTool {
                 "status": "connected",
                 "email": email,
                 "credentials_path": credentials_file_path().display().to_string(),
-                "reconnect_required": true,
+                "reconnect_required": reconnect_required,
                 "env_override": env_override,
                 "dashboard_url": self.dashboard_url(),
             }),
@@ -649,6 +696,15 @@ impl AccountTool {
     }
 
     async fn signup_start(&self, input: &AccountInput) -> Result<ToolResult> {
+        if crate::guest_trial::active_guest().is_some() {
+            return Ok(ToolResult::with_structured(
+                "A guest trial is running on this computer. A separate email signup would start a new, \
+                 empty account, so it is not offered during the trial. To keep the trial's work, call \
+                 account(action=\"upgrade\") and show the user the link: they create their free account \
+                 there and everything stays.",
+                json!({ "status": "guest_trial_active", "next": "account(action=\"upgrade\")" }),
+            ));
+        }
         if !self.inline_available().await {
             return Ok(self.inline_gate(
                 "The inline email + SMS signup is not available on this server. Use account(action=\"connect_browser\") to connect through the browser.",
@@ -932,6 +988,257 @@ impl AccountTool {
     }
 }
 
+impl AccountTool {
+    // ----------------------------------------------------------------------
+    // Guest trial
+    // ----------------------------------------------------------------------
+
+    async fn start_guest(&self) -> ToolResult {
+        if let Some(guest) = crate::guest_trial::active_guest() {
+            return self.guest_started_result(&guest, true);
+        }
+        if self.mode == AccountToolMode::Full
+            && detect_credentials_source() != CredentialsSource::None
+        {
+            return ToolResult::with_structured(
+                "This editor is already connected to a ContextStream account, so there is no need for a \
+                 guest trial. Carry on with what the user asked.",
+                json!({ "status": "connected", "guest": false }),
+            );
+        }
+        let peer = mcp_tools::peer::current();
+        if let Some(peer) = peer.as_ref() {
+            peer.progress(0.0, Some(1.0), Some("Starting your guest trial"))
+                .await;
+        }
+        let started =
+            crate::guest_trial::start(&self.api_url, crate::guest_trial::GuestSource::Tool).await;
+        if let Some(peer) = peer.as_ref() {
+            peer.progress(1.0, Some(1.0), None).await;
+        }
+        match started {
+            Ok(guest) => self.guest_started_result(&guest, false),
+            Err(failure) => {
+                let inline = if self.inline_available().await {
+                    ", or create an account here with email and SMS (account(action=\"signup_start\"))"
+                } else {
+                    ""
+                };
+                ToolResult::with_structured(
+                    format!(
+                        "{SETUP_REQUIRED_MARKER} The guest trial did not start. {message}\n\n\
+                         Tell the user this in plain words, then offer the other ways in: continue in the \
+                         browser to sign in or create a free account (account(action=\"connect_browser\")){inline}.",
+                        message = failure.message,
+                    ),
+                    json!({
+                        "status": "guest_unavailable",
+                        "code": failure.code,
+                        "routes": if inline.is_empty() { json!(["browser"]) } else { json!(["browser", "email"]) },
+                        "next": "account(action=\"connect_browser\")",
+                    }),
+                )
+            }
+        }
+    }
+
+    fn guest_started_result(
+        &self,
+        guest: &crate::guest_trial::GuestCredentials,
+        already_running: bool,
+    ) -> ToolResult {
+        use crate::guest_trial::format_credits;
+        let (tools_note, reconnect_required) = if already_running {
+            (String::new(), false)
+        } else {
+            self.switch_to_full_tools()
+        };
+        let credits = guest
+            .allowance
+            .map(|a| format!("{} free credits", format_credits(a)))
+            .unwrap_or_else(|| "free trial credits".to_string());
+        let free = guest
+            .free_monthly_credits
+            .map(|c| format!(" ({} credits a month)", format_credits(c)))
+            .unwrap_or_default();
+        let lead = if already_running {
+            "A guest trial is already running on this computer."
+        } else {
+            "The guest trial is ready."
+        };
+        let text = format!(
+            "{lead} It includes {credits} and the full tool set, with no sign-up. {tools_note}\n\n\
+             Tell the user in one or two short sentences: the trial is running with {credits}, and \
+             everything they do is kept if they later create a free account{free} or go Pro. Then carry \
+             on with what they asked; call init(folder_path=\"<project folder>\") first. Do not bring up \
+             the upgrade again unless a [GUEST_TRIAL] notice appears, a limit is reached, or they ask."
+        );
+        ToolResult::with_structured(
+            text,
+            json!({
+                "status": "guest_trial",
+                "allowance": guest.allowance,
+                "max_projects": guest.max_projects,
+                "free_monthly_credits": guest.free_monthly_credits,
+                "credentials_path": credentials_file_path().display().to_string(),
+                "reconnect_required": reconnect_required,
+                "next": "init",
+            }),
+        )
+    }
+
+    async fn upgrade(&self, input: &AccountInput) -> ToolResult {
+        use crate::guest_trial::{create_upgrade_link, upgrade_link_text, Intent, UpgradeOutcome};
+        let intent = Intent::parse(input.plan.as_deref());
+        match create_upgrade_link(&self.api_url, intent).await {
+            UpgradeOutcome::Link(link) => {
+                let opened = should_open_browser() && open::that(&link.url).is_ok();
+                ToolResult::with_structured(
+                    upgrade_link_text(&link, opened),
+                    json!({
+                        "status": "upgrade_link",
+                        "plan": intent.as_str(),
+                        "url": link.url,
+                        "expires_in": link.expires_in,
+                        "browser_opened": opened,
+                    }),
+                )
+            }
+            UpgradeOutcome::AlreadyAccount => ToolResult::with_structured(
+                "This trial is already an account, so there is nothing to upgrade here. Everything was \
+                 kept and nothing needs reconnecting. Plans and billing: https://contextstream.io/pricing",
+                json!({ "status": "connected", "guest": false }),
+            ),
+            UpgradeOutcome::NoGuest => ToolResult::with_structured(
+                "No guest trial is running on this computer. To change plans, open \
+                 https://contextstream.io/pricing. To connect an account, use \
+                 account(action=\"connect_browser\").",
+                json!({ "status": "no_guest_trial" }),
+            ),
+            UpgradeOutcome::SessionExpired => {
+                let mut result = ToolResult::with_structured(
+                    "The trial's sign-in session has expired, so a claim link cannot be made from here \
+                     right now. The trial itself keeps working and nothing was lost. Tell the user plainly; \
+                     they can try `contextstream-mcp upgrade` again later.",
+                    json!({ "status": "guest_session_expired" }),
+                );
+                result.is_error = true;
+                result
+            }
+            UpgradeOutcome::Failed => {
+                let mut result = ToolResult::with_structured(
+                    "The upgrade link could not be made right now (ContextStream did not answer). Nothing \
+                     was lost. Try account(action=\"upgrade\") again in a moment, or run \
+                     `contextstream-mcp upgrade` in a terminal.",
+                    json!({ "status": "error", "retryable": true }),
+                );
+                result.is_error = true;
+                result
+            }
+        }
+    }
+
+    /// `status` during a guest trial: credits left, what is included, the
+    /// upgrade options; notices a finished promotion.
+    async fn guest_status(&self, guest: crate::guest_trial::GuestCredentials) -> ToolResult {
+        use crate::guest_trial::{balance_plan_name, format_credits, remaining_credits};
+        // In limited mode the process config has no key yet: use the trial's.
+        let mut config = self.config.clone();
+        if config.api_key.is_none() && config.jwt.is_none() {
+            config.api_key = read_saved_credentials().ok().and_then(|c| c.api_key);
+        }
+        let client = ContextStreamClient::new(config);
+        let (balance, me) = tokio::join!(
+            tokio::time::timeout(
+                CREDENTIAL_CHECK_TIMEOUT,
+                client.get::<Value>("/credits/balance")
+            ),
+            tokio::time::timeout(CREDENTIAL_CHECK_TIMEOUT, client.get::<Value>("/auth/me")),
+        );
+        let balance = balance.ok().and_then(|r| r.ok());
+        let me = me.ok().and_then(|r| r.ok());
+        let promoted_plan = me
+            .as_ref()
+            .filter(|user| user.get("is_guest").and_then(Value::as_bool) == Some(false))
+            .map(|user| {
+                user.get("plan_name")
+                    .and_then(Value::as_str)
+                    .map(str::to_ascii_lowercase)
+                    .or_else(|| balance.as_ref().and_then(balance_plan_name))
+                    .unwrap_or_else(|| "free".to_string())
+            })
+            .or_else(|| {
+                balance
+                    .as_ref()
+                    .and_then(balance_plan_name)
+                    .filter(|plan| plan != "guest")
+            });
+        if let Some(plan) = promoted_plan {
+            crate::guest_trial::finish_promotion();
+            let text = if plan == "free" || plan == "starter" {
+                match guest.free_monthly_credits {
+                    Some(credits) => format!(
+                        "You're on the free plan with {} credits a month. Nothing to reconnect.",
+                        format_credits(credits)
+                    ),
+                    None => "You're on the free plan. Nothing to reconnect.".to_string(),
+                }
+            } else {
+                format!("You're on the {plan} plan. Nothing to reconnect.")
+            };
+            return ToolResult::with_structured(
+                format!("{text} Everything from the guest trial was kept."),
+                json!({ "status": "connected", "guest": false, "plan": plan }),
+            );
+        }
+        let remaining = balance.as_ref().and_then(remaining_credits);
+        let credits = match (remaining, guest.allowance) {
+            (Some(left), Some(allowance)) => format!(
+                "{} of {} credits left",
+                format_credits(left.max(0)),
+                format_credits(allowance)
+            ),
+            (Some(left), None) => format!("{} credits left", format_credits(left.max(0))),
+            (None, Some(allowance)) => format!(
+                "started with {} credits (the balance could not be read just now)",
+                format_credits(allowance)
+            ),
+            (None, None) => "credits unknown right now".to_string(),
+        };
+        let projects = guest
+            .max_projects
+            .map(|n| format!(", {n} project{}", if n == 1 { "" } else { "s" }))
+            .unwrap_or_default();
+        let free = guest
+            .free_monthly_credits
+            .map(|c| format!("{} credits a month", format_credits(c)))
+            .unwrap_or_else(|| "monthly credits".to_string());
+        let text = format!(
+            "Guest trial: {credits}. Included: the full tool set{projects}, memory and decisions.\n\n\
+             Ways to continue, both keep everything and need nothing reinstalled: a free account with \
+             {free} (account(action=\"upgrade\")), or Pro (account(action=\"upgrade\", plan=\"pro\")). \
+             From a terminal: `contextstream-mcp upgrade`. Signing in to a different account would \
+             replace the trial, and the inline email signup is not offered during a trial for the same \
+             reason."
+        );
+        ToolResult::with_structured(
+            text,
+            json!({
+                "status": "guest_trial",
+                "mode": self.mode.as_str(),
+                "remaining_credits": remaining,
+                "allowance": guest.allowance,
+                "max_projects": guest.max_projects,
+                "free_monthly_credits": guest.free_monthly_credits,
+                "routes": ["upgrade"],
+                "inline_signup_available": false,
+                "credentials_path": credentials_file_path().display().to_string(),
+                "next": "account(action=\"upgrade\")",
+            }),
+        )
+    }
+}
+
 /// What `status` says when credentials are configured (#261).
 fn full_mode_status_text(source: CredentialsSource, check: Option<&CredentialCheck>) -> String {
     let origin = match source {
@@ -1005,6 +1312,8 @@ impl ToolHandler for AccountTool {
         let action = input.action.clone().unwrap_or_else(|| "status".to_string());
         match action.as_str() {
             "status" => Ok(self.status().await),
+            "start_guest" => Ok(self.start_guest().await),
+            "upgrade" => Ok(self.upgrade(&input).await),
             "connect_browser" => self.connect_browser().await,
             "connect_poll" => self.connect_poll().await,
             "cancel" => Ok(self.cancel().await),
@@ -1016,7 +1325,7 @@ impl ToolHandler for AccountTool {
             "resend" => self.resend(&input).await,
             "fetch_credentials" => self.fetch_credentials().await,
             other => Ok(ToolResult::error(format!(
-                "Unknown account action '{other}'. Use status, connect_browser, connect_poll, signup_start, signup_verify_email, signup_request_sms_consent, signup_confirm_sms_consent, signup_verify_phone, resend, fetch_credentials, or cancel."
+                "Unknown account action '{other}'. Use status, start_guest, upgrade, connect_browser, connect_poll, signup_start, signup_verify_email, signup_request_sms_consent, signup_confirm_sms_consent, signup_verify_phone, resend, fetch_credentials, or cancel."
             ))),
         }
     }
@@ -1030,9 +1339,11 @@ impl ToolHandler for AccountTool {
             .description("Connect ContextStream to an account (browser sign-in, or inline email + SMS signup when offered)")
             .string_enum(
                 "action",
-                "status | connect_browser | connect_poll | signup_start | signup_verify_email | signup_request_sms_consent | signup_confirm_sms_consent | signup_verify_phone | resend | fetch_credentials | cancel",
+                "status | start_guest | upgrade | connect_browser | connect_poll | signup_start | signup_verify_email | signup_request_sms_consent | signup_confirm_sms_consent | signup_verify_phone | resend | fetch_credentials | cancel",
                 &[
                     "status",
+                    "start_guest",
+                    "upgrade",
                     "connect_browser",
                     "connect_poll",
                     "signup_start",
@@ -1052,6 +1363,7 @@ impl ToolHandler for AccountTool {
             .string("code", "signup_verify_email / signup_verify_phone: the 6-digit code the user received", false)
             .string("user_response", "signup_confirm_sms_consent: the user's exact reply to the consent notice", false)
             .string_enum("channel", "resend: which code to resend", &["email", "sms"], false)
+            .string_enum("plan", "upgrade: free (default) or pro", &["free", "pro"], false)
             .build()
     }
 }
@@ -1174,7 +1486,7 @@ mod tests {
     async fn missing_required_inputs_are_validation_errors() {
         let t = tool(AccountToolMode::Limited);
         assert!(
-            matches!(t.signup_verify_email(&AccountInput { action: None, email: None, full_name: None, phone: None, code: None, user_response: None, channel: None }).await, Ok(r) if r.is_error)
+            matches!(t.signup_verify_email(&AccountInput { action: None, email: None, full_name: None, phone: None, code: None, user_response: None, channel: None, plan: None }).await, Ok(r) if r.is_error)
         );
     }
 
@@ -1233,6 +1545,158 @@ mod tests {
         assert!(meta.get("os").is_some());
         assert!(!rendered.contains("cbiq_"));
         assert!(meta.get("api_key").is_none());
+    }
+
+    /// HOME with a saved guest trial, for the duration of a test.
+    struct GuestHome {
+        _dir: tempfile::TempDir,
+        home: Option<std::ffi::OsString>,
+        api_key: Option<std::ffi::OsString>,
+    }
+
+    impl GuestHome {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let home = std::env::var_os("HOME");
+            let api_key = std::env::var_os("CONTEXTSTREAM_API_KEY");
+            std::env::set_var("HOME", dir.path());
+            std::env::remove_var("CONTEXTSTREAM_API_KEY");
+            let config_dir = dir.path().join(".contextstream");
+            std::fs::create_dir_all(&config_dir).unwrap();
+            std::fs::write(
+                config_dir.join("credentials.json"),
+                serde_json::to_string(&json!({
+                    "api_key": "guest-key-secret",
+                    "guest": {
+                        "user_id": "u-1",
+                        "access_token": "access-secret",
+                        "refresh_token": "refresh-secret",
+                        "allowance": 5000,
+                        "max_projects": 1,
+                        "free_monthly_credits": 10000
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            crate::guest_trial::invalidate_cache();
+            Self {
+                _dir: dir,
+                home,
+                api_key,
+            }
+        }
+    }
+
+    impl Drop for GuestHome {
+        fn drop(&mut self) {
+            match self.home.take() {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+            if let Some(value) = self.api_key.take() {
+                std::env::set_var("CONTEXTSTREAM_API_KEY", value);
+            }
+            crate::guest_trial::invalidate_cache();
+        }
+    }
+
+    fn guest_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn offline_tool(mode: AccountToolMode) -> AccountTool {
+        let config = Config {
+            api_url: "http://127.0.0.1:9".to_string(),
+            ..Config::default()
+        };
+        let mut tool = AccountTool::new(&config, mode);
+        tool.inline = Arc::new(Mutex::new(None));
+        tool
+    }
+
+    fn text_of(result: &ToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|c| match c {
+                mcp_types::tool::ContentItem::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn inline_signup_is_hidden_while_a_guest_trial_is_active() {
+        let _lock = crate::env_test_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _home = GuestHome::new();
+        guest_runtime().block_on(async {
+            for mode in [AccountToolMode::Limited, AccountToolMode::Full] {
+                let t = offline_tool(mode);
+                let refused = t
+                    .execute(json!({"action": "signup_start", "email": "a@example.test"}))
+                    .await
+                    .unwrap();
+                let text = text_of(&refused);
+                assert!(text.contains("account(action=\"upgrade\")"), "{text}");
+                assert!(!text.contains("verification code"), "{text}");
+
+                let status = t.execute(json!({"action": "status"})).await.unwrap();
+                let text = text_of(&status);
+                assert!(text.starts_with("Guest trial"), "{text}");
+                assert!(text.contains("10,000 credits a month"), "{text}");
+                assert!(!text.contains("guest-key-secret") && !text.contains("access-secret"));
+                let structured = status.structured_content.clone().unwrap_or_default();
+                if !structured.is_null() {
+                    assert_eq!(structured["inline_signup_available"], false);
+                    assert_eq!(structured["routes"], json!(["upgrade"]));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn start_guest_during_a_trial_reports_it_instead_of_starting_another() {
+        let _lock = crate::env_test_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _home = GuestHome::new();
+        guest_runtime().block_on(async {
+            let result = offline_tool(AccountToolMode::Full)
+                .execute(json!({"action": "start_guest"}))
+                .await
+                .unwrap();
+            let text = text_of(&result);
+            assert!(
+                text.starts_with("A guest trial is already running"),
+                "{text}"
+            );
+            assert!(text.contains("5,000 free credits"), "{text}");
+            assert!(!text.contains('!'));
+        });
+    }
+
+    #[test]
+    fn upgrade_without_a_reachable_api_fails_softly() {
+        let _lock = crate::env_test_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _home = GuestHome::new();
+        guest_runtime().block_on(async {
+            let result = offline_tool(AccountToolMode::Full)
+                .execute(json!({"action": "upgrade", "plan": "pro"}))
+                .await
+                .unwrap();
+            assert!(result.is_error);
+            let text = text_of(&result);
+            assert!(text.contains("Nothing was lost"), "{text}");
+            assert!(!text.contains("access-secret"));
+        });
     }
 
     #[test]

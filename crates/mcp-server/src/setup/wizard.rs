@@ -515,8 +515,9 @@ async fn sign_in(
         .map_err(|error| {
             anyhow::anyhow!("Dry-run could not validate the existing credentials: {error}")
         })?;
-        ui::say(Mark::Ok, "Signed in", Some(&user.email));
-        return Ok((api_key, api_url, Some(user.id.to_string()), user.email));
+        let account = super::account_display(&user.email);
+        ui::say(Mark::Ok, "Signed in", Some(&account));
+        return Ok((api_key, api_url, Some(user.id.to_string()), account));
     }
 
     // Only the first sign-in reuses env/saved credentials; switching accounts
@@ -539,8 +540,9 @@ async fn sign_in(
             .await;
             match check {
                 Ok(Ok(user)) => {
-                    ui::say(Mark::Ok, "Signed in", Some(&user.email));
-                    return Ok((api_key, api_url, Some(user.id.to_string()), user.email));
+                    let account = super::account_display(&user.email);
+                    ui::say(Mark::Ok, "Signed in", Some(&account));
+                    return Ok((api_key, api_url, Some(user.id.to_string()), account));
                 }
                 Ok(Err(error)) => ui::say(
                     Mark::Warn,
@@ -569,8 +571,9 @@ async fn sign_in(
             .await;
             match check {
                 Ok(Ok(user)) => {
-                    ui::say(Mark::Ok, "Signed in", Some(&user.email));
-                    return Ok((api_key, api_url, Some(user.id.to_string()), user.email));
+                    let account = super::account_display(&user.email);
+                    ui::say(Mark::Ok, "Signed in", Some(&account));
+                    return Ok((api_key, api_url, Some(user.id.to_string()), account));
                 }
                 Ok(Err(error)) => ui::say(
                     Mark::Warn,
@@ -586,6 +589,7 @@ async fn sign_in(
         }
     }
 
+    let signup_probe_was_first_sign_in = signup_probe.is_some();
     let signup_available = match signup_probe {
         Some(probe) => tokio::time::timeout(std::time::Duration::from_millis(1500), probe)
             .await
@@ -594,7 +598,27 @@ async fn sign_in(
             .unwrap_or(false),
         None => super::inline_signup_available().await,
     };
-    let (api_key, email) = super::authenticate_fresh(signup_available).await?;
+    // `setup --guest`: start the guest trial directly; if it cannot start,
+    // say why and offer the usual sign-in routes.
+    let guest = if super::guest_requested() && signup_probe_was_first_sign_in {
+        match super::authenticate_guest().await {
+            Ok(signed_in) => Some(signed_in),
+            Err(error) => {
+                ui::say(
+                    Mark::Warn,
+                    "The guest trial didn't start",
+                    Some(&error.to_string()),
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let (api_key, email) = match guest {
+        Some(signed_in) => signed_in,
+        None => super::authenticate_fresh(signup_available).await?,
+    };
     let config = super::setup_client_config(&api_key);
     let user_id =
         tokio::time::timeout(std::time::Duration::from_secs(5), client_for(&api_key).me())

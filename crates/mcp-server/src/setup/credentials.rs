@@ -32,6 +32,11 @@ pub struct SavedCredentials {
     /// Timestamp when credentials were saved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_at: Option<String>,
+
+    /// A guest trial's private session (`crate::guest_trial::GuestCredentials`),
+    /// kept raw so a malformed object never hides the API key beside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<Value>,
 }
 
 /// Get the path to the credentials file.
@@ -69,19 +74,91 @@ pub fn write_saved_credentials(api_key: &str, api_url: Option<&str>) -> Result<(
 }
 
 fn write_saved_credentials_changed(api_key: &str, api_url: Option<&str>) -> Result<bool> {
-    let path = credentials_file_path();
-    let loaded = safe_edit::read_for_edit(&path, safe_edit::JsonDialect::Strict)?;
+    write_credentials_document(api_key, api_url, GuestChange::KeepIfSameKey)
+}
+
+/// What a credentials write does with the private `guest` object.
+enum GuestChange<'a> {
+    /// A sign-in: a different key replaces the guest trial, so its session
+    /// goes; re-saving the same key (setup, configure) keeps it.
+    KeepIfSameKey,
+    /// A guest trial start: save this session beside its key.
+    Set(&'a Value),
+}
+
+/// Save a guest trial: its API key (so every surface works unchanged) plus the
+/// private `guest` session object. Unknown keys are kept; the file stays
+/// owner-only.
+pub fn write_guest_credentials(api_key: &str, api_url: Option<&str>, guest: &Value) -> Result<()> {
+    write_credentials_document(api_key, api_url, GuestChange::Set(guest)).map(|_| ())
+}
+
+/// Replace only the `guest` object (refreshed tokens), leaving the key alone.
+/// Does nothing when the file has no guest trial any more.
+pub fn update_guest_credentials(guest: &Value) -> Result<()> {
+    edit_guest_object(|object| {
+        if object.contains_key("guest") {
+            object.insert("guest".to_string(), guest.clone());
+        }
+    })
+}
+
+/// Remove the `guest` object (the trial became an account). The API key stays.
+pub fn remove_guest_credentials() -> Result<()> {
+    edit_guest_object(|object| {
+        object.remove("guest");
+    })
+}
+
+fn load_strict_credentials(path: &Path) -> Result<safe_edit::LoadedConfig> {
+    let loaded = safe_edit::read_for_edit(path, safe_edit::JsonDialect::Strict)?;
     if loaded.nonstandard_syntax {
         anyhow::bail!(
             "Refusing to modify {}: credentials must be strict JSON without comments, a BOM, or trailing commas",
             path.display()
         );
     }
+    Ok(loaded)
+}
+
+fn edit_guest_object(edit: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Result<()> {
+    let path = credentials_file_path();
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let loaded = load_strict_credentials(&path)?;
     let mut updated: Value = loaded.value.clone();
     let object = updated
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("Credentials root is not an object"))?;
-    let credentials_changed = object.get("api_key").and_then(Value::as_str) != Some(api_key)
+    edit(object);
+    safe_edit::commit_private(&path, &loaded, &updated, &["guest"])?;
+    Ok(())
+}
+
+fn write_credentials_document(
+    api_key: &str,
+    api_url: Option<&str>,
+    guest: GuestChange<'_>,
+) -> Result<bool> {
+    let path = credentials_file_path();
+    let loaded = load_strict_credentials(&path)?;
+    let mut updated: Value = loaded.value.clone();
+    let object = updated
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("Credentials root is not an object"))?;
+    let key_changed = object.get("api_key").and_then(Value::as_str) != Some(api_key);
+    match guest {
+        GuestChange::KeepIfSameKey => {
+            if key_changed {
+                object.remove("guest");
+            }
+        }
+        GuestChange::Set(guest) => {
+            object.insert("guest".to_string(), guest.clone());
+        }
+    }
+    let credentials_changed = key_changed
         || object.contains_key("jwt")
         || match api_url {
             Some(api_url) => object.get("api_url").and_then(Value::as_str) != Some(api_url),
@@ -113,7 +190,7 @@ fn write_saved_credentials_changed(api_key: &str, api_url: Option<&str>) -> Resu
     // the new secret. The private commit below never creates one, so even a
     // crash between atomic replacement and cleanup cannot strand the old key.
     remove_credentials_backup(&path)?;
-    safe_edit::commit_private(&path, &loaded, &updated, &["api_url", "jwt"])
+    safe_edit::commit_private(&path, &loaded, &updated, &["api_url", "jwt", "guest"])
 }
 
 /// Build an API client [`mcp_types::Config`] for setup and `configure`
@@ -495,6 +572,69 @@ mod tests {
         assert!(!std::fs::read_to_string(&path)
             .unwrap()
             .contains("old-secret"));
+    }
+
+    #[test]
+    fn guest_object_round_trips_and_a_real_sign_in_removes_it() {
+        let _lock = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        let _environment = EnvironmentGuard::capture();
+        let home = tempdir().expect("temporary home");
+        std::env::set_var("HOME", home.path());
+        let path = credentials_file_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{\"future_field\": {\"keep\": true}}").unwrap();
+
+        let guest = json!({
+            "user_id": "u-1",
+            "access_token": "access-secret",
+            "refresh_token": "refresh-secret",
+            "allowance": 5000,
+            "started_at": "2026-11-30T00:00:00Z",
+            "installation_id": "inst-1"
+        });
+        write_guest_credentials("guest-key", None, &guest).expect("save guest");
+        let saved = read_saved_credentials().unwrap();
+        assert_eq!(saved.api_key.as_deref(), Some("guest-key"));
+        assert_eq!(saved.guest.as_ref().unwrap()["user_id"], "u-1");
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["future_field"]["keep"], true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // Re-saving the same key (setup, configure) keeps the trial.
+        persist_setup_credentials("guest-key", "https://api.contextstream.io").unwrap();
+        assert!(read_saved_credentials().unwrap().guest.is_some());
+
+        // Refreshed tokens replace only the guest object.
+        let mut refreshed = guest.clone();
+        refreshed["access_token"] = json!("access-2");
+        update_guest_credentials(&refreshed).unwrap();
+        let saved = read_saved_credentials().unwrap();
+        assert_eq!(saved.guest.as_ref().unwrap()["access_token"], "access-2");
+        assert_eq!(saved.api_key.as_deref(), Some("guest-key"));
+
+        // A real sign-in with another key removes the trial session.
+        write_saved_credentials("account-key", None).unwrap();
+        let saved = read_saved_credentials().unwrap();
+        assert_eq!(saved.api_key.as_deref(), Some("account-key"));
+        assert!(saved.guest.is_none());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("refresh-secret") && !text.contains("access-2"));
+        let raw: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(raw["future_field"]["keep"], true);
+
+        // Removing the trial after a promotion keeps the key.
+        write_guest_credentials("account-key", None, &guest).unwrap();
+        remove_guest_credentials().unwrap();
+        let saved = read_saved_credentials().unwrap();
+        assert!(saved.guest.is_none());
+        assert_eq!(saved.api_key.as_deref(), Some("account-key"));
     }
 
     #[test]

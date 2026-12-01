@@ -50,8 +50,11 @@ pub async fn handle() -> Result<()> {
     };
     // The turn is over: this session's runs wait on a person.
     super::run_progress::turn_ended(&input, &cwd);
-    // And its last edits reach the index now, not at the next prompt.
-    super::dirty_drain::flush_best_effort(&cwd, std::time::Duration::from_secs(2)).await;
+    // And its last edits reach the index now, not at the next prompt,
+    // with what the turn's shell commands changed that no earlier look
+    // queued (ticket 0176c376).
+    super::dirty_drain::observe_shell_changes(&cwd, std::time::Duration::from_millis(3500), true)
+        .await;
 
     if config.is_configured() {
         let session_id = input

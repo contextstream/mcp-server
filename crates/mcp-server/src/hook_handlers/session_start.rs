@@ -103,7 +103,7 @@ pub async fn handle() -> Result<()> {
     };
     let ((restored_context, context, standing_rules, refreshed_hints), _, guest_line) = tokio::join!(
         context_fut,
-        super::dirty_drain::drain_best_effort(std::time::Duration::from_secs(8)),
+        super::dirty_drain::drain_at_session_start(std::time::Duration::from_secs(8)),
         guest_fut,
     );
 

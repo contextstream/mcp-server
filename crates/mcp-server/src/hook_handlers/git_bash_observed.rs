@@ -18,6 +18,11 @@
 //! adds the session without a second row, memory note or compliance event, and
 //! the order the two arrive in does not matter. Without managed hooks this copy is
 //! the only record of the commit.
+//!
+//! The live index: after every shell command, the files it changed in a linked
+//! checkout are queued and sent, as an edit made with the edit tool is
+//! ([`super::dirty_drain::observe_shell_changes`], tickets 0176c376 and
+//! 72415ca7).
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -202,39 +207,53 @@ fn extract_agent(input: &Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Time this hook gives the live index after a shell command: a bounded `git
+/// status`, the re-check, and the drain of what they queued. The host stops
+/// the hook at 5 s; the session tagging runs alongside.
+const LIVE_INDEX_BUDGET: std::time::Duration = std::time::Duration::from_millis(3500);
+
 pub async fn handle() -> Result<()> {
     let input = read_stdin_json()?;
     let command = extract_command(&input);
 
     let cwd = common::extract_cwd(&input);
-    if !command.trim().is_empty() {
+    let tag_session = async {
+        if command.trim().is_empty() {
+            return;
+        }
         let verbs = classify(&command);
-        if verbs.mutating {
-            if let Some(root) = git_common::repo_root_from(&cwd).await {
-                let session_id = api_session_id(&input);
-                // The harness that ran the hook, so the event records who acted
-                // even when no session is known.
-                let agent =
-                    extract_agent(&input).or_else(|| Some(common::agent_label(&input).to_string()));
+        if !verbs.mutating {
+            return;
+        }
+        let Some(root) = git_common::repo_root_from(&cwd).await else {
+            return;
+        };
+        let session_id = api_session_id(&input);
+        // The harness that ran the hook, so the event records who acted
+        // even when no session is known.
+        let agent = extract_agent(&input).or_else(|| Some(common::agent_label(&input).to_string()));
 
-                git_common::write_session_hint(&root, session_id.as_deref(), agent.as_deref());
+        git_common::write_session_hint(&root, session_id.as_deref(), agent.as_deref());
 
-                if verbs.creates_commit && git_common::should_capture(&root, "commit") {
-                    let managed = crate::setup::git_hooks::is_managed_installed(Path::new(&root));
-                    if let Some(info) = git_common::collect_commit_info(&root).await {
-                        // Tag only a commit this command just made.
-                        let tag = commit_tag(session_id.clone(), &info, Utc::now());
-                        // With managed hooks the commit is already recorded; a copy
-                        // is sent only to name the session. Without them it is the
-                        // only record.
-                        if send_commit_copy(managed, tag.as_deref()) {
-                            git_common::capture(&root, commit_event(info, tag, agent)).await;
-                        }
-                    }
+        if verbs.creates_commit && git_common::should_capture(&root, "commit") {
+            let managed = crate::setup::git_hooks::is_managed_installed(Path::new(&root));
+            if let Some(info) = git_common::collect_commit_info(&root).await {
+                // Tag only a commit this command just made.
+                let tag = commit_tag(session_id.clone(), &info, Utc::now());
+                // With managed hooks the commit is already recorded; a copy
+                // is sent only to name the session. Without them it is the
+                // only record.
+                if send_commit_copy(managed, tag.as_deref()) {
+                    git_common::capture(&root, commit_event(info, tag, agent)).await;
                 }
             }
         }
-    }
+    };
+    // Whatever the command was (`sed -i`, a heredoc, a formatter, `git
+    // restore`), the files it changed in a linked checkout reach the index
+    // like an edit made with the edit tool (tickets 0176c376 and 72415ca7).
+    let live_index = super::dirty_drain::observe_shell_changes(&cwd, LIVE_INDEX_BUDGET, false);
+    tokio::join!(tag_session, live_index);
 
     if let Some((user_message, agent_context)) =
         crate::hosted_run::remote_run_hook_feedback(&input, &command, &cwd)

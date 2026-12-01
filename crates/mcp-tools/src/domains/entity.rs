@@ -805,6 +805,97 @@ fn visibility_line(kind: &str, result: &Value) -> Option<&'static str> {
     })
 }
 
+/// Who a new ticket is assigned to when that is not its creator: a ticket
+/// filed for someone else is shared with the workspace unless the caller
+/// stated a visibility, since a personal ticket is one only its creator sees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AssignedElsewhere {
+    /// A team, by its name or handle as the request gave it.
+    Team(String),
+    /// A member whose user id is not the caller's, as the request named them.
+    Member(String),
+}
+
+impl AssignedElsewhere {
+    /// The line after the visibility line when this decided it.
+    fn reason(&self) -> String {
+        let who = match self {
+            Self::Team(team) => team.clone(),
+            Self::Member(member) => format!("another member ({member})"),
+        };
+        format!(
+            "Shared because it is assigned to {who} and no visibility was stated. \
+             Pass is_personal=true to keep it personal."
+        )
+    }
+}
+
+/// The first of an assignee's `fields` that holds text.
+fn assignee_label(assignee: &Value, fields: &[&str]) -> Option<String> {
+    fields.iter().find_map(|field| {
+        assignee
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// Whether `user_id` is a user id other than `caller`'s.
+fn is_another_user(user_id: Option<&Value>, caller: Uuid) -> bool {
+    user_id
+        .and_then(Value::as_str)
+        .and_then(|id| Uuid::parse_str(id.trim()).ok())
+        .is_some_and(|id| id != caller)
+}
+
+/// The assignee of a normalized ticket `body` that is not its creator: a
+/// team, or a member whose `user_id` (or the body's `assignee_id`) differs
+/// from `caller`. A member is only told from the caller by user id, so with
+/// no known caller, or an assignee named by email or handle alone, only a
+/// team counts. Agents are not counted.
+fn assigned_elsewhere(body: &Value, caller: Option<Uuid>) -> Option<AssignedElsewhere> {
+    let assignees = body
+        .get("assignees")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let entity_type = |assignee: &Value| {
+        assignee
+            .get("entity_type")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| "human".to_string())
+    };
+    if let Some(team) = assignees
+        .iter()
+        .find(|assignee| entity_type(assignee) == "team")
+    {
+        let label = assignee_label(team, &["name", "handle", "user_id", "email"])
+            .unwrap_or_else(|| "a team".to_string());
+        return Some(AssignedElsewhere::Team(label));
+    }
+    let caller = caller?;
+    if let Some(member) = assignees.iter().find(|assignee| {
+        entity_type(assignee) == "human" && is_another_user(assignee.get("user_id"), caller)
+    }) {
+        let label =
+            assignee_label(member, &["name", "email", "handle", "user_id"]).unwrap_or_default();
+        return Some(AssignedElsewhere::Member(label));
+    }
+    let assignee_id = body.get("assignee_id");
+    if is_another_user(assignee_id, caller) {
+        let label = assignee_id
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        return Some(AssignedElsewhere::Member(label));
+    }
+    None
+}
+
 /// How many ignored field names a reply lists before it counts the rest.
 const MAX_IGNORED_FIELDS_NAMED: usize = 12;
 
@@ -934,11 +1025,21 @@ fn append_reply_notes(
     kind: &str,
     body: &Value,
     added_by_tool: &[String],
+    shared_because: Option<&AssignedElsewhere>,
     result: &Value,
 ) {
     if let Some(visibility) = visibility_line(kind, result) {
         text.push('\n');
         text.push_str(visibility);
+    }
+    // Only when the API stored it shared: the reason for what it kept.
+    let stored_shared = extract_entity_object(kind, result)
+        .get("is_personal")
+        .and_then(Value::as_bool)
+        == Some(false);
+    if let Some(assigned) = shared_because.filter(|_| stored_shared) {
+        text.push('\n');
+        text.push_str(&assigned.reason());
     }
     if kind == "ticket" {
         if let Some(not_saved) =
@@ -1423,7 +1524,9 @@ const ENTITY_TOOL_REFERENCE: &str = "Structured taxonomy entities — tickets, h
                 about (the repository of the files it cites), not the session's current \
                 project. Pass target_project (a project name, e.g. \"mcp-server\") or \
                 project_id. When both are omitted, the item goes to the session's project; \
-                the reply names the project it was filed in. Updates send is_personal only \
+                the reply names the project it was filed in. A new ticket assigned to a team, \
+                or to a member other than you (by user_id), is shared with the workspace unless \
+                you pass is_personal; the reply says so. Updates send is_personal only \
                 when you set it. An update that names no field the kind has changes nothing: \
                 the reply begins \"Nothing changed\" and names each field that was not saved."
                 ;
@@ -1657,17 +1760,26 @@ impl ToolHandler for EntityTool {
                     .unwrap_or_default();
                 let (ws, proj) = self.resolve_scope(&input.workspace_id, &project_id).await;
                 Self::inject_scope_into_body(&mut body, &ws, &proj);
-                // A new item takes the session mode's visibility unless the
-                // caller set one; the reply says which it got.
+                if kind == "ticket" {
+                    normalize_ticket_body(&mut body)?;
+                }
                 let state = self.session.state().await;
+                // A ticket assigned to a team or to another member is shared
+                // unless the caller set a visibility: saved personal, the
+                // assignee could not see it.
+                let shared_because = (kind == "ticket" && body.get("is_personal").is_none())
+                    .then(|| assigned_elsewhere(&body, state.last_account_user_id))
+                    .flatten();
+                if shared_because.is_some() {
+                    body["is_personal"] = Value::Bool(false);
+                }
+                // Any other new item takes the session mode's visibility
+                // unless the caller set one; the reply says which it got.
                 apply_is_personal_to_body(
                     &mut body,
                     state.active_execution_mode,
                     state.team_context_degraded,
                 );
-                if kind == "ticket" {
-                    normalize_ticket_body(&mut body)?;
-                }
                 let result = match self.client.entity_create(&kind, body.clone()).await {
                     Ok(result) => result,
                     Err(err) => {
@@ -1697,6 +1809,7 @@ impl ToolHandler for EntityTool {
                     &kind,
                     &body,
                     &fields_added_by_tool(&given, &body),
+                    shared_because.as_ref(),
                     &result,
                 );
                 Ok(ToolResult::with_structured(text, result))
@@ -1799,7 +1912,7 @@ impl ToolHandler for EntityTool {
                     }
                 }
                 // An update sends the body as given: every field is the caller's.
-                append_reply_notes(&mut text, &kind, &body, &[], &result);
+                append_reply_notes(&mut text, &kind, &body, &[], None, &result);
                 let ignored = ignored_field_names(&kind, &result);
                 if !changed && ignored.is_empty() {
                     text.push_str(
@@ -2197,6 +2310,199 @@ mod tests {
             let requests = server.await.expect("entity request server");
             assert_eq!(request_body(&requests[0])["is_personal"], is_personal);
         }
+    }
+
+    const CALLER_ID: &str = "77777777-7777-4777-8777-777777777777";
+    const OTHER_MEMBER_ID: &str = "88888888-8888-4888-8888-888888888888";
+
+    /// Creates a ticket in a personal-mode session whose account is `caller`
+    /// (unknown when `None`). The API answers with `stored_personal` as the
+    /// visibility it kept. Returns the request body and the tool's text.
+    async fn ticket_created_in_personal_mode(
+        ticket: Value,
+        caller: Option<&str>,
+        stored_personal: bool,
+    ) -> (Value, String) {
+        let mut stored = stored_ticket(stored_personal, MCP_SERVER_PROJECT_ID);
+        if let Some(assignees) = ticket.get("assignees") {
+            stored["assignees"] = assignees.clone();
+        }
+        let (tool, server) = entity_tool_with_http_sequence(vec![("201 Created", stored)]).await;
+        tool.session
+            .set_account_execution_state(
+                mcp_types::AccountModePreference::Personal,
+                mcp_types::ExecutionMode::Personal,
+                Some(mcp_types::AccountContextSnapshot {
+                    user_id: caller.map(|id| Uuid::parse_str(id).expect("caller id")),
+                    ..Default::default()
+                }),
+                false,
+            )
+            .await;
+        let result = tool
+            .execute(serde_json::json!({
+                "kind": "ticket",
+                "action": "create",
+                "workspace_id": WORKSPACE_ID,
+                "project_id": MCP_SERVER_PROJECT_ID,
+                "body": ticket,
+            }))
+            .await
+            .expect("create succeeds");
+        let requests = server.await.expect("entity request server");
+        assert!(requests[0].starts_with("POST /api/v1/tickets "));
+        (request_body(&requests[0]), result_text(&result).to_string())
+    }
+
+    #[tokio::test]
+    async fn a_ticket_for_a_team_with_no_stated_visibility_is_shared() {
+        // In personal mode the mode default saved it where the team it was
+        // assigned to could not see it.
+        let (body, text) = ticket_created_in_personal_mode(
+            serde_json::json!({
+                "title": "Fix the hook",
+                "kind": "bug",
+                "assignees": [{"entity_type": "team", "handle": TEAM_HANDLE}],
+            }),
+            Some(CALLER_ID),
+            false,
+        )
+        .await;
+        assert_eq!(body["is_personal"], false, "{body}");
+        assert!(
+            text.contains("Visibility: team (everyone in the workspace can see it)."),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "Shared because it is assigned to {TEAM_HANDLE} and no visibility was stated."
+            )),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ticket_for_a_team_is_shared_when_the_caller_is_unknown() {
+        let (body, _) = ticket_created_in_personal_mode(
+            serde_json::json!({
+                "title": "Fix the hook",
+                "assignees": {"entity_type": "Team", "handle": TEAM_HANDLE, "name": "Platform"},
+            }),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(body["is_personal"], false, "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_ticket_for_another_member_with_no_stated_visibility_is_shared() {
+        for ticket in [
+            serde_json::json!({
+                "title": "Fix the hook",
+                "assignees": [{"user_id": OTHER_MEMBER_ID, "name": "Ada"}],
+            }),
+            serde_json::json!({"title": "Fix the hook", "assignee_id": OTHER_MEMBER_ID}),
+        ] {
+            let (body, text) =
+                ticket_created_in_personal_mode(ticket, Some(CALLER_ID), false).await;
+            assert_eq!(body["is_personal"], false, "{body}");
+            assert!(
+                text.contains("Shared because it is assigned to another member"),
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_member_assignee_keeps_the_mode_default_when_the_caller_is_unknown() {
+        // Without the caller's id the assignee may be the caller.
+        let (body, text) = ticket_created_in_personal_mode(
+            serde_json::json!({
+                "title": "Fix the hook",
+                "assignees": [{"user_id": OTHER_MEMBER_ID}],
+            }),
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(body["is_personal"], true, "{body}");
+        assert!(!text.contains("Shared because"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_self_assigned_ticket_keeps_the_mode_default() {
+        for ticket in [
+            serde_json::json!({
+                "title": "Fix the hook",
+                "assignees": [{"user_id": CALLER_ID.to_uppercase()}],
+            }),
+            serde_json::json!({"title": "Fix the hook", "assignee_id": CALLER_ID}),
+        ] {
+            let (body, text) = ticket_created_in_personal_mode(ticket, Some(CALLER_ID), true).await;
+            assert_eq!(body["is_personal"], true, "{body}");
+            assert!(text.contains("Visibility: personal"), "{text}");
+            assert!(!text.contains("Shared because"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stated_visibility_wins_over_a_team_assignee() {
+        let (body, text) = ticket_created_in_personal_mode(
+            serde_json::json!({
+                "title": "Fix the hook",
+                "is_personal": true,
+                "assignees": [{"entity_type": "team", "handle": TEAM_HANDLE}],
+            }),
+            Some(CALLER_ID),
+            true,
+        )
+        .await;
+        assert_eq!(body["is_personal"], true, "{body}");
+        assert!(text.contains("Visibility: personal"), "{text}");
+        assert!(!text.contains("Shared because"), "{text}");
+
+        // Stated shared is not explained as the rule's doing.
+        let (body, text) = ticket_created_in_personal_mode(
+            serde_json::json!({
+                "title": "Fix the hook",
+                "is_personal": false,
+                "assignees": [{"entity_type": "team", "handle": TEAM_HANDLE}],
+            }),
+            Some(CALLER_ID),
+            false,
+        )
+        .await;
+        assert_eq!(body["is_personal"], false, "{body}");
+        assert!(!text.contains("Shared because"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_ticket_with_no_assignee_keeps_the_mode_default() {
+        for ticket in [
+            serde_json::json!({"title": "Fix the hook"}),
+            serde_json::json!({"title": "Fix the hook", "assignees": []}),
+        ] {
+            let (body, text) = ticket_created_in_personal_mode(ticket, Some(CALLER_ID), true).await;
+            assert_eq!(body["is_personal"], true, "{body}");
+            assert!(!text.contains("Shared because"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_reason_is_not_given_when_the_api_kept_the_ticket_personal() {
+        let (body, text) = ticket_created_in_personal_mode(
+            serde_json::json!({
+                "title": "Fix the hook",
+                "assignees": [{"entity_type": "team", "handle": TEAM_HANDLE}],
+            }),
+            Some(CALLER_ID),
+            true,
+        )
+        .await;
+        assert_eq!(body["is_personal"], false, "{body}");
+        assert!(text.contains("Visibility: personal"), "{text}");
+        assert!(!text.contains("Shared because"), "{text}");
     }
 
     #[tokio::test]

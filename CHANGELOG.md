@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.125
+
+- Plans say who can see them. `get_plan`, `capture_plan` and the plan lists print "Visibility: team" or "Visibility: personal", so an agent that saves a plan for the team can confirm from the read-back that it is shared. It needs the matching API, which is live; with an older API the line is simply not printed.
+
 ## 1.0.124
 
 - A lookup that names nothing now says which argument named nothing, that the same call will get the same answer, and the next step (the whole id and the listing that shows it, or the call that opens the record the value may be). Agents stop retrying a lookup that cannot succeed.

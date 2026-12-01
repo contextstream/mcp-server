@@ -7514,6 +7514,8 @@ mod tests {
             );
             assert_eq!(surface_profile_from_session_id("obsolete-session"), None);
             let mut bytes = *Uuid::new_v4().as_bytes();
+            // Byte 14 is random; clear the marker from it, or one run in 256 reads as marked.
+            bytes[14] = !SESSION_SURFACE_MARKER;
             bytes[15] = 1;
             let unmarked = uuid::Builder::from_custom_bytes(bytes)
                 .into_uuid()

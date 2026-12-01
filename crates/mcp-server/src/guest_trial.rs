@@ -482,8 +482,14 @@ fn installation_id() -> String {
         .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string())
 }
 
+/// What a guest start says about the client: OS, architecture, version and the
+/// editor. Never the hostname: an anonymous trial needs no machine name, and the
+/// API names the guest key after the OS instead (docs/data-handling.md).
 fn guest_client_metadata() -> Value {
     let mut client = crate::account_tool::client_metadata();
+    if let Some(object) = client.as_object_mut() {
+        object.remove("hostname");
+    }
     if let Some(editor) = std::env::var("CONTEXTSTREAM_CLIENT")
         .ok()
         .map(|value| value.trim().to_string())
@@ -1181,6 +1187,13 @@ pub fn hook_line(guest: &GuestCredentials, remaining: Option<i64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_guest_start_never_sends_the_hostname() {
+        let client = guest_client_metadata();
+        assert!(client.get("hostname").is_none(), "{client}");
+        assert!(client.get("os").is_some(), "{client}");
+    }
 
     fn guest() -> GuestCredentials {
         GuestCredentials {

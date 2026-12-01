@@ -663,7 +663,7 @@ pub struct GuestStartParams {
     pub installation_id: String,
     /// `mcp_installer` (setup) or `mcp_tool` (the account tool).
     pub source: String,
-    /// `{ os, arch, mcp_version, editor?, hostname? }`; never secrets.
+    /// `{ os, arch, mcp_version, editor? }`; never secrets or the hostname.
     pub client: serde_json::Value,
 }
 

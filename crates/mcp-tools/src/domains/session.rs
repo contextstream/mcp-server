@@ -15159,18 +15159,40 @@ fn validate_capture_plan_input(input: &CapturePlanInput) -> Result<()> {
 /// What capture_plan says. Each warning and task error is listed under its
 /// count: the counts alone told a client that shows only text (stdio sends no
 /// structured content) that the plan had problems, not which (#355).
+///
+/// `is_personal` is the plan's visibility as the API stored it, and
+/// `created_tasks` the linked-task summaries: a task is named only when its
+/// stored visibility differs from the plan's.
 fn capture_plan_text(
     title: &str,
     plan_id: &str,
-    created_count: usize,
+    is_personal: Option<bool>,
+    created_tasks: &[Value],
     warnings: &[String],
     task_errors: &[String],
 ) -> String {
-    let mut text = format!(
-        "Plan created: {title} (ID: {plan_id})\nLinked tasks created: {created_count}. Task errors: {}. Plan quality warnings: {}.",
+    let mut text = format!("Plan created: {title} (ID: {plan_id})");
+    if let Some(visibility) = is_personal.map(plan_visibility_line) {
+        text.push('\n');
+        text.push_str(visibility);
+    }
+    text.push_str(&format!(
+        "\nLinked tasks created: {}. Task errors: {}. Plan quality warnings: {}.",
+        created_tasks.len(),
         task_errors.len(),
         warnings.len()
-    );
+    ));
+    for task in created_tasks {
+        if let Some(visibility) = task_visibility_line(is_personal, task) {
+            text.push_str(&format!(
+                "\nTask \"{}\" (ID: {}): {visibility}",
+                task.get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Untitled task"),
+                json_id(task).unwrap_or("unknown"),
+            ));
+        }
+    }
     for (heading, items) in [
         ("Plan quality warnings", warnings),
         ("Task errors", task_errors),
@@ -15412,15 +15434,18 @@ fn batch_created_tasks(plan: &Value, blueprints: &[PlanTaskBlueprint]) -> Option
         .zip(blueprints)
         .map(|(task, blueprint)| {
             let id = task.get("id")?.as_str()?;
-            Some(serde_json::json!({
-                "id": id,
-                "title": task.get("title").and_then(Value::as_str).unwrap_or(&blueprint.title),
-                "status": task.get("status").and_then(Value::as_str).unwrap_or(&blueprint.status),
-                "plan_step_id": task
-                    .get("plan_step_id")
-                    .and_then(Value::as_str)
-                    .or(blueprint.plan_step_id.as_deref()),
-            }))
+            Some(carry_is_personal(
+                task,
+                serde_json::json!({
+                    "id": id,
+                    "title": task.get("title").and_then(Value::as_str).unwrap_or(&blueprint.title),
+                    "status": task.get("status").and_then(Value::as_str).unwrap_or(&blueprint.status),
+                    "plan_step_id": task
+                        .get("plan_step_id")
+                        .and_then(Value::as_str)
+                        .or(blueprint.plan_step_id.as_deref()),
+                }),
+            ))
         })
         .collect()
 }
@@ -15458,12 +15483,15 @@ async fn create_plan_tasks_concurrently(
                     project_id,
                 };
                 let outcome = match client.create_task(create_params).await {
-                    Ok(task_result) => Ok(serde_json::json!({
-                        "id": json_id(&task_result).unwrap_or("unknown"),
-                        "title": title,
-                        "status": task.status,
-                        "plan_step_id": task.plan_step_id,
-                    })),
+                    Ok(task_result) => Ok(carry_is_personal(
+                        task_result.get("data").unwrap_or(&task_result),
+                        serde_json::json!({
+                            "id": json_id(&task_result).unwrap_or("unknown"),
+                            "title": title,
+                            "status": task.status,
+                            "plan_step_id": task.plan_step_id,
+                        }),
+                    )),
                     Err(err) => Err(format!("{}: {}", title, err)),
                 };
                 (index, outcome)
@@ -15649,8 +15677,8 @@ impl ToolHandler for CapturePlanTool {
                 serde_json::json!({
                     "requested": input.create_tasks.unwrap_or(true),
                     "created_count": created_tasks.len(),
-                    "created_tasks": created_tasks,
-                    "errors": task_creation_errors,
+                    "created_tasks": &created_tasks,
+                    "errors": &task_creation_errors,
                     "policy": "capture_plan creates one linked task per step by default. Explicit tasks override the derived step tasks."
                 }),
             );
@@ -15659,7 +15687,8 @@ impl ToolHandler for CapturePlanTool {
         let text = capture_plan_text(
             &input.title,
             &plan_id,
-            created_tasks.len(),
+            stored_is_personal(&result),
+            &created_tasks,
             &plan_quality_warnings,
             &task_creation_errors,
         );
@@ -15773,6 +15802,82 @@ fn plan_id(plan: &Value) -> Option<&str> {
     plan.get("id").and_then(|v| v.as_str())
 }
 
+/// The visibility the API stored on a plan or task. `None` when the answer
+/// does not carry it (an older API): nothing is guessed.
+fn stored_is_personal(item: &Value) -> Option<bool> {
+    item.get("is_personal").and_then(Value::as_bool)
+}
+
+/// Copy the visibility the API stored on `from` into the summary `to`; left
+/// out when the API did not send it.
+fn carry_is_personal(from: &Value, mut to: Value) -> Value {
+    if let (Some(is_personal), Some(obj)) = (stored_is_personal(from), to.as_object_mut()) {
+        obj.insert("is_personal".to_string(), Value::Bool(is_personal));
+    }
+    to
+}
+
+/// A plan's visibility, said as tickets say theirs.
+fn plan_visibility_line(is_personal: bool) -> &'static str {
+    if is_personal {
+        "Visibility: personal (only you can see it)."
+    } else {
+        "Visibility: team (everyone in the workspace can see it)."
+    }
+}
+
+/// A task's visibility line, only when both it and its plan's are known and
+/// they differ.
+fn task_visibility_line(plan_is_personal: Option<bool>, task: &Value) -> Option<&'static str> {
+    let task_is_personal = stored_is_personal(task)?;
+    (task_is_personal != plan_is_personal?).then(|| plan_visibility_line(task_is_personal))
+}
+
+/// What a one-line plan row says of its visibility; empty when unknown.
+fn plan_visibility_suffix(plan: &Value) -> &'static str {
+    match stored_is_personal(plan) {
+        Some(true) => " — Visibility: personal",
+        Some(false) => " — Visibility: team",
+        None => "",
+    }
+}
+
+/// One row of the list_plans page.
+fn format_plan_list_row(number: usize, plan: &Value) -> String {
+    let id = plan.get("id").and_then(|v| v.as_str()).unwrap_or("unknown");
+    let raw_title = plan
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Untitled");
+    let title = if raw_title.contains("No assistant output found")
+        || raw_title.contains("(no title)")
+        || raw_title.trim().is_empty()
+    {
+        "Untitled plan"
+    } else {
+        raw_title
+    };
+    let status = plan
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("draft");
+    let progress = plan.get("progress").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    format!(
+        "{}. {} [{}] ({:.1}%) — id: {}{}{}\n",
+        number,
+        one_line(title),
+        one_line(status),
+        progress,
+        one_line(id),
+        if plan_is_finished(plan) {
+            " — all tasks complete, not closed"
+        } else {
+            ""
+        },
+        plan_visibility_suffix(plan),
+    )
+}
+
 fn plan_title(plan: &Value) -> &str {
     plan.get("title")
         .and_then(|v| v.as_str())
@@ -15871,14 +15976,17 @@ fn select_latest_actionable_plan(plans: &Value) -> Option<Value> {
 }
 
 /// Compact `{id,title,status,progress}` view of a plan for candidate/alternative
-/// listings.
+/// listings, with `is_personal` when the API sent it.
 fn compact_plan_ref(plan: &Value) -> Value {
-    serde_json::json!({
-        "id": plan_id(plan),
-        "title": plan_title(plan),
-        "status": plan_status(plan),
-        "progress": plan_progress(plan),
-    })
+    carry_is_personal(
+        plan,
+        serde_json::json!({
+            "id": plan_id(plan),
+            "title": plan_title(plan),
+            "status": plan_status(plan),
+            "progress": plan_progress(plan),
+        }),
+    )
 }
 
 /// Flatten the `plans_considered` value (either a bare array or a
@@ -15916,12 +16024,13 @@ fn alternative_plan_refs(plans_considered: &Value, resolved_id: &str) -> Vec<Val
     out
 }
 
-/// Render a numbered `i. title [status] (p%) — id: …` plan list.
+/// Render a numbered `i. title [status] (p%) — id: …` plan list; a row ends
+/// with the plan's visibility when the API sent it.
 fn format_plan_ref_lines(plans: &[Value], limit: usize) -> String {
     let mut text = String::new();
     for (idx, plan) in plans.iter().take(limit).enumerate() {
         text.push_str(&format!(
-            "{}. {} [{}] ({:.1}%) — id: {}\n",
+            "{}. {} [{}] ({:.1}%) — id: {}{}\n",
             idx + 1,
             plan.get("title")
                 .and_then(|v| v.as_str())
@@ -15931,6 +16040,7 @@ fn format_plan_ref_lines(plans: &[Value], limit: usize) -> String {
                 .unwrap_or("draft"),
             plan.get("progress").and_then(|v| v.as_f64()).unwrap_or(0.0),
             plan.get("id").and_then(|v| v.as_str()).unwrap_or("unknown"),
+            plan_visibility_suffix(plan),
         ));
     }
     if plans.len() > limit {
@@ -16194,9 +16304,13 @@ fn format_plan_tasks_section(plan: &Value, limit: usize) -> Option<String> {
         return Some("Tasks: none found for this plan.\n".to_string());
     }
 
+    let plan_is_personal = stored_is_personal(plan);
     let mut out = format!("Tasks ({} total):\n", tasks.len());
     for (idx, task) in tasks.iter().take(limit).enumerate() {
         out.push_str(&format!("{}\n", format_task_item(task, idx + 1)));
+        if let Some(visibility) = task_visibility_line(plan_is_personal, task) {
+            out.push_str(&format!("   {visibility}\n"));
+        }
         if let Some(description) = task
             .get("description")
             .or_else(|| task.get("content"))
@@ -16223,12 +16337,17 @@ fn format_plan_text(result: &Value) -> String {
     let progress = plan_progress(result);
 
     let mut text = format!(
-        "Plan: {} [{}] ({:.1}% complete)\nID: {}\n\n",
+        "Plan: {} [{}] ({:.1}% complete)\nID: {}\n",
         title,
         status,
         progress,
         plan_id(result).unwrap_or("unknown")
     );
+    if let Some(visibility) = stored_is_personal(result).map(plan_visibility_line) {
+        text.push_str(visibility);
+        text.push('\n');
+    }
+    text.push('\n');
     if plan_is_finished(result) {
         text.push_str(&finished_plan_note(result));
         text.push_str("\n\n");
@@ -17073,37 +17192,7 @@ impl ToolHandler for ListPlansTool {
             }
             // The whole page: only the first 10 were listed (#452).
             for (i, plan) in arr.iter().enumerate() {
-                let id = plan.get("id").and_then(|v| v.as_str()).unwrap_or("unknown");
-                let raw_title = plan
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Untitled");
-                let title = if raw_title.contains("No assistant output found")
-                    || raw_title.contains("(no title)")
-                    || raw_title.trim().is_empty()
-                {
-                    "Untitled plan"
-                } else {
-                    raw_title
-                };
-                let status = plan
-                    .get("status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("draft");
-                let progress = plan.get("progress").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                text.push_str(&format!(
-                    "{}. {} [{}] ({:.1}%) — id: {}{}\n",
-                    offset as usize + i + 1,
-                    one_line(title),
-                    one_line(status),
-                    progress,
-                    one_line(id),
-                    if plan_is_finished(plan) {
-                        " — all tasks complete, not closed"
-                    } else {
-                        ""
-                    }
-                ));
+                text.push_str(&format_plan_list_row(offset as usize + i + 1, plan));
             }
         }
 

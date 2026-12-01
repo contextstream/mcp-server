@@ -9053,15 +9053,163 @@ mod capture_plan_text_tests {
         // #355: over stdio the counts were all a model saw.
         let warnings = vec!["Step plan-step-1 description is thin.".to_string()];
         let errors = vec!["Task 2: 422 title too long".to_string()];
-        let text = capture_plan_text("QA plan", "p1", 1, &warnings, &errors);
+        let one_task = [serde_json::json!({"id": "t1", "title": "Task 1"})];
+        let text = capture_plan_text("QA plan", "p1", None, &one_task, &warnings, &errors);
         assert!(text.starts_with("Plan created: QA plan (ID: p1)\nLinked tasks created: 1. Task errors: 1. Plan quality warnings: 1."));
         assert!(text.contains("\nPlan quality warnings:\n- Step plan-step-1 description is thin."));
         assert!(text.contains("\nTask errors:\n- Task 2: 422 title too long"));
         assert!(text.ends_with("Progress: completed."));
 
-        let clean = capture_plan_text("QA plan", "p1", 3, &[], &[]);
+        let clean = capture_plan_text("QA plan", "p1", None, &[], &[], &[]);
         assert!(!clean.contains("Plan quality warnings:\n"));
         assert!(!clean.contains("Task errors:\n"));
+    }
+}
+
+mod plan_visibility_tests {
+    use crate::domains::session::{
+        batch_created_tasks, capture_plan_text, compact_plan_ref, format_plan_list_row,
+        format_plan_ref_lines, format_plan_text, PlanTaskBlueprint,
+    };
+    use serde_json::{json, Value};
+
+    const TEAM: &str = "Visibility: team (everyone in the workspace can see it).";
+    const PERSONAL: &str = "Visibility: personal (only you can see it).";
+
+    fn plan(is_personal: Option<bool>) -> Value {
+        let mut plan = json!({
+            "id": "22222222-2222-4222-8222-222222222222",
+            "title": "Ship it",
+            "status": "active",
+            "progress": 0.0,
+        });
+        if let Some(is_personal) = is_personal {
+            plan["is_personal"] = json!(is_personal);
+        }
+        plan
+    }
+
+    #[test]
+    fn get_plan_says_whether_the_plan_is_shared() {
+        let text = format_plan_text(&plan(Some(false)));
+        assert!(
+            text.contains(&format!(
+                "ID: 22222222-2222-4222-8222-222222222222\n{TEAM}\n"
+            )),
+            "{text}"
+        );
+        let text = format_plan_text(&plan(Some(true)));
+        assert!(text.contains(PERSONAL), "{text}");
+        assert!(!text.contains("Visibility: team"), "{text}");
+    }
+
+    #[test]
+    fn get_plan_says_nothing_when_the_api_sends_no_visibility() {
+        // An older API: no guess.
+        let mut old = plan(None);
+        old["tasks"] = json!([{"id": "t1", "title": "Task 1", "is_personal": null}]);
+        let text = format_plan_text(&old);
+        assert!(!text.contains("Visibility"), "{text}");
+        let mut null = plan(None);
+        null["is_personal"] = Value::Null;
+        assert!(!format_plan_text(&null).contains("Visibility"));
+    }
+
+    #[test]
+    fn get_plan_names_a_task_only_when_its_visibility_differs_from_the_plan() {
+        let mut shared = plan(Some(false));
+        shared["tasks"] = json!([
+            {"id": "t1", "title": "Same", "status": "pending", "is_personal": false},
+            {"id": "t2", "title": "Mine", "status": "pending", "is_personal": true},
+            {"id": "t3", "title": "Unsaid", "status": "pending"}
+        ]);
+        let text = format_plan_text(&shared);
+        assert_eq!(text.matches("Visibility:").count(), 2, "{text}");
+        assert!(text.contains(&format!("id: t2\n   {PERSONAL}\n")), "{text}");
+
+        // Without the plan's own value there is nothing to differ from.
+        let mut old = plan(None);
+        old["tasks"] = json!([{"id": "t2", "title": "Mine", "is_personal": true}]);
+        assert!(!format_plan_text(&old).contains("Visibility"));
+    }
+
+    #[test]
+    fn capture_plan_says_whether_the_plan_is_shared() {
+        let text = capture_plan_text("QA plan", "p1", Some(false), &[], &[], &[]);
+        assert!(
+            text.starts_with(&format!("Plan created: QA plan (ID: p1)\n{TEAM}\n")),
+            "{text}"
+        );
+        let text = capture_plan_text("QA plan", "p1", Some(true), &[], &[], &[]);
+        assert!(text.contains(PERSONAL), "{text}");
+        assert!(!text.contains("Visibility: team"), "{text}");
+        let text = capture_plan_text("QA plan", "p1", None, &[], &[], &[]);
+        assert!(!text.contains("Visibility"), "{text}");
+    }
+
+    #[test]
+    fn capture_plan_names_a_task_only_when_its_visibility_differs_from_the_plan() {
+        let tasks = [
+            json!({"id": "t1", "title": "Same", "is_personal": false}),
+            json!({"id": "t2", "title": "Mine", "is_personal": true}),
+            json!({"id": "t3", "title": "Unsaid"}),
+        ];
+        let text = capture_plan_text("QA plan", "p1", Some(false), &tasks, &[], &[]);
+        assert_eq!(text.matches("Visibility").count(), 2, "{text}");
+        assert!(
+            text.contains("\nTask \"Mine\" (ID: t2): Visibility: personal (only you can see it)."),
+            "{text}"
+        );
+        let text = capture_plan_text("QA plan", "p1", None, &tasks, &[], &[]);
+        assert!(!text.contains("Visibility"), "{text}");
+    }
+
+    #[test]
+    fn capture_plan_keeps_each_created_task_visibility_in_the_json() {
+        let blueprint = |title: &str| PlanTaskBlueprint {
+            title: title.to_string(),
+            description: String::new(),
+            priority: "medium".to_string(),
+            status: "pending".to_string(),
+            plan_step_id: None,
+            tags: None,
+            order: None,
+        };
+        let api = json!({"created_tasks": [
+            {"id": "t1", "title": "One", "is_personal": false},
+            {"id": "t2", "title": "Two"}
+        ]});
+        let created = batch_created_tasks(&api, &[blueprint("One"), blueprint("Two")]).unwrap();
+        assert_eq!(created[0]["is_personal"], json!(false));
+        assert!(created[1].get("is_personal").is_none(), "{created:?}");
+    }
+
+    #[test]
+    fn plan_lists_say_whether_each_plan_is_shared() {
+        let plans = [plan(Some(false)), plan(Some(true)), plan(None)];
+        let text = format_plan_ref_lines(&plans, 15);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].ends_with(" — Visibility: team"), "{text}");
+        assert!(lines[1].ends_with(" — Visibility: personal"), "{text}");
+        assert!(!lines[2].contains("Visibility"), "{text}");
+
+        // The candidate lists are built from compact refs, which keep it too.
+        let refs: Vec<Value> = plans.iter().map(compact_plan_ref).collect();
+        assert_eq!(refs[0]["is_personal"], json!(false));
+        assert_eq!(refs[1]["is_personal"], json!(true));
+        assert!(refs[2].get("is_personal").is_none());
+        assert_eq!(format_plan_ref_lines(&refs, 15), text);
+    }
+
+    #[test]
+    fn list_plans_rows_say_whether_each_plan_is_shared() {
+        let row = format_plan_list_row(1, &plan(Some(false)));
+        assert_eq!(
+            row,
+            "1. Ship it [active] (0.0%) — id: 22222222-2222-4222-8222-222222222222 — Visibility: team\n"
+        );
+        assert!(format_plan_list_row(2, &plan(Some(true))).ends_with(" — Visibility: personal\n"));
+        assert!(!format_plan_list_row(3, &plan(None)).contains("Visibility"));
     }
 }
 

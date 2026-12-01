@@ -8,7 +8,8 @@
 //! P6.
 //!
 //! This module gives the ledger a consumer that runs on the session lifecycle
-//! hooks (`SessionStart` / `UserPromptSubmit`), on the PostToolUse tail, and —
+//! hooks (`SessionStart` / `UserPromptSubmit`, and `Stop` / `SessionEnd` through
+//! [`flush_best_effort`]), on the PostToolUse tail, and —
 //! via [`drain_now_sync`] — synchronously right before each ContextStream
 //! search/context call. Every durable edit receipt is authoritative until its
 //! exact opaque version is proven committed; folder-wide `indexed_at` is never
@@ -896,6 +897,9 @@ struct PendingSubmission {
     scan_complete: bool,
     jobs_completed: bool,
     reserved: bool,
+    /// A reservation whose process is gone: nothing will finish or cancel it
+    /// ([`reservation_abandoned`]).
+    abandoned: bool,
     submitted_at: Option<DateTime<Utc>>,
     /// SHA-256 of each file this submission sent, by relative path. Recorded
     /// in the checkout's hash manifest once its jobs complete, so a later full
@@ -939,6 +943,39 @@ enum JobTerminalState {
     Failed,
     Pending,
     Unknown,
+}
+
+/// Whether the process that made this reservation is gone. A reservation is
+/// finished or cancelled by the call that made it; a hook process the editor
+/// killed at its timeout does neither, and the receipt then protected its
+/// paths from every later upload until it expired
+/// ([`PENDING_RESERVATION_RETENTION_MINUTES`]). A receipt that names no owner
+/// (an older client wrote it) is not known to be abandoned and expires as
+/// before.
+fn reservation_abandoned(receipt: &Value) -> bool {
+    let Some(pid) = receipt
+        .get("owner_pid")
+        .and_then(Value::as_u64)
+        .and_then(|pid| u32::try_from(pid).ok())
+    else {
+        return false;
+    };
+    let start = receipt.get("owner_start").and_then(Value::as_u64);
+    !super::run_progress::process_alive(pid, start)
+}
+
+/// Release every reservation of `root` whose process is gone, as an expired
+/// one is released: only the receipt goes, and the exact dirty versions stay
+/// for the next upload. True when one was released.
+fn release_abandoned_reservations(data: &mut Value, root: &str) -> bool {
+    let mut released = false;
+    for submission in pending_submissions_for_root(data, root) {
+        if submission.abandoned {
+            released |=
+                apply_pending_resolution(data, root, &submission, PendingResolution::Retry).0;
+        }
+    }
+    released
 }
 
 fn pending_submissions_for_root(data: &Value, root: &str) -> Vec<PendingSubmission> {
@@ -1020,6 +1057,7 @@ fn pending_submissions_for_root(data: &Value, root: &str) -> Vec<PendingSubmissi
                     .unwrap_or(mode == PendingSubmissionMode::Targeted),
                 jobs_completed,
                 reserved,
+                abandoned: reserved && reservation_abandoned(value),
                 submitted_at: value
                     .get("submitted_at")
                     .and_then(Value::as_str)
@@ -1312,6 +1350,9 @@ fn reserve_pending_submission_in_ledger(
     if root.trim().is_empty() || (path_versions.is_empty() && mode != PendingSubmissionMode::Full) {
         return (None, false);
     }
+    // A reservation nobody will finish must not refuse this one (ticket
+    // f5d0441c). Whatever follows, the release is written.
+    let released = release_abandoned_reservations(ledger, root);
     let _ = ensure_watch_root_entry(ledger, root);
     let mut versions = path_versions.clone();
     for submission in pending_submissions_for_root(ledger, root)
@@ -1324,7 +1365,7 @@ fn reserve_pending_submission_in_ledger(
             && (mode == PendingSubmissionMode::Full
                 || submission.mode == PendingSubmissionMode::Full)
         {
-            return (None, false);
+            return (None, released);
         }
         if mode == PendingSubmissionMode::Targeted
             && submission.mode == PendingSubmissionMode::Targeted
@@ -1335,12 +1376,12 @@ fn reserve_pending_submission_in_ledger(
                 .keys()
                 .any(|path| submission.path_versions.contains_key(path))
             {
-                return (None, false);
+                return (None, released);
             }
         }
     }
     if mode == PendingSubmissionMode::Targeted && versions.is_empty() {
-        return (None, false);
+        return (None, released);
     }
     let Some(entry) = ledger
         .get_mut("workspaces")
@@ -1348,7 +1389,7 @@ fn reserve_pending_submission_in_ledger(
         .and_then(|workspaces| workspaces.get_mut(root))
         .and_then(Value::as_object_mut)
     else {
-        return (None, false);
+        return (None, released);
     };
     if entry
         .get("pending_submissions")
@@ -1364,9 +1405,10 @@ fn reserve_pending_submission_in_ledger(
         .get_mut("pending_submissions")
         .and_then(Value::as_object_mut)
     else {
-        return (None, false);
+        return (None, released);
     };
     let key = Uuid::new_v4().to_string();
+    let owner_pid = std::process::id();
     submissions.insert(
         key.clone(),
         serde_json::json!({
@@ -1381,6 +1423,10 @@ fn reserve_pending_submission_in_ledger(
             "scan_complete": scan_complete,
             "jobs_completed": false,
             "reserved": true,
+            // Who holds it: once that process is gone, the reservation is
+            // released (`reservation_abandoned`).
+            "owner_pid": owner_pid,
+            "owner_start": super::run_progress::process_start(owner_pid),
             "submitted_at": Utc::now().to_rfc3339(),
         }),
     );
@@ -1544,11 +1590,74 @@ fn set_submission_content(
     true
 }
 
+/// A reservation, held for as long as the upload it protects is running.
+///
+/// The drain is cut at its caller's deadline (1.2 s after an edit, 2 s on a
+/// prompt): the future is dropped wherever it stands. Dropped between the
+/// reservation and its outcome, it left a receipt that said `reserved` with no
+/// job, which kept its paths out of every later upload until it expired, five
+/// minutes on and only if a drain ran by then (ticket f5d0441c: 11 of 12
+/// edited files never reached the index that session). Dropped before
+/// [`ReservationHold::settle`], the hold releases the reservation at once: the
+/// receipt goes and the exact dirty versions stay, so the next drain sends
+/// them. Sending the same bytes twice is safe; a job the server did accept is
+/// simply not waited for.
+pub(crate) struct ReservationHold {
+    state_path: Option<PathBuf>,
+    root: String,
+    reservation: Option<PendingSubmissionReservation>,
+}
+
+impl ReservationHold {
+    pub(crate) fn new(root: &str, reservation: PendingSubmissionReservation) -> Self {
+        Self::at_path(dirty_ledger_path(), root, reservation)
+    }
+
+    fn at_path(
+        state_path: Option<PathBuf>,
+        root: &str,
+        reservation: PendingSubmissionReservation,
+    ) -> Self {
+        Self {
+            state_path,
+            root: root.to_owned(),
+            reservation: Some(reservation),
+        }
+    }
+
+    /// The upload ended, and its outcome is about to be written by the caller
+    /// (finished or cancelled): nothing is left for the hold to release.
+    pub(crate) fn settle(mut self) -> PendingSubmissionReservation {
+        self.reservation
+            .take()
+            .expect("a hold keeps its reservation until it is settled")
+    }
+}
+
+impl Drop for ReservationHold {
+    fn drop(&mut self) {
+        let (Some(reservation), Some(state_path)) = (self.reservation.take(), &self.state_path)
+        else {
+            return;
+        };
+        let _ = cancel_pending_submission_at_path(state_path, &self.root, &reservation);
+    }
+}
+
 pub(crate) fn cancel_pending_submission(
     root: &str,
     reservation: &PendingSubmissionReservation,
 ) -> bool {
-    with_locked_dirty_ledger(|ledger| {
+    dirty_ledger_path()
+        .is_some_and(|path| cancel_pending_submission_at_path(&path, root, reservation))
+}
+
+fn cancel_pending_submission_at_path(
+    state_path: &Path,
+    root: &str,
+    reservation: &PendingSubmissionReservation,
+) -> bool {
+    with_locked_dirty_ledger_at_path(state_path, |ledger| {
         let submission = pending_submissions_for_root(ledger, root)
             .into_iter()
             .find(|submission| submission.key == reservation.key);
@@ -2025,6 +2134,7 @@ async fn reconcile_pending_submissions(
                 // leave all dirty paths available for a scoped retry.
                 Some(PendingResolution::Retry)
             } else if receipt_expired
+                || submission.abandoned
                 || checkout_guard
                     .as_ref()
                     .is_ok_and(|guard| *guard != submission.checkout_guard)
@@ -2189,6 +2299,23 @@ pub async fn drain_now_sync(root: &str, budget: Duration) {
     }
     let filter = PathBuf::from(root);
     let _ = tokio::time::timeout(budget, drain_tracked_roots(Some(&filter), true)).await;
+}
+
+/// Cooldown-bypassed, root-scoped drain for the end of a turn and of a session
+/// (`Stop`, `SessionEnd`).
+///
+/// The other drains run when something starts: an edit, a prompt, a session.
+/// A turn's last edits, and whatever an earlier drain was cut on, had nothing
+/// after them to send them, so they waited for the next prompt or the next
+/// session (ticket f5d0441c). Bounded by `budget`, and fails open like every
+/// drain: cut at its deadline, it releases what it reserved.
+pub async fn flush_best_effort(root: &str, budget: Duration) {
+    let root = root.trim();
+    if root.is_empty() {
+        return;
+    }
+    let filter = PathBuf::from(root);
+    let _ = tokio::time::timeout(budget, drain_tracked_roots(Some(&filter), false)).await;
 }
 
 /// Drain pending edits for tracked roots, optionally limited to roots related
@@ -2397,6 +2524,9 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
         else {
             continue;
         };
+        // Cut at the caller's deadline while the request is out, the hold
+        // releases the reservation.
+        let hold = ReservationHold::new(&root, reservation);
         let result = post_ingest_batch(
             &fresh_cfg,
             batch.files,
@@ -2409,6 +2539,7 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
         if let Ok(outcome) = &result {
             budget = budget.saturating_sub(outcome.submitted_paths);
         }
+        let reservation = hold.settle();
         let _ = tokio::task::spawn_blocking(move || {
             if let Ok(outcome) = result {
                 if finish_exact_ingest(&root, &tracked_root, &reservation, &outcome) {
@@ -3616,5 +3747,151 @@ mod tests {
         assert!(batch.files.is_empty());
         assert!(batch.deleted_paths.is_empty());
         assert!(batch.completed.is_empty());
+    }
+
+    /// A checkout with two recorded edits, in a ledger of the test's own.
+    fn ticket_f5d0441c_ledger() -> (tempfile::TempDir, PathBuf, BTreeMap<String, String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("dirty-files.json");
+        let versions = record_hook_dirty_paths_at_path(
+            &ledger,
+            &BTreeMap::from([(
+                "/checkout".into(),
+                vec!["/checkout/a.rs".into(), "/checkout/b.rs".into()],
+            )]),
+            &HashSet::from(["/checkout".to_owned()]),
+        );
+        assert_eq!(versions.len(), 2, "{versions:?}");
+        (dir, ledger, versions)
+    }
+
+    fn ticket_f5d0441c_reserve(
+        ledger: &Path,
+        project: Uuid,
+        workspace: Uuid,
+        versions: &BTreeMap<String, String>,
+    ) -> Option<PendingSubmissionReservation> {
+        with_locked_dirty_ledger_at_path(ledger, |data| {
+            reserve_pending_submission_in_ledger(
+                data,
+                "/checkout",
+                project,
+                workspace,
+                versions,
+                DRAIN_ORIGIN,
+                PendingSubmissionMode::Targeted,
+                None,
+                None,
+                true,
+            )
+        })
+        .flatten()
+    }
+
+    fn ticket_f5d0441c_state(ledger: &Path) -> (Vec<PendingSubmission>, BTreeMap<String, String>) {
+        with_locked_dirty_ledger_at_path(ledger, |data| {
+            (
+                (
+                    pending_submissions_for_root(data, "/checkout"),
+                    watch_dirty_snapshot_for_root(data, "/checkout").path_versions,
+                ),
+                false,
+            )
+        })
+        .unwrap()
+    }
+
+    /// Ticket f5d0441c: the drain is cut at its caller's deadline while its
+    /// request is out. Its reservation went on protecting its paths for five
+    /// minutes; now it is released with the drain, and the next one reserves
+    /// and sends the same edits.
+    #[tokio::test]
+    async fn ticket_f5d0441c_a_drain_cut_at_its_deadline_releases_what_it_reserved() {
+        let (_dir, ledger, versions) = ticket_f5d0441c_ledger();
+        let (project, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+
+        let reservation =
+            ticket_f5d0441c_reserve(&ledger, project, workspace, &versions).expect("reserved");
+        let (pending, _) = ticket_f5d0441c_state(&ledger);
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].reserved && !pending[0].abandoned);
+        // While it is held by a running drain, its paths are not reserved twice.
+        assert!(ticket_f5d0441c_reserve(&ledger, project, workspace, &versions).is_none());
+
+        // The drain's request never answers, and the caller's deadline cuts it.
+        let hold = ReservationHold::at_path(Some(ledger.clone()), "/checkout", reservation);
+        let cut = tokio::time::timeout(Duration::from_millis(20), async move {
+            let _hold = hold;
+            std::future::pending::<()>().await
+        })
+        .await;
+        assert!(cut.is_err(), "the drain was cut at its deadline");
+
+        // The reservation is gone and both edits are still owed, at the versions recorded.
+        let (pending, dirty) = ticket_f5d0441c_state(&ledger);
+        assert!(pending.is_empty(), "the cut drain left {pending:?}");
+        assert_eq!(dirty, versions);
+
+        // So the next drain reserves them and sends them.
+        let again = ticket_f5d0441c_reserve(&ledger, project, workspace, &versions)
+            .expect("reserved again");
+        assert_eq!(again.path_versions, versions);
+
+        // A hold that was settled leaves the receipt to its caller, who writes the outcome.
+        let settled = ReservationHold::at_path(Some(ledger.clone()), "/checkout", again).settle();
+        let (pending, _) = ticket_f5d0441c_state(&ledger);
+        assert_eq!(pending.len(), 1, "a settled hold releases nothing");
+        assert_eq!(pending[0].key, settled.key);
+    }
+
+    /// Ticket f5d0441c: a hook the editor kills at its timeout runs no cleanup.
+    /// The reservation of a process that is gone is released by the next
+    /// reservation, instead of refusing it until the receipt expires. One that
+    /// names no owner (written by an older client) is kept until it expires,
+    /// as before.
+    #[cfg(unix)]
+    #[test]
+    fn ticket_f5d0441c_a_reservation_whose_process_is_gone_is_released() {
+        let (_dir, ledger, versions) = ticket_f5d0441c_ledger();
+        let (project, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+        let killed =
+            ticket_f5d0441c_reserve(&ledger, project, workspace, &versions).expect("reserved");
+
+        // A process that has ended: its id names nothing that runs.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let gone = child.id();
+        child.wait().unwrap();
+        let set_owner = |owner: Option<u32>| {
+            with_locked_dirty_ledger_at_path(&ledger, |data| {
+                let receipt = data["workspaces"]["/checkout"]["pending_submissions"][&killed.key]
+                    .as_object_mut()
+                    .unwrap();
+                receipt.remove("owner_start");
+                match owner {
+                    Some(pid) => receipt.insert("owner_pid".into(), json!(pid)),
+                    None => receipt.remove("owner_pid"),
+                };
+                ((), true)
+            })
+            .unwrap()
+        };
+
+        // No owner named: not known to be abandoned, so its paths stay protected.
+        set_owner(None);
+        let (pending, _) = ticket_f5d0441c_state(&ledger);
+        assert!(pending[0].reserved && !pending[0].abandoned);
+        assert!(ticket_f5d0441c_reserve(&ledger, project, workspace, &versions).is_none());
+
+        // Its owner is gone: the next reservation releases it and takes the paths.
+        set_owner(Some(gone));
+        let (pending, _) = ticket_f5d0441c_state(&ledger);
+        assert!(pending[0].abandoned, "{pending:?}");
+        let next = ticket_f5d0441c_reserve(&ledger, project, workspace, &versions)
+            .expect("a dead process's reservation does not refuse the next one");
+        assert_eq!(next.path_versions, versions);
+        let (pending, dirty) = ticket_f5d0441c_state(&ledger);
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        assert_eq!(pending[0].key, next.key);
+        assert_eq!(dirty, versions, "releasing a reservation clears no edit");
     }
 }

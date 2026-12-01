@@ -50,6 +50,8 @@ pub async fn handle() -> Result<()> {
     };
     // The turn is over: this session's runs wait on a person.
     super::run_progress::turn_ended(&input, &cwd);
+    // And its last edits reach the index now, not at the next prompt.
+    super::dirty_drain::flush_best_effort(&cwd, std::time::Duration::from_secs(2)).await;
 
     if config.is_configured() {
         let session_id = input

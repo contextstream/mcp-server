@@ -638,15 +638,11 @@ impl SkillTool {
                 action,
                 retry: &retry,
                 hint,
+                argument: "name",
+                listing: "skill(action=\"list\")",
             },
             name,
             &candidates,
-            || {
-                format!(
-                    "Skill '{}' not found. Provide a different name or skill_id.",
-                    name
-                )
-            },
         )
     }
 

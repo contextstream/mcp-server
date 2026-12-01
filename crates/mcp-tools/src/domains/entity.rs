@@ -492,6 +492,7 @@ impl EntityTool {
     /// Resolve an entity reference (an id or a title) for
     /// `entity(action=action_name)`, by the rule every reference follows (see
     /// `lookup`).
+    #[allow(clippy::too_many_arguments)]
     async fn resolve_entity_id_for_action(
         &self,
         kind: &str,
@@ -502,100 +503,167 @@ impl EntityTool {
         action_name: &str,
         hint: Option<&str>,
     ) -> Result<Lookup> {
-        let reference = lookup.trim();
-        if let Ok(id) = Uuid::parse_str(reference) {
-            return Ok(Lookup::Found(lookup::Found::by_id(id)));
-        }
-
-        let singular = kind.replace('_', " ");
-        let plural = plural_kind(kind);
-        let record_kind = RecordKind::new(&singular, &plural);
-        // The API matches `query` as one substring of the title, so the
-        // reference as given finds only titles that contain it word for word.
-        // When no candidate shares a word with it (other word order, a dropped
-        // word, punctuation, extra spaces), one of its words is searched
-        // instead and the resolver's own rule picks the record (#489).
-        let mut candidates = lookup::candidates_from_items(
-            &self
-                .reference_candidates(kind, reference, workspace_id, project_id)
-                .await?,
-            ENTITY_TITLE_FIELDS,
-        );
-        if lookup::resolve(reference, &candidates, record_kind, action.destructive)
-            == lookup::Outcome::NoMatch
-        {
-            if let Some(word) = lookup::search_word(reference, record_kind) {
-                candidates = lookup::candidates_from_items(
-                    &self
-                        .reference_candidates(kind, &word, workspace_id, project_id)
-                        .await?,
-                    ENTITY_TITLE_FIELDS,
-                );
-            }
-        }
         let retry = if crate::domains::destructive::separated("entity", action_name).is_some() {
             format!("delete(action=\"entity.{action_name}\", kind=\"{kind}\", id=\"<id>\")")
         } else {
             format!("entity(kind=\"{kind}\", action=\"{action_name}\", id=\"<id>\")")
         };
-        lookup::resolve_reference(
-            &LookupContext {
-                kind: record_kind,
+        resolve_entity_reference(
+            &self.client,
+            &EntityReference {
+                kind,
+                argument: "id",
                 action,
                 retry: &retry,
                 hint,
+                ids_only: false,
             },
             lookup,
-            &candidates,
-            || {
-                let mut message = format!(
-                    "No {} found matching \"{}\". Use entity(kind=\"{}\", action=\"list\", query={{\"query\": \"{}\"}}) to inspect candidates.",
-                    plural, lookup, kind, lookup
-                );
-                if looks_like_id_prefix(reference) {
-                    message.push_str(" An id must be given whole: part of one is not looked up.");
-                }
-                message
-            },
+            workspace_id,
+            project_id,
         )
-    }
-
-    /// One page of `kind`'s listing whose titles match `query`, closed records
-    /// included, as the candidates for a reference by title.
-    async fn reference_candidates(
-        &self,
-        kind: &str,
-        query: &str,
-        workspace_id: &Option<String>,
-        project_id: &Option<String>,
-    ) -> Result<Vec<Value>> {
-        let mut params = Vec::new();
-        if let Some(ws) = workspace_id {
-            params.push(("workspace_id".to_string(), ws.clone()));
-        }
-        if let Some(pj) = project_id {
-            params.push(("project_id".to_string(), pj.clone()));
-        }
-        // The API pages with `per_page` (at most 100); it has no `limit`.
-        params.push(("per_page".to_string(), "100".to_string()));
-        // Tickets and incidents leave out resolved, closed and cancelled ones
-        // unless asked, and a reference to one of those must still find it.
-        if matches!(kind, "ticket" | "incident") {
-            params.push(("include_closed".to_string(), "true".to_string()));
-        }
-        params.push(("query".to_string(), query.to_string()));
-        let list = self.client.entity_list(kind, params).await?;
-        Ok(extract_items_array(&list).cloned().unwrap_or_default())
+        .await
     }
 }
 
-/// Text made only of hex digits and hyphens, with a digit, shorter than a
-/// UUID: most likely the start of an id, which is not looked up by prefix.
-fn looks_like_id_prefix(text: &str) -> bool {
-    let text = text.trim();
-    (4..36).contains(&text.len())
-        && text.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '-')
-        && text.chars().any(|ch| ch.is_ascii_digit())
+/// Most pages of a listing read to find the record whose id starts with a
+/// reference: the API pages at most 100 records.
+const ID_PREFIX_PAGES: usize = 5;
+const LISTING_PAGE: usize = 100;
+
+/// What an entity reference is resolved for.
+pub(crate) struct EntityReference<'a> {
+    pub kind: &'a str,
+    /// The argument that carried the reference (`id`, or `ticket_id` for
+    /// progress), named when it names nothing.
+    pub argument: &'a str,
+    pub action: LookupAction,
+    pub retry: &'a str,
+    pub hint: Option<&'a str>,
+    /// The argument takes only an id (a whole UUID or the start of one), never
+    /// a title.
+    pub ids_only: bool,
+}
+
+/// Resolve an entity reference: a UUID as given; the start of an id among the
+/// records the caller's listing returns (up to [`ID_PREFIX_PAGES`] pages);
+/// anything else as a title (see `lookup`).
+pub(crate) async fn resolve_entity_reference(
+    client: &ContextStreamClient,
+    reference_for: &EntityReference<'_>,
+    lookup: &str,
+    workspace_id: &Option<String>,
+    project_id: &Option<String>,
+) -> Result<Lookup> {
+    let EntityReference {
+        kind,
+        argument,
+        action,
+        retry,
+        hint,
+        ids_only,
+    } = *reference_for;
+    let reference = lookup.trim();
+    if let Ok(id) = Uuid::parse_str(reference) {
+        return Ok(Lookup::Found(lookup::Found::by_id(id)));
+    }
+
+    let singular = kind.replace('_', " ");
+    let plural = plural_kind(kind);
+    let record_kind = RecordKind::new(&singular, &plural);
+    let listing = format!("entity(kind=\"{kind}\", action=\"list\")");
+    let context = LookupContext {
+        kind: record_kind,
+        action,
+        retry,
+        hint,
+        argument,
+        listing: &listing,
+    };
+    if lookup::id_prefix(reference).is_some() {
+        // No title holds the start of an id, so the listing is read without
+        // a title filter and the id is matched here, among the records the
+        // API lists for the caller.
+        let candidates = lookup::candidates_from_items(
+            &reference_candidates(client, kind, None, workspace_id, project_id).await?,
+            ENTITY_TITLE_FIELDS,
+        );
+        return if ids_only {
+            lookup::resolve_id_reference(&context, reference, &candidates)
+        } else {
+            lookup::resolve_reference(&context, reference, &candidates)
+        };
+    }
+    if ids_only {
+        return Err(context.not_found(reference));
+    }
+
+    // The API matches `query` as one substring of the title, so the
+    // reference as given finds only titles that contain it word for word.
+    // When no candidate shares a word with it (other word order, a dropped
+    // word, punctuation, extra spaces), one of its words is searched
+    // instead and the resolver's own rule picks the record (#489).
+    let mut candidates = lookup::candidates_from_items(
+        &reference_candidates(client, kind, Some(reference), workspace_id, project_id).await?,
+        ENTITY_TITLE_FIELDS,
+    );
+    if lookup::resolve(reference, &candidates, record_kind, action.destructive)
+        == lookup::Outcome::NoMatch
+    {
+        if let Some(word) = lookup::search_word(reference, record_kind) {
+            candidates = lookup::candidates_from_items(
+                &reference_candidates(client, kind, Some(&word), workspace_id, project_id).await?,
+                ENTITY_TITLE_FIELDS,
+            );
+        }
+    }
+    lookup::resolve_reference(&context, reference, &candidates)
+}
+
+/// `kind`'s listing, closed records included, as the candidates for a
+/// reference: one page of titles that match `query`, or, without a query (the
+/// start of an id), up to [`ID_PREFIX_PAGES`] pages of every record.
+async fn reference_candidates(
+    client: &ContextStreamClient,
+    kind: &str,
+    query: Option<&str>,
+    workspace_id: &Option<String>,
+    project_id: &Option<String>,
+) -> Result<Vec<Value>> {
+    let mut params = Vec::new();
+    if let Some(ws) = workspace_id {
+        params.push(("workspace_id".to_string(), ws.clone()));
+    }
+    if let Some(pj) = project_id {
+        params.push(("project_id".to_string(), pj.clone()));
+    }
+    // The API pages with `per_page` (at most 100); it has no `limit`.
+    params.push(("per_page".to_string(), LISTING_PAGE.to_string()));
+    // Tickets and incidents leave out resolved, closed and cancelled ones
+    // unless asked, and a reference to one of those must still find it.
+    if matches!(kind, "ticket" | "incident") {
+        params.push(("include_closed".to_string(), "true".to_string()));
+    }
+    let Some(query) = query else {
+        let mut items = Vec::new();
+        for page in 1..=ID_PREFIX_PAGES {
+            let mut params = params.clone();
+            if page > 1 {
+                params.push(("page".to_string(), page.to_string()));
+            }
+            let list = client.entity_list(kind, params).await?;
+            let page_items = extract_items_array(&list).cloned().unwrap_or_default();
+            let full = page_items.len() >= LISTING_PAGE;
+            items.extend(page_items);
+            if !full {
+                break;
+            }
+        }
+        return Ok(items);
+    };
+    params.push(("query".to_string(), query.to_string()));
+    let list = client.entity_list(kind, params).await?;
+    Ok(extract_items_array(&list).cloned().unwrap_or_default())
 }
 
 /// Drill through the common list-response shapes to a flat `Vec<Value>` of
@@ -3767,15 +3835,6 @@ mod tests {
             "{}",
             lines[2]
         );
-    }
-
-    #[test]
-    fn a_reference_that_looks_like_part_of_an_id_is_named_as_one() {
-        assert!(looks_like_id_prefix("4444abcd"));
-        assert!(looks_like_id_prefix("44444444-4444"));
-        assert!(!looks_like_id_prefix("login page"));
-        assert!(!looks_like_id_prefix("beef"));
-        assert!(!looks_like_id_prefix("123"));
     }
 
     /// #490: an unknown action or kind is refused with its reason, so the

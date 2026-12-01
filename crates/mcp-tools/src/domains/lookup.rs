@@ -11,7 +11,10 @@
 //!    The start of an id (8 to 35 hex characters, as agents quote records:
 //!    `550e8400`) names the one candidate whose id starts with it, for a read
 //!    or an edit. Several such candidates, or an action that removes the
-//!    record, need the whole id; the error then lists the ids it could be.
+//!    record, need the whole id: the answer is then the candidates whose ids
+//!    start with it ([`Unresolved::IdPrefix`]). The candidates are the records
+//!    the caller's own listing returned, so a prefix never reaches a record the
+//!    caller could not already see.
 //! 2. Any other text is compared with the titles of the candidate records the
 //!    caller fetched. Each candidate gets a [`MatchGrade`], best first:
 //!    - [`ExactTitle`](MatchGrade::ExactTitle): the title is the text, letter
@@ -105,6 +108,9 @@ pub(crate) enum MatchGrade {
     SameWords,
     /// The title is the reference, letter case and spacing aside.
     ExactTitle,
+    /// The record's id starts with the reference. Never given by a title
+    /// comparison; only the start of an id produces it.
+    IdPrefix,
 }
 
 impl MatchGrade {
@@ -114,6 +120,7 @@ impl MatchGrade {
             Self::AllWords => "all_words",
             Self::SameWords => "same_words",
             Self::ExactTitle => "exact_title",
+            Self::IdPrefix => "id_prefix",
         }
     }
 }
@@ -294,6 +301,7 @@ impl RankedCandidate {
     /// does.
     pub(crate) fn score(&self) -> i64 {
         match self.grade {
+            MatchGrade::IdPrefix => 9_500,
             MatchGrade::ExactTitle => 9_000,
             MatchGrade::SameWords => 8_000,
             MatchGrade::AllWords => 7_000,
@@ -326,6 +334,9 @@ pub(crate) enum Unresolved {
     Ambiguous,
     /// The best title shares only some words with the reference.
     PartialMatch,
+    /// The reference is the start of an id, and either several records' ids
+    /// start with it or the action needs the whole id.
+    IdPrefix,
 }
 
 impl Unresolved {
@@ -335,6 +346,7 @@ impl Unresolved {
             Self::NotExact => "not_exact",
             Self::Ambiguous => "ambiguous",
             Self::PartialMatch => "partial_match",
+            Self::IdPrefix => "id_prefix",
         }
     }
 }
@@ -390,36 +402,119 @@ pub(crate) fn id_prefix(reference: &str) -> Option<String> {
         .then_some(reference)
 }
 
-/// The ids of the candidates that start with `prefix`.
-pub(crate) fn ids_starting_with(prefix: &str, ids: impl IntoIterator<Item = Uuid>) -> Vec<Uuid> {
-    ids.into_iter()
-        .filter(|id| id.to_string().starts_with(prefix))
-        .collect()
+/// The text to filter a listing's titles by, for a reference to look up in
+/// it: the reference itself, or `None` for the start of an id, which no title
+/// holds. The listing then returns the caller's records unfiltered, and the
+/// resolver matches the start of an id among them.
+pub(crate) fn title_query(reference: &str) -> Option<&str> {
+    let reference = reference.trim();
+    (!reference.is_empty() && id_prefix(reference).is_none()).then_some(reference)
 }
 
-/// What to add to a not-found message when the reference is the start of an
-/// id: the whole ids it could be, or that the whole id is needed.
-pub(crate) fn id_prefix_hint(
+/// The candidates whose ids start with `prefix`, each once, ranked as
+/// [`MatchGrade::IdPrefix`] and ordered by id.
+fn id_prefix_matches(prefix: &str, candidates: &[LookupCandidate]) -> Vec<RankedCandidate> {
+    let mut seen = std::collections::HashSet::new();
+    let mut matching: Vec<RankedCandidate> = candidates
+        .iter()
+        .filter(|candidate| candidate.id.to_string().starts_with(prefix))
+        .filter(|candidate| seen.insert(candidate.id))
+        .map(|candidate| RankedCandidate {
+            candidate: candidate.clone(),
+            grade: MatchGrade::IdPrefix,
+            matched_words: 0,
+        })
+        .collect();
+    matching.sort_by_key(|ranked| ranked.candidate.id);
+    matching
+}
+
+/// Kinds of record whose ids agents carry from one tool to another, with the
+/// call that opens each: the key is the record kind's singular noun, so a
+/// tool never sends an agent back to itself.
+const OPENERS: &[(&str, &str, &str)] = &[
+    (
+        "coordination item or notice",
+        "a coordination item or notice",
+        "coordination(action=\"get\", id=...)",
+    ),
+    (
+        "ticket",
+        "a ticket",
+        "entity(kind=\"ticket\", action=\"get\", id=...)",
+    ),
+    (
+        "event",
+        "a memory event",
+        "memory(action=\"get_event\", event_id=...)",
+    ),
+    ("doc", "a doc", "memory(action=\"get_doc\", doc_id=...)"),
+];
+
+/// What a refusal says about other kinds of record when the reference has the
+/// shape of an id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OtherKinds<'a> {
+    /// Nothing else was checked: name the calls that open the likely kinds.
+    Unchecked,
+    /// These kinds were checked for the same id and none has it.
+    Checked(&'a str),
+}
+
+/// The refusal for a reference that names no record, so that a retry loop
+/// ends: which argument named nothing, that the same call gets the same
+/// answer, and the next step that can work. The argument is in backticks,
+/// which is how telemetry finds which argument a refusal is about. The
+/// reference is quoted once, as the caller gave it.
+pub(crate) fn not_found_message(
+    kind: RecordKind<'_>,
+    argument: &str,
+    listing: &str,
     reference: &str,
-    matching: &[Uuid],
-    destructive: bool,
-) -> Option<String> {
-    id_prefix(reference)?;
+    other_kinds: OtherKinds<'_>,
+) -> String {
     let reference = reference.trim();
-    Some(match matching {
-        [] => format!(
-            "\"{reference}\" looks like the first characters of an id, and no record you can see starts with it; pass the whole 36-character id."
-        ),
-        [one] if destructive => {
-            format!("\"{reference}\" is the start of {one}; this action needs the whole id.")
+    let RecordKind { singular, plural } = kind;
+    let starts_an_id = id_prefix(reference).is_some();
+    let mut message = format!("No {plural} found matching `{argument}` \"{reference}\"");
+    if starts_an_id {
+        message.push_str(&format!(
+            ": it looks like the start of an id, and none of the {plural} listed for you starts with it"
+        ));
+    }
+    message.push_str(". Sending this call again will get this same answer. ");
+    if starts_an_id {
+        message.push_str(&format!(
+            "Pass the whole 36-character id, as {listing} shows it."
+        ));
+    } else {
+        message.push_str(&format!("{listing} lists your {plural} with their ids."));
+    }
+    if starts_an_id || Uuid::parse_str(reference).is_ok() {
+        match other_kinds {
+            OtherKinds::Checked(kinds) => {
+                message.push_str(&format!(" No {kinds} you can see has this id either."));
+            }
+            OtherKinds::Unchecked => {
+                let calls: Vec<String> = OPENERS
+                    .iter()
+                    .filter(|(key, _, _)| *key != singular)
+                    .take(3)
+                    .map(|(_, what, call)| format!("{call} for {what}"))
+                    .collect();
+                if let [first @ .., last] = calls.as_slice() {
+                    message.push_str(" If it is another kind of record's id, open it with ");
+                    if !first.is_empty() {
+                        message.push_str(&first.join(", "));
+                        message.push_str(", or ");
+                    }
+                    message.push_str(last);
+                    message.push('.');
+                }
+            }
         }
-        [one] => format!("\"{reference}\" is the start of {one}; pass that id."),
-        many => format!(
-            "\"{reference}\" is the start of {} ids ({}); pass the whole one you mean.",
-            many.len(),
-            many.iter().map(Uuid::to_string).collect::<Vec<_>>().join(", ")
-        ),
-    })
+    }
+    message
 }
 
 /// Apply the rule in the module documentation to one reference.
@@ -438,17 +533,20 @@ pub(crate) fn resolve(
         };
     }
     if let Some(prefix) = id_prefix(reference) {
-        let matching = ids_starting_with(&prefix, candidates.iter().map(|c| c.id));
-        if let ([id], false) = (matching.as_slice(), destructive) {
+        let matching = id_prefix_matches(&prefix, candidates);
+        if let ([one], false) = (matching.as_slice(), destructive) {
             return Outcome::Found {
-                id: *id,
+                id: one.candidate.id,
                 title: None,
                 grade: None,
             };
         }
         if !matching.is_empty() {
-            // Several ids, or a removal: the not-found message names them.
-            return Outcome::NoMatch;
+            // Several ids, or a removal, which needs the whole id.
+            return Outcome::Unresolved {
+                reason: Unresolved::IdPrefix,
+                candidates: matching,
+            };
         }
     }
 
@@ -673,6 +771,28 @@ pub(crate) struct LookupContext<'a> {
     /// One more sentence for the candidate answer, such as why this update
     /// needs an exact title.
     pub hint: Option<&'a str>,
+    /// The argument that carried the reference, such as `doc_id`, named when
+    /// it names nothing.
+    pub argument: &'a str,
+    /// The call that lists the ids of this kind of record, such as
+    /// `memory(action="list_docs")`.
+    pub listing: &'a str,
+}
+
+impl LookupContext<'_> {
+    /// The refusal for a reference that names no record.
+    pub(crate) fn not_found(&self, reference: &str) -> Error {
+        Error::refused(
+            ValidationReason::ReferenceNotFound,
+            not_found_message(
+                self.kind,
+                self.argument,
+                self.listing,
+                reference,
+                OtherKinds::Unchecked,
+            ),
+        )
+    }
 }
 
 /// A resolved reference.
@@ -752,13 +872,12 @@ pub(crate) enum Lookup {
 }
 
 /// Resolve a reference for a tool action. A reference that matches nothing is
-/// a validation error with the caller's `not_found` message; one that matches
+/// refused as naming nothing ([`LookupContext::not_found`]); one that matches
 /// without naming a single record is answered with the candidates.
 pub(crate) fn resolve_reference(
     context: &LookupContext<'_>,
     reference: &str,
     candidates: &[LookupCandidate],
-    not_found: impl FnOnce() -> String,
 ) -> Result<Lookup> {
     let reference = reference.trim();
     let outcome = resolve(
@@ -767,6 +886,31 @@ pub(crate) fn resolve_reference(
         context.kind,
         context.action.destructive,
     );
+    lookup_from(context, reference, outcome)
+}
+
+/// [`resolve_reference`] for an argument that takes only an id: a whole UUID,
+/// or the start of one among `candidates`. Titles are not compared.
+pub(crate) fn resolve_id_reference(
+    context: &LookupContext<'_>,
+    reference: &str,
+    candidates: &[LookupCandidate],
+) -> Result<Lookup> {
+    let reference = reference.trim();
+    let outcome = if Uuid::parse_str(reference).is_ok() || id_prefix(reference).is_some() {
+        resolve(
+            reference,
+            candidates,
+            context.kind,
+            context.action.destructive,
+        )
+    } else {
+        Outcome::NoMatch
+    };
+    lookup_from(context, reference, outcome)
+}
+
+fn lookup_from(context: &LookupContext<'_>, reference: &str, outcome: Outcome) -> Result<Lookup> {
     if let Some(found) = outcome.found(context.kind, reference) {
         return Ok(Lookup::Found(found));
     }
@@ -777,17 +921,7 @@ pub(crate) fn resolve_reference(
             reason,
             &candidates,
         ))),
-        Outcome::Found { .. } | Outcome::NoMatch => {
-            let mut message = not_found();
-            let matching = id_prefix(reference)
-                .map(|prefix| ids_starting_with(&prefix, candidates.iter().map(|c| c.id)))
-                .unwrap_or_default();
-            if let Some(hint) = id_prefix_hint(reference, &matching, context.action.destructive) {
-                message.push(' ');
-                message.push_str(&hint);
-            }
-            Err(Error::refused(ValidationReason::ReferenceNotFound, message))
-        }
+        Outcome::Found { .. } | Outcome::NoMatch => Err(context.not_found(reference)),
     }
 }
 
@@ -821,6 +955,18 @@ pub(crate) fn candidates_result(
         Unresolved::PartialMatch => (
             format!("No {singular} title has every word of \"{reference}\"; nothing was {done}."),
             format!("Pass an id or more of the title. Closest {plural}:"),
+        ),
+        Unresolved::IdPrefix if count == 1 => (
+            format!(
+                "One {singular} has an id starting with \"{reference}\"; nothing was {done}: this action needs the whole id."
+            ),
+            "Pass its whole id:".to_string(),
+        ),
+        Unresolved::IdPrefix => (
+            format!(
+                "{count} {plural} have an id starting with \"{reference}\"; nothing was {done}."
+            ),
+            "Pass the whole id of the one you mean:".to_string(),
         ),
     };
 

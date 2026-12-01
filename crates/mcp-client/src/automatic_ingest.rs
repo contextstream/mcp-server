@@ -1,7 +1,7 @@
 use super::{ContextStreamClient, HashManifestData, HashManifestScope};
 use mcp_types::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,6 +11,10 @@ const FIRST_RETRY_SECS: u64 = 15;
 const MAX_RETRY_SECS: u64 = 5 * 60;
 const MAX_DELETION_RETRIES: usize = 4096;
 const RETRY_HISTORY_MS: u64 = 30 * 60 * 1000;
+/// Refused uploads remembered per checkout. Past this, the oldest refusals
+/// are forgotten (never one just recorded); a forgotten file is sent once more
+/// and, refused again, remembered again.
+pub(super) const MAX_REJECTED_UPLOADS: usize = 4096;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Retry {
@@ -57,9 +61,45 @@ pub(super) struct CheckoutIngestState {
     /// Journaled before a POST and removed only after a definitive result.
     /// There is no expiry: elapsed time alone cannot resolve an ambiguous write.
     pub(super) uncertain: HashSet<String>,
+    /// Content the server completed an upload without because its database
+    /// refused it, by path. Such a path never enters the hash manifest (the
+    /// server does not hold that content), and the same content is not sent
+    /// again: only a change to the file, or a forced refresh, sends it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) rejected: BTreeMap<String, RejectedUpload>,
+}
+
+/// One refused upload: the SHA-256 of the content the server refused, in the
+/// form the hash manifest stores, the reason in plain words, and when it was
+/// recorded (milliseconds since the epoch; the oldest go first past the cap).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct RejectedUpload {
+    pub(super) hash: String,
+    pub(super) reason: String,
+    #[serde(default)]
+    pub(super) recorded_ms: u64,
 }
 
 impl CheckoutIngestState {
+    /// Whether this exact content of `path` was refused before, so sending it
+    /// again would only be refused again.
+    pub(super) fn rejected_unchanged(&self, path: &str, hash: &str) -> bool {
+        self.rejected
+            .get(path)
+            .is_some_and(|rejected| rejected.hash == hash)
+    }
+
+    /// The refused files, in path order, with their reasons.
+    pub(super) fn rejected_files(&self) -> Vec<crate::rejected_files::RejectedFile> {
+        self.rejected
+            .iter()
+            .map(|(path, rejected)| crate::rejected_files::RejectedFile {
+                path: path.clone(),
+                reason: rejected.reason.clone(),
+            })
+            .collect()
+    }
+
     pub(super) fn deletion_held(&self, path: &str) -> bool {
         self.deletions
             .get(path)
@@ -306,6 +346,8 @@ pub(super) fn prune_retired_journal(manifest: &Path) -> bool {
     if !copies
         .iter()
         .all(|path| match read_state_copy::<CheckoutIngestState>(path) {
+            // Remembered refusals only save a resend; they never hold back
+            // removing a retired checkout's state.
             Ok(state) => state.uncertain.is_empty(),
             Err(error) => error.kind() == io::ErrorKind::NotFound,
         })
@@ -328,6 +370,16 @@ pub(super) fn sweep_existing(scope: &HashManifestScope) -> Result<()> {
 
 pub(super) fn read(scope: &HashManifestScope) -> Result<CheckoutIngestState> {
     access(scope, |state| (std::mem::take(state), false))
+}
+
+/// The checkout's journal when it has one; a checkout never ingested here has
+/// none, and reading it creates nothing.
+pub(super) fn read_existing(scope: &HashManifestScope) -> Result<Option<CheckoutIngestState>> {
+    let (_, path) = checkout_state_paths(scope)?;
+    if !path.exists() && !path.with_extension("backup.json").exists() {
+        return Ok(None);
+    }
+    read(scope).map(Some)
 }
 
 pub(super) fn read_with_manifest(
@@ -555,6 +607,63 @@ pub(super) fn reject_post(scope: &HashManifestScope, newly_uncertain: &[String])
             changed |= state.uncertain.remove(path);
         }
         ((), changed)
+    })
+}
+
+/// Settle what the server answered for uploads: `accepted` paths hold their
+/// new content (or are gone), so an earlier refusal of them no longer stands;
+/// `rejected` content was refused and is remembered so the same content is not
+/// sent again.
+pub(super) fn settle_rejections(
+    scope: &HashManifestScope,
+    accepted: &[String],
+    rejected: Vec<(String, RejectedUpload)>,
+) -> Result<()> {
+    if accepted.is_empty() && rejected.is_empty() {
+        return Ok(());
+    }
+    let now = now_ms();
+    access(scope, |state| {
+        let before = state.rejected.clone();
+        for path in accepted {
+            state.rejected.remove(path);
+        }
+        let recorded: HashSet<String> = rejected.iter().map(|(path, _)| path.clone()).collect();
+        state
+            .rejected
+            .extend(rejected.into_iter().map(|(path, mut upload)| {
+                upload.recorded_ms = now;
+                (path, upload)
+            }));
+        if state.rejected.len() > MAX_REJECTED_UPLOADS {
+            // Forget the oldest refusals first, and one just recorded only
+            // when this answer alone holds more than the cap.
+            let mut candidates: Vec<(bool, u64, String)> = state
+                .rejected
+                .iter()
+                .map(|(path, upload)| (recorded.contains(path), upload.recorded_ms, path.clone()))
+                .collect();
+            candidates.sort_unstable();
+            let excess = state.rejected.len() - MAX_REJECTED_UPLOADS;
+            for (_, _, path) in candidates.into_iter().take(excess) {
+                state.rejected.remove(&path);
+            }
+        }
+        let changed = before != state.rejected;
+        ((), changed)
+    })
+}
+
+/// Forget remembered refusals that no longer describe the checkout (the file
+/// changed or is gone). `keep` sees each path and its refused content.
+pub(super) fn retain_rejections(
+    scope: &HashManifestScope,
+    keep: impl Fn(&str, &RejectedUpload) -> bool,
+) -> Result<()> {
+    access(scope, |state| {
+        let before = state.rejected.len();
+        state.rejected.retain(|path, rejected| keep(path, rejected));
+        ((), before != state.rejected.len())
     })
 }
 

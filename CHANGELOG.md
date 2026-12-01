@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.126
+
+- Personal knowledge stays personal. `memory(create_node)` (and its alias `create`), `memory_create_node`, `memory(import_batch)` and `memory(supersede_node)` now send the node's visibility, so a node made in personal mode or with `is_personal` set is saved as personal instead of for the whole workspace. In personal mode a new node is now personal, like the tool's other creates.
+- A decision's answer prints its stored visibility when the API returns one.
+
 ## 1.0.125
 
 - Plans say who can see them. `get_plan`, `capture_plan` and the plan lists print "Visibility: team" or "Visibility: personal", so an agent that saves a plan for the team can confirm from the read-back that it is shared. It needs the matching API, which is live; with an older API the line is simply not printed.

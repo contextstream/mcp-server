@@ -10879,8 +10879,7 @@ pub struct SessionCaptureInput {
     pub session_id: Option<String>,
     pub provenance: Option<Value>,
     pub code_refs: Option<Vec<Value>>,
-    /// Sent as given; unstated, personal mode sends personal and team mode
-    /// sends nothing.
+    /// Passed to the API only when given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_personal: Option<bool>,
 }
@@ -10948,15 +10947,6 @@ impl ToolHandler for SessionCaptureTool {
         )
         .await?;
 
-        // The caller's visibility, else personal mode's default; an unstated
-        // team capture leaves it to the API. session(action="capture") and
-        // retro_capture come through here too.
-        let state = self.session.state().await;
-        let is_personal = crate::domains::account_mode::stated_or_personal_default(
-            state.active_execution_mode,
-            input.is_personal,
-            state.team_context_degraded,
-        );
         let mut params = SessionCaptureParams {
             workspace_id: scope.workspace_id,
             project_id: scope.project_id,
@@ -10968,7 +10958,7 @@ impl ToolHandler for SessionCaptureTool {
             session_id: input.session_id,
             provenance: input.provenance,
             code_refs: input.code_refs,
-            is_personal,
+            is_personal: input.is_personal,
         };
         // A snapshot taken without a session_id belongs to the session init
         // started, so `resume` with that id finds it, as the rules describe
@@ -11103,7 +11093,7 @@ impl ToolHandler for SessionCaptureTool {
             .string("session_id", "Session identifier", false)
             .boolean(
                 "is_personal",
-                "true: only you see it; false: the workspace's team does. Omit for the default (personal in personal mode).",
+                "true: only you see it; false: the workspace's team does. Omit for the default.",
                 false,
             )
             .object(
@@ -17891,15 +17881,6 @@ impl ToolHandler for SessionTool {
                     return Err(reserved_plan_event_error());
                 }
                 let event_type = checked_event_type(input.event_type, "uncategorized")?;
-                // The caller's visibility, else personal mode's default, as
-                // memory(action="create_event") stores the same event; an
-                // unstated team capture leaves it to the API.
-                let state = self.session.state().await;
-                let is_personal = crate::domains::account_mode::stated_or_personal_default(
-                    state.active_execution_mode,
-                    input.is_personal,
-                    state.team_context_degraded,
-                );
                 // A decision with structured fields is a typed decision:
                 // route it to memory(create_decision) (typed endpoint first,
                 // events fallback on 404 with a [PARTIAL] line).
@@ -17927,7 +17908,7 @@ impl ToolHandler for SessionTool {
                         category: input.category,
                         tags: input.tags,
                         session_id: input.session_id,
-                        is_personal,
+                        is_personal: input.is_personal,
                     };
                     return crate::domains::memory::execute_create_decision(
                         &self.client,
@@ -17954,7 +17935,7 @@ impl ToolHandler for SessionTool {
                     session_id: input.session_id,
                     provenance: input.provenance,
                     code_refs: input.code_refs,
-                    is_personal,
+                    is_personal: input.is_personal,
                 };
                 let tool = SessionCaptureTool::new(self.client.clone(), self.session.clone());
                 tool.execute(serde_json::to_value(&capture_input).unwrap())
@@ -18091,16 +18072,6 @@ impl ToolHandler for SessionTool {
                     .prevention
                     .ok_or_else(|| Error::Validation("prevention is required".to_string()))?;
 
-                // The caller's visibility, else personal mode's default, on
-                // the typed route and on the events route; an unstated team
-                // lesson leaves it to the API. supersede_lesson and the
-                // session_capture_lesson tool do not come through here.
-                let state = self.session.state().await;
-                let is_personal = crate::domains::account_mode::stated_or_personal_default(
-                    state.active_execution_mode,
-                    input.is_personal,
-                    state.team_context_degraded,
-                );
                 let lesson_input = SessionCaptureLessonInput {
                     title,
                     trigger,
@@ -18111,7 +18082,7 @@ impl ToolHandler for SessionTool {
                     keywords: input.keywords,
                     workspace_id: input.workspace_id,
                     project_id: input.project_id,
-                    is_personal,
+                    is_personal: input.is_personal,
                 };
                 let tool = SessionCaptureLessonTool::new(self.client.clone(), self.session.clone());
                 tool.execute(serde_json::to_value(&lesson_input).unwrap())
@@ -19120,7 +19091,7 @@ impl ToolHandler for SessionTool {
             )
             .boolean(
                 "is_personal",
-                "For capture, capture_lesson and capture_plan: true keeps it to you, false shares it with the workspace's team. Omit for the default (personal in personal mode).",
+                "For capture, capture_lesson and capture_plan: true keeps it to you, false shares it with the workspace's team. Omit for the default.",
                 false,
             )
             .string_enum(

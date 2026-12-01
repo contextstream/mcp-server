@@ -9572,7 +9572,7 @@ mod is_personal_passthrough_tests {
     }
 
     #[tokio::test]
-    async fn capture_sends_the_stated_is_personal_and_personal_modes_default() {
+    async fn capture_sends_is_personal_only_when_given() {
         let call = |is_personal: Option<bool>| {
             let mut call = json!({"action": "capture", "event_type": "note",
                 "title": "Team note", "content": "Shared with the team.",
@@ -9586,14 +9586,12 @@ mod is_personal_passthrough_tests {
         assert_eq!(shared["is_personal"], json!(false), "{shared}");
         let personal = posted_body(call(Some(true)), "/api/v1/memory/events").await;
         assert_eq!(personal["is_personal"], json!(true), "{personal}");
-        // Nothing stated in personal mode (this session's): personal, as
-        // memory(action="create_event") stores it.
         let omitted = posted_body(call(None), "/api/v1/memory/events").await;
-        assert_eq!(omitted["is_personal"], json!(true), "{omitted}");
+        assert!(omitted.get("is_personal").is_none(), "{omitted}");
     }
 
     #[tokio::test]
-    async fn capture_lesson_sends_the_stated_is_personal_and_personal_modes_default() {
+    async fn capture_lesson_sends_is_personal_only_when_given() {
         // Each call is a new lesson: the tool drops a repeat within two minutes.
         let call = |is_personal: Option<bool>, run: &str| {
             let mut call = json!({"action": "capture_lesson",
@@ -9608,9 +9606,8 @@ mod is_personal_passthrough_tests {
         };
         let shared = posted_body(call(Some(false), "typed shared"), "/api/v1/lessons").await;
         assert_eq!(shared["is_personal"], json!(false), "{shared}");
-        // Nothing stated in personal mode (this session's): personal.
         let omitted = posted_body(call(None, "typed default"), "/api/v1/lessons").await;
-        assert_eq!(omitted["is_personal"], json!(true), "{omitted}");
+        assert!(omitted.get("is_personal").is_none(), "{omitted}");
 
         // An API without /lessons stores the lesson as an event; the flag goes along.
         let lessons = Some("/api/v1/lessons");
@@ -9628,11 +9625,11 @@ mod is_personal_passthrough_tests {
             lessons,
         )
         .await;
-        assert_eq!(omitted["is_personal"], json!(true), "{omitted}");
+        assert!(omitted.get("is_personal").is_none(), "{omitted}");
     }
 
     #[tokio::test]
-    async fn a_typed_decision_capture_sends_the_stated_is_personal_and_personal_modes_default() {
+    async fn a_typed_decision_capture_sends_is_personal_only_when_given() {
         let call = |is_personal: Option<bool>| {
             let mut call = json!({"action": "capture", "event_type": "decision",
                 "title": "Use Postgres", "content": "Postgres for the store.",
@@ -9646,7 +9643,7 @@ mod is_personal_passthrough_tests {
         let shared = posted_body(call(Some(false)), "/api/v1/memory/decisions").await;
         assert_eq!(shared["is_personal"], json!(false), "{shared}");
         let omitted = posted_body(call(None), "/api/v1/memory/decisions").await;
-        assert_eq!(omitted["is_personal"], json!(true), "{omitted}");
+        assert!(omitted.get("is_personal").is_none(), "{omitted}");
     }
 
     #[test]

@@ -1697,3 +1697,88 @@ fn telemetry_names_the_declared_action_and_the_refused_argument() {
     // A message that names no declared argument names none.
     assert_eq!(argument("Something went wrong with the query"), None);
 }
+
+/// `schema_mismatch` answers said an argument's type ("`content` must be a
+/// string (got array)") and never what it holds; a left-out required argument
+/// read as a schema mismatch with nothing about what to send.
+#[test]
+fn a_schema_mismatch_says_what_the_argument_takes() {
+    let client = mcp_client::ContextStreamClient::new(Config::default());
+    let session = Arc::new(mcp_session::SessionManager::new(
+        client.clone(),
+        Config::default(),
+    ));
+    let capture_schema =
+        crate::domains::session::SessionCaptureTool::new(client.clone(), session.clone())
+            .input_schema();
+    let memory_schema = crate::domains::memory::MemoryTool::new(
+        client,
+        session,
+        mcp_types::atlas_layer::noop_layer(),
+    )
+    .input_schema();
+
+    // session_capture without `title`: a missing argument, with what it takes.
+    let absent = crate::input_shape::absent_required(&capture_schema, &json!({"content": "x"}));
+    assert!(absent.contains(&"title".to_string()), "{absent:?}");
+    let error = explain_input_error(
+        "session_capture",
+        &capture_schema,
+        &[],
+        &absent,
+        Err(Error::Validation("missing field `title`".to_string())),
+    )
+    .expect_err("still refused");
+    assert_eq!(
+        error.validation_reason(),
+        Some(mcp_types::ValidationReason::MissingArgument)
+    );
+    assert_eq!(
+        error.to_string(),
+        "Validation error: session_capture: `title` is required: a string (Short descriptive title). Nothing was run."
+    );
+    // A required argument sent as null is a mismatch that says so.
+    assert_eq!(
+        crate::input_shape::schema_type_mismatches(
+            &capture_schema,
+            &json!({"title": null, "content": "x"})
+        ),
+        vec!["`title` must be a string (got null)".to_string()]
+    );
+
+    // memory update_doc with `content` as a list: the type and what it holds.
+    let error = explain_input_error(
+        "memory",
+        &memory_schema,
+        &["`content` must be a string (got array)".to_string()],
+        &[],
+        Err(Error::Validation(
+            "invalid type: sequence, expected a string".to_string(),
+        )),
+    )
+    .expect_err("still refused");
+    let message = error.to_string();
+    assert!(
+        message.contains("`content` must be a string (got array); it takes a string (Content (for create/update operations"),
+        "{message}"
+    );
+    assert!(message.contains("prefer ops"), "{message}");
+
+    // serde names no path: a missing field the call did give is about
+    // something nested, and keeps the original answer.
+    let error = explain_input_error(
+        "session_capture",
+        &capture_schema,
+        &[],
+        &[],
+        Err(Error::Validation("missing field `title`".to_string())),
+    )
+    .expect_err("still refused");
+    assert_eq!(error.validation_reason(), None);
+    assert!(
+        error
+            .to_string()
+            .contains("do not match the tool's input schema (missing field `title`)"),
+        "{error}"
+    );
+}

@@ -326,18 +326,77 @@ pub fn schema_type_mismatches(schema: &Value, input: &Value) -> Vec<String> {
     let (Some(props), Some(object)) = (properties(schema), input.as_object()) else {
         return Vec::new();
     };
+    let required = |field: &str| {
+        schema
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|names| names.iter().any(|name| name.as_str() == Some(field)))
+    };
     let mut out = Vec::new();
     for (field, property) in props {
         let (Some(ty), Some(value)) = (property_type(property), object.get(field)) else {
             continue;
         };
         let got = json_type(value);
-        let ok = got == "null" || got == ty || (ty == "number" && got == "integer");
+        // Null stands for "not given", which a required argument cannot be.
+        let ok = (got == "null" && !required(field))
+            || got == ty
+            || (ty == "number" && got == "integer");
         if !ok {
             out.push(format!("`{field}` must be {} (got {got})", article(ty)));
         }
     }
     out
+}
+
+/// The schema's required arguments that `input` leaves out or sends as null.
+pub fn absent_required(schema: &Value, input: &Value) -> Vec<String> {
+    let Some(required) = schema.get("required").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    required
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|field| input.get(*field).is_none_or(Value::is_null))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Longest description quoted for one argument in a refusal.
+const SHAPE_DESCRIPTION_MAX: usize = 240;
+
+/// What the schema says `field` takes, for a refusal that names it: its type,
+/// the values of an enum, and its description, as
+/// `a string (Short descriptive title)`. `None` when the schema has no such
+/// property.
+pub fn property_shape(schema: &Value, field: &str) -> Option<String> {
+    let property = properties(schema)?.get(field)?;
+    let mut shape = match property_type(property) {
+        Some(ty) => article(ty),
+        None => "a value".to_string(),
+    };
+    if let Some(values) = property.get("enum").and_then(Value::as_array) {
+        let names: Vec<&str> = values.iter().filter_map(Value::as_str).take(12).collect();
+        if !names.is_empty() {
+            shape.push_str(&format!(", one of: {}", names.join(", ")));
+            if values.len() > names.len() {
+                shape.push_str(", …");
+            }
+        }
+    }
+    let description = property
+        .get("description")
+        .and_then(Value::as_str)
+        .map(|text| text.split("\n\n").next().unwrap_or(text).trim())
+        .filter(|text| !text.is_empty());
+    if let Some(description) = description {
+        let mut cut: String = description.chars().take(SHAPE_DESCRIPTION_MAX).collect();
+        if cut.len() < description.len() {
+            cut.push('…');
+        }
+        shape.push_str(&format!(" ({cut})"));
+    }
+    Some(shape)
 }
 
 fn article(ty: &str) -> String {

@@ -21719,6 +21719,11 @@ pub struct SearchParams {
     /// request carries no project_id (audit 2026-07-17).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// `Some(false)` asks the API not to search the workspaces linked to this
+    /// one beside this search (its `linked_results`). Left out, the API
+    /// decides (page one of a ranked search includes them).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linked: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -22443,6 +22448,9 @@ impl SearchParams {
             .filter(|value| !value.is_empty())
         {
             obj.insert("session_id".into(), serde_json::Value::String(v));
+        }
+        if let Some(v) = self.linked {
+            obj.insert("linked".into(), serde_json::Value::Bool(v));
         }
         strip_nulls(body)
     }
@@ -33687,6 +33695,28 @@ mod tests {
 
         assert!(body.get("file_types").is_none());
         assert_eq!(body.get("filters"), Some(&serde_json::json!({})));
+    }
+
+    #[test]
+    fn search_params_send_linked_only_when_set() {
+        let config = Config::default();
+        let unset = SearchParams {
+            query: "auth flow".to_string(),
+            ..SearchParams::default()
+        };
+        assert!(unset
+            .with_defaults(&config, "hybrid")
+            .get("linked")
+            .is_none());
+        let unlinked = SearchParams {
+            query: "auth flow".to_string(),
+            linked: Some(false),
+            ..SearchParams::default()
+        };
+        assert_eq!(
+            unlinked.with_defaults(&config, "hybrid").get("linked"),
+            Some(&serde_json::json!(false))
+        );
     }
 
     #[test]

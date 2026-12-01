@@ -43,6 +43,30 @@ fn format_left_out_for_size(result: &Value) -> Option<String> {
     })
 }
 
+/// What `index_status` says about files of this checkout the server refused
+/// (it completed their uploads without them): how many, which (bounded) and
+/// why, in plain words, added to `result` as `files_rejected`,
+/// `files_rejected_examples` and `files_rejected_note`. `None`, and `result`
+/// unchanged, when there are none or the checkout is not known here.
+fn add_rejected_files(
+    result: &mut Value,
+    folder: Option<&str>,
+    project_id: Uuid,
+    workspace_id: Option<Uuid>,
+) -> Option<String> {
+    let refused =
+        ContextStreamClient::rejected_files_for_checkout(folder?, project_id, workspace_id?)
+            .ok()?;
+    if refused.is_empty() {
+        return None;
+    }
+    mcp_client::rejected_files::add_rejected_fields(result, refused.len(), &refused, &[]);
+    result
+        .get("files_rejected_note")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
 fn format_exact_search_only(result: &Value) -> Option<String> {
     let summary = result.get("exact_search_only")?;
     let files = summary.get("files").and_then(Value::as_i64).unwrap_or(0);
@@ -2304,6 +2328,9 @@ impl ProjectTool {
                         files_indexed,
                         path_for_log
                     );
+                    if let Some(note) = result.get("files_rejected_note").and_then(|v| v.as_str()) {
+                        tracing::warn!("ingest_local for {}: {}", path_for_log, note);
+                    }
                 }
                 // Another ingest of the project is already running: it does the
                 // work, and nothing failed (#367).
@@ -3388,6 +3415,15 @@ impl ToolHandler for ProjectTool {
                 }
                 if let Some(left_out) = format_left_out_for_size(&result) {
                     text.push_str(&left_out);
+                }
+                if let Some(note) = add_rejected_files(
+                    &mut result,
+                    status_folder,
+                    resolved_project_id,
+                    workspace_id,
+                ) {
+                    text.push(' ');
+                    text.push_str(&note);
                 }
                 if confidence != "high" {
                     text.push_str(&format!(

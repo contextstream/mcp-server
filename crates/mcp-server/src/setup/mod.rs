@@ -6432,7 +6432,7 @@ pub async fn index_project(
                 .unwrap_or(false);
             // Files over the size limit are never indexed; say so, so a
             // search for text in one is not taken for an absence (#340).
-            let left_out = too_large_note(&value);
+            let left_out = left_out_note(&value);
             if degraded_shown || still_indexing {
                 let tail = match &left_out {
                     Some(note) => format!("indexing continues in the background; {note}"),
@@ -6502,6 +6502,23 @@ pub(crate) fn too_large_note(result: &serde_json::Value) -> Option<String> {
         if count == 1 { "is" } else { "are" },
         if count == 1 { "it" } else { "them" },
     ))
+}
+
+/// Everything an index run left out, for the person: files over the size
+/// limit, and files the server could not index (named, with the reason in
+/// plain words). `None` when nothing was left out.
+pub(crate) fn left_out_note(result: &serde_json::Value) -> Option<String> {
+    let notes: Vec<String> = [
+        too_large_note(result),
+        result
+            .get("files_rejected_note")
+            .and_then(|note| note.as_str())
+            .map(|note| note.trim_end_matches('.').to_string()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!notes.is_empty()).then(|| notes.join("; "))
 }
 
 #[allow(dead_code)] // kept around for the unit tests at the bottom of this
@@ -6625,6 +6642,8 @@ pub struct BackgroundIndexOutcome {
     pub files_deferred: usize,
     /// Files over 5 MiB, which are never indexed.
     pub files_too_large: usize,
+    /// Files the server could not index; sent again when they change.
+    pub files_rejected: usize,
 }
 
 pub async fn index_project_background(
@@ -6696,6 +6715,11 @@ pub async fn index_project_background(
         files_deferred,
         files_too_large: result
             .get("files_too_large")
+            .and_then(|value| value.as_i64())
+            .unwrap_or(0)
+            .max(0) as usize,
+        files_rejected: result
+            .get("files_rejected")
             .and_then(|value| value.as_i64())
             .unwrap_or(0)
             .max(0) as usize,
@@ -6851,6 +6875,33 @@ mod tests {
         assert_eq!(
             too_large_note(&json!({"files_too_large": 2})).as_deref(),
             Some("2 files over 5 MiB are not indexed, so searches do not cover them")
+        );
+    }
+
+    #[test]
+    fn left_out_note_names_files_the_server_could_not_index() {
+        use super::left_out_note;
+        use serde_json::json;
+        assert_eq!(left_out_note(&json!({"files_too_large": 0})), None);
+        let mut result = json!({
+            "files_too_large": 1,
+            "files_too_large_examples": ["big.txt"]
+        });
+        mcp_client::rejected_files::add_rejected_fields(
+            &mut result,
+            1,
+            &[mcp_client::rejected_files::RejectedFile {
+                path: "src/table.rs".into(),
+                reason: mcp_client::rejected_files::reason_in_plain_words(
+                    Some("22001"),
+                    Some(&json!({"type": "character varying", "length": 50, "column": "language"})),
+                ),
+            }],
+            &[],
+        );
+        assert_eq!(
+            left_out_note(&result).as_deref(),
+            Some("1 file over 5 MiB is not indexed, so searches do not cover it: big.txt; 1 file could not be indexed, so searches do not cover it: src/table.rs (a value is too long for a 50-character field). It is sent again when it changes")
         );
     }
 

@@ -350,6 +350,34 @@ fn files_left_out_for_size_are_named_in_the_index_status_text() {
     );
 }
 
+// A checkout this machine never ingested, or no checkout at all, has no refused
+// files to report: the index_status answer is left as it was.
+#[test]
+fn index_status_adds_no_refused_files_without_a_known_checkout() {
+    let project_id = Uuid::new_v4();
+    let workspace_id = Some(Uuid::new_v4());
+    let mut result = json!({"indexed": true});
+    assert_eq!(
+        add_rejected_files(&mut result, None, project_id, workspace_id),
+        None
+    );
+    assert_eq!(
+        add_rejected_files(
+            &mut result,
+            Some("/nonexistent/contextstream-rejected-files-fixture"),
+            project_id,
+            workspace_id,
+        ),
+        None
+    );
+    let folder = tempfile::tempdir().unwrap();
+    assert_eq!(
+        add_rejected_files(&mut result, folder.path().to_str(), project_id, None),
+        None
+    );
+    assert_eq!(result, json!({"indexed": true}));
+}
+
 #[tokio::test]
 async fn index_status_says_when_files_over_the_size_limit_are_not_indexed() {
     let project_id = uuid::Uuid::new_v4();

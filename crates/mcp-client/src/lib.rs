@@ -35,6 +35,7 @@ pub mod json;
 pub mod parity;
 pub mod plan_loops;
 pub mod questions;
+pub mod rejected_files;
 pub mod remote_checks;
 pub mod retry;
 pub mod run_progress;

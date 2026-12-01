@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.130
+
+- Try ContextStream as a guest inside your editor, with no sign-up. Setup's first choice is "Try it now as a guest", and with no credentials `init` offers the guest route first. `account(action="start_guest")` saves a guest key and the full tool set turns on in the same session.
+- During a guest trial the tools show one short trial line per session and a notice at 50%, 20% and 5% of credits left. When credits run out or the project limit is reached, the answer says the work is kept and gives a link to keep it on a free plan in one click.
+- Against an API without the guest routes, nothing changes: no guest offer is shown.
+
 ## 1.0.129
 
 - No git command the server starts can leave `.git/index.lock` behind in your repository. Every git call it makes now runs with optional locks off. Before, the background indexer's `git status` could be stopped at its time limit and leave an empty lock file that then blocked your own git commands.

@@ -19,6 +19,12 @@ impl RequestProbe {
 
     /// A probe that answers `payload`, for calls that expect, say, a list.
     pub(crate) async fn answering(payload: &'static str) -> Self {
+        Self::answering_status("200 OK", payload).await
+    }
+
+    /// A probe that answers every request with `status` (for example
+    /// `410 Gone`) and `payload`.
+    pub(crate) async fn answering_status(status: &'static str, payload: &'static str) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -56,7 +62,7 @@ impl RequestProbe {
                     let line = head.lines().next().unwrap_or_default().to_string();
                     recorded.lock().unwrap().push((line, body, head));
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
                         payload.len()
                     );
                     let _ = socket.write_all(response.as_bytes()).await;

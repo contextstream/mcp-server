@@ -2684,3 +2684,156 @@ async fn review_capsule_registry_isolation_exposes_only_capsule_and_no_operation
         .unwrap_err();
     assert!(err.to_string().contains("review credential"));
 }
+
+// ============================================================================
+// Capsule schedules (ticket 6374b646): nothing runs them.
+// ============================================================================
+
+/// The API's refusal of a capsule schedule, as it answers today.
+const SCHEDULE_GONE_ANSWER: &str = r#"{"success":false,"error":{"code":"GONE","message":"Scheduled capsule refreshes are not available: nothing runs them, so a schedule would never refresh the capsule. Nothing was stored. Create a fresh capsule when you need one (capsule(action=\"create\"), POST /api/v1/capsules)."}}"#;
+
+/// An older API's answer: the schedule was stored (201).
+const SCHEDULE_CREATED_ANSWER: &str = r#"{"success":true,"data":{"schedule_id":"11111111-1111-4111-8111-111111111111","capsule_id":"capsule_demo","cron":"0 14 * * 1-5","next_run_at":"2026-12-02T14:00:00Z","refresh_shares":false}}"#;
+
+async fn run_capsule(probe: &RequestProbe, input: Value) -> Result<ToolResult> {
+    let (tool, _session) = hosted_capsule_tool(&probe.base_url);
+    let workspace = Uuid::new_v4();
+    mcp_client::run_with_auth_override(hosted_auth(Some(workspace)), || tool.execute(input)).await
+}
+
+#[test]
+fn schedule_is_not_offered_and_nothing_promises_scheduled_refreshes() {
+    let tool = CapsuleTool::new(create_mock_client());
+    let schema = tool.input_schema();
+    let actions: Vec<&str> = schema["properties"]["action"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!actions.contains(&"schedule"), "{actions:?}");
+    assert!(actions.contains(&"schedule_list") && actions.contains(&"schedule_delete"));
+    let props = schema["properties"].as_object().unwrap();
+    assert!(!props.contains_key("cron"));
+    assert!(!props.contains_key("refresh_shares"));
+    let everything = format!("{schema} {}", tool.metadata().description);
+    for promise in ["regenerates the capsule", "worker", "on each tick"] {
+        assert!(!everything.contains(promise), "still promises: {promise}");
+    }
+    assert!(everything.contains("Scheduled capsule refreshes are not available"));
+}
+
+#[tokio::test]
+async fn a_schedule_the_api_refuses_is_answered_plainly_with_its_message() {
+    let probe = RequestProbe::answering_status("410 Gone", SCHEDULE_GONE_ANSWER).await;
+    let result = run_capsule(
+        &probe,
+        json!({"action": "schedule", "capsule_id": "capsule_demo", "cron": "0 14 * * 1-5"}),
+    )
+    .await
+    .expect("a refusal is an answer, not a transport error");
+    let text = text_of(&result);
+    assert!(
+        text.starts_with("Scheduled capsule refreshes are not available"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("410") && !text.to_lowercase().contains("retry"),
+        "{text}"
+    );
+    assert!(result.is_error);
+    let structured = result.structured_content.clone().unwrap();
+    assert_eq!(structured["status"], "not_available");
+    assert_eq!(structured["stored"], false);
+    // One request: a refusal is not retried.
+    let posts: Vec<String> = probe
+        .request_lines()
+        .into_iter()
+        .filter(|line| line.starts_with("POST "))
+        .collect();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+}
+
+#[tokio::test]
+async fn an_older_api_that_stores_the_schedule_is_answered_as_before() {
+    let probe = RequestProbe::answering_status("201 Created", SCHEDULE_CREATED_ANSWER).await;
+    let result = run_capsule(
+        &probe,
+        json!({"action": "schedule", "capsule_id": "capsule_demo", "cron": "0 14 * * 1-5"}),
+    )
+    .await
+    .expect("an older API still registers the schedule");
+    assert!(!result.is_error);
+    let text = text_of(&result);
+    assert!(
+        text.starts_with(
+            "✓ schedule registered · id=11111111-1111-4111-8111-111111111111 · capsule=capsule_demo"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("Next run: 2026-12-02T14:00:00Z"), "{text}");
+    assert_eq!(
+        probe.body_of("/capsules/capsule_demo/schedule").unwrap()["cron"],
+        "0 14 * * 1-5"
+    );
+}
+
+#[test]
+fn schedule_list_shows_that_a_stored_schedule_never_runs() {
+    let current = json!({"success": true, "data": {
+        "capsule_id": "capsule_demo",
+        "schedules": [{
+            "schedule_id": "22222222-2222-4222-8222-222222222222",
+            "name": "weekday refresh",
+            "cron": "0 14 * * 1-5",
+            "next_run_at": null,
+            "status": "not_available",
+            "status_message": "This schedule never runs: scheduled capsule refreshes were never switched on, so nothing refreshes the capsule. Delete it with capsule(action=\"schedule_delete\") and create a fresh capsule when you need one.",
+            "last_run_at": null,
+            "enabled": true,
+            "run_count": 0,
+            "refresh_shares": false
+        }]
+    }});
+    assert_eq!(
+        format_schedule_list(&current),
+        "Capsule capsule_demo · 1 schedule(s)\n  · 22222222-2222-4222-8222-222222222222 · cron=\"0 14 * * 1-5\" · enabled=true · runs=0 · next=— · last=never · status=not_available\n    This schedule never runs: scheduled capsule refreshes were never switched on, so nothing refreshes the capsule. Delete it with capsule(action=\"schedule_delete\") and create a fresh capsule when you need one."
+    );
+
+    let older = json!({"success": true, "data": {
+        "capsule_id": "capsule_demo",
+        "schedules": [{
+            "schedule_id": "33333333-3333-4333-8333-333333333333",
+            "cron": "0 9 * * *",
+            "next_run_at": "2026-12-02T09:00:00Z",
+            "last_run_at": null,
+            "enabled": true,
+            "run_count": 0
+        }]
+    }});
+    assert_eq!(
+        format_schedule_list(&older),
+        "Capsule capsule_demo · 1 schedule(s)\n  · 33333333-3333-4333-8333-333333333333 · cron=\"0 9 * * *\" · enabled=true · runs=0 · next=2026-12-02T09:00:00Z · last=never"
+    );
+    assert_eq!(
+        format_schedule_list(&json!({"data": {"capsule_id": "capsule_demo", "schedules": []}})),
+        "No schedules stored for capsule capsule_demo."
+    );
+}
+
+#[tokio::test]
+async fn schedule_delete_no_longer_mentions_a_worker() {
+    let probe = RequestProbe::answering(r#"{"success":true,"data":{"deleted":true}}"#).await;
+    let result = run_capsule(
+        &probe,
+        json!({"action": "schedule_delete", "schedule_id": "22222222-2222-4222-8222-222222222222"}),
+    )
+    .await
+    .expect("delete works as before");
+    assert_eq!(
+        text_of(&result),
+        "✓ schedule deleted · schedule_id=22222222-2222-4222-8222-222222222222"
+    );
+    assert!(probe.request_lines().iter().any(|line| line
+        .starts_with("DELETE /api/v1/capsules/schedules/22222222-2222-4222-8222-222222222222")));
+}

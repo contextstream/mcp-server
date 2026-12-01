@@ -18,7 +18,7 @@ use mcp_types::{
     Error, Result,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -52,7 +52,8 @@ pub(crate) const VALID_ACTIONS: &[&str] = &[
     "ack",
     "primer",
     "diff",
-    "schedule",
+    // `schedule` is not offered: nothing runs capsule schedules. A caller that
+    // still sends it gets the API's answer (`schedule_action`).
     "schedule_list",
     "schedule_delete",
     "review_answer",
@@ -171,8 +172,8 @@ pub struct CapsuleInput {
     pub from_capsule_id: Option<String>,
     /// For `action="diff"`: the capsule id to use as the "to" side.
     pub to_capsule_id: Option<String>,
-    /// For `action="schedule"`: cron expression for regenerating the
-    /// capsule (Phase 4 — plan-step-22).
+    /// For the retired `action="schedule"` (not offered; nothing runs capsule
+    /// schedules): the cron expression an older caller still sends.
     pub cron: Option<String>,
     /// For `action="share"`: opt the share into "install as a Skill on
     /// the recipient's ack" (Phase 4 — plan-step-20). The share's
@@ -181,8 +182,8 @@ pub struct CapsuleInput {
     pub auto_install_skill: Option<bool>,
     /// For `action="schedule_delete"`: the schedule id to delete.
     pub schedule_id: Option<String>,
-    /// For `action="schedule"`: when true, the worker also re-shares
-    /// the refreshed capsule with its existing share audience.
+    /// For the retired `action="schedule"`: passed through as an older caller
+    /// sends it.
     pub refresh_shares: Option<bool>,
     /// For `action="share"`: gate the rich Tier-2 destinations behind a
     /// generated revocable unlock key. The Tier-1 overview + navigation
@@ -813,6 +814,56 @@ impl CapsuleTool {
         }
     }
 
+    /// The retired `schedule` action, kept so a caller that still sends it
+    /// gets an answer instead of "unknown action". The API refuses it with 410
+    /// Gone (nothing runs capsule schedules); that refusal is answered plainly
+    /// with the API's message, as a final answer, not a transient error. An
+    /// older API that still registers the schedule (201) is answered as before.
+    async fn schedule_action(&self, input: &CapsuleInput) -> Result<ToolResult> {
+        let capsule_id = Self::require_capsule_id(input)?;
+        let cron = input
+            .cron
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                Error::Validation(format!(
+                    "cron is required for action=schedule. {SCHEDULE_NOT_AVAILABLE}"
+                ))
+            })?;
+        match self
+            .client
+            .capsule_schedule(
+                &capsule_id,
+                &cron,
+                input.refresh_shares.unwrap_or(false),
+                input.name.clone(),
+            )
+            .await
+        {
+            Ok(response) => {
+                let text = format_schedule_create(&response);
+                Ok(ToolResult::with_structured(text, response))
+            }
+            Err(Error::Http {
+                status: 410,
+                message,
+                ..
+            }) => {
+                let text = schedule_refusal_text(&message);
+                let structured = json!({
+                    "capsule_id": capsule_id,
+                    "status": "not_available",
+                    "stored": false,
+                    "message": text,
+                });
+                let mut result = ToolResult::with_structured(text, structured);
+                result.is_error = true;
+                Ok(result)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     async fn review_answers_action(&self, input: &CapsuleInput) -> Result<ToolResult> {
         let capsule_id = Self::require_capsule_id(input)?;
         let resp = self.client.list_review_answers(&capsule_id).await?;
@@ -880,7 +931,7 @@ const CAPSULE_TOOL_DESCRIPTION: &str = "ContextCapsule: portable, shareable snap
 
 /// Complete tool reference, advertised on the main parameter; see
 /// [`crate::schema::with_full_reference`].
-const CAPSULE_TOOL_REFERENCE: &str = "ContextCapsule: portable, shareable, hydrate-on-demand snapshots of project or session context.\n\nLive Capsule (the default way to give an AI app the project):\n- A Live Capsule is one capsule of the project (or workspace) plus one multi-use link that stays current. Its live index (`/c/<token>/live`) is small Markdown pages a chat opens by following links; its MCP door (`/c/<token>/mcp`) is a remote MCP server (Streamable HTTP, 7 read-only tools, no sign-in: the link is its own key) that Claude, ChatGPT, Gemini, Cursor, VS Code, Windsurf or Claude Code adds as a custom connector. The app shows it as \"Live Capsule\" or \"Live Capsule - <name>\".\n- User wants ChatGPT, Claude, Gemini, another AI app or a teammate without ContextStream to read the project, asks for a live capsule, a connector or MCP link, or \"share the project with <AI>\" → action=live. One call creates the capsule and the link. Optional: name, scope=project|workspace (project when one is known), expires_in_days 1-30 (default 7), notes for the reader. Defaults are safe for a link anyone holding it can read: no file contents (include_code=none), no personal items, standard redaction, read-only, at most 7 days; .env and key files are never served. Use include_code=lazy, include_personal=true or more than 7 days only when the user asked, with allow_risky_policy=true.\n- Give the user the live link, the MCP link, the connector name and the paste-ready message (all in the result text; structured: live_url, mcp_url, connector_name, paste_prompt, connector_prompt, mcp_config, gemini_command, claude_code_command). Gemini does not open pasted links: give it the MCP link as a connector. Revoke with delete(action=\"capsule.revoke_share\", share_id=<share id>).\n- User pastes a /c/<token>/live (any page) or /c/<token>/mcp link, or you need the live state of a capsule's project → action=live_read, url=<link>. page=home (start here), tree (path), file (path, start_line, end_line; 200 lines a page), search (query), symbols (query), knowledge (kind=decisions|constraints|lessons|plans|tasks|docs, query), item (item_id=kind:uuid). Every page names its next steps as links; pass any of them back as url. Reads are rate-limited per link (120 a minute, 20 searches a minute) and audited for the owner.\n- Every share result (action=share, or a session create's auto-share) also lists its Live link and MCP link. A single-use link's live index lasts only the first open's one-hour window, so make a Live Capsule (action=live) for a link an app keeps reading.\n\nReview Capsule (self-contained code-review packet from local git commits):\n- Build a scrubbed review packet from local git refs (`base..head`) → action=create with `review={base, head?, two_dot?, title?, task, claims?, evidence?, context_lines?, part_chars?, exclude?, excerpts?}` (local stdio only; unavailable on hosted MCP gateway). Omit `review` for standard project/session capsules (including legacy `purpose=\"review\"`).\n- Open a review capsule and verify part SHA-256 digests → action=open (`capsule_id` + optional `part=\"1\"|...|\"all\"` for members; omit `capsule_id` when using a scoped `X-Capsule-Credential`).\n- Post a strict review answer (`CAPSULE:`, `VERDICT:`, `CLAIM C#:`, `FINDING`/`NONE`, `NOT IN THE CAPSULE:`) → action=review_answer, `answer=<text>` (`capsule_id` for members, omitted for `X-Capsule-Credential`), optional `reviewer`.\n- List recorded review answers (members only) → action=review_answers, `capsule_id=<id>`.\n- Mint a scoped reviewer credential shown once (members only) → action=review_credential, `capsule_id=<id>`, optional `allow_answer`, `expires_in_hours`, `max_answers`.\n\nUse capsule when:\n- User pastes a /c/<token> link or capsule_<uuid> token → action=open, url=<paste> (a /live or /mcp link is read as with live_read)\n- User explicitly asks for a capsule, portable bundle, share link, team link, or external-agent link → action=create; session creates automatically mint a safe share by default, so call action=share only for a different/additional policy\n- User asks for an end-of-session capsule or shareable summary → action=create, scope=session, session_id=<current session id> (or transcript_id=<uuid>). Return the capsule id plus Agent URL + Dashboard URL links; pass audience=\"self\" only when the user explicitly requests no share link\n- User wants to bootstrap a fresh agent with project state → action=open after action=create\n- User asks for a paste-ready capsule prompt (\"bootstrap prompt\", \"prompt for ChatGPT/Claude\", \"summarize this capsule for a fresh agent\") → action=bootstrap_prompt — returns Markdown the agent can paste verbatim into another LLM\n- User wants files / knowledge / code graphs from a share token → action=graph (share_token or url)\n- User wants to list or audit capsules → action=list, list_shares, audit\n\nHandoff routing:\n- A generic request to create/prepare a handoff, hand work over, or continue in another agent/session MUST create `entity(kind=\"handoff\", action=\"create\", ...)` as the durable handoff.\n- If that handoff also needs a portable bundle, capsule, or share link, create the entity AND this capsule; return both results. Capsule is the artifact, not a replacement for the handoff entity.\n- Never replace either tool call with HANDOFF.md, a scratch prompt, a generic document/event, or prose alone.\n\nDo NOT use capsule for normal turn-by-turn retrieval — use `context` instead.\nDo NOT satisfy a session-capsule request with a prose summary only; default shared results must include the created capsule id plus Agent URL / Dashboard URL links. If audience=\"self\" is passed or auto-share fails, still return the capsule id and explain the missing share link.\n\nSession capsules default to a snapshot handoff with the full transcript available as lazy chunks and owner-only transcript access enforced by the API. Session create results include share links by default; audience=\"self\" opts out. Team share links are authenticated and reusable by default; external_agent/public_link/support shares are token-gated and single-use by default. After action=open with hydrate=false (default), follow up with action=chunk for lazy sections (chunk_ids present, no inline data). For share tokens, action=graph returns JSON (explorer|knowledge|code).";
+const CAPSULE_TOOL_REFERENCE: &str = "ContextCapsule: portable, shareable, hydrate-on-demand snapshots of project or session context.\n\nLive Capsule (the default way to give an AI app the project):\n- A Live Capsule is one capsule of the project (or workspace) plus one multi-use link that stays current. Its live index (`/c/<token>/live`) is small Markdown pages a chat opens by following links; its MCP door (`/c/<token>/mcp`) is a remote MCP server (Streamable HTTP, 7 read-only tools, no sign-in: the link is its own key) that Claude, ChatGPT, Gemini, Cursor, VS Code, Windsurf or Claude Code adds as a custom connector. The app shows it as \"Live Capsule\" or \"Live Capsule - <name>\".\n- User wants ChatGPT, Claude, Gemini, another AI app or a teammate without ContextStream to read the project, asks for a live capsule, a connector or MCP link, or \"share the project with <AI>\" → action=live. One call creates the capsule and the link. Optional: name, scope=project|workspace (project when one is known), expires_in_days 1-30 (default 7), notes for the reader. Defaults are safe for a link anyone holding it can read: no file contents (include_code=none), no personal items, standard redaction, read-only, at most 7 days; .env and key files are never served. Use include_code=lazy, include_personal=true or more than 7 days only when the user asked, with allow_risky_policy=true.\n- Give the user the live link, the MCP link, the connector name and the paste-ready message (all in the result text; structured: live_url, mcp_url, connector_name, paste_prompt, connector_prompt, mcp_config, gemini_command, claude_code_command). Gemini does not open pasted links: give it the MCP link as a connector. Revoke with delete(action=\"capsule.revoke_share\", share_id=<share id>).\n- User pastes a /c/<token>/live (any page) or /c/<token>/mcp link, or you need the live state of a capsule's project → action=live_read, url=<link>. page=home (start here), tree (path), file (path, start_line, end_line; 200 lines a page), search (query), symbols (query), knowledge (kind=decisions|constraints|lessons|plans|tasks|docs, query), item (item_id=kind:uuid). Every page names its next steps as links; pass any of them back as url. Reads are rate-limited per link (120 a minute, 20 searches a minute) and audited for the owner.\n- Every share result (action=share, or a session create's auto-share) also lists its Live link and MCP link. A single-use link's live index lasts only the first open's one-hour window, so make a Live Capsule (action=live) for a link an app keeps reading.\n\nReview Capsule (self-contained code-review packet from local git commits):\n- Build a scrubbed review packet from local git refs (`base..head`) → action=create with `review={base, head?, two_dot?, title?, task, claims?, evidence?, context_lines?, part_chars?, exclude?, excerpts?}` (local stdio only; unavailable on hosted MCP gateway). Omit `review` for standard project/session capsules (including legacy `purpose=\"review\"`).\n- Open a review capsule and verify part SHA-256 digests → action=open (`capsule_id` + optional `part=\"1\"|...|\"all\"` for members; omit `capsule_id` when using a scoped `X-Capsule-Credential`).\n- Post a strict review answer (`CAPSULE:`, `VERDICT:`, `CLAIM C#:`, `FINDING`/`NONE`, `NOT IN THE CAPSULE:`) → action=review_answer, `answer=<text>` (`capsule_id` for members, omitted for `X-Capsule-Credential`), optional `reviewer`.\n- List recorded review answers (members only) → action=review_answers, `capsule_id=<id>`.\n- Mint a scoped reviewer credential shown once (members only) → action=review_credential, `capsule_id=<id>`, optional `allow_answer`, `expires_in_hours`, `max_answers`.\n\nUse capsule when:\n- User pastes a /c/<token> link or capsule_<uuid> token → action=open, url=<paste> (a /live or /mcp link is read as with live_read)\n- User explicitly asks for a capsule, portable bundle, share link, team link, or external-agent link → action=create; session creates automatically mint a safe share by default, so call action=share only for a different/additional policy\n- User asks for an end-of-session capsule or shareable summary → action=create, scope=session, session_id=<current session id> (or transcript_id=<uuid>). Return the capsule id plus Agent URL + Dashboard URL links; pass audience=\"self\" only when the user explicitly requests no share link\n- User wants to bootstrap a fresh agent with project state → action=open after action=create\n- User asks for a paste-ready capsule prompt (\"bootstrap prompt\", \"prompt for ChatGPT/Claude\", \"summarize this capsule for a fresh agent\") → action=bootstrap_prompt — returns Markdown the agent can paste verbatim into another LLM\n- User wants files / knowledge / code graphs from a share token → action=graph (share_token or url)\n- User wants to list or audit capsules → action=list, list_shares, audit\n\nHandoff routing:\n- A generic request to create/prepare a handoff, hand work over, or continue in another agent/session MUST create `entity(kind=\"handoff\", action=\"create\", ...)` as the durable handoff.\n- If that handoff also needs a portable bundle, capsule, or share link, create the entity AND this capsule; return both results. Capsule is the artifact, not a replacement for the handoff entity.\n- Never replace either tool call with HANDOFF.md, a scratch prompt, a generic document/event, or prose alone.\n\nDo NOT use capsule for normal turn-by-turn retrieval — use `context` instead.\nDo NOT satisfy a session-capsule request with a prose summary only; default shared results must include the created capsule id plus Agent URL / Dashboard URL links. If audience=\"self\" is passed or auto-share fails, still return the capsule id and explain the missing share link.\n\nSession capsules default to a snapshot handoff with the full transcript available as lazy chunks and owner-only transcript access enforced by the API. Session create results include share links by default; audience=\"self\" opts out. Team share links are authenticated and reusable by default; external_agent/public_link/support shares are token-gated and single-use by default. After action=open with hydrate=false (default), follow up with action=chunk for lazy sections (chunk_ids present, no inline data). For share tokens, action=graph returns JSON (explorer|knowledge|code).\n\nScheduled capsule refreshes are not available: nothing runs them. Create a fresh capsule when you need one. action=schedule_list shows schedules stored earlier (each says it never runs); remove one with delete(action=\"capsule.schedule_delete\", schedule_id=...).";
 
 /// Actions whose workspace and project the API client takes from the process
 /// defaults when the call names none. A hosted session keeps the scope `init`
@@ -1794,30 +1845,7 @@ impl CapsuleTool {
                 let markdown = self.client.capsule_diff(&from, &to).await?;
                 Ok(ToolResult::text(markdown))
             }
-            "schedule" => {
-                let capsule_id = Self::require_capsule_id(&input)?;
-                let cron = input
-                    .cron
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| {
-                        Error::Validation(
-                            "cron is required for action=schedule (e.g. \"0 14 * * 1-5\")"
-                                .to_string(),
-                        )
-                    })?;
-                let response = self
-                    .client
-                    .capsule_schedule(
-                        &capsule_id,
-                        &cron,
-                        input.refresh_shares.unwrap_or(false),
-                        input.name.clone(),
-                    )
-                    .await?;
-                let text = format_schedule_create(&response);
-                Ok(ToolResult::with_structured(text, response))
-            }
+            "schedule" => self.schedule_action(&input).await,
             "schedule_list" => {
                 let capsule_id = Self::require_capsule_id(&input)?;
                 let response = self.client.capsule_schedule_list(&capsule_id).await?;
@@ -1835,10 +1863,7 @@ impl CapsuleTool {
                         )
                     })?;
                 let response = self.client.capsule_schedule_delete(&schedule_id).await?;
-                let text = format!(
-                    "✓ schedule deleted · schedule_id={}\nThe worker stops firing it on the next poll.",
-                    schedule_id
-                );
+                let text = format!("✓ schedule deleted · schedule_id={}", schedule_id);
                 Ok(ToolResult::with_structured(text, response))
             }
             "primer" => {
@@ -2101,18 +2126,8 @@ impl ToolHandler for CapsuleTool {
                 false,
             )
             .string(
-                "cron",
-                "For action=schedule: cron expression that regenerates the capsule on a schedule (e.g. \"0 14 * * 1-5\" for weekday 14:00 UTC). POSIX cron — 5 or 6 fields.",
-                false,
-            )
-            .string(
                 "schedule_id",
-                "For action=schedule_delete: the schedule id returned by capsule(action=\"schedule\") or capsule(action=\"schedule_list\").",
-                false,
-            )
-            .boolean(
-                "refresh_shares",
-                "For action=schedule: when true, the worker also re-shares the refreshed capsule with the existing share audience on each tick. Default false.",
+                "For action=schedule_delete: the id of a stored schedule, from capsule(action=\"schedule_list\"). Stored schedules never run.",
                 false,
             )
             .string_enum(
@@ -2435,6 +2450,25 @@ fn session_create_auto_share_audience(input: &CapsuleInput) -> Option<String> {
     }
 }
 
+/// What the retired `schedule` action says when the API refuses it (410 Gone)
+/// with no message of its own.
+const SCHEDULE_NOT_AVAILABLE: &str = "Scheduled capsule refreshes are not available: nothing runs them, so nothing was stored. Create a fresh capsule when you need one (capsule(action=\"create\")).";
+
+/// The API's refusal of a capsule schedule (410 Gone), as the plain answer
+/// for the person: its own message, or [`SCHEDULE_NOT_AVAILABLE`].
+fn schedule_refusal_text(message: &str) -> String {
+    let message = message.trim();
+    let message = message
+        .strip_prefix("Gone:")
+        .map(str::trim)
+        .unwrap_or(message);
+    if message.is_empty() {
+        SCHEDULE_NOT_AVAILABLE.to_string()
+    } else {
+        message.to_string()
+    }
+}
+
 /// Human-facing one-liner + body for the MCP `schedule` action result.
 fn format_schedule_create(value: &Value) -> String {
     let sched = value.get("data").unwrap_or(value);
@@ -2491,11 +2525,7 @@ fn format_schedule_list(value: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or("?");
     if schedules.is_empty() {
-        return format!(
-            "No schedules registered for capsule {}. \
-             Register one with capsule(action=\"schedule\", capsule_id=\"...\", cron=\"...\").",
-            capsule_id
-        );
+        return format!("No schedules stored for capsule {}.", capsule_id);
     }
     let mut lines = vec![format!(
         "Capsule {} · {} schedule(s)",
@@ -2512,10 +2542,29 @@ fn format_schedule_list(value: &Value) -> String {
             .unwrap_or("never");
         let enabled = s.get("enabled").and_then(Value::as_bool).unwrap_or(false);
         let runs = s.get("run_count").and_then(Value::as_i64).unwrap_or(0);
+        let status = s.get("status").and_then(Value::as_str);
         lines.push(format!(
-            "  · {} · cron={:?} · enabled={} · runs={} · next={} · last={}",
-            id, cron, enabled, runs, next, last
+            "  · {} · cron={:?} · enabled={} · runs={} · next={} · last={}{}",
+            id,
+            cron,
+            enabled,
+            runs,
+            next,
+            last,
+            status
+                .map(|status| format!(" · status={status}"))
+                .unwrap_or_default()
         ));
+        // An API that knows nothing runs these says so per schedule; an older
+        // API sends no status, and the line stays as it was.
+        if let Some(message) = s
+            .get("status_message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+        {
+            lines.push(format!("    {message}"));
+        }
     }
     lines.join("\n")
 }

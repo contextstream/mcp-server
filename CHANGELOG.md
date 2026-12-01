@@ -4,6 +4,9 @@
 
 - A ticket made with `entity(kind=ticket, action=create)` that is assigned to a team, or to a member other than the caller, is now saved as shared when no visibility is stated, so the people it is assigned to can see it. A stated `is_personal` always wins. With no assignee, or assigned to the caller, the mode's default applies as before.
 - The answer says why a ticket was shared, for example "Shared because it is assigned to ... and no visibility was stated".
+- Leaner always-loaded rules for Claude Code, Cursor and Windsurf (editors with hooks): the rules block keeps the six-step workflow and a short list of working rules, and the long sections move to `help(action="reference", topic=...)`. The Claude Code block drops from about 13.8k to 1.6k tokens. Editors without hooks keep their rules unchanged. Installed blocks show as stale and `update-rules` rewrites them as before.
+- `init`, `context` and `search` keep every parameter with shorter descriptions; their full manuals are `help(action="reference", topic="init" | "context" | "search")`.
+- The hook's "call context" tip before a tool call is shown at most once per editor session instead of on every prompt.
 
 ## 1.0.127
 

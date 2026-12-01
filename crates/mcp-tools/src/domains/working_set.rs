@@ -86,6 +86,16 @@ pub(crate) fn remember_related_projects(primary: Uuid, related: Vec<RelatedProje
     cache.insert((identity, primary), (Instant::now(), related));
 }
 
+/// Remember the working set an init or context answer carried for `primary`.
+/// An answer without one (its working-set read ran out of time, or a tight
+/// budget dropped it) says nothing about the related projects: what is known
+/// stays, and search asks the API when nothing is.
+pub(crate) fn remember_working_set(primary: Uuid, view: Option<&WorkingSetView>) {
+    if view.is_some() {
+        remember_related_projects(primary, related_from_view(view));
+    }
+}
+
 fn cached_related_projects(primary: Uuid) -> Option<Vec<RelatedProject>> {
     let identity = caller_identity()?;
     let cache = related_cache()
@@ -98,28 +108,24 @@ fn cached_related_projects(primary: Uuid) -> Option<Vec<RelatedProject>> {
 }
 
 /// Related projects of `primary` for the current caller: from the cache, else
-/// one bounded API read. Errors and timeouts yield none (search must not fail
-/// or slow down because of an advisory list).
+/// one bounded API read. `None` when that read failed or timed out: unknown,
+/// not "no related projects", and never remembered (search must not fail or
+/// slow down because of an advisory list, but it says what it left out).
 pub(crate) async fn related_projects_for(
     client: &ContextStreamClient,
     primary: Uuid,
-) -> Vec<RelatedProject> {
+) -> Option<Vec<RelatedProject>> {
     if let Some(related) = cached_related_projects(primary) {
-        return related;
+        return Some(related);
     }
     let fetched = tokio::time::timeout(RELATED_FETCH_TIMEOUT, client.project_working_set(primary))
         .await
         .ok()
         .and_then(Result::ok)
         .and_then(|value| serde_json::from_value::<WorkingSetView>(value).ok());
-    match fetched {
-        Some(view) => {
-            let related = related_from_view(Some(&view));
-            remember_related_projects(primary, related.clone());
-            related
-        }
-        None => Vec::new(),
-    }
+    let related = related_from_view(Some(&fetched?));
+    remember_related_projects(primary, related.clone());
+    Some(related)
 }
 
 pub(crate) const SCOPE_ALERTS_FIELD: &str = "scope_alerts";
@@ -570,6 +576,59 @@ mod tests {
         apply_scope_alerts(&mut text, &mut structured, None, Some(&ws));
         assert_eq!(text.matches("[WORKING_SET]").count(), 1);
         assert_eq!(structured[SCOPE_ALERTS_FIELD].as_array().unwrap().len(), 1);
+    }
+
+    /// A context answer can come back without its working set (the API's
+    /// working-set read ran out of time, or a tight budget dropped it). That
+    /// says nothing about the related projects, so search keeps searching
+    /// them; before, it was remembered as "none" and search left out the
+    /// related projects with no word for five minutes.
+    #[tokio::test]
+    async fn an_answer_without_a_working_set_keeps_the_related_projects() {
+        let known =
+            mcp_client::run_with_caller_cache_identity("working-set-kept".to_string(), || async {
+                remember_working_set(CURRENT, Some(&view(true, false)));
+                remember_working_set(CURRENT, None);
+                cached_related_projects(CURRENT)
+            })
+            .await;
+        assert_eq!(
+            known,
+            Some(vec![RelatedProject {
+                id: OTHER,
+                name: "acme-api".to_string(),
+            }])
+        );
+
+        let unknown = mcp_client::run_with_caller_cache_identity(
+            "working-set-never-seen".to_string(),
+            || async {
+                remember_working_set(CURRENT, None);
+                cached_related_projects(CURRENT)
+            },
+        )
+        .await;
+        assert_eq!(unknown, None, "search asks the API instead");
+    }
+
+    /// A working-set read that fails is unknown, not "no related projects",
+    /// and is not remembered: the next search asks again.
+    #[tokio::test]
+    async fn a_failed_working_set_read_is_unknown_and_not_remembered() {
+        let client = ContextStreamClient::new(mcp_types::config::Config {
+            api_url: "http://127.0.0.1:9".to_string(),
+            ..Default::default()
+        });
+        let (read, remembered) = mcp_client::run_with_caller_cache_identity(
+            "working-set-read-failed".to_string(),
+            || async {
+                let read = related_projects_for(&client, CURRENT).await;
+                (read, cached_related_projects(CURRENT))
+            },
+        )
+        .await;
+        assert_eq!(read, None);
+        assert_eq!(remembered, None);
     }
 
     #[test]

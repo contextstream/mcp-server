@@ -9349,35 +9349,46 @@ impl RelatedSearchPass {
         let base_params = base_params.clone();
         let query = query.to_string();
         Self::spawn(primary, async move {
-            let related = crate::domains::working_set::related_projects_for(&client, primary).await;
-            related
-                .into_iter()
-                .take(MAX_RELATED_SEARCH_PROJECTS)
-                .map(|project| {
-                    futures::FutureExt::boxed(search_one_related_project(
-                        client.clone(),
-                        requested_mode,
-                        base_params.clone(),
-                        query.clone(),
-                        project,
-                    ))
-                })
-                .collect()
+            let related =
+                crate::domains::working_set::related_projects_for(&client, primary).await?;
+            Some(
+                related
+                    .into_iter()
+                    .take(MAX_RELATED_SEARCH_PROJECTS)
+                    .map(|project| {
+                        futures::FutureExt::boxed(search_one_related_project(
+                            client.clone(),
+                            requested_mode,
+                            base_params.clone(),
+                            query.clone(),
+                            project,
+                        ))
+                    })
+                    .collect(),
+            )
         })
     }
 
-    /// Run the searches `searches` resolves to in a task of their own,
-    /// reporting each finished one with its place in the working set.
+    /// Run the searches `searches` resolves to (`None`: the working set
+    /// could not be read) in a task of their own, reporting each finished
+    /// one with its place in the working set. The task runs as the caller:
+    /// on the hosted gateway the caller's credentials and cache identity
+    /// live in task locals, which a bare `tokio::spawn` drops. The call's
+    /// stage list (`mcp_client::stage_timings`) is not carried: the related
+    /// searches' own API attempts are not timed as the primary's are, and
+    /// `finish_within` records how each related search ended instead.
     fn spawn<S>(primary: Uuid, searches: S) -> Self
     where
         S: std::future::Future<
-                Output = Vec<futures::future::BoxFuture<'static, RelatedSearchOutcome>>,
+                Output = Option<Vec<futures::future::BoxFuture<'static, RelatedSearchOutcome>>>,
             > + Send
             + 'static,
     {
         let (sender, reports) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(async move {
-            let searches = searches.await;
+        let task = mcp_client::spawn_with_task_context(async move {
+            let Some(searches) = searches.await else {
+                return;
+            };
             if sender.send(RelatedReport::Started(searches.len())).is_err() {
                 return;
             }
@@ -9409,15 +9420,19 @@ impl RelatedSearchPass {
     }
 
     /// The related projects with hits that finished by now plus `grace`, in
-    /// working-set order. The rest are cancelled. How every search ended is
-    /// recorded as stages of the call: `related_started`, and for
-    /// `related_finished` (answered), `related_failed` and `related_cut_off`
-    /// (still running at the deadline, or past RELATED_SEARCH_TIMEOUT) a count
-    /// and the longest any of them ran (`<kind>_ms_max`).
-    async fn finish_within(mut self, grace: Duration) -> Vec<RelatedProjectHits> {
+    /// working-set order, and what was left out. The rest are cancelled. How
+    /// every search ended is recorded as stages of the call:
+    /// `related_started`, and for `related_finished` (answered),
+    /// `related_failed` and `related_cut_off` (still running at the deadline,
+    /// or past RELATED_SEARCH_TIMEOUT) a count and the longest any of them
+    /// ran (`<kind>_ms_max`).
+    async fn finish_within(mut self, grace: Duration) -> RelatedPassOutcome {
         let deadline = tokio::time::Instant::now() + grace;
         let mut tally = RelatedTally::default();
         let mut found = Vec::new();
+        // The task closes the channel once every search has reported, or at
+        // once when the working set could not be read.
+        let mut closed = false;
         // Take what already finished without waiting, then wait for the rest
         // until the deadline or until every search has reported.
         loop {
@@ -9426,10 +9441,17 @@ impl RelatedSearchPass {
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
                     match tokio::time::timeout_at(deadline, self.reports.recv()).await {
                         Ok(Some(report)) => report,
-                        Ok(None) | Err(_) => break,
+                        Ok(None) => {
+                            closed = true;
+                            break;
+                        }
+                        Err(_) => break,
                     }
                 }
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    closed = true;
+                    break;
+                }
             };
             match report {
                 RelatedReport::Started(count) => tally.started = Some(count),
@@ -9452,12 +9474,114 @@ impl RelatedSearchPass {
         // Searches started but not ended by the deadline are cut off here,
         // having run as long as the pass has.
         let ended = tally.finished.count + tally.failed.count + tally.cut_off.count;
+        // What the answer says it left out: a search past its own
+        // RELATED_SEARCH_TIMEOUT failed to answer, as any other failure did.
+        let skipped = related_skip(
+            closed,
+            tally.started,
+            ended,
+            tally.failed.count + tally.cut_off.count,
+            grace,
+        );
         for _ in ended..tally.started.unwrap_or(ended) {
             tally.cut_off.add(self.started.elapsed());
         }
         tally.record();
         found.sort_by_key(|(order, _)| *order);
-        found.into_iter().map(|(_, hits)| hits).collect()
+        RelatedPassOutcome {
+            sections: found.into_iter().map(|(_, hits)| hits).collect(),
+            skipped,
+        }
+    }
+}
+
+/// Why related projects are missing from a search answer: how many of how
+/// many (when known), and why. Shown in one line and in the structured
+/// `related_projects_skipped` field.
+#[derive(Debug, PartialEq, Eq)]
+struct RelatedSkip {
+    reason: &'static str,
+    projects: Option<usize>,
+    of: Option<usize>,
+    line: String,
+}
+
+/// The related sections of one answer, and what was left out.
+struct RelatedPassOutcome {
+    sections: Vec<RelatedProjectHits>,
+    skipped: Option<RelatedSkip>,
+}
+
+/// What a related pass left out, if anything: the working set unread
+/// (`closed` before any plan) or slow, or related projects that did not
+/// answer in time or failed.
+fn related_skip(
+    closed: bool,
+    planned: Option<usize>,
+    ended: usize,
+    failed: usize,
+    grace: Duration,
+) -> Option<RelatedSkip> {
+    let ms = grace.as_millis();
+    let Some(planned) = planned else {
+        let (reason, why) = if closed {
+            ("working_set_unavailable", "could not be read")
+        } else {
+            ("working_set_not_in_time", "did not load in time")
+        };
+        return Some(RelatedSkip {
+            reason,
+            projects: None,
+            of: None,
+            line: format!(
+                "[RELATED_PROJECTS] Related projects were not searched: this session's working set {why}."
+            ),
+        });
+    };
+    let late = planned.saturating_sub(ended);
+    let (reason, why) = match (late, failed) {
+        (0, 0) => return None,
+        (_, 0) => (
+            "not_in_time",
+            format!("no answer within {ms} ms of the primary results"),
+        ),
+        (0, failed) => ("failed", format!("{failed} failed")),
+        (late, failed) => (
+            "not_in_time_or_failed",
+            format!("{late} gave no answer within {ms} ms of the primary results, {failed} failed"),
+        ),
+    };
+    let left_out = late + failed;
+    Some(RelatedSkip {
+        reason,
+        projects: Some(left_out),
+        of: Some(planned),
+        line: format!(
+            "[RELATED_PROJECTS] {left_out} of {planned} related projects left out: {why}."
+        ),
+    })
+}
+
+/// Say in one line, and in `related_projects_skipped`, what a related pass
+/// left out.
+fn append_related_skip(text: &mut String, structured: &mut Value, skipped: Option<&RelatedSkip>) {
+    let Some(skipped) = skipped else {
+        return;
+    };
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&skipped.line);
+    text.push('\n');
+    if let Some(object) = structured.as_object_mut() {
+        object.insert(
+            "related_projects_skipped".to_string(),
+            serde_json::json!({
+                "reason": skipped.reason,
+                "projects": skipped.projects,
+                "of": skipped.of,
+            }),
+        );
     }
 }
 
@@ -14808,9 +14932,13 @@ impl SearchTool {
                     primary_id,
                 ),
             };
-            let sections = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
-            record_stage("related_with_hits", Value::from(sections.len() as u64));
-            append_related_project_results(&mut text, &mut structured, &sections);
+            let outcome = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
+            record_stage(
+                "related_with_hits",
+                Value::from(outcome.sections.len() as u64),
+            );
+            append_related_project_results(&mut text, &mut structured, &outcome.sections);
+            append_related_skip(&mut text, &mut structured, outcome.skipped.as_ref());
         }
         drop(related_pass);
 

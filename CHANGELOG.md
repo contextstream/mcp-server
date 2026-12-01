@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.128
+
+- A ticket made with `entity(kind=ticket, action=create)` that is assigned to a team, or to a member other than the caller, is now saved as shared when no visibility is stated, so the people it is assigned to can see it. A stated `is_personal` always wins. With no assignee, or assigned to the caller, the mode's default applies as before.
+- The answer says why a ticket was shared, for example "Shared because it is assigned to ... and no visibility was stated".
+
 ## 1.0.127
 
 - A file the server refuses is no longer recorded as uploaded. It stays out of the index's file record, is not resent while it is unchanged, and is sent again once it changes.

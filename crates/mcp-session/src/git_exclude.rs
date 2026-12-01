@@ -247,6 +247,8 @@ struct GitProbe {
 fn probe_with_git(repository_root: &Path, relative: &str) -> GitProbe {
     let run = |args: &[&str]| {
         Command::new("git")
+            // Reading a checkout never takes its index lock (ticket 1c22b5c1).
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .arg("-C")
             .arg(repository_root)
             .args(args)

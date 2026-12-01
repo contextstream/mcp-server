@@ -3869,6 +3869,8 @@ async fn run_git_log(
     }
 
     let output = Command::new("git")
+        // Reading a checkout never takes its index lock (ticket 1c22b5c1).
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .args(&args)
         .current_dir(repo_path)
         .stdout(Stdio::piped())
@@ -3923,6 +3925,8 @@ async fn run_git_log(
 /// Run `git diff --stat` for uncommitted changes.
 async fn run_git_diff_stat(repo_path: &str) -> std::result::Result<GitDiffStat, String> {
     let output = Command::new("git")
+        // Reading a checkout never takes its index lock (ticket 1c22b5c1).
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .args(["diff", "--stat", "HEAD"])
         .current_dir(repo_path)
         .stdout(Stdio::piped())

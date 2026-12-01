@@ -794,6 +794,8 @@ async fn discover_checkout_context(
 
 async fn git_toplevel(dir: &Path) -> Option<PathBuf> {
     let out = tokio::process::Command::new("git")
+        // Reading a checkout never takes its index lock (ticket 1c22b5c1).
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "--show-toplevel"])
@@ -815,6 +817,8 @@ async fn git_changed_paths(repo_root: &Path) -> Vec<String> {
     let mut paths: Vec<String> = Vec::new();
 
     if let Ok(status_out) = tokio::process::Command::new("git")
+        // Reading a checkout never takes its index lock (ticket 1c22b5c1).
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(repo_root)
         .args([
@@ -840,6 +844,8 @@ async fn git_changed_paths(repo_root: &Path) -> Vec<String> {
     }
 
     if let Ok(diff_out) = tokio::process::Command::new("git")
+        // Reading a checkout never takes its index lock (ticket 1c22b5c1).
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(repo_root)
         .args(["diff", "--name-only", "HEAD"])

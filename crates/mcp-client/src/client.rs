@@ -11675,6 +11675,8 @@ impl ContextStreamClient {
         use std::process::Stdio;
 
         let mut child = Command::new("git")
+            // Reading a checkout never takes its index lock (ticket 1c22b5c1).
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .args(args)
             .current_dir(root)
             .stdin(Stdio::null())
@@ -26856,6 +26858,11 @@ mod tests {
 
     mod automatic_ingest {
         include!("automatic_ingest_tests.rs");
+    }
+
+    #[cfg(unix)]
+    mod git_index_lock {
+        include!("git_index_lock_tests.rs");
     }
 
     #[tokio::test]

@@ -7730,6 +7730,8 @@ async fn proactive_recent_changes(folder_path: &str) -> Option<String> {
     };
 
     let output = Command::new("git")
+        // Reading a checkout never takes its index lock (ticket 1c22b5c1).
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .args(["log", "--oneline", "--format=%h %s (%ar)", "-n5"])
         .current_dir(git_root)
         .stdout(Stdio::piped())

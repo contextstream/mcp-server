@@ -85,6 +85,8 @@ pub fn resolve_hooks_dir(repo_root: &Path) -> Option<PathBuf> {
 
 fn git_config_value(repo_root: &Path, key: &str) -> Option<String> {
     let output = Command::new("git")
+        // Reading a checkout never takes its index lock (ticket 1c22b5c1).
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(repo_root)
         .args(["config", "--get", key])

@@ -761,6 +761,8 @@ impl RepoFacts {
             return self.last_tag.clone();
         }
         let output = std::process::Command::new("git")
+            // Reading a checkout never takes its index lock (ticket 1c22b5c1).
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .arg("-C")
             .arg(self.folder.as_ref()?)
             .args(["describe", "--tags", "--abbrev=0"])

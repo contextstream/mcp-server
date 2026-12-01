@@ -5853,6 +5853,8 @@ pub(super) fn protect_non_git_secret_project_config(
     remote_auth_api_key: Option<&str>,
 ) -> Result<Option<String>> {
     let inside_git_worktree = std::process::Command::new("git")
+        // Reading a checkout never takes its index lock (ticket 1c22b5c1).
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(project_path)
         .args(["rev-parse", "--is-inside-work-tree"])

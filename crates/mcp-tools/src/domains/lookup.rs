@@ -1000,6 +1000,7 @@ pub(crate) fn candidates_result(
         json!({
             "resolved": false,
             "lookup": reference,
+            "argument": context.argument,
             "reason": reason.as_str(),
             "message": message,
             "retry": context.retry,

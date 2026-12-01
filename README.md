@@ -8,10 +8,11 @@
 
 <p align="center"><strong>The context platform for AI agents.</strong></p>
 
-## Your agent knows code. Give it the decisions behind yours.
+## Your agent knows code. Give it the decisions, graph, and warm builds behind yours.
 
-Connect your code, docs, and conversations so your agents can find the right
-files, recall saved decisions, and build on past work across sessions and tools.
+Connect your code, docs, and conversations so your agents get sub-100ms semantic
+code search, live dependency graphs, saved team decisions, and warm isolated
+remote builds via [MachineStream](https://machinestream.io) — all in one free account.
 
 <a href="https://contextstream.io/benchmarks">
   <picture>
@@ -26,7 +27,7 @@ The numbers, their sources, and what they do not claim are under [Benchmarks](#b
 
 ## Start free with MCP
 
-**10,000 monthly credits. No credit card required.**
+**10,000 monthly credits (~83 MachineStream remote build minutes). No credit card required.**
 
 Works with Claude Code, Cursor, Codex, GitHub Copilot, Gemini CLI, Qwen Code,
 Kimi Code, Muse Code, ZCode, Zed, and [more MCP clients](docs/clients.md), on
@@ -105,13 +106,22 @@ Use `capsule(action="create", review=...)` in a local MCP session to make a
 Review Capsule from Git changes with secret redaction. Capsules and handoffs
 can show the verification state of the indexed tree.
 
-## Check your changes
+## Check your changes with MachineStream
 
-Turn on remote checks with `contextstream-mcp remote-checks on` or
+ContextStream accounts include [MachineStream](https://machinestream.io) — warm,
+isolated remote build VMs across 15 languages (1,159 checksum-verified toolchain
+versions, zero Dockerfiles). Starter includes 10,000 monthly credits (~83 build
+minutes); paid plans bill **2 credits/sec** (metered in 0.5-second increments,
+rounded up per check), while idle VMs, dependency installs, exact cached repeats,
+and local fallbacks cost **$0**.
+
+Turn on remote checks with `contextstream-mcp remote-checks on` (add `--more-engines`
+for Java/Kotlin, .NET, Ruby, PHP, C/C++, Bun, Deno, Dart, Elixir, Zig, and Swift) or
 `session(action="remote_checks", enabled=true)`. In a local MCP session,
-`check` runs supported tests, lints, type checks and builds on a worker using
+`check` runs supported tests, lints, type checks and builds on your dedicated VM using
 a snapshot of your checkout. From a shell, use `contextstream-mcp run -- <command>`.
-If the worker declines the check, `run` runs the command on your machine.
+If the worker declines the check, `run` runs the command on your machine for free.
+[MachineStream pricing](https://machinestream.io/pricing) ·
 [Supported toolchains](https://machinestream.io/docs/support).
 
 - **Run the checks your edit needs.** Use `verify` (also callable as
@@ -343,6 +353,8 @@ Use the pinned Rust toolchain. For contribution checks and commit sign-off, read
 **Let humans be human.**
 
 [Docs](https://contextstream.io/docs/mcp) ·
+[MachineStream](https://machinestream.io) ·
+[Coflow](https://coflow.stream) ·
 [Pricing](https://contextstream.io/pricing) ·
 [Integrations](https://contextstream.io/docs/integrations) ·
 [Benchmarks](https://contextstream.io/benchmarks)

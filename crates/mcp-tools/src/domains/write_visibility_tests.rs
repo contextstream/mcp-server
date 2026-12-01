@@ -5,7 +5,7 @@
 
 use crate::domains::graph::GraphTool;
 use crate::domains::memory::{CreateMemoryNodeTool, MemoryTool};
-use crate::domains::session::SessionTool;
+use crate::domains::session::{SessionCaptureTool, SessionTool};
 use crate::registry::ToolHandler;
 use crate::testing::TestFixtures;
 use mcp_client::ContextStreamClient;
@@ -496,5 +496,85 @@ async fn session_capture_in_personal_mode_is_personal_when_the_caller_says_nothi
     ] {
         let body = session_write(call, route).await;
         assert_eq!(body["is_personal"], json!(true), "{route}: {body}");
+    }
+}
+
+fn lesson(run: &str) -> Value {
+    // Each call is a new lesson: the tool drops a repeat within two minutes.
+    json!({"action": "capture_lesson",
+           "title": format!("Quote paths with spaces (visibility {run})"),
+           "trigger": "A path with a space broke the command", "impact": "The build failed",
+           "prevention": "Quote every path", "workspace_id": WORKSPACE, "project_id": PROJECT})
+}
+
+fn retro_capture() -> Value {
+    json!({"action": "retro_capture", "event_type": "note", "title": "Ledger note",
+           "content": "The ledger moved to Postgres.", "workspace_id": WORKSPACE,
+           "project_id": PROJECT})
+}
+
+fn standalone_capture() -> Value {
+    json!({"event_type": "note", "title": "Note", "content": "Body",
+           "workspace_id": WORKSPACE, "project_id": PROJECT})
+}
+
+/// Runs one session call against a mock API that answers as `api` says.
+async fn session_write_with(call: Value, route: &str, api: Api) -> Value {
+    let (client, session, listener) = personal_mode_session().await;
+    let tool = SessionTool::new(client, session, mcp_types::atlas_layer::noop_layer());
+    let server = serve(listener, api);
+    tool.execute(call).await.expect("the call succeeds");
+    one_write(&server.await.expect("server"), route)
+}
+
+/// Runs one call of the session_capture tool against the mock API in a
+/// personal-mode session; returns the body of the one write to `route`.
+async fn standalone_write(call: Value, route: &str) -> Value {
+    let (client, session, listener) = personal_mode_session().await;
+    let tool = SessionCaptureTool::new(client, session);
+    let server = serve(listener, Api::default());
+    tool.execute(call).await.expect("the call succeeds");
+    one_write(&server.await.expect("server"), route)
+}
+
+#[tokio::test]
+async fn capture_lesson_in_personal_mode_is_personal_unless_the_caller_says_otherwise() {
+    let body = session_write(lesson("typed default"), "/api/v1/lessons").await;
+    assert_eq!(body["is_personal"], json!(true), "{body}");
+    for is_personal in [true, false] {
+        let call = with_is_personal(lesson(&format!("typed {is_personal}")), Some(is_personal));
+        let body = session_write(call, "/api/v1/lessons").await;
+        assert_eq!(body["is_personal"], json!(is_personal), "{body}");
+    }
+    // An API without /lessons stores the lesson as an event: the same
+    // visibility goes there.
+    let missing = Api {
+        missing: Some("/api/v1/lessons"),
+        ..Api::default()
+    };
+    let body = session_write_with(lesson("event default"), "/api/v1/memory/events", missing).await;
+    assert_eq!(body["is_personal"], json!(true), "{body}");
+}
+
+#[tokio::test]
+async fn retro_capture_in_personal_mode_is_personal_unless_the_caller_says_otherwise() {
+    let body = session_write(retro_capture(), "/api/v1/memory/events").await;
+    assert_eq!(body["is_personal"], json!(true), "{body}");
+    for is_personal in [true, false] {
+        let call = with_is_personal(retro_capture(), Some(is_personal));
+        let body = session_write(call, "/api/v1/memory/events").await;
+        assert_eq!(body["is_personal"], json!(is_personal), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn session_capture_tool_in_personal_mode_is_personal_unless_the_caller_says_otherwise() {
+    let route = "/api/v1/memory/events";
+    let body = standalone_write(standalone_capture(), route).await;
+    assert_eq!(body["is_personal"], json!(true), "{body}");
+    for is_personal in [true, false] {
+        let call = with_is_personal(standalone_capture(), Some(is_personal));
+        let body = standalone_write(call, route).await;
+        assert_eq!(body["is_personal"], json!(is_personal), "{body}");
     }
 }

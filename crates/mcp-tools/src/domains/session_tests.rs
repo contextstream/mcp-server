@@ -9593,7 +9593,7 @@ mod is_personal_passthrough_tests {
     }
 
     #[tokio::test]
-    async fn capture_lesson_sends_is_personal_only_when_given() {
+    async fn capture_lesson_sends_the_stated_is_personal_and_personal_modes_default() {
         // Each call is a new lesson: the tool drops a repeat within two minutes.
         let call = |is_personal: Option<bool>, run: &str| {
             let mut call = json!({"action": "capture_lesson",
@@ -9608,8 +9608,9 @@ mod is_personal_passthrough_tests {
         };
         let shared = posted_body(call(Some(false), "typed shared"), "/api/v1/lessons").await;
         assert_eq!(shared["is_personal"], json!(false), "{shared}");
+        // Nothing stated in personal mode (this session's): personal.
         let omitted = posted_body(call(None, "typed default"), "/api/v1/lessons").await;
-        assert!(omitted.get("is_personal").is_none(), "{omitted}");
+        assert_eq!(omitted["is_personal"], json!(true), "{omitted}");
 
         // An API without /lessons stores the lesson as an event; the flag goes along.
         let lessons = Some("/api/v1/lessons");
@@ -9627,7 +9628,7 @@ mod is_personal_passthrough_tests {
             lessons,
         )
         .await;
-        assert!(omitted.get("is_personal").is_none(), "{omitted}");
+        assert_eq!(omitted["is_personal"], json!(true), "{omitted}");
     }
 
     #[tokio::test]

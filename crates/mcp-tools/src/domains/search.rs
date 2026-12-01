@@ -9128,10 +9128,16 @@ fn local_keyword_enrich_fallback(
 }
 
 /// Most related projects searched per call, results kept per project, and
-/// the bound on each related search (the primary result never waits longer).
+/// the bound on each related search.
 const MAX_RELATED_SEARCH_PROJECTS: usize = 3;
 const RELATED_RESULTS_PER_PROJECT: usize = 5;
 const RELATED_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2_500);
+/// How long a search answer waits, once its primary result is ready, for
+/// related-project searches still running. They start beside the primary
+/// search, so most have finished by then. Before, the pass started after the
+/// primary result and the answer waited up to RELATED_SEARCH_TIMEOUT for the
+/// slowest related project, so one slow related project held the whole answer.
+const RELATED_GRACE_AFTER_PRIMARY: std::time::Duration = std::time::Duration::from_millis(250);
 
 struct RelatedProjectHits {
     project: crate::domains::working_set::RelatedProject,
@@ -9139,63 +9145,155 @@ struct RelatedProjectHits {
     hits: Vec<mcp_types::api::SearchResult>,
 }
 
-/// One labelled search per related project of the session's working set, in
-/// parallel. Failures, timeouts, invalid scopes and empty results are dropped.
-async fn search_related_projects(
-    client: &ContextStreamClient,
+/// One labelled search of one related project. Failures, timeouts, invalid
+/// scopes and empty results are `None`.
+async fn search_one_related_project(
+    client: ContextStreamClient,
     requested_mode: SearchMode,
-    base_params: &SearchParams,
-    query: &str,
-    related: &[crate::domains::working_set::RelatedProject],
-) -> Vec<RelatedProjectHits> {
-    let searches = related
-        .iter()
-        .take(MAX_RELATED_SEARCH_PROJECTS)
-        .map(|project| {
-            let mut params = base_params.clone();
-            params.project_id = Some(project.id);
-            params.limit = Some(RELATED_RESULTS_PER_PROJECT as i64);
-            params.offset = None;
-            params.cursor = None;
-            // The checkout overlay and editor hints belong to the primary
-            // project's checkout.
-            params.installation_id = None;
-            params.checkout_locator = None;
-            params.hot_paths_hint = None;
-            async move {
-                let outcome = tokio::time::timeout(
-                    RELATED_SEARCH_TIMEOUT,
-                    run_search_for_mode(client, requested_mode, params, query, false),
-                )
-                .await;
-                match outcome {
-                    Ok(Ok((response, _, _)))
-                        if response.scope_is_valid() && !response.results.is_empty() =>
-                    {
-                        let total = response
-                            .total
-                            .map(|total| total as usize)
-                            .unwrap_or(response.results.len())
-                            .max(response.results.len());
-                        Some(RelatedProjectHits {
-                            project: project.clone(),
-                            total,
-                            hits: response
-                                .results
-                                .into_iter()
-                                .take(RELATED_RESULTS_PER_PROJECT)
-                                .collect(),
-                        })
+    base_params: SearchParams,
+    query: String,
+    project: crate::domains::working_set::RelatedProject,
+) -> Option<RelatedProjectHits> {
+    let mut params = base_params;
+    params.project_id = Some(project.id);
+    params.limit = Some(RELATED_RESULTS_PER_PROJECT as i64);
+    params.offset = None;
+    params.cursor = None;
+    // The checkout overlay and editor hints belong to the primary
+    // project's checkout.
+    params.installation_id = None;
+    params.checkout_locator = None;
+    params.hot_paths_hint = None;
+    let outcome = tokio::time::timeout(
+        RELATED_SEARCH_TIMEOUT,
+        run_search_for_mode(&client, requested_mode, params, &query, false),
+    )
+    .await;
+    match outcome {
+        Ok(Ok((response, _, _))) if response.scope_is_valid() && !response.results.is_empty() => {
+            let total = response
+                .total
+                .map(|total| total as usize)
+                .unwrap_or(response.results.len())
+                .max(response.results.len());
+            Some(RelatedProjectHits {
+                project,
+                total,
+                hits: response
+                    .results
+                    .into_iter()
+                    .take(RELATED_RESULTS_PER_PROJECT)
+                    .collect(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Aborts its task when dropped, so a search call that returns early (an
+/// error, a refused key) does not leave related searches running.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The related-project searches of one search call, running in the
+/// background beside the primary search. `finish_within` takes what has
+/// finished by a deadline; whatever is still running then is cancelled.
+struct RelatedSearchPass {
+    primary: Uuid,
+    found: tokio::sync::mpsc::UnboundedReceiver<(usize, RelatedProjectHits)>,
+    _task: AbortOnDrop,
+}
+
+impl RelatedSearchPass {
+    /// One search per related project of `primary`'s working set (at most
+    /// MAX_RELATED_SEARCH_PROJECTS), all in parallel, started now.
+    fn start(
+        client: &ContextStreamClient,
+        requested_mode: SearchMode,
+        base_params: &SearchParams,
+        query: &str,
+        primary: Uuid,
+    ) -> Self {
+        let client = client.clone();
+        let base_params = base_params.clone();
+        let query = query.to_string();
+        Self::spawn(primary, async move {
+            let related = crate::domains::working_set::related_projects_for(&client, primary).await;
+            related
+                .into_iter()
+                .take(MAX_RELATED_SEARCH_PROJECTS)
+                .map(|project| {
+                    futures::FutureExt::boxed(search_one_related_project(
+                        client.clone(),
+                        requested_mode,
+                        base_params.clone(),
+                        query.clone(),
+                        project,
+                    ))
+                })
+                .collect()
+        })
+    }
+
+    /// Run the searches `searches` resolves to in a task of their own,
+    /// reporting each finished one with its place in the working set.
+    fn spawn<S>(primary: Uuid, searches: S) -> Self
+    where
+        S: std::future::Future<
+                Output = Vec<futures::future::BoxFuture<'static, Option<RelatedProjectHits>>>,
+            > + Send
+            + 'static,
+    {
+        let (sender, found) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let mut pending: futures::stream::FuturesUnordered<_> = searches
+                .await
+                .into_iter()
+                .enumerate()
+                .map(|(order, search)| async move { (order, search.await) })
+                .collect();
+            while let Some((order, hits)) = futures::StreamExt::next(&mut pending).await {
+                if let Some(hits) = hits {
+                    if sender.send((order, hits)).is_err() {
+                        return;
                     }
-                    _ => None,
                 }
             }
         });
-    futures::future::join_all(searches)
-        .await
-        .into_iter()
-        .flatten()
-        .collect()
+        Self {
+            primary,
+            found,
+            _task: AbortOnDrop(task),
+        }
+    }
+
+    /// The related projects with hits that finished by now plus `grace`, in
+    /// working-set order. The rest are cancelled.
+    async fn finish_within(mut self, grace: Duration) -> Vec<RelatedProjectHits> {
+        let deadline = tokio::time::Instant::now() + grace;
+        let mut found = Vec::new();
+        // Take what already finished without waiting, then wait for the rest
+        // until the deadline or until every search has reported.
+        loop {
+            match self.found.try_recv() {
+                Ok(hit) => found.push(hit),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    match tokio::time::timeout_at(deadline, self.found.recv()).await {
+                        Ok(Some(hit)) => found.push(hit),
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        found.sort_by_key(|(order, _)| *order);
+        found.into_iter().map(|(_, hits)| hits).collect()
+    }
 }
 
 fn related_hit_snippet(hit: &mcp_types::api::SearchResult) -> String {
@@ -12342,6 +12440,28 @@ impl SearchTool {
             && mode_auto_selected
             && !is_identifier_query(&input.query)
             && !looks_like_symbol_anchor_query(&input.query);
+        // Cross-project working set: the related projects of the project this
+        // search will most likely resolve to are searched beside the primary
+        // search, not after it, so the answer waits for them at most
+        // RELATED_GRACE_AFTER_PRIMARY once its own result is ready.
+        let related_pass_allowed = input.cursor.is_none()
+            && input.offset.unwrap_or(0) == 0
+            && !matches!(
+                requested_mode,
+                SearchMode::Team | SearchMode::Refactor | SearchMode::Crawl
+            );
+        let mut related_pass = related_pass_allowed
+            .then(|| candidate_project_ids.iter().flatten().next().copied())
+            .flatten()
+            .map(|primary| {
+                RelatedSearchPass::start(
+                    &self.client,
+                    requested_mode,
+                    &base_params,
+                    &input.query,
+                    primary,
+                )
+            });
         let mut fallback_stages: Vec<String> = Vec::new();
         push_fallback_stage(
             &mut fallback_stages,
@@ -14477,30 +14597,26 @@ impl SearchTool {
         }
 
         // Cross-project working set: the primary project's related projects
-        // get a labelled pass of their own after the primary result, so a
+        // get a labelled section of their own after the primary result, so a
         // session in one project also finds the code it calls in another.
-        if let Some(primary_id) = resolved_project_id.filter(|_| {
-            input.cursor.is_none()
-                && input.offset.unwrap_or(0) == 0
-                && !matches!(
-                    requested_mode,
-                    SearchMode::Team | SearchMode::Refactor | SearchMode::Crawl
-                )
-        }) {
-            let related =
-                crate::domains::working_set::related_projects_for(&self.client, primary_id).await;
-            if !related.is_empty() {
-                let sections = search_related_projects(
+        // Their searches started beside the primary one; a search that
+        // resolved to another project than expected starts them now. Either
+        // way the answer waits at most RELATED_GRACE_AFTER_PRIMARY for them.
+        if let Some(primary_id) = resolved_project_id.filter(|_| related_pass_allowed) {
+            let pass = match related_pass.take() {
+                Some(pass) if pass.primary == primary_id => pass,
+                _ => RelatedSearchPass::start(
                     &self.client,
                     requested_mode,
                     &base_params,
                     &input.query,
-                    &related,
-                )
-                .await;
-                append_related_project_results(&mut text, &mut structured, &sections);
-            }
+                    primary_id,
+                ),
+            };
+            let sections = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
+            append_related_project_results(&mut text, &mut structured, &sections);
         }
+        drop(related_pass);
 
         // Shared knowledge: the code the API found in the workspaces linked to this one,
         // after this workspace's own results.

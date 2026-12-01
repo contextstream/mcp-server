@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.124
+
+- A lookup that names nothing now says which argument named nothing, that the same call will get the same answer, and the next step (the whole id and the listing that shows it, or the call that opens the record the value may be). Agents stop retrying a lookup that cannot succeed.
+- One rule for the start of an id (8 or more hex characters) across entity, progress, coordination, memory, session plans and lessons, and decisions: a read or a non-retiring update resolves it when exactly one record from your own listing starts with it; several are answered with candidates (reason `id_prefix`); a delete, supersede, complete or retiring status change still needs the whole id.
+- `entity` resolves id prefixes, and its refusal names `id`.
+- The session-end hook reads Claude Code session files as Claude Code writes them, so the session-end record is stored again, and it stores names and counts only.
+- The pre-compact hook shares that parser and sends names and counts only: no tool inputs, tool-result previews or file paths.
+
 ## 1.0.123
 
 - Resume now sees a session that edited files. The Claude Code `Stop` hook names the turn's file edits (`Edit`, `MultiEdit`, `Write`, `NotebookEdit`) on the reply it records, so `session(action="resume")` returns that session instead of skipping it as a short one. Only tool names are sent: never inputs, paths or results. A turn that only answered a question is recorded as before.

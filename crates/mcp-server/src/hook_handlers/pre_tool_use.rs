@@ -2721,6 +2721,10 @@ pub async fn handle() -> Result<()> {
                 // clear the gate so the reminder shows at most once per prompt
                 // rather than on every subsequent tool call this turn.
                 prompt_state::clear_context_required(&cwd);
+                // The tip text is the same every time; showing it once per
+                // editor session is enough, and repeating it on later turns
+                // only adds tokens to the conversation.
+                let show_tip = prompt_state::claim_session_context_tip(&cwd, &input);
                 let required = format!(
                     "{}(user_message=\"...\", session_id=\"session-...\")",
                     context_tool_name(&editor)
@@ -2738,11 +2742,16 @@ pub async fn handle() -> Result<()> {
                     severity: 2,
                     metadata: Some(serde_json::json!({
                         "tool": tool,
-                        "reason": "context_not_called_first_soft_nudge"
+                        "reason": "context_not_called_first_soft_nudge",
+                        "tip_shown": show_tip
                     })),
                     ..Default::default()
                 });
-                emit(HookDecision::AllowWithContext(msg))?;
+                if show_tip {
+                    emit(HookDecision::AllowWithContext(msg))?;
+                } else {
+                    emit(HookDecision::Allow)?;
+                }
                 return Ok(());
             }
         }

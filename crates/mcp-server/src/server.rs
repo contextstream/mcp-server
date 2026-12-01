@@ -3617,10 +3617,11 @@ mod tests {
             "83e5b4babd8e9520727cb590efc6c64ec7d9a6b4ea16d32300041ee8e159acfb",
         ),
         (
-            // Advanced when the `feeds` bundle joined the `bundle` enum
-            // (additive; every earlier value is still accepted).
+            // Advanced when the `feeds` bundle joined the `bundle` enum, and
+            // again when `reference` joined `action` with its `topic`
+            // parameter (additive; every earlier value is still accepted).
             "help",
-            "4c9ff7808fc2668403516509f1c0760fd59e2b115b358f08288ba02e1591defb",
+            "fcdb98d27bdbe43e4fba432a0c3665fea21f96d0abacef750288ee60b2f7b400",
         ),
         (
             "init",
@@ -4699,7 +4700,8 @@ mod tests {
             ("memory", "action"),
             ("project", "action"),
             ("qa", "action"),
-            ("search", "mode"),
+            // search keeps a short mode guide; its manual moved to
+            // help(action="reference", topic="search") (ticket 17b764ff).
             ("session", "action"),
         ] {
             let tool = tool_by_name(&tools, name);

@@ -3882,7 +3882,7 @@ impl ToolHandler for InitTool {
         METADATA.get_or_init(|| ToolMetadata {
             name: "init".to_string(),
             title: "Initialize Session".to_string(),
-            description: "Initialize a ContextStream session. Call this FIRST in every conversation to load workspace context, lessons, and rules.".to_string(),
+            description: INIT_TOOL_DESCRIPTION.to_string(),
             category: ToolCategory::Session,
             // `init` may create project/workspace bindings and trigger indexing.
             // Repeated calls converge on the same session scope, but this is not
@@ -3898,88 +3898,127 @@ impl ToolHandler for InitTool {
             .description("Initialize a ContextStream session")
             .uuid(
                 "workspace_id",
-                "Workspace ID (UUID). Auto-detected from folder if omitted. The response echoes the resolved workspace_id for later tool calls.",
+                "Workspace UUID; auto-detected if omitted.",
                 false,
             )
             .uuid(
                 "project_id",
-                "Project ID (UUID). Auto-detected from folder if omitted. Reuse the resolved project_id from init/context for project-scoped memory/session/skill writes and lookups.",
+                "Project UUID; auto-detected if omitted.",
                 false,
             )
-            .string(
-                "folder_path",
-                "Absolute path to the project folder for auto-detection. A server that cannot read the folder (hosted or remote) knows only its name: also pass repository_url or project_id.",
-                false,
-            )
+            .string("folder_path", "Absolute project folder path.", false)
             .string(
                 "repository_url",
-                "Git remote of the checkout: the output of `git remote get-url origin`. Pass it whenever folder_path is a Git checkout and you have no project_id; on a hosted or remote server, which cannot read folder_path, it is what finds the project. A fresh clone, a worktree and a folder a cloud runner renamed all resolve to the same project by it. Credentials are stripped before it is sent.",
+                "Output of `git remote get-url origin`; pass it when you have no project_id.",
                 false,
             )
             .string(
                 "session_id",
-                "Session identifier used for post-compaction restore lookup.",
+                "Session id for post-compaction restore.",
                 false,
             )
             .string(
                 "context_hint",
-                "RECOMMENDED: Pass the user's first message here for semantic search.",
+                "The user's first message (recommended).",
                 false,
             )
             .boolean(
                 "include_recent_memory",
-                "Include recent memory events (default: true)",
+                "Include recent memory events (default true)",
                 false,
             )
             .boolean(
                 "include_decisions",
-                "Include recent decisions (default: true)",
+                "Include recent decisions (default true)",
                 false,
             )
             .boolean(
                 "allow_no_workspace",
-                "Allow init even if no workspace is resolved",
+                "Allow init with no workspace resolved",
                 false,
             )
             .boolean(
                 "skip_project_creation",
-                "true: never create a project for an unmatched folder. false: create one even when this server cannot read folder_path (only for a folder that really is a new project). Omitted: a readable unmatched folder becomes a project, an unreadable one does not.",
+                "true: never create a project for an unmatched folder; false: create one.",
                 false,
             )
-            .string(
-                "client_name",
-                "Client name (e.g. 'claude', 'cursor')",
-                false,
-            )
+            .string("client_name", "Client name, e.g. claude", false)
             .boolean(
                 "auto_index",
-                "Automatically index project files. Defaults to true on first init, false on subsequent inits.",
+                "Index project files (default: true on first init)",
                 false,
             )
             .boolean(
                 "auto_update",
-                "Automatically update MCP binary when init detects a newer version (default: true)",
+                "Update the MCP binary when a newer one exists (default true)",
                 false,
             )
             .boolean(
                 "is_post_compact",
-                "Set true immediately after context compaction to restore snapshots/transcripts when hooks are unavailable.",
+                "true right after context compaction",
                 false,
             )
-            .boolean(
-                "force",
-                "Force a full API call even if session is already initialized (default: false)",
-                false,
-            )
+            .boolean("force", "Re-initialize even if already initialized", false)
             .string_enum(
                 "account_mode",
-                "Execution mode override: team, personal, or auto",
+                "Execution mode override",
                 &["team", "personal", "auto"],
                 false,
             )
             .build()
     }
 }
+
+/// Tool description for `init`; the parameter details are in [`INIT_TOOL_REFERENCE`].
+const INIT_TOOL_DESCRIPTION: &str = "Initialize a ContextStream session. Call this FIRST in a conversation: it loads workspace context, lessons and rules and returns the workspace_id and project_id to reuse. Manual: help(action=\"reference\", topic=\"init\").";
+
+/// The `init` manual served by `help(action="reference", topic="init")`.
+pub(crate) const INIT_TOOL_REFERENCE: &str = r#"init: initialize a ContextStream session.
+Call this FIRST in every conversation to load workspace context, lessons, and rules. The response echoes the resolved workspace_id and project_id; reuse them on later tool calls. `init` may create project/workspace bindings and trigger indexing; repeated calls converge on the same session scope.
+
+Parameters:
+- workspace_id: Workspace ID (UUID). Auto-detected from folder if omitted. The response echoes the resolved workspace_id for later tool calls.
+- project_id: Project ID (UUID). Auto-detected from folder if omitted. Reuse the resolved project_id from init/context for project-scoped memory/session/skill writes and lookups.
+- folder_path: Absolute path to the project folder for auto-detection. A server that cannot read the folder (hosted or remote) knows only its name: also pass repository_url or project_id.
+- repository_url: Git remote of the checkout: the output of `git remote get-url origin`. Pass it whenever folder_path is a Git checkout and you have no project_id; on a hosted or remote server, which cannot read folder_path, it is what finds the project. A fresh clone, a worktree and a folder a cloud runner renamed all resolve to the same project by it. Credentials are stripped before it is sent.
+- session_id: Session identifier used for post-compaction restore lookup.
+- context_hint: RECOMMENDED: Pass the user's first message here for semantic search.
+- include_recent_memory: Include recent memory events (default: true)
+- include_decisions: Include recent decisions (default: true)
+- allow_no_workspace: Allow init even if no workspace is resolved
+- skip_project_creation: true: never create a project for an unmatched folder. false: create one even when this server cannot read folder_path (only for a folder that really is a new project). Omitted: a readable unmatched folder becomes a project, an unreadable one does not.
+- client_name: Client name (e.g. 'claude', 'cursor')
+- auto_index: Automatically index project files. Defaults to true on first init, false on subsequent inits.
+- auto_update: Automatically update MCP binary when init detects a newer version (default: true)
+- is_post_compact: Set true immediately after context compaction to restore snapshots/transcripts when hooks are unavailable.
+- force: Force a full API call even if session is already initialized (default: false)
+- account_mode: Execution mode override: team, personal, or auto"#;
+
+/// Tool description for `context`; details are in [`CONTEXT_TOOL_REFERENCE`].
+const CONTEXT_TOOL_DESCRIPTION: &str = "Get relevant context, lessons, decisions and rules for the user's message. Call this at the start of every turn. Manual: help(action=\"reference\", topic=\"context\").";
+
+/// The `context` manual served by `help(action="reference", topic="context")`.
+pub(crate) const CONTEXT_TOOL_REFERENCE: &str = r#"context: relevant context, lessons, and rules for the current task.
+Call this at the START of EVERY response with the user's message. This may update the active session scope and, when save_exchange=true, persist the exchange. It may return [GROUNDING] (pre-ranked prior work), [LESSONS_WARNING], [MATCHED_SKILLS], [PREFERENCE], [DECISIONS] and other notices; act on them before searching.
+
+Parameters:
+- user_message: The user's message/request. REQUIRED.
+- grounding_handle: Optional server-issued grounding handle; normally reused automatically from init/context session state
+- workspace_id: Workspace ID (UUID). Reuse the current workspace_id returned by init/context when overriding the active session scope.
+- project_id: Project ID (UUID). Reuse the current project_id returned by init/context for project-scoped memory/session/skill writes and lookups.
+- tokenizer: Optional tokenizer encoding for exact wire-token accounting (for example o200k_base; max 64 bytes). The alias encoding is also accepted.
+- mode: Context mode: omit for guarded adaptive routing; standard/pack force full grounding; fast explicitly requests the Redis-cached hook
+- max_tokens: Useful-context token target (default: 2000); the final MCP text + structured payload is enforced with a fixed 128-token schema/report envelope
+- session_tokens: Cumulative session token count for context pressure
+- context_threshold: Custom context window threshold (defaults to 70k)
+- save_exchange: Transcript toggle for this session: true saves exchanges, false disables saving
+- client_name: Client name for transcript metadata (e.g., 'claude', 'cursor')
+- assistant_message: Previous assistant response to save with user message
+- account_mode: Execution mode override: team, personal, or auto
+- folder_path: Project folder path
+- session_id: Session identifier
+- format: Context format: minified, readable or structured
+- distill: Use distillation for context pack"#;
 
 // ============================================================================
 // Context Tool
@@ -10748,7 +10787,7 @@ impl ToolHandler for ContextTool {
         METADATA.get_or_init(|| ToolMetadata {
             name: "context".to_string(),
             title: "Get Smart Context".to_string(),
-            description: "Get relevant context, lessons, and rules for the current task. Call this at the START of EVERY response with the user's message. This may update the active session scope and, when save_exchange=true, persist the exchange.".to_string(),
+            description: CONTEXT_TOOL_DESCRIPTION.to_string(),
             category: ToolCategory::Session,
             // Context normally reads, but it can persist a recovered folder
             // mapping and explicitly saves transcripts when save_exchange=true.
@@ -10761,26 +10800,14 @@ impl ToolHandler for ContextTool {
     fn input_schema(&self) -> Value {
         SchemaBuilder::new()
             .description("Get smart context for the current task")
-            .string(
-                "user_message",
-                "The user's message/request. REQUIRED.",
-                true,
-            )
+            .string("user_message", "The user's message. Required.", true)
             .string(
                 "grounding_handle",
-                "Optional server-issued grounding handle; normally reused automatically from init/context session state",
+                "Server-issued grounding handle (normally automatic)",
                 false,
             )
-            .uuid(
-                "workspace_id",
-                "Workspace ID (UUID). Reuse the current workspace_id returned by init/context when overriding the active session scope.",
-                false,
-            )
-            .uuid(
-                "project_id",
-                "Project ID (UUID). Reuse the current project_id returned by init/context for project-scoped memory/session/skill writes and lookups.",
-                false,
-            )
+            .uuid("workspace_id", "Workspace UUID from init/context", false)
+            .uuid("project_id", "Project UUID from init/context", false)
             .string("folder_path", "Project folder path", false)
             .string("session_id", "Session identifier", false)
             .string_enum(
@@ -10791,49 +10818,41 @@ impl ToolHandler for ContextTool {
             )
             .string(
                 "tokenizer",
-                "Optional tokenizer encoding for exact wire-token accounting (for example o200k_base; max 64 bytes). The alias encoding is also accepted.",
+                "Tokenizer encoding for wire-token accounting, e.g. o200k_base",
                 false,
             )
             .string_enum(
                 "mode",
-                "Context mode: omit for guarded adaptive routing; standard/pack force full grounding; fast explicitly requests the Redis-cached hook",
+                "Omit for adaptive; fast for quick turns; standard/pack for full grounding",
                 CONTEXT_MODES,
                 false,
             )
             .boolean("distill", "Use distillation for context pack", false)
             .integer(
                 "max_tokens",
-                "Useful-context token target (default: 2000); the final MCP text + structured payload is enforced with a fixed 128-token schema/report envelope",
+                "Useful-context token target (default 2000)",
                 false,
             )
-            .integer(
-                "session_tokens",
-                "Cumulative session token count for context pressure",
-                false,
-            )
+            .integer("session_tokens", "Cumulative session token count", false)
             .integer(
                 "context_threshold",
-                "Custom context window threshold (defaults to 70k)",
+                "Context window threshold (default 70k)",
                 false,
             )
             .boolean(
                 "save_exchange",
-                "Transcript toggle for this session: true saves exchanges, false disables saving",
+                "true saves this session's exchanges, false stops",
                 false,
             )
-            .string(
-                "client_name",
-                "Client name for transcript metadata (e.g., 'claude', 'cursor')",
-                false,
-            )
+            .string("client_name", "Client name for transcript metadata", false)
             .string(
                 "assistant_message",
-                "Previous assistant response to save with user message",
+                "Previous assistant response to save",
                 false,
             )
             .string_enum(
                 "account_mode",
-                "Execution mode override: team, personal, or auto",
+                "Execution mode override",
                 &["team", "personal", "auto"],
                 false,
             )

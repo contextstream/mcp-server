@@ -30,6 +30,7 @@ const VALID_ACTIONS: &[&str] = &[
     "billing",
     "version",
     "workflow",
+    "reference",
     "editor_rules",
     "enable_bundle",
     "team_status",
@@ -98,6 +99,8 @@ pub struct HelpInput {
     pub format: Option<String>,
     // Workflow action fields
     pub client_name: Option<String>,
+    // Reference action field
+    pub topic: Option<String>,
     // Editor rules fields
     pub editors: Option<Vec<String>>,
     pub mode: Option<String>,
@@ -134,6 +137,64 @@ impl HelpTool {
             }
             None => Ok(None),
         }
+    }
+}
+
+/// Tool manuals `help(action="reference")` serves beside the rules reference:
+/// the long texts the always-listed tool schemas leave out.
+const TOOL_REFERENCE_TOPICS: &[(&str, &str)] = &[
+    ("init", "the init tool: every parameter in full"),
+    (
+        "context",
+        "the context tool: every parameter and what it returns",
+    ),
+    ("search", "the search tool: what each mode guarantees"),
+];
+
+fn tool_reference_text(topic: &str) -> Option<&'static str> {
+    match topic {
+        "init" => Some(crate::domains::session::INIT_TOOL_REFERENCE),
+        "context" => Some(crate::domains::session::CONTEXT_TOOL_REFERENCE),
+        "search" => Some(crate::domains::search::SEARCH_TOOL_REFERENCE),
+        _ => None,
+    }
+}
+
+/// The topic list `help(action="reference")` shows without a known topic.
+fn reference_topic_index() -> String {
+    let mut out = String::from(
+        "ContextStream reference topics: call help(action=\"reference\", topic=\"<topic>\").\n",
+    );
+    for (topic, summary) in mcp_types::rules_reference::RULES_REFERENCE_TOPICS
+        .iter()
+        .chain(TOOL_REFERENCE_TOPICS)
+    {
+        out.push_str(&format!("- {topic}: {summary}\n"));
+    }
+    out.trim_end().to_string()
+}
+
+/// `help(action="reference", topic=...)`: the rules reference and tool manuals
+/// that are no longer loaded into every session.
+fn reference_text(topic: Option<&str>) -> (String, bool) {
+    let topic = topic
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    let Some(topic) = topic else {
+        return (reference_topic_index(), false);
+    };
+    if let Some(text) = tool_reference_text(&topic) {
+        return (text.to_string(), true);
+    }
+    match mcp_types::rules_reference::rules_reference_topic(&topic) {
+        Some(text) => (text, true),
+        None => (
+            format!(
+                "Unknown reference topic: {topic}.\n{}",
+                reference_topic_index()
+            ),
+            false,
+        ),
     }
 }
 
@@ -553,6 +614,22 @@ impl ToolHandler for HelpTool {
                 ))
             }
 
+            "reference" => {
+                let (text, found) = reference_text(input.topic.as_deref());
+                Ok(ToolResult::with_structured(
+                    text,
+                    json!({
+                        "topic": input.topic,
+                        "found": found,
+                        "topics": mcp_types::rules_reference::RULES_REFERENCE_TOPICS
+                            .iter()
+                            .chain(TOOL_REFERENCE_TOPICS)
+                            .map(|(topic, _)| *topic)
+                            .collect::<Vec<_>>(),
+                    }),
+                ))
+            }
+
             "editor_rules" => {
                 let workspace_id = Self::parse_workspace_id(&input.workspace_id)?;
                 let preview_request = mcp_types::rules_hash::EditorRulesPreviewRequest {
@@ -651,7 +728,7 @@ impl ToolHandler for HelpTool {
         METADATA.get_or_init(|| ToolMetadata {
             name: "help".to_string(),
             title: "Help & Utility".to_string(),
-            description: "Read-only utility and help. Actions: tools (list available tools), auth (current user and plan), billing (plan upgrade options), version (server version), workflow (versioned ContextStream harness workflow; optional exact client_name), editor_rules (preview an editor-rules request; never writes files or installs hooks), enable_bundle (preview bundle metadata), team_status (team subscription info). For remote builds and tests, use session(action=remote_checks).".to_string(),
+            description: "Read-only utility and help. Actions: tools (list available tools), auth (current user and plan), billing (plan upgrade options), version (server version), workflow (versioned ContextStream harness workflow; optional exact client_name), reference (the full rules reference and tool manuals by topic: rules, direct_reads, handoffs, progress, plans, knowledge, past_sessions, scope, code_health, notices, init, context, search), editor_rules (preview an editor-rules request; never writes files or installs hooks), enable_bundle (preview bundle metadata), team_status (team subscription info). For remote builds and tests, use session(action=remote_checks).".to_string(),
             category: ToolCategory::Utility,
             annotations: ToolAnnotations::read_only(),
             is_pro: false,
@@ -675,6 +752,11 @@ impl ToolHandler for HelpTool {
             .string(
                 "client_name",
                 "Exact MCP client or harness name for workflow syntax/capabilities; unknown values receive conservative generic guidance",
+                false,
+            )
+            .string(
+                "topic",
+                "reference: topic to read (omit to list topics), e.g. rules, handoffs, search",
                 false,
             )
             // Editor rules fields

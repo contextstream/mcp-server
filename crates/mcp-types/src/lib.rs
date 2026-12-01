@@ -18,6 +18,7 @@ pub mod harness;
 pub mod harness_teaching;
 pub mod protocol;
 pub mod rules_hash;
+pub mod rules_reference;
 pub mod tool;
 
 pub use acceleration_layer::{

@@ -24,6 +24,10 @@ struct SessionInitStateFile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SessionInitStateEntry {
     require_init: bool,
+    /// Whether the PreToolUse "Tip: call context(...)" nudge was already shown
+    /// in this editor session. It is shown at most once per session.
+    #[serde(default)]
+    context_tip_shown: bool,
     updated_at: String,
 }
 
@@ -135,6 +139,7 @@ fn mark_session_init_required_at(path: &Path, key: &str) -> std::io::Result<()> 
             .entry(key.to_owned())
             .or_insert(SessionInitStateEntry {
                 require_init: true,
+                context_tip_shown: false,
                 updated_at: now.clone(),
             });
         entry.updated_at = now;
@@ -145,13 +150,42 @@ fn clear_session_init_required_at(path: &Path, key: &str) -> std::io::Result<()>
     with_session_init_state(path, |state| {
         // Also record success when an editor omitted SessionStart. A later
         // replayed SessionStart then recognizes this session as initialized.
-        state.sessions.insert(
-            key.to_owned(),
-            SessionInitStateEntry {
+        let now = chrono::Utc::now().to_rfc3339();
+        let entry = state
+            .sessions
+            .entry(key.to_owned())
+            .or_insert(SessionInitStateEntry {
                 require_init: false,
-                updated_at: chrono::Utc::now().to_rfc3339(),
-            },
-        );
+                context_tip_shown: false,
+                updated_at: now.clone(),
+            });
+        entry.require_init = false;
+        entry.updated_at = now;
+    })
+}
+
+/// Claim the once-per-session context tip. Returns `true` the first time it is
+/// called for a session and `false` afterwards. A session the state file does
+/// not know yet is recorded as already initialized, which is what a caller
+/// past the init gate has observed.
+fn claim_session_context_tip_at(path: &Path, key: &str) -> std::io::Result<bool> {
+    with_session_init_state(path, |state| {
+        let now = chrono::Utc::now().to_rfc3339();
+        let entry = state
+            .sessions
+            .entry(key.to_owned())
+            .or_insert(SessionInitStateEntry {
+                require_init: false,
+                context_tip_shown: false,
+                updated_at: now.clone(),
+            });
+        entry.updated_at = now;
+        if entry.context_tip_shown {
+            false
+        } else {
+            entry.context_tip_shown = true;
+            true
+        }
     })
 }
 
@@ -192,6 +226,18 @@ pub fn is_session_init_required(cwd: &str, input: &Value) -> bool {
     session_init_state_path()
         .and_then(|path| is_session_init_required_at(&path, &key).ok())
         .unwrap_or(false)
+}
+
+/// Whether to show the PreToolUse "Tip: call context(...)" nudge now: `true`
+/// at most once per editor session. Without an editor session id, or when the
+/// state file cannot be written, the tip is shown (the previous behaviour).
+pub fn claim_session_context_tip(_cwd: &str, input: &Value) -> bool {
+    let Some(key) = session_init_key(input) else {
+        return true;
+    };
+    session_init_state_path()
+        .and_then(|path| claim_session_context_tip_at(&path, &key).ok())
+        .unwrap_or(true)
 }
 
 /// One local caller and checkout. Only the latest edit can claim or finish a tree.
@@ -628,6 +674,41 @@ mod tests {
     }
 
     #[test]
+    fn context_tip_is_claimed_once_per_session_and_survives_init() {
+        let directory = tempfile::tempdir().expect("create isolated hook state");
+        let path = directory.path().join("session-init-state.json");
+        let a = session_init_key(&serde_json::json!({ "session_id": "tip-a" }))
+            .expect("host A identity");
+        let b = session_init_key(&serde_json::json!({ "session_id": "tip-b" }))
+            .expect("host B identity");
+
+        mark_session_init_required_at(&path, &a).expect("start A");
+        assert!(claim_session_context_tip_at(&path, &a).expect("first claim A"));
+        assert!(!claim_session_context_tip_at(&path, &a).expect("second claim A"));
+        // Re-initializing or replaying SessionStart must not re-arm the tip.
+        clear_session_init_required_at(&path, &a).expect("initialize A");
+        mark_session_init_required_at(&path, &a).expect("replayed start A");
+        assert!(!claim_session_context_tip_at(&path, &a).expect("claim after init"));
+        assert!(!is_session_init_required_at(&path, &a).expect("A stays initialized"));
+        // Another session gets its own tip.
+        assert!(claim_session_context_tip_at(&path, &b).expect("first claim B"));
+    }
+
+    #[test]
+    fn context_tip_state_reads_entries_written_before_the_field_existed() {
+        let directory = tempfile::tempdir().expect("create isolated hook state");
+        let path = directory.path().join("session-init-state.json");
+        let now = chrono::Utc::now().to_rfc3339();
+        std::fs::write(
+            &path,
+            format!(r#"{{"sessions":{{"old":{{"require_init":false,"updated_at":"{now}"}}}}}}"#),
+        )
+        .expect("write legacy state");
+        assert!(claim_session_context_tip_at(&path, "old").expect("legacy claim"));
+        assert!(!claim_session_context_tip_at(&path, "old").expect("legacy second claim"));
+    }
+
+    #[test]
     fn session_init_replayed_start_preserves_initialization_across_directories() {
         let directory = tempfile::tempdir().expect("create isolated hook state");
         let path = directory.path().join("session-init-state.json");
@@ -736,6 +817,7 @@ mod tests {
             "expired".to_string(),
             SessionInitStateEntry {
                 require_init: true,
+                context_tip_shown: false,
                 updated_at: (chrono::Utc::now() - chrono::Duration::days(8)).to_rfc3339(),
             },
         );
@@ -743,6 +825,7 @@ mod tests {
             "recent".to_string(),
             SessionInitStateEntry {
                 require_init: false,
+                context_tip_shown: false,
                 updated_at: chrono::Utc::now().to_rfc3339(),
             },
         );

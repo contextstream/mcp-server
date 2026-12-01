@@ -71,6 +71,7 @@ mod schema_tests {
                 assert!(values.contains(&"billing"));
                 assert!(values.contains(&"version"));
                 assert!(values.contains(&"workflow"));
+                assert!(values.contains(&"reference"));
                 assert!(values.contains(&"editor_rules"));
                 assert!(values.contains(&"enable_bundle"));
                 assert!(values.contains(&"team_status"));
@@ -236,6 +237,57 @@ mod validation_tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[tokio::test]
+    async fn reference_serves_the_rules_reference_and_tool_manuals() {
+        let tool = HelpTool::new(create_mock_client());
+
+        let index = tool
+            .execute(json!({ "action": "reference" }))
+            .await
+            .expect("topic index");
+        let index_text = result_text(&index);
+        for topic in [
+            "rules",
+            "handoffs",
+            "past_sessions",
+            "init",
+            "context",
+            "search",
+        ] {
+            assert!(index_text.contains(&format!("- {topic}:")), "{topic}");
+        }
+
+        let search = tool
+            .execute(json!({ "action": "reference", "topic": "search" }))
+            .await
+            .expect("search manual");
+        let search_text = result_text(&search);
+        assert_eq!(search_text, crate::domains::search::SEARCH_TOOL_REFERENCE);
+        assert!(search_text.contains("Zero results there means no indexed file contains the text"));
+
+        for (topic, needle) in [
+            ("init", "git remote get-url origin"),
+            ("context", "save_exchange"),
+            ("rules", "## Canonical Agent Handoffs"),
+            ("past_sessions", "Continuation-retrieval ladder"),
+        ] {
+            let result = tool
+                .execute(json!({ "action": "reference", "topic": topic }))
+                .await
+                .unwrap_or_else(|error| panic!("{topic}: {error}"));
+            assert!(
+                result_text(&result).contains(needle),
+                "{topic} lacks {needle}"
+            );
+        }
+
+        let unknown = tool
+            .execute(json!({ "action": "reference", "topic": "nope" }))
+            .await
+            .expect("unknown topic answers with the index");
+        assert!(result_text(&unknown).starts_with("Unknown reference topic: nope."));
     }
 
     #[tokio::test]
@@ -713,7 +765,8 @@ mod constants_tests {
         assert!(VALID_ACTIONS.contains(&"editor_rules"));
         assert!(VALID_ACTIONS.contains(&"enable_bundle"));
         assert!(VALID_ACTIONS.contains(&"team_status"));
-        assert_eq!(VALID_ACTIONS.len(), 8);
+        assert!(VALID_ACTIONS.contains(&"reference"));
+        assert_eq!(VALID_ACTIONS.len(), 9);
     }
 
     #[test]

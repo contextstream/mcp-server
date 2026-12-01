@@ -1503,7 +1503,13 @@ async fn index_written_file(
                 checkout_guard.as_deref(),
                 true,
             ) else {
-                return false;
+                // Another upload holds this path (a job of its earlier version
+                // not yet reconciled, or a batch in flight). The edit is in the
+                // ledger: the tail drain reconciles what finished and sends it.
+                // Answering "nothing to drain" here left every later edit of
+                // such a path unsent for the rest of the session (ticket
+                // f5d0441c).
+                return true;
             };
 
             let (files, deleted_paths) = match ContextStreamClient::targeted_text_file_decision(

@@ -190,6 +190,9 @@ pub fn parse_rejections(answer: &Value) -> Rejections {
             .get("files_rejected_limits")
             .and_then(Value::as_array)
         {
+            // One list per source: refusals with the same reason add up. A
+            // job answer may repeat its results' list; the first one counts.
+            let mut summed: Vec<(String, usize)> = Vec::new();
             for entry in limits {
                 let files = entry
                     .get("files")
@@ -198,13 +201,13 @@ pub fn parse_rejections(answer: &Value) -> Rejections {
                     .unwrap_or(1);
                 let reason =
                     reason_in_plain_words(non_empty_str(entry.get("sqlstate")), entry.get("limit"));
-                if !rejections
-                    .unnamed_reasons
-                    .iter()
-                    .any(|(known, _)| *known == reason)
-                {
-                    rejections.unnamed_reasons.push((reason, files));
+                match summed.iter_mut().find(|(known, _)| *known == reason) {
+                    Some((_, count)) => *count = count.saturating_add(files),
+                    None => summed.push((reason, files)),
                 }
+            }
+            if rejections.unnamed_reasons.is_empty() {
+                rejections.unnamed_reasons = summed;
             }
         }
     }
@@ -226,20 +229,21 @@ pub fn parse_rejections(answer: &Value) -> Rejections {
 }
 
 /// One sentence (two at most) for a person about files that could not be
-/// indexed: how many, which (up to [`REJECTED_EXAMPLES_MAX`]) and why, in plain
-/// words. `count` covers files not named in `examples`, whose reasons, when
-/// known, are in `unnamed_reasons`. `None` when there are none.
+/// indexed: how many, which (up to [`REJECTED_EXAMPLES_MAX`] of `named`) and
+/// why, in plain words, plus `unnamed` refusals the server counted without
+/// naming them (their reasons, when known, in `unnamed_reasons`). `None` when
+/// there are none.
 pub fn rejected_files_note(
-    count: usize,
-    examples: &[RejectedFile],
+    named: &[RejectedFile],
+    unnamed: usize,
     unnamed_reasons: &[(String, usize)],
 ) -> Option<String> {
-    let count = count.max(examples.len());
+    let count = named.len() + unnamed;
     if count == 0 {
         return None;
     }
     let one = count == 1;
-    let shown: Vec<String> = examples
+    let shown: Vec<String> = named
         .iter()
         .take(REJECTED_EXAMPLES_MAX)
         .map(|file| format!("{} ({})", file.path, file.reason))
@@ -250,14 +254,29 @@ pub fn rejected_files_note(
         if one { "it" } else { "them" },
     );
     if !shown.is_empty() {
-        let more = count - shown.len();
+        let more = named.len() - shown.len();
         note.push_str(": ");
         note.push_str(&shown.join(", "));
         if more > 0 {
             note.push_str(&format!(" and {more} more"));
         }
-    } else if let Some((reason, _)) = unnamed_reasons.first() {
-        note.push_str(&format!(" ({reason})"));
+    }
+    if unnamed > 0 {
+        if named.is_empty() {
+            note.push_str(if one {
+                "; the server did not say which"
+            } else {
+                "; the server did not say which ones"
+            });
+        } else {
+            note.push_str(&format!(
+                "; the server did not name {unnamed} other{}",
+                if unnamed == 1 { "" } else { "s" }
+            ));
+        }
+        if let Some((reason, _)) = unnamed_reasons.first() {
+            note.push_str(&format!(" ({reason})"));
+        }
     }
     note.push_str(if one {
         ". It is sent again when it changes."
@@ -268,16 +287,17 @@ pub fn rejected_files_note(
 }
 
 /// The fields an index or ingest result carries for refused files:
-/// `files_rejected`, `files_rejected_examples` (bounded) and
-/// `files_rejected_note`. Nothing is added when there are none, so a result
-/// from a run without refusals is unchanged.
+/// `files_rejected` (all of them), `files_rejected_examples` (named, bounded),
+/// `files_rejected_unnamed` (counted by the server without names, when there
+/// are any) and `files_rejected_note`. Nothing is added when there are none,
+/// so a result from a run without refusals is unchanged.
 pub fn add_rejected_fields(
     result: &mut Value,
-    count: usize,
-    examples: &[RejectedFile],
+    named: &[RejectedFile],
+    unnamed: usize,
     unnamed_reasons: &[(String, usize)],
 ) {
-    let Some(note) = rejected_files_note(count, examples, unnamed_reasons) else {
+    let Some(note) = rejected_files_note(named, unnamed, unnamed_reasons) else {
         return;
     };
     let Some(object) = result.as_object_mut() else {
@@ -285,18 +305,16 @@ pub fn add_rejected_fields(
     };
     object.insert(
         "files_rejected".to_string(),
-        Value::from(count.max(examples.len())),
+        Value::from(named.len() + unnamed),
     );
     object.insert(
         "files_rejected_examples".to_string(),
-        serde_json::to_value(
-            examples
-                .iter()
-                .take(REJECTED_EXAMPLES_MAX)
-                .collect::<Vec<_>>(),
-        )
-        .unwrap_or_default(),
+        serde_json::to_value(named.iter().take(REJECTED_EXAMPLES_MAX).collect::<Vec<_>>())
+            .unwrap_or_default(),
     );
+    if unnamed > 0 {
+        object.insert("files_rejected_unnamed".to_string(), Value::from(unnamed));
+    }
     object.insert("files_rejected_note".to_string(), Value::from(note));
 }
 
@@ -422,13 +440,13 @@ mod tests {
         assert!(rejections.named.is_empty());
         assert_eq!(
             rejected_files_note(
-                rejections.count,
                 &rejections.named,
+                rejections.unnamed(),
                 &rejections.unnamed_reasons
             )
             .as_deref(),
             Some(
-                "2 files could not be indexed, so searches do not cover them (it holds bytes that are not valid UTF8 text). They are sent again when they change."
+                "2 files could not be indexed, so searches do not cover them; the server did not say which ones (it holds bytes that are not valid UTF8 text). They are sent again when they change."
             )
         );
     }
@@ -477,13 +495,13 @@ mod tests {
 
     #[test]
     fn the_note_names_a_bounded_list() {
-        assert_eq!(rejected_files_note(0, &[], &[]), None);
+        assert_eq!(rejected_files_note(&[], 0, &[]), None);
         let one = [RejectedFile {
             path: "src/a.rs".into(),
             reason: "a value is too long for a 50-character field".into(),
         }];
         assert_eq!(
-            rejected_files_note(1, &one, &[]).as_deref(),
+            rejected_files_note(&one, 0, &[]).as_deref(),
             Some(
                 "1 file could not be indexed, so searches do not cover it: src/a.rs (a value is too long for a 50-character field). It is sent again when it changes."
             )
@@ -494,17 +512,19 @@ mod tests {
                 reason: GENERIC_REJECTION_REASON.into(),
             })
             .collect();
-        let note = rejected_files_note(14, &many, &[]).unwrap();
+        let note = rejected_files_note(&many, 2, &[]).unwrap();
         assert!(note.starts_with("14 files could not be indexed"));
         assert!(note.contains("f9.txt (the server could not store this file)"));
         assert!(!note.contains("f10.txt"));
-        assert!(note.ends_with(" and 4 more. They are sent again when they change."));
+        assert!(note.ends_with(
+            " and 2 more; the server did not name 2 others. They are sent again when they change."
+        ));
     }
 
     #[test]
     fn fields_are_added_only_for_refusals() {
         let mut result = json!({"status": "success"});
-        add_rejected_fields(&mut result, 0, &[], &[]);
+        add_rejected_fields(&mut result, &[], 0, &[]);
         assert_eq!(result, json!({"status": "success"}));
         let files: Vec<RejectedFile> = (0..15)
             .map(|index| RejectedFile {
@@ -512,8 +532,9 @@ mod tests {
                 reason: GENERIC_REJECTION_REASON.into(),
             })
             .collect();
-        add_rejected_fields(&mut result, 15, &files, &[]);
+        add_rejected_fields(&mut result, &files, 0, &[]);
         assert_eq!(result["files_rejected"], 15);
+        assert!(result.get("files_rejected_unnamed").is_none());
         assert_eq!(
             result["files_rejected_examples"].as_array().unwrap().len(),
             REJECTED_EXAMPLES_MAX
@@ -542,5 +563,52 @@ mod tests {
         sent.retain_sent(&["mine.txt".to_string()]);
         assert_eq!(sent.named.len(), 1);
         assert_eq!(sent.count, 2);
+    }
+
+    #[test]
+    fn unnamed_refusals_are_counted_and_said_to_be_unnamed() {
+        let mut result = json!({"status": "success"});
+        add_rejected_fields(
+            &mut result,
+            &[],
+            3,
+            &[(
+                "a value is too long for a 64-character field".to_string(),
+                3,
+            )],
+        );
+        assert_eq!(result["files_rejected"], 3);
+        assert_eq!(result["files_rejected_unnamed"], 3);
+        assert_eq!(result["files_rejected_examples"], json!([]));
+        assert_eq!(
+            result["files_rejected_note"],
+            "3 files could not be indexed, so searches do not cover them; the server did not say which ones (a value is too long for a 64-character field). They are sent again when they change."
+        );
+    }
+
+    #[test]
+    fn repeated_reasons_in_a_limits_list_add_up() {
+        let answer = json!({
+            "files_rejected": 5,
+            "files_rejected_limits": [
+                {"sqlstate": "22001", "limit": {"type": "character varying", "length": 64, "column": "git_branch"}, "files": 2},
+                {"sqlstate": "22001", "limit": {"type": "character varying", "length": 64, "column": "machine_id"}, "files": 3}
+            ],
+            "results": {
+                "files_rejected": 5,
+                "files_rejected_limits": [
+                    {"sqlstate": "22001", "limit": {"type": "character varying", "length": 64, "column": "git_branch"}, "files": 5}
+                ]
+            }
+        });
+        let rejections = parse_rejections(&answer);
+        assert_eq!(rejections.count, 5);
+        assert_eq!(
+            rejections.unnamed_reasons,
+            vec![(
+                "a value is too long for a 64-character field".to_string(),
+                5
+            )]
+        );
     }
 }

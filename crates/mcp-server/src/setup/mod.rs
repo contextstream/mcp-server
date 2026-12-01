@@ -6889,7 +6889,6 @@ mod tests {
         });
         mcp_client::rejected_files::add_rejected_fields(
             &mut result,
-            1,
             &[mcp_client::rejected_files::RejectedFile {
                 path: "src/table.rs".into(),
                 reason: mcp_client::rejected_files::reason_in_plain_words(
@@ -6897,6 +6896,7 @@ mod tests {
                     Some(&json!({"type": "character varying", "length": 50, "column": "language"})),
                 ),
             }],
+            0,
             &[],
         );
         assert_eq!(

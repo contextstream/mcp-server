@@ -276,8 +276,21 @@ struct FingerprintReusePolicy {
     filesystem_supported_override: Option<bool>,
 }
 
+/// A test can make every file's timestamps count as settled, instead of
+/// waiting out the 2 s window, so a later scan reuses a stat as production does.
+#[cfg(test)]
+static TEST_FINGERPRINT_REUSE_POLICY: std::sync::Mutex<Option<FingerprintReusePolicy>> =
+    std::sync::Mutex::new(None);
+
 impl FingerprintReusePolicy {
     fn production() -> Self {
+        #[cfg(test)]
+        if let Some(policy) = *TEST_FINGERPRINT_REUSE_POLICY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            return policy;
+        }
         Self {
             closed_tick_cutoff: None,
             refresh_cutoff_per_file: true,
@@ -8090,8 +8103,12 @@ impl ContextStreamClient {
             }
         }
         if !refused.is_empty() {
-            if let Some(updated) =
-                Self::settle_receipt_rejections(&receipt_path, manifest_scope, &refused)?
+            let path = receipt_path.clone();
+            let scope = manifest_scope.clone();
+            if let Some(updated) = automatic_ingest::blocking(move || {
+                Self::settle_receipt_rejections(&path, &scope, &refused)
+            })
+            .await?
             {
                 receipt = updated;
             }
@@ -8752,6 +8769,9 @@ impl ContextStreamClient {
         // Current content hashes of files the checkout remembers as refused.
         let mut observed_rejected: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
+        // Files not sent because the server refused this content before.
+        let mut refused_unsent: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         let mut deleted_paths = if scan.complete {
             let observed_paths = scan.observed_paths.as_ref();
             let mut deleted = old_hashes
@@ -8872,6 +8892,7 @@ impl ContextStreamClient {
                     &mut new_fingerprints,
                     path,
                 );
+                refused_unsent.insert(path.to_string());
             }
 
             if !content_changed || refused_before {
@@ -8899,6 +8920,12 @@ impl ContextStreamClient {
         }
 
         for path in scan_fingerprints.keys() {
+            // A refused file keeps the manifest's earlier hash and stat: its
+            // current stat beside the earlier hash would let the next scan
+            // skip reading it and lose the refusal.
+            if refused_unsent.contains(path) {
+                continue;
+            }
             Self::apply_scanned_fingerprint(&mut new_fingerprints, &scan_fingerprints, path);
             if content_paths.contains(path) {
                 continue;
@@ -9711,6 +9738,13 @@ impl ContextStreamClient {
             }
         }
         run_rejections.extend(wait_summary.rejections.clone());
+        // Files the server refused without naming them were recorded as
+        // uploaded (they cannot be told apart from the rest), so this run does
+        // not claim complete coverage.
+        let unnamed_rejections = run_rejections.unnamed();
+        if unnamed_rejections > 0 {
+            effective_scan_complete = false;
+        }
 
         let total_job_ids: Vec<String> = stalled_jobs
             .iter()
@@ -9970,7 +10004,7 @@ impl ContextStreamClient {
         };
 
         let mut result = serde_json::json!({
-            "status": "success",
+            "status": if unnamed_rejections > 0 { "partial" } else { "success" },
             "files_uploaded": total_uploaded,
             "files_indexed": final_indexed,
             "files_skipped": skipped,
@@ -10016,8 +10050,8 @@ impl ContextStreamClient {
             .unwrap_or_default();
         crate::rejected_files::add_rejected_fields(
             result,
-            remembered.len() + run.unnamed(),
             &remembered,
+            run.unnamed(),
             &run.unnamed_reasons,
         );
     }
@@ -10603,6 +10637,15 @@ impl ContextStreamClient {
                             partition.content_hashes.remove(&path);
                             partition.unchanged_paths.push(path);
                         }
+                        // A refused file that is now deleted needs nothing
+                        // from the server (it never held that content); its
+                        // refusal is forgotten.
+                        let gone: Vec<String> = deleted_paths
+                            .iter()
+                            .filter(|path| state.rejected.contains_key(*path))
+                            .cloned()
+                            .collect();
+                        automatic_ingest::settle_rejections(&scope, &gone, Vec::new())?;
                         deleted_paths.retain(|path| {
                             manifest.hashes.contains_key(path) || state.uncertain.contains(path)
                         });
@@ -11114,6 +11157,7 @@ impl ContextStreamClient {
                 automatic_ingest::RejectedUpload {
                     hash: hash.clone(),
                     reason: (*reason).to_string(),
+                    recorded_ms: 0,
                 },
             ));
             false
@@ -13454,7 +13498,8 @@ impl ContextStreamClient {
         let Ok(canonical_root) = std::fs::canonicalize(root) else {
             return false;
         };
-        let cutoff = FilesystemTimestamp::closed_tick_cutoff_now();
+        let policy = FingerprintReusePolicy::production();
+        let cutoff = policy.cutoff_for_next_file();
         let mut reusable_filesystems = std::collections::HashMap::<u64, bool>::new();
         for (relative, observed) in fingerprints {
             if content_paths.contains(relative.as_str()) {
@@ -13495,7 +13540,11 @@ impl ContextStreamClient {
             }
             if !*reusable_filesystems
                 .entry(expected.device)
-                .or_insert_with(|| Self::filesystem_supports_fingerprint_reuse(&canonical))
+                .or_insert_with(|| {
+                    policy
+                        .filesystem_supported_override
+                        .unwrap_or_else(|| Self::filesystem_supports_fingerprint_reuse(&canonical))
+                })
             {
                 return false;
             }
@@ -32120,6 +32169,343 @@ mod tests {
         let mut changed = files[1].clone();
         changed["content"] = serde_json::json!("pub fn changed() {}\n");
         assert!(!filter.file_is_acknowledged(&changed));
+    }
+
+    /// While held, every scanned file's timestamps count as settled, so a
+    /// later scan reuses a recorded stat at once instead of after 2 s.
+    struct SettledTimestamps;
+
+    impl SettledTimestamps {
+        fn hold() -> Self {
+            let in_an_hour = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 3600;
+            *TEST_FINGERPRINT_REUSE_POLICY
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(FingerprintReusePolicy {
+                closed_tick_cutoff: Some(FilesystemTimestamp {
+                    seconds: i64::try_from(in_an_hour).unwrap(),
+                    nanoseconds: 0,
+                }),
+                refresh_cutoff_per_file: false,
+                filesystem_supported_override: Some(true),
+            });
+            Self
+        }
+    }
+
+    impl Drop for SettledTimestamps {
+        fn drop(&mut self) {
+            *TEST_FINGERPRINT_REUSE_POLICY
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
+    }
+
+    fn watch_scan_params(root: &Path, project_id: Uuid, workspace_id: Uuid) -> IngestLocalParams {
+        IngestLocalParams {
+            path: root.to_string_lossy().to_string(),
+            workspace_id: Some(workspace_id),
+            project_id: Some(project_id),
+            force: Some(false),
+            include_media: Some(false),
+            background: Some(true),
+            origin: Some("watch".to_string()),
+            ..Default::default()
+        }
+    }
+
+    // An indexed file edited into content the server refuses keeps the
+    // manifest's earlier hash AND stat, so later scans, which reuse a settled
+    // stat without reading the file, still know it is refused.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_indexed_file_edited_into_refused_content_stays_refused_across_scans() {
+        let _guard = env_test_mutex()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+        let _settled = SettledTimestamps::hold();
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        let project_id = Uuid::new_v4();
+        let workspace_id = Uuid::new_v4();
+        let root = initialize_bound_ingest_fixture(home.path(), project_id, workspace_id).unwrap();
+        let root_str = root.to_string_lossy().to_string();
+        let scope = bound_manifest_scope(&root, project_id, workspace_id);
+        let first = "pub fn edited() {}\n";
+        let refused = "pub fn edited() { /* a longer body the server refuses */ }\n";
+        let status = primary_attestation_fixture(project_id, workspace_id, 61, 'c');
+        let older_answer = serde_json::json!({"files_indexed": 1, "committed": true}).to_string();
+
+        // Scan 1 indexes the first version.
+        std::fs::write(root.join("edited.rs"), first).unwrap();
+        let (client, server) = client_with_http_sequence(vec![
+            ("200 OK", older_answer),
+            ("200 OK", status.to_string()),
+        ])
+        .await;
+        client
+            .ingest_local(watch_scan_params(&root, project_id, workspace_id))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let indexed = ContextStreamClient::read_hash_manifest_data(&scope);
+        let first_stat = indexed.fingerprints.get("edited.rs").cloned();
+        assert!(first_stat.is_some(), "the settled stat is recorded");
+
+        // Scan 2 sends the edit, which the server refuses.
+        std::fs::write(root.join("edited.rs"), refused).unwrap();
+        let (client, server) = client_with_http_sequence(vec![
+            ("200 OK", committed_answer_refusing(0, "edited.rs")),
+            ("200 OK", status.to_string()),
+        ])
+        .await;
+        let result = client
+            .ingest_local(watch_scan_params(&root, project_id, workspace_id))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["files_rejected"], 1, "{result}");
+
+        // Scans 3 and 4 send nothing, keep the earlier hash with the earlier
+        // stat, and still report the refused file.
+        for scan in [3, 4] {
+            let (client, server) =
+                client_with_http_sequence(vec![("200 OK", status.to_string())]).await;
+            let result = client
+                .ingest_local(watch_scan_params(&root, project_id, workspace_id))
+                .await
+                .unwrap();
+            let requests = tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                requests.iter().all(|request| !request.starts_with("POST ")),
+                "scan {scan}: {requests:?}"
+            );
+            assert_eq!(result["files_rejected"], 1, "scan {scan}: {result}");
+            let manifest = ContextStreamClient::read_hash_manifest_data(&scope);
+            assert_eq!(
+                manifest.hashes.get("edited.rs"),
+                Some(&ContextStreamClient::sha256_hex(first)),
+                "scan {scan}"
+            );
+            assert_eq!(
+                manifest.fingerprints.get("edited.rs"),
+                first_stat.as_ref(),
+                "scan {scan}: the refused content's stat must not sit beside the earlier hash"
+            );
+            assert_eq!(
+                ContextStreamClient::rejected_files_for_checkout(
+                    &root_str,
+                    project_id,
+                    workspace_id
+                )
+                .unwrap()
+                .len(),
+                1,
+                "scan {scan}"
+            );
+        }
+    }
+
+    // Refusals the server counts without naming them are said to be unnamed,
+    // and the run does not claim complete coverage.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_scan_with_unnamed_refusals_says_so_and_is_partial() {
+        let _guard = env_test_mutex()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        let project_id = Uuid::new_v4();
+        let workspace_id = Uuid::new_v4();
+        let root = initialize_bound_ingest_fixture(home.path(), project_id, workspace_id).unwrap();
+        std::fs::write(root.join("new.rs"), "pub fn new() {}\n").unwrap();
+        let answer = serde_json::json!({
+            "files_indexed": 0,
+            "committed": true,
+            "files_rejected": 1,
+            "files_rejected_limits": [{
+                "sqlstate": "22001",
+                "limit": {"type": "character varying", "length": 64, "column": "git_branch"},
+                "files": 1
+            }],
+            "errors": 0,
+            "status": "completed"
+        });
+        let (client, server) =
+            client_with_http_sequence(vec![("200 OK", answer.to_string())]).await;
+        let result = client
+            .ingest_local(watch_scan_params(&root, project_id, workspace_id))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["status"], "partial", "{result}");
+        assert_eq!(result["scan_complete"], false, "{result}");
+        assert_eq!(result["files_rejected"], 1, "{result}");
+        assert_eq!(result["files_rejected_unnamed"], 1, "{result}");
+        assert_eq!(
+            result["files_rejected_note"],
+            "1 file could not be indexed, so searches do not cover it; the server did not say which (a value is too long for a 64-character field). It is sent again when it changes."
+        );
+    }
+
+    // Remembered refusals never hold back removing a retired checkout's state.
+    #[allow(clippy::await_holding_lock)]
+    #[test]
+    fn a_remembered_refusal_does_not_block_pruning_the_journal() {
+        let _guard = env_test_mutex()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        let project_id = Uuid::new_v4();
+        let workspace_id = Uuid::new_v4();
+        let root = initialize_bound_ingest_fixture(home.path(), project_id, workspace_id).unwrap();
+        let scope = bound_manifest_scope(&root, project_id, workspace_id);
+        crate::client::automatic_ingest::settle_rejections(
+            &scope,
+            &[],
+            vec![(
+                "refused.rs".to_string(),
+                crate::client::automatic_ingest::RejectedUpload {
+                    hash: ContextStreamClient::sha256_hex("refused"),
+                    reason: crate::rejected_files::GENERIC_REJECTION_REASON.to_string(),
+                    recorded_ms: 0,
+                },
+            )],
+        )
+        .unwrap();
+        assert!(crate::client::automatic_ingest::read_existing(&scope)
+            .unwrap()
+            .is_some());
+        let manifest = ContextStreamClient::hash_manifest_path(&scope).unwrap();
+        assert!(crate::client::automatic_ingest::prune_retired_journal(
+            &manifest
+        ));
+        assert!(crate::client::automatic_ingest::read_existing(&scope)
+            .unwrap()
+            .is_none());
+    }
+
+    // Past the cap the oldest refusals go, never the one just recorded.
+    #[allow(clippy::await_holding_lock)]
+    #[test]
+    fn the_refusal_cap_forgets_the_oldest_not_the_newest() {
+        let _guard = env_test_mutex()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        let project_id = Uuid::new_v4();
+        let workspace_id = Uuid::new_v4();
+        let root = initialize_bound_ingest_fixture(home.path(), project_id, workspace_id).unwrap();
+        let scope = bound_manifest_scope(&root, project_id, workspace_id);
+        let refusal = |path: String| {
+            (
+                path,
+                crate::client::automatic_ingest::RejectedUpload {
+                    hash: ContextStreamClient::sha256_hex("refused"),
+                    reason: crate::rejected_files::GENERIC_REJECTION_REASON.to_string(),
+                    recorded_ms: 0,
+                },
+            )
+        };
+        let earlier: Vec<_> = (0..crate::client::automatic_ingest::MAX_REJECTED_UPLOADS)
+            .map(|index| refusal(format!("a/{index:05}.rs")))
+            .collect();
+        crate::client::automatic_ingest::settle_rejections(&scope, &[], earlier).unwrap();
+        crate::client::automatic_ingest::settle_rejections(
+            &scope,
+            &[],
+            vec![refusal("zz/newest.rs".into())],
+        )
+        .unwrap();
+        let state = crate::client::automatic_ingest::read(&scope).unwrap();
+        assert_eq!(
+            state.rejected.len(),
+            crate::client::automatic_ingest::MAX_REJECTED_UPLOADS
+        );
+        assert!(state.rejected.contains_key("zz/newest.rs"));
+        assert!(!state.rejected.contains_key("a/00000.rs"));
+        assert!(state.rejected.contains_key("a/00001.rs"));
+    }
+
+    // A refused file that is deleted is forgotten by a hook upload too; the
+    // server never held it, so nothing is sent.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_hook_deletion_forgets_a_refusal() {
+        let _guard = env_test_mutex()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        let project_id = Uuid::new_v4();
+        let workspace_id = Uuid::new_v4();
+        let root = initialize_bound_ingest_fixture(home.path(), project_id, workspace_id).unwrap();
+        let root_str = root.to_str().unwrap();
+        std::fs::write(root.join("refused.rs"), "pub fn refused() {}\n").unwrap();
+        let file = ContextStreamClient::targeted_text_file_payload(root_str, "refused.rs").unwrap();
+        let status = primary_attestation_fixture(project_id, workspace_id, 62, 'd');
+        let (client, server) = client_with_http_sequence(vec![
+            ("200 OK", committed_answer_refusing(0, "refused.rs")),
+            ("200 OK", status.to_string()),
+        ])
+        .await;
+        let submit = |files: Vec<serde_json::Value>, deleted: Vec<String>| {
+            client.ingest_files_from_hook(
+                project_id,
+                workspace_id,
+                files,
+                deleted,
+                true,
+                Some("watch"),
+                Some(root_str),
+                false,
+                true,
+            )
+        };
+        assert!(submit(vec![file], Vec::new()).await.unwrap().committed);
+        assert_eq!(
+            ContextStreamClient::rejected_files_for_checkout(root_str, project_id, workspace_id)
+                .unwrap()
+                .len(),
+            1
+        );
+        std::fs::remove_file(root.join("refused.rs")).unwrap();
+        let deleted = submit(Vec::new(), vec!["refused.rs".into()]).await.unwrap();
+        assert!(!deleted.submitted, "{deleted:?}");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ContextStreamClient::rejected_files_for_checkout(
+            root_str,
+            project_id,
+            workspace_id
+        )
+        .unwrap()
+        .is_empty());
     }
 
     // A queued upload learns its refusals from the job's outcome: the refused

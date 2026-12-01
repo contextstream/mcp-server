@@ -11,9 +11,9 @@ const FIRST_RETRY_SECS: u64 = 15;
 const MAX_RETRY_SECS: u64 = 5 * 60;
 const MAX_DELETION_RETRIES: usize = 4096;
 const RETRY_HISTORY_MS: u64 = 30 * 60 * 1000;
-/// Refused uploads remembered per checkout. Past this, the last paths in order
-/// are forgotten; a forgotten file is sent once more and, refused again,
-/// remembered again.
+/// Refused uploads remembered per checkout. Past this, the oldest refusals
+/// are forgotten (never one just recorded); a forgotten file is sent once more
+/// and, refused again, remembered again.
 pub(super) const MAX_REJECTED_UPLOADS: usize = 4096;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -70,11 +70,14 @@ pub(super) struct CheckoutIngestState {
 }
 
 /// One refused upload: the SHA-256 of the content the server refused, in the
-/// form the hash manifest stores, and the reason in plain words.
+/// form the hash manifest stores, the reason in plain words, and when it was
+/// recorded (milliseconds since the epoch; the oldest go first past the cap).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct RejectedUpload {
     pub(super) hash: String,
     pub(super) reason: String,
+    #[serde(default)]
+    pub(super) recorded_ms: u64,
 }
 
 impl CheckoutIngestState {
@@ -343,7 +346,9 @@ pub(super) fn prune_retired_journal(manifest: &Path) -> bool {
     if !copies
         .iter()
         .all(|path| match read_state_copy::<CheckoutIngestState>(path) {
-            Ok(state) => state.uncertain.is_empty() && state.rejected.is_empty(),
+            // Remembered refusals only save a resend; they never hold back
+            // removing a retired checkout's state.
+            Ok(state) => state.uncertain.is_empty(),
             Err(error) => error.kind() == io::ErrorKind::NotFound,
         })
     {
@@ -617,14 +622,32 @@ pub(super) fn settle_rejections(
     if accepted.is_empty() && rejected.is_empty() {
         return Ok(());
     }
+    let now = now_ms();
     access(scope, |state| {
         let before = state.rejected.clone();
         for path in accepted {
             state.rejected.remove(path);
         }
-        state.rejected.extend(rejected);
-        while state.rejected.len() > MAX_REJECTED_UPLOADS {
-            state.rejected.pop_last();
+        let recorded: HashSet<String> = rejected.iter().map(|(path, _)| path.clone()).collect();
+        state
+            .rejected
+            .extend(rejected.into_iter().map(|(path, mut upload)| {
+                upload.recorded_ms = now;
+                (path, upload)
+            }));
+        if state.rejected.len() > MAX_REJECTED_UPLOADS {
+            // Forget the oldest refusals first, and one just recorded only
+            // when this answer alone holds more than the cap.
+            let mut candidates: Vec<(bool, u64, String)> = state
+                .rejected
+                .iter()
+                .map(|(path, upload)| (recorded.contains(path), upload.recorded_ms, path.clone()))
+                .collect();
+            candidates.sort_unstable();
+            let excess = state.rejected.len() - MAX_REJECTED_UPLOADS;
+            for (_, _, path) in candidates.into_iter().take(excess) {
+                state.rejected.remove(&path);
+            }
         }
         let changed = before != state.rejected;
         ((), changed)

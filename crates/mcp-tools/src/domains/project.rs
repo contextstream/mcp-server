@@ -60,7 +60,7 @@ fn add_rejected_files(
     if refused.is_empty() {
         return None;
     }
-    mcp_client::rejected_files::add_rejected_fields(result, refused.len(), &refused, &[]);
+    mcp_client::rejected_files::add_rejected_fields(result, &refused, 0, &[]);
     result
         .get("files_rejected_note")
         .and_then(Value::as_str)

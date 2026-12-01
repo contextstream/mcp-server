@@ -15819,11 +15819,7 @@ fn carry_is_personal(from: &Value, mut to: Value) -> Value {
 
 /// A plan's visibility, said as tickets say theirs.
 fn plan_visibility_line(is_personal: bool) -> &'static str {
-    if is_personal {
-        "Visibility: personal (only you can see it)."
-    } else {
-        "Visibility: team (everyone in the workspace can see it)."
-    }
+    crate::domains::account_mode::visibility_line(is_personal)
 }
 
 /// A task's visibility line, only when both it and its plan's are known and

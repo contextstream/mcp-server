@@ -62,6 +62,8 @@ mod plan_loops_tests;
 mod reference_resolution_tests;
 #[cfg(test)]
 mod request_probe;
+#[cfg(test)]
+mod write_visibility_tests;
 
 // Re-export all domain tools
 pub use answer::*;

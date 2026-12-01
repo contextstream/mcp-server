@@ -5,8 +5,10 @@
 //! Those stay on one machine and never reach other sessions, machines or
 //! Codex. This copies each file into a ContextStream memory node once:
 //! feedback/user memories become preferences, lessons become lessons, and
-//! project/reference memories become facts. Files are left in place, and a
-//! receipt per content hash makes a second run a no-op.
+//! project/reference memories become facts. Every node is created personal:
+//! the files are one person's own memory, so only that person can read the
+//! nodes until they share them. Files are left in place, and a receipt per
+//! content hash makes a second run a no-op.
 
 use anyhow::Result;
 use serde_json::Value;
@@ -162,6 +164,58 @@ fn claude_config_dir() -> Option<PathBuf> {
     crate::hook_handlers::durable_paths::claude_config_dir()
 }
 
+/// The node one auto memory file is saved as.
+fn node_request(
+    memory: &LocalMemory,
+    workspace_id: Uuid,
+    project_id: Option<Uuid>,
+) -> mcp_client::CreateMemoryNodeParams {
+    let content = format!(
+        "{}\n\nImported from Claude Code auto memory ({}/memory/{}).",
+        memory.body,
+        memory.project_dir,
+        memory
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default()
+    );
+    mcp_client::CreateMemoryNodeParams {
+        node_type: memory.node_type().to_string(),
+        title: memory.title(),
+        content: Some(crate::hook_handlers::common::scrub_credential_tokens(
+            &content,
+        )),
+        workspace_id: Some(workspace_id),
+        project_id,
+        metadata: Some(serde_json::json!({
+            "source": "claude_auto_memory",
+            "claude_project": memory.project_dir,
+            "name": memory.name,
+        })),
+        // This is one person's own agent memory, read from their machine: it
+        // is saved personal, never for the workspace. They can share a node
+        // afterwards.
+        is_personal: Some(true),
+    }
+}
+
+/// The closing lines of a run: the counts, and who can read what was imported.
+fn report(dry_run: bool, imported: usize, skipped: usize, failed: usize) -> String {
+    let mut report = format!(
+        "{} {imported}, already imported {skipped}, failed {failed}. The local files were left in place.",
+        if dry_run { "Would import" } else { "Imported" }
+    );
+    if imported > 0 {
+        report.push_str(if dry_run {
+            "\nImported memory will be personal to you: nobody else in the workspace can read it, and you can share any of it later."
+        } else {
+            "\nThe imported memory is personal to you: nobody else in the workspace can read it, and you can share any of it later."
+        });
+    }
+    report
+}
+
 /// Which files to import and where, beyond the folder links `init` records.
 #[derive(Debug, Clone, Default)]
 pub struct ImportOptions {
@@ -246,32 +300,8 @@ pub async fn run(options: ImportOptions) -> Result<(usize, usize, usize)> {
             default_project_id: project_id,
             ..Default::default()
         });
-        let content = format!(
-            "{}\n\nImported from Claude Code auto memory ({}/memory/{}).",
-            memory.body,
-            memory.project_dir,
-            memory
-                .path
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_default()
-        );
         let result = client
-            .create_memory_node(mcp_client::CreateMemoryNodeParams {
-                node_type: memory.node_type().to_string(),
-                title: memory.title(),
-                content: Some(crate::hook_handlers::common::scrub_credential_tokens(
-                    &content,
-                )),
-                workspace_id: Some(workspace_id),
-                project_id,
-                metadata: Some(serde_json::json!({
-                    "source": "claude_auto_memory",
-                    "claude_project": memory.project_dir,
-                    "name": memory.name,
-                })),
-                is_personal: None,
-            })
+            .create_memory_node(node_request(memory, workspace_id, project_id))
             .await;
         match result {
             Ok(created) => {
@@ -298,10 +328,7 @@ pub async fn run(options: ImportOptions) -> Result<(usize, usize, usize)> {
             }
         }
     }
-    println!(
-        "{} {imported}, already imported {skipped}, failed {failed}. The local files were left in place.",
-        if dry_run { "Would import" } else { "Imported" }
-    );
+    println!("{}", report(dry_run, imported, skipped, failed));
     Ok((imported, skipped, failed))
 }
 
@@ -380,5 +407,42 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "a");
         assert_eq!(found[0].project_dir, "-repo");
+    }
+
+    #[test]
+    fn every_imported_node_is_created_personal() {
+        let workspace = Uuid::new_v4();
+        let project = Uuid::new_v4();
+        for kind in ["feedback", "user", "lesson", "project", "reference"] {
+            let raw = format!("---\nname: n\ntype: {kind}\n---\nbody");
+            let memory = parse_memory(Path::new("/c/projects/-repo/memory/n.md"), "-repo", &raw);
+            for project_id in [Some(project), None] {
+                let request = node_request(&memory, workspace, project_id);
+                assert_eq!(
+                    request.is_personal,
+                    Some(true),
+                    "a {kind} memory must be created personal"
+                );
+                assert_eq!(request.workspace_id, Some(workspace));
+                assert_eq!(request.project_id, project_id);
+                assert_eq!(request.node_type, memory.node_type());
+            }
+        }
+    }
+
+    #[test]
+    fn the_report_says_imported_memory_is_personal() {
+        let done = report(false, 2, 1, 0);
+        assert!(done.starts_with("Imported 2, already imported 1, failed 0."));
+        assert!(
+            done.lines()
+                .any(|line| line.contains("personal to you") && line.contains("share")),
+            "{done}"
+        );
+        let preview = report(true, 2, 0, 0);
+        assert!(preview.starts_with("Would import 2,"));
+        assert!(preview.contains("personal to you"), "{preview}");
+        // Nothing imported: nothing to say about visibility.
+        assert!(!report(false, 0, 3, 1).contains("personal"));
     }
 }

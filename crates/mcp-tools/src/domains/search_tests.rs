@@ -9844,3 +9844,162 @@ fn formats_sanitized_graph_signals_for_code_search_results() {
     assert!(!rendered.contains("[LESSONS_WARNING]"));
     assert!(rendered.contains("[untested-hub:critical] `src/router.rs`"));
 }
+
+/// The related-project pass is decoration on a search answer: it runs beside
+/// the primary search and never holds the answer more than
+/// `RELATED_GRACE_AFTER_PRIMARY` once the primary result is ready. Before,
+/// it ran after the primary and waited up to `RELATED_SEARCH_TIMEOUT` (2.5 s)
+/// for the slowest related project.
+mod related_pass_tests {
+    use super::*;
+    use futures::FutureExt;
+
+    fn hits(name: &str) -> RelatedProjectHits {
+        RelatedProjectHits {
+            project: crate::domains::working_set::RelatedProject {
+                id: Uuid::new_v4(),
+                name: name.to_string(),
+            },
+            total: 1,
+            hits: vec![mcp_types::api::SearchResult {
+                id: format!("{name}-hit"),
+                ..Default::default()
+            }],
+        }
+    }
+
+    fn after(
+        delay: Duration,
+        result: Option<RelatedProjectHits>,
+    ) -> futures::future::BoxFuture<'static, Option<RelatedProjectHits>> {
+        async move {
+            tokio::time::sleep(delay).await;
+            result
+        }
+        .boxed()
+    }
+
+    fn names(found: &[RelatedProjectHits]) -> Vec<&str> {
+        found.iter().map(|hit| hit.project.name.as_str()).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_related_project_holds_the_answer_only_for_the_grace() {
+        let pass = RelatedSearchPass::spawn(Uuid::new_v4(), async {
+            vec![
+                after(Duration::from_millis(40), Some(hits("fast"))),
+                after(Duration::from_secs(60), Some(hits("hanging"))),
+            ]
+        });
+        // The primary search takes 100 ms.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let waited = tokio::time::Instant::now();
+        let found = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
+
+        assert_eq!(names(&found), vec!["fast"]);
+        assert!(waited.elapsed() <= RELATED_GRACE_AFTER_PRIMARY);
+        assert!(RELATED_GRACE_AFTER_PRIMARY < RELATED_SEARCH_TIMEOUT / 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn related_searches_run_while_the_primary_does() {
+        let pass = RelatedSearchPass::spawn(Uuid::new_v4(), async {
+            vec![
+                after(Duration::from_millis(300), Some(hits("a"))),
+                after(Duration::from_millis(350), Some(hits("b"))),
+            ]
+        });
+        // A 400 ms primary: both related searches finished meanwhile, so the
+        // answer waits for nothing.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let waited = tokio::time::Instant::now();
+        let found = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
+
+        assert_eq!(names(&found), vec!["a", "b"]);
+        assert_eq!(waited.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sections_keep_the_working_set_order_and_drop_empty_projects() {
+        let pass = RelatedSearchPass::spawn(Uuid::new_v4(), async {
+            vec![
+                after(Duration::from_millis(90), Some(hits("first"))),
+                after(Duration::from_millis(10), None),
+                after(Duration::from_millis(20), Some(hits("third"))),
+            ]
+        });
+
+        let found = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
+
+        assert_eq!(names(&found), vec!["first", "third"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_grace_also_covers_finding_the_related_projects() {
+        // The working-set lookup itself is slow (a cold cache): the answer
+        // still waits only the grace.
+        let pass = RelatedSearchPass::spawn(Uuid::new_v4(), async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            vec![after(Duration::ZERO, Some(hits("late")))]
+        });
+
+        let waited = tokio::time::Instant::now();
+        let found = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
+
+        assert!(found.is_empty());
+        assert!(waited.elapsed() <= RELATED_GRACE_AFTER_PRIMARY);
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_pass_cancels_its_searches() {
+        struct Flag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Flag(dropped.clone());
+        let pass = RelatedSearchPass::spawn(Uuid::new_v4(), async move {
+            vec![async move {
+                let _flag = flag;
+                futures::future::pending::<()>().await;
+                None::<RelatedProjectHits>
+            }
+            .boxed()]
+        });
+        tokio::task::yield_now().await;
+
+        // An early return (an error, a refused key) drops the pass unfinished.
+        drop(pass);
+        for _ in 0..10 {
+            if dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_pass_starts_before_the_primary_search_and_is_collected_after_it() {
+        let source = include_str!("search.rs");
+        let start = source
+            .find("let mut related_pass = related_pass_allowed")
+            .expect("the related pass starts in execute_inner");
+        let first_search = source
+            .find("for (idx, candidate_project_id) in candidate_project_ids.iter().enumerate()")
+            .expect("the candidate loop");
+        let collected = source
+            .find(".finish_within(RELATED_GRACE_AFTER_PRIMARY)")
+            .expect("the related pass is collected with the grace");
+        assert!(
+            start < first_search,
+            "related searches start before the primary"
+        );
+        assert!(first_search < collected);
+    }
+}

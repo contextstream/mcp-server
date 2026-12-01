@@ -518,6 +518,7 @@ mod context_fast_routing_tests {
             save_exchange: false,
             has_assistant_message: false,
             restore_after_compaction: false,
+            session_for_save: false,
         }
     }
 
@@ -573,6 +574,37 @@ mod context_fast_routing_tests {
     }
 
     #[test]
+    fn a_fast_answer_counts_as_saved_only_when_the_hook_says_it_took_the_exchange() {
+        assert!(fast_answer_saved_exchange(
+            &serde_json::json!({"exchange_saved": true})
+        ));
+        assert!(fast_answer_saved_exchange(
+            &serde_json::json!({"data": {"context": "x", "exchange_saved": true}})
+        ));
+        // A fail-open default answer, or an API that predates the field:
+        // the full path saves it.
+        assert!(!fast_answer_saved_exchange(
+            &serde_json::json!({"data": {"context": "x"}})
+        ));
+        assert!(!fast_answer_saved_exchange(
+            &serde_json::json!({"exchange_saved": false})
+        ));
+    }
+
+    #[test]
+    fn an_unsaved_fast_answer_falls_back_to_the_full_path_that_saves() {
+        let source = include_str!("session.rs");
+        let arm = source
+            .find("Ok(data) if should_save && !fast_answer_saved_exchange(&data) => {")
+            .expect("the unsaved fast answer has its own arm");
+        let served = source[arm..]
+            .find("Ok(data) => {")
+            .expect("the served arm follows");
+        // The unsaved arm returns nothing: it falls through to the full path.
+        assert!(!source[arm..arm + served].contains("return "));
+    }
+
+    #[test]
     fn explicit_modes_take_precedence_without_changing_fast_safety_guards() {
         assert_eq!(
             context_fast_route(
@@ -591,12 +623,21 @@ mod context_fast_routing_tests {
             None
         );
 
+        // Saving the exchange keeps explicit fast mode on its fast route
+        // when there is a session to save it to: the hook saves it.
         let mut guard = eligible_guard();
         guard.save_exchange = true;
         assert_eq!(
             context_fast_route(Some("fast"), "list lessons", guard),
             None
         );
+        guard.session_for_save = true;
+        assert_eq!(
+            context_fast_route(Some("fast"), "list lessons", guard),
+            Some(ContextFastRoute::Explicit)
+        );
+        // The implicit route still never saves.
+        assert_eq!(context_fast_route(None, "list lessons", guard), None);
         guard.save_exchange = false;
         guard.restore_after_compaction = true;
         assert_eq!(

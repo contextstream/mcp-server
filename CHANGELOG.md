@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.127
+
+- A file the server refuses is no longer recorded as uploaded. It stays out of the index's file record, is not resent while it is unchanged, and is sent again once it changes.
+- `index`, `ingest_local` and `index_status` name each refused file and the reason in plain words. When the server counts refusals without naming them, the scan is reported as partial and incomplete.
+- Older API answers behave as before.
+
 ## 1.0.126
 
 - Personal knowledge stays personal. `memory(create_node)` (and its alias `create`), `memory_create_node`, `memory(import_batch)` and `memory(supersede_node)` now send the node's visibility, so a node made in personal mode or with `is_personal` set is saved as personal instead of for the whole workspace. In personal mode a new node is now personal, like the tool's other creates.

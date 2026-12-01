@@ -3903,6 +3903,7 @@ pub async fn auth_middleware(
     } else {
         extract_edge_geography(&headers)
     };
+    let caller_deadline = edge_caller_deadline(&headers, request.method().as_str(), path);
     let request_installation_id = if review_cred_only {
         None
     } else {
@@ -4119,12 +4120,27 @@ pub async fn auth_middleware(
     // The edge's view of the caller's location rides every API call made for
     // this request, and the tenant home the API names on those calls comes
     // back on this response so the Cloudflare MCP gateway can remember it.
-    let (mut response, tenant_home) = mcp_client::run_capturing_tenant_home(|| async move {
+    let exec_with_edge_geography = || async move {
         match edge_geography {
             Some(geography) => {
                 mcp_client::run_with_edge_geography(geography, exec_with_agent_handle).await
             }
             None => exec_with_agent_handle().await,
+        }
+    };
+    let (mut response, tenant_home) = mcp_client::run_capturing_tenant_home(|| async move {
+        // When the edge router gives up on this request, every API call made
+        // for it is cut with it: each states that deadline to the API if it
+        // comes before the call's own timeout.
+        match caller_deadline {
+            Some(deadline) => {
+                mcp_client::edge_deadline::run_with_caller_deadline(
+                    deadline,
+                    exec_with_edge_geography,
+                )
+                .await
+            }
+            None => exec_with_edge_geography().await,
         }
     })
     .await;
@@ -4240,6 +4256,25 @@ fn publish_tenant_home(headers: &mut HeaderMap, captured: Option<mcp_client::Cap
 /// What the Cloudflare router said about the caller's location. Both values
 /// are validated to their canonical shapes; anything else is dropped so no
 /// caller text reaches API telemetry through this path.
+/// When the edge router in front of this gateway gives up on the request, as
+/// it states in its deadline header, verified with the forwarder secret (a
+/// gateway without that secret reads none). One value only: a request that
+/// carries two is not the router's.
+fn edge_caller_deadline(
+    headers: &HeaderMap,
+    method: &str,
+    path: &str,
+) -> Option<std::time::SystemTime> {
+    let mut values = headers
+        .get_all(mcp_client::edge_deadline::EDGE_DEADLINE_HEADER)
+        .iter();
+    let stated = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    mcp_client::client::verified_caller_deadline(stated, method, path)
+}
+
 fn extract_edge_geography(headers: &HeaderMap) -> Option<EdgeGeography> {
     let geography = EdgeGeography {
         nearest_region: header_str(headers, NearestRegion::HEADER_NAME)

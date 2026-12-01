@@ -5626,15 +5626,17 @@ impl ContextStreamClient {
         }
 
         let timeout = options.timeout.unwrap_or(Duration::from_secs(30));
-        let response = send_attempt(req.timeout(timeout), false).await.map_err(|e| {
-            if e.is_timeout() {
-                Error::Timeout(timeout.as_secs())
-            } else if e.is_connect() {
-                Error::Network(connect_failure(&e))
-            } else {
-                Error::Network(e.to_string())
-            }
-        })?;
+        let response = send_attempt(req.timeout(timeout), false)
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    Error::Timeout(timeout.as_secs())
+                } else if e.is_connect() {
+                    Error::Network(connect_failure(&e))
+                } else {
+                    Error::Network(e.to_string())
+                }
+            })?;
         observe_tenant_home_header(response.headers());
         if !review_cred_only {
             crate::run_progress::api_answered(effective_auth, &config, response.status().as_u16());
@@ -5817,15 +5819,17 @@ impl ContextStreamClient {
             None => {}
         }
 
-        let response = send_attempt(req.timeout(timeout), false).await.map_err(|e| {
-            if e.is_timeout() {
-                Error::Timeout(timeout.as_secs())
-            } else if e.is_connect() {
-                Error::Network(connect_failure(&e))
-            } else {
-                Error::Network(e.to_string())
-            }
-        })?;
+        let response = send_attempt(req.timeout(timeout), false)
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    Error::Timeout(timeout.as_secs())
+                } else if e.is_connect() {
+                    Error::Network(connect_failure(&e))
+                } else {
+                    Error::Network(e.to_string())
+                }
+            })?;
         observe_tenant_home_header(response.headers());
         let status = response.status().as_u16();
         if !review_cred_only {
@@ -25671,8 +25675,49 @@ async fn send_attempt(
     client.execute(request).await
 }
 
-/// Red first: the attempt is sent as before, with no deadline stated.
-fn state_attempt_deadline(_request: &mut reqwest::Request, _replay: bool) {}
+/// States the attempt's deadline on a request that presents the forwarder
+/// secret, signed with that secret over the method and the path as the API
+/// reads them. A request without the secret goes through the edge router,
+/// which states its own; one without a timeout of its own, or whose secret is
+/// not text, states nothing. A deadline already on the request is replaced:
+/// the API ignores a request that carries two.
+fn state_attempt_deadline(request: &mut reqwest::Request, replay: bool) {
+    let stated = (|| {
+        let secret = request.headers().get(API_FORWARDER_SECRET_HEADER)?;
+        let timeout = *request.timeout()?;
+        let value = crate::edge_deadline::attempt_header(
+            secret.as_bytes(),
+            timeout,
+            replay,
+            request.method().as_str(),
+            request.url().path(),
+        )?;
+        reqwest::header::HeaderValue::from_str(&value).ok()
+    })();
+    if let Some(value) = stated {
+        request
+            .headers_mut()
+            .insert(crate::edge_deadline::EDGE_DEADLINE_HEADER, value);
+    }
+}
+
+/// When the edge router gives up on a request it sent this gateway, from the
+/// header it states that in (`crate::edge_deadline`), verified with the
+/// forwarder secret this gateway presents to the API. None without that
+/// secret, or for a value that does not verify for this method and path.
+pub fn verified_caller_deadline(
+    stated: &str,
+    method: &str,
+    path: &str,
+) -> Option<std::time::SystemTime> {
+    crate::edge_deadline::verified_edge_deadline(
+        stated,
+        api_forwarder_secret()?.as_bytes(),
+        method,
+        path,
+        std::time::SystemTime::now(),
+    )
+}
 
 /// The API's forwarder secret for a request to `url`, as headers to merge in:
 /// present only when one is configured and `url`'s host is loopback. That is
@@ -26775,13 +26820,18 @@ mod attempt_deadline_tests {
             let mut request = write(Some(ten), Some(SECRET));
             state_attempt_deadline(&mut request, replay);
             let value = stated(&request).expect("the attempt states its deadline");
-            assert_eq!(value.split('.').nth(1), Some(if replay { "1" } else { "0" }));
+            assert_eq!(
+                value.split('.').nth(1),
+                Some(if replay { "1" } else { "0" })
+            );
             // Signed with the secret the attempt presents, over its method and
             // its path without the query, as the API reads them.
             let deadline = verified_edge_deadline(value, SECRET.as_bytes(), "POST", PATH, before)
                 .expect("the API can verify it");
             let ahead = deadline.duration_since(before).expect("ahead");
-            assert!(ahead > ten - Duration::from_millis(2) && ahead <= ten + Duration::from_secs(1));
+            assert!(
+                ahead > ten - Duration::from_millis(2) && ahead <= ten + Duration::from_secs(1)
+            );
         }
     }
 
@@ -26824,7 +26874,11 @@ mod attempt_deadline_tests {
             reqwest::header::HeaderValue::from_static("1800000015000.0.00"),
         );
         state_attempt_deadline(&mut request, false);
-        let values: Vec<_> = request.headers().get_all(EDGE_DEADLINE_HEADER).iter().collect();
+        let values: Vec<_> = request
+            .headers()
+            .get_all(EDGE_DEADLINE_HEADER)
+            .iter()
+            .collect();
         assert_eq!(values.len(), 1);
         assert_ne!(values[0], "1800000015000.0.00");
     }
@@ -26848,7 +26902,10 @@ mod attempt_deadline_tests {
                 }
             };
             let _ = socket.shutdown().await;
-            (String::from_utf8_lossy(&received).to_lowercase(), hung_up_at)
+            (
+                String::from_utf8_lossy(&received).to_lowercase(),
+                hung_up_at,
+            )
         });
 
         let timeout = Duration::from_millis(600);
@@ -26858,7 +26915,9 @@ mod attempt_deadline_tests {
             .header(API_FORWARDER_SECRET_HEADER, SECRET)
             .json(&serde_json::json!({"title": "t"}))
             .timeout(timeout);
-        let error = send_attempt(req, false).await.expect_err("the API never answers");
+        let error = send_attempt(req, false)
+            .await
+            .expect_err("the API never answers");
         assert!(error.is_timeout());
 
         let (received, hung_up_at) = api.await.unwrap();
@@ -26875,7 +26934,10 @@ mod attempt_deadline_tests {
         // here it comes within moments of the deadline itself.
         let early = deadline.duration_since(hung_up_at).unwrap_or_default();
         let late = hung_up_at.duration_since(deadline).unwrap_or_default();
-        assert!(early < Duration::from_millis(250), "hung up {early:?} early");
+        assert!(
+            early < Duration::from_millis(250),
+            "hung up {early:?} early"
+        );
         assert!(late < Duration::from_secs(2), "hung up {late:?} late");
     }
 }

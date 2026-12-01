@@ -168,7 +168,8 @@ pub fn attempt_header(
     path: &str,
 ) -> Option<String> {
     let deadline = attempt_deadline(SystemTime::now(), timeout, task_caller_deadline())?;
-    let deadline_unix_ms = u64::try_from(deadline.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()?;
+    let deadline_unix_ms =
+        u64::try_from(deadline.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()?;
     Some(edge_deadline_header(
         key,
         deadline_unix_ms,
@@ -241,7 +242,13 @@ mod tests {
         let too_far = edge_deadline_header(KEY, 1_800_000_961_000, false, "POST", "/mcp");
         let cases = [
             ("unsigned", "1800000060000".to_string(), "POST", "/mcp", now),
-            ("no MAC", "1800000060000.0.".to_string(), "POST", "/mcp", now),
+            (
+                "no MAC",
+                "1800000060000.0.".to_string(),
+                "POST",
+                "/mcp",
+                now,
+            ),
             ("another key", other_key, "POST", "/mcp", now),
             ("another method", good.clone(), "GET", "/mcp", now),
             ("another path", good.clone(), "POST", "/client", now),
@@ -268,7 +275,13 @@ mod tests {
                 "/mcp",
                 at(1_800_000_060_000),
             ),
-            ("further ahead than any edge deadline", too_far, "POST", "/mcp", now),
+            (
+                "further ahead than any edge deadline",
+                too_far,
+                "POST",
+                "/mcp",
+                now,
+            ),
         ];
         for (name, value, method, path, now) in cases {
             assert_eq!(
@@ -284,7 +297,10 @@ mod tests {
         let now = at(1_800_000_000_000);
         let ten = Duration::from_secs(10);
         // No caller deadline: the attempt's own timeout.
-        assert_eq!(attempt_deadline(now, ten, None), Some(at(1_800_000_010_000)));
+        assert_eq!(
+            attempt_deadline(now, ten, None),
+            Some(at(1_800_000_010_000))
+        );
         // The caller gives up later: still the attempt's own timeout.
         assert_eq!(
             attempt_deadline(now, ten, Some(at(1_800_000_060_000))),
@@ -324,7 +340,9 @@ mod tests {
         })
         .await;
         // Unix milliseconds: the stated deadline is the caller's, rounded down.
-        let difference = caller.duration_since(stated).expect("not later than the caller's");
+        let difference = caller
+            .duration_since(stated)
+            .expect("not later than the caller's");
         assert!(difference < Duration::from_millis(1));
 
         // Detached work is outside the scope: its own timeout again.

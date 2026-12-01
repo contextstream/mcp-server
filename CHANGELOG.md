@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.129
+
+- No git command the server starts can leave `.git/index.lock` behind in your repository. Every git call it makes now runs with optional locks off. Before, the background indexer's `git status` could be stopped at its time limit and leave an empty lock file that then blocked your own git commands.
+- The capsule tool no longer offers scheduled refreshes (`action=schedule`, `cron`, `refresh_shares`); nothing ever ran them. A caller that still asks for one gets the answer that scheduled refreshes are not available, marked as an error and not retried.
+- `capsule(action="schedule_list")` shows each stored schedule's status and says it never runs. Stored schedules can still be removed with `delete(action="capsule.schedule_delete")`. Older API answers behave as before.
+
 ## 1.0.128
 
 - A ticket made with `entity(kind=ticket, action=create)` that is assigned to a team, or to a member other than the caller, is now saved as shared when no visibility is stated, so the people it is assigned to can see it. A stated `is_personal` always wins. With no assignee, or assigned to the caller, the mode's default applies as before.

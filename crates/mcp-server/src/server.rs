@@ -3563,9 +3563,11 @@ mod tests {
             // path, start_line, end_line, query, kind, item_id and unlock_key.
             // Review Capsule: actions review_answer, review_answers,
             // review_credential, plus review, part, answer, reviewer,
-            // allow_answer, expires_in_hours and max_answers.
+            // allow_answer, expires_in_hours and max_answers. Action schedule
+            // and its cron and refresh_shares are no longer offered (nothing
+            // runs capsule schedules).
             "capsule",
-            "73277283c0f4ee726b51de47d580a0af538186df73f905c8b93e1be3b69ca9c5",
+            "5f801761e980fea4995e1336610ef5c2fb716eda8ca9dbf8cc35e84d81a3e00b",
         ),
         (
             "capture_plan",

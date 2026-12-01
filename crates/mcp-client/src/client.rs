@@ -15035,9 +15035,10 @@ impl ContextStreamClient {
             .await
     }
 
-    /// Register a recurring capsule refresh on a cron schedule.
-    /// Calls `POST /capsules/{capsule_id}/schedule` (Phase 4 —
-    /// plan-step-22).
+    /// Ask to register a capsule refresh on a cron schedule:
+    /// `POST /capsules/{capsule_id}/schedule`. The API refuses it with 410
+    /// Gone, since nothing runs capsule schedules; an older API stored it
+    /// (201), though nothing ever ran it either.
     pub async fn capsule_schedule(
         &self,
         capsule_id: &str,

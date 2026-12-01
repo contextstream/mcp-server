@@ -4,6 +4,7 @@
 
 - Personal knowledge stays personal. `memory(create_node)` (and its alias `create`), `memory_create_node`, `memory(import_batch)` and `memory(supersede_node)` now send the node's visibility, so a node made in personal mode or with `is_personal` set is saved as personal instead of for the whole workspace. In personal mode a new node is now personal, like the tool's other creates.
 - A decision's answer prints its stored visibility when the API returns one.
+- `import-local-memory` creates each node it imports from your local Claude auto memory as personal, and says so in its output. Nodes imported by earlier versions keep the visibility they were saved with.
 
 ## 1.0.125
 

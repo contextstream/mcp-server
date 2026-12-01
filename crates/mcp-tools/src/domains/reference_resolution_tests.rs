@@ -1600,3 +1600,227 @@ async fn an_id_that_is_nothing_is_still_refused_as_not_found() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// The start of an id, by one rule in every tool (an agent repeated a ticket
+// lookup by the 8 characters it was shown, and entity never looked it up)
+// ---------------------------------------------------------------------------
+
+const TICKET_A: Uuid = Uuid::from_u128(0x4444abcd_0000_4000_8000_000000000001);
+const TICKET_B: Uuid = Uuid::from_u128(0x4444abcd_0000_4000_8000_000000000002);
+const TICKET_C: Uuid = Uuid::from_u128(0x5555abcd_0000_4000_8000_000000000003);
+
+fn ticket_routes() -> Vec<Route> {
+    let rotated =
+        json!({"id": TICKET_C, "title": "Rotate the keys", "kind": "chore", "status": "resolved"});
+    vec![
+        route(
+            "GET",
+            "/api/v1/tickets?",
+            200,
+            items(json!([
+                {"id": TICKET_A, "title": "Fix replication lag", "kind": "bug", "status": "open"},
+                {"id": TICKET_B, "title": "Retry the export", "kind": "task", "status": "open"},
+                rotated.clone(),
+            ])),
+        ),
+        route("GET", "/api/v1/tickets/", 200, rotated.clone()),
+        route("PATCH", "/api/v1/tickets/", 200, rotated),
+        route("DELETE", "/api/v1/tickets/", 200, json!({"deleted": true})),
+    ]
+}
+
+#[tokio::test]
+async fn entity_reads_and_updates_a_ticket_by_the_start_of_its_id() {
+    let api = Api::start(ticket_routes()).await;
+
+    let result = api
+        .entity()
+        .execute(json!({"kind": "ticket", "action": "get", "id": "5555abcd"}))
+        .await
+        .expect("get by the start of an id");
+    assert!(!result.is_error, "{}", text_of(&result));
+    assert!(api.saw(&format!("GET /api/v1/tickets/{TICKET_C} ")));
+    // No title holds an id: the listing is read unfiltered, closed tickets
+    // included, and the id matched among what the caller can see.
+    let listing = api
+        .mock
+        .requests()
+        .into_iter()
+        .find(|line| line.starts_with("GET /api/v1/tickets?"))
+        .expect("the tickets were listed");
+    assert!(!listing.contains("query="), "{listing}");
+    assert!(listing.contains("include_closed=true"), "{listing}");
+
+    api.entity()
+        .execute(json!({"kind": "ticket", "action": "update", "id": "5555ABCD", "body": {"description": "x"}}))
+        .await
+        .expect("update by the start of an id");
+    assert_eq!(
+        api.writes(),
+        vec![format!("PATCH /api/v1/tickets/{TICKET_C} HTTP/1.1")]
+    );
+}
+
+#[tokio::test]
+async fn entity_answers_the_start_of_several_ids_or_a_removal_with_candidates() {
+    let api = Api::start(ticket_routes()).await;
+    for input in [
+        json!({"kind": "ticket", "action": "get", "id": "4444abcd"}),
+        json!({"kind": "ticket", "action": "update", "id": "4444abcd", "body": {"description": "x"}}),
+    ] {
+        let result = api
+            .entity()
+            .execute(input.clone())
+            .await
+            .expect("a candidate answer");
+        assert_refused(&result, "id_prefix", &[TICKET_A, TICKET_B]);
+        assert!(text_of(&result).contains("2 tickets have an id starting with \"4444abcd\""));
+    }
+    // A delete, and an update that retires the ticket, need the whole id.
+    let result = api
+        .entity()
+        .execute(json!({"kind": "ticket", "action": "delete", "id": "5555abcd"}))
+        .await
+        .expect("a candidate answer");
+    assert_refused(&result, "id_prefix", &[TICKET_C]);
+    assert!(text_of(&result).contains("this action needs the whole id"));
+    assert!(text_of(&result)
+        .ends_with("Retry: delete(action=\"entity.delete\", kind=\"ticket\", id=\"<id>\")"));
+    let result = api
+        .entity()
+        .execute(json!({"kind": "ticket", "action": "update", "id": "5555abcd", "body": {"status": "closed"}}))
+        .await
+        .expect("a candidate answer");
+    assert_refused(&result, "id_prefix", &[TICKET_C]);
+    assert_eq!(api.writes(), no_writes());
+}
+
+/// Telemetry recorded these refusals against `kind`: the message named
+/// `kind=` in its listing call before it named the argument that was wrong.
+#[tokio::test]
+async fn entity_names_id_when_an_id_names_no_ticket_on_get_and_update() {
+    let api = Api::start(ticket_routes()).await;
+    let schema = api.entity().input_schema();
+    for input in [
+        json!({"kind": "ticket", "action": "get", "id": "abcdef12"}),
+        json!({"kind": "ticket", "action": "update", "id": "abcdef12", "body": {"description": "x"}}),
+        json!({"kind": "ticket", "action": "get", "id": "quarterly billing ledger"}),
+        json!({"kind": "ticket", "action": "update", "id": "quarterly billing ledger", "body": {"description": "x"}}),
+    ] {
+        let error = api
+            .entity()
+            .execute(input.clone())
+            .await
+            .expect_err("a reference that names nothing is refused");
+        assert!(
+            matches!(
+                error,
+                mcp_types::Error::Refused {
+                    reason: mcp_types::ValidationReason::ReferenceNotFound,
+                    ..
+                }
+            ),
+            "{input}: {error}"
+        );
+        let text = error.to_string();
+        assert_eq!(
+            crate::registry::refused_argument(&schema, &text).as_deref(),
+            Some("id"),
+            "{input}: {text}"
+        );
+        assert!(
+            text.contains("Sending this call again will get this same answer."),
+            "{input}: {text}"
+        );
+        assert!(
+            text.contains("entity(kind=\"ticket\", action=\"list\")"),
+            "{input}: {text}"
+        );
+        // Only a value shaped like an id is sent to other kinds' tools.
+        assert_eq!(
+            text.contains("coordination(action=\"get\", id=...)"),
+            input["id"] == "abcdef12",
+            "{input}: {text}"
+        );
+        assert!(
+            !text.contains("entity(kind=\"ticket\", action=\"get\""),
+            "{input}: {text}"
+        );
+    }
+    assert_eq!(api.writes(), no_writes());
+}
+
+#[tokio::test]
+async fn a_memory_event_the_start_of_no_id_names_the_tools_for_other_kinds() {
+    let api = Api::start_with(|ws| {
+        vec![route(
+            "GET",
+            &format!("/api/v1/memory/events/workspace/{ws}"),
+            200,
+            items(json!([{"id": Uuid::new_v4(), "title": "Deploy retro"}])),
+        )]
+    })
+    .await;
+    let schema = api.memory().input_schema();
+    let error = api
+        .memory()
+        .execute(json!({"action": "get_event", "event_id": "abcdef12", "workspace_id": api.ws}))
+        .await
+        .expect_err("no event starts with abcdef12");
+    let text = error.to_string();
+    assert_eq!(
+        crate::registry::refused_argument(&schema, &text).as_deref(),
+        Some("event_id"),
+        "{text}"
+    );
+    for part in [
+        "it looks like the start of an id, and none of the events listed for you starts with it",
+        "Sending this call again will get this same answer.",
+        "Pass the whole 36-character id, as memory(action=\"list_events\") shows it.",
+        "coordination(action=\"get\", id=...) for a coordination item or notice",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(!text.contains("get_event"), "{text}");
+}
+
+#[tokio::test]
+async fn a_doc_and_a_plan_are_found_by_the_start_of_their_ids() {
+    let runbook = Uuid::from_u128(0x7777abcd_0000_4000_8000_000000000001);
+    let api = Api::start(doc_routes(runbook)).await;
+    let result = api
+        .memory()
+        .execute(json!({"action": "get_doc", "doc_id": "7777abcd", "workspace_id": api.ws}))
+        .await
+        .expect("get_doc by the start of an id");
+    assert!(!result.is_error, "{}", text_of(&result));
+    assert!(api.saw(&format!("GET /api/v1/docs/{runbook}")));
+    api.memory()
+        .execute(json!({"action": "update_doc", "doc_id": "7777abcd", "content": "x", "workspace_id": api.ws}))
+        .await
+        .expect("update_doc by the start of an id");
+    assert_eq!(
+        api.writes(),
+        vec![format!("PATCH /api/v1/docs/{runbook} HTTP/1.1")]
+    );
+
+    let plan = Uuid::from_u128(0x8888abcd_0000_4000_8000_000000000001);
+    let plans = json!([{"id": plan, "title": "Quality and dependency workflow redesign", "status": "active"}]);
+    let api = Api::start(plan_routes(plans, plan)).await;
+    api.session_tool()
+        .execute(json!({"action": "update_plan", "plan_id": "8888abcd", "description": "x", "workspace_id": api.ws}))
+        .await
+        .expect("update_plan by the start of an id");
+    assert_eq!(
+        api.writes(),
+        vec![format!("PATCH /api/v1/plans/{plan} HTTP/1.1")]
+    );
+    let listing = api
+        .mock
+        .requests()
+        .into_iter()
+        .find(|line| line.starts_with("GET /api/v1/plans?"))
+        .expect("the plans were listed");
+    assert!(!listing.contains("query="), "{listing}");
+}

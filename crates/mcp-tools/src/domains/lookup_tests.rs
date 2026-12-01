@@ -492,6 +492,8 @@ fn context(action: LookupAction) -> LookupContext<'static> {
         action,
         retry: "memory(action=\"delete_doc\", doc_id=\"<id>\")",
         hint: None,
+        argument: "doc_id",
+        listing: "memory(action=\"list_docs\")",
     }
 }
 
@@ -501,13 +503,8 @@ fn an_unresolved_reference_is_answered_with_candidates_in_text_and_structure() {
         candidate(1, "Deploy runbook"),
         candidate(2, "Billing export"),
     ];
-    let lookup = resolve_reference(
-        &context(LookupAction::DELETE),
-        "deploy notes",
-        &candidates,
-        || unreachable!("a partial match is not a miss"),
-    )
-    .expect("a candidate answer is not an error value");
+    let lookup = resolve_reference(&context(LookupAction::DELETE), "deploy notes", &candidates)
+        .expect("a candidate answer is not an error value");
     let Lookup::Candidates(result) = lookup else {
         panic!("a partial match must not resolve");
     };
@@ -553,7 +550,7 @@ fn an_unresolved_reference_is_answered_with_candidates_in_text_and_structure() {
 #[test]
 fn each_reason_says_what_matched_and_that_nothing_was_done() {
     let answer = |action: LookupAction, reference: &str, candidates: &[LookupCandidate]| {
-        match resolve_reference(&context(action), reference, candidates, String::new) {
+        match resolve_reference(&context(action), reference, candidates) {
             Ok(Lookup::Candidates(result)) => text_of(&result).to_string(),
             other => panic!("expected candidates, got {other:?}"),
         }
@@ -586,8 +583,7 @@ fn a_hint_and_a_long_list_are_both_reported() {
         .collect();
     let mut context = context(LookupAction::retire("updated"));
     context.hint = Some("Setting the status to \"archived\" retires the doc.");
-    let Ok(Lookup::Candidates(result)) =
-        resolve_reference(&context, "deploy runbook", &candidates, String::new)
+    let Ok(Lookup::Candidates(result)) = resolve_reference(&context, "deploy runbook", &candidates)
     else {
         panic!("eleven titles that contain the reference must not resolve");
     };
@@ -607,12 +603,11 @@ fn a_hint_and_a_long_list_are_both_reported() {
 }
 
 #[test]
-fn a_reference_that_matches_nothing_is_the_callers_not_found_error() {
+fn a_reference_that_matches_nothing_is_refused_naming_its_argument() {
     let error = resolve_reference(
         &context(LookupAction::READ),
         "billing export",
         &[candidate(1, "Deploy runbook")],
-        || "No docs found matching \"billing export\".".to_string(),
     )
     .expect_err("no shared word is a miss");
     assert!(matches!(
@@ -620,10 +615,92 @@ fn a_reference_that_matches_nothing_is_the_callers_not_found_error() {
         Error::Refused { reason: ValidationReason::ReferenceNotFound, message }
             if message.contains("No docs found")
     ));
+    // A title: the argument, that a retry gets the same answer, and the
+    // listing; nothing about other kinds of record.
     assert_eq!(
         error.to_string(),
-        "Validation error: No docs found matching \"billing export\"."
+        "Validation error: No docs found matching `doc_id` \"billing export\". Sending this call again will get this same answer. memory(action=\"list_docs\") lists your docs with their ids."
     );
+}
+
+/// An agent asked for the same record over and over, as a coordination item
+/// and then as a memory event: each refusal said only that nothing matched.
+/// A refusal now says the same call gets the same answer, what to do instead,
+/// and, for a value shaped like an id, which tools open the other kinds of
+/// record it may be.
+#[test]
+fn a_refusal_for_an_id_says_how_to_stop_retrying_and_where_else_to_look() {
+    let whole = id(42).to_string();
+    let message = not_found_message(
+        RecordKind::new("event", "events"),
+        "event_id",
+        "memory(action=\"list_events\")",
+        &whole,
+        OtherKinds::Unchecked,
+    );
+    assert_eq!(
+        message,
+        format!(
+            "No events found matching `event_id` \"{whole}\". Sending this call again will get this same answer. memory(action=\"list_events\") lists your events with their ids. If it is another kind of record's id, open it with coordination(action=\"get\", id=...) for a coordination item or notice, entity(kind=\"ticket\", action=\"get\", id=...) for a ticket, or memory(action=\"get_doc\", doc_id=...) for a doc."
+        )
+    );
+
+    // The start of an id: none listed starts with it, so the whole id is the
+    // next step; a tool never names itself among the others.
+    let message = not_found_message(
+        RecordKind::new(
+            "coordination item or notice",
+            "coordination items or notices",
+        ),
+        "id",
+        "coordination(action=\"inbox\")",
+        "abcdef12",
+        OtherKinds::Unchecked,
+    );
+    assert_eq!(
+        message,
+        "No coordination items or notices found matching `id` \"abcdef12\": it looks like the start of an id, and none of the coordination items or notices listed for you starts with it. Sending this call again will get this same answer. Pass the whole 36-character id, as coordination(action=\"inbox\") shows it. If it is another kind of record's id, open it with entity(kind=\"ticket\", action=\"get\", id=...) for a ticket, memory(action=\"get_event\", event_id=...) for a memory event, or memory(action=\"get_doc\", doc_id=...) for a doc."
+    );
+
+    // Other kinds already checked for this id are not offered again.
+    let message = not_found_message(
+        RecordKind::new("node", "nodes"),
+        "node_id",
+        "memory(action=\"list_nodes\")",
+        &whole,
+        OtherKinds::Checked("task, doc or event"),
+    );
+    assert!(
+        message.ends_with(" No task, doc or event you can see has this id either."),
+        "{message}"
+    );
+    assert!(!message.contains("open it with"), "{message}");
+
+    // The value is quoted once, and the argument is the first thing in
+    // backticks, which is how telemetry names the argument.
+    for message in [
+        not_found_message(
+            DOCS,
+            "doc_id",
+            "memory(action=\"list_docs\")",
+            "abcdef12",
+            OtherKinds::Unchecked,
+        ),
+        not_found_message(
+            DOCS,
+            "doc_id",
+            "memory(action=\"list_docs\")",
+            &whole,
+            OtherKinds::Unchecked,
+        ),
+    ] {
+        assert_eq!(
+            message.matches("abcdef12").count() + message.matches(&whole).count(),
+            1,
+            "{message}"
+        );
+        assert_eq!(message.split('`').nth(1), Some("doc_id"), "{message}");
+    }
 }
 
 #[test]
@@ -633,7 +710,6 @@ fn an_inexact_title_is_named_in_the_text_and_in_the_structured_result() {
         &context(LookupAction::UPDATE),
         "deploy runbook",
         &candidates,
-        String::new,
     ) else {
         panic!("a single title with every word resolves for an edit");
     };
@@ -665,12 +741,9 @@ fn an_inexact_title_is_named_in_the_text_and_in_the_structured_result() {
 fn an_id_or_an_exact_title_needs_no_note() {
     let candidates = [candidate(1, "Deploy runbook")];
     for reference in [id(1).to_string(), "deploy runbook".to_string()] {
-        let Ok(Lookup::Found(found)) = resolve_reference(
-            &context(LookupAction::DELETE),
-            &reference,
-            &candidates,
-            String::new,
-        ) else {
+        let Ok(Lookup::Found(found)) =
+            resolve_reference(&context(LookupAction::DELETE), &reference, &candidates)
+        else {
             panic!("an id or an exact title resolves");
         };
         assert_eq!(found, Found::by_id(id(1)));
@@ -751,40 +824,115 @@ fn the_start_of_an_id_names_the_one_record_it_begins() {
     let candidates = [with_id(PLAN_A, "Plan A"), with_id(OTHER, "Other")];
     assert_eq!(resolve("650e8400", &candidates, DOCS, false), other);
     assert_eq!(resolve(" 650E8400-E29B ", &candidates, DOCS, false), other);
-    // A removal still needs the whole id.
+    // A removal still needs the whole id: the one record is offered, not
+    // acted on.
+    let (reason, ids) = unresolved(resolve("650e8400", &candidates, DOCS, true));
+    assert_eq!(reason, Unresolved::IdPrefix);
+    assert_eq!(ids, vec![Uuid::parse_str(OTHER).unwrap()]);
+    // Two records that start the same way: neither is chosen, both are
+    // offered.
+    let twins = [with_id(PLAN_B, "Plan B"), with_id(PLAN_A, "Plan A")];
+    let (reason, ids) = unresolved(resolve("550e8400", &twins, DOCS, false));
+    assert_eq!(reason, Unresolved::IdPrefix);
     assert_eq!(
-        resolve("650e8400", &candidates, DOCS, true),
-        Outcome::NoMatch
+        ids,
+        vec![
+            Uuid::parse_str(PLAN_A).unwrap(),
+            Uuid::parse_str(PLAN_B).unwrap()
+        ]
     );
-    // Two records that start the same way: neither is chosen.
-    let twins = [with_id(PLAN_A, "Plan A"), with_id(PLAN_B, "Plan B")];
-    assert_eq!(resolve("550e8400", &twins, DOCS, false), Outcome::NoMatch);
     // Seven characters, words or a whole UUID are not the start of an id.
     assert_eq!(id_prefix("550e840"), None);
     assert_eq!(id_prefix("lazyfs gc"), None);
     assert_eq!(id_prefix(PLAN_A), None);
     assert_eq!(id_prefix("550E8400"), Some("550e8400".to_string()));
+    // Nor do they filter a listing by title.
+    assert_eq!(title_query(" 550e8400 "), None);
+    assert_eq!(title_query("deploy runbook"), Some("deploy runbook"));
+    assert_eq!(title_query("  "), None);
 }
 
 #[test]
-fn a_reference_that_starts_an_id_says_how_to_pass_it() {
+fn the_start_of_several_ids_is_answered_with_them_and_a_removal_with_its_one() {
     let twins = [with_id(PLAN_A, "Plan A"), with_id(PLAN_B, "Plan B")];
-    let Err(err) = resolve_reference(&context(LookupAction::READ), "550e8400", &twins, || {
-        "No doc found matching \"550e8400\".".to_string()
-    }) else {
+    let Ok(Lookup::Candidates(result)) =
+        resolve_reference(&context(LookupAction::READ), "550e8400", &twins)
+    else {
         panic!("two ids start with 550e8400");
     };
-    let err = err.to_string();
-    assert!(err.contains(PLAN_A) && err.contains(PLAN_B), "{err}");
-    assert!(err.contains("pass the whole one you mean"), "{err}");
-    let Err(err) = resolve_reference(&context(LookupAction::READ), "abcdef12", &twins, || {
-        "No doc found matching \"abcdef12\".".to_string()
-    }) else {
+    assert!(result.is_error, "nothing was opened");
+    let text = text_of(&result);
+    assert!(
+        text.starts_with(
+            "[CANDIDATES] 2 docs have an id starting with \"550e8400\"; nothing was opened. Pass the whole id of the one you mean:"
+        ),
+        "{text}"
+    );
+    assert!(text.contains(PLAN_A) && text.contains(PLAN_B), "{text}");
+    let structured = result.structured_content.as_ref().expect("structured");
+    assert_eq!(structured["reason"], "id_prefix");
+    assert_eq!(structured["candidates"][0]["match"], "id_prefix");
+
+    let Ok(Lookup::Candidates(result)) = resolve_reference(
+        &context(LookupAction::DELETE),
+        "550e8400-e29b",
+        &[with_id(PLAN_A, "Plan A"), with_id(OTHER, "Other")],
+    ) else {
+        panic!("a removal needs the whole id");
+    };
+    let text = text_of(&result);
+    assert!(
+        text.starts_with(
+            "[CANDIDATES] One doc has an id starting with \"550e8400-e29b\"; nothing was deleted: this action needs the whole id. Pass its whole id:"
+        ),
+        "{text}"
+    );
+    assert!(text.contains(PLAN_A) && !text.contains(OTHER), "{text}");
+    assert!(text.ends_with("Retry: memory(action=\"delete_doc\", doc_id=\"<id>\")"));
+}
+
+#[test]
+fn the_start_of_no_id_is_refused_as_naming_nothing() {
+    let twins = [with_id(PLAN_A, "Plan A"), with_id(PLAN_B, "Plan B")];
+    let Err(err) = resolve_reference(&context(LookupAction::READ), "abcdef12", &twins) else {
         panic!("no id starts with abcdef12");
     };
+    assert!(matches!(
+        err,
+        Error::Refused {
+            reason: ValidationReason::ReferenceNotFound,
+            ..
+        }
+    ));
+    let err = err.to_string();
     assert!(
-        err.to_string()
-            .contains("looks like the first characters of an id"),
+        err.contains("`doc_id` \"abcdef12\": it looks like the start of an id"),
         "{err}"
     );
+    assert!(
+        err.contains("Sending this call again will get this same answer."),
+        "{err}"
+    );
+    assert!(err.contains("Pass the whole 36-character id"), "{err}");
+}
+
+#[test]
+fn an_argument_that_takes_only_ids_never_compares_titles() {
+    let context = LookupContext {
+        kind: RecordKind::new("ticket", "tickets"),
+        action: LookupAction::UPDATE,
+        retry: "progress(action=\"report\", ticket_id=\"<id>\")",
+        hint: None,
+        argument: "ticket_id",
+        listing: "entity(kind=\"ticket\", action=\"list\")",
+    };
+    let candidates = [with_id(PLAN_A, "Plan A"), with_id(OTHER, "Deploy")];
+    let Ok(Lookup::Found(found)) = resolve_id_reference(&context, "650E8400", &candidates) else {
+        panic!("one id starts with 650e8400");
+    };
+    assert_eq!(found.id, Uuid::parse_str(OTHER).unwrap());
+    let Err(err) = resolve_id_reference(&context, "Deploy", &candidates) else {
+        panic!("a title is not an id");
+    };
+    assert!(err.to_string().contains("`ticket_id` \"Deploy\""), "{err}");
 }

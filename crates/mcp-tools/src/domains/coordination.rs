@@ -11,8 +11,15 @@ use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
 
+use crate::domains::lookup::{self, Lookup, LookupAction, LookupCandidate, LookupContext};
 use crate::registry::ToolHandler;
 use crate::schema::SchemaBuilder;
+
+/// What a coordination id names, in messages.
+const COORDINATION_RECORD: lookup::RecordKind<'static> = lookup::RecordKind::new(
+    "coordination item or notice",
+    "coordination items or notices",
+);
 
 const VALID_ACTIONS: &[&str] = &[
     "check_in", "inbox", "list", "get", "share", "ack", "reply", "dismiss", "settings",
@@ -134,19 +141,22 @@ impl CoordinationTool {
 
     /// A coordination item or notice id: a whole UUID, or the start of one (8+
     /// characters, as reports quote them) that names exactly one item or
-    /// notice in the caller's own inbox. Never another account's.
+    /// notice in the caller's own inbox. Never another account's. A start that
+    /// several entries share is answered with them; one that none has is
+    /// refused, saying what to do instead.
     async fn coordination_id(
         &self,
+        action: &str,
         raw: &str,
         param: &str,
         workspace_id: Option<Uuid>,
         project_id: Option<Uuid>,
-    ) -> Result<Uuid> {
+    ) -> Result<Lookup> {
         let raw = raw.trim();
         if let Ok(id) = Uuid::parse_str(raw) {
-            return Ok(id);
+            return Ok(Lookup::Found(lookup::Found::by_id(id)));
         }
-        if crate::domains::lookup::id_prefix(raw).is_none() {
+        if lookup::id_prefix(raw).is_none() {
             return Err(Error::refused(
                 mcp_types::ValidationReason::InvalidValue,
                 format!(
@@ -162,28 +172,25 @@ impl CoordinationTool {
             .client
             .coordination_inbox(workspace_id, project_id, session_id.as_deref(), Some(200))
             .await?;
-        let ids = ["items", "notices"]
+        let candidates: Vec<LookupCandidate> = ["items", "notices"]
             .iter()
-            .filter_map(|key| inbox.get(*key).and_then(Value::as_array))
+            .filter_map(|key| inbox_payload(&inbox).get(*key).and_then(Value::as_array))
             .flatten()
-            .filter_map(|entry| entry.get("id").and_then(Value::as_str))
-            .filter_map(|id| Uuid::parse_str(id).ok());
-        let prefix = raw.to_ascii_lowercase();
-        let mut matching = crate::domains::lookup::ids_starting_with(&prefix, ids);
-        matching.sort();
-        matching.dedup();
-        match matching.as_slice() {
-            [one] => Ok(*one),
-            _ => Err(Error::refused(
-                mcp_types::ValidationReason::ReferenceNotFound,
-                format!(
-                    "No single coordination item or notice in your inbox has {param} {}",
-                    crate::domains::lookup::id_prefix_hint(raw, &matching, false)
-                        .map(|hint| format!("starting \"{raw}\". {hint}"))
-                        .unwrap_or_else(|| format!("\"{raw}\"."))
-                ),
-            )),
-        }
+            .filter_map(|entry| LookupCandidate::from_item(entry, &["title", "reason", "summary"]))
+            .collect();
+        let retry = format!("coordination(action=\"{action}\", {param}=\"<id>\")");
+        lookup::resolve_id_reference(
+            &LookupContext {
+                kind: COORDINATION_RECORD,
+                action: LookupAction::READ,
+                retry: &retry,
+                hint: None,
+                argument: param,
+                listing: "coordination(action=\"inbox\")",
+            },
+            raw,
+            &candidates,
+        )
     }
 
     /// ack and dismiss take a notice's id, but agents also pass the id of the
@@ -378,9 +385,13 @@ impl ToolHandler for CoordinationTool {
                     .as_deref()
                     .or(input.notice_id.as_deref())
                     .ok_or_else(|| Error::Validation("id is required for get".into()))?;
-                let uuid = self
-                    .coordination_id(id, "id", workspace_id, project_id)
-                    .await?;
+                let uuid = match self
+                    .coordination_id("get", id, "id", workspace_id, project_id)
+                    .await?
+                {
+                    Lookup::Found(found) => found.id,
+                    Lookup::Candidates(candidates) => return Ok(candidates),
+                };
                 match self.client.get_coordination_item(uuid).await {
                     Ok(result) => Ok(ToolResult::with_structured(
                         format_item(&result, id),
@@ -478,9 +489,13 @@ impl ToolHandler for CoordinationTool {
                     .notice_id
                     .or(input.id)
                     .ok_or_else(|| Error::Validation("notice_id is required for ack".into()))?;
-                let uuid = self
-                    .coordination_id(&notice_id, "notice_id", workspace_id, project_id)
-                    .await?;
+                let uuid = match self
+                    .coordination_id("ack", &notice_id, "notice_id", workspace_id, project_id)
+                    .await?
+                {
+                    Lookup::Found(found) => found.id,
+                    Lookup::Candidates(candidates) => return Ok(candidates),
+                };
                 let result = match self
                     .client
                     .ack_coordination_notice(uuid, workspace_id)
@@ -511,9 +526,13 @@ impl ToolHandler for CoordinationTool {
                     .notice_id
                     .or(input.id)
                     .ok_or_else(|| Error::Validation("notice_id is required for reply".into()))?;
-                let uuid = self
-                    .coordination_id(&notice_id, "notice_id", workspace_id, project_id)
-                    .await?;
+                let uuid = match self
+                    .coordination_id("reply", &notice_id, "notice_id", workspace_id, project_id)
+                    .await?
+                {
+                    Lookup::Found(found) => found.id,
+                    Lookup::Candidates(candidates) => return Ok(candidates),
+                };
                 let message = input
                     .message
                     .as_deref()
@@ -557,9 +576,13 @@ impl ToolHandler for CoordinationTool {
                     .notice_id
                     .or(input.id)
                     .ok_or_else(|| Error::Validation("notice_id is required for dismiss".into()))?;
-                let uuid = self
-                    .coordination_id(&notice_id, "notice_id", workspace_id, project_id)
-                    .await?;
+                let uuid = match self
+                    .coordination_id("dismiss", &notice_id, "notice_id", workspace_id, project_id)
+                    .await?
+                {
+                    Lookup::Found(found) => found.id,
+                    Lookup::Candidates(candidates) => return Ok(candidates),
+                };
                 let result = match self
                     .client
                     .dismiss_coordination_notice(uuid, workspace_id)
@@ -997,7 +1020,7 @@ fn not_this_sessions_notice(notice_id: &str, error: Error) -> Error {
         Error::Http { status: 404, .. } => Error::refused(
             mcp_types::ValidationReason::ReferenceNotFound,
             format!(
-                "`notice_id` {notice_id} is not one of this session's notices. A notice belongs to the session it was delivered to; after a session moves, the same item comes back as a new notice: coordination(action=\"inbox\") lists this session's notices with their ids."
+                "`notice_id` {notice_id} is not one of this session's notices. Sending this call again will get this same answer. A notice belongs to the session it was delivered to; after a session moves, the same item comes back as a new notice: coordination(action=\"inbox\") lists this session's notices with their ids."
             ),
         ),
         other => other,
@@ -1502,9 +1525,23 @@ mod short_id_tests {
                                         "workspace_id": TestFixtures::workspace_id()}))
             .await
             .expect_err("no notice starts with abcdef12");
-        assert!(
-            err.to_string().contains("pass the whole 36-character id"),
-            "{err}"
+        let text = err.to_string();
+        // An agent tried one id as a coordination item five times and then as
+        // a memory event ten times: say the same call gets the same answer,
+        // and which tools open the other kinds of record an id may be.
+        for part in [
+            "No coordination items or notices found matching `notice_id` \"abcdef12\"",
+            "Sending this call again will get this same answer.",
+            "Pass the whole 36-character id, as coordination(action=\"inbox\") shows it.",
+            "entity(kind=\"ticket\", action=\"get\", id=...) for a ticket",
+            "memory(action=\"get_event\", event_id=...) for a memory event",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(!text.contains("coordination(action=\"get\""), "{text}");
+        assert_eq!(
+            crate::registry::refused_argument(&tool.input_schema(), &text).as_deref(),
+            Some("notice_id")
         );
         let err = tool
             .execute(
@@ -1517,6 +1554,80 @@ mod short_id_tests {
             err.to_string()
                 .contains("coordination(action=\"inbox\") lists them"),
             "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_start_of_several_ids_is_answered_with_them_and_nothing_is_done() {
+        const TWIN_A: Uuid = Uuid::from_u128(0x770e8400_e29b_41d4_a716_446655440001);
+        const TWIN_B: Uuid = Uuid::from_u128(0x770e8400_e29b_41d4_a716_446655440002);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let mut config = TestFixtures::test_config();
+        config.api_url = format!("http://{}", listener.local_addr().expect("addr"));
+        config.api_key = Some("test-key".to_string());
+        let tool = CoordinationTool::new(ContextStreamClient::new(config));
+        let seen = tokio::spawn(async move {
+            let mut lines = Vec::new();
+            while let Ok(Ok((mut socket, _))) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()).await
+            {
+                let mut buffer = vec![0u8; 16 * 1024];
+                let read = socket.read(&mut buffer).await.expect("read request");
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                lines.push(request.lines().next().unwrap_or_default().to_string());
+                let body = serde_json::json!({
+                    "items": [{"id": TWIN_A, "title": "Deploy the API"}],
+                    "notices": [{"id": TWIN_B, "item_id": TWIN_A, "reason": "Deploy request"}]
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write response");
+            }
+            lines
+        });
+        for action in ["get", "ack", "dismiss"] {
+            let param = if action == "get" { "id" } else { "notice_id" };
+            let result = tool
+                .execute(serde_json::json!({"action": action, param: "770e8400",
+                                            "workspace_id": TestFixtures::workspace_id()}))
+                .await
+                .expect("a candidate answer");
+            assert!(result.is_error, "{action}: nothing was done");
+            let text = match &result.content[0] {
+                mcp_types::tool::ContentItem::Text { text } => text.clone(),
+                other => panic!("text expected, got {other:?}"),
+            };
+            assert!(
+                text.starts_with(
+                    "[CANDIDATES] 2 coordination items or notices have an id starting with \"770e8400\""
+                ),
+                "{action}: {text}"
+            );
+            assert!(
+                text.contains(&TWIN_A.to_string()) && text.contains(&TWIN_B.to_string()),
+                "{text}"
+            );
+            assert!(
+                text.ends_with(&format!(
+                    "Retry: coordination(action=\"{action}\", {param}=\"<id>\")"
+                )),
+                "{text}"
+            );
+        }
+        let lines = seen.await.unwrap();
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.contains("/coordination/inbox")),
+            "only the inbox was read: {lines:?}"
         );
     }
 
@@ -1663,6 +1774,10 @@ mod notice_refusal_tests {
             let text = error.to_string();
             assert!(
                 text.contains("is not one of this session's notices"),
+                "{input}: {text}"
+            );
+            assert!(
+                text.contains("Sending this call again will get this same answer."),
                 "{input}: {text}"
             );
             assert!(

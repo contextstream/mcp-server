@@ -1594,14 +1594,23 @@ struct MemoryRecord {
 }
 
 impl MemoryRecord {
+    /// The call that lists this kind's ids.
+    fn listing(&self) -> String {
+        format!("memory(action=\"list_{}\")", self.kind.plural)
+    }
+
     /// What a reference that names no record says: which argument it was in,
-    /// and where the ids are.
-    fn names_nothing(&self, reference: &str) -> String {
-        let plural = self.kind.plural;
-        format!(
-            "No {plural} found matching `{}` \"{}\". Use memory(action=\"list_{plural}\") to inspect available IDs.",
-            self.id_param,
-            reference.trim()
+    /// that the same call gets the same answer, and where the ids are.
+    fn names_nothing(&self, reference: &str, other_kinds: lookup::OtherKinds<'_>) -> Error {
+        Error::refused(
+            ValidationReason::ReferenceNotFound,
+            lookup::not_found_message(
+                self.kind,
+                self.id_param,
+                &self.listing(),
+                reference,
+                other_kinds,
+            ),
         )
     }
 
@@ -1611,14 +1620,28 @@ impl MemoryRecord {
     /// the agent neither which argument nor how to find the ids (2026-11-03).
     fn unknown_id(&self, id: Uuid, error: Error) -> Error {
         match error {
-            Error::Http { status: 404, .. } => Error::refused(
-                ValidationReason::ReferenceNotFound,
-                self.names_nothing(&id.to_string()),
-            ),
+            Error::Http { status: 404, .. } => {
+                self.names_nothing(&id.to_string(), lookup::OtherKinds::Unchecked)
+            }
+            other => other,
+        }
+    }
+
+    /// [`Self::unknown_id`] after [`MemoryTool::read_elsewhere`] found the id
+    /// under no other kind: sending the agent to those kinds' getters would
+    /// only start another loop.
+    fn unknown_id_after_probe(&self, id: Uuid, error: Error) -> Error {
+        match error {
+            Error::Http { status: 404, .. } => {
+                self.names_nothing(&id.to_string(), lookup::OtherKinds::Checked(PROBED_KINDS))
+            }
             other => other,
         }
     }
 }
+
+/// The kinds [`MemoryTool::read_elsewhere`] looks an id up as.
+const PROBED_KINDS: &str = "task, todo, doc, node, event, coordination item or notice";
 
 const NODE: MemoryRecord = MemoryRecord {
     kind: RecordKind::new("node", "nodes"),
@@ -1725,10 +1748,11 @@ fn resolve_memory_reference(
             action,
             retry: &retry,
             hint,
+            argument: record.id_param,
+            listing: &record.listing(),
         },
         lookup,
         candidates,
-        || record.names_nothing(lookup),
     )
 }
 
@@ -2205,17 +2229,22 @@ async fn resolve_doc_uuid_for_action(
     }
 
     // Search as widely as the API allows, whatever `limit` the caller passed:
-    // a second doc with the same title must not fall off the page.
-    let matches = search_docs_by_title(
-        client,
-        workspace_id,
-        project_id,
-        doc_type,
-        is_personal,
-        lookup,
-        Some(DOC_LOOKUP_LIMIT),
-    )
-    .await?;
+    // a second doc with the same title must not fall off the page. No title
+    // holds the start of an id: that is matched among the docs listed.
+    let matches = if lookup::id_prefix(lookup).is_some() {
+        listed_docs(client, workspace_id, project_id, doc_type, is_personal).await?
+    } else {
+        search_docs_by_title(
+            client,
+            workspace_id,
+            project_id,
+            doc_type,
+            is_personal,
+            lookup,
+            Some(DOC_LOOKUP_LIMIT),
+        )
+        .await?
+    };
     // A doc read from a linked workspace is read only here: a title never picks one to change
     // or delete (shared knowledge never writes through a link).
     let (linked, matches): (Vec<Value>, Vec<Value>) = matches
@@ -2246,6 +2275,27 @@ async fn resolve_doc_uuid_for_action(
         lookup,
         &lookup::candidates_from_items(&matches, DOC.title_fields),
     )
+}
+
+/// One unfiltered page of the caller's docs, for the start of an id.
+async fn listed_docs(
+    client: &ContextStreamClient,
+    workspace_id: Option<Uuid>,
+    project_id: Option<Uuid>,
+    doc_type: Option<&str>,
+    is_personal: Option<bool>,
+) -> Result<Vec<Value>> {
+    let listed = client
+        .list_docs(
+            workspace_id,
+            project_id,
+            doc_type.map(str::to_string),
+            is_personal,
+            None,
+            Some(DOC_LOOKUP_LIMIT),
+        )
+        .await?;
+    Ok(listed_items(&listed).to_vec())
 }
 
 fn extract_memory_search_results(value: &Value) -> Vec<Value> {
@@ -3302,10 +3352,12 @@ fn decision_lookup_action(action: &str) -> LookupAction {
 
 /// Resolve a decision reference (an id or a title) against the typed
 /// decisions listing (all statuses). `retry` is the call to repeat with an id.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_decision_id(
     client: &ContextStreamClient,
     workspace_id: Option<Uuid>,
     project_id: Option<Uuid>,
+    argument: &str,
     lookup: &str,
     action: LookupAction,
     retry: &str,
@@ -3322,9 +3374,15 @@ pub(crate) async fn resolve_decision_id(
         .list_decisions_envelope(mcp_client::ListDecisionsParams {
             workspace_id,
             project_id,
-            query: Some(lookup.to_string()),
+            // The API filters by title; the start of an id is matched here,
+            // among the decisions listed for the caller.
+            query: lookup::title_query(lookup).map(str::to_string),
             status: Some("all".to_string()),
-            limit: Some(25),
+            limit: Some(if lookup::id_prefix(lookup).is_some() {
+                100
+            } else {
+                25
+            }),
             ..Default::default()
         })
         .await?;
@@ -3339,14 +3397,11 @@ pub(crate) async fn resolve_decision_id(
             action,
             retry,
             hint,
+            argument,
+            listing: "memory(action=\"decisions\", status=\"all\")",
         },
         lookup,
         &lookup::candidates_from_items(items, DECISION_TITLE_FIELDS),
-        || {
-            format!(
-                "No decisions match \"{lookup}\". Use memory(action=\"decisions\", query=\"{lookup}\", status=\"all\") to inspect candidates."
-            )
-        },
     )
 }
 
@@ -3401,6 +3456,7 @@ pub async fn execute_create_decision(
             client,
             scope.workspace_id,
             scope.project_id,
+            "supersedes",
             lookup,
             LookupAction::SUPERSEDE,
             "memory(action=\"create_decision\", supersedes=\"<id>\")",
@@ -3586,6 +3642,7 @@ pub async fn execute_decision_action(
         client,
         scope.workspace_id,
         scope.project_id,
+        "decision_id",
         &input.decision_id,
         lookup_action,
         &format!(
@@ -3609,6 +3666,7 @@ pub async fn execute_decision_action(
             client,
             scope.workspace_id,
             scope.project_id,
+            "successor_id",
             lookup,
             lookup_action,
             &format!(
@@ -4707,7 +4765,7 @@ impl MemoryTool {
                         if let Some(elsewhere) = self.read_elsewhere(&NODE, id, workspace_id).await {
                             return Ok(elsewhere);
                         }
-                        return Err(NODE.unknown_id(id, error));
+                        return Err(NODE.unknown_id_after_probe(id, error));
                     }
                     Err(error) => return Err(error),
                 };
@@ -5680,7 +5738,7 @@ impl MemoryTool {
                         if let Some(elsewhere) = self.read_elsewhere(&TASK, id, workspace_id).await {
                             return Ok(elsewhere);
                         }
-                        return Err(TASK.unknown_id(id, error));
+                        return Err(TASK.unknown_id_after_probe(id, error));
                     }
                     Err(error) => return Err(error),
                 };
@@ -6034,7 +6092,7 @@ impl MemoryTool {
                         if let Some(elsewhere) = self.read_elsewhere(&TODO, id, workspace_id).await {
                             return Ok(elsewhere);
                         }
-                        return Err(TODO.unknown_id(id, error));
+                        return Err(TODO.unknown_id_after_probe(id, error));
                     }
                     Err(error) => return Err(error),
                 };
@@ -6616,7 +6674,7 @@ impl MemoryTool {
                             {
                                 return Ok(elsewhere);
                             }
-                            return Err(DOC.unknown_id(id, error));
+                            return Err(DOC.unknown_id_after_probe(id, error));
                         }
                         Err(error) => return Err(error),
                     };
@@ -6628,6 +6686,31 @@ impl MemoryTool {
                 let query = doc_id.trim();
                 if query.is_empty() {
                     return Err(Error::Validation("doc_id is required".to_string()));
+                }
+                if lookup::id_prefix(query).is_some() {
+                    // The start of an id, as agents quote docs: matched among
+                    // the docs listed for the caller.
+                    let listed =
+                        listed_docs(&self.client, workspace_id, project_id, None, None).await?;
+                    let found = match resolve_memory_reference(
+                        &DOC,
+                        LookupAction::READ,
+                        "get_doc",
+                        None,
+                        query,
+                        &lookup::candidates_from_items(&listed, DOC.title_fields),
+                    )? {
+                        Lookup::Found(found) => found,
+                        Lookup::Candidates(candidates) => return Ok(candidates),
+                    };
+                    let mut result = self
+                        .client
+                        .get_doc(found.id)
+                        .await
+                        .map_err(|error| DOC.unknown_id(found.id, error))?;
+                    let text = show_doc(&mut result, input.offset, input.max_chars);
+                    consume_grounding_memory_tool(&self.session).await;
+                    return Ok(ToolResult::with_structured(text, result));
                 }
 
                 let matches = search_docs_by_title(
@@ -6642,10 +6725,7 @@ impl MemoryTool {
                 .await?;
 
                 if matches.is_empty() {
-                    return Err(Error::refused(
-                        ValidationReason::ReferenceNotFound,
-                        DOC.names_nothing(query),
-                    ));
+                    return Err(DOC.names_nothing(query, lookup::OtherKinds::Unchecked));
                 }
 
                 // The rule every reference follows (see `lookup`): one doc

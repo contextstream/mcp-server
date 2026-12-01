@@ -12796,10 +12796,12 @@ const LESSONS: RecordKind<'static> = RecordKind::new("lesson", "lessons");
 /// Resolve a lesson from a UUID or a title: typed `/lessons` listing first,
 /// events-based search when the server answers 404. `retry` is the call to
 /// repeat with an id.
+#[allow(clippy::too_many_arguments)]
 async fn resolve_lesson_target(
     client: &ContextStreamClient,
     workspace_id: Option<Uuid>,
     project_id: Option<Uuid>,
+    argument: &str,
     lookup: &str,
     limit: Option<i64>,
     action: LookupAction,
@@ -12812,12 +12814,18 @@ async fn resolve_lesson_target(
             lessons_api_available: true,
         }));
     }
-    let search_limit = limit.unwrap_or(50).clamp(10, 100);
+    // The start of an id is matched among one unfiltered page of lessons.
+    let query = lookup::title_query(lookup);
+    let search_limit = if query.is_some() {
+        limit.unwrap_or(50).clamp(10, 100)
+    } else {
+        100
+    };
     let (lessons, lessons_api_available) = match client
         .list_lessons(mcp_client::ListLessonsParams {
             workspace_id,
             project_id,
-            query: Some(lookup.to_string()),
+            query: query.map(str::to_string),
             include_superseded: Some(true),
             limit: Some(search_limit),
             ..Default::default()
@@ -12837,15 +12845,11 @@ async fn resolve_lesson_target(
             action,
             retry,
             hint: None,
+            argument,
+            listing: "session(action=\"get_lessons\")",
         },
         lookup,
         &lesson_candidates(&lessons),
-        || {
-            format!(
-                "No lessons found matching \"{}\". Use session(action=\"get_lessons\", query=\"{}\") to inspect candidates.",
-                lookup, lookup
-            )
-        },
     )?;
     Ok(match resolved {
         Lookup::Found(found) => LessonLookup::Target(LessonTarget {
@@ -13192,7 +13196,7 @@ async fn lesson_events_matching(
     let mut lessons = extract_result_items(
         &client
             .session_get_lessons(mcp_client::SessionGetLessonsParams {
-                query: Some(lookup.to_string()),
+                query: lookup::title_query(lookup).map(str::to_string),
                 limit: Some(search_limit),
                 workspace_id,
                 project_id,
@@ -16640,7 +16644,9 @@ impl ToolHandler for UpdatePlanTool {
                 .list_plans_filtered(
                     workspace_id.into(),
                     project_id,
-                    Some(lookup_value.as_str()),
+                    // The start of an id is matched here, among the plans
+                    // listed for the caller; no title holds it.
+                    lookup::title_query(&lookup_value),
                     None,
                     limit,
                 )
@@ -16652,15 +16658,15 @@ impl ToolHandler for UpdatePlanTool {
                     action,
                     retry: "session(action=\"update_plan\", plan_id=\"<id>\")",
                     hint,
+                    argument: if explicit_id.is_some() {
+                        "plan_id"
+                    } else {
+                        "query"
+                    },
+                    listing: "session(action=\"list_plans\")",
                 },
                 &lookup_value,
                 &plan_lookup_candidates(&collect_unique_plan_candidates(&[&plans])),
-                || {
-                    format!(
-                        "No plan found matching '{}'. Try session(action=\"list_plans\", query=\"{}\") to inspect candidates.",
-                        lookup_value, lookup_value
-                    )
-                },
             )?;
             match resolved {
                 Lookup::Found(found) => found,
@@ -18029,6 +18035,7 @@ impl ToolHandler for SessionTool {
                     &self.client,
                     workspace_id,
                     project_id,
+                    "lesson_id",
                     lesson_lookup.trim(),
                     input.limit,
                     LookupAction::UPDATE,
@@ -18117,6 +18124,7 @@ impl ToolHandler for SessionTool {
                     &self.client,
                     workspace_id,
                     project_id,
+                    "lesson_id",
                     lesson_lookup.trim(),
                     input.limit,
                     LookupAction::DELETE,
@@ -18168,6 +18176,7 @@ impl ToolHandler for SessionTool {
                     &self.client,
                     workspace_id,
                     project_id,
+                    "lesson_id",
                     lesson_lookup.trim(),
                     input.limit,
                     LookupAction::SUPERSEDE,
@@ -18188,6 +18197,7 @@ impl ToolHandler for SessionTool {
                         &self.client,
                         workspace_id,
                         project_id,
+                        "successor_id",
                         lookup,
                         input.limit,
                         LookupAction::SUPERSEDE,
@@ -19354,7 +19364,7 @@ pub(crate) async fn resolve_loop_plan(
         .list_plans_filtered(
             workspace_id.into(),
             scope.project_id,
-            Some(reference),
+            lookup::title_query(reference),
             None,
             Some(100),
         )
@@ -19365,14 +19375,11 @@ pub(crate) async fn resolve_loop_plan(
             action,
             retry,
             hint: None,
+            argument: "plan_id",
+            listing: "session(action=\"list_plans\")",
         },
         reference,
         &plan_lookup_candidates(&collect_unique_plan_candidates(&[&plans])),
-        || {
-            format!(
-                "No plan found matching '{reference}'. Try session(action=\"list_plans\", query=\"{reference}\") to inspect candidates."
-            )
-        },
     )
 }
 

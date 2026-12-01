@@ -691,7 +691,7 @@ impl ProgressTool {
         let ticket_id = id_argument(
             input.ticket_id.as_deref(),
             "ticket_id",
-            "the ticket's UUID (entity(kind=\"ticket\", action=\"list\") shows it)",
+            "the ticket's UUID, or its first 8 or more characters (entity(kind=\"ticket\", action=\"list\") shows it)",
         )?;
         let mut run_id = id_argument(
             input.run_id.as_deref(),
@@ -947,11 +947,55 @@ impl ProgressTool {
         }
     }
 
+    /// Replace a `ticket_id` that is the start of a ticket's id with the whole
+    /// id, by the rule `entity` follows: one ticket listed for the caller
+    /// starts with it. Several are answered with the candidates, which is
+    /// returned; none is refused, naming `ticket_id`.
+    async fn resolve_ticket_prefix(
+        &self,
+        input: &mut ProgressInput,
+        action: &str,
+    ) -> Result<Option<ToolResult>> {
+        let Some(raw) = input
+            .ticket_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|raw| super::lookup::id_prefix(raw).is_some())
+            .map(str::to_string)
+        else {
+            return Ok(None);
+        };
+        let (workspace_id, project_id) = self.scope(input).await?;
+        let retry = format!("progress(action=\"{action}\", ticket_id=\"<id>\")");
+        let lookup = super::entity::resolve_entity_reference(
+            &self.client,
+            &super::entity::EntityReference {
+                kind: "ticket",
+                argument: "ticket_id",
+                action: super::lookup::LookupAction::UPDATE,
+                retry: &retry,
+                hint: None,
+                ids_only: true,
+            },
+            &raw,
+            &workspace_id.map(|id| id.to_string()),
+            &project_id.map(|id| id.to_string()),
+        )
+        .await?;
+        Ok(match lookup {
+            super::lookup::Lookup::Found(found) => {
+                input.ticket_id = Some(found.id.to_string());
+                None
+            }
+            super::lookup::Lookup::Candidates(candidates) => Some(candidates),
+        })
+    }
+
     async fn list(&self, input: ProgressInput) -> Result<ToolResult> {
         let ticket_id = id_argument(
             input.ticket_id.as_deref(),
             "ticket_id",
-            "the ticket's UUID (entity(kind=\"ticket\", action=\"list\") shows it)",
+            "the ticket's UUID, or its first 8 or more characters (entity(kind=\"ticket\", action=\"list\") shows it)",
         )?;
         let loop_id = id_argument(
             input.loop_id.as_deref(),
@@ -1004,6 +1048,16 @@ impl ToolHandler for ProgressTool {
             .filter(|action| !action.is_empty())
             .unwrap_or("report")
             .to_ascii_lowercase();
+        let mut input = input;
+        // A run is for a ticket by its id, and agents quote tickets by the
+        // start of theirs, as entity does: resolve it the same way first.
+        let reads_ticket = matches!(action.as_str(), "get" | "list")
+            || (action == "report" && reporting_enabled());
+        if reads_ticket {
+            if let Some(answer) = self.resolve_ticket_prefix(&mut input, &action).await? {
+                return Ok(answer);
+            }
+        }
         match action.as_str() {
             "report" => self.report(input).await,
             "get" => self.get(input).await,
@@ -1310,7 +1364,7 @@ pub(crate) fn build_report(input: &ProgressInput, context: &ReportContext) -> Re
     let ticket_id = id_argument(
         input.ticket_id.as_deref(),
         "ticket_id",
-        "the ticket's UUID (entity(kind=\"ticket\", action=\"list\") shows it)",
+        "the ticket's UUID, or its first 8 or more characters (entity(kind=\"ticket\", action=\"list\") shows it)",
     )?;
     let loop_id = id_argument(
         input.loop_id.as_deref(),

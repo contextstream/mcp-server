@@ -3629,3 +3629,150 @@ async fn a_tool_run_through_the_router_counts_as_that_tool() {
     .await;
     assert!(went, "{requests:?}");
 }
+
+// ============================================================================
+// A ticket named by the start of its id, by the rule entity follows
+// ============================================================================
+
+const TWIN_A: Uuid = Uuid::from_u128(0x4444abcd_0000_4000_8000_000000000001);
+const TWIN_B: Uuid = Uuid::from_u128(0x4444abcd_0000_4000_8000_000000000002);
+
+fn ticket_listing(fixture: &Fixture) -> Value {
+    json!({"items": [
+        {"id": fixture.ticket, "title": "Parser drops the last token", "status": "open"},
+        {"id": TWIN_A, "title": "Retry the export", "status": "open"},
+        {"id": TWIN_B, "title": "Rotate the keys", "status": "resolved"},
+    ]})
+}
+
+#[tokio::test]
+async fn a_report_names_its_ticket_by_the_start_of_its_id_as_entity_does() {
+    // progress answered "ticket_id must be the ticket's UUID" to the 8
+    // characters entity and the hooks show a ticket by.
+    let fixture = Fixture::new();
+    let api = Api::start(vec![
+        ("GET /api/v1/tickets?", 200, ticket_listing(&fixture)),
+        (
+            "POST /api/v1/run-progress/report",
+            200,
+            fixture.answer("working", &["run.step"]),
+        ),
+    ])
+    .await;
+    let tool = fixture.tool(&api.base_url);
+    let prefix = fixture.ticket.to_string()[..8].to_ascii_uppercase();
+    let result = tool
+        .execute(json!({"ticket_id": prefix, "step": "Fixing the parser"}))
+        .await
+        .expect("report");
+    assert!(!result.is_error, "{}", text_of(&result));
+
+    let requests = progress_requests(&api);
+    let listing = requests
+        .iter()
+        .find(|request| request.target.starts_with("/api/v1/tickets?"))
+        .expect("the caller's tickets were listed");
+    assert_eq!(listing.method, "GET");
+    assert!(
+        listing
+            .target
+            .contains(&format!("workspace_id={}", fixture.workspace)),
+        "{}",
+        listing.target
+    );
+    assert!(!listing.target.contains("query="), "{}", listing.target);
+    let report = requests
+        .iter()
+        .find(|request| request.target == "/api/v1/run-progress/report")
+        .expect("the report was sent");
+    assert_eq!(report.body["ticket_id"], json!(fixture.ticket));
+    assert_eq!(
+        report.body["source_run_id"],
+        json!(format!("{}:{}", session_part(false), fixture.ticket))
+    );
+}
+
+#[tokio::test]
+async fn the_start_of_several_ticket_ids_is_answered_with_them_and_nothing_is_sent() {
+    let fixture = Fixture::new();
+    let api = Api::start(vec![(
+        "GET /api/v1/tickets?",
+        200,
+        ticket_listing(&fixture),
+    )])
+    .await;
+    let tool = fixture.tool(&api.base_url);
+    for arguments in [
+        json!({"ticket_id": "4444abcd", "step": "Fixing it"}),
+        json!({"action": "get", "ticket_id": "4444abcd"}),
+        json!({"action": "list", "ticket_id": "4444abcd"}),
+    ] {
+        let result = tool
+            .execute(arguments.clone())
+            .await
+            .expect("a candidate answer");
+        assert!(result.is_error, "{arguments}: nothing was reported");
+        let text = text_of(&result);
+        assert!(
+            text.starts_with("[CANDIDATES] 2 tickets have an id starting with \"4444abcd\""),
+            "{arguments}: {text}"
+        );
+        assert!(
+            text.contains(&TWIN_A.to_string()) && text.contains(&TWIN_B.to_string()),
+            "{text}"
+        );
+        let structured = result.structured_content.as_ref().expect("structured");
+        assert_eq!(structured["reason"], "id_prefix", "{arguments}");
+    }
+    assert!(
+        progress_requests(&api)
+            .iter()
+            .all(|request| request.target.starts_with("/api/v1/tickets?")),
+        "only the tickets were read"
+    );
+}
+
+#[tokio::test]
+async fn the_start_of_no_ticket_id_is_refused_naming_ticket_id() {
+    let fixture = Fixture::new();
+    let api = Api::start(vec![(
+        "GET /api/v1/tickets?",
+        200,
+        ticket_listing(&fixture),
+    )])
+    .await;
+    let tool = fixture.tool(&api.base_url);
+    let schema = tool.input_schema();
+    for arguments in [
+        json!({"ticket_id": "abcdef12", "step": "Fixing it"}),
+        json!({"action": "get", "ticket_id": "abcdef12"}),
+        json!({"action": "list", "ticket_id": "abcdef12"}),
+    ] {
+        let error = tool
+            .execute(arguments.clone())
+            .await
+            .expect_err("no ticket starts with abcdef12");
+        assert!(
+            matches!(
+                error,
+                Error::Refused {
+                    reason: mcp_types::ValidationReason::ReferenceNotFound,
+                    ..
+                }
+            ),
+            "{arguments}: {error}"
+        );
+        let text = error.to_string();
+        assert_eq!(
+            crate::registry::refused_argument(&schema, &text).as_deref(),
+            Some("ticket_id"),
+            "{arguments}: {text}"
+        );
+        for part in [
+            "Sending this call again will get this same answer.",
+            "Pass the whole 36-character id, as entity(kind=\"ticket\", action=\"list\") shows it.",
+        ] {
+            assert!(text.contains(part), "{arguments}: {text}");
+        }
+    }
+}

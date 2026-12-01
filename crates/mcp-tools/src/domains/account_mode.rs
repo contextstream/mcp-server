@@ -127,6 +127,15 @@ pub fn resolve_is_personal(
     Some(execution_mode.default_is_personal())
 }
 
+/// A stored item's visibility, said the same way for every kind of item.
+pub(crate) fn visibility_line(is_personal: bool) -> &'static str {
+    if is_personal {
+        "Visibility: personal (only you can see it)."
+    } else {
+        "Visibility: team (everyone in the workspace can see it)."
+    }
+}
+
 /// The `is_personal` a lookup by reference (get, update, delete or complete one item by its id
 /// or title) filters on: only what the caller passed, or personal while team context is
 /// degraded. The account mode's default is for what a call creates or lists; as a lookup filter,

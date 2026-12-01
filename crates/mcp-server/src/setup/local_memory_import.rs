@@ -270,6 +270,7 @@ pub async fn run(options: ImportOptions) -> Result<(usize, usize, usize)> {
                     "claude_project": memory.project_dir,
                     "name": memory.name,
                 })),
+                is_personal: None,
             })
             .await;
         match result {

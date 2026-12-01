@@ -2864,6 +2864,9 @@ pub struct CreateMemoryNodeInput {
     pub workspace_id: Option<String>,
     pub project_id: Option<String>,
     pub metadata: Option<Value>,
+    /// Passed to the API only when given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_personal: Option<bool>,
 }
 
 /// Create memory node tool handler.
@@ -2897,6 +2900,7 @@ impl ToolHandler for CreateMemoryNodeTool {
             workspace_id: None,
             project_id: None,
             metadata: input.metadata,
+            is_personal: input.is_personal,
         };
 
         let (mut result, scope) = execute_write_with_scope_recovery(
@@ -2964,6 +2968,11 @@ impl ToolHandler for CreateMemoryNodeTool {
             .string("content", "Full content/details", false)
             .uuid("workspace_id", "Workspace ID", false)
             .uuid("project_id", "Project ID", false)
+            .boolean(
+                "is_personal",
+                "true keeps the node to you, false shares it with the workspace's team. Omit for the default.",
+                false,
+            )
             .build()
     }
 }
@@ -3405,6 +3414,22 @@ pub(crate) async fn resolve_decision_id(
     )
 }
 
+/// The visibility the API stored for a decision it just created, when its
+/// answer says so (on the answer itself or on the decision inside it). The
+/// value asked for is never echoed in its place: an answer that does not say
+/// gets no line.
+fn stored_decision_visibility_line(result: &Value) -> Option<&'static str> {
+    result
+        .get("is_personal")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            result
+                .pointer("/decision/is_personal")
+                .and_then(Value::as_bool)
+        })
+        .map(crate::domains::account_mode::visibility_line)
+}
+
 /// Create a typed decision (`POST /memory/decisions`). When the server
 /// answers 404 the decision is stored as a decision event through
 /// `/memory/events` with the structured fields kept in `provenance`, and the
@@ -3520,6 +3545,10 @@ pub async fn execute_create_decision(
                 text.push_str(" — deduplicated against an existing decision");
             }
             text.push_str(".\nProgress: completed.");
+            if let Some(visibility) = stored_decision_visibility_line(&result) {
+                text.push('\n');
+                text.push_str(visibility);
+            }
             let conflict_check_notice =
                 crate::domains::grounding::decision_conflict_check_notice(&result);
             if let Some((_, notice)) = conflict_check_notice {
@@ -3586,9 +3615,13 @@ pub async fn execute_create_decision(
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
                 .to_string();
-            let text = format!(
+            let mut text = format!(
                 "Decision recorded as a memory event: {title} (ID: {event_id}).\n[PARTIAL] typed decision endpoint unavailable (404 on POST /memory/decisions); stored via /memory/events with the structured fields in provenance.\nProgress: completed."
             );
+            if let Some(visibility) = stored_decision_visibility_line(&capture) {
+                text.push('\n');
+                text.push_str(visibility);
+            }
             let structured = serde_json::json!({
                 "id": event_id,
                 "event_id": event_id,
@@ -4694,6 +4727,7 @@ impl MemoryTool {
                     workspace_id: None,
                     project_id: None,
                     metadata: input.metadata,
+                    is_personal: input.is_personal,
                 };
                 let (mut result, scope) = execute_write_with_scope_recovery(
                     &self.client,
@@ -5564,10 +5598,14 @@ impl MemoryTool {
                     .events
                     .ok_or_else(|| Error::Validation("events array is required".to_string()))?;
                 let event_count = events.len();
+                // The batch's visibility (the caller's, else the account
+                // mode's default, as for create_event) is stated on each
+                // event that states none.
                 let params = ImportMemoryEventsParams {
                     events,
                     workspace_id: None,
                     project_id: None,
+                    is_personal: input.is_personal,
                 };
                 let (mut result, scope) = execute_write_with_scope_recovery(
                     &self.client,
@@ -7599,6 +7637,7 @@ impl MemoryTool {
                     workspace_id: input.workspace_id,
                     project_id: input.project_id,
                     metadata: input.metadata,
+                    is_personal: input.is_personal,
                 };
                 let tool = CreateMemoryNodeTool::new(self.client.clone(), self.session.clone());
                 tool.execute(serde_json::to_value(&create_input).unwrap())
@@ -7953,7 +7992,7 @@ impl ToolHandler for MemoryTool {
             // Personal flag
             .boolean(
                 "is_personal",
-                "Visibility flag: true for personal, false for team-visible (for create/update/list on todos, diagrams, docs; create_event; create_decision). On update_todo/update_diagram/update_doc, pass explicitly to change visibility or omit to leave unchanged.",
+                "Visibility flag: true for personal, false for team-visible (for create/update/list on todos, diagrams, docs; create_event; create_task; create_node; create_decision; import_batch, for each event that states none). On update_todo/update_diagram/update_doc, pass explicitly to change visibility or omit to leave unchanged.",
                 false,
             )
             .build()

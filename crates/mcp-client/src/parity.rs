@@ -59,6 +59,32 @@ pub struct CreateDecisionParams {
     pub is_personal: Option<bool>,
 }
 
+/// The body of `POST /memory/decisions`. `is_personal` goes out as the
+/// caller gave it and is left out when they gave none: an omitted visibility
+/// is the API's to decide, a dropped one is a decision saved for people it
+/// was not meant for.
+fn create_decision_body(
+    params: &CreateDecisionParams,
+    workspace_id: Uuid,
+    project_id: Option<Uuid>,
+) -> Value {
+    strip_nulls(serde_json::json!({
+        "workspace_id": workspace_id,
+        "project_id": project_id,
+        "title": params.title,
+        "content": params.content,
+        "rationale": params.rationale,
+        "alternatives": params.alternatives,
+        "scope": params.scope,
+        "confidence": params.confidence,
+        "supersedes": params.supersedes,
+        "category": params.category,
+        "tags": params.tags,
+        "session_id": params.session_id,
+        "is_personal": params.is_personal,
+    }))
+}
+
 /// Body for `POST /memory/decisions/:id/actions`.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct DecisionActionParams {
@@ -247,21 +273,7 @@ impl ContextStreamClient {
                 "workspace_id is required to create a decision. Run init first.".to_string(),
             )
         })?;
-        let body = strip_nulls(serde_json::json!({
-            "workspace_id": ws_id,
-            "project_id": proj_id,
-            "title": params.title,
-            "content": params.content,
-            "rationale": params.rationale,
-            "alternatives": params.alternatives,
-            "scope": params.scope,
-            "confidence": params.confidence,
-            "supersedes": params.supersedes,
-            "category": params.category,
-            "tags": params.tags,
-            "session_id": params.session_id,
-            "is_personal": params.is_personal,
-        }));
+        let body = create_decision_body(&params, ws_id, proj_id);
         let result = self.post("/memory/decisions", body).await?;
         self.invalidate_memory_read_caches();
         Ok(result)
@@ -436,6 +448,28 @@ impl ContextStreamClient {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_decision_body_carries_is_personal_only_when_given() {
+        let workspace = Uuid::from_u128(1);
+        let body = |is_personal: Option<bool>| {
+            create_decision_body(
+                &CreateDecisionParams {
+                    title: "Keep the ledger in Postgres".to_string(),
+                    content: "One store for the ledger.".to_string(),
+                    is_personal,
+                    ..Default::default()
+                },
+                workspace,
+                None,
+            )
+        };
+        assert_eq!(body(Some(true))["is_personal"], json!(true));
+        assert_eq!(body(Some(false))["is_personal"], json!(false));
+        let unstated = body(None);
+        assert!(unstated.get("is_personal").is_none(), "{unstated}");
+        assert_eq!(unstated["title"], "Keep the ledger in Postgres");
+    }
 
     #[test]
     fn legacy_array_is_wrapped_with_degraded_entry() {

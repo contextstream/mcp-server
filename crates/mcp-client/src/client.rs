@@ -16920,7 +16920,9 @@ impl ContextStreamClient {
                 )
             });
 
-        // Step 2: Create new replacement node with updated content
+        // Step 2: Create new replacement node with updated content. The
+        // replacement of a personal node stays personal: created without a
+        // visibility it would be the whole workspace's to read.
         let create_params = CreateMemoryNodeParams {
             node_type,
             title,
@@ -16928,6 +16930,7 @@ impl ContextStreamClient {
             workspace_id,
             project_id,
             metadata: None,
+            is_personal: node_is_personal(&existing).then_some(true),
         };
         let created_raw = self.create_memory_node(create_params).await?;
         let created = unwrap_api_response(created_raw);
@@ -23380,6 +23383,10 @@ pub struct CreateMemoryNodeParams {
     pub project_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Value>,
+    /// The node's visibility, sent only when the caller set it; the API's
+    /// default stands otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_personal: Option<bool>,
 }
 
 impl CreateMemoryNodeParams {
@@ -23409,6 +23416,11 @@ impl CreateMemoryNodeParams {
 
         if let Some(content) = &self.content {
             body["details"] = serde_json::Value::String(content.clone());
+        }
+        // A knowledge node has no `is_personal` field of its own: the API
+        // reads its visibility from `context.is_personal`.
+        if let Some(is_personal) = self.is_personal {
+            body["context"] = serde_json::json!({ "is_personal": is_personal });
         }
 
         strip_nulls(body)
@@ -23573,6 +23585,10 @@ pub struct ImportMemoryEventsParams {
     pub workspace_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<Uuid>,
+    /// The batch's visibility, stated on each event that states none. Sent
+    /// only when the caller set it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_personal: Option<bool>,
 }
 
 impl ImportMemoryEventsParams {
@@ -23581,7 +23597,12 @@ impl ImportMemoryEventsParams {
         let (workspace_id, project_id) =
             scope_ids_with_defaults(self.workspace_id, self.project_id, config);
         strip_nulls(serde_json::json!({
-            "events": scope_import_events(self.events, workspace_id, project_id),
+            "events": scope_import_events(
+                self.events,
+                workspace_id,
+                project_id,
+                self.is_personal,
+            ),
             "workspace_id": workspace_id,
             "project_id": project_id,
         }))
@@ -23591,11 +23612,13 @@ impl ImportMemoryEventsParams {
 /// The API reads each imported event's own workspace and project, not the
 /// batch's: an event without them was refused ("workspace_id is required")
 /// even with the batch scoped (#406). Fill them from the batch where the
-/// event has none.
+/// event has none. The batch's `is_personal` is filled in the same way: an
+/// event that states its own keeps it.
 fn scope_import_events(
     events: Vec<serde_json::Value>,
     workspace_id: Option<Uuid>,
     project_id: Option<Uuid>,
+    is_personal: Option<bool>,
 ) -> Vec<serde_json::Value> {
     events
         .into_iter()
@@ -23607,10 +23630,31 @@ fn scope_import_events(
                         object.insert(key.to_string(), serde_json::json!(value));
                     }
                 }
+                let unstated = object
+                    .get("is_personal")
+                    .is_none_or(serde_json::Value::is_null);
+                if let (true, Some(is_personal)) = (unstated, is_personal) {
+                    object.insert("is_personal".to_string(), serde_json::json!(is_personal));
+                }
             }
             event
         })
         .collect()
+}
+
+/// Whether a knowledge node, as the API returns it, is a personal one: its
+/// `context` says `is_personal`, or scopes it to one person.
+fn node_is_personal(node: &serde_json::Value) -> bool {
+    let Some(context) = node.get("context") else {
+        return false;
+    };
+    context.get("is_personal").and_then(|v| v.as_bool()) == Some(true)
+        || context
+            .get("scope_type")
+            .and_then(|v| v.as_str())
+            .is_some_and(|scope| {
+                scope.eq_ignore_ascii_case("user") || scope.eq_ignore_ascii_case("personal")
+            })
 }
 
 /// Update memory node parameters.
@@ -33304,11 +33348,123 @@ mod tests {
             ],
             Some(workspace),
             None,
+            None,
         );
         assert_eq!(events[0]["workspace_id"], workspace.to_string());
         assert_eq!(events[1]["workspace_id"], other.to_string());
         assert_eq!(events[2]["workspace_id"], workspace.to_string());
         assert!(events[0].get("project_id").is_none());
+        // No visibility given for the batch: none is stated for an event.
+        assert!(events[0].get("is_personal").is_none());
+    }
+
+    #[test]
+    fn an_import_body_states_is_personal_on_each_event_only_when_given() {
+        let body = |is_personal: Option<bool>| {
+            ImportMemoryEventsParams {
+                events: vec![
+                    serde_json::json!({"event_type": "note", "title": "a"}),
+                    serde_json::json!({"event_type": "note", "title": "b", "is_personal": false}),
+                    serde_json::json!({"event_type": "note", "title": "c", "is_personal": null}),
+                ],
+                workspace_id: Some(Uuid::from_u128(1)),
+                project_id: None,
+                is_personal,
+            }
+            .with_defaults(&Config::default())
+        };
+        let personal = body(Some(true));
+        assert_eq!(personal["events"][0]["is_personal"], true);
+        // An event that states its own keeps it.
+        assert_eq!(personal["events"][1]["is_personal"], false);
+        assert_eq!(personal["events"][2]["is_personal"], true);
+        let shared = body(Some(false));
+        assert_eq!(shared["events"][0]["is_personal"], false);
+        let unstated = body(None);
+        assert!(
+            unstated["events"][0].get("is_personal").is_none(),
+            "{unstated}"
+        );
+        assert_eq!(unstated["events"][1]["is_personal"], false);
+        for body in [&personal, &shared, &unstated] {
+            assert!(body.get("is_personal").is_none(), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_node_body_carries_is_personal_only_when_given() {
+        // A knowledge node's visibility is `context.is_personal`.
+        let body = |is_personal: Option<bool>| {
+            CreateMemoryNodeParams {
+                node_type: "fact".to_string(),
+                title: "The ledger is in Postgres".to_string(),
+                workspace_id: Some(Uuid::from_u128(1)),
+                is_personal,
+                ..Default::default()
+            }
+            .with_defaults(&Config::default())
+        };
+        assert_eq!(body(Some(true))["context"]["is_personal"], true);
+        assert_eq!(body(Some(false))["context"]["is_personal"], false);
+        let unstated = body(None);
+        assert!(unstated.get("context").is_none(), "{unstated}");
+        assert!(unstated.get("is_personal").is_none(), "{unstated}");
+    }
+
+    #[tokio::test]
+    async fn superseding_a_personal_node_keeps_the_replacement_personal() {
+        let workspace = Uuid::from_u128(1);
+        let old = Uuid::from_u128(2);
+        let new = Uuid::from_u128(3);
+        let existing = |context: serde_json::Value| {
+            serde_json::json!({"success": true, "data": {
+                "id": old, "workspace_id": workspace, "node_type": "Fact",
+                "summary": "Old", "context": context
+            }})
+            .to_string()
+        };
+        let created = serde_json::json!({"success": true, "data": {"id": new}}).to_string();
+        let marked = serde_json::json!({"success": true, "data": {}}).to_string();
+        let create_body = |context: serde_json::Value| {
+            let responses = vec![
+                ("200 OK", existing(context)),
+                ("200 OK", created.clone()),
+                ("200 OK", marked.clone()),
+            ];
+            async move {
+                let (client, server) = client_with_http_sequence(responses).await;
+                client
+                    .supersede_memory_node(
+                        old,
+                        SupersedeMemoryNodeParams {
+                            new_content: "New".to_string(),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("supersede");
+                let requests = server.await.expect("server");
+                assert!(requests[1].starts_with("POST /api/v1/memory/nodes "));
+                let body = requests[1].split("\r\n\r\n").nth(1).expect("body");
+                serde_json::from_str::<serde_json::Value>(body).expect("JSON body")
+            }
+        };
+        for personal in [
+            serde_json::json!({"is_personal": true}),
+            serde_json::json!({"scope_type": "user", "scope_id": "someone"}),
+        ] {
+            let body = create_body(personal.clone()).await;
+            assert_eq!(body["context"]["is_personal"], true, "{personal}: {body}");
+        }
+        // A node that is not personal is replaced as before: nothing stated.
+        for shared in [
+            serde_json::json!({"is_personal": false}),
+            serde_json::json!({"code_refs": []}),
+            serde_json::Value::Null,
+        ] {
+            let body = create_body(shared.clone()).await;
+            assert!(body.get("context").is_none(), "{shared}: {body}");
+        }
     }
 
     #[test]
@@ -34077,6 +34233,7 @@ mod tests {
                     workspace_id: Some(Uuid::from_u128(1)),
                     project_id: None,
                     metadata: None,
+                    is_personal: None,
                 })
                 .await
                 .expect("create node");

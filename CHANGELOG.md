@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.136
+
+- `contextstream-mcp doctor` and `setup` no longer stop with no output when a Codex hook exits before reading its input.
+
 ## 1.0.135
 
 - Files Git tracks are indexed even when .gitignore, .git/info/exclude or a global excludes file lists them. The repository's own .ignore, .contextignore, .p4ignore and .contextstream/ignore still keep files out.

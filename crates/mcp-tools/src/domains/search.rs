@@ -9216,6 +9216,9 @@ async fn search_one_related_project(
     params.installation_id = None;
     params.checkout_locator = None;
     params.hot_paths_hint = None;
+    // Only the related project's own results are shown; the code of linked
+    // workspaces it would also search is discarded, so it is not searched.
+    params.linked = Some(false);
     let outcome = tokio::time::timeout(
         RELATED_SEARCH_TIMEOUT,
         run_search_for_mode(&client, requested_mode, params, &query, false),
@@ -11427,6 +11430,7 @@ impl SearchTool {
                     include_memory: Some(false),
                     hot_paths_hint: None,
                     session_id: mcp_client::get_task_mcp_session_id(),
+                    linked: None,
                 };
                 // One absolute MCP budget owns both attempts. Guided consumes
                 // at most its primary share; hybrid receives only the wall
@@ -12611,6 +12615,7 @@ impl SearchTool {
             offset: resolved_offset,
             include_memory,
             hot_paths_hint: hot_paths_hint.clone(),
+            linked: None,
         };
         let allow_broad_fallbacks = input.cursor.is_none()
             && mode_auto_selected

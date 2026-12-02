@@ -10185,3 +10185,73 @@ mod stage_timing_tests {
         }
     }
 }
+
+/// A related-project search asks the API not to search linked workspaces
+/// beside it: only the related project's own results are shown, so linked
+/// code it found would be discarded. The primary search still asks for it.
+mod related_search_linked_tests {
+    use super::*;
+
+    fn one_hit_body() -> String {
+        serde_json::to_string(&SearchResponse {
+            results: vec![mcp_types::api::SearchResult {
+                id: "r0".to_string(),
+                file_path: Some("src/lib.rs".to_string()),
+                score: Some(0.9),
+                ..Default::default()
+            }],
+            total: Some(1),
+            ..SearchResponse::default()
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_related_search_sends_linked_false_and_keeps_its_results() {
+        let (base_url, requests, server) =
+            spawn_search_recording_server(vec![RecordingHttpResponse {
+                expected_path: "/search/keyword",
+                status: 200,
+                body: one_hit_body(),
+                delay: std::time::Duration::ZERO,
+            }]);
+        let mut config = TestFixtures::test_config();
+        config.api_url = base_url;
+        let client = ContextStreamClient::new(config);
+        let query = format!("related linked phrase {}", uuid::Uuid::new_v4().simple());
+        let base = SearchParams {
+            query: query.clone(),
+            workspace_id: Some(uuid::Uuid::new_v4()),
+            ..Default::default()
+        };
+        let project = crate::domains::working_set::RelatedProject {
+            id: uuid::Uuid::new_v4(),
+            name: "neighbour".to_string(),
+        };
+
+        let outcome =
+            search_one_related_project(client, SearchMode::Keyword, base, query, project).await;
+
+        let (_, body) = requests
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("the related search request");
+        server.join().unwrap();
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["linked"], json!(false));
+        assert_eq!(body["limit"], json!(RELATED_RESULTS_PER_PROJECT));
+        let section = match outcome {
+            RelatedSearchOutcome::Answered(Some(section)) => section,
+            _ => panic!("the related search answered with its hit"),
+        };
+        assert_eq!(section.hits.len(), 1);
+        assert_eq!(section.hits[0].file_path.as_deref(), Some("src/lib.rs"));
+    }
+
+    #[test]
+    fn a_search_that_does_not_say_leaves_linked_to_the_api() {
+        let source = include_str!("search.rs");
+        let body = &source[source.find("    async fn execute_inner(").unwrap()..];
+        // The primary search's parameters leave `linked` unset.
+        assert!(body.contains("            linked: None,\n        };"));
+    }
+}

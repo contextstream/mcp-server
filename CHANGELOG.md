@@ -3,6 +3,17 @@
 ## 1.0.131
 
 - Search answers no longer wait up to 2.5 s for related projects. The searches of the related projects in your working set now start beside the main search, and the answer waits at most a quarter of a second more for them once its own results are ready. Results and ranking for your own project are unchanged.
+- Related-project sections no longer go missing: on the hosted server the related searches run with your credentials, an answer that came back without your working set is no longer remembered for five minutes as "no related projects", and a skipped related step says why.
+- Related-project searches no longer also search your linked workspaces, whose results were not shown; what you see is unchanged.
+- Getting or updating a ticket or other entity by the start of its id or by its title also finds one filed under another project of your workspace when you did not name a project. A named project is still the only one searched, and a removal never acts on a title found this way.
+- A refused ticket list filter now names the key, what it takes and the keys the list reads, instead of a bare HTTP 400. A wrong argument type says what the argument takes, and a missing required argument is named.
+- Memory node actions take the workspace and project the connection names when the session has none, as the other tools do.
+- `context` in fast mode keeps its fast route when it saves the exchange, once the API confirms the save; until then it takes the full path as before.
+- `graph(action="entity_upsert")` takes an optional `is_personal`.
+- Live indexing: edits made with shell commands reach the index, files restored outside the agent are sent again, and an upload cut at its deadline releases what it held so later edits are still sent.
+- Setup's outcome card shows what it found in your repository right away: files, languages and whether it is ready for MachineStream.
+- On the hosted server, each API call states the caller's deadline, and each search records where it spent its time (stage names and numbers only, never your query or paths).
+- The macOS binaries now build byte-for-byte the same from the same source.
 
 ## 1.0.130
 

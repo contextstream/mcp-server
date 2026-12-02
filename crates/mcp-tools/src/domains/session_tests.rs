@@ -3340,7 +3340,8 @@ mod recall_augmentation_tests {
 }
 
 mod knowledge_excerpt_tests {
-    use super::{format_recall_augmented_text, render_decision_trace};
+    use super::LessonWarningLine;
+    use super::{format_recall_augmented_text, lesson_line_body, render_decision_trace};
     use crate::domains::excerpt::ANSWER_CHARS;
     use serde_json::json;
 
@@ -3360,6 +3361,7 @@ mod knowledge_excerpt_tests {
         "90909090-9090-4090-8090-909090909090",
         "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
     ];
+    const NONE_RECORDED: &str = "rationale: none recorded (this decision was saved without one)";
 
     /// `count` sentences of 40 characters, 41 * count - 1 in all.
     fn sentences(count: usize) -> String {
@@ -3367,6 +3369,10 @@ mod knowledge_excerpt_tests {
             .map(|n| format!("Sentence {n:03} says a little more in here."))
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    fn elsewhere(action: &str, argument: &str, id: &str) -> String {
+        format!("rationale: not part of this answer; memory(action=\"{action}\", {argument}=\"{id}\") shows it, or says none was recorded")
     }
 
     /// One decision as recall returns it: its event, its node, and the
@@ -3386,7 +3392,7 @@ mod knowledge_excerpt_tests {
     }
 
     #[test]
-    fn recall_shows_a_short_decision_whole_once_and_says_where_its_why_is() {
+    fn recall_shows_a_short_decision_whole_once_and_says_where_its_rationale_is() {
         // The report: a 404-character decision showed its first 200, cut
         // mid-word, three times over; the facts that answered two of three
         // questions came after the cut.
@@ -3399,9 +3405,27 @@ mod knowledge_excerpt_tests {
             answer.contains("Sentence 010 says a little more in here.\n"),
             "{answer}"
         );
-        // The node row and the decision match carry the same text: said, not repeated.
+        // Every row carries its id: a row shown whole, or as "the text
+        // above", had no id anywhere in the answer.
+        assert!(
+            answer.contains(&format!("**Linear history per branch** (id: {EVENT})\n")),
+            "{answer}"
+        );
         assert_eq!(
-            answer.matches("[same text as an item above]").count(),
+            answer
+                .matches(&format!("**Linear history per branch** (id: {NODE})\n"))
+                .count(),
+            2,
+            "{answer}"
+        );
+        // The node row and the decision match carry the same text: said,
+        // not repeated, with the call for their own record.
+        assert_eq!(
+            answer
+                .matches(&format!(
+                    "[same text as an item above; this record: memory(action=\"get_node\", node_id=\"{NODE}\")]"
+                ))
+                .count(),
             2,
             "{answer}"
         );
@@ -3409,41 +3433,54 @@ mod knowledge_excerpt_tests {
         // three decisions that have one were called "not recorded"), so the
         // answer names the call that shows it.
         assert!(
-            answer.contains(&format!(
-                "   why: not part of this answer; memory(action=\"get_node\", node_id=\"{NODE}\") shows the rationale, or says none was saved\n"
-            )),
+            answer.contains(&format!("   {}\n", elsewhere("get_node", "node_id", NODE))),
             "{answer}"
         );
-        assert!(!answer.contains("why: not recorded"), "{answer}");
+        assert!(!answer.contains("none recorded (this"), "{answer}");
         assert!(!answer.contains("excerpt:"), "{answer}");
     }
 
     #[test]
-    fn recall_shows_the_rationale_a_decision_carries_and_no_marker() {
-        let mut decision = json!({"id": NODE, "node_id": NODE, "summary": "Use Postgres",
+    fn recall_shows_the_rationale_a_decision_carries() {
+        let rationale = "The team already runs it. ".repeat(12);
+        let decision = json!({"id": NODE, "node_id": NODE, "summary": "Use Postgres",
             "details": "Postgres for the store.",
-            "structured": {"rationale": "The team already runs it. ".repeat(12)}});
-        let answer = format_recall_augmented_text(
-            "postgres",
-            &[],
-            std::slice::from_ref(&decision),
-            &[],
-            &[],
-        );
+            "structured": {"rationale": rationale}});
+        let answer = format_recall_augmented_text("postgres", &[], &[decision], &[], &[]);
         assert!(answer.contains("   Postgres for the store.\n"), "{answer}");
         assert!(
+            answer.contains(&format!("   rationale: {}\n", rationale.trim_end())),
+            "{answer}"
+        );
+        assert!(!answer.contains("not part of this answer"), "{answer}");
+        // "because" in the text is not a rationale: the reader is still
+        // told where the rationale is read.
+        let in_text = json!({"id": NODE, "node_id": NODE, "summary": "Use Postgres",
+            "details": "Postgres, because the team already runs it."});
+        let answer = format_recall_augmented_text("postgres", &[], &[in_text], &[], &[]);
+        assert!(
+            answer.contains(&elsewhere("get_node", "node_id", NODE)),
+            "{answer}"
+        );
+        // A row that carries the decision's fields says none was recorded.
+        let typed = json!({"id": NODE, "node_id": NODE, "summary": "Use Postgres",
+            "details": "Postgres for the store.", "structured": {"scope": "project"}});
+        let answer = format_recall_augmented_text("postgres", &[], &[typed], &[], &[]);
+        assert!(
+            answer.contains(&format!("   {NONE_RECORDED}\n")),
+            "{answer}"
+        );
+        // A decision that is still its event is read as an event.
+        let from_event = json!({"id": EVENT, "source": "event", "summary": "Use Postgres",
+            "details": sentences(60)});
+        let answer = format_recall_augmented_text("postgres", &[], &[from_event], &[], &[]);
+        assert!(
             answer.contains(&format!(
-                "   rationale: {}\n",
-                "The team already runs it. ".repeat(12).trim_end()
+                "read the rest with memory(action=\"get_event\", event_id=\"{EVENT}\")]\n   {}\n",
+                elsewhere("get_event", "event_id", EVENT)
             )),
             "{answer}"
         );
-        assert!(!answer.contains("why:"), "{answer}");
-        // A reason in the text counts too.
-        decision["structured"] = json!({});
-        decision["details"] = json!("Postgres, because the team already runs it.");
-        let answer = format_recall_augmented_text("postgres", &[], &[decision], &[], &[]);
-        assert!(!answer.contains("why:"), "{answer}");
     }
 
     #[test]
@@ -3469,7 +3506,8 @@ mod knowledge_excerpt_tests {
     }
 
     #[test]
-    fn recall_marks_the_start_of_a_doc_the_api_sent_as_an_excerpt() {
+    fn recall_reads_a_doc_as_a_doc_and_says_when_the_api_sent_only_its_start() {
+        // With the length the row gives.
         let docs = vec![json!({"id": DOC, "doc_id": DOC, "title": "Runbook",
             "content_preview": sentences(10), "content_chars": 54_304})];
         let answer = format_recall_augmented_text("runbook", &[], &[], &docs, &[]);
@@ -3479,6 +3517,22 @@ mod knowledge_excerpt_tests {
             )),
             "{answer}"
         );
+        assert!(
+            answer.contains(&format!("**Runbook** (id: {DOC})")),
+            "{answer}"
+        );
+        // A doc row with only an `id` was read with get_node. And 4,096
+        // characters, the most the API sends, is not the doc's length.
+        let docs = vec![json!({"id": DOC, "title": "Runbook",
+                               "content_preview": sentences(100)})];
+        let answer = format_recall_augmented_text("runbook", &[], &[], &docs, &[]);
+        assert!(
+            answer.contains(&format!(
+                "[excerpt: 1,188 of more than 4,099 characters; read the rest with memory(action=\"get_doc\", doc_id=\"{DOC}\")]"
+            )),
+            "{answer}"
+        );
+        assert!(!answer.contains("get_node"), "{answer}");
     }
 
     #[test]
@@ -3486,7 +3540,7 @@ mod knowledge_excerpt_tests {
         // Five events and eight decisions of about 1,000 characters each.
         let memory: Vec<_> = (0..5)
             .map(|n| {
-                json!({"id": format!("00000000-0000-4000-8000-00000000000{n}"), "kind": "event",
+                json!({"id": IDS[n], "event_id": IDS[n], "kind": "event",
                    "event_type": "note", "title": format!("Note {n}"),
                    "content_preview": format!("Note {n}. {}", sentences(24))})
             })
@@ -3501,11 +3555,12 @@ mod knowledge_excerpt_tests {
         let answer = format_recall_augmented_text("q", &memory, &decisions, &[], &[]);
         let shown: usize = answer.matches("says a little more in here.").count() * 40;
         assert!(shown <= ANSWER_CHARS, "{shown}");
-        // Six items are whole; the rest name the call that reads them.
+        // Six items are whole; the rest name the call that reads them, on
+        // one line each.
         assert_eq!(answer.matches("Sentence 024").count(), 6, "{answer}");
         assert_eq!(
             answer
-                .matches("[text not shown, to keep this answer short:")
+                .matches("[text not shown: 1,009 characters; read it with")
                 .count(),
             7,
             "{answer}"
@@ -3516,6 +3571,11 @@ mod knowledge_excerpt_tests {
                 IDS[7]
             )),
             "{answer}"
+        );
+        // One line about the rationale: for the decision that was shown.
+        assert_eq!(
+            answer.matches("rationale: not part of this answer").count(),
+            1
         );
         // Nothing ends mid-sentence.
         for line in answer.lines().filter(|line| line.contains("Sentence")) {
@@ -3533,21 +3593,49 @@ mod knowledge_excerpt_tests {
             {"id": NODE, "title": "Use Postgres", "status": "active",
              "details": "Postgres for the store.",
              "structured": {"rationale": rationale}},
-            {"id": EVENT, "title": "Linear history", "status": "active",
+            {"id": EVENT, "title": "Linear history", "status": "active", "source": "event",
              "details": sentences(60), "structured": {"scope": "project"}}
         ]});
         let text = render_decision_trace("why", &result);
         // 327 characters: cut at 160 before.
         assert!(
-            text.contains(&format!("   rationale: {rationale}\n")),
-            "{text}"
-        );
-        assert!(
             text.contains(&format!(
-                "[excerpt: 1,188 of 2,459 characters; read the rest with memory(action=\"get_node\", node_id=\"{EVENT}\")]\n   why: not recorded"
+                "   Postgres for the store.\n   rationale: {rationale}\n"
             )),
             "{text}"
         );
+        // A decision that is still its event names get_event, not get_node.
+        assert!(
+            text.contains(&format!(
+                "[excerpt: 1,188 of 2,459 characters; read the rest with memory(action=\"get_event\", event_id=\"{EVENT}\")]\n   {NONE_RECORDED}\n"
+            )),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_lesson_warning_cuts_long_guidance_at_a_sentence_and_names_the_lesson() {
+        let line = LessonWarningLine {
+            title: "Quote paths".to_string(),
+            guidance: sentences(20),
+            id: Some(EVENT.to_string()),
+            ..LessonWarningLine::default()
+        };
+        let body = lesson_line_body(&line);
+        // 500 characters cut mid-word before.
+        assert!(
+            body.starts_with(&format!(
+                "Quote paths: {} [excerpt: 491 of 819 characters; read the rest with memory(action=\"get_event\", event_id=\"{EVENT}\")] id={EVENT}",
+                sentences(12)
+            )),
+            "{body}"
+        );
+        let short = LessonWarningLine {
+            title: "Quote paths".to_string(),
+            guidance: "Quote every path.".to_string(),
+            ..LessonWarningLine::default()
+        };
+        assert_eq!(lesson_line_body(&short), "Quote paths: Quote every path.");
     }
 }
 
@@ -6904,7 +6992,7 @@ mod typed_item_formatting_tests {
         assert!(text.contains("\n   Probe (bilby134651).\n"), "{text}");
         assert!(!text.contains("rationale: Probe"), "{text}");
         assert!(
-            text.contains("\n   why: not part of this answer; memory(action=\"get_node\", node_id=\"11111111-1111-4111-8111-111111111111\") shows the rationale, or says none was saved\n"),
+            text.contains("\n   rationale: not part of this answer; memory(action=\"get_node\", node_id=\"11111111-1111-4111-8111-111111111111\") shows it, or says none was recorded\n"),
             "{text}"
         );
         assert_eq!(
@@ -9608,6 +9696,78 @@ fn a_page_of_plans_says_where_it_sits() {
     // At the API's most of 100 a full page may have more.
     let hundred = Value::Array((0..100).map(|i| json!({"id": i.to_string()})).collect());
     assert!(take_plan_page(hundred, 100).1);
+}
+
+#[test]
+fn a_lessons_page_keeps_inside_its_budget_and_names_the_call_that_reads_a_lesson() {
+    // A lesson is a memory event: the call an excerpt names is get_event.
+    // The list showed 1,000 characters of every lesson, cut mid-word, with
+    // no limit on the page; and with no budget at all it would show
+    // 120,000 characters for limit=100.
+    const IDS: [&str; 5] = [
+        "10101010-1010-4010-8010-101010101010",
+        "20202020-2020-4020-8020-202020202020",
+        "30303030-3030-4030-8030-303030303030",
+        "40404040-4040-4040-8040-404040404040",
+        "50505050-5050-4050-8050-505050505050",
+    ];
+    let sentences = |count: usize| {
+        (1..=count)
+            .map(|n| format!("Sentence {n:03} says a little more in here."))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut items: Vec<Value> = vec![json!({"id": IDS[0], "title": "A long one",
+        "severity": "high", "prevention": sentences(60)})];
+    items.extend((0..14).map(|n| {
+        json!({"id": IDS[n % 5], "title": format!("Lesson {n:02}"), "severity": "medium",
+               "prevention": format!("Lesson {n:02}. {}", sentences(24))})
+    }));
+    let page = json!({"items": items, "total": 15, "degraded": [],
+                      "schema_version": "lessons.v1"});
+    let text = result_text(&render_typed_lessons_result(page, None, 0));
+    // The long one: 1,188 of its 2,459 characters, up to a sentence end.
+    assert!(
+        text.contains(&format!(
+            "Sentence 029 says a little more in here. [excerpt: 1,188 of 2,459 characters; read the rest with memory(action=\"get_event\", event_id=\"{}\")]",
+            IDS[0]
+        )),
+        "{text}"
+    );
+    // Then ten lessons of 994 characters whole, one that gets the 872
+    // characters left up to a sentence end (12,000 in all), and three
+    // listed with the call that reads them. ("Sentence 024" is in the long
+    // one's excerpt and in each whole lesson.)
+    assert_eq!(text.matches("Sentence 024").count(), 11, "{text}");
+    assert_eq!(
+        text.matches("Sentence 024 says a little more in here.\n")
+            .count(),
+        10
+    );
+    assert_eq!(
+        text.matches(
+            "[excerpt: 871 of 994 characters; read the rest with memory(action=\"get_event\""
+        )
+        .count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        text.matches(
+            "[text not shown: 994 characters; read it with memory(action=\"get_event\", event_id="
+        )
+        .count(),
+        3,
+        "{text}"
+    );
+    // Two lessons that say the same each say it.
+    let twins = json!({"items": [
+        {"id": IDS[0], "title": "One", "severity": "low", "prevention": sentences(10)},
+        {"id": IDS[1], "title": "Two", "severity": "low", "prevention": sentences(10)}
+    ], "total": 2, "degraded": [], "schema_version": "lessons.v1"});
+    let text = result_text(&render_typed_lessons_result(twins, None, 0));
+    assert_eq!(text.matches("Sentence 010").count(), 2, "{text}");
+    assert!(!text.contains("same text"), "{text}");
 }
 
 #[test]

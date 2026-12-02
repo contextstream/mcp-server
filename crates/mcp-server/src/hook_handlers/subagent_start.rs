@@ -363,8 +363,13 @@ async fn fetch_plan_context(config: &ApiConfig) -> Option<String> {
     {
         if !decisions.is_empty() {
             let mut text = String::from("## Recent Decisions\n");
-            let mut budget = AnswerBudget::new(PLAN_DECISIONS_CHARS);
-            for decision in decisions.iter().take(3) {
+            // Each decision keeps its third of the room, so a long first
+            // one cannot leave the others with no text.
+            let mut budget = AnswerBudget::with_item_chars(
+                PLAN_DECISIONS_CHARS,
+                PLAN_DECISIONS_CHARS / PLAN_DECISIONS,
+            );
+            for decision in decisions.iter().take(PLAN_DECISIONS) {
                 let title = decision
                     .get("title")
                     .and_then(|t| t.as_str())
@@ -376,11 +381,17 @@ async fn fetch_plan_context(config: &ApiConfig) -> Option<String> {
                 let conflict = mcp_tools::domains::grounding::decision_conflict_note(decision)
                     .map(|note| format!(" {}", note))
                     .unwrap_or_default();
-                if content.is_empty() {
-                    text.push_str(&format!("- **{}**{}\n", title, conflict));
+                // A decision shown whole has its id in its header: the id
+                // was nowhere in the context otherwise.
+                let id = ReadWith::for_decision(decision)
+                    .id()
+                    .map(|id| format!(" (id: {id})"))
+                    .unwrap_or_default();
+                if content.trim().is_empty() {
+                    text.push_str(&format!("- **{}**{}{}\n", title, id, conflict));
                 } else {
                     let shown = decision_content_preview(&mut budget, content, decision);
-                    text.push_str(&format!("- **{}**: {}{}\n", title, shown, conflict));
+                    text.push_str(&format!("- **{}**{}: {}{}\n", title, id, shown, conflict));
                 }
             }
             sections.push(text);
@@ -398,12 +409,19 @@ async fn fetch_plan_context(config: &ApiConfig) -> Option<String> {
 /// them: what three 200-byte previews took before.
 const PLAN_DECISIONS_CHARS: usize = 600;
 
+/// The decisions the plan-agent context lists.
+const PLAN_DECISIONS: usize = 3;
+
 /// A decision's content for the plan-agent context, under the knowledge
-/// excerpt rule: whole when it fits the room left, else cut where a sentence
-/// ends and marked with the call that reads the rest.
+/// excerpt rule: whole when it fits its share of the room, else cut where a
+/// sentence ends and marked with the call that reads the rest, under the
+/// name the tool has in Claude Code (`mcp__contextstream__memory`).
 fn decision_content_preview(budget: &mut AnswerBudget, content: &str, decision: &Value) -> String {
+    let call = ReadWith::for_decision(decision)
+        .call()
+        .map(|call| format!("mcp__contextstream__{call}"));
     budget
-        .show(content, ReadWith::for_item(decision))
+        .show_with_call(content, call, None)
         .line()
         .unwrap_or_default()
 }
@@ -525,18 +543,18 @@ mod tests {
     /// An emoji (4 bytes), a CJK character (3) and an accented letter (2).
     const MULTI_BYTE_CHARS: [&str; 3] = ["\u{1F600}", "\u{4E16}", "\u{E9}"];
 
+    fn plan_budget() -> AnswerBudget {
+        AnswerBudget::with_item_chars(PLAN_DECISIONS_CHARS, PLAN_DECISIONS_CHARS / PLAN_DECISIONS)
+    }
+
     #[test]
     fn decision_preview_does_not_split_a_multi_byte_character() {
         for ch in MULTI_BYTE_CHARS {
             let content = ch.repeat(900);
-            let mut budget = AnswerBudget::new(PLAN_DECISIONS_CHARS);
-            let shown = decision_content_preview(&mut budget, &content, &Value::Null);
+            let shown = decision_content_preview(&mut plan_budget(), &content, &Value::Null);
             assert_eq!(
                 shown,
-                format!(
-                    "{}… [excerpt: {PLAN_DECISIONS_CHARS} of 900 characters]",
-                    ch.repeat(PLAN_DECISIONS_CHARS)
-                ),
+                format!("{}… [excerpt: 200 of 900 characters]", ch.repeat(200)),
                 "{ch:?}"
             );
         }
@@ -546,13 +564,14 @@ mod tests {
     fn a_short_decision_is_whole_and_a_long_one_ends_at_a_sentence_with_its_reader() {
         let id = "01234567-89ab-4cde-8fab-0123456789ab";
         let decision = serde_json::json!({ "id": id });
-        let mut budget = AnswerBudget::new(PLAN_DECISIONS_CHARS);
-        // 404 characters: cut at 200 bytes, mid-word, before.
-        let short = "The rule is checked on every merge path. ".repeat(10);
+        let mut budget = plan_budget();
+        // 163 characters: cut at 200 bytes only when longer, whole here.
+        let short = "The rule is checked on every merge path. ".repeat(4);
         assert_eq!(
             decision_content_preview(&mut budget, &short, &decision),
             short.trim_end()
         );
+        // 529 characters: its share is 200, and three sentences of 52 fit.
         let long = "A second decision that is longer than the room left. ".repeat(10);
         let shown = decision_content_preview(&mut budget, &long, &decision);
         assert!(
@@ -561,9 +580,17 @@ mod tests {
         );
         assert!(
             shown.ends_with(&format!(
-                "room left. [excerpt: 158 of 529 characters; read the rest with memory(action=\"get_node\", node_id=\"{id}\")]"
+                "room left. [excerpt: 158 of 529 characters; read the rest with mcp__contextstream__memory(action=\"get_node\", node_id=\"{id}\")]"
             )),
             "{shown}"
+        );
+        // The third decision still gets its share: the first two did not
+        // use it up.
+        let third =
+            decision_content_preview(&mut budget, &long.replace("second", "third"), &decision);
+        assert!(
+            third.contains("[excerpt: 155 of 519 characters;"),
+            "{third}"
         );
     }
 

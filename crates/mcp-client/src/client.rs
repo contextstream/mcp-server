@@ -16449,6 +16449,13 @@ impl ContextStreamClient {
                 "source": "mcp_auto_capture"
             }
         }));
+        if let Some(decision) = params.decision.filter(|decision| {
+            decision
+                .as_object()
+                .is_some_and(|fields| !fields.is_empty())
+        }) {
+            body["metadata"]["decision"] = decision;
+        }
         if let Some(session_id) = params.session_id {
             body["session_id"] = serde_json::json!(session_id);
         }
@@ -23498,6 +23505,12 @@ pub struct SessionCaptureParams {
     /// Sent only when the caller set it; the API's default stands otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_personal: Option<bool>,
+    /// A decision's typed fields (`rationale`, `alternatives`, `scope`,
+    /// `confidence`), sent as the event's `metadata.decision`: where the API
+    /// reads a decision's rationale on an event and what it copies to the
+    /// decision made from it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<serde_json::Value>,
 }
 
 impl SessionCaptureParams {

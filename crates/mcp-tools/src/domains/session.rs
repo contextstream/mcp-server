@@ -4,10 +4,11 @@
 mod recall_supplements;
 
 use crate::domains::decision_why;
+use crate::domains::decision_why::CarriesDecisionFields;
 use crate::domains::display_title::one_line;
 use crate::domains::excerpt::{
     bounded_text, AnswerBudget, ReadWith, CONTEXT_LINE_CHARS, CONTEXT_READABLE_SECTION_CHARS,
-    CONTEXT_SECTION_CHARS,
+    CONTEXT_SECTION_CHARS, CONTEXT_SECTION_ITEMS,
 };
 use crate::domains::scope_resolution::{
     self, classify_scope_id_arg, refuse_malformed_scope_id, with_scope_repair, ScopeRepair,
@@ -6632,7 +6633,7 @@ fn matched_skill_preview(skill: &Value) -> String {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .or(first_instruction_line)
-        .map(|value| value.chars().take(300).collect::<String>())
+        .map(|value| bounded_text(value, 300))
         .unwrap_or_else(|| {
             skill
                 .get("priority")
@@ -7215,12 +7216,17 @@ fn severity_rank(severity: Option<&str>) -> u8 {
 }
 
 fn lesson_line_body(line: &LessonWarningLine) -> String {
-    let guidance: String = line
-        .guidance
-        .chars()
-        .take(500)
-        .collect::<String>()
-        .replace('\n', " ");
+    // 500 characters as before, cut where a sentence ends and marked with
+    // the call that reads the lesson, which is a memory event.
+    let guidance = AnswerBudget::with_item_chars(CONTEXT_LINE_CHARS, CONTEXT_LINE_CHARS)
+        .show(
+            &line.guidance,
+            line.id
+                .as_deref()
+                .map_or(ReadWith::Unknown, ReadWith::Event),
+        )
+        .line()
+        .unwrap_or_default();
     let mut body = line.title.clone();
     if !guidance.trim().is_empty() && guidance.trim() != line.title.trim() {
         body.push_str(": ");
@@ -10191,20 +10197,24 @@ impl ToolHandler for ContextTool {
                 text.push_str("\n[DECISIONS]");
                 let mut conflicts_seen = false;
                 // The section's room is what five 300-character previews
-                // took; within it a decision is whole or cut where a
-                // sentence ends, with the call that reads the rest.
-                let mut budget = AnswerBudget::new(CONTEXT_SECTION_CHARS);
+                // took, and each item keeps its fifth of it; within that a
+                // decision is whole or cut where a sentence ends, with the
+                // call that reads the rest.
+                let mut budget = context_section_budget(CONTEXT_SECTION_CHARS);
                 for dec in result.recent_decisions.iter().take(5) {
                     let title = dec
                         .get("title")
                         .and_then(|v| v.as_str())
                         .unwrap_or("Untitled");
                     let content = dec.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                    let preview = budget
-                        .show(content, ReadWith::for_item(dec))
-                        .line()
-                        .unwrap_or_default();
-                    text.push_str(&format!("\n  📋 {}: {}", title, preview));
+                    let reader = ReadWith::for_decision(dec);
+                    let preview = budget.show(content, reader).line().unwrap_or_default();
+                    text.push_str(&format!(
+                        "\n  📋 {}{}: {}",
+                        title,
+                        recall_id_suffix(reader),
+                        preview
+                    ));
                     if let Some(note) = crate::domains::grounding::decision_conflict_note(dec) {
                         conflicts_seen = true;
                         text.push_str(&format!(" {}", note));
@@ -10234,7 +10244,7 @@ impl ToolHandler for ContextTool {
             // Surface memory nodes (facts, preferences) from API
             if !result.memory_nodes.is_empty() {
                 text.push_str("\n[MEMORY]");
-                let mut budget = AnswerBudget::new(CONTEXT_SECTION_CHARS);
+                let mut budget = context_section_budget(CONTEXT_SECTION_CHARS);
                 for node in result.memory_nodes.iter().take(5) {
                     let node_type = node
                         .get("node_type")
@@ -10250,14 +10260,13 @@ impl ToolHandler for ContextTool {
                         .and_then(|v| v.as_str())
                         .or_else(|| node.get("details").and_then(|v| v.as_str()))
                         .unwrap_or("");
-                    let preview = budget
-                        .show(content, ReadWith::for_item(node))
-                        .line()
-                        .unwrap_or_default();
+                    let reader = ReadWith::for_item(node);
+                    let preview = budget.show(content, reader).line().unwrap_or_default();
                     text.push_str(&format!(
-                        "\n  [{}] {}: {}",
+                        "\n  [{}] {}{}: {}",
                         one_line(node_type).to_uppercase(),
                         one_line(title),
+                        recall_id_suffix(reader),
                         preview
                     ));
                 }
@@ -10603,17 +10612,16 @@ impl ToolHandler for ContextTool {
             if !result.recent_decisions.is_empty() {
                 text.push_str("📋 [RECENT_DECISIONS] Relevant past decisions:\n");
                 let mut conflicts_seen = false;
-                let mut budget = AnswerBudget::new(CONTEXT_READABLE_SECTION_CHARS);
+                let mut budget = context_section_budget(CONTEXT_READABLE_SECTION_CHARS);
                 for (i, dec) in result.recent_decisions.iter().take(5).enumerate() {
                     let title = dec
                         .get("title")
                         .and_then(|v| v.as_str())
                         .unwrap_or("Untitled");
                     let content = dec.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                    let preview = budget
-                        .show(content, ReadWith::for_item(dec))
-                        .line()
-                        .unwrap_or_default();
+                    let reader = ReadWith::for_decision(dec);
+                    let preview = budget.show(content, reader).line().unwrap_or_default();
+                    let title = format!("{}{}", title, recall_id_suffix(reader));
                     match crate::domains::grounding::decision_conflict_note(dec) {
                         Some(note) => {
                             conflicts_seen = true;
@@ -10656,7 +10664,7 @@ impl ToolHandler for ContextTool {
             // Surface memory nodes (facts, preferences) from API
             if !result.memory_nodes.is_empty() {
                 text.push_str("🧠 [MEMORY_NODES] Relevant stored knowledge:\n");
-                let mut budget = AnswerBudget::new(CONTEXT_READABLE_SECTION_CHARS);
+                let mut budget = context_section_budget(CONTEXT_READABLE_SECTION_CHARS);
                 for (i, node) in result.memory_nodes.iter().take(5).enumerate() {
                     let node_type = node
                         .get("node_type")
@@ -10672,15 +10680,14 @@ impl ToolHandler for ContextTool {
                         .and_then(|v| v.as_str())
                         .or_else(|| node.get("details").and_then(|v| v.as_str()))
                         .unwrap_or("");
-                    let preview = budget
-                        .show(content, ReadWith::for_item(node))
-                        .line()
-                        .unwrap_or_default();
+                    let reader = ReadWith::for_item(node);
+                    let preview = budget.show(content, reader).line().unwrap_or_default();
                     text.push_str(&format!(
-                        "{}. [{}] {} — {}\n",
+                        "{}. [{}] {}{} — {}\n",
                         i + 1,
                         one_line(node_type).to_uppercase(),
                         one_line(title),
+                        recall_id_suffix(reader),
                         preview
                     ));
                 }
@@ -10949,27 +10956,33 @@ pub struct SessionCaptureInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rationale: Option<String>,
     /// Options a decision did not take: strings or
-    /// `{option, rejected_reason}` objects.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `{option, rejected_reason}` objects (an array, or one as a string).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_string_or_vec",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub alternatives: Option<Vec<Value>>,
+    /// A decision's scope and confidence, as `session(action="capture")`
+    /// takes them; kept with the rationale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
 }
 
-/// True when a decision captured through `session_capture` is saved as a
-/// typed decision (`POST /memory/decisions`, which keeps `rationale` and
-/// `alternatives` as fields) instead of a plain event: the caller gave one
-/// of them, or the content states one and the typed route drops nothing the
-/// caller sent (it takes no `provenance`, `code_refs` or `importance`).
-fn decision_capture_is_typed(input: &SessionCaptureInput, why: &decision_why::CapturedWhy) -> bool {
-    let given = crate::domains::memory::has_structured_decision_fields(
-        input.rationale.as_deref(),
-        input.alternatives.as_deref(),
-        None,
-        None,
-    );
-    let stated = why.derived || !why.alternatives.is_empty();
-    let nothing_dropped =
-        input.provenance.is_none() && input.code_refs.is_none() && input.importance.is_none();
-    given || (stated && nothing_dropped)
+/// What a capture says about fields it was given and has nowhere to keep,
+/// so that none is dropped without a word.
+fn not_saved_line(fields: &[&str], why: &str) -> String {
+    format!("[NOT_SAVED] {}: {why}", fields.join(", "))
+}
+
+/// Adds a line to the end of a tool answer's text.
+fn append_answer_line(result: &mut ToolResult, line: &str) {
+    if let Some(mcp_types::tool::ContentItem::Text { text }) = result.content.first_mut() {
+        text.push('\n');
+        text.push_str(line);
+    }
 }
 
 /// `event_type` as one of the event types memory advertises, `default` when
@@ -11034,43 +11047,18 @@ impl ToolHandler for SessionCaptureTool {
             "uncategorized",
         )?);
 
-        // A decision carries its why. The caller's rationale, or the reason
-        // the content itself states, is saved with it as a typed decision;
-        // a decision with neither is saved as it is, tagged, and the answer
-        // says so. Nothing is inferred and no model is asked.
-        let captured_why = (input.event_type.as_deref() == Some("decision")).then(|| {
-            decision_why::captured_why(
-                &input.title,
-                &input.content,
-                input.rationale.as_deref(),
-                input
-                    .alternatives
-                    .as_ref()
-                    .is_some_and(|list| !list.is_empty()),
-            )
-        });
-        if let Some(why) = captured_why.as_ref() {
-            if decision_capture_is_typed(&input, why) {
-                return crate::domains::memory::execute_create_decision(
-                    &self.client,
-                    self.session.as_ref(),
-                    crate::domains::memory::CreateDecisionInput {
-                        workspace_id: input.workspace_id,
-                        project_id: input.project_id,
-                        title: input.title,
-                        content: Some(input.content),
-                        rationale: input.rationale,
-                        alternatives: input.alternatives,
-                        tags: input.tags,
-                        session_id: input.session_id,
-                        is_personal: input.is_personal,
-                        ..Default::default()
-                    },
-                )
-                .await;
-            }
-            input.tags = crate::domains::memory::tags_marking_a_missing_why(input.tags.take(), why);
-        }
+        // A capture stays a memory event whatever it carries, so nothing
+        // the caller sent is dropped and its answer keeps its shape. A
+        // decision's rationale, alternatives, scope and confidence ride on
+        // the event as `metadata.decision`, where the API reads them.
+        let is_decision = input.event_type.as_deref() == Some("decision");
+        let decision_fields = crate::domains::memory::decision_event_fields(
+            input.rationale.as_deref(),
+            input.alternatives.as_deref(),
+            input.scope.as_deref(),
+            input.confidence,
+        );
+        let rationale_given = crate::domains::memory::has_rationale(input.rationale.as_deref());
 
         let mut scope = resolve_write_scope(
             &self.client,
@@ -11092,6 +11080,7 @@ impl ToolHandler for SessionCaptureTool {
             provenance: input.provenance,
             code_refs: input.code_refs,
             is_personal: input.is_personal,
+            decision: decision_fields.clone().filter(|_| is_decision),
         };
         // A snapshot taken without a session_id belongs to the session init
         // started, so `resume` with that id finds it, as the rules describe
@@ -11185,29 +11174,29 @@ impl ToolHandler for SessionCaptureTool {
             text.push('\n');
             text.push_str(notice);
         }
-        if let Some(why) = captured_why.as_ref() {
-            // On this route the reason the content states stays where it
-            // is, in the content; only a decision with no why is told. The
-            // event's node is made after this answer: its id is not known.
-            if why.is_missing() {
-                if let Some(line) =
-                    crate::domains::memory::captured_why_line(why, None, &input.title)
-                {
-                    text.push('\n');
-                    text.push_str(&line);
-                }
+        if is_decision {
+            if !rationale_given {
+                text.push('\n');
+                text.push_str(decision_why::NO_RATIONALE_NOTICE);
             }
             if let Some(obj) = result.as_object_mut() {
-                let status = if why.is_missing() {
-                    "not_recorded"
+                let status = if rationale_given {
+                    "given"
                 } else {
-                    "in_content"
+                    "not_recorded"
                 };
                 obj.insert(
                     "rationale_status".to_string(),
                     Value::String(status.to_string()),
                 );
             }
+        } else if decision_fields.is_some() {
+            // Only a decision has a place for these.
+            text.push('\n');
+            text.push_str(&not_saved_line(
+                &["rationale", "alternatives", "scope", "confidence"],
+                "these are kept for a decision only; capture it with event_type=\"decision\" to keep them.",
+            ));
         }
         let mut output = ToolResult::with_structured(text, result);
         if let Some(note) = scope.note {
@@ -11818,6 +11807,23 @@ fn recall_row_text<'a>(row: &'a Value, fields: &[&str]) -> Option<&'a str> {
         })
 }
 
+/// The budget of one `context` section: `section_chars` over its items,
+/// each keeping an equal share, so one long item cannot leave the others
+/// with no text.
+fn context_section_budget(section_chars: usize) -> AnswerBudget {
+    AnswerBudget::with_item_chars(section_chars, section_chars / CONTEXT_SECTION_ITEMS)
+}
+
+/// ` (id: …)` for a recalled row's header, when the row has an id a read
+/// call can take: a row shown whole, or as text shown above, had no id
+/// anywhere in the answer.
+fn recall_id_suffix(reader: ReadWith<'_>) -> String {
+    reader
+        .id()
+        .map(|id| format!(" (id: {id})"))
+        .unwrap_or_default()
+}
+
 fn format_recall_doc_matches(docs: &[Value], budget: &mut AnswerBudget) -> String {
     let mut text = format!("Found {} related docs:\n\n", docs.len());
 
@@ -11826,25 +11832,30 @@ fn format_recall_doc_matches(docs: &[Value], budget: &mut AnswerBudget) -> Strin
             .get("title")
             .and_then(|value| value.as_str())
             .unwrap_or("Untitled");
+        // A doc row is read as a doc, whatever else the row says of itself.
+        let reader = ["doc_id", "id"]
+            .into_iter()
+            .find_map(|field| doc.get(field).and_then(Value::as_str))
+            .map_or(ReadWith::Unknown, ReadWith::Doc);
+        let id = recall_id_suffix(reader);
         // A doc of a linked workspace says where it came from, as decisions do (#486).
         match super::linked_workspaces::linked_workspace_name(doc) {
             Some(workspace) => text.push_str(&format!(
-                "{}. **{}** (from {})\n",
+                "{}. **{}**{id} (from {})\n",
                 index + 1,
                 title,
                 workspace
             )),
-            None => text.push_str(&format!("{}. **{}**\n", index + 1, title)),
+            None => text.push_str(&format!("{}. **{}**{id}\n", index + 1, title)),
         }
 
         if let Some(body) = recall_row_text(doc, &["content_preview", "content", "summary"]) {
             // The API sends the start of a long doc: its length, when the
             // row says it, makes that an excerpt.
-            let doc_chars = doc
-                .get("content_chars")
-                .and_then(Value::as_u64)
-                .map(|chars| chars as usize);
-            let shown = budget.show_with_call(body, ReadWith::for_item(doc).call(), doc_chars);
+            let shown = match doc.get("content_chars").and_then(Value::as_u64) {
+                Some(chars) => budget.show_with_call(body, reader.call(), Some(chars as usize)),
+                None => budget.show_row_text(body, reader),
+            };
             if let Some(line) = shown.line() {
                 text.push_str(&format!("   {line}\n"));
             }
@@ -11865,37 +11876,29 @@ fn format_recall_decision_matches(decisions: &[Value], budget: &mut AnswerBudget
             .or_else(|| decision.get("title"))
             .and_then(|value| value.as_str())
             .unwrap_or("Untitled decision");
+        let reader = ReadWith::for_decision(decision);
+        let id = recall_id_suffix(reader);
         match super::linked_workspaces::linked_workspace_name(decision) {
             Some(workspace) => text.push_str(&format!(
-                "{}. **{}** (from {})\n",
+                "{}. **{}**{id} (from {})\n",
                 index + 1,
                 title,
                 workspace
             )),
-            None => text.push_str(&format!("{}. **{}**\n", index + 1, title)),
+            None => text.push_str(&format!("{}. **{}**{id}\n", index + 1, title)),
         }
 
-        let reader = ReadWith::for_item(decision);
+        // A recalled row does not say whether a rationale was saved (the
+        // API sends its text alone), so it is not called missing here: the
+        // reader is pointed at the call that shows it.
         let body = recall_row_text(decision, &["details", "content", "description"]).unwrap_or("");
-        if let Some(line) = budget.show(body, reader).line() {
-            text.push_str(&format!("   {line}\n"));
-        }
-        match decision_why::recorded_rationale(decision) {
-            Some(rationale) => {
-                if let Some(line) = budget.show(rationale, reader).line() {
-                    text.push_str(&format!("   rationale: {line}\n"));
-                }
-            }
-            // A recalled row does not say whether a rationale was saved
-            // (the API sends its text alone), so it is not called missing
-            // here: the reader is pointed at the call that shows it.
-            None if !body.is_empty() => {
-                if let Some(line) = decision_why::missing_why_line(decision, body, reader.call()) {
-                    text.push_str(&format!("   {line}\n"));
-                }
-            }
-            None => {}
-        }
+        text.push_str(&crate::domains::memory::decision_body_lines(
+            decision,
+            body,
+            budget,
+            reader,
+            CarriesDecisionFields::IfTheRowSaysSo,
+        ));
 
         if let Some(created_at) = decision.get("created_at").and_then(|value| value.as_str()) {
             text.push_str(&format!("   Created: {}\n", created_at));
@@ -11974,7 +11977,14 @@ fn format_recall_memory_items(items: &[Value], limit: usize, budget: &mut Answer
             kind.to_string()
         };
         let label = super::linked_workspaces::label_with_workspace(&label, item);
-        text.push_str(&format!("{}. [{}] **{}**\n", index + 1, label, title));
+        let reader = ReadWith::for_item(item);
+        text.push_str(&format!(
+            "{}. [{}] **{}**{}\n",
+            index + 1,
+            label,
+            title,
+            recall_id_suffix(reader)
+        ));
 
         if let Some(when) = recall_item_str(item, &["occurred_at", "created_at"]) {
             text.push_str(&format!("   When: {}\n", when));
@@ -11983,7 +11993,7 @@ fn format_recall_memory_items(items: &[Value], limit: usize, budget: &mut Answer
         // A node row keeps its text in `metadata.details`; it showed
         // nothing before.
         if let Some(body) = recall_row_text(item, &["content_preview", "content", "details"]) {
-            if let Some(line) = budget.show(body, ReadWith::for_item(item)).line() {
+            if let Some(line) = budget.show_row_text(body, reader).line() {
                 text.push_str(&format!("   {line}\n"));
             }
         }
@@ -13784,9 +13794,10 @@ fn render_typed_lessons_result(
                 items.len()
             ));
         }
-        // Every listed lesson shows its text (the caller's `limit` sizes the
-        // answer); a long one is cut where a sentence ends (`excerpt`).
-        let mut lesson_budget = AnswerBudget::per_item();
+        // A lesson is shown whole, or cut where a sentence ends, inside the
+        // lessons budget (`excerpt`): 12,000 characters, after which a
+        // lesson is listed with the call that reads it.
+        let mut lesson_budget = AnswerBudget::lessons();
         for (index, lesson) in items.iter().enumerate() {
             let title = extract_lesson_title(lesson);
             let severity = extract_lesson_severity(lesson);
@@ -14061,9 +14072,9 @@ impl ToolHandler for SessionGetLessonsTool {
         } else {
             let mut out = String::new();
 
-            // Every listed lesson shows its text; a long one is cut where
-            // a sentence ends (`excerpt`).
-            let mut lesson_budget = AnswerBudget::per_item();
+            // A lesson is shown whole, or cut where a sentence ends,
+            // inside the lessons budget (`excerpt`).
+            let mut lesson_budget = AnswerBudget::lessons();
             let mut related_budget = AnswerBudget::knowledge_answer();
             // Render lessons
             if !lessons.is_empty() {
@@ -14086,10 +14097,11 @@ impl ToolHandler for SessionGetLessonsTool {
                         })
                         .unwrap_or_default();
                     out.push_str(&format!(
-                        "{}. [{}] {}\n   {}\n\n",
+                        "{}. [{}] {}{}\n   {}\n\n",
                         i + 1,
                         one_line(&severity).to_uppercase(),
                         one_line(&title),
+                        recall_id_suffix(ReadWith::Event(lesson_id)),
                         one_line(&preview)
                     ));
                 }
@@ -14106,18 +14118,17 @@ impl ToolHandler for SessionGetLessonsTool {
                     let node_type =
                         related_knowledge_type(item).unwrap_or_else(|| "memory".to_string());
                     let title = extract_related_knowledge_title(item);
+                    let reader = ReadWith::for_item(item);
                     let preview = related_budget
-                        .show(
-                            &extract_related_knowledge_preview(item),
-                            ReadWith::for_item(item),
-                        )
+                        .show_row_text(&extract_related_knowledge_preview(item), reader)
                         .line()
                         .unwrap_or_default();
                     out.push_str(&format!(
-                        "{}. [{}] {}\n   {}\n\n",
+                        "{}. [{}] {}{}\n   {}\n\n",
                         i + 1,
                         one_line(&node_type).to_uppercase(),
                         one_line(&title),
+                        recall_id_suffix(reader),
                         one_line(&preview)
                     ));
                 }
@@ -14924,26 +14935,18 @@ pub(crate) fn render_decision_trace(query: &str, result: &Value) -> String {
             index + 1
         ));
         // The decision's text is not its rationale: a decision saved with
-        // none showed its first 160 characters under "rationale:".
-        let reader = ReadWith::Node(id);
+        // none showed its first 160 characters under "rationale:". A
+        // decision that is still its event is read as an event.
         let body = text_of("details")
             .or_else(|| text_of("content"))
             .unwrap_or("");
-        match decision_why::recorded_rationale(decision) {
-            Some(rationale) => {
-                if let Some(line) = budget.show(rationale, reader).line() {
-                    text.push_str(&format!("   rationale: {line}\n"));
-                }
-            }
-            None => {
-                if let Some(line) = budget.show(body, reader).line() {
-                    text.push_str(&format!("   {line}\n"));
-                }
-                if let Some(line) = decision_why::missing_why_line(decision, body, reader.call()) {
-                    text.push_str(&format!("   {line}\n"));
-                }
-            }
-        }
+        text.push_str(&crate::domains::memory::decision_body_lines(
+            decision,
+            body,
+            &mut budget,
+            ReadWith::for_decision(decision),
+            CarriesDecisionFields::IfTheRowSaysSo,
+        ));
     }
     if let Some(reason) = result.get("fallback_reason").and_then(Value::as_str) {
         let hint = result
@@ -18099,15 +18102,22 @@ impl ToolHandler for SessionTool {
                 let event_type = checked_event_type(input.event_type, "uncategorized")?;
                 // A decision with structured fields is a typed decision:
                 // route it to memory(create_decision) (typed endpoint first,
-                // events fallback on 404 with a [PARTIAL] line).
-                if event_type == "decision"
+                // events fallback on 404 with a [PARTIAL] line). The typed
+                // route has no place for provenance, code_refs or
+                // importance: a capture that carries one of them stays an
+                // event, which keeps them and the decision's fields too.
+                let is_decision = event_type == "decision";
+                let structured_decision = is_decision
                     && crate::domains::memory::has_structured_decision_fields(
                         input.rationale.as_deref(),
                         input.alternatives.as_deref(),
                         input.scope.as_deref(),
                         input.confidence,
-                    )
-                {
+                    );
+                let event_only_fields = input.provenance.is_some()
+                    || input.code_refs.is_some()
+                    || input.importance.is_some();
+                if structured_decision && !event_only_fields {
                     let title = input
                         .title
                         .ok_or_else(|| Error::Validation("title is required".to_string()))?;
@@ -18143,9 +18153,27 @@ impl ToolHandler for SessionTool {
                     .title
                     .filter(|title| !title.trim().is_empty())
                     .ok_or_else(|| Error::Validation("title is required".to_string()))?;
+                // As the typed route does, a decision given a rationale and
+                // no content takes the rationale as its text.
                 let content = input
                     .content
+                    .or_else(|| {
+                        input
+                            .rationale
+                            .clone()
+                            .filter(|rationale| structured_decision && !rationale.trim().is_empty())
+                    })
                     .ok_or_else(|| Error::Validation("content is required".to_string()))?;
+                // A decision as an event has no category and cannot name
+                // the decision it replaces: said, not dropped silently.
+                let unkept: Vec<&str> = [
+                    ("category", input.category.as_deref()),
+                    ("supersedes", input.supersedes.as_deref()),
+                ]
+                .into_iter()
+                .filter(|(_, value)| is_decision && value.is_some_and(|v| !v.trim().is_empty()))
+                .map(|(name, _)| name)
+                .collect();
                 let capture_input = SessionCaptureInput {
                     workspace_id: input.workspace_id,
                     project_id: input.project_id,
@@ -18158,14 +18186,31 @@ impl ToolHandler for SessionTool {
                     provenance: input.provenance,
                     code_refs: input.code_refs,
                     is_personal: input.is_personal,
-                    // None here: a capture that gave either took the typed
-                    // route above.
-                    rationale: None,
-                    alternatives: None,
+                    rationale: input.rationale,
+                    alternatives: input.alternatives,
+                    scope: input.scope,
+                    confidence: input.confidence,
                 };
                 let tool = SessionCaptureTool::new(self.client.clone(), self.session.clone());
-                tool.execute(serde_json::to_value(&capture_input).unwrap())
-                    .await
+                let mut result = tool
+                    .execute(serde_json::to_value(&capture_input).unwrap())
+                    .await?;
+                if !unkept.is_empty() {
+                    let why = if event_only_fields {
+                        "a decision saved with provenance, code_refs or importance is saved as an event, which has no such field; capture it without those three to keep these."
+                    } else {
+                        "these belong to a typed decision; give rationale (or use memory(action=\"create_decision\")) to keep them."
+                    };
+                    append_answer_line(&mut result, &not_saved_line(&unkept, why));
+                    if let Some(structured) = result
+                        .structured_content
+                        .as_mut()
+                        .and_then(Value::as_object_mut)
+                    {
+                        structured.insert("not_saved".to_string(), serde_json::json!(unkept));
+                    }
+                }
+                Ok(result)
             }
             "retro_capture" | "capture_retroactive" | "retroactive_capture" => {
                 if is_reserved_plan_event_type(input.event_type.as_deref()) {
@@ -18264,8 +18309,10 @@ impl ToolHandler for SessionTool {
                     provenance: Some(provenance),
                     code_refs: input.code_refs,
                     is_personal: input.is_personal,
-                    rationale: None,
-                    alternatives: None,
+                    rationale: input.rationale,
+                    alternatives: input.alternatives,
+                    scope: input.scope,
+                    confidence: input.confidence,
                 };
                 let tool = SessionCaptureTool::new(self.client.clone(), self.session.clone());
                 let mut result = tool

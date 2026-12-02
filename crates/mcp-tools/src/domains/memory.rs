@@ -21,8 +21,11 @@ use tracing;
 use uuid::Uuid;
 
 use crate::domains::decision_why;
+use crate::domains::decision_why::CarriesDecisionFields;
 use crate::domains::display_title::{one_line, quoted_body};
-use crate::domains::excerpt::{excerpt, AnswerBudget, ReadWith};
+use crate::domains::excerpt::{
+    collapsed_len, excerpt, AnswerBudget, ReadWith, RecordChars, ITEM_CHARS,
+};
 use crate::domains::lookup::{
     self, Lookup, LookupAction, LookupCandidate, LookupContext, RecordKind,
 };
@@ -752,11 +755,25 @@ fn doc_list_preview(content: &str) -> String {
     // Enough of the body to fill the preview, whatever its white space,
     // without collapsing a body of megabytes.
     let mut chars = content.trim().chars();
-    let head: String = chars.by_ref().take(DOC_LIST_PREVIEW_CHARS * 8).collect();
-    let more = chars.next().is_some();
+    let mut head: String = chars.by_ref().take(DOC_LIST_PREVIEW_CHARS * 8).collect();
+    let next = chars.next();
+    let more = next.is_some();
+    // The slice can stop inside a word: that word is not part of the
+    // preview (a body of little text and much white space showed "deplo").
+    if next.is_some_and(|c| !c.is_whitespace()) {
+        let last_space = head.rfind(char::is_whitespace).unwrap_or(0);
+        if last_space > 0 {
+            head.truncate(last_space);
+        }
+    }
     let collapsed = one_line(&head);
-    if !more && collapsed.chars().count() <= DOC_LIST_PREVIEW_CHARS {
+    let collapsed_chars = collapsed.chars().count();
+    if !more && collapsed_chars <= DOC_LIST_PREVIEW_CHARS {
         return collapsed;
+    }
+    if collapsed_chars + 2 <= DOC_LIST_PREVIEW_CHARS {
+        // All of the text in reach fits, and the body goes on.
+        return format!("{collapsed} …");
     }
     let cut = excerpt(&collapsed, DOC_LIST_PREVIEW_CHARS - 1);
     if cut.ends_sentence && cut.shown_chars + 2 <= DOC_LIST_PREVIEW_CHARS {
@@ -1133,6 +1150,31 @@ fn format_doc_detail(value: &Value) -> String {
     text
 }
 
+/// The rationale and alternatives of a decision read by id (a node or an
+/// event), as the last part of its detail: the rationale whole, or that
+/// none was recorded, then the options not taken.
+fn decision_fields_detail(record: &Value) -> String {
+    let mut text = String::new();
+    match decision_why::recorded_rationale(record) {
+        Some(rationale) => {
+            text.push_str("\n\nRationale:\n");
+            text.push_str(&quoted_body(rationale));
+        }
+        None => {
+            text.push_str("\n\n");
+            text.push_str(decision_why::RATIONALE_NOT_RECORDED);
+        }
+    }
+    let alternatives = decision_why::recorded_alternatives(record);
+    if !alternatives.is_empty() {
+        text.push_str("\n\nAlternatives considered:");
+        for alternative in alternatives {
+            text.push_str(&format!("\n- {alternative}"));
+        }
+    }
+    text
+}
+
 /// A node as get_node shows it: type, title and id, then what changes its
 /// meaning (superseded, tags, last update) and its content (#396).
 fn format_node_detail(value: &Value) -> String {
@@ -1183,45 +1225,7 @@ fn format_node_detail(value: &Value) -> String {
     // not taken are kept in the node's context, which showed nowhere, so
     // the one call that reads a decision whole left its reason out.
     if text_of("node_type").or_else(|| text_of("type")) == Some("decision") {
-        match decision_why::recorded_rationale(node) {
-            Some(rationale) => {
-                text.push_str("\n\nRationale:\n");
-                text.push_str(&quoted_body(rationale));
-            }
-            None if decision_why::lacks_a_why(node, content.unwrap_or(title)) => {
-                text.push_str("\n\n");
-                text.push_str(decision_why::WHY_NOT_RECORDED);
-            }
-            None => {}
-        }
-        let alternatives: Vec<String> = node
-            .pointer("/context/decision/alternatives")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|alternative| {
-                let option = alternative
-                    .as_str()
-                    .or_else(|| alternative.get("option").and_then(Value::as_str))
-                    .map(one_line)
-                    .filter(|option| !option.is_empty())?;
-                Some(
-                    match alternative
-                        .get("rejected_reason")
-                        .and_then(Value::as_str)
-                        .map(one_line)
-                        .filter(|reason| !reason.is_empty())
-                    {
-                        Some(reason) => format!("- {option} (rejected: {reason})"),
-                        None => format!("- {option}"),
-                    },
-                )
-            })
-            .collect();
-        if !alternatives.is_empty() {
-            text.push_str("\n\nAlternatives considered:\n");
-            text.push_str(&alternatives.join("\n"));
-        }
+        text.push_str(&decision_fields_detail(node));
     }
     text
 }
@@ -1422,7 +1426,25 @@ fn format_event_detail(value: &Value) -> String {
     } else {
         text.push_str(&quoted_body(content));
     }
+    // A decision read as its event shows its rationale and alternatives,
+    // as one read as its node does: the lists send a reader here for a
+    // decision that is still an event.
+    let is_decision = [Some(event_type), original_type(event)]
+        .into_iter()
+        .flatten()
+        .any(|kind| kind.eq_ignore_ascii_case("decision"));
+    if is_decision {
+        text.push_str(&decision_fields_detail(event));
+    }
     text
+}
+
+/// The type a capture asked for, which the store may keep under another.
+fn original_type(event: &Value) -> Option<&str> {
+    event
+        .get("metadata")
+        .and_then(|metadata| metadata.get("original_type"))
+        .and_then(Value::as_str)
 }
 
 fn format_task_detail(value: &Value) -> String {
@@ -2391,28 +2413,64 @@ fn memory_search_error_allows_docs_fallback(error: &Error) -> bool {
     }
 }
 
+/// The start of a doc's text for a search row: enough for one item of an
+/// answer ([`ITEM_CHARS`] and a little to judge the sentence that ends
+/// there), never the whole body, which can be megabytes. With it, the length
+/// of the whole text on one line when the row has only part of it.
+fn doc_row_text(doc: &Value) -> (Option<String>, Option<usize>) {
+    let text = |field: &str| {
+        doc.get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    };
+    if let Some(content) = text("content") {
+        let head: String = content.chars().take(ITEM_CHARS + 80).collect();
+        let whole = head.len() == content.len();
+        return (Some(head), (!whole).then(|| collapsed_len(content)));
+    }
+    // A doc the API listed without its body carries a `preview` of it and
+    // the body's length. A preview shorter than a cut one is the body.
+    let Some(preview) = text("preview") else {
+        return (None, None);
+    };
+    let preview_chars = preview.chars().count();
+    // A body's length counts the white space the preview dropped, so a
+    // length a little over the preview's is still the whole body.
+    let record_chars = doc
+        .get("content_chars")
+        .and_then(Value::as_u64)
+        .map(|chars| chars as usize)
+        .filter(|chars| {
+            preview.ends_with('…')
+                || preview_chars + 10 >= DOC_LIST_PREVIEW_CHARS
+                || *chars > 2 * preview_chars + 20
+        })
+        .filter(|chars| *chars > preview_chars);
+    (
+        Some(preview.trim_end_matches('…').trim_end().to_string()),
+        record_chars,
+    )
+}
+
 fn normalize_doc_search_result(doc: &Value) -> Value {
     let id = doc.get("id").and_then(|v| v.as_str()).unwrap_or("unknown");
-    // A doc the API listed without its body carries a `preview` of it.
-    let doc_text = ["content", "preview"]
-        .into_iter()
-        .filter_map(|field| doc.get(field).and_then(Value::as_str))
-        .map(str::trim)
-        .find(|text| !text.is_empty());
+    let (doc_text, record_chars) = doc_row_text(doc);
     let mut normalized = serde_json::json!({
         "entity_type": "doc",
         "id": id,
         "title": doc.get("title").and_then(|v| v.as_str()).unwrap_or("Untitled"),
-        // Whole here; `apply_search_answer_budget` decides how much is shown.
+        // The start of the text; `apply_search_answer_budget` decides how
+        // much of it is shown.
         "preview": doc_text,
         "read_with": ReadWith::Doc(id).call(),
         "score": doc_match_score(doc),
         "match_source": doc_match_source(doc),
         "doc_type": doc.get("doc_type").and_then(|v| v.as_str()).unwrap_or("unknown"),
     });
-    // The length of a body the API left out, so the row can say its preview
-    // is part of it.
-    if let Some(chars) = doc.get("content_chars").and_then(Value::as_u64) {
+    // The length of a text the row has only the start of, so the row can
+    // say its preview is part of it.
+    if let Some(chars) = record_chars {
         normalized["content_chars"] = Value::from(chars);
     }
     // Shared knowledge: a doc from a linked workspace keeps its workspace (#486).
@@ -2427,13 +2485,16 @@ fn normalize_doc_search_result(doc: &Value) -> Value {
 }
 
 fn normalize_memory_search_result(item: &Value) -> Value {
+    // The row is shown under the id its read call takes: a row whose own id
+    // is not its record's printed one id and named another in its call.
+    let reader = ReadWith::for_item(item);
     let mut normalized = serde_json::json!({
         "entity_type": "memory",
-        "id": extract_memory_result_id(item),
+        "id": reader.id().map_or_else(|| extract_memory_result_id(item), str::to_string),
         "title": extract_display_title(item),
         // Whole here; `apply_search_answer_budget` decides how much is shown.
         "preview": extract_content_preview(item),
-        "read_with": ReadWith::for_item(item).call(),
+        "read_with": reader.call(),
         "score": extract_memory_result_score(item),
         "match_source": "memory_search",
         "node_type": extract_memory_result_type(item),
@@ -2475,64 +2536,9 @@ fn build_hybrid_search_results(
             .cmp(&result_score(a))
             .then_with(|| result_entity_rank(b).cmp(&result_entity_rank(a)))
     });
-    merge_same_record_rows(&mut results);
     results.truncate(limit);
     apply_search_answer_budget(&mut results);
     results
-}
-
-/// One row per record. A decision (or any distilled record) comes back twice,
-/// as its event and as the node made from it, with the same title and the
-/// same text. The higher-ranked row is kept, reads as the node (the current
-/// record; the event is its history) and names the other in
-/// `same_record_ids`.
-fn merge_same_record_rows(results: &mut Vec<Value>) {
-    fn key(row: &Value) -> Option<(String, String)> {
-        if row.get("entity_type").and_then(Value::as_str) != Some("memory") {
-            return None;
-        }
-        let text = one_line(row.get("preview").and_then(Value::as_str)?);
-        let title = one_line(row.get("title").and_then(Value::as_str)?).to_lowercase();
-        (!text.is_empty() && !title.is_empty()).then_some((title, text))
-    }
-    fn is_event(row: &Value) -> bool {
-        row.get("read_with")
-            .and_then(Value::as_str)
-            .is_some_and(|call| call.contains("\"get_event\""))
-    }
-    let mut kept: Vec<Value> = Vec::with_capacity(results.len());
-    let mut seen: Vec<(String, String)> = Vec::new();
-    for mut row in results.drain(..) {
-        let row_key = key(&row);
-        let earlier = row_key
-            .as_ref()
-            .and_then(|row_key| seen.iter().position(|seen_key| seen_key == row_key));
-        let Some(earlier) = earlier else {
-            // Rows without a key keep their place and are never merged.
-            seen.push(row_key.unwrap_or_default());
-            kept.push(row);
-            continue;
-        };
-        let first = &mut kept[earlier];
-        if is_event(first) && !is_event(&row) {
-            // Keep the first row's rank, read it as the node.
-            for field in ["id", "node_type", "read_with"] {
-                let node_value = row.get(field).cloned().unwrap_or(Value::Null);
-                let event_value = first.get(field).cloned().unwrap_or(Value::Null);
-                first[field] = node_value;
-                row[field] = event_value;
-            }
-        }
-        let other = row.get("id").cloned().unwrap_or(Value::Null);
-        match first
-            .get_mut("same_record_ids")
-            .and_then(Value::as_array_mut)
-        {
-            Some(ids) => ids.push(other),
-            None => first["same_record_ids"] = Value::Array(vec![other]),
-        }
-    }
-    *results = kept;
 }
 
 /// Give each ranked row its text under the answer's budget (the rule in
@@ -2543,33 +2549,63 @@ fn merge_same_record_rows(results: &mut Vec<Value>) {
 fn apply_search_answer_budget(results: &mut [Value]) {
     let mut budget = AnswerBudget::knowledge_answer();
     for row in results.iter_mut() {
-        let Some(text) = row
-            .get("preview")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-        else {
+        let Some(Value::String(text)) = row.get_mut("preview").map(Value::take) else {
             continue;
         };
         let call = row
             .get("read_with")
             .and_then(Value::as_str)
             .map(str::to_string);
-        // A body the API left out is longer than the preview it sent.
-        let known_chars = row
-            .get("content_chars")
-            .and_then(Value::as_u64)
-            .map(|chars| chars as usize);
-        let shown = budget.show_with_call(&text, call, known_chars);
-        row["preview"] = if shown.text.is_empty() {
-            Value::Null
-        } else {
-            Value::String(one_line(&shown.text))
+        // A text the row has only the start of is longer than that start:
+        // by the length the row gives, or because the API sent as much of
+        // it as it sends.
+        let record = match row.get("content_chars").and_then(Value::as_u64) {
+            Some(chars) => RecordChars::Known(chars as usize),
+            None => RecordChars::of_row_text(&text),
         };
+        let shown = budget.show_record(&text, call, record);
         shown.annotate(row);
-        if let Some(marker) = shown.marker {
-            row["read_more"] = Value::String(marker);
+        if let Some(marker) = shown.marker.as_deref() {
+            // An excerpt that stops between two words says so.
+            let ellipsis = if shown.ends_sentence { "" } else { "… " };
+            row["read_more"] = Value::String(format!("{ellipsis}{marker}"));
+        }
+        if !shown.text.is_empty() {
+            row["preview"] = Value::String(shown.text);
         }
     }
+}
+
+/// A matched doc without its body, for the structured answer: every field
+/// but `content`, with `content_chars` and a `preview` in its place (the
+/// shape a doc has in `list_docs`). Built without copying the body.
+fn slimmed_doc(doc: &Value) -> Value {
+    let Some(fields) = doc.as_object() else {
+        return doc.clone();
+    };
+    let mut slim = serde_json::Map::with_capacity(fields.len() + 2);
+    for (key, value) in fields {
+        match (key.as_str(), value.as_str()) {
+            ("content", Some(content)) => {
+                if !fields.contains_key("content_chars") {
+                    slim.insert(
+                        "content_chars".to_string(),
+                        Value::from(content.chars().count()),
+                    );
+                }
+                if !fields.contains_key("preview") && !content.is_empty() {
+                    slim.insert(
+                        "preview".to_string(),
+                        Value::String(doc_list_preview(content)),
+                    );
+                }
+            }
+            _ => {
+                slim.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Value::Object(slim)
 }
 
 fn format_hybrid_search_results(query: &str, results: &[Value]) -> String {
@@ -2613,12 +2649,16 @@ fn format_hybrid_search_results(query: &str, results: &[Value]) -> String {
         ));
 
         let preview = one_line(item.get("preview").and_then(|v| v.as_str()).unwrap_or(""));
-        let read_more = item.get("read_more").and_then(|v| v.as_str());
+        let read_more = item.get("read_more").and_then(|v| v.as_str()).map(one_line);
         match (preview.is_empty(), read_more) {
             (true, None) => {}
-            (true, Some(note)) => text.push_str(&format!("   {}\n", one_line(note))),
+            (true, Some(note)) => text.push_str(&format!("   {note}\n")),
             (false, None) => text.push_str(&format!("   {preview}\n")),
-            (false, Some(note)) => text.push_str(&format!("   {preview} {}\n", one_line(note))),
+            // An ellipsis sits against the word it follows.
+            (false, Some(note)) if note.starts_with('…') => {
+                text.push_str(&format!("   {preview}{note}\n"))
+            }
+            (false, Some(note)) => text.push_str(&format!("   {preview} {note}\n")),
         }
 
         text.push('\n');
@@ -2893,12 +2933,16 @@ impl ToolHandler for MemorySearchTool {
             _ => None,
         };
 
-        let text = if let Some(doc) = resolved_doc.as_ref() {
+        // The doc the query names is shown as `get_doc` shows it: one window
+        // of at most 40,000 characters, in the text and in the structured
+        // copy, not the whole of a doc that can be megabytes.
+        let mut resolved_doc = resolved_doc;
+        let text = if let Some(doc) = resolved_doc.as_mut() {
             let related_results = format_hybrid_search_results(&query, &hybrid_results);
             format!(
                 "Resolved doc query \"{}\".\n\n{}\n\nRelated matches:\n\n{}",
                 query,
-                format_doc_detail(doc),
+                show_doc(doc, None, None),
                 related_results
             )
         } else {
@@ -2957,8 +3001,7 @@ impl ToolHandler for MemorySearchTool {
         // The matched docs without their bodies: a doc is megabytes at most,
         // and two of them made one search answer 355 KB. `results` carries
         // each doc's excerpt and the call that reads it.
-        let mut doc_matches = docs.clone();
-        doc_matches.iter_mut().for_each(slim_listed_doc);
+        let doc_matches: Vec<Value> = docs.iter().map(slimmed_doc).collect();
         let structured = serde_json::json!({
             "query": query,
             "linked_workspaces": linked_reports,
@@ -3286,6 +3329,54 @@ pub(crate) fn render_degraded_lines(envelope: &Value) -> String {
     text
 }
 
+/// The lines under a decision's header in a list (decisions, recall,
+/// decision trace): its text under the answer's budget, then its rationale,
+/// or what is known of one.
+///
+/// - A decision whose text could not be shown gets one line: the marker
+///   with the call that reads it, rationale included.
+/// - A rationale that is the decision's own text (a decision recorded with
+///   a rationale and no content) is not printed a second time.
+/// - A decision with no rationale says so when `carries` (or the row) says
+///   the row would hold one; otherwise it names the call that shows it.
+pub(crate) fn decision_body_lines(
+    decision: &Value,
+    body: &str,
+    budget: &mut AnswerBudget,
+    reader: ReadWith<'_>,
+    carries: CarriesDecisionFields,
+) -> String {
+    use crate::domains::excerpt::ShownAs;
+    let mut text = String::new();
+    let shown = budget.show(body, reader);
+    if let Some(line) = shown.line() {
+        text.push_str(&format!("   {line}\n"));
+    }
+    if matches!(shown.shown_as, ShownAs::Listed) {
+        return text;
+    }
+    match decision_why::recorded_rationale(decision) {
+        Some(rationale) if one_line(rationale) == one_line(body) => {
+            if matches!(shown.shown_as, ShownAs::Whole) {
+                text.push_str("   rationale: the text above\n");
+            }
+        }
+        Some(rationale) => {
+            if let Some(line) = budget.show(rationale, reader).line() {
+                text.push_str(&format!("   rationale: {line}\n"));
+            }
+        }
+        None => {
+            if let Some(line) =
+                decision_why::missing_rationale_line(decision, carries, reader.call())
+            {
+                text.push_str(&format!("   {line}\n"));
+            }
+        }
+    }
+    text
+}
+
 /// Render the `decisions.v1` envelope as typed `[DECISION]` lines.
 ///
 /// Missing typed fields render as `unknown` / `none`; nothing is inferred.
@@ -3356,32 +3447,20 @@ pub(crate) fn render_decisions_envelope(
                 "{}. [{tag}] {title} — status={status} freshness={freshness} category={category} id={id}\n",
                 index + 1
             ));
-            // An event-sourced decision is read as an event, a node as a node.
-            let reader = match decision_str(node, &["source"]) {
-                Some("event") => ReadWith::Event(id.as_str()),
-                _ => ReadWith::Node(id.as_str()),
-            };
+            // A decision that is still its event is read as an event, any
+            // other as a node. Every row of this list is a decision with
+            // its fields, so one without a rationale has none recorded.
             let content = ["content", "details", "description"]
                 .into_iter()
                 .find_map(|field| node.get(field).and_then(Value::as_str))
                 .unwrap_or("");
-            if let Some(line) = budget.show(content, reader).line() {
-                text.push_str(&format!("   {line}\n"));
-            }
-            match decision_why::recorded_rationale(node) {
-                Some(rationale) => {
-                    if let Some(line) = budget.show(rationale, reader).line() {
-                        text.push_str(&format!("   rationale: {line}\n"));
-                    }
-                }
-                // Saved without a why: say so, so the what is not read as one.
-                None => {
-                    if let Some(line) = decision_why::missing_why_line(node, content, reader.call())
-                    {
-                        text.push_str(&format!("   {line}\n"));
-                    }
-                }
-            }
+            text.push_str(&decision_body_lines(
+                node,
+                content,
+                &mut budget,
+                ReadWith::for_decision(node),
+                CarriesDecisionFields::Yes,
+            ));
             let mut links = Vec::new();
             if let Some(value) = decision_str(node, &["superseded_by"]) {
                 links.push(format!("superseded_by={value}"));
@@ -3479,69 +3558,42 @@ pub fn has_structured_decision_fields(
         || confidence.is_some()
 }
 
-/// `tags` with [`decision_why::NO_RATIONALE_TAG`] added when the decision
-/// being saved has no why, so the record itself says so.
-pub(crate) fn tags_marking_a_missing_why(
-    tags: Option<Vec<String>>,
-    why: &decision_why::CapturedWhy,
-) -> Option<Vec<String>> {
-    if !why.is_missing() {
-        return tags;
-    }
-    let mut tags = tags.unwrap_or_default();
-    if !tags
-        .iter()
-        .any(|tag| tag.eq_ignore_ascii_case(decision_why::NO_RATIONALE_TAG))
-    {
-        tags.push(decision_why::NO_RATIONALE_TAG.to_string());
-    }
-    Some(tags)
-}
-
-/// How a saved decision got its why, for the structured answer:
-/// `given` (the caller's rationale), `from_content` (the reason its text
-/// states, copied as the rationale), `in_content` (its text states a reason
-/// too long to copy) or `not_recorded`.
-pub(crate) fn rationale_status(why: &decision_why::CapturedWhy) -> &'static str {
-    match (why.rationale.is_some(), why.derived, why.in_content) {
-        (true, true, _) => "from_content",
-        (true, false, _) => "given",
-        (false, _, true) => "in_content",
-        (false, _, false) => "not_recorded",
-    }
-}
-
-/// What a capture's answer says about the decision's why when the caller
-/// gave no rationale: the reason taken from its content, or that it was
-/// saved without one and how to add it. `node_id` is the decision's node
-/// when the answer knows it.
-pub(crate) fn captured_why_line(
-    why: &decision_why::CapturedWhy,
-    node_id: Option<&str>,
-    title: &str,
-) -> Option<String> {
-    if why.derived {
-        return why.rationale.as_deref().map(|rationale| {
-            format!(
-                "Rationale (the reason the content states): {}",
-                one_line(rationale)
-            )
-        });
-    }
-    if !why.is_missing() {
-        return None;
-    }
-    let add_to_text = "content=\"<its text, then: Why: the reason>\"";
-    let retry = match node_id.filter(|id| Uuid::parse_str(id).is_ok()) {
-        Some(node_id) => {
-            format!("memory(action=\"update_node\", node_id=\"{node_id}\", {add_to_text})")
-        }
-        None => format!(
-            "memory(action=\"decisions\", query=\"{}\") to get its id, then memory(action=\"update_node\", node_id=\"<id>\", {add_to_text})",
-            one_line(title).replace('"', "'")
-        ),
+/// The typed fields of a decision as an event carries them
+/// (`metadata.decision`), or `None` when there are none: what a decision
+/// captured as an event keeps of its rationale, alternatives, scope and
+/// confidence.
+pub(crate) fn decision_event_fields(
+    rationale: Option<&str>,
+    alternatives: Option<&[Value]>,
+    scope: Option<&str>,
+    confidence: Option<f64>,
+) -> Option<Value> {
+    let text = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
     };
-    Some(decision_why::missing_why_notice(&retry))
+    let mut fields = serde_json::Map::new();
+    if let Some(rationale) = text(rationale) {
+        fields.insert("rationale".to_string(), Value::String(rationale));
+    }
+    let alternatives = alternatives.map(normalize_alternatives).unwrap_or_default();
+    if !alternatives.is_empty() {
+        fields.insert("alternatives".to_string(), Value::Array(alternatives));
+    }
+    if let Some(scope) = text(scope) {
+        fields.insert("scope".to_string(), Value::String(scope));
+    }
+    if let Some(confidence) = confidence {
+        fields.insert("confidence".to_string(), Value::from(confidence));
+    }
+    (!fields.is_empty()).then_some(Value::Object(fields))
+}
+
+/// True when a rationale was given and is not blank.
+pub(crate) fn has_rationale(rationale: Option<&str>) -> bool {
+    rationale.is_some_and(|rationale| !rationale.trim().is_empty())
 }
 
 fn normalize_alternatives(raw: &[Value]) -> Vec<Value> {
@@ -3677,6 +3729,10 @@ fn stored_decision_visibility_line(result: &Value) -> Option<&'static str> {
         .map(crate::domains::account_mode::visibility_line)
 }
 
+/// What a typed create says when the API answered with a decision it
+/// already held under that title.
+pub(crate) const DEDUPLICATED_NOTICE: &str = "[DEDUPLICATED] The API returned a decision it already holds under this title. Do not take this call's content or rationale as saved: read the decision with memory(action=\"decisions\") or get_node, and give a different title to record a new one.";
+
 /// Create a typed decision (`POST /memory/decisions`). When the server
 /// answers 404 the decision is stored as a decision event through
 /// `/memory/events` with the structured fields kept in `provenance`, and the
@@ -3718,23 +3774,9 @@ pub async fn execute_create_decision(
         .as_deref()
         .map(normalize_alternatives)
         .filter(|list| !list.is_empty());
-    // The why of the decision: the caller's rationale, else the reason its
-    // own text states, in that text's words; else none, and none is made up.
-    let why = decision_why::captured_why(
-        &title,
-        &content,
-        input.rationale.as_deref(),
-        alternatives.is_some(),
-    );
-    let alternatives = alternatives.or_else(|| {
-        (!why.alternatives.is_empty()).then(|| {
-            why.alternatives
-                .iter()
-                .map(|option| serde_json::json!({ "option": option }))
-                .collect()
-        })
-    });
-    let tags = tags_marking_a_missing_why(input.tags.clone(), &why);
+    // The rationale is the caller's or there is none: nothing is read out
+    // of the decision's text (`decision_why`).
+    let rationale_given = has_rationale(input.rationale.as_deref());
     let supersedes = match input
         .supersedes
         .as_deref()
@@ -3770,13 +3812,13 @@ pub async fn execute_create_decision(
         project_id: scope.project_id,
         title: title.clone(),
         content: content.clone(),
-        rationale: why.rationale.clone(),
+        rationale: input.rationale.clone(),
         alternatives: alternatives.clone(),
         scope: decision_scope.clone(),
         confidence: input.confidence,
         supersedes,
         category: input.category.clone(),
-        tags: tags.clone(),
+        tags: input.tags.clone(),
         session_id: input.session_id.clone(),
         is_personal: input.is_personal,
     };
@@ -3819,18 +3861,24 @@ pub async fn execute_create_decision(
                 text.push('\n');
                 text.push_str(notice);
             }
-            let node_id = result
-                .get("node_id")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            if let Some(line) = captured_why_line(&why, node_id.as_deref(), &title) {
+            // The API answers a title it already holds with the decision it
+            // holds: what this call carried is not what is stored, so the
+            // answer does not say this call's rationale was saved.
+            let rationale_status = if deduplicated {
                 text.push('\n');
-                text.push_str(&line);
-            }
+                text.push_str(DEDUPLICATED_NOTICE);
+                "existing_decision_returned"
+            } else if rationale_given {
+                "given"
+            } else {
+                text.push('\n');
+                text.push_str(decision_why::NO_RATIONALE_NOTICE);
+                "not_recorded"
+            };
             if let Some(obj) = result.as_object_mut() {
                 obj.insert(
                     "rationale_status".to_string(),
-                    Value::String(rationale_status(&why).to_string()),
+                    Value::String(rationale_status.to_string()),
                 );
                 obj.insert(
                     "operation_status".to_string(),
@@ -3852,22 +3900,16 @@ pub async fn execute_create_decision(
             Ok(output)
         }
         Err(err) if is_not_found_error(&err) => {
-            // What the content already states (a derived rationale, the
-            // alternatives it lists) is not written into it a second time.
-            let given_alternatives = if why.alternatives.is_empty() {
-                alternatives.clone().unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            let alternatives_list = alternatives.clone().unwrap_or_default();
             let composed = compose_decision_content(
                 &content,
-                why.rationale.as_deref().filter(|_| !why.derived),
-                &given_alternatives,
+                input.rationale.as_deref(),
+                &alternatives_list,
                 decision_scope.as_deref(),
                 input.confidence,
             );
             let structured = serde_json::json!({
-                "rationale": why.rationale,
+                "rationale": input.rationale,
                 "alternatives": alternatives,
                 "scope": decision_scope,
                 "confidence": input.confidence,
@@ -3881,7 +3923,7 @@ pub async fn execute_create_decision(
                     event_type: Some("decision".to_string()),
                     title: title.clone(),
                     content: composed,
-                    tags: tags.clone(),
+                    tags: input.tags.clone(),
                     session_id: input.session_id.clone(),
                     provenance: Some(serde_json::json!({
                         "source": "create_decision_fallback",
@@ -3904,16 +3946,16 @@ pub async fn execute_create_decision(
                 text.push('\n');
                 text.push_str(visibility);
             }
-            if let Some(line) = captured_why_line(&why, None, &title) {
+            if !rationale_given {
                 text.push('\n');
-                text.push_str(&line);
+                text.push_str(decision_why::NO_RATIONALE_NOTICE);
             }
             let structured = serde_json::json!({
                 "id": event_id,
                 "event_id": event_id,
                 "node_id": Value::Null,
                 "deduplicated": false,
-                "rationale_status": rationale_status(&why),
+                "rationale_status": if rationale_given { "given" } else { "not_recorded" },
                 "fallback": "memory_events",
                 "degraded": [{
                     "source": "decisions_create",

@@ -4071,11 +4071,6 @@ pub struct ContextInput {
     pub assistant_message: Option<String>,
     /// Override execution mode for this turn: `team`, `personal`, or `auto`.
     pub account_mode: Option<String>,
-    /// The change map setting for this call (`domains::change_map`). The HTTP
-    /// transport sets it from the `change_map` URL parameter; it is not in
-    /// the tool's schema. Absent: the environment switch decides.
-    #[serde(default)]
-    pub change_map: Option<bool>,
 }
 
 // ===========================================================================
@@ -8587,8 +8582,7 @@ impl ContextTool {
     /// the way `execute_context` does: the call's ids, then the session's,
     /// the caller's and the configured defaults.
     async fn change_map_text(&self, input: &Value) -> Option<String> {
-        let explicit = input.get("change_map").and_then(Value::as_bool);
-        if !super::change_map::enabled(explicit) {
+        if !super::change_map::enabled() {
             return None;
         }
         let message = input.get("user_message").and_then(Value::as_str)?;
@@ -8612,8 +8606,7 @@ impl ContextTool {
             .or(state.project_id)
             .or(task_project_id)
             .or(config.default_project_id);
-        super::change_map::for_context(&self.client, Some(true), message, workspace_id, project_id)
-            .await
+        super::change_map::for_context(&self.client, message, workspace_id, project_id).await
     }
 }
 

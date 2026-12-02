@@ -377,6 +377,11 @@ pub struct ConfigOverride {
     /// staging rehearsal of a film.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub studio_rehearsal: Option<bool>,
+    /// The change map on `context` answers for this connection
+    /// (`X-ContextStream-Change-Map`; see `mcp_tools::domains::change_map`).
+    /// Absent: the server's own setting decides, which is off by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change_map: Option<bool>,
     /// The most one call on this connection may spend (`X-ContextStream-Max-Spend-Credits`).
     /// ContextStudio's recording machines send it so a recorded session can spend nothing above
     /// what its film's accepted plan allows.
@@ -411,6 +416,7 @@ impl ConfigOverride {
             && self.atlas_enabled.is_none()
             && self.slipstream_auto_accept_max_credits.is_none()
             && self.studio_rehearsal.is_none()
+            && self.change_map.is_none()
             && self.max_spend_credits.is_none()
             && self.go_ahead_asked_only.is_none()
     }

@@ -22,6 +22,7 @@ pub mod git_post_checkout;
 pub mod git_post_commit;
 pub mod git_post_merge;
 pub mod git_pre_push;
+pub(crate) mod grep_callers;
 pub mod instructions_loaded;
 pub(crate) mod mcp_headers;
 pub mod mid_run_notices;

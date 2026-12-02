@@ -3407,7 +3407,14 @@ pub async fn handle() -> Result<()> {
             // - find without code-search flags (`-name`, `-iname`,
             //   `-path`, `-regex`) passes (e.g. `find -newer`).
             let command = first_str(&tool_input, &["command"]).unwrap_or("").trim();
-            if let Some((tool_name, query_hint)) = detect_bash_code_search(command) {
+            // With the callers setting on, a search for a function name gets
+            // the graph's callers beside it instead of the redirect: the
+            // search runs unchanged (`grep_callers`).
+            if let Some(note) =
+                super::grep_callers::note_for_bash(&input, &cwd, command, &compliance_config).await
+            {
+                HookDecision::AllowWithContext(note)
+            } else if let Some((tool_name, query_hint)) = detect_bash_code_search(command) {
                 let mut suggestion = shell_search_suggestion(tool_name, command);
                 if suggestion.query.is_empty() && !query_hint.is_empty() {
                     let (mode, _) = recommend_search_mode(&query_hint);

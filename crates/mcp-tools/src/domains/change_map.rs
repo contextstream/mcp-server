@@ -1,9 +1,10 @@
 //! The change map: for a request to change code, a short list of where the
 //! change lives, built from the project's code index and call graph.
 //!
-//! `context` returns it with its answer when the setting is on (the `change_map`
-//! argument, which the HTTP transport sets from the `change_map` URL
-//! parameter, or `CONTEXTSTREAM_CHANGE_MAP`). It is off by default.
+//! `context` returns it with its answer when the setting is on: the
+//! connection's `X-ContextStream-Change-Map` header, or, when the connection
+//! states nothing, `CONTEXTSTREAM_CHANGE_MAP` in the server's environment. It
+//! is off by default.
 //!
 //! How it is built, with no model call:
 //! 1. The request is cut into sentences and clauses; each is one semantic
@@ -19,8 +20,9 @@
 //! Every path, name and caller comes from the index or the graph; nothing is
 //! inferred. A line number is given only when the index has it: seeds carry
 //! their chunk's first line, and a shared call site gets one only when a
-//! search for its signature returns the chunk with the same file and name.
-//! The whole build has a deadline; past it there is no map.
+//! text search for its signature returns the chunk with the same file and
+//! name. The searches and the first graph round always run; the later rounds
+//! run only while there is time, and past the build's deadline there is no map.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
@@ -33,33 +35,52 @@ use regex::Regex;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-/// The environment switch: `on`, `1`, `true` or `yes` turns the map on for a
-/// local server.
+/// The header a connection sends to turn the map on or off for its `context`
+/// calls (`ConfigOverride::change_map`).
+pub const HEADER: &str = "x-contextstream-change-map";
+
+/// The environment switch for a server whose connection states nothing: `on`,
+/// `1`, `true` or `yes` turns the map on.
 pub const ENV_SWITCH: &str = "CONTEXTSTREAM_CHANGE_MAP";
 
 /// The longest the whole build may take before `context` answers without it.
-pub const BUILD_DEADLINE: Duration = Duration::from_millis(1800);
-const SEARCH_TIMEOUT: Duration = Duration::from_millis(900);
-const GRAPH_TIMEOUT: Duration = Duration::from_millis(500);
+pub const BUILD_DEADLINE: Duration = Duration::from_millis(3500);
+/// Past this, the build stops reading the graph further and returns what it
+/// has: the searches and the first graph round always run, the later rounds
+/// (callers of shared call sites, what is further up, confirmed lines) only
+/// while there is time.
+const FURTHER_ROUNDS_BUDGET: Duration = Duration::from_millis(2200);
+const SEARCH_TIMEOUT: Duration = Duration::from_millis(2000);
+const GRAPH_TIMEOUT: Duration = Duration::from_millis(600);
 
 const MAX_CLAUSES: usize = 6;
 const SEARCH_LIMIT: usize = 30;
 const KEPT_PER_CLAUSE: usize = 10;
 const MAX_FUNCTION_SEEDS: usize = 10;
-const MAX_TYPE_SEEDS: usize = 4;
+const MAX_TYPE_SEEDS: usize = 5;
 const MAX_OTHER_FILES: usize = 4;
 const MAX_TEST_SEEDS: usize = 4;
 const MAX_SHARED_FROM_SEEDS: usize = 3;
 const MAX_SHARED_FROM_CALLERS: usize = 2;
 const MAX_CALLERS_EXPANDED: usize = 6;
+const MAX_SITES_WALKED_UP: usize = 2;
+const LEVELS_WALKED_UP: usize = 2;
+const MAX_WALK_READS: usize = 8;
 /// The map's own size limit, in characters (about 1,500 tokens).
 pub const MAX_RENDERED_CHARS: usize = 6000;
 
-/// Whether the map is on: the call's own `change_map` argument wins, then the
-/// environment switch.
-pub fn enabled(explicit: Option<bool>) -> bool {
-    explicit.unwrap_or_else(|| {
-        std::env::var(ENV_SWITCH).is_ok_and(|value| {
+/// Whether the map is on: the connection's own setting wins, then the
+/// server's environment switch.
+pub fn enabled() -> bool {
+    setting(
+        mcp_client::get_task_config_override().and_then(|config| config.change_map),
+        std::env::var(ENV_SWITCH).ok().as_deref(),
+    )
+}
+
+fn setting(connection: Option<bool>, environment: Option<&str>) -> bool {
+    connection.unwrap_or_else(|| {
+        environment.is_some_and(|value| {
             matches!(
                 value.trim().to_ascii_lowercase().as_str(),
                 "1" | "true" | "yes" | "on"
@@ -520,6 +541,9 @@ pub struct SharedCallSite {
     pub line: Option<u64>,
     /// What calls it, tests left out.
     pub callers: Vec<GraphNode>,
+    /// What calls those callers, up to two levels above them: the routes,
+    /// jobs and commands this call site is reached from.
+    pub further_up: Vec<GraphNode>,
 }
 
 /// A function the request names by meaning, with what calls it.
@@ -646,7 +670,7 @@ fn code_callers(neighbors: Option<&Neighbors>) -> Vec<GraphNode> {
         .unwrap_or_default()
 }
 
-/// The first line of a graph function, when a search for its signature
+/// The first line of a graph function, when a text search for its signature
 /// returns the chunk with the same file and name. Never a guess.
 async fn confirmed_line(source: &dyn MapSource, node: &GraphNode) -> Option<u64> {
     let query = if node.signature.trim().is_empty() {
@@ -654,11 +678,10 @@ async fn confirmed_line(source: &dyn MapSource, node: &GraphNode) -> Option<u64>
     } else {
         node.signature.clone()
     };
-    let (by_text, by_meaning) =
-        futures::join!(source.keyword(&query, 5), source.semantic(&query, 5));
-    by_text
+    source
+        .keyword(&query, 5)
+        .await
         .into_iter()
-        .chain(by_meaning)
         .find(|hit| hit.file_path == node.file_path && hit.name == node.name && hit.start_line > 0)
         .map(|hit| hit.start_line)
 }
@@ -666,6 +689,8 @@ async fn confirmed_line(source: &dyn MapSource, node: &GraphNode) -> Option<u64>
 /// Build the map for a change request. `None` when the request gives nothing
 /// to search with or the searches find no code.
 pub async fn build(source: &dyn MapSource, message: &str) -> Option<ChangeMap> {
+    let started = tokio::time::Instant::now();
+    let time_left = || started.elapsed() < FURTHER_ROUNDS_BUDGET;
     let clauses = clauses(message);
     if clauses.is_empty() {
         return None;
@@ -690,11 +715,16 @@ pub async fn build(source: &dyn MapSource, message: &str) -> Option<ChangeMap> {
         .filter(|seed| is_function_kind(&seed.hit.kind))
         .take(MAX_FUNCTION_SEEDS)
         .collect();
+    // One type per name: a repository often keeps old copies of a type under
+    // the same name (one per schema migration); the best-placed one stands
+    // for them.
+    let mut type_names: HashSet<&str> = HashSet::new();
     let type_seeds: Vec<&Seed> = ranked
         .iter()
         .filter(code)
         .filter(named)
         .filter(|seed| is_type_kind(&seed.hit.kind))
+        .filter(|seed| type_names.insert(seed.hit.name.as_str()))
         .take(MAX_TYPE_SEEDS)
         .collect();
     let files: Vec<IndexHit> = ranked
@@ -741,14 +771,14 @@ pub async fn build(source: &dyn MapSource, message: &str) -> Option<ChangeMap> {
         .map(|(node, _)| node.clone())
         .collect();
 
-    // Round two: what calls the shared call sites.
-    let fetched = join_all(
-        shared_from_seeds
-            .iter()
-            .map(|node| source.neighbors(&node.id)),
-    )
-    .await;
-    for (node, neighbors) in shared_from_seeds.iter().zip(fetched) {
+    // Round two, while there is time: what calls the shared call sites, and
+    // their lines.
+    let asked: &[GraphNode] = if time_left() { &shared_from_seeds } else { &[] };
+    let (fetched, lines_from_seeds) = futures::join!(
+        join_all(asked.iter().map(|node| source.neighbors(&node.id))),
+        join_all(asked.iter().map(|node| confirmed_line(source, node))),
+    );
+    for (node, neighbors) in asked.iter().zip(fetched) {
         graph.insert(node.id.clone(), neighbors);
     }
     let mut shared_callers: Vec<GraphNode> = Vec::new();
@@ -760,23 +790,15 @@ pub async fn build(source: &dyn MapSource, message: &str) -> Option<ChangeMap> {
         }
     }
 
-    // Round three: what those callers have in common, and the shared call
-    // sites' lines.
-    let to_fetch: Vec<&GraphNode> = shared_callers
+    // Round three, while there is time: what those callers have in common.
+    let to_fetch: Vec<String> = shared_callers
         .iter()
         .filter(|caller| !graph.contains_key(&caller.id))
-        .take(MAX_CALLERS_EXPANDED)
+        .take(if time_left() { MAX_CALLERS_EXPANDED } else { 0 })
+        .map(|caller| caller.id.clone())
         .collect();
-    let (fetched, lines_from_seeds) = futures::join!(
-        join_all(to_fetch.iter().map(|caller| source.neighbors(&caller.id))),
-        join_all(
-            shared_from_seeds
-                .iter()
-                .map(|node| confirmed_line(source, node))
-        ),
-    );
-    let fetched_ids: Vec<String> = to_fetch.iter().map(|caller| caller.id.clone()).collect();
-    for (id, neighbors) in fetched_ids.into_iter().zip(fetched) {
+    let fetched = join_all(to_fetch.iter().map(|id| source.neighbors(id))).await;
+    for (id, neighbors) in to_fetch.into_iter().zip(fetched) {
         graph.insert(id, neighbors);
     }
     let caller_ids: Vec<String> = shared_callers
@@ -791,32 +813,92 @@ pub async fn build(source: &dyn MapSource, message: &str) -> Option<ChangeMap> {
             .filter(|(node, _)| !known.contains(&node.id) && !seed_set.contains(&node.id))
             .take(MAX_SHARED_FROM_CALLERS)
             .collect();
-    let lines_from_callers = join_all(
-        shared_from_callers
-            .iter()
-            .map(|(node, _)| confirmed_line(source, node)),
-    )
-    .await;
 
     let mut shared: Vec<SharedCallSite> = Vec::new();
-    for (node, line) in shared_from_seeds.iter().zip(lines_from_seeds) {
+    for (at, node) in shared_from_seeds.iter().enumerate() {
         shared.push(SharedCallSite {
             node: node.clone(),
-            line,
+            line: lines_from_seeds.get(at).copied().flatten(),
             callers: code_callers(graph.get(&node.id)),
+            further_up: Vec::new(),
         });
     }
-    for ((node, by), line) in shared_from_callers.into_iter().zip(lines_from_callers) {
+    let from_seeds = shared.len();
+    for (node, by) in &shared_from_callers {
         let callers = shared_callers
             .iter()
             .filter(|caller| by.contains(&caller.id))
             .cloned()
             .collect();
         shared.push(SharedCallSite {
-            node,
-            line,
+            node: node.clone(),
+            line: None,
             callers,
+            further_up: Vec::new(),
         });
+    }
+
+    // Walk up from the first shared call sites, while there is time: what
+    // calls their callers, two levels, one round of graph reads per level for
+    // all of them together. The first of those rounds also confirms the lines
+    // of the call sites found in round three.
+    let walked = shared.len().min(MAX_SITES_WALKED_UP);
+    let mut levels: Vec<Vec<GraphNode>> = shared[..walked]
+        .iter()
+        .map(|site| site.callers.clone())
+        .collect();
+    let mut seen: Vec<HashSet<String>> = shared[..walked]
+        .iter()
+        .map(|site| {
+            site.callers
+                .iter()
+                .map(|caller| caller.id.clone())
+                .chain(std::iter::once(site.node.id.clone()))
+                .collect()
+        })
+        .collect();
+    for level_at in 0..LEVELS_WALKED_UP {
+        if !time_left() {
+            break;
+        }
+        let mut missing: Vec<String> = Vec::new();
+        for node in levels.iter().flatten() {
+            if !graph.contains_key(&node.id) && !missing.contains(&node.id) {
+                missing.push(node.id.clone());
+            }
+        }
+        missing.truncate(MAX_WALK_READS);
+        let unconfirmed: &[(GraphNode, BTreeSet<String>)] = if level_at == 0 {
+            &shared_from_callers
+        } else {
+            &[]
+        };
+        let (fetched, lines) = futures::join!(
+            join_all(missing.iter().map(|id| source.neighbors(id))),
+            join_all(
+                unconfirmed
+                    .iter()
+                    .map(|(node, _)| confirmed_line(source, node))
+            ),
+        );
+        for (site, line) in shared[from_seeds..].iter_mut().zip(lines) {
+            site.line = line;
+        }
+        for (id, neighbors) in missing.into_iter().zip(fetched) {
+            graph.insert(id, neighbors);
+        }
+        for ((site, level), seen) in shared[..walked].iter_mut().zip(&mut levels).zip(&mut seen) {
+            let mut next: Vec<GraphNode> = Vec::new();
+            for node in level.iter() {
+                for caller in code_callers(graph.get(&node.id)) {
+                    if seen.insert(caller.id.clone()) {
+                        next.push(caller);
+                    }
+                }
+            }
+            site.further_up.extend(next.iter().cloned());
+            *level = next;
+        }
     }
 
     // A seed stays when the graph ties it to another seed or to a shared call
@@ -933,6 +1015,12 @@ pub fn render(map: &ChangeMap) -> String {
                 site.node.name,
                 callers_text(&site.callers, 5, "called by")
             ));
+            if !site.further_up.is_empty() {
+                lines.push(format!(
+                    " {}",
+                    callers_text(&site.further_up, 6, "further up")
+                ));
+            }
         }
     }
     if !map.entries.is_empty() {
@@ -987,12 +1075,11 @@ pub fn render(map: &ChangeMap) -> String {
 /// nothing or it passed its deadline.
 pub async fn for_context(
     client: &ContextStreamClient,
-    explicit: Option<bool>,
     message: &str,
     workspace_id: Option<Uuid>,
     project_id: Option<Uuid>,
 ) -> Option<String> {
-    if !enabled(explicit) || !looks_like_change_request(message) {
+    if !enabled() || !looks_like_change_request(message) {
         return None;
     }
     let source = ApiSource {

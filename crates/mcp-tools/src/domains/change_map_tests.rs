@@ -101,6 +101,8 @@ fn publishing_table() -> Table {
                         "type",
                         "type ReleaseRule struct {",
                     ),
+                    hit("migrations/v12/rule.go", 9, "ReleaseRule", "type", ""),
+                    hit("migrations/v11/rule.go", 9, "ReleaseRule", "type", ""),
                     hit("templates/release/rules.tmpl", 1, "", "function", ""),
                 ],
             ),
@@ -231,12 +233,15 @@ fn only_change_requests_get_a_map() {
 }
 
 #[test]
-fn the_switch_is_off_unless_asked_for() {
-    assert!(enabled(Some(true)));
-    assert!(!enabled(Some(false)));
-    if std::env::var(ENV_SWITCH).is_err() {
-        assert!(!enabled(None));
-    }
+fn the_map_is_off_unless_the_connection_or_the_server_turns_it_on() {
+    assert!(!setting(None, None));
+    assert!(!setting(None, Some("off")));
+    assert!(!setting(None, Some("")));
+    assert!(setting(None, Some("on")));
+    assert!(setting(None, Some(" TRUE ")));
+    // The connection's own setting wins over the server's.
+    assert!(setting(Some(true), None));
+    assert!(!setting(Some(false), Some("on")));
 }
 
 #[test]
@@ -359,6 +364,13 @@ async fn the_map_finds_the_shared_call_sites_and_every_path_through_them() {
             "services/schedule/publish.go::runScheduled",
         ]
     );
+    let further: Vec<&str> = map.shared[0]
+        .further_up
+        .iter()
+        .map(|c| c.id.as_str())
+        .collect();
+    assert_eq!(further, vec!["routers/api/release.go::PublishRelease"]);
+    assert!(map.shared[1].further_up.is_empty());
     let publish_callers: Vec<&str> = map.shared[1]
         .callers
         .iter()
@@ -377,8 +389,11 @@ async fn the_map_finds_the_shared_call_sites_and_every_path_through_them() {
     let entries: Vec<&str> = map.entries.iter().map(|e| e.hit.name.as_str()).collect();
     assert_eq!(entries, vec!["checkPublishable", "RuleAllows"]);
 
+    // Old copies of the type under the same name (one per migration) are
+    // stood for by the best-placed one.
     assert_eq!(map.types.len(), 1);
     assert_eq!(map.types[0].hit.name, "ReleaseRule");
+    assert_eq!(map.types[0].hit.file_path, "models/release/rule.go");
     let users: Vec<&str> = map.types[0].users.iter().map(|u| u.name.as_str()).collect();
     assert_eq!(users, vec!["RulesPost"]);
 
@@ -405,6 +420,8 @@ async fn the_text_gives_paths_lines_and_callers_and_stays_within_its_limit() {
     assert!(text.contains(
         "- services/release/check.go:140 CheckPublish <- called by: routers/api/release.go checkPublishable; routers/web/release.go PublishRelease; services/schedule/publish.go runScheduled"
     ));
+    // What calls the callers: the API route above the API's checker.
+    assert!(text.contains("\n  <- further up: routers/api/release.go PublishRelease\n"));
     // No line the index did not confirm.
     assert!(text.contains("- services/release/publish.go Publish <- called by: "));
     assert!(text.contains("- routers/api/release.go:40 checkPublishable <- called by: routers/api/release.go PublishRelease"));

@@ -52,7 +52,14 @@ struct Api {
     /// Refuse every write with 422 and an error message that repeats the
     /// request's body, as an API's validation message can.
     refuses_repeating_body: bool,
+    /// Refuse a request whose line holds this text with 400 and
+    /// [`READ_REASON`], as an API refuses a read or a delete.
+    refuses: Option<&'static str>,
 }
+
+/// The reason an API gives for refusing a read or a delete: no captured
+/// text is in it, and an operator needs it in the log.
+const READ_REASON: &str = "statement timeout 5e1f";
 
 /// Answers every request with a created item until the client goes quiet.
 fn serve(listener: tokio::net::TcpListener) -> tokio::task::JoinHandle<Vec<Request>> {
@@ -102,6 +109,7 @@ fn serve_as(listener: tokio::net::TcpListener, api: Api) -> tokio::task::JoinHan
                 .map(|body| body["metadata"].clone())
                 .unwrap_or_else(|| json!({}));
             let refused = api.refuses_repeating_body && !line.starts_with("GET ");
+            let refused_plainly = api.refuses.is_some_and(|route| line.contains(route));
             let refusal = json!({"error": {"message": format!("cannot store {body}")}});
             requests.push((line, body));
             // One answer serves every request: the fields the API returns
@@ -118,7 +126,12 @@ fn serve_as(listener: tokio::net::TcpListener, api: Api) -> tokio::task::JoinHan
                 "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
             }})
             .to_string();
-            let (status, reply) = if not_found {
+            let (status, reply) = if refused_plainly {
+                (
+                    "400 Bad Request",
+                    json!({"error": {"message": READ_REASON}}).to_string(),
+                )
+            } else if not_found {
                 ("404 Not Found", json!({"error": "not found"}).to_string())
             } else if refused {
                 ("422 Unprocessable Entity", refusal.to_string())
@@ -1071,4 +1084,100 @@ async fn through_the_registry_a_capture_is_stored_and_its_text_is_not_logged() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Second review of the third round
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_parser_error_refusal_of_a_capture_is_not_logged_at_warn() {
+    // An API message that names a non-blocking ParserError is logged at
+    // WARN, the default level. A capture whose text holds those words,
+    // refused by an API that repeats the request, put its content and
+    // rationale on stderr that way.
+    for through in [Through::CaptureTool, Through::SessionAction] {
+        let (client, session, listener) = session().await;
+        let server = serve_as(
+            listener,
+            Api {
+                refuses_repeating_body: true,
+                ..Api::default()
+            },
+        );
+        let mut call = with(
+            secret_decision(),
+            json!({"content": format!("Treat a ParserError as non-blocking: {SECRET_CONTENT}")}),
+        );
+        call["workspace_id"] = json!(WORKSPACE);
+        call["project_id"] = json!(PROJECT);
+        let (logs, guard) = Logs::capture();
+        let outcome = match through {
+            Through::CaptureTool => SessionCaptureTool::new(client, session).execute(call).await,
+            Through::SessionAction => {
+                call["action"] = json!("capture");
+                SessionTool::new(client, session, mcp_types::atlas_layer::noop_layer())
+                    .execute(call)
+                    .await
+            }
+        };
+        drop(guard);
+        server.await.expect("server");
+        outcome.expect_err("refused by the API");
+        let logged = logs.text();
+        assert!(
+            logged.contains("ParserError for a capture"),
+            "{through:?}: the refusal is logged: {logged}"
+        );
+        for secret in [SECRET_RATIONALE, SECRET_ALTERNATIVE, SECRET_CONTENT] {
+            assert!(
+                !logged.contains(secret),
+                "{through:?}: {secret} was logged: {logged}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_api_s_reason_is_still_logged_for_a_read_or_a_delete() {
+    // Only a request that carries captured text keeps the API's message out
+    // of the log. A read or a delete under the same routes lost it too.
+    let (client, reader_session, listener) = session().await;
+    let server = serve_as(
+        listener,
+        Api {
+            refuses: Some("GET /api/v1/memory/decisions"),
+            ..Api::default()
+        },
+    );
+    let (logs, guard) = Logs::capture();
+    let outcome = crate::domains::memory::MemoryTool::new(
+        client,
+        reader_session,
+        mcp_types::atlas_layer::noop_layer(),
+    )
+    .execute(json!({"action": "decisions", "workspace_id": WORKSPACE, "project_id": PROJECT}))
+    .await;
+    drop(guard);
+    server.await.expect("server");
+    let error = outcome.expect_err("refused").to_string();
+    assert!(error.contains(READ_REASON), "{error}");
+    assert!(logs.text().contains(READ_REASON), "{}", logs.text());
+
+    let (client, _session, listener) = session().await;
+    let server = serve_as(
+        listener,
+        Api {
+            refuses: Some("DELETE /api/v1/memory/events"),
+            ..Api::default()
+        },
+    );
+    let (logs, guard) = Logs::capture();
+    let outcome = client
+        .delete_memory_event(CREATED.parse().expect("uuid"))
+        .await;
+    drop(guard);
+    server.await.expect("server");
+    assert!(outcome.is_err());
+    assert!(logs.text().contains(READ_REASON), "{}", logs.text());
 }

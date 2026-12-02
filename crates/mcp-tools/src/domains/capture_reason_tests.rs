@@ -995,8 +995,16 @@ async fn through_the_registry_a_refusal_names_the_field_and_kind_and_nothing_is_
     for (tool, alternatives, named) in [
         ("session_capture", object.clone(), "`alternatives`"),
         ("session", object, "`alternatives`"),
-        ("session_capture", json!([SECRET_ALTERNATIVE, 7]), "alternatives[1]"),
-        ("session_capture", json!([null, SECRET_ALTERNATIVE]), "alternatives[0]"),
+        (
+            "session_capture",
+            json!([SECRET_ALTERNATIVE, 7]),
+            "alternatives[1]",
+        ),
+        (
+            "session_capture",
+            json!([null, SECRET_ALTERNATIVE]),
+            "alternatives[0]",
+        ),
     ] {
         let (registry, server) = registry(Api::default()).await;
         let (logs, guard) = Logs::capture();

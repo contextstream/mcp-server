@@ -11755,6 +11755,180 @@ mod scope_widening_tests {
         );
     }
 
+    /// The team endpoint is held to the same rule as the others: a success
+    /// reply that is not a search answer is not a confident miss.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_team_reply_that_is_not_a_search_answer_is_no_miss() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                return (200, json!({"error": "index unavailable"}).to_string());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let outcome = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "WidgetId", "mode": "team", "limit": 5}))
+        })
+        .await;
+        match outcome {
+            Err(error) => {
+                let message = error.to_string();
+                assert!(message.contains("not a search answer"), "{message}");
+                assert!(message.contains("index unavailable"), "{message}");
+            }
+            Ok(result) => {
+                let text = text_of(&result);
+                assert!(!text.contains("No results"), "{text}");
+                assert!(!text.contains("No match"), "{text}");
+                let structured = result.structured_content.clone().unwrap_or_default();
+                assert!(structured.get("total") != Some(&json!(0)), "{structured}");
+            }
+        }
+    }
+
+    /// The format holds for every source: a `count` answer lists no row of
+    /// a linked workspace, and `paths` and `minimal` list where it is with
+    /// no code, in the text and the structured answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_compact_format_holds_for_linked_rows_too() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if !line.contains("/search/") {
+                return (404, json!({"error": "not found"}).to_string());
+            }
+            let request: Value = serde_json::from_str(body).unwrap_or_default();
+            let linked = json!([{"id": "", "file_path": "lib/upload.rs", "start_line": 41,
+                "content": "pub fn handle_upload(request: Request) {",
+                "metadata": {"linked": true, "workspace_id": "w-1", "workspace_name": "Product",
+                             "literal_match": "exact", "literal_verified": true}}]);
+            let reports = json!([{"workspace_id": "w-1", "name": "Product", "include_code": true,
+                                  "status": "ok", "hits": 1}]);
+            let mut answer = match request["output_format"].as_str() {
+                Some("count") => json!({"count": 5, "results": []}),
+                Some("paths") => json!({"paths": ["src/a.rs"], "results": [], "total": 1}),
+                _ => json!({"results": [{"id": "", "file_path": "src/a.rs", "start_line": 3,
+                                         "metadata": {"literal_match": "exact", "literal_verified": true}}],
+                            "total": 1}),
+            };
+            answer["linked_results"] = linked;
+            answer["linked_workspaces"] = reports;
+            (200, answer.to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        for format in ["count", "paths", "minimal"] {
+            let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(json!({"query": "handle_upload", "mode": "keyword",
+                                    "output_format": format}))
+            })
+            .await
+            .expect("the search answers");
+            let text = text_of(&result);
+            let structured = result.structured_content.clone().expect("structured");
+            assert!(!text.contains("pub fn handle_upload"), "{format}: {text}");
+            assert!(
+                !structured.to_string().contains("pub fn handle_upload"),
+                "{format}: {structured}"
+            );
+            let listed = structured["linked_results"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if format == "count" {
+                assert!(!text.contains("lib/upload.rs"), "{format}: {text}");
+                assert!(listed.is_empty(), "{format}: {structured}");
+            } else {
+                assert!(text.contains("lib/upload.rs:41"), "{format}: {text}");
+                assert_eq!(listed.len(), 1, "{format}: {structured}");
+                assert!(listed[0].get("snippet").is_none(), "{format}: {structured}");
+            }
+        }
+    }
+
+    /// The headline of a miss here names only what another source shows:
+    /// a returned linked row the answer does not list is no row that "came
+    /// back", and the advice to try another mode stays. A linked row named
+    /// by its workspace's name alone is counted once, as listed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_miss_headline_counts_only_the_rows_the_answer_shows() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if !line.contains("/search/") {
+                return (404, json!({"error": "not found"}).to_string());
+            }
+            let answer = if body.contains("handle_upload") {
+                json!({"results": [], "total": 0,
+                    "linked_results": [{"id": "", "file_path": "lib/x.rs", "start_line": 3,
+                        "content": "fn unrelated()",
+                        "metadata": {"linked": true, "workspace_id": "w-1", "workspace_name": "Product"}}],
+                    "linked_workspaces": [{"workspace_id": "w-1", "name": "Product",
+                        "include_code": true, "status": "ok", "hits": 1}]})
+            } else {
+                json!({"results": [{"id": "", "file_path": "src/a.rs", "start_line": 1,
+                        "content": "fn rate_limit()", "score": 1.0}], "total": 1,
+                    "linked_results": [{"id": "", "file_path": "lib/r.rs", "start_line": 8,
+                        "content": "fn rate_limit() {}",
+                        "metadata": {"linked": true, "workspace_name": "Product"}}],
+                    "linked_workspaces": [{"workspace_id": "w-1", "name": "Product",
+                        "include_code": true, "status": "ok", "hits": 1}]})
+            };
+            (200, answer.to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "handle_upload", "mode": "keyword", "limit": 5}))
+        })
+        .await
+        .expect("the search answers");
+        let text = text_of(&result);
+        let structured = result.structured_content.clone().expect("structured");
+        assert!(!text.contains("Rows came back"), "{text}");
+        assert!(text.contains("No results for \"handle_upload\""), "{text}");
+        assert!(text.contains("Try mode="), "{text}");
+        assert!(
+            structured["linked_results"]
+                .as_array()
+                .is_none_or(Vec::is_empty),
+            "{structured}"
+        );
+
+        // Named by its workspace's name only: listed, and not also "not shown".
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "rate_limit", "mode": "keyword", "limit": 5}))
+        })
+        .await
+        .expect("the search answers");
+        let text = text_of(&result);
+        let structured = result.structured_content.clone().expect("structured");
+        assert!(text.contains("lib/r.rs:8"), "{text}");
+        assert!(!text.contains("not shown"), "{text}");
+        assert!(
+            structured.get("searched_also").is_none()
+                || !structured["searched_also"]
+                    .to_string()
+                    .contains("not shown"),
+            "{structured}"
+        );
+    }
+
     /// An exhaustive search of an identifier that names no format resolves
     /// to `minimal`: the compact answer follows the format the search
     /// resolved to, so its rows carry no text.

@@ -1,5 +1,6 @@
 //! Search domain tools: semantic, hybrid, keyword, pattern, exhaustive, refactor, team.
 
+use crate::domains::search_query_kind::{classify_query, QueryKind};
 use async_trait::async_trait;
 use mcp_client::stage_timings::{record_stage, record_stage_ms};
 use mcp_client::{
@@ -3530,104 +3531,6 @@ fn is_glob_like(query: &str) -> bool {
     trimmed.contains('*') || (trimmed.contains('?') && !trimmed.ends_with('?'))
 }
 
-/// The words of a query, split at whitespace that is not inside brackets,
-/// braces or parentheses (`{a, b}` and `[a b]` are one word of a pattern).
-fn words_outside_brackets(query: &str) -> Vec<&str> {
-    let mut words = Vec::new();
-    let mut depth = 0usize;
-    let mut start = None;
-    for (index, ch) in query.char_indices() {
-        match ch {
-            '[' | '{' | '(' => depth += 1,
-            ']' | '}' | ')' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        if ch.is_whitespace() && depth == 0 {
-            if let Some(begin) = start.take() {
-                words.push(&query[begin..index]);
-            }
-        } else if start.is_none() {
-            start = Some(index);
-        }
-    }
-    if let Some(begin) = start {
-        words.push(&query[begin..]);
-    }
-    words
-}
-
-/// Marks only a regex is written with: an escaped class or metacharacter, a
-/// group construct, or an alternation inside parentheses.
-fn has_clear_regex_marks(query: &str) -> bool {
-    const MARKS: &[&str] = &[
-        "\\w", "\\d", "\\s", "\\b", "\\(", "\\)", "\\.", "\\[", "\\]", "(?:", "(?=", "(?!", "(?<",
-    ];
-    if MARKS.iter().any(|mark| query.contains(mark)) {
-        return true;
-    }
-    // `(Lock|TryLock)`: a bar between a pair of parentheses.
-    let mut open = None;
-    for (index, ch) in query.char_indices() {
-        match ch {
-            '(' => open = Some(index),
-            ')' => {
-                if open.is_some_and(|begin| query[begin..index].contains('|')) {
-                    return true;
-                }
-                open = None;
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-/// Whether the whole query is a pattern, to be matched as one: a glob (one
-/// word with glob marks, such as `**/merge_*.go`), or a regex by marks only
-/// a regex has (`func IsErr\w+NotExist\(`). A sentence that mentions a glob
-/// or holds a fragment of a regex is a question about code and stays a
-/// ranked search: sent to pattern mode whole, it matched nothing.
-fn query_is_pattern(query: &str) -> bool {
-    let trimmed = query.trim();
-    if !is_glob_like(trimmed) && !has_regex_characters(trimmed) && !has_clear_regex_marks(trimmed) {
-        return false;
-    }
-    let words = words_outside_brackets(trimmed);
-    if words.len() <= 1 {
-        return true;
-    }
-    let first_word = words[0].to_lowercase();
-    let asks = QUESTION_WORDS.contains(&first_word.as_str())
-        || (trimmed.ends_with('?') && !trimmed.ends_with("\\?"));
-    let plain_words = words
-        .iter()
-        .filter(|word| {
-            word.chars()
-                .all(|ch| ch.is_alphanumeric() || ch == '\'' || ch == '_')
-        })
-        .count();
-    !asks && plain_words < 3 && has_clear_regex_marks(trimmed)
-}
-
-/// One word that is a name written with separators: a translation key
-/// (`repo.pulls.merge_conflict`), a header (`X-Request-Id`), a path. It is
-/// text to find as it is written, not a question.
-fn is_separated_name_query(query: &str) -> bool {
-    let trimmed = query.trim();
-    if trimmed.len() < 3 || trimmed.contains(char::is_whitespace) {
-        return false;
-    }
-    let separators = ['.', '-', '/', ':'];
-    let written_as_a_name = trimmed
-        .chars()
-        .all(|ch| ch.is_alphanumeric() || ch == '_' || separators.contains(&ch));
-    let parts = trimmed
-        .split(separators)
-        .filter(|part| !part.is_empty())
-        .count();
-    written_as_a_name && parts >= 2 && trimmed.chars().any(char::is_alphabetic)
-}
-
 /// Check if the query asks for a count.
 fn is_count_query(query_lower: &str) -> bool {
     COUNT_QUERY_PREFIXES
@@ -4386,7 +4289,7 @@ fn recommend_search_mode(query: &str, default_mode: Option<&str>) -> (SearchMode
         );
     }
 
-    if query_is_pattern(trimmed) {
+    if classify_query(trimmed).is_pattern() {
         return (SearchMode::Pattern, "Detected glob/regex pattern.");
     }
 
@@ -4424,7 +4327,7 @@ fn recommend_search_mode(query: &str, default_mode: Option<&str>) -> (SearchMode
         );
     }
 
-    if is_separated_name_query(trimmed) {
+    if classify_query(trimmed) == QueryKind::Symbol {
         return (
             SearchMode::Keyword,
             "Detected a name written with separators (a key, a header, a path); keyword finds the exact text.",
@@ -8214,29 +8117,42 @@ fn apply_symbol_anchor_rerank(
     ))
 }
 
-/// Whether a query is a sentence: a question or a phrase of several words,
-/// not a symbol, a quoted literal or a pattern.
-fn query_is_sentence(query: &str) -> bool {
-    let trimmed = query.trim();
-    let quoted = (trimmed.starts_with('"') && trimmed.ends_with('"'))
-        || (trimmed.starts_with('\'') && trimmed.ends_with('\''));
-    trimmed.split_whitespace().count() >= 3
-        && !quoted
-        && !looks_like_symbol_anchor_query(trimmed)
-        && !is_glob_like(trimmed)
-        && !has_regex_characters(trimmed)
+/// Whether the whole query was found as it is written: the server's
+/// literal check says so. A phrase of plain words that occurs literally in
+/// the code is text copied from a screen, not a question.
+fn whole_query_found_literally(result: &SearchResponse) -> bool {
+    result.literal_match.as_ref().is_some_and(|literal| {
+        literal.get("found").and_then(Value::as_bool) == Some(true)
+            && literal.get("whole_query").and_then(Value::as_bool) != Some(false)
+    })
 }
 
-/// Whether the answer keeps the API's order of rows. A sentence searched by
-/// meaning (semantic, hybrid) is ranked by the API with everything it knows
-/// about the question. Sorting the rows again here by which of the query's
-/// words each one holds moved the right row by several places, and would
-/// undo any ranking the API improves. Symbols, quoted text and the text
-/// modes keep the checks below, which exist for them: an exact symbol goes
-/// before a doc that mentions it, and a row that holds none of the words of
-/// an exact-text search goes last.
-fn keeps_api_order(executed_mode: SearchMode, query: &str) -> bool {
-    matches!(executed_mode, SearchMode::Semantic | SearchMode::Hybrid) && query_is_sentence(query)
+/// Whether a query asks by meaning: a sentence, or four or more plain words
+/// that do not ask by their form (a concept described in words) unless the
+/// server found those very words in the code (then they were copied from
+/// it). What a query is, is decided in one place: `search_query_kind`.
+fn asks_by_meaning(query: &str, result: &SearchResponse) -> bool {
+    match classify_query(query) {
+        QueryKind::Sentence => true,
+        QueryKind::ProsePhrase => {
+            crate::domains::search_query_kind::word_count(query) >= 4
+                && !whole_query_found_literally(result)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the answer keeps the API's order of rows. A query that asks by
+/// meaning and was answered by hybrid is ranked by the API with everything
+/// it knows about the question. Sorting the rows again here by which of the
+/// query's words each one holds moved the right row by several places, and
+/// would undo any ranking the API improves. Symbols, quoted and copied text,
+/// phrases with code in them and the text modes keep the passes below, which
+/// exist for them: a row that holds the exact text goes first, and a row
+/// that holds none of the words of an exact-text search goes last. Semantic
+/// answers are not re-sorted by those passes in the first place.
+fn keeps_api_order(executed_mode: SearchMode, query: &str, result: &SearchResponse) -> bool {
+    executed_mode == SearchMode::Hybrid && asks_by_meaning(query, result)
 }
 
 fn supports_token_fusion(mode: SearchMode) -> bool {
@@ -9868,8 +9784,7 @@ impl RowVerifier {
             by_meaning: !mode_matches_text(mode),
             // Only a query written as a pattern is matched as one: plain
             // words sent to pattern mode are text to find.
-            pattern: mode == SearchMode::Pattern
-                && (is_glob_like(query) || has_regex_characters(query)),
+            pattern: mode == SearchMode::Pattern && classify_query(query).is_pattern(),
         }
     }
 
@@ -10938,10 +10853,10 @@ fn should_retry_semantic_fallback(query: &str, mode: SearchMode, result: &Search
         return false;
     }
 
-    // A sentence that hybrid answered is answered: a second request to the
-    // API for the same sentence, made because the top score looked low, cost
+    // A question that hybrid answered is answered: a second request to the
+    // API for the same question, made because the top score looked low, cost
     // a round trip and replaced the API's ranking with a guess about scores.
-    if query_is_sentence(query) {
+    if asks_by_meaning(query, result) {
         return false;
     }
 
@@ -14439,8 +14354,8 @@ impl SearchTool {
             }
         }
 
-        let api_order_kept = keeps_api_order(executed_mode, &input.query);
-        if literal_page || api_order_kept {
+        let api_order_kept = keeps_api_order(executed_mode, &input.query, &result);
+        if literal_page {
             // nothing to rerank
         } else if let Some(note) = apply_symbol_anchor_rerank(
             &mut result,
@@ -14829,6 +14744,15 @@ impl SearchTool {
         }
         // What the literal check proved (found where, or a checked absence):
         // always shown, so a zero is never read as "search missed it, grep".
+        // Text that holds the marks of a pattern and was searched as text
+        // says so, with the way to ask for a pattern.
+        let searched_as_text = mode_auto_selected
+            .then(|| crate::domains::search_query_kind::searched_as_text_hint(&input.query))
+            .flatten();
+        if let Some(hint) = searched_as_text {
+            text.push_str(hint);
+            text.push('\n');
+        }
         if let Some(banner) = literal_banner.as_deref().filter(|_| !strict_answer) {
             text.push_str(banner);
             text.push('\n');
@@ -15314,6 +15238,9 @@ impl SearchTool {
 
         let fallback_depth = fallback_stages.len().saturating_sub(1);
         let mut structured = search_response_structured_value(&result);
+        if let (Some(hint), Some(object)) = (searched_as_text, structured.as_object_mut()) {
+            object.insert("query_note".to_string(), Value::from(hint));
+        }
         // Index freshness diagnostics (`index_trust`, `index_health`) are for
         // CONTEXTSTREAM_DEBUG and `project(action="index_status")`, not the
         // default answer: agents relayed an age as "the index is stale" and

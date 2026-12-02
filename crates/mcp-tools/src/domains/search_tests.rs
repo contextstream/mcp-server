@@ -3469,10 +3469,10 @@ mod auto_mode_tests {
         assert_eq!(include_content, Some(true));
     }
 
-    /// A sentence that hybrid answered is not sent to the API a second time
+    /// A question that hybrid answered is not sent to the API a second time
     /// because its top score looks low; one that found nothing still is.
     #[test]
-    fn test_no_second_request_for_a_sentence_that_hybrid_answered() {
+    fn test_no_second_request_for_a_question_that_hybrid_answered() {
         let query = "what patterns do we use for error handling in the assistant module?";
         let hybrid = response_with_scores(&[0.21, 0.19]);
         assert!(!should_retry_semantic_fallback(
@@ -3486,98 +3486,152 @@ mod auto_mode_tests {
             SearchMode::Hybrid,
             &nothing
         ));
-        // Two words are not a sentence: the low score still asks again.
-        let weak = response_with_scores(&[0.21, 0.19]);
-        assert!(should_retry_semantic_fallback(
-            "error handling",
-            SearchMode::Hybrid,
-            &weak
-        ));
-    }
-
-    #[test]
-    fn a_sentence_searched_by_meaning_keeps_the_apis_order() {
-        use crate::domains::search::keeps_api_order;
-        let sentence = "where is the upload size limit checked";
-        assert!(keeps_api_order(SearchMode::Hybrid, sentence));
-        assert!(keeps_api_order(SearchMode::Semantic, sentence));
-        // The text modes verify rows against the text they were asked for.
-        assert!(!keeps_api_order(SearchMode::Keyword, sentence));
-        assert!(!keeps_api_order(SearchMode::Exhaustive, sentence));
-        // A symbol, a quoted literal, a pattern and a pair of words are not
-        // sentences.
-        for query in [
-            "CheckPullMergeable",
-            "\"pull request is not mergeable\"",
-            "error handling",
-            "src/**/*.rs upload limit",
-        ] {
-            assert!(!keeps_api_order(SearchMode::Hybrid, query), "{query}");
+        // Two words and a short question around a symbol are not questions
+        // by meaning: a low score still asks again.
+        for other in ["error handling", "who calls CheckPullMergeable"] {
+            let weak = response_with_scores(&[0.21, 0.19]);
+            assert!(
+                should_retry_semantic_fallback(other, SearchMode::Hybrid, &weak),
+                "{other}"
+            );
         }
     }
 
-    /// Only a query that is a pattern as a whole goes to pattern mode: a
-    /// glob of one word, or a regex by marks only a regex has. A sentence
-    /// that mentions a glob used to be sent there whole and matched nothing.
+    /// The API's order is kept for a query that asks by meaning and was
+    /// answered by hybrid. What a query is, is decided by the one classifier.
     #[test]
-    fn only_a_whole_pattern_is_searched_as_a_pattern() {
-        use crate::domains::search::query_is_pattern;
+    fn a_question_answered_by_hybrid_keeps_the_apis_order() {
+        use crate::domains::search::keeps_api_order;
+        let rows = response_with_scores(&[0.7, 0.6]);
+        for question in [
+            "where is the upload size limit checked",
+            // A glob, a regex fragment or a question mark inside a sentence
+            // does not make it less of one.
+            "where is the retry budget enforced in **/*.rs",
+            "is the size limit checked before foo.*bar runs",
+            "how does the ? operator propagate errors in rust",
+            "what does handle_upload(req) return on timeout",
+            // Written without spaces.
+            "上传大小限制在哪里检查",
+            // A concept described in plain words.
+            "shrink an uploaded profile picture",
+        ] {
+            assert!(
+                keeps_api_order(SearchMode::Hybrid, question, &rows),
+                "{question}"
+            );
+            // The text modes verify rows against the text they were asked for.
+            assert!(!keeps_api_order(SearchMode::Keyword, question, &rows));
+            assert!(!keeps_api_order(SearchMode::Exhaustive, question, &rows));
+        }
+        // Symbols, quoted and copied text, code, patterns and a pair of
+        // words keep the passes that exist for them.
+        for other in [
+            "CheckPullMergeable",
+            "\"pull request is not mergeable\"",
+            "\"foo\" or \"bar\"",
+            "error handling",
+            "who calls CheckPullMergeable",
+            "ERROR failed to connect to database",
+            "pub async fn execute",
+            "impl SearchTool for Handler",
+            "handle_upload retry budget",
+            "repo.pulls.merge_conflict error message",
+            "src/**/*.rs",
+        ] {
+            assert!(
+                !keeps_api_order(SearchMode::Hybrid, other, &rows),
+                "{other}"
+            );
+        }
+        // Plain words the server found as they are written were copied from
+        // the code: the passes run. Without that evidence they ask by meaning.
+        let copied = "pull request is not mergeable";
+        assert!(keeps_api_order(SearchMode::Hybrid, copied, &rows));
+        let mut found = response_with_scores(&[0.7, 0.6]);
+        found.literal_match =
+            Some(serde_json::json!({"found": true, "whole_query": true, "lines": 2}));
+        assert!(!keeps_api_order(SearchMode::Hybrid, copied, &found));
+        let mut fragment = response_with_scores(&[0.7, 0.6]);
+        fragment.literal_match = Some(serde_json::json!({"found": true, "whole_query": false}));
+        assert!(keeps_api_order(SearchMode::Hybrid, copied, &fragment));
+    }
+
+    /// Auto sends a query to pattern mode only when it is a pattern as a
+    /// whole, and a name written with separators to exact text. The cases
+    /// are those a review found wrong in both directions.
+    #[test]
+    fn auto_routes_patterns_names_and_everything_else_apart() {
         for pattern in [
             "func IsErr\\w+NotExist\\(",
             "globallock\\.(Lock|TryLock)AndDo\\(",
-            "setting\\.Service\\.Disable\\w+",
-            "http\\.Status(Teapot|Locked|TooManyRequests)",
             "**/merge_*.go",
-            "routers/api/v1/repo/*_test.go",
-            "web_src/js/**/*.vue",
             "*.{ts, tsx}",
-            "handle_(upload|download)\\b",
+            "*.rs *.toml",
+            "pub async fn \\w+\\(",
+            "func IsErr\\w+NotExist\\(?",
+            "where \\w+ = \\d+",
+            "pub fn .*_handler",
+            "^func [A-Z][a-zA-Z]+",
+            "fn foo|fn bar",
+            "(?i)error handler",
+            "((a)|b) foo",
         ] {
-            assert!(query_is_pattern(pattern), "{pattern}");
             assert_eq!(
                 recommend_search_mode(pattern, None).0,
                 SearchMode::Pattern,
                 "{pattern}"
             );
         }
-        for question in [
+        for not_a_pattern in [
             "where is the retry budget enforced in **/*.rs",
             "error handling for uploads in src/**/*.ts files",
             "how does the router match /api/* paths?",
             "what calls handle_(upload|download) in the worker",
             "is the size limit checked before foo.*bar runs",
+            "check (a | b) flags",
+            "did foo\\.bar fail",
+            "(where is the retry budget enforced in **/*.rs)",
+            "if (a || b)",
+            "are handle_(upload|download) called",
+            "C:\\work\\data",
+            "windows path C:\\work\\data",
+            "https://example.com/api?foo=bar",
+            "foo?.bar",
+            "foo(bar)",
+            "array[0]",
+            "src/app/[id]/page.tsx",
+            "C++",
+            "string|number",
             "pull request is not mergeable",
-            "who calls CheckPullMergeable",
         ] {
-            assert!(!query_is_pattern(question), "{question}");
             assert_ne!(
-                recommend_search_mode(question, None).0,
+                recommend_search_mode(not_a_pattern, None).0,
                 SearchMode::Pattern,
-                "{question}"
+                "{not_a_pattern}"
             );
         }
-    }
-
-    /// A name written with separators is text to find as it is written.
-    #[test]
-    fn a_name_written_with_separators_is_searched_as_exact_text() {
-        use crate::domains::search::is_separated_name_query;
         for name in [
             "repo.pulls.merge_conflict",
             "X-Gitea-Signature",
             "routers/web/repo/pull.go",
-            "settings.service.disable_registration",
+            "src\\domains\\search.rs",
+            "@types/node",
         ] {
-            assert!(is_separated_name_query(name), "{name}");
             assert_eq!(
                 recommend_search_mode(name, None).0,
                 SearchMode::Keyword,
                 "{name}"
             );
         }
-        for other in ["branch is protected", "upload", "v1.2", "...", "a-b c-d"] {
-            let separated = is_separated_name_query(other);
-            assert_eq!(separated, other == "v1.2", "{other}");
+        // A hyphenated word of prose, an abbreviation and a version are not
+        // names to find as they are written.
+        for word in ["rate-limiting", "end-to-end", "read-only", "e.g.", "v1.2"] {
+            assert_ne!(
+                recommend_search_mode(word, None).0,
+                SearchMode::Keyword,
+                "{word}"
+            );
         }
     }
 
@@ -9651,12 +9705,15 @@ mod scope_widening_tests {
         assert!(text.len() <= 400, "{} bytes: {text}", text.len());
     }
 
-    /// The API ranks a sentence searched by meaning; the tool used to sort
-    /// its rows again by which of the query's words each one holds, which put
-    /// a row that shares words with the question above the one the API
-    /// ranked first. The answer keeps the API's order.
+    /// The API ranks a question asked by meaning. The tool used to sort its
+    /// rows again: a row holding more of the question's words went above
+    /// the row the API ranked first (token fusion), a row holding none of
+    /// them went last (demotion), and a low top score sent the question to
+    /// the API a second time. The rows here are chosen so that each of the
+    /// three would change the answer: it keeps the API's order, with one
+    /// request.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_hybrid_answer_to_a_sentence_keeps_the_apis_order() {
+    async fn a_hybrid_answer_to_a_question_keeps_the_apis_order() {
         let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
         let server = RoutedServer::spawn(Box::new(move |line, _body| {
             if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
@@ -9667,12 +9724,17 @@ mod scope_widening_tests {
                     200,
                     json!({
                         "results": [
+                            // One of the question's words: fusion alone
+                            // would put the third row above it.
                             {"id": "a", "file_path": "src/billing/invoice.rs", "start_line": 10,
-                             "content": "fn total() {}", "score": 0.9},
+                             "content": "fn total_within_limit() {}", "score": 0.36},
+                            // None of them: demotion alone would put it last.
+                            {"id": "n", "file_path": "src/quota/rules.rs", "start_line": 7,
+                             "content": "fn quota() {}", "score": 0.34},
+                            // All of them.
                             {"id": "b", "file_path": "src/upload/limit.rs", "start_line": 5,
-                             "content": "fn check_upload_size_limit() {}", "score": 0.5},
-                            {"id": "c", "file_path": "src/quota/rules.rs", "start_line": 7,
-                             "content": "fn quota() {}", "score": 0.4},
+                             "content": "fn check_upload_size_limit() { /* where the upload size limit is checked */ }",
+                             "score": 0.33},
                         ],
                         "total": 3,
                     })
@@ -9706,8 +9768,8 @@ mod scope_widening_tests {
             order,
             vec![
                 "src/billing/invoice.rs",
-                "src/upload/limit.rs",
-                "src/quota/rules.rs"
+                "src/quota/rules.rs",
+                "src/upload/limit.rs"
             ],
             "{}",
             text_of(&result)
@@ -9715,14 +9777,35 @@ mod scope_widening_tests {
         let stages = structured["search_explainability"]["fallback_stages"].to_string();
         assert!(!stages.contains("post_rank_fusion"), "{stages}");
         assert!(!stages.contains("token_demotion"), "{stages}");
-        assert!(!stages.contains("symbol_anchor_rerank"), "{stages}");
-        // One request answered it.
+        // The top score is under the threshold that used to send the
+        // question to semantic: it is asked once.
         assert_eq!(
             server.search_bodies().len(),
             1,
             "{:?}",
             server.search_bodies()
         );
+
+        // The same rows for a phrase with a symbol in it, which is not a
+        // question by meaning: the passes run, and the row that holds none
+        // of its words goes last.
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({
+                "query": "check_upload_size_limit upload size",
+                "mode": "hybrid", "limit": 5, "output_format": "full",
+            }))
+        })
+        .await
+        .expect("the search answers");
+        let structured = result.structured_content.as_ref().unwrap();
+        assert_eq!(
+            structured["results"][2]["file_path"],
+            "src/quota/rules.rs",
+            "{}",
+            text_of(&result)
+        );
+        let stages = structured["search_explainability"]["fallback_stages"].to_string();
+        assert!(stages.contains("token_demotion"), "{stages}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

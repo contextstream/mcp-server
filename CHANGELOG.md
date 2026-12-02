@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `session_capture` takes two optional arguments, `rationale` (a string) and `alternatives` (a list of strings), and sends them with the event in `metadata.decision`, where the API reads a decision's rationale and alternatives. `session(action="capture")` sends them too when it stores the capture as an event; a decision with a rationale still goes to the typed decision create, as before. A capture without them sends the same request as before, and the answer of a capture is unchanged.
+- Rust: `SessionCaptureInput` (mcp-tools) has two new optional fields, `rationale` and `alternatives`; code that builds it with a struct literal must name them. `mcp-client` gains `ContextStreamClient::session_capture_with_reason` and `CaptureReason`; `session_capture` and `SessionCaptureParams` are unchanged.
+
 ## 1.0.137
 
 - A remote check whose connection breaks mid-run now joins the run again and continues its output, instead of ending without a result; a run that cannot be joined says how its stream ended.

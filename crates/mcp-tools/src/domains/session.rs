@@ -11,9 +11,9 @@ use crate::domains::scope_resolution::{
 use async_trait::async_trait;
 use mcp_client::{
     format_linked_summary, get_task_auth_override, normalize_linked_items_with_allowed_kinds,
-    ContextParams, ContextStreamClient, IngestLocalParams, SearchParams, SearchTranscriptsParams,
-    SessionCaptureParams, SessionGetLessonsParams, SessionInitParams, SessionRecallParams,
-    SessionRestoreContextParams, PLAN_LINKED_ITEM_KINDS,
+    CaptureReason, ContextParams, ContextStreamClient, IngestLocalParams, SearchParams,
+    SearchTranscriptsParams, SessionCaptureParams, SessionGetLessonsParams, SessionInitParams,
+    SessionRecallParams, SessionRestoreContextParams, PLAN_LINKED_ITEM_KINDS,
 };
 use mcp_session::auto_init::{persist_folder_mapping, resolve_workspace};
 use mcp_session::grounding_state;
@@ -10919,6 +10919,18 @@ pub struct SessionCaptureInput {
     /// Passed to the API only when given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_personal: Option<bool>,
+    /// Why a decision was made. Sent with the event, as given, when it is
+    /// not blank.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+    /// What was considered instead. Sent with the event, as given, when the
+    /// list is not empty.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_string_or_vec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub alternatives: Option<Vec<Value>>,
 }
 
 /// `event_type` as one of the event types memory advertises, `default` when
@@ -11004,6 +11016,7 @@ impl ToolHandler for SessionCaptureTool {
             code_refs: input.code_refs,
             is_personal: input.is_personal,
         };
+        let reason = CaptureReason::new(input.rationale, input.alternatives);
         // A snapshot taken without a session_id belongs to the session init
         // started, so `resume` with that id finds it, as the rules describe
         // (#389: it answered "Nothing to resume").
@@ -11018,7 +11031,11 @@ impl ToolHandler for SessionCaptureTool {
         {
             params.session_id = self.session.state().await.session_id;
         }
-        let mut result = match self.client.session_capture(params.clone()).await {
+        let mut result = match self
+            .client
+            .session_capture_with_reason(params.clone(), reason.clone())
+            .await
+        {
             Ok(result) => result,
             Err(err) => {
                 scope = recover_write_scope_after_project_error(
@@ -11031,7 +11048,9 @@ impl ToolHandler for SessionCaptureTool {
                 .await?;
                 params.workspace_id = scope.workspace_id;
                 params.project_id = scope.project_id;
-                self.client.session_capture(params).await?
+                self.client
+                    .session_capture_with_reason(params, reason)
+                    .await?
             }
         };
         crate::domains::memory::ensure_write_answered(&result, "event")?;
@@ -11127,6 +11146,17 @@ impl ToolHandler for SessionCaptureTool {
             )
             .string("title", "Short descriptive title", true)
             .string("content", "Full content/body", true)
+            .string(
+                "rationale",
+                "For a decision: why it was made, as it was stated. Stored with the event. Leave out when no reason was stated.",
+                false,
+            )
+            .array(
+                "alternatives",
+                "For a decision: the options considered and not taken. Stored with the event.",
+                "string",
+                false,
+            )
             .string_enum(
                 "importance",
                 "Importance level",
@@ -17986,6 +18016,10 @@ impl ToolHandler for SessionTool {
                     provenance: input.provenance,
                     code_refs: input.code_refs,
                     is_personal: input.is_personal,
+                    // A decision that has either went to the typed create
+                    // above; any other capture keeps them on its event.
+                    rationale: input.rationale,
+                    alternatives: input.alternatives,
                 };
                 let tool = SessionCaptureTool::new(self.client.clone(), self.session.clone());
                 tool.execute(serde_json::to_value(&capture_input).unwrap())
@@ -18088,6 +18122,9 @@ impl ToolHandler for SessionTool {
                     provenance: Some(provenance),
                     code_refs: input.code_refs,
                     is_personal: input.is_personal,
+                    // As before: retro_capture does not take these.
+                    rationale: None,
+                    alternatives: None,
                 };
                 let tool = SessionCaptureTool::new(self.client.clone(), self.session.clone());
                 let mut result = tool

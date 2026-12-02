@@ -16421,6 +16421,18 @@ impl ContextStreamClient {
 
     /// Capture session state (creates a memory event).
     pub async fn session_capture(&self, params: SessionCaptureParams) -> Result<serde_json::Value> {
+        self.session_capture_with_reason(params, CaptureReason::default())
+            .await
+    }
+
+    /// [`Self::session_capture`] of an event that also carries the reason
+    /// for a decision. A reason that holds nothing sends the same request as
+    /// `session_capture`.
+    pub async fn session_capture_with_reason(
+        &self,
+        params: SessionCaptureParams,
+        reason: CaptureReason,
+    ) -> Result<serde_json::Value> {
         let config = self.config.read().await;
         let (ws_id, proj_id) =
             scope_ids_with_defaults(params.workspace_id, params.project_id, &config);
@@ -16465,6 +16477,9 @@ impl ContextStreamClient {
         // team became personal by default.
         if let Some(is_personal) = params.is_personal {
             body["is_personal"] = serde_json::json!(is_personal);
+        }
+        if let Some(decision) = reason.metadata_block() {
+            body["metadata"]["decision"] = decision;
         }
 
         let result = self.post("/memory/events", body).await?;
@@ -23498,6 +23513,46 @@ pub struct SessionCaptureParams {
     /// Sent only when the caller set it; the API's default stands otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_personal: Option<bool>,
+}
+
+/// The reason a captured decision carries: why it was made and what was
+/// considered instead. It is sent in the event's `metadata.decision`, the
+/// key the API reads a decision's rationale and alternatives from.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct CaptureReason {
+    /// Sent as given. A missing or blank one is not sent.
+    pub rationale: Option<String>,
+    /// Sent as given. A missing or empty list is not sent.
+    pub alternatives: Option<Vec<serde_json::Value>>,
+}
+
+impl CaptureReason {
+    pub fn new(rationale: Option<String>, alternatives: Option<Vec<serde_json::Value>>) -> Self {
+        Self {
+            rationale,
+            alternatives,
+        }
+    }
+
+    /// The `metadata.decision` object of the request, when there is anything
+    /// to put in it.
+    fn metadata_block(self) -> Option<serde_json::Value> {
+        let mut block = serde_json::Map::new();
+        if let Some(rationale) = self.rationale.filter(|value| !value.trim().is_empty()) {
+            block.insert(
+                "rationale".to_string(),
+                serde_json::Value::String(rationale),
+            );
+        }
+        if let Some(alternatives) = self.alternatives.filter(|value| !value.is_empty()) {
+            block.insert(
+                "alternatives".to_string(),
+                serde_json::Value::Array(alternatives),
+            );
+        }
+        (!block.is_empty()).then_some(serde_json::Value::Object(block))
+    }
 }
 
 impl SessionCaptureParams {

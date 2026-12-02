@@ -12540,6 +12540,8 @@ mod related_pass_tests {
 
     fn hits(name: &str) -> RelatedProjectHits {
         RelatedProjectHits {
+            executed_mode: SearchMode::Keyword,
+            fallback: None,
             project: crate::domains::working_set::RelatedProject {
                 id: Uuid::new_v4(),
                 name: name.to_string(),
@@ -13446,7 +13448,7 @@ mod strict_answer_tests {
             ),
             (
                 json!({"confidence": "low"}),
-                "[CONFIDENCE] Low: the top row is a weak match; check that it holds the text.",
+                "[CONFIDENCE] Low: the server found the top row does not hold the text, or did not check it.",
             ),
             (
                 json!({"local_changes": {"count": 14, "files": ["src/a.rs", "src/b.rs"]}}),
@@ -13643,6 +13645,8 @@ mod strict_answer_tests {
         assert!(compact.get("confidence").is_none());
         let mut weak_text = complete_answer();
         weak_text["search_explainability"]["top_result_confidence_band"] = json!("low");
+        // The server checked the top row: it does not hold the text.
+        weak_text["results"][0]["metadata"]["literal_match"] = json!("none");
         let weak_text = strict_search_structured(weak_text, &answer(SearchMode::Keyword, None));
         assert_eq!(weak_text["confidence"], "low");
         assert_eq!(
@@ -13880,6 +13884,8 @@ mod strict_answer_tests {
     #[test]
     fn related_projects_are_listed_only_with_rows_that_hold_the_query() {
         let section = |name: &str, content: &str| RelatedProjectHits {
+            executed_mode: SearchMode::Keyword,
+            fallback: None,
             project: crate::domains::working_set::RelatedProject {
                 id: Uuid::new_v4(),
                 name: name.to_string(),
@@ -13936,6 +13942,8 @@ mod strict_answer_tests {
         // A count or paths answer holds matches without rows: the project
         // is listed with its count.
         let counted = vec![RelatedProjectHits {
+            executed_mode: SearchMode::Keyword,
+            fallback: None,
             project: crate::domains::working_set::RelatedProject {
                 id: Uuid::new_v4(),
                 name: "billing".to_string(),

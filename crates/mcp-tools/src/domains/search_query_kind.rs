@@ -493,19 +493,49 @@ fn single_word_kind(word: &str) -> QueryKind {
 }
 
 /// What `query` is. The module's documentation gives the precedence.
+/// The text of a query that is one quoted literal: one pair of double or
+/// single quotes, or backticks, around the whole query, with no quote of
+/// the same kind inside except an escaped one (`\"`), which is part of the
+/// text. `None` for anything else, `"foo" or "bar"` among them: that is two
+/// literals, not one. Routing, the text sent to the API and the check of
+/// returned rows all read the literal from here.
+pub(crate) fn quoted_literal(query: &str) -> Option<String> {
+    let text = query.trim();
+    for quote in ['"', '\'', '`'] {
+        if text.chars().count() < 2 || !text.starts_with(quote) || !text.ends_with(quote) {
+            continue;
+        }
+        let inner = &text[quote.len_utf8()..text.len() - quote.len_utf8()];
+        let mut literal = String::with_capacity(inner.len());
+        let mut chars = inner.chars().peekable();
+        let mut one_literal = true;
+        while let Some(ch) = chars.next() {
+            if ch == '\\' && chars.peek() == Some(&quote) {
+                literal.push(quote);
+                chars.next();
+            } else if ch == quote {
+                one_literal = false;
+                break;
+            } else {
+                literal.push(ch);
+            }
+        }
+        if !one_literal {
+            return None;
+        }
+        let literal = literal.trim();
+        return (!literal.is_empty()).then(|| literal.to_string());
+    }
+    None
+}
+
 pub(crate) fn classify_query(query: &str) -> QueryKind {
     let mut text = query.trim();
     if text.is_empty() {
         return QueryKind::Empty;
     }
-    for quote in ['"', '\'', '`'] {
-        if text.chars().count() >= 2
-            && text.starts_with(quote)
-            && text.ends_with(quote)
-            && !text[quote.len_utf8()..text.len() - quote.len_utf8()].contains(quote)
-        {
-            return QueryKind::Quoted;
-        }
+    if quoted_literal(text).is_some() {
+        return QueryKind::Quoted;
     }
     if text.starts_with('(') && text.ends_with(')') && text.contains(' ') {
         let inner = &text[1..text.len() - 1];

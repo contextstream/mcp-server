@@ -1,6 +1,6 @@
 //! Search domain tools: semantic, hybrid, keyword, pattern, exhaustive, refactor, team.
 
-use crate::domains::search_query_kind::{classify_query, QueryKind};
+use crate::domains::search_query_kind::{classify_query, quoted_literal, QueryKind};
 use async_trait::async_trait;
 use mcp_client::stage_timings::{record_stage, record_stage_ms};
 use mcp_client::{
@@ -4427,9 +4427,7 @@ fn recommend_search_mode(query: &str, default_mode: Option<&str>) -> (SearchMode
 
     // ── Soft heuristics: only apply when crawl is NOT the default ───────
 
-    let quoted = (trimmed.starts_with('"') && trimmed.ends_with('"'))
-        || (trimmed.starts_with('\'') && trimmed.ends_with('\''));
-    if quoted {
+    if quoted_literal(trimmed).is_some() {
         return (SearchMode::Keyword, "Detected quoted exact-match query.");
     }
 
@@ -5314,30 +5312,16 @@ fn merge_api_index_hints(
     }
 }
 
-fn strip_wrapping_delimiters(value: &str) -> &str {
-    let trimmed = value.trim();
-    if trimmed.len() >= 2 {
-        let first = trimmed.chars().next();
-        let last = trimmed.chars().last();
-        if matches!(
-            (first, last),
-            (Some('"'), Some('"')) | (Some('\''), Some('\'')) | (Some('`'), Some('`'))
-        ) {
-            return &trimmed[1..trimmed.len() - 1];
-        }
+/// The query without the quotes of a quoted literal; anything else as it is.
+fn strip_wrapping_delimiters(value: &str) -> std::borrow::Cow<'_, str> {
+    match quoted_literal(value) {
+        Some(literal) => std::borrow::Cow::Owned(literal),
+        None => std::borrow::Cow::Borrowed(value.trim()),
     }
-    trimmed
 }
 
 fn has_wrapping_delimiters(value: &str) -> bool {
-    let trimmed = value.trim();
-    if trimmed.len() < 2 {
-        return false;
-    }
-    matches!(
-        (trimmed.chars().next(), trimmed.chars().last()),
-        (Some('"'), Some('"')) | (Some('\''), Some('\'')) | (Some('`'), Some('`'))
-    )
+    quoted_literal(value).is_some()
 }
 
 fn strip_trailing_line_suffix(value: &str) -> String {
@@ -7395,28 +7379,13 @@ fn is_access_denied_error(err: &Error) -> bool {
 }
 
 fn extract_quoted_literal(query: &str) -> Option<String> {
-    let trimmed = query.trim();
-    if trimmed.len() < 2 {
-        return None;
-    }
-
-    let starts_double = trimmed.starts_with('"') && trimmed.ends_with('"');
-    let starts_single = trimmed.starts_with('\'') && trimmed.ends_with('\'');
-    if !starts_double && !starts_single {
-        return None;
-    }
-
-    let literal = trimmed[1..trimmed.len() - 1].trim();
-    if literal.is_empty() {
-        None
-    } else {
-        Some(literal.to_string())
-    }
+    quoted_literal(query)
 }
 
+/// The text a symbol or keyword search sends: a quoted literal's text, else
+/// the query as it is.
 fn normalized_symbol_retry_query(query: &str) -> String {
-    extract_quoted_literal(query)
-        .unwrap_or_else(|| strip_wrapping_delimiters(query).trim().to_string())
+    quoted_literal(query).unwrap_or_else(|| query.trim().to_string())
 }
 
 fn escape_regex_literal(input: &str) -> String {
@@ -9482,6 +9451,12 @@ struct RelatedProjectHits {
     project: crate::domains::working_set::RelatedProject,
     total: usize,
     hits: Vec<mcp_types::api::SearchResult>,
+    /// The mode that answered this project's search: its rows are checked
+    /// in that mode, not the primary search's.
+    executed_mode: SearchMode,
+    /// Why this project's search answered in another mode or from a
+    /// fallback, when it did.
+    fallback: Option<String>,
 }
 
 /// One labelled search of one related project. Failures, timeouts, invalid
@@ -9512,14 +9487,22 @@ async fn search_one_related_project(
     )
     .await;
     match outcome {
-        Ok(Ok((response, _, _))) if response.scope_is_valid() => {
+        Ok(Ok((response, executed_mode, mode_note))) if response.scope_is_valid() => {
+            // A count beside a zero total is still a count.
             let total = response
                 .total
-                .or(response.count)
-                .map(|total| total.max(0) as usize)
-                .unwrap_or(response.results.len())
-                .max(response.results.len())
-                .max(response.paths.len());
+                .unwrap_or(0)
+                .max(response.count.unwrap_or(0))
+                .max(0) as usize;
+            let total = total.max(response.results.len()).max(response.paths.len());
+            let fallback = mode_note.or_else(|| {
+                (response.fallback_used == Some(true)).then(|| {
+                    response
+                        .fallback_reason
+                        .clone()
+                        .unwrap_or_else(|| "the server used a fallback".to_string())
+                })
+            });
             // A count or paths answer holds matches without rows: it is
             // still an answer with matches.
             if total == 0 {
@@ -9528,6 +9511,8 @@ async fn search_one_related_project(
             RelatedSearchOutcome::Answered(Some(RelatedProjectHits {
                 project,
                 total,
+                executed_mode,
+                fallback,
                 hits: response
                     .results
                     .into_iter()
@@ -10115,10 +10100,37 @@ const STRICT_CAVEAT_MAX_CHARS: usize = 700;
 /// only when its text holds the query, or, for a question of several words
 /// asked by meaning, most of its words.
 pub(crate) struct RowVerifier {
+    query: String,
     needle: String,
     words: Vec<String>,
     by_meaning: bool,
     pattern: bool,
+    /// The query as a regex (a glob is matched against the path), when the
+    /// query is a pattern and compiles: a row of a pattern search is listed
+    /// when the server says it checked it or the regex matches its text.
+    matcher: Option<regex::Regex>,
+    glob: bool,
+    /// A quoted literal is held as written, never word by word.
+    quoted: bool,
+}
+
+/// A glob as a regex over a path: `*` within a segment, `**` across them.
+fn glob_path_regex(glob: &str) -> Option<regex::Regex> {
+    let mut pattern = String::from("(?i)");
+    let mut chars = glob.trim().chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '*' if chars.peek() == Some(&'*') => {
+                chars.next();
+                pattern.push_str(".*");
+            }
+            '*' => pattern.push_str("[^/]*"),
+            '?' => pattern.push_str("[^/]"),
+            ' ' => pattern.push('|'),
+            other => pattern.push_str(&regex::escape(&other.to_string())),
+        }
+    }
+    regex::Regex::new(&pattern).ok()
 }
 
 /// Words that say nothing about what a question is looking for.
@@ -10131,9 +10143,10 @@ const ROW_VERIFIER_STOPWORDS: &[&str] = &[
 
 impl RowVerifier {
     pub(crate) fn new(query: &str, mode: SearchMode) -> Self {
-        let needle = query
-            .trim()
-            .trim_matches(|quote| quote == '"' || quote == '\'')
+        let literal = quoted_literal(query);
+        let quoted = literal.is_some() && mode_matches_text(mode);
+        let needle = literal
+            .unwrap_or_else(|| query.trim().to_string())
             .to_lowercase();
         let mut words: Vec<String> = needle
             .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
@@ -10142,14 +10155,34 @@ impl RowVerifier {
             .collect();
         words.sort();
         words.dedup();
+        // Only a query written as a pattern is matched as one: plain words
+        // sent to pattern mode are text to find.
+        let kind = classify_query(query);
+        let pattern = mode == SearchMode::Pattern && kind.is_pattern();
+        let glob = pattern && kind == QueryKind::Glob;
+        let matcher = if !pattern {
+            None
+        } else if glob {
+            glob_path_regex(query)
+        } else {
+            regex::Regex::new(query.trim()).ok()
+        };
         Self {
+            query: query.to_string(),
             needle,
             words,
             by_meaning: !mode_matches_text(mode),
-            // Only a query written as a pattern is matched as one: plain
-            // words sent to pattern mode are text to find.
-            pattern: mode == SearchMode::Pattern && classify_query(query).is_pattern(),
+            pattern,
+            matcher,
+            glob,
+            quoted,
         }
+    }
+
+    /// The same check for rows a search in another mode answered: a related
+    /// project can answer in its own mode.
+    pub(crate) fn for_mode(&self, mode: SearchMode) -> Self {
+        Self::new(&self.query, mode)
     }
 
     /// The row's true line and the line of text that makes it a match, or
@@ -10174,53 +10207,100 @@ impl RowVerifier {
                 .map(|text| (text, is_content))
         })
         .unwrap_or(("", false));
+        let metadata = hit.metadata.as_ref();
+        // The row's line, wherever the API put it.
+        let row_line = hit.start_line.or_else(|| {
+            metadata
+                .and_then(|metadata| metadata.get("start_line"))
+                .and_then(Value::as_i64)
+        });
         // Content starts at its own first line, which the API states when it
-        // differs from the row's.
-        let first_line = hit
-            .metadata
-            .as_ref()
+        // differs from the row's. A snippet is counted from its first line
+        // only when the API states where it starts.
+        let stated_start = metadata
             .and_then(|metadata| metadata.get("content_start_line"))
-            .and_then(Value::as_i64)
-            .or(hit.start_line);
+            .and_then(Value::as_i64);
         let lines: Vec<&str> = text.lines().collect();
         let lowered: Vec<String> = lines.iter().map(|line| line.to_lowercase()).collect();
         let shown = |index: Option<usize>| match index {
             Some(index) => {
                 let line = lines[index].trim().chars().take(140).collect::<String>();
-                // A line is counted from the first only when the text is content.
-                let number = if is_content {
-                    first_line.map(|first| first + index as i64)
-                } else {
-                    hit.start_line
+                let number = match (is_content, stated_start) {
+                    (true, start) => start.or(row_line).map(|first| first + index as i64),
+                    (false, Some(start)) => Some(start + index as i64),
+                    (false, None) if index == 0 => row_line,
+                    (false, None) => None,
                 };
                 (number, line)
             }
-            None => (hit.start_line, String::new()),
+            None => (row_line, String::new()),
         };
         let first_with_text = lines.iter().position(|line| !line.trim().is_empty());
-        if !self.needle.is_empty() {
+        // The line that holds most of the query's words; of equals, the
+        // first that has text. `None` when no line holds one.
+        let best_by_words = || {
+            lowered
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !lines[*index].trim().is_empty())
+                .map(|(index, line)| {
+                    let hits = self
+                        .words
+                        .iter()
+                        .filter(|word| line.contains(word.as_str()))
+                        .count();
+                    (hits, std::cmp::Reverse(index))
+                })
+                .max()
+                .filter(|(hits, _)| *hits > 0)
+                .map(|(_, std::cmp::Reverse(index))| index)
+        };
+        let label = metadata
+            .and_then(|metadata| metadata.get("literal_match"))
+            .and_then(Value::as_str);
+        // The server checked the row and it does not hold the text.
+        if label == Some("none") {
+            return None;
+        }
+        if !self.needle.is_empty() && !self.pattern {
             if let Some(index) = lowered.iter().position(|line| line.contains(&self.needle)) {
                 return Some(shown(Some(index)));
             }
         }
         // The server checked the row: the whole text, in another case, a
         // fragment of it, or its path.
-        let checked_by_server = hit
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("literal_match"))
-            .and_then(Value::as_str)
+        let checked_by_server = label
             .is_some_and(|label| matches!(label, "exact" | "ignoring_case" | "fragment" | "path"));
-        // A pattern is matched by the server, not by containing its text.
-        if checked_by_server || (self.pattern && !row_is_regex_unchecked(hit)) {
-            return Some(shown(first_with_text));
+        if checked_by_server {
+            return Some(shown(best_by_words().or(first_with_text)));
         }
-        let path = hit.file_path.as_deref().unwrap_or_default().to_lowercase();
+        let path = hit.file_path.as_deref().unwrap_or_default();
+        // A pattern is matched by the server, or by the pattern itself: a row
+        // with no word from the server and no match of the regex is not
+        // listed, nor is one whose words merely sit on separate lines.
+        if self.pattern {
+            let verified_by_server = metadata
+                .and_then(|metadata| metadata.get("literal_verified"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            if verified_by_server {
+                return Some(shown(first_with_text));
+            }
+            let matcher = self.matcher.as_ref()?;
+            if !self.glob {
+                if let Some(index) = lines.iter().position(|line| matcher.is_match(line)) {
+                    return Some(shown(Some(index)));
+                }
+            }
+            return matcher.is_match(path).then(|| shown(first_with_text));
+        }
+        let path = path.to_lowercase();
         // A query that is a path, or names one.
         if self.needle.chars().count() >= 3 && path.contains(&self.needle) {
             return Some(shown(first_with_text));
         }
-        if self.words.len() < 2 {
+        // Quoted text is found as written or not at all.
+        if self.quoted || self.words.len() < 2 {
             return None;
         }
         let held = self
@@ -10242,22 +10322,7 @@ impl RowVerifier {
         if !enough {
             return None;
         }
-        // The line that holds most of the words; of equals, the first that
-        // has text.
-        let best = lowered
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| !lines[*index].trim().is_empty())
-            .max_by_key(|(index, line)| {
-                let hits = self
-                    .words
-                    .iter()
-                    .filter(|word| line.contains(word.as_str()))
-                    .count();
-                (hits, std::cmp::Reverse(*index))
-            })
-            .map(|(index, _)| index);
-        Some(shown(best))
+        Some(shown(best_by_words().or(first_with_text)))
     }
 }
 
@@ -10474,11 +10539,29 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
         return complete;
     };
     let explainability = object.remove("search_explainability");
-    let low_confidence = explainability
-        .as_ref()
-        .and_then(|explain| explain.get("top_result_confidence_band"))
+    // Low confidence is said when the server checked the top row and it
+    // does not hold the text; a low score alone does not say that.
+    // (A top row the server says it did not check is no match it vouches
+    // for either.)
+    let top_metadata = object
+        .get("results")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.first())
+        .and_then(|row| row.get("metadata"));
+    let top_row_checked_without_text = top_metadata
+        .and_then(|metadata| metadata.get("literal_match"))
         .and_then(Value::as_str)
-        == Some("low");
+        == Some("none")
+        || top_metadata
+            .and_then(|metadata| metadata.get("literal_verified"))
+            .and_then(Value::as_bool)
+            == Some(false);
+    let low_confidence = top_row_checked_without_text
+        && explainability
+            .as_ref()
+            .and_then(|explain| explain.get("top_result_confidence_band"))
+            .and_then(Value::as_str)
+            == Some("low");
 
     // Said by every answer and true of nearly all: nothing to act on.
     for key in [
@@ -10815,7 +10898,7 @@ fn strict_trust_notices(compact: &Value) -> Vec<String> {
     }
     if text_of("confidence") == Some("low") {
         notices.push(
-            "[CONFIDENCE] Low: the top row is a weak match; check that it holds the text."
+            "[CONFIDENCE] Low: the server found the top row does not hold the text, or did not check it."
                 .to_string(),
         );
     }
@@ -10913,8 +10996,10 @@ fn append_related_project_results(
     for section in sections {
         let mut rows = String::new();
         let mut hits = Vec::new();
+        // Rows are checked in the mode that answered this project.
+        let section_verifier = verifier.map(|verifier| verifier.for_mode(section.executed_mode));
         for hit in &section.hits {
-            let (line, snippet) = match verifier {
+            let (line, snippet) = match section_verifier.as_ref() {
                 Some(verifier) => match verifier.verified(hit) {
                     Some(verified) => verified,
                     None => continue,
@@ -10926,16 +11011,27 @@ fn append_related_project_results(
                 (Some(path), None) => path.to_string(),
                 _ => hit.location.clone().unwrap_or_else(|| hit.id.clone()),
             };
-            if snippet.is_empty() {
-                rows.push_str(&format!("    {location}\n"));
+            // A row the server did not check against the query says so.
+            let unverified = row_is_regex_unchecked(hit);
+            let mark = if unverified {
+                format!(" {UNCHECKED_ROW_LABEL}")
             } else {
-                rows.push_str(&format!("    {location}  {snippet}\n"));
+                String::new()
+            };
+            if snippet.is_empty() {
+                rows.push_str(&format!("    {location}{mark}\n"));
+            } else {
+                rows.push_str(&format!("    {location}  {snippet}{mark}\n"));
             }
-            hits.push(serde_json::json!({
+            let mut entry = serde_json::json!({
                 "file_path": hit.file_path,
                 "start_line": line,
                 "snippet": snippet,
-            }));
+            });
+            if unverified {
+                entry["unverified"] = Value::Bool(true);
+            }
+            hits.push(entry);
         }
         let not_shown = section.hits.len() - hits.len();
         if not_shown > 0 {
@@ -10953,17 +11049,34 @@ fn append_related_project_results(
         } else {
             String::new()
         };
+        // A project that answered from a fallback says so beside its rows.
+        let answered = section
+            .fallback
+            .as_deref()
+            .map(|why| {
+                format!(
+                    " [answered by {}: {}]",
+                    section.executed_mode.as_str(),
+                    truncate_json_string(why.trim(), 200)
+                )
+            })
+            .unwrap_or_default();
         listed.push_str(&format!(
-            "  {} ({}): {} hit(s){shown_here}\n",
+            "  {} ({}): {} hit(s){shown_here}{answered}\n",
             section.project.name, section.project.id, section.total
         ));
         listed.push_str(&rows);
-        payload.push(serde_json::json!({
+        let mut entry = serde_json::json!({
             "project_id": section.project.id,
             "project_name": section.project.name,
             "total": section.total,
             "results": hits,
-        }));
+        });
+        if let Some(why) = section.fallback.as_deref() {
+            entry["mode"] = Value::from(section.executed_mode.as_str());
+            entry["mode_note"] = Value::from(truncate_json_string(why.trim(), 200));
+        }
+        payload.push(entry);
     }
     if !payload.is_empty() {
         text.push_str(
@@ -16815,7 +16928,7 @@ const SEARCH_MODE_DESCRIPTION: &str = "Search mode; omit for auto. exhaustive: e
 
 /// Complete tool reference, served by `help(action="reference", topic="search")`
 /// rather than on every tool listing.
-pub(crate) const SEARCH_TOOL_REFERENCE: &str = "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\nModes and what each guarantees:\n- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Page with offset/next_offset; output_format='paths' lists the files, 'count' gives the line total. `literal_match.statement` says what was checked. Zero results there means no indexed file contains the text: grep on the same commit finds nothing more (only uncommitted local edits differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n- pattern: regex/glob over paths and content.\n- semantic: by meaning; hybrid: meaning plus words.\n- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment. Several plain words that are in the code as written lead the answer; words that describe a concept keep the ranking by meaning. To search text exactly as written, put it in quotes or use mode='exhaustive'.\n- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol), team (cross-project), crawl (deep multi-source).\nConfidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; `confidence: 'low'` on an exact-text answer says its top row was checked and does not hold the text. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\nThe answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic.";
+pub(crate) const SEARCH_TOOL_REFERENCE: &str = "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\nModes and what each guarantees:\n- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Page with offset/next_offset; output_format='paths' lists the files, 'count' gives the line total. `literal_match.statement` says what was checked. Zero results there means no indexed file contains the text: grep on the same commit finds nothing more (only uncommitted local edits differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n- pattern: regex/glob over paths and content.\n- semantic: by meaning; hybrid: meaning plus words.\n- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment. Several plain words that are in the code as written lead the answer; words that describe a concept keep the ranking by meaning. To search text exactly as written, put it in quotes or use mode='exhaustive'.\n- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol), team (cross-project), crawl (deep multi-source).\nConfidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; `confidence: 'low'` on an exact-text answer says the server found its top row does not hold the text, or did not check it; a low score alone does not set it. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\nThe answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic.";
 
 #[async_trait]
 impl ToolHandler for SearchTool {

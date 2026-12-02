@@ -187,10 +187,30 @@ pub(crate) fn append_linked_code(
     linked_workspaces: &[Value],
     verifier: Option<&crate::domains::search::RowVerifier>,
 ) -> Vec<String> {
-    let Some(footer) =
-        linked_footer(&serde_json::json!({ "linked_workspaces": linked_workspaces }))
-    else {
+    let footer = linked_footer(&serde_json::json!({ "linked_workspaces": linked_workspaces }));
+    // The compact answer lists verified rows even when no report names
+    // their workspace; the complete answer needs a report to say anything.
+    if footer.is_none() && (verifier.is_none() || linked_results.is_empty()) {
         return Vec::new();
+    }
+    // A workspace is the one its id names; a name alone decides only when
+    // either side has no id.
+    let report_holds = |report: &Value, id: Option<&str>, name: Option<&str>| match (
+        report.get("workspace_id").and_then(Value::as_str),
+        id,
+    ) {
+        (Some(reported), Some(id)) => reported == id,
+        _ => match (report.get("name").and_then(Value::as_str), name) {
+            (Some(reported), Some(name)) => one_line(reported) == one_line(name),
+            _ => false,
+        },
+    };
+    let report_name = |report: &Value| {
+        report
+            .get("name")
+            .and_then(Value::as_str)
+            .map(one_line)
+            .filter(|name| !name.is_empty())
     };
     // With a `verifier` (the compact answer) a row is listed only when its
     // own text shows it is a match, with that line and its number: the API
@@ -201,8 +221,15 @@ pub(crate) fn append_linked_code(
     let mut hits = Vec::new();
     for hit in linked_results {
         let item = serde_json::json!({ "metadata": hit.metadata.clone().unwrap_or(Value::Null) });
+        let id = linked_workspace_id(&item);
         let workspace = linked_workspace_name(&item)
             .map(one_line)
+            .or_else(|| {
+                linked_workspaces
+                    .iter()
+                    .find(|report| report_holds(report, id, None))
+                    .and_then(report_name)
+            })
             .unwrap_or_else(|| "a linked workspace".to_string());
         let project = item["metadata"]
             .get("project_name")
@@ -224,6 +251,11 @@ pub(crate) fn append_linked_code(
                     .unwrap_or_default(),
             ),
         };
+        // A row the server did not check against the query says so.
+        let unverified = item["metadata"]
+            .get("literal_verified")
+            .and_then(Value::as_bool)
+            == Some(false);
         let location = match (hit.file_path.as_deref(), line) {
             (Some(path), Some(line)) => format!("{path}:{line}"),
             (Some(path), None) => path.to_string(),
@@ -233,78 +265,97 @@ pub(crate) fn append_linked_code(
             Some(project) => format!("from {workspace}, project {project}"),
             None => format!("from {workspace}"),
         };
-        if snippet.is_empty() {
-            listed.push_str(&format!("  {location}  · {source}\n"));
+        let mark = if unverified {
+            " [not checked against the query]"
         } else {
-            listed.push_str(&format!("  {location}  {snippet}  · {source}\n"));
+            ""
+        };
+        if snippet.is_empty() {
+            listed.push_str(&format!("  {location}  · {source}{mark}\n"));
+        } else {
+            listed.push_str(&format!("  {location}  {snippet}  · {source}{mark}\n"));
         }
-        hits.push(serde_json::json!({
-            "workspace_id": linked_workspace_id(&item),
+        let mut entry = serde_json::json!({
+            "workspace_id": id,
             "workspace_name": workspace,
             "project_name": project,
             "file_path": hit.file_path,
             "start_line": line,
             "snippet": snippet,
-        }));
+        });
+        if unverified {
+            entry["unverified"] = Value::Bool(true);
+        }
+        hits.push(entry);
     }
     // What there is to say of each linked workspace in the compact answer.
-    // "No match" only when the API returned no row for it; a workspace that
-    // was not read, or shares no code, is named as such; rows that were
-    // returned and are not listed are counted.
+    // "No match" only when the workspace reported that it was read and the
+    // API returned no row for it; a workspace that was not read, or shares
+    // no code, is named as such; rows that were returned or counted and are
+    // not listed are counted.
     let mut notes: Vec<String> = Vec::new();
     if verifier.is_some() {
         for report in linked_workspaces {
-            let Some(name) = report.get("name").and_then(Value::as_str).map(one_line) else {
-                continue;
+            let id = report.get("workspace_id").and_then(Value::as_str);
+            let name = report_name(report);
+            let label = match (&name, id) {
+                (Some(name), _) => name.clone(),
+                (None, Some(id)) => format!("id {}", one_line(id)),
+                (None, None) => continue,
             };
-            if name.is_empty() {
-                continue;
-            }
             let returned = linked_results
                 .iter()
                 .filter(|hit| {
                     let item =
                         serde_json::json!({ "metadata": hit.metadata.clone().unwrap_or(Value::Null) });
-                    linked_workspace_name(&item).map(one_line).as_deref() == Some(name.as_str())
+                    report_holds(
+                        report,
+                        linked_workspace_id(&item),
+                        linked_workspace_name(&item),
+                    )
                 })
                 .count();
             let listed_rows = hits
                 .iter()
-                .filter(|hit| hit["workspace_name"].as_str() == Some(name.as_str()))
+                .filter(|hit| report_holds(report, hit["workspace_id"].as_str(), None))
                 .count();
             let reported = report.get("hits").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let status = report.get("status").and_then(Value::as_str).unwrap_or("ok");
+            let status = report.get("status").and_then(Value::as_str);
             let unread = match status {
-                "ok" => None,
-                "timed_out" => Some("not read in time"),
-                "unavailable" => Some("not readable from this region"),
+                Some("ok") | None => None,
+                Some("timed_out") => Some("not read in time"),
+                Some("unavailable") => Some("not readable from this region"),
                 _ => Some("not read"),
             };
+            let not_listed = reported.max(returned).saturating_sub(listed_rows);
             let said = if let Some(why) = unread {
                 Some(why.to_string())
             } else if report.get("include_code").and_then(Value::as_bool) == Some(false) {
                 Some("shares no code".to_string())
-            } else if returned > listed_rows {
-                Some(format!("{} row(s) not shown", returned - listed_rows))
             } else if returned == 0 && reported > 0 {
                 // A count or paths answer: matches without rows.
                 Some(format!("{reported} match(es), not listed in this format"))
+            } else if not_listed > 0 {
+                Some(format!("{not_listed} row(s) not shown"))
+            } else if returned == 0 && status.is_none() {
+                // Nothing says it was read.
+                Some("no status reported".to_string())
             } else if returned == 0 {
                 Some("no match".to_string())
             } else {
                 None
             };
             if let Some(said) = said {
-                notes.push(format!("linked workspace {name} ({said})"));
+                notes.push(format!("linked workspace {label} ({said})"));
             }
         }
     }
     if verifier.is_none() || !hits.is_empty() {
         text.push('\n');
-        if verifier.is_some() {
-            text.push_str("[LINKED_WORKSPACES] Also found in linked workspaces (read-only here):");
-        } else {
-            text.push_str(&footer);
+        match (verifier, footer.as_deref()) {
+            (None, Some(footer)) => text.push_str(footer),
+            _ => text
+                .push_str("[LINKED_WORKSPACES] Also found in linked workspaces (read-only here):"),
         }
         text.push('\n');
         text.push_str(&listed);

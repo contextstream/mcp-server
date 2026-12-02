@@ -8099,6 +8099,31 @@ fn apply_symbol_anchor_rerank(
     ))
 }
 
+/// Whether a query is a sentence: a question or a phrase of several words,
+/// not a symbol, a quoted literal or a pattern.
+fn query_is_sentence(query: &str) -> bool {
+    let trimmed = query.trim();
+    let quoted = (trimmed.starts_with('"') && trimmed.ends_with('"'))
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\''));
+    trimmed.split_whitespace().count() >= 3
+        && !quoted
+        && !looks_like_symbol_anchor_query(trimmed)
+        && !is_glob_like(trimmed)
+        && !has_regex_characters(trimmed)
+}
+
+/// Whether the answer keeps the API's order of rows. A sentence searched by
+/// meaning (semantic, hybrid) is ranked by the API with everything it knows
+/// about the question. Sorting the rows again here by which of the query's
+/// words each one holds moved the right row by several places, and would
+/// undo any ranking the API improves. Symbols, quoted text and the text
+/// modes keep the checks below, which exist for them: an exact symbol goes
+/// before a doc that mentions it, and a row that holds none of the words of
+/// an exact-text search goes last.
+fn keeps_api_order(executed_mode: SearchMode, query: &str) -> bool {
+    matches!(executed_mode, SearchMode::Semantic | SearchMode::Hybrid) && query_is_sentence(query)
+}
+
 fn supports_token_fusion(mode: SearchMode) -> bool {
     matches!(
         mode,
@@ -10233,6 +10258,13 @@ fn should_retry_semantic_fallback(query: &str, mode: SearchMode, result: &Search
 
     // Count-only responses can legitimately have hits with no result rows.
     if result.results.is_empty() {
+        return false;
+    }
+
+    // A sentence that hybrid answered is answered: a second request to the
+    // API for the same sentence, made because the top score looked low, cost
+    // a round trip and replaced the API's ranking with a guess about scores.
+    if query_is_sentence(query) {
         return false;
     }
 
@@ -13726,7 +13758,8 @@ impl SearchTool {
             }
         }
 
-        if literal_page {
+        let api_order_kept = keeps_api_order(executed_mode, &input.query);
+        if literal_page || api_order_kept {
             // nothing to rerank
         } else if let Some(note) = apply_symbol_anchor_rerank(
             &mut result,
@@ -13737,7 +13770,7 @@ impl SearchTool {
             mode_fallback_note = append_note(mode_fallback_note, &note);
         }
 
-        if supports_token_fusion(executed_mode) && !literal_page {
+        if supports_token_fusion(executed_mode) && !literal_page && !api_order_kept {
             if let Some(note) = apply_post_rank_fusion(&mut result, &input.query) {
                 push_fallback_stage(&mut fallback_stages, "post_rank_fusion".to_string());
                 mode_fallback_note = append_note(mode_fallback_note, &note);
@@ -13748,7 +13781,11 @@ impl SearchTool {
         // any of the query's tokens. BM25 sparse-vector search can produce false
         // positives when the index is stale or tokenization splits terms differently.
         let mut token_demotions = 0usize;
-        if supports_token_fusion(executed_mode) && !result.results.is_empty() && !literal_page {
+        if supports_token_fusion(executed_mode)
+            && !result.results.is_empty()
+            && !literal_page
+            && !api_order_kept
+        {
             let demoted = demote_keyword_false_positives(&mut result, &input.query);
             if demoted > 0 {
                 token_demotions = demoted;

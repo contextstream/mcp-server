@@ -3465,14 +3465,51 @@ mod auto_mode_tests {
         assert_eq!(include_content, Some(true));
     }
 
+    /// A sentence that hybrid answered is not sent to the API a second time
+    /// because its top score looks low; one that found nothing still is.
     #[test]
-    fn test_retry_semantic_fallback_for_low_confidence_question_query() {
+    fn test_no_second_request_for_a_sentence_that_hybrid_answered() {
+        let query = "what patterns do we use for error handling in the assistant module?";
         let hybrid = response_with_scores(&[0.21, 0.19]);
-        assert!(should_retry_semantic_fallback(
-            "what patterns do we use for error handling in the assistant module?",
+        assert!(!should_retry_semantic_fallback(
+            query,
             SearchMode::Hybrid,
             &hybrid
         ));
+        let nothing = response_with_scores(&[]);
+        assert!(should_retry_semantic_fallback(
+            query,
+            SearchMode::Hybrid,
+            &nothing
+        ));
+        // Two words are not a sentence: the low score still asks again.
+        let weak = response_with_scores(&[0.21, 0.19]);
+        assert!(should_retry_semantic_fallback(
+            "error handling",
+            SearchMode::Hybrid,
+            &weak
+        ));
+    }
+
+    #[test]
+    fn a_sentence_searched_by_meaning_keeps_the_apis_order() {
+        use crate::domains::search::keeps_api_order;
+        let sentence = "where is the upload size limit checked";
+        assert!(keeps_api_order(SearchMode::Hybrid, sentence));
+        assert!(keeps_api_order(SearchMode::Semantic, sentence));
+        // The text modes verify rows against the text they were asked for.
+        assert!(!keeps_api_order(SearchMode::Keyword, sentence));
+        assert!(!keeps_api_order(SearchMode::Exhaustive, sentence));
+        // A symbol, a quoted literal, a pattern and a pair of words are not
+        // sentences.
+        for query in [
+            "CheckPullMergeable",
+            "\"pull request is not mergeable\"",
+            "error handling",
+            "src/**/*.rs upload limit",
+        ] {
+            assert!(!keeps_api_order(SearchMode::Hybrid, query), "{query}");
+        }
     }
 
     #[test]
@@ -3520,7 +3557,8 @@ mod auto_mode_tests {
     async fn low_confidence_semantic_replacement_serves_semantic_without_learning_fields() {
         let workspace_id = uuid::Uuid::new_v4();
         let project_id = uuid::Uuid::new_v4();
-        let query = "how does authentication work";
+        // Two words: a sentence that hybrid answered is not asked again.
+        let query = "authentication flow";
         let mut hybrid = response_with_scores(&[0.24, 0.19]);
         hybrid.results[0].id = "hybrid-not-served".to_string();
         let mut semantic = response_with_scores(&[0.89, 0.81]);
@@ -9310,6 +9348,80 @@ mod scope_widening_tests {
                 .iter()
                 .all(|body| body["project_id"] == json!(project.to_string())),
             "{bodies:?}"
+        );
+    }
+
+    /// The API ranks a sentence searched by meaning; the tool used to sort
+    /// its rows again by which of the query's words each one holds, which put
+    /// a row that shares words with the question above the one the API
+    /// ranked first. The answer keeps the API's order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hybrid_answer_to_a_sentence_keeps_the_apis_order() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({
+                        "results": [
+                            {"id": "a", "file_path": "src/billing/invoice.rs", "start_line": 10,
+                             "content": "fn total() {}", "score": 0.9},
+                            {"id": "b", "file_path": "src/upload/limit.rs", "start_line": 5,
+                             "content": "fn check_upload_size_limit() {}", "score": 0.5},
+                            {"id": "c", "file_path": "src/quota/rules.rs", "start_line": 7,
+                             "content": "fn quota() {}", "score": 0.4},
+                        ],
+                        "total": 3,
+                    })
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({
+                "query": "where is the upload size limit checked",
+                "mode": "hybrid", "limit": 5, "output_format": "full",
+            }))
+        })
+        .await
+        .expect("the search answers");
+
+        let structured = result.structured_content.as_ref().unwrap();
+        let order: Vec<&str> = structured["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["file_path"].as_str())
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                "src/billing/invoice.rs",
+                "src/upload/limit.rs",
+                "src/quota/rules.rs"
+            ],
+            "{}",
+            text_of(&result)
+        );
+        let stages = structured["search_explainability"]["fallback_stages"].to_string();
+        assert!(!stages.contains("post_rank_fusion"), "{stages}");
+        assert!(!stages.contains("token_demotion"), "{stages}");
+        assert!(!stages.contains("symbol_anchor_rerank"), "{stages}");
+        // One request answered it.
+        assert_eq!(
+            server.search_bodies().len(),
+            1,
+            "{:?}",
+            server.search_bodies()
         );
     }
 

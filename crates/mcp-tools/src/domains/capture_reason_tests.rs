@@ -614,7 +614,12 @@ impl Logs {
             .with_max_level(tracing::Level::TRACE)
             .with_writer(move || writer.clone())
             .finish();
-        (logs, tracing::subscriber::set_default(subscriber))
+        let guard = tracing::subscriber::set_default(subscriber);
+        // Other tests running at the same time hit the same log sites with
+        // no subscriber of theirs that wants debug lines; ask every site
+        // again now that this one does, so none stays switched off.
+        tracing::callsite::rebuild_interest_cache();
+        (logs, guard)
     }
 
     fn text(&self) -> String {

@@ -2127,6 +2127,10 @@ fn hard_search_result_value(value: &Value) -> Value {
     Value::Object(compact)
 }
 
+/// The paths a deeper level of the structured size cut keeps, and the
+/// entries of a caveat list (path notes, linked workspaces) beside them.
+const COMPACT_PATHS_KEPT: usize = 20;
+
 /// The caveats of a compact answer, bounded: what says how far the rows can
 /// be trusted is kept at every level of the size budget, with each string
 /// cut to `max_chars` (the cut is marked). A row is dropped before a caveat
@@ -2150,10 +2154,12 @@ fn bounded_caveats(source: &Value, max_chars: usize) -> serde_json::Map<String, 
     fn bounded(value: &Value, max_chars: usize, depth: usize) -> Value {
         match value {
             Value::String(text) => Value::String(truncate_json_string(text, max_chars)),
+            // As many entries as the paths level keeps paths, so every
+            // kept path keeps its note.
             Value::Array(items) if depth < 3 => Value::Array(
                 items
                     .iter()
-                    .take(10)
+                    .take(COMPACT_PATHS_KEPT)
                     .map(|item| bounded(item, max_chars, depth + 1))
                     .collect(),
             ),
@@ -2526,7 +2532,7 @@ fn budget_search_structured_value_impl(
                     paths
                         .iter()
                         .filter_map(Value::as_str)
-                        .take(20)
+                        .take(COMPACT_PATHS_KEPT)
                         .map(|path| Value::String(truncate_json_string(path, 512)))
                         .collect(),
                 ),
@@ -2568,6 +2574,11 @@ fn budget_search_structured_value_impl(
         "has_more",
         "next_offset",
         "count_is_lower_bound",
+        // What says how far the surviving row can be trusted.
+        "mode",
+        "fallback_used",
+        "fallback_reason",
+        "scope_valid",
         "continuation_unavailable",
         "continuation_protocol_violation",
         "continuation_cursor_bytes",
@@ -2621,7 +2632,14 @@ fn budget_search_structured_value_impl(
             result.retain(|field, _| {
                 matches!(
                     field.as_str(),
-                    "id" | "file_path" | "path" | "start_line" | "end_line" | "location"
+                    "id" | "file_path"
+                        | "path"
+                        | "start_line"
+                        | "end_line"
+                        | "location"
+                        | "project_id"
+                        | "unverified"
+                        | "source"
                 )
             });
         }
@@ -2656,12 +2674,19 @@ fn budget_search_structured_value_impl(
                         break;
                     }
                 }
-                for field in ["start_line", "end_line"] {
+                for field in ["start_line", "end_line", "unverified"] {
                     if let Some(value) =
                         source.get(field).and_then(|value| bounded_scalar(value, 0))
                     {
                         essential.insert(field.to_string(), value);
                     }
+                }
+                // Whose row it is, in its fixed bound.
+                if let Some(Value::String(project)) = source.get("project_id") {
+                    essential.insert(
+                        "project_id".to_string(),
+                        Value::String(truncate_json_string(project, 64)),
+                    );
                 }
             }
             Value::Object(essential)

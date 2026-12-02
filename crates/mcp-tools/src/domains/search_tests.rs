@@ -9855,6 +9855,179 @@ mod scope_widening_tests {
         assert!(stages.contains("token_demotion"), "{stages}");
     }
 
+    /// The paths of an answer's rows, in order: from the structured answer,
+    /// and as they appear in the text. A text-only client must see the same
+    /// order.
+    fn row_order(result: &ToolResult) -> (Vec<String>, Vec<String>) {
+        let structured: Vec<String> = result
+            .structured_content
+            .as_ref()
+            .and_then(|answer| answer["results"].as_array())
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| row["file_path"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let text = text_of(result);
+        let mut placed: Vec<(usize, String)> = structured
+            .iter()
+            .filter_map(|path| text.find(path.as_str()).map(|at| (at, path.clone())))
+            .collect();
+        placed.sort();
+        (
+            structured,
+            placed.into_iter().map(|(_, path)| path).collect(),
+        )
+    }
+
+    /// Four or more plain words that do not ask by their form are a concept
+    /// described in words or a message copied from a screen: the two have
+    /// the same form, and the server's literal check tells them apart. When
+    /// it found the whole query, the rows the server labels exact come first,
+    /// in the API's order among themselves, and the rest follow in the API's
+    /// order: a higher score does not put another row above the message.
+    /// When it found only a fragment, or nothing, the API's order stands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rows_the_server_labels_exact_lead_when_the_whole_query_was_found() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                let mut answer = json!({
+                    "results": [
+                        {"id": "b", "file_path": "src/net/pool.rs", "start_line": 9,
+                         "content": "let connection = pool.get(); // connection pool", "score": 0.95},
+                        {"id": "a", "file_path": "src/net/read.rs", "start_line": 3,
+                         "content": "return Err(\"connection reset by peer\");", "score": 0.5,
+                         "metadata": {"literal_match": "exact"}},
+                        {"id": "d", "file_path": "src/net/tls.rs", "start_line": 40,
+                         "content": "fn handshake() {}", "score": 0.45},
+                        {"id": "c", "file_path": "src/net/log.rs", "start_line": 12,
+                         "content": "warn(\"connection reset by peer\");", "score": 0.4,
+                         "metadata": {"literal_match": "exact"}},
+                    ],
+                    "total": 4,
+                });
+                if body.contains("connection reset by peer") {
+                    answer["literal_match"] = json!({
+                        "found": true, "complete": true, "whole_query": true, "lines": 2, "files": 2,
+                        "case_sensitive": true, "text": "connection reset by peer",
+                        "statement": "Every committed indexed file was checked. 2 line(s) in 2 file(s) contain the text exactly (case-sensitive).",
+                    });
+                } else if body.contains("connection closed by remote") {
+                    // Only a fragment of the query is in the code.
+                    answer["literal_match"] = json!({
+                        "found": true, "complete": true, "whole_query": false, "lines": 3, "files": 2,
+                        "case_sensitive": true, "text": "connection closed",
+                        "statement": "The whole text is in no indexed file. Its longest fragment found, \"connection closed\", is in 3 line(s) of 2 file(s).",
+                    });
+                }
+                return (200, answer.to_string());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let api_order = [
+            "src/net/pool.rs",
+            "src/net/read.rs",
+            "src/net/tls.rs",
+            "src/net/log.rs",
+        ];
+        for (query, expected) in [
+            (
+                "connection reset by peer",
+                [
+                    "src/net/read.rs",
+                    "src/net/log.rs",
+                    "src/net/pool.rs",
+                    "src/net/tls.rs",
+                ],
+            ),
+            ("connection closed by remote host", api_order),
+            ("keep a network link alive", api_order),
+        ] {
+            let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(json!({"query": query, "mode": "hybrid", "limit": 5}))
+            })
+            .await
+            .expect("the search answers");
+            let (structured, text) = row_order(&result);
+            assert_eq!(structured, expected, "{query}: {}", text_of(&result));
+            assert_eq!(text, expected, "{query}: {}", text_of(&result));
+        }
+    }
+
+    /// A question is ranked by the API whatever it mentions. One that names
+    /// a symbol ("what does handle_upload(req) return on timeout") was sent
+    /// to keyword first, and its rows were sorted again so that a row which
+    /// merely mentions the symbol went above the row the API ranked first.
+    /// A query the classifier calls a sentence gets no symbol routing, no
+    /// symbol first pass and no symbol re-ranking, in any mode.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_question_that_names_a_symbol_keeps_the_apis_order_in_every_mode() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({
+                        "results": [
+                            {"id": "t", "file_path": "src/net/timeouts.rs", "start_line": 4,
+                             "content": "// when the deadline passes the request fails with 504",
+                             "score": 0.62},
+                            {"id": "u", "file_path": "src/upload/handler.rs", "start_line": 30,
+                             "content": "fn handle_upload(req: Request) -> Response {",
+                             "score": 0.58},
+                        ],
+                        "total": 2,
+                    })
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let question = "what does handle_upload(req) return on timeout";
+        for mode in [Some("hybrid"), Some("semantic"), None] {
+            let before = server.requests.lock().unwrap().len();
+            let mut arguments = json!({"query": question, "limit": 5});
+            if let Some(mode) = mode {
+                arguments["mode"] = json!(mode);
+            }
+            let result =
+                mcp_client::run_with_auth_override(key_only_auth(), || tool.execute(arguments))
+                    .await
+                    .expect("the search answers");
+            let (structured, text) = row_order(&result);
+            let expected = ["src/net/timeouts.rs", "src/upload/handler.rs"];
+            assert_eq!(structured, expected, "{mode:?}: {}", text_of(&result));
+            assert_eq!(text, expected, "{mode:?}: {}", text_of(&result));
+            // The question went to the API once, and not as exact text.
+            let searches: Vec<String> = server.requests.lock().unwrap()[before..]
+                .iter()
+                .map(|(line, _)| line.clone())
+                .filter(|line| line.contains("/search/"))
+                .collect();
+            assert_eq!(searches.len(), 1, "{mode:?}: {searches:?}");
+            assert!(
+                !searches[0].contains("keyword") && !searches[0].contains("refactor"),
+                "{mode:?}: {searches:?}"
+            );
+        }
+    }
+
     /// An exhaustive search of an identifier that names no format resolves
     /// to `minimal`: the compact answer follows the format the search
     /// resolved to, so its rows carry no text.

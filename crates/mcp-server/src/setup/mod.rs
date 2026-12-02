@@ -7168,7 +7168,10 @@ mod tests {
         assert!(snap.contains("2 source files"), "{snap}");
         assert!(snap.contains("Rust"), "{snap}");
         assert!(snap.contains("TypeScript/JS"), "{snap}");
-        assert!(snap.contains("MachineStream ready (83 free min/mo)"), "{snap}");
+        assert!(
+            snap.contains("MachineStream ready (83 free min/mo)"),
+            "{snap}"
+        );
     }
 
     // mcp-server#348: `index` typed while setup's background index is still

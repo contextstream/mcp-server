@@ -19669,6 +19669,10 @@ pub fn register_session_tools(
 mod tests;
 
 #[cfg(test)]
+#[path = "session_excerpt_tests.rs"]
+mod excerpt_tests;
+
+#[cfg(test)]
 mod context_threshold_tests {
     use super::{threshold_for_window, DEFAULT_CONTEXT_THRESHOLD};
 

@@ -8434,3 +8434,7 @@ pub fn register_memory_tools(
 #[cfg(test)]
 #[path = "memory_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "memory_excerpt_tests.rs"]
+mod excerpt_tests;

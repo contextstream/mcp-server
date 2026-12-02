@@ -53,6 +53,8 @@ pub mod workspace_drift;
 #[cfg(test)]
 mod coached_rules_tests;
 #[cfg(test)]
+pub(crate) mod excerpt_test_support;
+#[cfg(test)]
 mod hosted_tools_contract_tests;
 #[cfg(test)]
 mod parity_eval_tests;

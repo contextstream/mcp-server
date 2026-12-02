@@ -80,6 +80,17 @@ fn run_cli(home: &Path, cwd: &Path, args: &[&str]) -> Output {
         .expect("execute contextstream-mcp")
 }
 
+fn parse_doctor_json(label: &str, output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "{label} ({err}); status={}:\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
 fn snapshot_tree(root: &Path) -> Vec<(String, Vec<u8>)> {
     fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -531,8 +542,7 @@ fn cli_doctor_executes_codex_hook_migrates_broken_install_and_checks_trust_witho
         before_doctor_tree,
         "doctor without --repair must not create or modify any files under HOME"
     );
-    let broken_report: Value =
-        serde_json::from_slice(&broken_doctor.stdout).expect("parse doctor JSON");
+    let broken_report = parse_doctor_json("parse doctor JSON", &broken_doctor);
     let hooks_check = broken_report["editors"][0]["checks"]
         .as_array()
         .unwrap()
@@ -628,8 +638,7 @@ fn cli_doctor_executes_codex_hook_migrates_broken_install_and_checks_trust_witho
         before_untrusted_doctor,
         "live doctor hook probe must not create mid-run-notices state files under HOME"
     );
-    let untrusted_report: Value =
-        serde_json::from_slice(&untrusted_doctor.stdout).expect("parse untrusted doctor JSON");
+    let untrusted_report = parse_doctor_json("parse untrusted doctor JSON", &untrusted_doctor);
     let untrusted_hooks = untrusted_report["editors"][0]["checks"]
         .as_array()
         .unwrap()
@@ -673,8 +682,7 @@ fn cli_doctor_executes_codex_hook_migrates_broken_install_and_checks_trust_witho
             "codex",
         ],
     );
-    let trusted_report: Value =
-        serde_json::from_slice(&trusted_doctor.stdout).expect("parse trusted doctor JSON");
+    let trusted_report = parse_doctor_json("parse trusted doctor JSON", &trusted_doctor);
     let trusted_hooks = trusted_report["editors"][0]["checks"]
         .as_array()
         .unwrap()
@@ -689,4 +697,78 @@ fn cli_doctor_executes_codex_hook_migrates_broken_install_and_checks_trust_witho
             .contains("trusted in Codex"),
         "{trusted_hooks:#}"
     );
+}
+
+#[test]
+fn cli_doctor_never_dies_of_sigpipe_when_codex_hook_exits_before_reading_stdin() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let workdir = temp.path().join("project");
+    std::fs::create_dir_all(home.join(".codex")).expect("codex dir");
+    std::fs::create_dir_all(&workdir).expect("workdir");
+
+    install_helper_in_home(&home);
+    std::fs::write(
+        home.join(".contextstream").join("credentials.json"),
+        serde_json::to_string_pretty(&json!({
+            "api_key": "existing-test-key",
+            "api_url": "http://127.0.0.1:9"
+        }))
+        .unwrap(),
+    )
+    .expect("seed credentials.json");
+
+    let missing_bin = temp.path().join("missing-contextstream-mcp");
+    let broken_doc = json!({
+        "hooks": {
+            "PreToolUse": [{
+                "hooks": [{
+                    "type": "command",
+                    "command": format!(
+                        "\"{}\" hook mid-run-notices --contextstream-managed-hook=v1",
+                        missing_bin.display()
+                    ),
+                    "timeout": 5
+                }]
+            }]
+        }
+    });
+    std::fs::write(
+        home.join(".codex").join("hooks.json"),
+        serde_json::to_string_pretty(&broken_doc).unwrap(),
+    )
+    .unwrap();
+
+    for iter in 0..10 {
+        let out = run_cli(
+            &home,
+            &workdir,
+            &[
+                "doctor",
+                "--json",
+                "--scope",
+                "global",
+                "--editors",
+                "codex",
+            ],
+        );
+        assert!(
+            out.status.code().is_some(),
+            "iter {iter}: doctor terminated by signal instead of reporting failed hook ({}):\nstdout:\n{}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report = parse_doctor_json(&format!("iter {iter}: parse doctor JSON"), &out);
+        let hooks_check = report["editors"][0]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["surface"] == "hooks")
+            .expect("hooks surface check");
+        assert_eq!(
+            hooks_check["status"], "fail",
+            "iter {iter}: {hooks_check:#}"
+        );
+    }
 }

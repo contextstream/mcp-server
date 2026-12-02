@@ -1060,7 +1060,10 @@ fn main() -> Result<()> {
 /// hooks are left alone: they outlive their reader or own their stdout.
 ///
 /// Sockets are unaffected: std and mio send with `MSG_NOSIGNAL` on Linux and
-/// set `SO_NOSIGPIPE` on Apple platforms. Must run before any thread exists.
+/// set `SO_NOSIGPIPE` on Apple platforms. One-shot commands that spawn child
+/// processes must stage any child `stdin` before `spawn()` rather than writing
+/// to a child pipe afterwards (see `setup::codex_hooks`). Must run before any
+/// thread exists.
 fn keeps_ignoring_sigpipe(command: &Option<Commands>) -> bool {
     matches!(
         command,

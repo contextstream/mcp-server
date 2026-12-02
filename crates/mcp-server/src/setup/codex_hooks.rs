@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -1403,6 +1403,38 @@ fn build_shell_command(shell: CodexShellKind, command_str: &str) -> Command {
     }
 }
 
+/// Stage `payload` into a `Stdio` handle before spawning the hook shell.
+///
+/// One-shot CLI commands such as `doctor` and `setup` restore `SIGPIPE` to
+/// `SIG_DFL` so piping their own stdout (`doctor | head`) ends quietly instead
+/// of panicking. Writing to a child's `stdin` pipe after `spawn()` races with a
+/// broken or short-lived hook exiting and closing its read end, delivering
+/// `SIGPIPE` to the parent `doctor` process and killing it mid-run.
+///
+/// Pre-filling an OS pipe while this process still holds the read end open (for
+/// small payloads guaranteed to fit in the kernel pipe buffer on every
+/// platform) and closing the write end before `spawn()` makes `SIGPIPE`
+/// impossible without touching the filesystem; larger payloads fall back to an
+/// unlinked anonymous temporary file.
+fn prepare_probe_stdin(payload: &[u8]) -> std::io::Result<Stdio> {
+    // 2 KiB is below the minimum pipe buffer capacity on Linux (4 KiB+),
+    // macOS (4 KiB+ / 16 KiB default), and Windows (4 KiB default), so writing
+    // while `reader` is still open can neither block nor trigger EPIPE/SIGPIPE.
+    const INLINE_PIPE_LIMIT: usize = 2048;
+
+    if payload.len() <= INLINE_PIPE_LIMIT {
+        let (reader, mut writer) = std::io::pipe()?;
+        writer.write_all(payload)?;
+        drop(writer);
+        return Ok(Stdio::from(reader));
+    }
+
+    let mut file = tempfile::tempfile()?;
+    file.write_all(payload)?;
+    file.rewind()?;
+    Ok(Stdio::from(file))
+}
+
 /// Execute a Codex hook command through the specified shell with `input_json`
 /// piped to `stdin`, enforcing `timeout`, exit code `0`, and Codex's
 /// `PreToolUse` JSON output contract.
@@ -1415,9 +1447,15 @@ pub fn run_codex_hook_command_in_shell(
     extra_env: &[(&str, &OsStr)],
     disable_side_effects: bool,
 ) -> std::result::Result<CodexHookProbeOutput, String> {
+    let mut payload = serde_json::to_vec(input_json)
+        .map_err(|error| format!("failed to serialize probe JSON: {error}"))?;
+    payload.push(b'\n');
+    let stdin_stdio = prepare_probe_stdin(&payload)
+        .map_err(|error| format!("failed to stage probe stdin: {error}"))?;
+
     let mut cmd = build_shell_command(shell, command_str);
     cmd.current_dir(cwd)
-        .stdin(Stdio::piped())
+        .stdin(stdin_stdio)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -1433,15 +1471,6 @@ pub fn run_codex_hook_command_in_shell(
     let mut child = cmd
         .spawn()
         .map_err(|error| format!("failed to spawn {} for hook probe: {error}", shell.label()))?;
-
-    let mut payload = serde_json::to_vec(input_json)
-        .map_err(|error| format!("failed to serialize probe JSON: {error}"))?;
-    payload.push(b'\n');
-    if let Some(mut stdin) = child.stdin.take() {
-        // Ignore broken pipe here; exit status / stderr below reports why the
-        // command exited before reading stdin.
-        let _ = stdin.write_all(&payload);
-    }
 
     let stdout_pipe = child
         .stdout
@@ -2054,5 +2083,49 @@ mod tests {
         )
         .expect_err("hung command must time out");
         assert!(timeout_err.contains("timed out"), "{timeout_err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_shell_probe_stages_large_stdin_before_spawn_without_blocking_or_sigpipe() {
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        // Larger than both INLINE_PIPE_LIMIT and Linux's 64 KiB pipe buffer,
+        // exercising the unlinked-tempfile fallback.
+        let padding = "x".repeat(128 * 1024);
+        let large_input = json!({
+            "cwd": temp.path().to_string_lossy(),
+            "session_id": DOCTOR_PROBE_SESSION_ID,
+            "tool_name": "Bash",
+            "padding": padding,
+        });
+        let expected_len = serde_json::to_vec(&large_input).unwrap().len() + 1;
+
+        let read_all = run_codex_hook_command_in_shell(
+            CodexShellKind::UnixSh,
+            r#"n=$(wc -c | tr -d ' '); printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"%s"}}' "$n""#,
+            temp.path(),
+            &large_input,
+            Duration::from_secs(5),
+            &[],
+            true,
+        )
+        .expect("large payload delivered verbatim on stdin");
+        assert_eq!(
+            read_all.parsed_stdout["hookSpecificOutput"]["additionalContext"],
+            expected_len.to_string()
+        );
+
+        let early_exit = run_codex_hook_command_in_shell(
+            CodexShellKind::UnixSh,
+            "exit 1",
+            temp.path(),
+            &large_input,
+            Duration::from_secs(5),
+            &[],
+            true,
+        )
+        .expect_err("early exit without reading stdin must report exit status");
+        assert!(early_exit.contains("exited with status 1"), "{early_exit}");
     }
 }

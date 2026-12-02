@@ -4,6 +4,9 @@
 //! post-checkout for file checkouts too (`branch_flag == 0`); those are noise
 //! and are skipped. argv forwarded by the hook script is `<prev_head>
 //! <new_head> <branch_flag>`. Fail-open throughout.
+//!
+//! Every checkout, file checkouts included, also re-checks what the live index
+//! sent from uncommitted edits and sends what changed (ticket 72415ca7).
 
 use anyhow::Result;
 use mcp_client::CaptureVcsLocalEventParams;
@@ -12,6 +15,14 @@ use super::{git_common, write_stdout_json, HookOutput};
 
 pub async fn handle() -> Result<()> {
     if let Some(root) = git_common::repo_root().await {
+        // A checkout rewrote files, a branch switch or `git checkout -- file`:
+        // the files the live index sent from uncommitted edits are re-checked
+        // against the disk, and what differs is sent again, or deleted (ticket
+        // 72415ca7). Only a linked checkout is drained, and not when the
+        // editor hooks are switched off: no other drain runs then either.
+        if !super::editor_hooks_disabled() {
+            super::dirty_drain::flush_best_effort(&root, std::time::Duration::from_secs(3)).await;
+        }
         if git_common::should_capture(&root, "checkout") {
             let args = git_common::hook_args();
             let prev_head = args.first().map(String::as_str).unwrap_or("");

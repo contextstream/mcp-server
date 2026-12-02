@@ -1362,11 +1362,15 @@ async fn serve_mcp_streamable(
     // The class of the error a tool call was answered with, set where the error
     // becomes the answer (`tool_call_error_response`), for telemetry (#490);
     // for an `isError` result that says what it is, also the argument it is
-    // about (`note_error_result_class`).
-    let ((result, api_calls), call_error) = TOOL_CALL_ERROR_CLASS
+    // about (`note_error_result_class`). Stages a tool recorded
+    // (`mcp_client::stage_timings`) go into the call's telemetry event,
+    // beside its total.
+    let (((result, api_calls), call_stages), call_error) = TOOL_CALL_ERROR_CLASS
         .scope(std::cell::RefCell::new(None), async {
             let answered =
-            mcp_client::run_counting_api_calls(async {
+            // Boxed: the request's future is large, and one more wrapper
+            // around it overflowed a debug-build test thread's stack.
+            mcp_client::stage_timings::run_collecting_stages(Box::pin(mcp_client::run_counting_api_calls(async {
                     match request.method.as_str() {
                         "server/discover" if review_cred_only => {
                             Ok(crate::server::build_review_credential_stateless_discover_result())
@@ -1463,7 +1467,7 @@ async fn serve_mcp_streamable(
                             data: None,
                         }),
                     }
-                })
+                })))
                 .await;
             let class = TOOL_CALL_ERROR_CLASS.with(|slot| slot.borrow_mut().take());
             (answered, class)
@@ -1532,31 +1536,17 @@ async fn serve_mcp_streamable(
     // Atlas stream remains a temporary compatibility fallback when no
     // acceleration signal provider is configured.
     if let (Some(name), Some(ws)) = (tool_name.as_deref(), workspace_id_for_stream) {
-        let outcome = if call_failure.is_none() {
-            "ok"
-        } else {
-            "error"
-        };
         let elapsed_ms = tool_call_started.elapsed().as_millis() as u64;
         let action = tool_action.as_deref().unwrap_or("other");
-        let mut payload = serde_json::json!({
-            "tool_name": name,
-            "action": action,
-            "outcome": outcome,
-            "duration_ms": elapsed_ms,
-        });
-        // Why a call failed, as a short class and the JSON-RPC code, never the
-        // message, which can quote the caller's arguments. A customer's failed
-        // search carried only {"outcome":"error"} (2026-10-30).
-        if let Some(failure) = call_failure.as_ref() {
-            payload["error_class"] = Value::String(failure.class.clone());
-            if let Some(code) = failure.code {
-                payload["error_code"] = Value::from(code);
-            }
-            if let Some(argument) = call_failure_argument.as_deref() {
-                payload["error_argument"] = Value::String(argument.to_string());
-            }
-        }
+        let payload = tool_call_signal_payload(
+            name,
+            action,
+            elapsed_ms,
+            api_calls,
+            call_stages,
+            call_failure.as_ref(),
+            call_failure_argument.as_deref(),
+        );
         if let Some(signals) = state.registry.acceleration_layer().signals() {
             let mut event = mcp_types::acceleration_layer::AccelerationSignalEvent::with_scope(
                 mcp_types::acceleration_layer::AccelerationSignalKind::ToolCall,
@@ -2869,6 +2859,44 @@ fn log_tool_call_timing(
         client_name = %client_name,
         "tool call timing"
     );
+}
+
+/// The `tool_call` telemetry event's metadata: tool, action, outcome and
+/// total, the API traffic the call made, where its time went when the tool
+/// recorded stages (`mcp_client::stage_timings`: labels and numbers only), and
+/// why it failed, as a short class and the JSON-RPC code, never the message,
+/// which can quote the caller's arguments. A customer's failed search carried
+/// only {"outcome":"error"} (2026-10-30).
+fn tool_call_signal_payload(
+    name: &str,
+    action: &str,
+    elapsed_ms: u64,
+    api_calls: mcp_client::ApiCallStats,
+    stages: serde_json::Map<String, Value>,
+    failure: Option<&ToolCallFailure>,
+    failure_argument: Option<&str>,
+) -> Value {
+    let mut payload = serde_json::json!({
+        "tool_name": name,
+        "action": action,
+        "outcome": if failure.is_none() { "ok" } else { "error" },
+        "duration_ms": elapsed_ms,
+        "api_calls": api_calls.calls,
+        "api_ms_sum": api_calls.elapsed_ms_sum,
+    });
+    if !stages.is_empty() {
+        payload["stages"] = Value::Object(stages);
+    }
+    if let Some(failure) = failure {
+        payload["error_class"] = Value::String(failure.class.clone());
+        if let Some(code) = failure.code {
+            payload["error_code"] = Value::from(code);
+        }
+        if let Some(argument) = failure_argument {
+            payload["error_argument"] = Value::String(argument.to_string());
+        }
+    }
+    payload
 }
 
 /// Why a tools/call failed: its class, and the JSON-RPC code when it was
@@ -4302,6 +4330,52 @@ fn derive_http_session_context(
 mod tests {
     #![allow(clippy::field_reassign_with_default)]
     use super::*;
+
+    /// A search's stages ride in its `tool_call` event beside its total and
+    /// its API traffic; a call that recorded none carries no `stages`.
+    #[test]
+    fn the_tool_call_event_carries_the_stages_the_tool_recorded() {
+        let mut stages = serde_json::Map::new();
+        stages.insert("primary_ms".into(), json!(412));
+        stages.insert("related_ms".into(), json!(2503));
+        stages.insert("cache".into(), json!("miss"));
+        let api_calls = mcp_client::ApiCallStats {
+            calls: 5,
+            elapsed_ms_sum: 1730,
+        };
+        let payload =
+            tool_call_signal_payload("search", "auto", 2950, api_calls, stages, None, None);
+        assert_eq!(
+            payload,
+            json!({
+                "tool_name": "search",
+                "action": "auto",
+                "outcome": "ok",
+                "duration_ms": 2950,
+                "api_calls": 5,
+                "api_ms_sum": 1730,
+                "stages": {"primary_ms": 412, "related_ms": 2503, "cache": "miss"},
+            })
+        );
+
+        let failure = ToolCallFailure {
+            class: "validation:argument".to_string(),
+            code: Some(-32602),
+        };
+        let payload = tool_call_signal_payload(
+            "memory",
+            "other",
+            3,
+            mcp_client::ApiCallStats::default(),
+            serde_json::Map::new(),
+            Some(&failure),
+            Some("doc_id"),
+        );
+        assert!(payload.get("stages").is_none());
+        assert_eq!(payload["outcome"], "error");
+        assert_eq!(payload["error_code"], -32602);
+        assert_eq!(payload["error_argument"], "doc_id");
+    }
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt;

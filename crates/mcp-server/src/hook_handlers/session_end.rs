@@ -68,6 +68,9 @@ pub async fn handle() -> Result<()> {
         })
         .unwrap_or_default();
 
+    // The session's last edits reach the index before it is gone.
+    super::dirty_drain::flush_best_effort(&cwd, std::time::Duration::from_secs(3)).await;
+
     let config = load_config(&cwd);
 
     if config.api_key.is_empty() {

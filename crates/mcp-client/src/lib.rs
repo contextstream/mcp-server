@@ -39,6 +39,7 @@ pub mod rejected_files;
 pub mod remote_checks;
 pub mod retry;
 pub mod run_progress;
+pub mod stage_timings;
 pub mod studio;
 pub mod ticket;
 pub mod verification_gates;
@@ -111,6 +112,7 @@ pub use client::{
     // Project params
     ExactFilePartition,
     ExportSkillParams,
+    FastContextExchange,
     // Context Feed params
     FeedCreateParams,
     FeedFollowParams,

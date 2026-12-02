@@ -1472,32 +1472,32 @@ fn discover_host() -> Option<(u32, Option<u64>)> {
 }
 
 #[cfg(target_os = "linux")]
-fn process_start(pid: u32) -> Option<u64> {
+pub(super) fn process_start(pid: u32) -> Option<u64> {
     proc_stat(pid).map(|stat| stat.start)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn process_start(_pid: u32) -> Option<u64> {
+pub(super) fn process_start(_pid: u32) -> Option<u64> {
     None
 }
 
 /// Whether the process still runs (and is the same one, where its start time
 /// is known).
 #[cfg(target_os = "linux")]
-fn process_alive(pid: u32, start: Option<u64>) -> bool {
+pub(super) fn process_alive(pid: u32, start: Option<u64>) -> bool {
     proc_stat(pid)
         .is_some_and(|stat| stat.state != 'Z' && start.is_none_or(|known| known == stat.start))
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn process_alive(pid: u32, _start: Option<u64>) -> bool {
+pub(super) fn process_alive(pid: u32, _start: Option<u64>) -> bool {
     // Signal 0 checks that the process exists and sends nothing.
     let answer = unsafe { libc::kill(pid as libc::pid_t, 0) };
     answer == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 #[cfg(not(unix))]
-fn process_alive(_pid: u32, _start: Option<u64>) -> bool {
+pub(super) fn process_alive(_pid: u32, _start: Option<u64>) -> bool {
     true
 }
 

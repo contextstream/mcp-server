@@ -9844,3 +9844,414 @@ fn formats_sanitized_graph_signals_for_code_search_results() {
     assert!(!rendered.contains("[LESSONS_WARNING]"));
     assert!(rendered.contains("[untested-hub:critical] `src/router.rs`"));
 }
+
+/// The related-project pass is decoration on a search answer: it runs beside
+/// the primary search and never holds the answer more than
+/// `RELATED_GRACE_AFTER_PRIMARY` once the primary result is ready. Before,
+/// it ran after the primary and waited up to `RELATED_SEARCH_TIMEOUT` (2.5 s)
+/// for the slowest related project.
+mod related_pass_tests {
+    use super::*;
+    use futures::FutureExt;
+
+    fn hits(name: &str) -> RelatedProjectHits {
+        RelatedProjectHits {
+            project: crate::domains::working_set::RelatedProject {
+                id: Uuid::new_v4(),
+                name: name.to_string(),
+            },
+            total: 1,
+            hits: vec![mcp_types::api::SearchResult {
+                id: format!("{name}-hit"),
+                ..Default::default()
+            }],
+        }
+    }
+
+    fn after(
+        delay: Duration,
+        result: Option<RelatedProjectHits>,
+    ) -> futures::future::BoxFuture<'static, RelatedSearchOutcome> {
+        async move {
+            tokio::time::sleep(delay).await;
+            RelatedSearchOutcome::Answered(result)
+        }
+        .boxed()
+    }
+
+    fn names(found: &[RelatedProjectHits]) -> Vec<&str> {
+        found.iter().map(|hit| hit.project.name.as_str()).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_related_project_holds_the_answer_only_for_the_grace() {
+        let pass = RelatedSearchPass::spawn(Uuid::new_v4(), async {
+            vec![
+                after(Duration::from_millis(40), Some(hits("fast"))),
+                after(Duration::from_secs(60), Some(hits("hanging"))),
+            ]
+        });
+        // The primary search takes 100 ms.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let waited = tokio::time::Instant::now();
+        let found = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
+
+        assert_eq!(names(&found), vec!["fast"]);
+        assert!(waited.elapsed() <= RELATED_GRACE_AFTER_PRIMARY);
+        assert!(RELATED_GRACE_AFTER_PRIMARY < RELATED_SEARCH_TIMEOUT / 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn related_searches_run_while_the_primary_does() {
+        let pass = RelatedSearchPass::spawn(Uuid::new_v4(), async {
+            vec![
+                after(Duration::from_millis(300), Some(hits("a"))),
+                after(Duration::from_millis(350), Some(hits("b"))),
+            ]
+        });
+        // A 400 ms primary: both related searches finished meanwhile, so the
+        // answer waits for nothing.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let waited = tokio::time::Instant::now();
+        let found = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
+
+        assert_eq!(names(&found), vec!["a", "b"]);
+        assert_eq!(waited.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sections_keep_the_working_set_order_and_drop_empty_projects() {
+        let pass = RelatedSearchPass::spawn(Uuid::new_v4(), async {
+            vec![
+                after(Duration::from_millis(90), Some(hits("first"))),
+                after(Duration::from_millis(10), None),
+                after(Duration::from_millis(20), Some(hits("third"))),
+            ]
+        });
+
+        let found = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
+
+        assert_eq!(names(&found), vec!["first", "third"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_grace_also_covers_finding_the_related_projects() {
+        // The working-set lookup itself is slow (a cold cache): the answer
+        // still waits only the grace.
+        let pass = RelatedSearchPass::spawn(Uuid::new_v4(), async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            vec![after(Duration::ZERO, Some(hits("late")))]
+        });
+
+        let waited = tokio::time::Instant::now();
+        let found = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
+
+        assert!(found.is_empty());
+        assert!(waited.elapsed() <= RELATED_GRACE_AFTER_PRIMARY);
+    }
+
+    /// How every related search ended goes into the call's stages:
+    /// finished, failed and cut off, with the longest each kind ran.
+    #[tokio::test(start_paused = true)]
+    async fn the_pass_records_how_each_related_search_ended() {
+        let (_, stages) = mcp_client::stage_timings::run_collecting_stages(async {
+            let pass = RelatedSearchPass::spawn(Uuid::new_v4(), async {
+                vec![
+                    after(Duration::from_millis(40), Some(hits("hits"))),
+                    after(Duration::from_millis(60), None),
+                    async {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        RelatedSearchOutcome::Failed
+                    }
+                    .boxed(),
+                    after(Duration::from_secs(60), Some(hits("hanging"))),
+                ]
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let found = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
+            assert_eq!(names(&found), vec!["hits"]);
+        })
+        .await;
+        assert_eq!(stages["related_started"], json!(4));
+        assert_eq!(stages["related_finished"], json!(2));
+        assert_eq!(stages["related_finished_ms_max"], json!(60));
+        assert_eq!(stages["related_failed"], json!(1));
+        assert_eq!(stages["related_failed_ms_max"], json!(30));
+        assert_eq!(stages["related_cut_off"], json!(1));
+        // Cut off at the deadline: 100 ms of primary plus the grace.
+        assert_eq!(
+            stages["related_cut_off_ms_max"],
+            json!(100 + RELATED_GRACE_AFTER_PRIMARY.as_millis() as u64)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_pass_cancels_its_searches() {
+        struct Flag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Flag(dropped.clone());
+        let pass = RelatedSearchPass::spawn(Uuid::new_v4(), async move {
+            vec![async move {
+                let _flag = flag;
+                futures::future::pending::<()>().await;
+                RelatedSearchOutcome::Failed
+            }
+            .boxed()]
+        });
+        tokio::task::yield_now().await;
+
+        // An early return (an error, a refused key) drops the pass unfinished.
+        drop(pass);
+        for _ in 0..10 {
+            if dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_pass_starts_before_the_primary_search_and_is_collected_after_it() {
+        let source = include_str!("search.rs");
+        let start = source
+            .find("let mut related_pass = related_pass_allowed")
+            .expect("the related pass starts in execute_inner");
+        let first_search = source
+            .find("for (idx, candidate_project_id) in candidate_project_ids.iter().enumerate()")
+            .expect("the candidate loop");
+        let collected = source
+            .find(".finish_within(RELATED_GRACE_AFTER_PRIMARY)")
+            .expect("the related pass is collected with the grace");
+        assert!(
+            start < first_search,
+            "related searches start before the primary"
+        );
+        assert!(first_search < collected);
+    }
+}
+
+/// Stage timings for the call's telemetry (`mcp_client::stage_timings`): the
+/// API attempts a search makes are timed one by one, and one a caller's
+/// timeout cuts off is counted as cancelled, the time no API log shows.
+mod stage_timing_tests {
+    use super::*;
+
+    fn keyword_body() -> String {
+        serde_json::to_string(&SearchResponse {
+            results: vec![mcp_types::api::SearchResult {
+                id: "r0".to_string(),
+                score: Some(0.9),
+                ..Default::default()
+            }],
+            total: Some(1),
+            ..SearchResponse::default()
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_search_request_is_timed_as_its_own_stage() {
+        let (base_url, _requests, server) =
+            spawn_search_recording_server(vec![RecordingHttpResponse {
+                expected_path: "/search/keyword",
+                status: 200,
+                body: keyword_body(),
+                delay: std::time::Duration::from_millis(30),
+            }]);
+        let mut config = TestFixtures::test_config();
+        config.api_url = base_url;
+        let client = ContextStreamClient::new(config);
+        // A query of its own, so no earlier answer is reused from a cache.
+        let query = format!("stage timing phrase {}", uuid::Uuid::new_v4().simple());
+        let params = SearchParams {
+            query: query.clone(),
+            ..Default::default()
+        };
+        let (outcome, stages) =
+            mcp_client::stage_timings::run_collecting_stages(run_search_for_mode(
+                &client,
+                SearchMode::Keyword,
+                params,
+                "unique_stage_literal",
+                false,
+            ))
+            .await;
+        outcome.expect("keyword search answers");
+        server.join().unwrap();
+
+        assert_eq!(stages["api_keyword_n"], json!(1));
+        assert!(
+            stages["api_keyword_ms"].as_u64().unwrap() >= 30,
+            "{stages:?}"
+        );
+        assert!(!stages.contains_key("api_keyword_cancelled"));
+    }
+
+    #[tokio::test]
+    async fn a_search_request_cut_off_by_a_timeout_is_counted_as_cancelled() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (base_url, _requests, server) = spawn_search_recording_server_holding(
+            vec![RecordingHttpResponse {
+                expected_path: "/search/keyword",
+                status: 200,
+                body: keyword_body(),
+                delay: std::time::Duration::ZERO,
+            }],
+            vec![Some(held)],
+        );
+        let mut config = TestFixtures::test_config();
+        config.api_url = base_url;
+        let client = ContextStreamClient::new(config);
+        // A query of its own, so no earlier answer is reused from a cache.
+        let query = format!("stage timing phrase {}", uuid::Uuid::new_v4().simple());
+        let params = SearchParams {
+            query: query.clone(),
+            ..Default::default()
+        };
+        let (outcome, stages) = mcp_client::stage_timings::run_collecting_stages(async {
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                run_search_for_mode(
+                    &client,
+                    SearchMode::Keyword,
+                    params,
+                    "unique_stage_literal",
+                    false,
+                ),
+            )
+            .await
+        })
+        .await;
+        assert!(outcome.is_err(), "the timeout cuts the search off");
+        drop(release);
+        let _ = server.join();
+
+        assert_eq!(stages["api_keyword_cancelled"], json!(1));
+        assert!(stages["api_keyword_cancelled_ms"].as_u64().unwrap() >= 100);
+        assert!(!stages.contains_key("api_keyword_n"));
+    }
+
+    #[test]
+    fn a_bypassed_cache_names_its_first_reason() {
+        let stages = |use_cache, caller, ignore, unroutable, drift| {
+            futures::executor::block_on(mcp_client::stage_timings::run_collecting_stages(
+                async move {
+                    record_search_cache_decision(use_cache, caller, ignore, unroutable, drift);
+                },
+            ))
+            .1
+        };
+        assert_eq!(
+            stages(true, true, true, false, false)["cache"],
+            json!("miss")
+        );
+        let bypass = stages(false, false, true, false, false);
+        assert_eq!(bypass["cache"], json!("bypass"));
+        assert_eq!(bypass["cache_bypass"], json!("no_caller_identity"));
+        assert_eq!(
+            stages(false, true, true, false, true)["cache_bypass"],
+            json!("local_drift")
+        );
+    }
+
+    #[test]
+    fn execute_inner_records_every_search_stage() {
+        let source = include_str!("search.rs");
+        let body = &source[source.find("    async fn execute_inner(").unwrap()..];
+        for stage in [
+            "\"scope_ms\"",
+            "\"index_preflight_ms\"",
+            "\"pre_search_ms\"",
+            "\"primary_ms\"",
+            "\"primary_mode\"",
+            "\"enrichment_ms\"",
+            "\"vcs_ms\"",
+            "\"related_wait_ms\"",
+            "\"related_with_hits\"",
+            "\"executed_mode\"",
+            "\"fallback_stages\"",
+            "\"handler_ms\"",
+        ] {
+            assert!(body.contains(stage), "execute_inner records {stage}");
+        }
+    }
+}
+
+/// A related-project search asks the API not to search linked workspaces
+/// beside it: only the related project's own results are shown, so linked
+/// code it found would be discarded. The primary search still asks for it.
+mod related_search_linked_tests {
+    use super::*;
+
+    fn one_hit_body() -> String {
+        serde_json::to_string(&SearchResponse {
+            results: vec![mcp_types::api::SearchResult {
+                id: "r0".to_string(),
+                file_path: Some("src/lib.rs".to_string()),
+                score: Some(0.9),
+                ..Default::default()
+            }],
+            total: Some(1),
+            ..SearchResponse::default()
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_related_search_sends_linked_false_and_keeps_its_results() {
+        let (base_url, requests, server) =
+            spawn_search_recording_server(vec![RecordingHttpResponse {
+                expected_path: "/search/keyword",
+                status: 200,
+                body: one_hit_body(),
+                delay: std::time::Duration::ZERO,
+            }]);
+        let mut config = TestFixtures::test_config();
+        config.api_url = base_url;
+        let client = ContextStreamClient::new(config);
+        let query = format!("related linked phrase {}", uuid::Uuid::new_v4().simple());
+        let base = SearchParams {
+            query: query.clone(),
+            workspace_id: Some(uuid::Uuid::new_v4()),
+            ..Default::default()
+        };
+        let project = crate::domains::working_set::RelatedProject {
+            id: uuid::Uuid::new_v4(),
+            name: "neighbour".to_string(),
+        };
+
+        let outcome =
+            search_one_related_project(client, SearchMode::Keyword, base, query, project).await;
+
+        let (_, body) = requests
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("the related search request");
+        server.join().unwrap();
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["linked"], json!(false));
+        assert_eq!(body["limit"], json!(RELATED_RESULTS_PER_PROJECT));
+        let section = match outcome {
+            RelatedSearchOutcome::Answered(Some(section)) => section,
+            _ => panic!("the related search answered with its hit"),
+        };
+        assert_eq!(section.hits.len(), 1);
+        assert_eq!(section.hits[0].file_path.as_deref(), Some("src/lib.rs"));
+    }
+
+    #[test]
+    fn a_search_that_does_not_say_leaves_linked_to_the_api() {
+        let source = include_str!("search.rs");
+        let body = &source[source.find("    async fn execute_inner(").unwrap()..];
+        // The primary search's parameters leave `linked` unset.
+        assert!(body.contains("            linked: None,\n        };"));
+    }
+}

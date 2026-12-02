@@ -3867,16 +3867,18 @@ mod tests {
             // Wave 5 additive action: `hotspots` (risk-weighted code & knowledge hotspots).
             // Wave 9 additive write action: `resolve_contradiction` (`relation_id`, `resolution`, `reason`, `trigger_drift_scan`).
             // Wave 10 additive write action: `resolve_drift` (`finding_id`, `status` or `resolution`).
+            // Additive optional `is_personal` (entity_upsert's visibility).
             "graph",
-            "5fee513f7c5686aeae4c894f0a9510e83e1df71131fa22f4a445e54ff682cdf9",
+            "6395212cb08564702f1aafc15d7a6b3a1a958a1b6668668366d1c1d3bf692ef7",
         ),
         (
             // Read-only twin of `graph` (readOnlyHint: true) exposing pure-read
             // code, knowledge, lineage, meeting_brief, universal_impact, entity_search,
             // cross_project, health_digest, pr_brief & hotspots actions without approval
             // prompts and refusing `code_drift` refresh=true, `resolve_contradiction`, and `resolve_drift`.
+            // Carries the tool's additive optional `is_personal` (read by no read action).
             "graph_read",
-            "83e5b4babd8e9520727cb590efc6c64ec7d9a6b4ea16d32300041ee8e159acfb",
+            "3bf8e71b9868d6534460b1162bb66db68900897466fcdebb513750a73e173543",
         ),
         (
             // Advanced when the `feeds` bundle joined the `bundle` enum, and

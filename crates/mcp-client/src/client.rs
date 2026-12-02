@@ -5323,7 +5323,9 @@ impl ContextStreamClient {
                 return Err(unbuildable_request_error(&config.api_url, req));
             };
             let attempt_started = std::time::Instant::now();
+            let attempt_stage = crate::stage_timings::api_stage(&api_path);
             let sent = attempt_request.send().await;
+            attempt_stage.answered();
             record_api_attempt(attempt_started.elapsed());
             let response = match sent {
                 Ok(resp) => {
@@ -15661,6 +15663,30 @@ impl ContextStreamClient {
         user_message: Option<&str>,
         folder_path: Option<&str>,
     ) -> Result<serde_json::Value> {
+        self.context_fast_saving_exchange(
+            workspace_id,
+            project_id,
+            session_id,
+            user_message,
+            folder_path,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::context_fast_for_checkout`], also asking the hook to save the
+    /// exchange (`user_message`, and `exchange.assistant_message`) to the
+    /// session's transcript after its answer. The answer's `exchange_saved`
+    /// says whether it took it.
+    pub async fn context_fast_saving_exchange(
+        &self,
+        workspace_id: Option<Uuid>,
+        project_id: Option<Uuid>,
+        session_id: Option<&str>,
+        user_message: Option<&str>,
+        folder_path: Option<&str>,
+        exchange: Option<&FastContextExchange>,
+    ) -> Result<serde_json::Value> {
         let config = self.config.read().await;
         let (ws_id, proj_id) = scope_ids_with_defaults(workspace_id, project_id, &config);
         drop(config);
@@ -15681,6 +15707,15 @@ impl ContextStreamClient {
         if let Some(scope) = folder_path.and_then(Self::checkout_routing_scope) {
             body["installation_id"] = serde_json::json!(scope.installation_id);
             body["checkout_locator"] = serde_json::json!(scope.checkout_locator);
+        }
+        if let Some(exchange) = exchange {
+            body["save_exchange"] = serde_json::json!(true);
+            if let Some(message) = exchange.assistant_message.as_deref() {
+                body["assistant_message"] = serde_json::json!(message);
+            }
+            if let Some(name) = exchange.client_name.as_deref() {
+                body["client_name"] = serde_json::json!(name);
+            }
         }
 
         self.post_with_options(
@@ -21719,6 +21754,11 @@ pub struct SearchParams {
     /// request carries no project_id (audit 2026-07-17).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// `Some(false)` asks the API not to search the workspaces linked to this
+    /// one beside this search (its `linked_results`). Left out, the API
+    /// decides (page one of a ranked search includes them).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linked: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -22444,8 +22484,19 @@ impl SearchParams {
         {
             obj.insert("session_id".into(), serde_json::Value::String(v));
         }
+        if let Some(v) = self.linked {
+            obj.insert("linked".into(), serde_json::Value::Bool(v));
+        }
         strip_nulls(body)
     }
+}
+
+/// The exchange a fast `context()` call asks the context hook to save.
+#[derive(Debug, Clone, Default)]
+pub struct FastContextExchange {
+    /// The assistant's previous reply, saved before the user's message.
+    pub assistant_message: Option<String>,
+    pub client_name: Option<String>,
 }
 
 /// Context parameters.
@@ -29016,6 +29067,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fast_context_asks_the_hook_to_save_the_exchange_only_when_saving() {
+        let (client, server) = client_with_http_sequence(vec![
+            (
+                "200 OK",
+                serde_json::json!({"context": "ready"}).to_string(),
+            ),
+            (
+                "200 OK",
+                serde_json::json!({"context": "ready", "exchange_saved": true}).to_string(),
+            ),
+        ])
+        .await;
+        client
+            .context_fast_for_checkout(None, None, Some("session-1"), Some("continue"), None)
+            .await
+            .expect("fast context");
+        let exchange = FastContextExchange {
+            assistant_message: Some("done".to_string()),
+            client_name: Some("claude-code".to_string()),
+        };
+        client
+            .context_fast_saving_exchange(
+                None,
+                None,
+                Some("session-1"),
+                Some("continue"),
+                None,
+                Some(&exchange),
+            )
+            .await
+            .expect("fast context saving");
+        let requests = server.await.expect("fast context server");
+        let body = |n: usize| -> serde_json::Value {
+            let raw = &requests[n];
+            let start = raw.find("\r\n\r\n").map(|at| at + 4).unwrap_or(0);
+            serde_json::from_str(&raw[start..]).expect("a JSON body")
+        };
+        assert!(body(0).get("save_exchange").is_none());
+        assert_eq!(body(1)["save_exchange"], true);
+        assert_eq!(body(1)["assistant_message"], "done");
+        assert_eq!(body(1)["client_name"], "claude-code");
+        assert_eq!(body(1)["user_message"], "continue");
+    }
+
+    #[tokio::test]
     async fn fast_context_request_routes_by_locator_without_sending_local_path() {
         let installation_id = Uuid::new_v4();
         let workspace_id = Uuid::new_v4();
@@ -33687,6 +33783,28 @@ mod tests {
 
         assert!(body.get("file_types").is_none());
         assert_eq!(body.get("filters"), Some(&serde_json::json!({})));
+    }
+
+    #[test]
+    fn search_params_send_linked_only_when_set() {
+        let config = Config::default();
+        let unset = SearchParams {
+            query: "auth flow".to_string(),
+            ..SearchParams::default()
+        };
+        assert!(unset
+            .with_defaults(&config, "hybrid")
+            .get("linked")
+            .is_none());
+        let unlinked = SearchParams {
+            query: "auth flow".to_string(),
+            linked: Some(false),
+            ..SearchParams::default()
+        };
+        assert_eq!(
+            unlinked.with_defaults(&config, "hybrid").get("linked"),
+            Some(&serde_json::json!(false))
+        );
     }
 
     #[test]

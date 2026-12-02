@@ -105,5 +105,16 @@ class LinuxBuild(unittest.TestCase):
         self.assertNotIn("2.39", "\n".join(rows))
 
 
+class DarwinBuild(unittest.TestCase):
+    def test_the_darwin_link_writes_no_debug_map(self):
+        # rustc links the C objects of ring and jemalloc from a temporary directory named anew each build; ld64.lld puts
+        # their paths in the debug map and hashes the file into LC_UUID, which rustc's strip keeps. Without -S two builds
+        # of one commit differ in the UUID and the code signature, and a release held to its dry run's binaries fails.
+        wrappers = [line for line in commands(BUILD.read_text()).splitlines() if "exec clang --target=" in line]
+        self.assertEqual(len(wrappers), 1, wrappers)
+        self.assertIn("-fuse-ld=lld -Wl,-S ", wrappers[0])
+        self.assertIn('"CARGO_TARGET_${upper}_LINKER=$tools/darwin-cc"', BUILD.read_text())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,7 @@
 //! Search domain tools: semantic, hybrid, keyword, pattern, exhaustive, refactor, team.
 
 use async_trait::async_trait;
+use mcp_client::stage_timings::{record_stage, record_stage_ms};
 use mcp_client::{
     client::{HotPathHintEntry, HotPathsHint},
     CheckoutRoutingScope, ContextStreamClient, GraphDependenciesParams, GraphTarget, IngestFailure,
@@ -694,6 +695,57 @@ fn should_use_search_cache(session_folder_path: Option<&str>, folder_has_drift: 
     match session_folder_path {
         None => true,
         Some(_) => !folder_has_drift,
+    }
+}
+
+/// Record whether this call could use the result cache, and if not the first
+/// reason it could not, for the call's telemetry stages. A hit overwrites
+/// `cache` later.
+fn record_search_cache_decision(
+    use_search_cache: bool,
+    has_caller_identity: bool,
+    has_ignore_fingerprint: bool,
+    checkout_scope_unroutable: bool,
+    folder_has_drift: bool,
+) {
+    if use_search_cache {
+        record_stage("cache", Value::from("miss"));
+        return;
+    }
+    record_stage("cache", Value::from("bypass"));
+    let reason = if !has_caller_identity {
+        "no_caller_identity"
+    } else if !has_ignore_fingerprint {
+        "ignore_file_unreadable"
+    } else if checkout_scope_unroutable {
+        "checkout_unroutable"
+    } else if folder_has_drift {
+        "local_drift"
+    } else {
+        "other"
+    };
+    record_stage("cache_bypass", Value::from(reason));
+}
+
+/// Records how long it lived as a stage when dropped, so a stage cut short by
+/// an early return or a cancel is still timed.
+struct StageTimer {
+    name: &'static str,
+    started: Instant,
+}
+
+impl StageTimer {
+    fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Drop for StageTimer {
+    fn drop(&mut self) {
+        record_stage_ms(self.name, self.started.elapsed());
     }
 }
 
@@ -9128,10 +9180,16 @@ fn local_keyword_enrich_fallback(
 }
 
 /// Most related projects searched per call, results kept per project, and
-/// the bound on each related search (the primary result never waits longer).
+/// the bound on each related search.
 const MAX_RELATED_SEARCH_PROJECTS: usize = 3;
 const RELATED_RESULTS_PER_PROJECT: usize = 5;
 const RELATED_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2_500);
+/// How long a search answer waits, once its primary result is ready, for
+/// related-project searches still running. They start beside the primary
+/// search, so most have finished by then. Before, the pass started after the
+/// primary result and the answer waited up to RELATED_SEARCH_TIMEOUT for the
+/// slowest related project, so one slow related project held the whole answer.
+const RELATED_GRACE_AFTER_PRIMARY: std::time::Duration = std::time::Duration::from_millis(250);
 
 struct RelatedProjectHits {
     project: crate::domains::working_set::RelatedProject,
@@ -9139,63 +9197,268 @@ struct RelatedProjectHits {
     hits: Vec<mcp_types::api::SearchResult>,
 }
 
-/// One labelled search per related project of the session's working set, in
-/// parallel. Failures, timeouts, invalid scopes and empty results are dropped.
-async fn search_related_projects(
-    client: &ContextStreamClient,
+/// One labelled search of one related project. Failures, timeouts, invalid
+/// scopes and empty results are `None`.
+async fn search_one_related_project(
+    client: ContextStreamClient,
     requested_mode: SearchMode,
-    base_params: &SearchParams,
-    query: &str,
-    related: &[crate::domains::working_set::RelatedProject],
-) -> Vec<RelatedProjectHits> {
-    let searches = related
-        .iter()
-        .take(MAX_RELATED_SEARCH_PROJECTS)
-        .map(|project| {
-            let mut params = base_params.clone();
-            params.project_id = Some(project.id);
-            params.limit = Some(RELATED_RESULTS_PER_PROJECT as i64);
-            params.offset = None;
-            params.cursor = None;
-            // The checkout overlay and editor hints belong to the primary
-            // project's checkout.
-            params.installation_id = None;
-            params.checkout_locator = None;
-            params.hot_paths_hint = None;
-            async move {
-                let outcome = tokio::time::timeout(
-                    RELATED_SEARCH_TIMEOUT,
-                    run_search_for_mode(client, requested_mode, params, query, false),
-                )
-                .await;
-                match outcome {
-                    Ok(Ok((response, _, _)))
-                        if response.scope_is_valid() && !response.results.is_empty() =>
-                    {
-                        let total = response
-                            .total
-                            .map(|total| total as usize)
-                            .unwrap_or(response.results.len())
-                            .max(response.results.len());
-                        Some(RelatedProjectHits {
-                            project: project.clone(),
-                            total,
-                            hits: response
-                                .results
-                                .into_iter()
-                                .take(RELATED_RESULTS_PER_PROJECT)
-                                .collect(),
-                        })
+    base_params: SearchParams,
+    query: String,
+    project: crate::domains::working_set::RelatedProject,
+) -> RelatedSearchOutcome {
+    let mut params = base_params;
+    params.project_id = Some(project.id);
+    params.limit = Some(RELATED_RESULTS_PER_PROJECT as i64);
+    params.offset = None;
+    params.cursor = None;
+    // The checkout overlay and editor hints belong to the primary
+    // project's checkout.
+    params.installation_id = None;
+    params.checkout_locator = None;
+    params.hot_paths_hint = None;
+    // Only the related project's own results are shown; the code of linked
+    // workspaces it would also search is discarded, so it is not searched.
+    params.linked = Some(false);
+    let outcome = tokio::time::timeout(
+        RELATED_SEARCH_TIMEOUT,
+        run_search_for_mode(&client, requested_mode, params, &query, false),
+    )
+    .await;
+    match outcome {
+        Ok(Ok((response, _, _))) if response.scope_is_valid() => {
+            if response.results.is_empty() {
+                return RelatedSearchOutcome::Answered(None);
+            }
+            let total = response
+                .total
+                .map(|total| total as usize)
+                .unwrap_or(response.results.len())
+                .max(response.results.len());
+            RelatedSearchOutcome::Answered(Some(RelatedProjectHits {
+                project,
+                total,
+                hits: response
+                    .results
+                    .into_iter()
+                    .take(RELATED_RESULTS_PER_PROJECT)
+                    .collect(),
+            }))
+        }
+        Ok(_) => RelatedSearchOutcome::Failed,
+        Err(_) => RelatedSearchOutcome::TimedOut,
+    }
+}
+
+/// How one related-project search ended.
+enum RelatedSearchOutcome {
+    /// It answered: with hits to show, or with none.
+    Answered(Option<RelatedProjectHits>),
+    /// It failed, or its scope was refused.
+    Failed,
+    /// It ran past RELATED_SEARCH_TIMEOUT.
+    TimedOut,
+}
+
+/// What the background task of a related pass reports.
+enum RelatedReport {
+    /// How many searches it started.
+    Started(usize),
+    /// One search ended: its place in the working set, how, and after how
+    /// long.
+    Ended {
+        order: usize,
+        outcome: RelatedSearchOutcome,
+        elapsed: Duration,
+    },
+}
+
+/// How a related pass's searches ended, for the call's stages.
+#[derive(Default)]
+struct RelatedTally {
+    started: Option<usize>,
+    finished: RelatedOutcomeCount,
+    failed: RelatedOutcomeCount,
+    cut_off: RelatedOutcomeCount,
+}
+
+#[derive(Default)]
+struct RelatedOutcomeCount {
+    count: usize,
+    ms_max: u64,
+}
+
+impl RelatedOutcomeCount {
+    fn add(&mut self, elapsed: Duration) {
+        self.count += 1;
+        self.ms_max = self
+            .ms_max
+            .max(elapsed.as_millis().min(u128::from(u64::MAX)) as u64);
+    }
+}
+
+impl RelatedTally {
+    fn record(&self) {
+        record_stage(
+            "related_started",
+            Value::from(self.started.unwrap_or(0) as u64),
+        );
+        for (name, outcome) in [
+            ("related_finished", &self.finished),
+            ("related_failed", &self.failed),
+            ("related_cut_off", &self.cut_off),
+        ] {
+            record_stage(name, Value::from(outcome.count as u64));
+            if outcome.count > 0 {
+                record_stage(&format!("{name}_ms_max"), Value::from(outcome.ms_max));
+            }
+        }
+    }
+}
+
+/// Aborts its task when dropped, so a search call that returns early (an
+/// error, a refused key) does not leave related searches running.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The related-project searches of one search call, running in the
+/// background beside the primary search. `finish_within` takes what has
+/// finished by a deadline; whatever is still running then is cancelled.
+struct RelatedSearchPass {
+    primary: Uuid,
+    started: tokio::time::Instant,
+    reports: tokio::sync::mpsc::UnboundedReceiver<RelatedReport>,
+    _task: AbortOnDrop,
+}
+
+impl RelatedSearchPass {
+    /// One search per related project of `primary`'s working set (at most
+    /// MAX_RELATED_SEARCH_PROJECTS), all in parallel, started now.
+    fn start(
+        client: &ContextStreamClient,
+        requested_mode: SearchMode,
+        base_params: &SearchParams,
+        query: &str,
+        primary: Uuid,
+    ) -> Self {
+        let client = client.clone();
+        let base_params = base_params.clone();
+        let query = query.to_string();
+        Self::spawn(primary, async move {
+            let related = crate::domains::working_set::related_projects_for(&client, primary).await;
+            related
+                .into_iter()
+                .take(MAX_RELATED_SEARCH_PROJECTS)
+                .map(|project| {
+                    futures::FutureExt::boxed(search_one_related_project(
+                        client.clone(),
+                        requested_mode,
+                        base_params.clone(),
+                        query.clone(),
+                        project,
+                    ))
+                })
+                .collect()
+        })
+    }
+
+    /// Run the searches `searches` resolves to in a task of their own,
+    /// reporting each finished one with its place in the working set.
+    fn spawn<S>(primary: Uuid, searches: S) -> Self
+    where
+        S: std::future::Future<
+                Output = Vec<futures::future::BoxFuture<'static, RelatedSearchOutcome>>,
+            > + Send
+            + 'static,
+    {
+        let (sender, reports) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let searches = searches.await;
+            if sender.send(RelatedReport::Started(searches.len())).is_err() {
+                return;
+            }
+            let mut pending: futures::stream::FuturesUnordered<_> = searches
+                .into_iter()
+                .enumerate()
+                .map(|(order, search)| async move {
+                    let began = tokio::time::Instant::now();
+                    let outcome = search.await;
+                    RelatedReport::Ended {
+                        order,
+                        outcome,
+                        elapsed: began.elapsed(),
                     }
-                    _ => None,
+                })
+                .collect();
+            while let Some(report) = futures::StreamExt::next(&mut pending).await {
+                if sender.send(report).is_err() {
+                    return;
                 }
             }
         });
-    futures::future::join_all(searches)
-        .await
-        .into_iter()
-        .flatten()
-        .collect()
+        Self {
+            primary,
+            started: tokio::time::Instant::now(),
+            reports,
+            _task: AbortOnDrop(task),
+        }
+    }
+
+    /// The related projects with hits that finished by now plus `grace`, in
+    /// working-set order. The rest are cancelled. How every search ended is
+    /// recorded as stages of the call: `related_started`, and for
+    /// `related_finished` (answered), `related_failed` and `related_cut_off`
+    /// (still running at the deadline, or past RELATED_SEARCH_TIMEOUT) a count
+    /// and the longest any of them ran (`<kind>_ms_max`).
+    async fn finish_within(mut self, grace: Duration) -> Vec<RelatedProjectHits> {
+        let deadline = tokio::time::Instant::now() + grace;
+        let mut tally = RelatedTally::default();
+        let mut found = Vec::new();
+        // Take what already finished without waiting, then wait for the rest
+        // until the deadline or until every search has reported.
+        loop {
+            let report = match self.reports.try_recv() {
+                Ok(report) => report,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    match tokio::time::timeout_at(deadline, self.reports.recv()).await {
+                        Ok(Some(report)) => report,
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+            };
+            match report {
+                RelatedReport::Started(count) => tally.started = Some(count),
+                RelatedReport::Ended {
+                    order,
+                    outcome,
+                    elapsed,
+                } => match outcome {
+                    RelatedSearchOutcome::Answered(hits) => {
+                        tally.finished.add(elapsed);
+                        if let Some(hits) = hits {
+                            found.push((order, hits));
+                        }
+                    }
+                    RelatedSearchOutcome::Failed => tally.failed.add(elapsed),
+                    RelatedSearchOutcome::TimedOut => tally.cut_off.add(elapsed),
+                },
+            }
+        }
+        // Searches started but not ended by the deadline are cut off here,
+        // having run as long as the pass has.
+        let ended = tally.finished.count + tally.failed.count + tally.cut_off.count;
+        for _ in ended..tally.started.unwrap_or(ended) {
+            tally.cut_off.add(self.started.elapsed());
+        }
+        tally.record();
+        found.sort_by_key(|(order, _)| *order);
+        found.into_iter().map(|(_, hits)| hits).collect()
+    }
 }
 
 fn related_hit_snippet(hit: &mcp_types::api::SearchResult) -> String {
@@ -11167,6 +11430,7 @@ impl SearchTool {
                     include_memory: Some(false),
                     hot_paths_hint: None,
                     session_id: mcp_client::get_task_mcp_session_id(),
+                    linked: None,
                 };
                 // One absolute MCP budget owns both attempts. Guided consumes
                 // at most its primary share; hybrid receives only the wall
@@ -11974,6 +12238,8 @@ impl SearchTool {
 
         let project_id =
             explicit_project_id.or_else(|| shared_scope.project_id.or(session_project_id));
+        record_stage_ms("scope_ms", handler_started.elapsed());
+        let preflight_started = Instant::now();
         let active_index_repair = maybe_repair_active_index_before_search(
             &self.client,
             workspace_id,
@@ -11985,6 +12251,10 @@ impl SearchTool {
             &repair_file_hints,
         )
         .await;
+        record_stage_ms("index_preflight_ms", preflight_started.elapsed());
+        if active_index_repair.attempted {
+            record_stage("index_repair", Value::Bool(active_index_repair.succeeded));
+        }
         if active_index_repair.complete {
             folder_index_indexed_at = match session_folder_path.as_deref() {
                 Some(p) if Path::new(p).is_dir() => {
@@ -12115,9 +12385,17 @@ impl SearchTool {
                 )
             })
             .unwrap_or_default();
+        record_search_cache_decision(
+            use_search_cache,
+            caller_cache_identity.is_some(),
+            project_ignore_fingerprint.is_some(),
+            checkout_scope_unroutable,
+            folder_has_drift,
+        );
         if use_search_cache {
             if let Some((cached_text, cached_structured)) = search_cache().get(&cache_key) {
                 tracing::debug!("search cache hit: key={}", cache_key);
+                record_stage("cache", Value::from("hit"));
                 // A rendered-result cache hit is read-only with respect to
                 // session grounding state. The key is already partitioned by
                 // the current input handle; replaying the cached response's
@@ -12337,11 +12615,34 @@ impl SearchTool {
             offset: resolved_offset,
             include_memory,
             hot_paths_hint: hot_paths_hint.clone(),
+            linked: None,
         };
         let allow_broad_fallbacks = input.cursor.is_none()
             && mode_auto_selected
             && !is_identifier_query(&input.query)
             && !looks_like_symbol_anchor_query(&input.query);
+        // Cross-project working set: the related projects of the project this
+        // search will most likely resolve to are searched beside the primary
+        // search, not after it, so the answer waits for them at most
+        // RELATED_GRACE_AFTER_PRIMARY once its own result is ready.
+        let related_pass_allowed = input.cursor.is_none()
+            && input.offset.unwrap_or(0) == 0
+            && !matches!(
+                requested_mode,
+                SearchMode::Team | SearchMode::Refactor | SearchMode::Crawl
+            );
+        let mut related_pass = related_pass_allowed
+            .then(|| candidate_project_ids.iter().flatten().next().copied())
+            .flatten()
+            .map(|primary| {
+                RelatedSearchPass::start(
+                    &self.client,
+                    requested_mode,
+                    &base_params,
+                    &input.query,
+                    primary,
+                )
+            });
         let mut fallback_stages: Vec<String> = Vec::new();
         push_fallback_stage(
             &mut fallback_stages,
@@ -12383,6 +12684,8 @@ impl SearchTool {
             SearchMode,
             Option<String>,
         );
+        record_stage_ms("pre_search_ms", handler_started.elapsed());
+        let primary_started = Instant::now();
         let mut selected: Option<SelectedSearchAttempt> = None;
         let mut explicit_scope_had_no_results = false;
         let mut last_candidate_error: Option<(Option<Uuid>, String)> = None;
@@ -12526,6 +12829,14 @@ impl SearchTool {
             }
         }
 
+        record_stage_ms("primary_ms", primary_started.elapsed());
+        if let Some((index, _, response, mode, _)) = selected.as_ref() {
+            record_stage("primary_candidate", Value::from(*index as u64));
+            record_stage("primary_mode", Value::from(mode.as_str()));
+            if let Some(api_ms) = response.query_time_ms {
+                record_stage("primary_api_query_ms", Value::from(api_ms));
+            }
+        }
         let (
             resolved_candidate_index,
             resolved_project_id,
@@ -13531,8 +13842,10 @@ impl SearchTool {
                 &input.query,
             )
         };
+        let enrichment_started = Instant::now();
         let (graph_context, project_map_route) =
             tokio::join!(graph_enrichment, project_map_enrichment);
+        record_stage_ms("enrichment_ms", enrichment_started.elapsed());
         let readable_session_folder = session_folder_path
             .as_deref()
             .filter(|folder| std::path::Path::new(folder).is_dir());
@@ -14425,6 +14738,7 @@ impl SearchTool {
         // Cross-search VCS when query has repo/PR/issue signals and workspace is known
         if resolved_include_vcs {
             if let Some(ws_id) = workspace_id {
+                let _vcs_stage = StageTimer::new("vcs_ms");
                 let vcs_base = format!("/integrations/workspaces/{}/vcs", ws_id);
                 let vcs_search_url = format!(
                     "{}/search?q={}&per_page=10",
@@ -14477,30 +14791,28 @@ impl SearchTool {
         }
 
         // Cross-project working set: the primary project's related projects
-        // get a labelled pass of their own after the primary result, so a
+        // get a labelled section of their own after the primary result, so a
         // session in one project also finds the code it calls in another.
-        if let Some(primary_id) = resolved_project_id.filter(|_| {
-            input.cursor.is_none()
-                && input.offset.unwrap_or(0) == 0
-                && !matches!(
-                    requested_mode,
-                    SearchMode::Team | SearchMode::Refactor | SearchMode::Crawl
-                )
-        }) {
-            let related =
-                crate::domains::working_set::related_projects_for(&self.client, primary_id).await;
-            if !related.is_empty() {
-                let sections = search_related_projects(
+        // Their searches started beside the primary one; a search that
+        // resolved to another project than expected starts them now. Either
+        // way the answer waits at most RELATED_GRACE_AFTER_PRIMARY for them.
+        if let Some(primary_id) = resolved_project_id.filter(|_| related_pass_allowed) {
+            let _related_stage = StageTimer::new("related_wait_ms");
+            let pass = match related_pass.take() {
+                Some(pass) if pass.primary == primary_id => pass,
+                _ => RelatedSearchPass::start(
                     &self.client,
                     requested_mode,
                     &base_params,
                     &input.query,
-                    &related,
-                )
-                .await;
-                append_related_project_results(&mut text, &mut structured, &sections);
-            }
+                    primary_id,
+                ),
+            };
+            let sections = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
+            record_stage("related_with_hits", Value::from(sections.len() as u64));
+            append_related_project_results(&mut text, &mut structured, &sections);
         }
+        drop(related_pass);
 
         // Shared knowledge: the code the API found in the workspaces linked to this one,
         // after this workspace's own results.
@@ -14570,7 +14882,18 @@ impl SearchTool {
             .increment(1);
         }
 
+        record_stage("executed_mode", Value::from(executed_mode.as_str()));
+        record_stage(
+            "fallback_stages",
+            Value::from(
+                fallback_stages
+                    .iter()
+                    .map(|stage| Value::from(stage.as_str()))
+                    .collect::<Vec<_>>(),
+            ),
+        );
         let (text, structured) = budget_search_tool_payload(text, structured);
+        record_stage_ms("handler_ms", handler_started.elapsed());
 
         // Store in warm cache so the next identical non-local call can
         // short-circuit via the [SEARCH_CACHED] path. Cached value is the

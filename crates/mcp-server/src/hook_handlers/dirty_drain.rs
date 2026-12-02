@@ -8,7 +8,8 @@
 //! P6.
 //!
 //! This module gives the ledger a consumer that runs on the session lifecycle
-//! hooks (`SessionStart` / `UserPromptSubmit`), on the PostToolUse tail, and —
+//! hooks (`SessionStart` / `UserPromptSubmit`, and `Stop` / `SessionEnd` through
+//! [`flush_best_effort`]), on the PostToolUse tail, and —
 //! via [`drain_now_sync`] — synchronously right before each ContextStream
 //! search/context call. Every durable edit receipt is authoritative until its
 //! exact opaque version is proven committed; folder-wide `indexed_at` is never
@@ -101,6 +102,30 @@ const PENDING_RESERVATION_RETENTION_MINUTES: i64 = 5;
 /// A queued job that failed for credits longer ago than this does not start a
 /// credit hold when its receipt is read: credits may have been added since.
 const CREDIT_FAILURE_RECENT_MINUTES: i64 = 30;
+
+/// Paths of one checkout whose state on disk the live index remembers
+/// (`workspaces[root].observed`), so a later change made outside the agent is
+/// noticed (ticket 72415ca7). Past this many, the oldest are forgotten and the
+/// checkout is marked for a full scan, as an evicted dirty path is.
+const MAX_OBSERVED_PATHS_PER_WORKSPACE: usize = 2048;
+
+/// Changed paths one look at `git status` queues (ticket 0176c376). The rest
+/// are queued by the next look: they are still changed and not yet observed.
+const MAX_SHELL_CHANGES_PER_CALL: usize = 128;
+
+/// How long `git status` may run before the look gives up and records nothing.
+const SHELL_STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// The most `git status` output read. Past it the entries read are used and
+/// the look says the list was cut.
+const MAX_SHELL_STATUS_BYTES: usize = 1024 * 1024;
+
+/// After `git status` ran past its limit in a checkout, it is not run there
+/// again for this long: every shell command would otherwise wait for it.
+const SHELL_STATUS_PAUSE_MINUTES: i64 = 5;
+
+/// The fingerprint of a path that is not on disk.
+const OBSERVED_GONE: &str = "gone";
 
 fn dirty_file_version(value: &Value) -> Option<&str> {
     value
@@ -643,14 +668,26 @@ fn record_hook_dirty_paths_at_path(
     checkouts: &BTreeMap<String, Vec<String>>,
     bound_roots: &HashSet<String>,
 ) -> BTreeMap<String, String> {
+    // What each edited file of a linked checkout looks like now, read before
+    // the ledger is locked: a later change to it, made outside the agent, is
+    // then noticed by the re-check (ticket 72415ca7).
+    let observations: BTreeMap<&String, BTreeMap<String, String>> = checkouts
+        .iter()
+        .filter(|(root, _)| bound_roots.contains(*root))
+        .map(|(root, paths)| (root, observable_fingerprints(root, paths)))
+        .collect();
     let recorded = match lock_dirty_ledger(path, Duration::from_millis(300)) {
         Ok(lock) => access_dirty_ledger(path, lock, |ledger| {
             let mut recorded = BTreeMap::new();
             let mut changed = false;
+            let now = Utc::now();
             for (root, paths) in checkouts {
                 let (versions, updated) = record_dirty_edit(ledger, root, paths);
                 recorded.extend(versions);
                 changed |= updated;
+                if let Some(fingerprints) = observations.get(root) {
+                    observe_in_ledger(ledger, root, fingerprints, now);
+                }
             }
             (recorded, changed)
         }),
@@ -680,6 +717,564 @@ fn record_dirty_edit(
     prune_all_empty_roots(ledger);
     // An evicted edit may still change the root's covering scan obligation.
     (versions, !root.trim().is_empty() && !paths.is_empty())
+}
+
+/// The state of a path on disk, from its metadata alone (no content is read):
+/// modification and change times, size and inode, or [`OBSERVED_GONE`]. Also
+/// returns the modification time, used to queue the newest changes first.
+///
+/// `git restore` and `git checkout` write a new file, so its times change even
+/// when the size does not.
+fn disk_fingerprint(path: &Path) -> (String, Option<u128>) {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return (OBSERVED_GONE.to_string(), None)
+        }
+        // Unreadable now: anything readable later differs from this.
+        Err(_) => return ("unreadable".to_string(), None),
+    };
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_nanos());
+    #[cfg(unix)]
+    let fingerprint = {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{}:{}.{}:{}:{}",
+            modified.unwrap_or(0),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+            metadata.len(),
+            metadata.ino()
+        )
+    };
+    #[cfg(not(unix))]
+    let fingerprint = format!("{}:{}", modified.unwrap_or(0), metadata.len());
+    (fingerprint, modified)
+}
+
+/// Whether the live index remembers `path` for `root`: inside the checkout and
+/// a kind of file it indexes. Anything else is never recorded or re-checked.
+fn observable(root: &str, path: &str) -> bool {
+    !root.trim().is_empty()
+        && Path::new(path).starts_with(root)
+        && super::post_tool_use::should_index(path)
+}
+
+/// Whether `path` belongs to the checkout `root` itself and not to another
+/// checkout linked below it. The nearest `.contextstream/config.json` above a
+/// file decides its project (`find_project_config`): `git status` in `root`
+/// also lists the files of a folder linked to another project, and queued
+/// under `root` they would be sent to the wrong project's index. `seen` keeps
+/// the answer per directory for one look.
+fn nearest_checkout_is(
+    root: &Path,
+    path: &Path,
+    seen: &mut std::collections::HashMap<PathBuf, bool>,
+) -> bool {
+    let mut walked = Vec::new();
+    let mut belongs = true;
+    let mut dir = path.parent();
+    while let Some(current) = dir {
+        if current == root || !current.starts_with(root) {
+            break;
+        }
+        if let Some(known) = seen.get(current) {
+            belongs = *known;
+            break;
+        }
+        walked.push(current.to_path_buf());
+        if current.join(".contextstream").join("config.json").exists() {
+            belongs = false;
+            break;
+        }
+        dir = current.parent();
+    }
+    for directory in walked {
+        seen.insert(directory, belongs);
+    }
+    belongs
+}
+
+/// Fingerprints of the observable `paths` of `root`, read from disk. Called
+/// before the ledger is locked.
+fn observable_fingerprints(root: &str, paths: &[String]) -> BTreeMap<String, String> {
+    paths
+        .iter()
+        .filter_map(|path| {
+            if observable(root, path) {
+                return Some(path.clone());
+            }
+            // An editor may name the file through a symlinked directory (the
+            // root is canonical): its canonical path is the one remembered.
+            let path = Path::new(path);
+            let canonical = std::fs::canonicalize(path.parent()?)
+                .ok()?
+                .join(path.file_name()?)
+                .to_string_lossy()
+                .into_owned();
+            observable(root, &canonical).then_some(canonical)
+        })
+        .map(|path| {
+            let fingerprint = disk_fingerprint(Path::new(&path)).0;
+            (path, fingerprint)
+        })
+        .collect()
+}
+
+/// The fingerprints the live index remembers for `root`, by path.
+fn observed_for_root(ledger: &Value, root: &str) -> BTreeMap<String, String> {
+    ledger
+        .get("workspaces")
+        .and_then(|workspaces| workspaces.get(root))
+        .and_then(|entry| entry.get("observed"))
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|observed| observed.iter())
+        .filter_map(|(path, seen)| {
+            seen.get("fp")
+                .and_then(Value::as_str)
+                .map(|fingerprint| (path.clone(), fingerprint.to_string()))
+        })
+        .collect()
+}
+
+/// Remember `fingerprints` for the paths of `root` (an existing entry). Past
+/// [`MAX_OBSERVED_PATHS_PER_WORKSPACE`] the oldest are forgotten: a change to
+/// a forgotten path would no longer be noticed, so, as for an evicted dirty
+/// path, the checkout is marked for a full scan. Returns how many were
+/// forgotten.
+fn observe_in_ledger(
+    ledger: &mut Value,
+    root: &str,
+    fingerprints: &BTreeMap<String, String>,
+    now: DateTime<Utc>,
+) -> usize {
+    let Some(entry) = ledger
+        .get_mut("workspaces")
+        .and_then(Value::as_object_mut)
+        .and_then(|workspaces| workspaces.get_mut(root))
+        .and_then(Value::as_object_mut)
+    else {
+        return 0;
+    };
+    let fingerprints = fingerprints
+        .iter()
+        .filter(|(path, _)| observable(root, path))
+        .collect::<Vec<_>>();
+    if fingerprints.is_empty() {
+        return 0;
+    }
+    if entry.get("observed").and_then(Value::as_object).is_none() {
+        entry.insert("observed".to_string(), serde_json::json!({}));
+    }
+    let Some(observed) = entry.get_mut("observed").and_then(Value::as_object_mut) else {
+        return 0;
+    };
+    let at = now.timestamp();
+    for (path, fingerprint) in &fingerprints {
+        observed.insert(
+            (*path).clone(),
+            serde_json::json!({ "fp": fingerprint, "at": at }),
+        );
+    }
+    let excess = observed
+        .len()
+        .saturating_sub(MAX_OBSERVED_PATHS_PER_WORKSPACE);
+    if excess == 0 {
+        return 0;
+    }
+    let just_seen = fingerprints
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .collect::<HashSet<_>>();
+    let mut oldest = observed
+        .iter()
+        .filter(|(path, _)| !just_seen.contains(path.as_str()))
+        .map(|(path, seen)| (seen["at"].as_i64().unwrap_or(0), path.clone()))
+        .collect::<Vec<_>>();
+    oldest.sort_unstable();
+    let forgotten = oldest.len().min(excess);
+    for (_, path) in oldest.into_iter().take(forgotten) {
+        observed.remove(&path);
+    }
+    if forgotten > 0 {
+        entry.insert("force_full".to_string(), Value::Bool(true));
+        tracing::warn!(
+            forgotten,
+            limit = MAX_OBSERVED_PATHS_PER_WORKSPACE,
+            "The live index forgot the oldest files it watched in this checkout; a full scan is due"
+        );
+    }
+    forgotten
+}
+
+/// Whether `git status` is paused for `root` because it ran past its limit.
+fn shell_status_paused(ledger: &Value, root: &str, now: DateTime<Utc>) -> bool {
+    ledger
+        .get("workspaces")
+        .and_then(|workspaces| workspaces.get(root))
+        .and_then(|entry| entry.get("shell_status_paused_until"))
+        .and_then(Value::as_str)
+        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+        .is_some_and(|until| until.with_timezone(&Utc) > now)
+}
+
+fn pause_shell_status_in_ledger(ledger: &mut Value, root: &str, now: DateTime<Utc>) {
+    let Some(workspaces) = ledger.get_mut("workspaces").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let entry = workspaces
+        .entry(root.to_string())
+        .or_insert_with(|| serde_json::json!({ "files": {} }));
+    if let Some(entry) = entry.as_object_mut() {
+        let until = now + ChronoDuration::minutes(SHELL_STATUS_PAUSE_MINUTES);
+        entry.insert(
+            "shell_status_paused_until".to_string(),
+            Value::String(until.to_rfc3339()),
+        );
+    }
+}
+
+/// Re-check every path the live index remembers for `root` (ticket 72415ca7):
+/// a path whose state on disk changed since (edited, restored with git,
+/// deleted) is recorded dirty again with its new fingerprint, so the next
+/// drain sends its content, or its deletion. A path that did not change costs
+/// one `stat`, done outside the ledger lock. Returns the paths recorded.
+///
+/// Sending a path again is cheap when its content is what the server already
+/// holds: the drain compares it with the checkout's hash manifest and clears
+/// it without a request.
+pub(crate) fn recheck_observed(root: &str) -> Vec<String> {
+    dirty_ledger_path()
+        .map(|path| recheck_observed_at_path(&path, root))
+        .unwrap_or_default()
+}
+
+fn recheck_observed_at_path(state_path: &Path, root: &str) -> Vec<String> {
+    let Some(observed) = with_locked_dirty_ledger_at_path(state_path, |ledger| {
+        (observed_for_root(ledger, root), false)
+    }) else {
+        return Vec::new();
+    };
+    let changed = observed
+        .into_iter()
+        .filter_map(|(path, seen)| {
+            let (now, _) = disk_fingerprint(Path::new(&path));
+            (now != seen).then_some((path, now))
+        })
+        .collect::<BTreeMap<_, _>>();
+    if changed.is_empty() {
+        return Vec::new();
+    }
+    let paths = changed.keys().cloned().collect::<Vec<_>>();
+    with_locked_dirty_ledger_at_path(state_path, |ledger| {
+        let _ = record_dirty_edit(ledger, root, &paths);
+        observe_in_ledger(ledger, root, &changed, Utc::now());
+        (paths, true)
+    })
+    .unwrap_or_default()
+}
+
+/// What one look at a linked checkout found (tickets 0176c376 and 72415ca7).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct CheckoutObservation {
+    /// Paths `git status` reports changed since the live index last saw them,
+    /// now recorded dirty.
+    pub(crate) recorded: Vec<String>,
+    /// Changed paths over the bound of one look, left for the next one.
+    pub(crate) deferred: usize,
+    /// `git status` printed more than was read: more paths may have changed.
+    pub(crate) truncated: bool,
+    /// `git status` did not answer in time, or could not run.
+    pub(crate) status_unavailable: bool,
+    /// Paths the live index saw before whose state on disk changed since.
+    pub(crate) rechecked: Vec<String>,
+}
+
+impl CheckoutObservation {
+    fn queued(&self) -> usize {
+        self.recorded.len() + self.rechecked.len()
+    }
+}
+
+/// Record the changed paths `git status` reported for `root` (ticket
+/// 0176c376): every observable path the live index has not seen in its
+/// current state. At most [`MAX_SHELL_CHANGES_PER_CALL`] per look, and never
+/// more than the dirty ledger holds for one checkout, newest first; the rest
+/// are counted in `deferred`. Metadata is read before the ledger is locked.
+fn record_shell_changes_at_path(
+    state_path: &Path,
+    root: &str,
+    changed_paths: &[String],
+) -> CheckoutObservation {
+    let mut seen = HashSet::new();
+    let mut checkouts = std::collections::HashMap::new();
+    let stats = changed_paths
+        .iter()
+        .filter(|path| {
+            observable(root, path)
+                && nearest_checkout_is(Path::new(root), Path::new(path), &mut checkouts)
+                && seen.insert(path.as_str())
+        })
+        .map(|path| {
+            let (fingerprint, modified) = disk_fingerprint(Path::new(path));
+            (path.clone(), fingerprint, modified)
+        })
+        .collect::<Vec<_>>();
+    let mut observation = CheckoutObservation::default();
+    if stats.is_empty() {
+        return observation;
+    }
+    with_locked_dirty_ledger_at_path(state_path, |ledger| {
+        let observed = observed_for_root(ledger, root);
+        let mut changed = stats
+            .into_iter()
+            .filter(|(path, fingerprint, _)| observed.get(path) != Some(fingerprint))
+            .collect::<Vec<_>>();
+        if changed.is_empty() {
+            return (observation, false);
+        }
+        // The files this command just wrote are the newest; a deletion has no
+        // time and goes first.
+        changed.sort_by(|left, right| {
+            right
+                .2
+                .unwrap_or(u128::MAX)
+                .cmp(&left.2.unwrap_or(u128::MAX))
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        let changing = changed
+            .iter()
+            .map(|(path, _, _)| path.as_str())
+            .collect::<HashSet<_>>();
+        let other_dirty = ledger
+            .get("workspaces")
+            .and_then(|workspaces| workspaces.get(root))
+            .and_then(|entry| entry.get("files"))
+            .and_then(Value::as_object)
+            .map_or(0, |files| {
+                files
+                    .keys()
+                    .filter(|path| !changing.contains(path.as_str()))
+                    .count()
+            });
+        // Recording past the ledger's bound would evict queued edits and force
+        // a full scan; what does not fit waits for the next look.
+        let room = MAX_SHELL_CHANGES_PER_CALL
+            .min(MAX_DIRTY_FILES_PER_WORKSPACE.saturating_sub(other_dirty));
+        // A look never pushes the remembered paths past their bound either.
+        // Forgetting the oldest marks the checkout for a full scan, the scan
+        // clears what is remembered, and with thousands of changed files the
+        // next looks would fill it and force another scan, for as long as the
+        // files stay changed. A path not yet remembered that does not fit is
+        // left to the full ingest; one already remembered is always queued.
+        let mut unseen_room = MAX_OBSERVED_PATHS_PER_WORKSPACE.saturating_sub(observed.len());
+        let total = changed.len();
+        let mut kept = Vec::new();
+        for item in changed {
+            if kept.len() >= room {
+                break;
+            }
+            if !observed.contains_key(&item.0) {
+                if unseen_room == 0 {
+                    continue;
+                }
+                unseen_room -= 1;
+            }
+            kept.push(item);
+        }
+        let changed = kept;
+        observation.deferred = total - changed.len();
+        if changed.is_empty() {
+            return (observation, false);
+        }
+        let paths = changed
+            .iter()
+            .map(|(path, _, _)| path.clone())
+            .collect::<Vec<_>>();
+        let fingerprints = changed
+            .into_iter()
+            .map(|(path, fingerprint, _)| (path, fingerprint))
+            .collect::<BTreeMap<_, _>>();
+        let _ = record_dirty_edit(ledger, root, &paths);
+        observe_in_ledger(ledger, root, &fingerprints, Utc::now());
+        observation.recorded = paths;
+        (observation, true)
+    })
+    .unwrap_or_default()
+}
+
+/// Paths named by `git status --porcelain=v1 -z` output, relative to the
+/// repository's top level. The second value is true when the output ended in
+/// the middle of an entry (it was cut), whose last entry is then dropped.
+fn parse_porcelain_z(output: &[u8]) -> (Vec<String>, bool) {
+    let mut fields = output.split(|byte| *byte == 0).collect::<Vec<_>>();
+    // A complete output ends with NUL, leaving one empty field after it.
+    let cut = fields.pop().is_some_and(|last| !last.is_empty());
+    let mut paths = Vec::new();
+    let mut fields = fields.into_iter();
+    while let Some(field) = fields.next() {
+        if field.len() < 4 || field[2] != b' ' {
+            continue;
+        }
+        let (index, worktree) = (field[0], field[1]);
+        let mut named = vec![&field[3..]];
+        // A rename or copy names its source in the next field.
+        if matches!(index, b'R' | b'C') {
+            named.extend(fields.next());
+        }
+        if index == b'!' && worktree == b'!' {
+            continue;
+        }
+        paths.extend(
+            named
+                .into_iter()
+                .filter_map(|path| std::str::from_utf8(path).ok())
+                .filter(|path| !path.is_empty() && !path.ends_with('/'))
+                .map(ToString::to_string),
+        );
+    }
+    (paths, cut)
+}
+
+enum GitChanges {
+    Paths { paths: Vec<String>, truncated: bool },
+    TimedOut,
+    Unavailable,
+}
+
+/// The paths under `root` that `git status` reports as changed (tracked and
+/// modified, deleted, staged, or untracked and not ignored), absolute. Bounded
+/// by `timeout` and [`MAX_SHELL_STATUS_BYTES`]; a git that runs past its limit
+/// is killed, which is safe because optional locks are off: git never takes
+/// the checkout's index lock here (ticket 1c22b5c1).
+async fn git_changed_paths(root: &str, timeout: Duration) -> GitChanges {
+    use tokio::io::AsyncReadExt;
+
+    let started = Instant::now();
+    let Some(toplevel) =
+        super::git_common::run_git(root, &["rev-parse", "--show-toplevel"], timeout).await
+    else {
+        return GitChanges::Unavailable;
+    };
+    let toplevel = PathBuf::from(toplevel.trim());
+    let Ok(mut child) = tokio::process::Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=all",
+            "--no-renames",
+            "--",
+            ".",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    else {
+        return GitChanges::Unavailable;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        return GitChanges::Unavailable;
+    };
+    let finished = tokio::time::timeout(timeout.saturating_sub(started.elapsed()), async {
+        let mut output = Vec::new();
+        stdout
+            .take(MAX_SHELL_STATUS_BYTES as u64 + 1)
+            .read_to_end(&mut output)
+            .await
+            .ok()?;
+        if output.len() > MAX_SHELL_STATUS_BYTES {
+            let _ = child.kill().await;
+            output.truncate(MAX_SHELL_STATUS_BYTES);
+            return Some((output, true));
+        }
+        child
+            .wait()
+            .await
+            .ok()
+            .filter(std::process::ExitStatus::success)
+            .map(|_| (output, false))
+    })
+    .await;
+    let (output, over) = match finished {
+        Ok(Some(read)) => read,
+        Ok(None) => return GitChanges::Unavailable,
+        Err(_) => return GitChanges::TimedOut,
+    };
+    let (relative, cut) = parse_porcelain_z(&output);
+    GitChanges::Paths {
+        paths: relative
+            .into_iter()
+            .map(|path| toplevel.join(path).to_string_lossy().into_owned())
+            .collect(),
+        truncated: over || cut,
+    }
+}
+
+/// One look at the linked checkout `root` (its canonical path, the ledger's
+/// key): queue what `git status` shows changed, then re-check what the live
+/// index saw before. Bounded by `status_timeout` for git and by the ledger
+/// lock for the rest. Never fails: what it could not do is in the result.
+async fn observe_checkout_at_path(
+    state_path: PathBuf,
+    root: String,
+    status_timeout: Duration,
+) -> CheckoutObservation {
+    let paused = {
+        let (state_path, root) = (state_path.clone(), root.clone());
+        tokio::task::spawn_blocking(move || {
+            with_locked_dirty_ledger_at_path(&state_path, |ledger| {
+                (shell_status_paused(ledger, &root, Utc::now()), false)
+            })
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+    };
+    let changes = if paused {
+        GitChanges::Unavailable
+    } else {
+        git_changed_paths(&root, status_timeout).await
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut observation = match changes {
+            GitChanges::Paths { paths, truncated } => {
+                let mut observation = record_shell_changes_at_path(&state_path, &root, &paths);
+                observation.truncated = truncated;
+                observation
+            }
+            GitChanges::TimedOut => {
+                let _ = with_locked_dirty_ledger_at_path(&state_path, |ledger| {
+                    pause_shell_status_in_ledger(ledger, &root, Utc::now());
+                    ((), true)
+                });
+                CheckoutObservation {
+                    status_unavailable: true,
+                    ..CheckoutObservation::default()
+                }
+            }
+            GitChanges::Unavailable => CheckoutObservation {
+                status_unavailable: true,
+                ..CheckoutObservation::default()
+            },
+        };
+        observation.rechecked = recheck_observed_at_path(&state_path, &root);
+        observation
+    })
+    .await
+    .unwrap_or_default()
 }
 
 pub(crate) fn snapshot_dirty_path_versions(
@@ -806,6 +1401,19 @@ fn migrate_dirty_root(from: &str, to: &str) -> bool {
                 }
             }
         }
+        if let Some(source_observed) = source.get("observed").and_then(Value::as_object) {
+            if target.get("observed").and_then(Value::as_object).is_none() {
+                target.insert("observed".to_string(), serde_json::json!({}));
+            }
+            if let Some(target_observed) = target.get_mut("observed").and_then(Value::as_object_mut)
+            {
+                for (path, seen) in source_observed {
+                    target_observed
+                        .entry(path.clone())
+                        .or_insert_with(|| seen.clone());
+                }
+            }
+        }
         if let Some(source_pending) = source.get("pending_submissions").and_then(Value::as_object) {
             if target
                 .get("pending_submissions")
@@ -849,6 +1457,17 @@ fn due_for_drain(last_run: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
         Some(last) => now.signed_duration_since(last).num_seconds() >= MIN_DRAIN_INTERVAL_SECS,
         None => true,
     }
+}
+
+/// Stamp the cooldown: a drain runs now.
+fn stamp_drain_slot() {
+    let Some(path) = cooldown_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, Utc::now().to_rfc3339());
 }
 
 /// Read + check the cooldown, stamping it when due. Returns true if the caller
@@ -896,6 +1515,9 @@ struct PendingSubmission {
     scan_complete: bool,
     jobs_completed: bool,
     reserved: bool,
+    /// A reservation whose process is gone: nothing will finish or cancel it
+    /// ([`reservation_abandoned`]).
+    abandoned: bool,
     submitted_at: Option<DateTime<Utc>>,
     /// SHA-256 of each file this submission sent, by relative path. Recorded
     /// in the checkout's hash manifest once its jobs complete, so a later full
@@ -939,6 +1561,39 @@ enum JobTerminalState {
     Failed,
     Pending,
     Unknown,
+}
+
+/// Whether the process that made this reservation is gone. A reservation is
+/// finished or cancelled by the call that made it; a hook process the editor
+/// killed at its timeout does neither, and the receipt then protected its
+/// paths from every later upload until it expired
+/// ([`PENDING_RESERVATION_RETENTION_MINUTES`]). A receipt that names no owner
+/// (an older client wrote it) is not known to be abandoned and expires as
+/// before.
+fn reservation_abandoned(receipt: &Value) -> bool {
+    let Some(pid) = receipt
+        .get("owner_pid")
+        .and_then(Value::as_u64)
+        .and_then(|pid| u32::try_from(pid).ok())
+    else {
+        return false;
+    };
+    let start = receipt.get("owner_start").and_then(Value::as_u64);
+    !super::run_progress::process_alive(pid, start)
+}
+
+/// Release every reservation of `root` whose process is gone, as an expired
+/// one is released: only the receipt goes, and the exact dirty versions stay
+/// for the next upload. True when one was released.
+fn release_abandoned_reservations(data: &mut Value, root: &str) -> bool {
+    let mut released = false;
+    for submission in pending_submissions_for_root(data, root) {
+        if submission.abandoned {
+            released |=
+                apply_pending_resolution(data, root, &submission, PendingResolution::Retry).0;
+        }
+    }
+    released
 }
 
 fn pending_submissions_for_root(data: &Value, root: &str) -> Vec<PendingSubmission> {
@@ -1020,6 +1675,7 @@ fn pending_submissions_for_root(data: &Value, root: &str) -> Vec<PendingSubmissi
                     .unwrap_or(mode == PendingSubmissionMode::Targeted),
                 jobs_completed,
                 reserved,
+                abandoned: reserved && reservation_abandoned(value),
                 submitted_at: value
                     .get("submitted_at")
                     .and_then(Value::as_str)
@@ -1312,6 +1968,9 @@ fn reserve_pending_submission_in_ledger(
     if root.trim().is_empty() || (path_versions.is_empty() && mode != PendingSubmissionMode::Full) {
         return (None, false);
     }
+    // A reservation nobody will finish must not refuse this one (ticket
+    // f5d0441c). Whatever follows, the release is written.
+    let released = release_abandoned_reservations(ledger, root);
     let _ = ensure_watch_root_entry(ledger, root);
     let mut versions = path_versions.clone();
     for submission in pending_submissions_for_root(ledger, root)
@@ -1324,7 +1983,7 @@ fn reserve_pending_submission_in_ledger(
             && (mode == PendingSubmissionMode::Full
                 || submission.mode == PendingSubmissionMode::Full)
         {
-            return (None, false);
+            return (None, released);
         }
         if mode == PendingSubmissionMode::Targeted
             && submission.mode == PendingSubmissionMode::Targeted
@@ -1335,12 +1994,12 @@ fn reserve_pending_submission_in_ledger(
                 .keys()
                 .any(|path| submission.path_versions.contains_key(path))
             {
-                return (None, false);
+                return (None, released);
             }
         }
     }
     if mode == PendingSubmissionMode::Targeted && versions.is_empty() {
-        return (None, false);
+        return (None, released);
     }
     let Some(entry) = ledger
         .get_mut("workspaces")
@@ -1348,7 +2007,7 @@ fn reserve_pending_submission_in_ledger(
         .and_then(|workspaces| workspaces.get_mut(root))
         .and_then(Value::as_object_mut)
     else {
-        return (None, false);
+        return (None, released);
     };
     if entry
         .get("pending_submissions")
@@ -1364,9 +2023,10 @@ fn reserve_pending_submission_in_ledger(
         .get_mut("pending_submissions")
         .and_then(Value::as_object_mut)
     else {
-        return (None, false);
+        return (None, released);
     };
     let key = Uuid::new_v4().to_string();
+    let owner_pid = std::process::id();
     submissions.insert(
         key.clone(),
         serde_json::json!({
@@ -1381,6 +2041,10 @@ fn reserve_pending_submission_in_ledger(
             "scan_complete": scan_complete,
             "jobs_completed": false,
             "reserved": true,
+            // Who holds it: once that process is gone, the reservation is
+            // released (`reservation_abandoned`).
+            "owner_pid": owner_pid,
+            "owner_start": super::run_progress::process_start(owner_pid),
             "submitted_at": Utc::now().to_rfc3339(),
         }),
     );
@@ -1544,11 +2208,74 @@ fn set_submission_content(
     true
 }
 
+/// A reservation, held for as long as the upload it protects is running.
+///
+/// The drain is cut at its caller's deadline (1.2 s after an edit, 2 s on a
+/// prompt): the future is dropped wherever it stands. Dropped between the
+/// reservation and its outcome, it left a receipt that said `reserved` with no
+/// job, which kept its paths out of every later upload until it expired, five
+/// minutes on and only if a drain ran by then (ticket f5d0441c: 11 of 12
+/// edited files never reached the index that session). Dropped before
+/// [`ReservationHold::settle`], the hold releases the reservation at once: the
+/// receipt goes and the exact dirty versions stay, so the next drain sends
+/// them. Sending the same bytes twice is safe; a job the server did accept is
+/// simply not waited for.
+pub(crate) struct ReservationHold {
+    state_path: Option<PathBuf>,
+    root: String,
+    reservation: Option<PendingSubmissionReservation>,
+}
+
+impl ReservationHold {
+    pub(crate) fn new(root: &str, reservation: PendingSubmissionReservation) -> Self {
+        Self::at_path(dirty_ledger_path(), root, reservation)
+    }
+
+    fn at_path(
+        state_path: Option<PathBuf>,
+        root: &str,
+        reservation: PendingSubmissionReservation,
+    ) -> Self {
+        Self {
+            state_path,
+            root: root.to_owned(),
+            reservation: Some(reservation),
+        }
+    }
+
+    /// The upload ended, and its outcome is about to be written by the caller
+    /// (finished or cancelled): nothing is left for the hold to release.
+    pub(crate) fn settle(mut self) -> PendingSubmissionReservation {
+        self.reservation
+            .take()
+            .expect("a hold keeps its reservation until it is settled")
+    }
+}
+
+impl Drop for ReservationHold {
+    fn drop(&mut self) {
+        let (Some(reservation), Some(state_path)) = (self.reservation.take(), &self.state_path)
+        else {
+            return;
+        };
+        let _ = cancel_pending_submission_at_path(state_path, &self.root, &reservation);
+    }
+}
+
 pub(crate) fn cancel_pending_submission(
     root: &str,
     reservation: &PendingSubmissionReservation,
 ) -> bool {
-    with_locked_dirty_ledger(|ledger| {
+    dirty_ledger_path()
+        .is_some_and(|path| cancel_pending_submission_at_path(&path, root, reservation))
+}
+
+fn cancel_pending_submission_at_path(
+    state_path: &Path,
+    root: &str,
+    reservation: &PendingSubmissionReservation,
+) -> bool {
+    with_locked_dirty_ledger_at_path(state_path, |ledger| {
         let submission = pending_submissions_for_root(ledger, root)
             .into_iter()
             .find(|submission| submission.key == reservation.key);
@@ -1596,6 +2323,13 @@ fn prune_empty_root(data: &mut Value, root: &str) {
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
                 && entry.get("full_scan_epoch_version").is_none()
+                // What the live index saw is kept with no edit queued: it is
+                // what notices a later restore (ticket 72415ca7).
+                && entry
+                    .get("observed")
+                    .and_then(Value::as_object)
+                    .is_none_or(serde_json::Map::is_empty)
+                && !shell_status_paused(data, root, Utc::now())
         });
     if should_prune {
         if let Some(workspaces) = data.get_mut("workspaces").and_then(Value::as_object_mut) {
@@ -1696,6 +2430,9 @@ fn apply_committed_watch_versions(
             entry.insert("files".to_string(), serde_json::json!({}));
             entry.insert("force_full".to_string(), Value::Bool(false));
             entry.remove("full_scan_epoch_version");
+            // The index now matches the whole checkout; nothing the live
+            // index sent before needs re-checking (ticket 72415ca7).
+            entry.remove("observed");
         }
         false
     } else {
@@ -2025,6 +2762,7 @@ async fn reconcile_pending_submissions(
                 // leave all dirty paths available for a scoped retry.
                 Some(PendingResolution::Retry)
             } else if receipt_expired
+                || submission.abandoned
                 || checkout_guard
                     .as_ref()
                     .is_ok_and(|guard| *guard != submission.checkout_guard)
@@ -2176,6 +2914,92 @@ async fn run_drain() {
     drain_tracked_roots(None, false).await;
 }
 
+/// The session-start drain: every linked checkout, without the cooldown.
+///
+/// A session starts rarely, and this is where what the live index sent in an
+/// earlier session is re-checked against the disk (ticket 72415ca7: the tree
+/// was restored with `git restore .` from a terminal between sessions, and
+/// the index kept the session's edits). Skipped for the cooldown, a session
+/// started soon after another drain did not re-check anything. Stamps the
+/// cooldown so the next prompt does not drain again at once.
+pub async fn drain_at_session_start(deadline: Duration) {
+    let _ = tokio::time::timeout(deadline, async {
+        stamp_drain_slot();
+        drain_tracked_roots(None, false).await;
+    })
+    .await;
+}
+
+/// Resolve the linked checkout of `cwd`: its canonical root (the ledger's key)
+/// when a `.contextstream/config.json` above it binds it and the root may be
+/// indexed. Only such checkouts are ever looked at.
+fn bound_checkout_root(cwd: &str) -> Option<String> {
+    if cwd.trim().is_empty() || mcp_client::local_files_denied() {
+        return None;
+    }
+    let config = super::post_tool_use::find_project_config(cwd, cwd)?;
+    let root = config.project_root?;
+    mcp_client::validate_ingest_root(Path::new(&root), &mcp_client::IngestRootOptions::from_env())
+        .ok()?;
+    Some(
+        std::fs::canonicalize(&root)
+            .unwrap_or_else(|_| PathBuf::from(&root))
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+/// After a shell command, and at the end of a turn: queue what changed in the
+/// linked checkout of `cwd`, then send it, all within `budget`.
+///
+/// Ticket 0176c376: a session changed 18 files, 15 of them through the shell
+/// (`sed -i`, heredocs, `gofmt -w`), and only the 3 also touched with the
+/// edit tool reached the index: only the edit tool recorded what it changed.
+/// Now a bounded `git status` (optional locks off) finds the changed files,
+/// and every one the live index has not seen in its current state is queued.
+/// What the live index saw before is re-checked too, which catches a file the
+/// command restored (`git restore`, `git checkout --`, `git stash`, `git
+/// reset`), since it no longer appears in `git status` (ticket 72415ca7).
+///
+/// The drain runs only when something was queued, unless `always_flush`
+/// (the end of a turn sends what earlier drains left). Over budget, what is
+/// queued waits for the next drain. Fails open: never errors, never blocks
+/// past `budget`.
+pub async fn observe_shell_changes(cwd: &str, budget: Duration, always_flush: bool) {
+    let started = Instant::now();
+    let cwd_owned = cwd.to_owned();
+    let root = tokio::task::spawn_blocking(move || bound_checkout_root(&cwd_owned))
+        .await
+        .ok()
+        .flatten();
+    let (Some(root), Some(state_path)) = (root, dirty_ledger_path()) else {
+        if always_flush {
+            flush_best_effort(cwd, budget.saturating_sub(started.elapsed())).await;
+        }
+        return;
+    };
+    let status_timeout = SHELL_STATUS_TIMEOUT.min(budget / 2);
+    let observation = tokio::time::timeout(
+        budget,
+        observe_checkout_at_path(state_path, root.clone(), status_timeout),
+    )
+    .await
+    .unwrap_or_default();
+    if observation.deferred > 0 || observation.truncated {
+        tracing::info!(
+            queued = observation.recorded.len(),
+            deferred = observation.deferred,
+            status_cut = observation.truncated,
+            "The live index queued part of this checkout's changed files; the rest are queued by the next look"
+        );
+    }
+    // The end of a turn flushes every checkout under `cwd`, as it did before.
+    let flush_root = if always_flush { cwd } else { root.as_str() };
+    if observation.queued() > 0 || always_flush {
+        flush_best_effort(flush_root, budget.saturating_sub(started.elapsed())).await;
+    }
+}
+
 /// Cooldown-bypassed, root-scoped synchronous drain for the pre-search hook.
 ///
 /// Flushes pending edits for tracked roots under `root` on the synchronous
@@ -2189,6 +3013,23 @@ pub async fn drain_now_sync(root: &str, budget: Duration) {
     }
     let filter = PathBuf::from(root);
     let _ = tokio::time::timeout(budget, drain_tracked_roots(Some(&filter), true)).await;
+}
+
+/// Cooldown-bypassed, root-scoped drain for the end of a turn and of a session
+/// (`Stop`, `SessionEnd`).
+///
+/// The other drains run when something starts: an edit, a prompt, a session.
+/// A turn's last edits, and whatever an earlier drain was cut on, had nothing
+/// after them to send them, so they waited for the next prompt or the next
+/// session (ticket f5d0441c). Bounded by `budget`, and fails open like every
+/// drain: cut at its deadline, it releases what it reserved.
+pub async fn flush_best_effort(root: &str, budget: Duration) {
+    let root = root.trim();
+    if root.is_empty() {
+        return;
+    }
+    let filter = PathBuf::from(root);
+    let _ = tokio::time::timeout(budget, drain_tracked_roots(Some(&filter), false)).await;
 }
 
 /// Drain pending edits for tracked roots, optionally limited to roots related
@@ -2269,6 +3110,11 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
         else {
             continue;
         };
+        // A file the live index sent may have changed since outside the agent
+        // (`git restore` in a terminal, a shell edit, a deletion): queue it
+        // again, so this drain sends what is on disk (ticket 72415ca7).
+        let root_for_recheck = root.clone();
+        let _ = tokio::task::spawn_blocking(move || recheck_observed(&root_for_recheck)).await;
         let client = super::post_tool_use::build_hook_client(&fresh_cfg);
         let _ = reconcile_pending_submissions(
             &client,
@@ -2397,6 +3243,9 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
         else {
             continue;
         };
+        // Cut at the caller's deadline while the request is out, the hold
+        // releases the reservation.
+        let hold = ReservationHold::new(&root, reservation);
         let result = post_ingest_batch(
             &fresh_cfg,
             batch.files,
@@ -2409,6 +3258,7 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
         if let Ok(outcome) = &result {
             budget = budget.saturating_sub(outcome.submitted_paths);
         }
+        let reservation = hold.settle();
         let _ = tokio::task::spawn_blocking(move || {
             if let Ok(outcome) = result {
                 if finish_exact_ingest(&root, &tracked_root, &reservation, &outcome) {
@@ -3616,5 +4466,558 @@ mod tests {
         assert!(batch.files.is_empty());
         assert!(batch.deleted_paths.is_empty());
         assert!(batch.completed.is_empty());
+    }
+
+    /// A checkout with two recorded edits, in a ledger of the test's own.
+    fn ticket_f5d0441c_ledger() -> (tempfile::TempDir, PathBuf, BTreeMap<String, String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("dirty-files.json");
+        let versions = record_hook_dirty_paths_at_path(
+            &ledger,
+            &BTreeMap::from([(
+                "/checkout".into(),
+                vec!["/checkout/a.rs".into(), "/checkout/b.rs".into()],
+            )]),
+            &HashSet::from(["/checkout".to_owned()]),
+        );
+        assert_eq!(versions.len(), 2, "{versions:?}");
+        (dir, ledger, versions)
+    }
+
+    fn ticket_f5d0441c_reserve(
+        ledger: &Path,
+        project: Uuid,
+        workspace: Uuid,
+        versions: &BTreeMap<String, String>,
+    ) -> Option<PendingSubmissionReservation> {
+        with_locked_dirty_ledger_at_path(ledger, |data| {
+            reserve_pending_submission_in_ledger(
+                data,
+                "/checkout",
+                project,
+                workspace,
+                versions,
+                DRAIN_ORIGIN,
+                PendingSubmissionMode::Targeted,
+                None,
+                None,
+                true,
+            )
+        })
+        .flatten()
+    }
+
+    fn ticket_f5d0441c_state(ledger: &Path) -> (Vec<PendingSubmission>, BTreeMap<String, String>) {
+        with_locked_dirty_ledger_at_path(ledger, |data| {
+            (
+                (
+                    pending_submissions_for_root(data, "/checkout"),
+                    watch_dirty_snapshot_for_root(data, "/checkout").path_versions,
+                ),
+                false,
+            )
+        })
+        .unwrap()
+    }
+
+    /// Ticket f5d0441c: the drain is cut at its caller's deadline while its
+    /// request is out. Its reservation went on protecting its paths for five
+    /// minutes; now it is released with the drain, and the next one reserves
+    /// and sends the same edits.
+    #[tokio::test]
+    async fn ticket_f5d0441c_a_drain_cut_at_its_deadline_releases_what_it_reserved() {
+        let (_dir, ledger, versions) = ticket_f5d0441c_ledger();
+        let (project, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+
+        let reservation =
+            ticket_f5d0441c_reserve(&ledger, project, workspace, &versions).expect("reserved");
+        let (pending, _) = ticket_f5d0441c_state(&ledger);
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].reserved && !pending[0].abandoned);
+        // While it is held by a running drain, its paths are not reserved twice.
+        assert!(ticket_f5d0441c_reserve(&ledger, project, workspace, &versions).is_none());
+
+        // The drain's request never answers, and the caller's deadline cuts it.
+        let hold = ReservationHold::at_path(Some(ledger.clone()), "/checkout", reservation);
+        let cut = tokio::time::timeout(Duration::from_millis(20), async move {
+            let _hold = hold;
+            std::future::pending::<()>().await
+        })
+        .await;
+        assert!(cut.is_err(), "the drain was cut at its deadline");
+
+        // The reservation is gone and both edits are still owed, at the versions recorded.
+        let (pending, dirty) = ticket_f5d0441c_state(&ledger);
+        assert!(pending.is_empty(), "the cut drain left {pending:?}");
+        assert_eq!(dirty, versions);
+
+        // So the next drain reserves them and sends them.
+        let again = ticket_f5d0441c_reserve(&ledger, project, workspace, &versions)
+            .expect("reserved again");
+        assert_eq!(again.path_versions, versions);
+
+        // A hold that was settled leaves the receipt to its caller, who writes the outcome.
+        let settled = ReservationHold::at_path(Some(ledger.clone()), "/checkout", again).settle();
+        let (pending, _) = ticket_f5d0441c_state(&ledger);
+        assert_eq!(pending.len(), 1, "a settled hold releases nothing");
+        assert_eq!(pending[0].key, settled.key);
+    }
+
+    /// Ticket f5d0441c: a hook the editor kills at its timeout runs no cleanup.
+    /// The reservation of a process that is gone is released by the next
+    /// reservation, instead of refusing it until the receipt expires. One that
+    /// names no owner (written by an older client) is kept until it expires,
+    /// as before.
+    #[cfg(unix)]
+    #[test]
+    fn ticket_f5d0441c_a_reservation_whose_process_is_gone_is_released() {
+        let (_dir, ledger, versions) = ticket_f5d0441c_ledger();
+        let (project, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+        let killed =
+            ticket_f5d0441c_reserve(&ledger, project, workspace, &versions).expect("reserved");
+
+        // A process that has ended: its id names nothing that runs.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let gone = child.id();
+        child.wait().unwrap();
+        let set_owner = |owner: Option<u32>| {
+            with_locked_dirty_ledger_at_path(&ledger, |data| {
+                let receipt = data["workspaces"]["/checkout"]["pending_submissions"][&killed.key]
+                    .as_object_mut()
+                    .unwrap();
+                receipt.remove("owner_start");
+                match owner {
+                    Some(pid) => receipt.insert("owner_pid".into(), json!(pid)),
+                    None => receipt.remove("owner_pid"),
+                };
+                ((), true)
+            })
+            .unwrap()
+        };
+
+        // No owner named: not known to be abandoned, so its paths stay protected.
+        set_owner(None);
+        let (pending, _) = ticket_f5d0441c_state(&ledger);
+        assert!(pending[0].reserved && !pending[0].abandoned);
+        assert!(ticket_f5d0441c_reserve(&ledger, project, workspace, &versions).is_none());
+
+        // Its owner is gone: the next reservation releases it and takes the paths.
+        set_owner(Some(gone));
+        let (pending, _) = ticket_f5d0441c_state(&ledger);
+        assert!(pending[0].abandoned, "{pending:?}");
+        let next = ticket_f5d0441c_reserve(&ledger, project, workspace, &versions)
+            .expect("a dead process's reservation does not refuse the next one");
+        assert_eq!(next.path_versions, versions);
+        let (pending, dirty) = ticket_f5d0441c_state(&ledger);
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        assert_eq!(pending[0].key, next.key);
+        assert_eq!(dirty, versions, "releasing a reservation clears no edit");
+    }
+
+    // Tickets 0176c376 and 72415ca7: a real git repository in a temporary
+    // directory, and a ledger of the test's own beside it.
+
+    fn live_git(repo: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    /// A shell command run in the checkout, as the agent's Bash tool runs it.
+    fn live_shell(repo: &Path, script: &str) {
+        let status = std::process::Command::new("sh")
+            .args(["-c", script])
+            .current_dir(repo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{script} failed");
+    }
+
+    /// A committed checkout with `files`, its canonical root, and a ledger.
+    fn live_checkout(files: &[(&str, &str)]) -> (tempfile::TempDir, String, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        live_git(&repo, &["init", "-q"]);
+        live_git(&repo, &["config", "user.email", "live@example.invalid"]);
+        live_git(&repo, &["config", "user.name", "Live"]);
+        for (name, content) in files {
+            std::fs::write(repo.join(name), content).unwrap();
+        }
+        live_git(&repo, &["add", "-A"]);
+        live_git(&repo, &["commit", "-qm", "init"]);
+        let root = std::fs::canonicalize(&repo)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let ledger = dir.path().join("state").join("dirty-files.json");
+        (dir, root, ledger)
+    }
+
+    fn live_path(root: &str, name: &str) -> String {
+        Path::new(root).join(name).to_string_lossy().into_owned()
+    }
+
+    async fn live_look(ledger: &Path, root: &str) -> CheckoutObservation {
+        observe_checkout_at_path(ledger.to_path_buf(), root.to_owned(), SHELL_STATUS_TIMEOUT).await
+    }
+
+    /// The paths queued for `root`, with their versions.
+    fn live_dirty(ledger: &Path, root: &str) -> BTreeMap<String, String> {
+        with_locked_dirty_ledger_at_path(ledger, |data| {
+            (
+                watch_dirty_snapshot_for_root(data, root).path_versions,
+                false,
+            )
+        })
+        .unwrap_or_default()
+    }
+
+    fn live_entry(ledger: &Path, root: &str) -> Value {
+        with_locked_dirty_ledger_at_path(ledger, |data| (data["workspaces"][root].clone(), false))
+            .unwrap()
+    }
+
+    /// A drain sent every queued path of `root` and the server committed it:
+    /// what `complete_reserved_submission` writes.
+    fn live_drain_sent(ledger: &Path, root: &str) {
+        let versions = live_dirty(ledger, root);
+        assert!(!versions.is_empty(), "nothing was queued to send");
+        with_locked_dirty_ledger_at_path(ledger, |data| {
+            let (reservation, _) = reserve_pending_submission_in_ledger(
+                data,
+                root,
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                &versions,
+                DRAIN_ORIGIN,
+                PendingSubmissionMode::Targeted,
+                None,
+                None,
+                true,
+            );
+            let reservation = reservation.expect("reserved");
+            apply_committed_watch_versions(
+                data,
+                root,
+                &reservation.path_versions,
+                PendingSubmissionMode::Targeted,
+                None,
+                true,
+            );
+            assert!(remove_pending_submission(data, root, &reservation.key));
+            prune_empty_root(data, root);
+            ((), true)
+        })
+        .unwrap();
+        assert!(live_dirty(ledger, root).is_empty());
+    }
+
+    /// Ticket 0176c376: a `sed -i` on a tracked file in a linked checkout is
+    /// queued like an edit made with the edit tool, and only that file; the
+    /// next drain uploads its new content.
+    #[tokio::test]
+    async fn ticket_0176c376_sed_on_a_tracked_file_queues_exactly_that_file() {
+        let (_dir, root, ledger) =
+            live_checkout(&[("a.rs", "fn a() {}\n"), ("b.rs", "fn b() {}\n")]);
+
+        let clean = live_look(&ledger, &root).await;
+        assert!(!clean.status_unavailable, "{clean:?}");
+        assert!(clean.recorded.is_empty(), "{clean:?}");
+
+        live_shell(Path::new(&root), "sed -i 's/fn a()/fn renamed()/' a.rs");
+        let look = live_look(&ledger, &root).await;
+        assert_eq!(look.recorded, vec![live_path(&root, "a.rs")], "{look:?}");
+        assert_eq!(look.deferred, 0);
+        let queued = live_dirty(&ledger, &root);
+        assert_eq!(
+            queued.keys().cloned().collect::<Vec<_>>(),
+            vec![live_path(&root, "a.rs")]
+        );
+
+        // The next drain builds its upload from what is on disk now.
+        let paths = queued.into_keys().collect::<Vec<_>>();
+        let batch = build_ingest_batch(&paths, &root, None, MAX_DRAIN_FILES_PER_TURN);
+        assert_eq!(batch.files.len(), 1, "{batch:?}");
+        assert_eq!(batch.files[0]["path"], "a.rs");
+        assert_eq!(batch.files[0]["content"], "fn renamed() {}\n");
+        assert_eq!(batch.completed, paths);
+    }
+
+    /// Ticket 0176c376: a shell command that changes nothing queues nothing.
+    /// Changes that were already there are queued once, by the first look,
+    /// since the index may not hold them; after that only a new change is.
+    #[tokio::test]
+    async fn ticket_0176c376_a_command_that_changes_nothing_queues_nothing() {
+        let (_dir, root, ledger) = live_checkout(&[("a.rs", "fn a() {}\n")]);
+        std::fs::write(live_path(&root, "a.rs"), "fn a() { 1 }\n").unwrap();
+        std::fs::write(live_path(&root, "notes.md"), "draft\n").unwrap();
+
+        let first = live_look(&ledger, &root).await;
+        assert_eq!(first.recorded.len(), 2, "{first:?}");
+        live_drain_sent(&ledger, &root);
+
+        live_shell(
+            Path::new(&root),
+            "ls -la > /dev/null && cat a.rs > /dev/null",
+        );
+        let look = live_look(&ledger, &root).await;
+        assert!(look.recorded.is_empty(), "{look:?}");
+        assert!(look.rechecked.is_empty(), "{look:?}");
+        assert!(live_dirty(&ledger, &root).is_empty());
+    }
+
+    /// Ticket 0176c376: a command that changes 500 files queues no more than
+    /// the bound of one look, says how many it left, and the next looks queue
+    /// the rest without pushing the ledger past its bound (which would drop
+    /// queued edits and force a full scan).
+    #[tokio::test]
+    async fn ticket_0176c376_500_changed_files_queue_within_the_bound_and_say_so() {
+        let names = (0..500)
+            .map(|index| format!("f{index:03}.rs"))
+            .collect::<Vec<_>>();
+        let files = names
+            .iter()
+            .map(|name| (name.as_str(), "fn x() {}\n"))
+            .collect::<Vec<_>>();
+        let (_dir, root, ledger) = live_checkout(&files);
+
+        live_shell(Path::new(&root), "sed -i 's/fn x()/fn y()/' *.rs");
+        let look = live_look(&ledger, &root).await;
+        assert_eq!(look.recorded.len(), MAX_SHELL_CHANGES_PER_CALL, "{look:?}");
+        assert_eq!(look.deferred, 500 - MAX_SHELL_CHANGES_PER_CALL);
+        assert!(!look.truncated);
+        assert_eq!(live_dirty(&ledger, &root).len(), MAX_SHELL_CHANGES_PER_CALL);
+
+        // No drain ran: the next look fills the ledger to its bound and no further.
+        let second = live_look(&ledger, &root).await;
+        assert_eq!(
+            second.recorded.len(),
+            MAX_DIRTY_FILES_PER_WORKSPACE - MAX_SHELL_CHANGES_PER_CALL
+        );
+        let third = live_look(&ledger, &root).await;
+        assert!(third.recorded.is_empty(), "{third:?}");
+        assert_eq!(third.deferred, 500 - MAX_DIRTY_FILES_PER_WORKSPACE);
+        assert_eq!(
+            live_dirty(&ledger, &root).len(),
+            MAX_DIRTY_FILES_PER_WORKSPACE
+        );
+        assert_ne!(
+            live_entry(&ledger, &root)["force_full"],
+            json!(true),
+            "no queued edit was dropped"
+        );
+
+        // A drain sends them; the next look queues more of the rest.
+        live_drain_sent(&ledger, &root);
+        let after = live_look(&ledger, &root).await;
+        assert_eq!(after.recorded.len(), MAX_SHELL_CHANGES_PER_CALL);
+        assert_eq!(
+            after.deferred,
+            500 - MAX_DIRTY_FILES_PER_WORKSPACE - MAX_SHELL_CHANGES_PER_CALL
+        );
+    }
+
+    /// Ticket 72415ca7: the live index sent a session's edit, then the file
+    /// was restored with git outside the session. The re-check every drain
+    /// makes first (the session-start one among them) queues it again, and
+    /// the upload it builds is what is on disk.
+    #[tokio::test]
+    async fn ticket_72415ca7_an_uploaded_then_restored_file_is_queued_again() {
+        let (_dir, root, ledger) =
+            live_checkout(&[("a.rs", "fn a() {}\n"), ("b.rs", "fn b() {}\n")]);
+        let edited = live_path(&root, "a.rs");
+        std::fs::write(&edited, "fn session_edit() {}\n").unwrap();
+        let versions = record_hook_dirty_paths_at_path(
+            &ledger,
+            &BTreeMap::from([(root.clone(), vec![edited.clone()])]),
+            &HashSet::from([root.clone()]),
+        );
+        assert_eq!(versions.len(), 1);
+        live_drain_sent(&ledger, &root);
+
+        // Nothing changed: nothing is queued.
+        assert!(recheck_observed_at_path(&ledger, &root).is_empty());
+
+        // From a terminal, outside the session.
+        live_git(Path::new(&root), &["restore", "."]);
+        assert_eq!(
+            recheck_observed_at_path(&ledger, &root),
+            vec![edited.clone()]
+        );
+        let queued = live_dirty(&ledger, &root).into_keys().collect::<Vec<_>>();
+        assert_eq!(queued, vec![edited.clone()]);
+        let batch = build_ingest_batch(&queued, &root, None, MAX_DRAIN_FILES_PER_TURN);
+        assert_eq!(batch.files.len(), 1, "{batch:?}");
+        assert_eq!(batch.files[0]["content"], "fn a() {}\n");
+
+        // Sent again, it is not queued a third time.
+        live_drain_sent(&ledger, &root);
+        assert!(recheck_observed_at_path(&ledger, &root).is_empty());
+    }
+
+    /// Ticket 72415ca7: an untracked file the live index sent and that was
+    /// deleted since is queued again, by the look after a shell command, and
+    /// the drain builds its deletion.
+    #[tokio::test]
+    async fn ticket_72415ca7_a_deleted_untracked_file_is_queued_and_its_deletion_built() {
+        let (_dir, root, ledger) = live_checkout(&[("a.rs", "fn a() {}\n")]);
+        live_shell(Path::new(&root), "printf 'fn scratch() {}\\n' > scratch.rs");
+        let created = live_look(&ledger, &root).await;
+        let scratch = live_path(&root, "scratch.rs");
+        assert_eq!(created.recorded, vec![scratch.clone()], "{created:?}");
+        live_drain_sent(&ledger, &root);
+
+        // Gone, it no longer appears in `git status` at all.
+        live_shell(Path::new(&root), "rm scratch.rs");
+        let look = live_look(&ledger, &root).await;
+        assert!(look.recorded.is_empty(), "{look:?}");
+        assert_eq!(look.rechecked, vec![scratch.clone()], "{look:?}");
+        let queued = live_dirty(&ledger, &root).into_keys().collect::<Vec<_>>();
+        assert_eq!(queued, vec![scratch]);
+        let batch = build_ingest_batch(&queued, &root, None, MAX_DRAIN_FILES_PER_TURN);
+        assert!(batch.files.is_empty(), "{batch:?}");
+        assert_eq!(batch.deleted_paths, vec!["scratch.rs".to_string()]);
+    }
+
+    /// Ticket 72415ca7: what the live index remembers is bounded. Past the
+    /// bound the oldest paths are forgotten, and because a change to them
+    /// would no longer be noticed, the checkout is marked for a full scan. A
+    /// complete full scan forgets everything: the index then matches disk.
+    #[test]
+    fn ticket_72415ca7_past_its_bound_the_oldest_observed_paths_are_forgotten() {
+        let mut data =
+            json!({ "workspaces": { "/checkout": { "files": {}, "generation": "g1" } } });
+        let early = ts("2026-06-09T00:00:00Z");
+        let many = (0..MAX_OBSERVED_PATHS_PER_WORKSPACE)
+            .map(|index| (format!("/checkout/f{index:05}.rs"), "1:1".to_string()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(observe_in_ledger(&mut data, "/checkout", &many, early), 0);
+        assert_ne!(data["workspaces"]["/checkout"]["force_full"], json!(true));
+        // Outside the checkout, or a kind of file never indexed: not remembered.
+        let ignored = BTreeMap::from([
+            ("/elsewhere/x.rs".to_string(), "1:1".to_string()),
+            ("/checkout/image.png".to_string(), "1:1".to_string()),
+        ]);
+        assert_eq!(
+            observe_in_ledger(&mut data, "/checkout", &ignored, early),
+            0
+        );
+
+        let newest = BTreeMap::from([("/checkout/new.rs".to_string(), "2:2".to_string())]);
+        let later = ts("2026-06-09T01:00:00Z");
+        assert_eq!(observe_in_ledger(&mut data, "/checkout", &newest, later), 1);
+        let observed = observed_for_root(&data, "/checkout");
+        assert_eq!(observed.len(), MAX_OBSERVED_PATHS_PER_WORKSPACE);
+        assert!(observed.contains_key("/checkout/new.rs"));
+        assert!(
+            !observed.contains_key("/checkout/f00000.rs"),
+            "the oldest is forgotten"
+        );
+        assert_eq!(data["workspaces"]["/checkout"]["force_full"], json!(true));
+
+        // A complete full scan of the checkout clears what was remembered.
+        let again = apply_committed_watch_versions(
+            &mut data,
+            "/checkout",
+            &BTreeMap::new(),
+            PendingSubmissionMode::Full,
+            Some("g1"),
+            true,
+        );
+        assert!(!again);
+        assert!(observed_for_root(&data, "/checkout").is_empty());
+    }
+
+    #[test]
+    fn ticket_0176c376_status_output_is_read_to_its_last_complete_entry() {
+        let output = b" M src/a.rs\0?? notes.md\0R  new.rs\0old.rs\0?? dir/\0 D gone.rs\0?? cut";
+        let (paths, cut) = parse_porcelain_z(output);
+        assert_eq!(
+            paths,
+            vec!["src/a.rs", "notes.md", "new.rs", "old.rs", "gone.rs"]
+        );
+        assert!(cut, "the last entry was cut");
+        let (_, cut) = parse_porcelain_z(b" M a.rs\0");
+        assert!(!cut);
+    }
+
+    /// Ticket 0176c376, the boundary an edit made with the edit tool already
+    /// keeps: the nearest `.contextstream/config.json` above a file decides its
+    /// project. `git status` in a checkout also lists the files of a folder
+    /// linked to another project; they are not queued under the parent, where
+    /// they would be sent to the parent's index.
+    #[tokio::test]
+    async fn ticket_0176c376_a_folder_linked_to_another_project_is_not_queued_under_its_parent() {
+        let (_dir, root, ledger) = live_checkout(&[("a.rs", "fn a() {}\n")]);
+        let inner = Path::new(&root).join("inner");
+        std::fs::create_dir_all(inner.join(".contextstream")).unwrap();
+        std::fs::create_dir_all(inner.join("deep")).unwrap();
+        std::fs::write(inner.join(".contextstream").join("config.json"), "{}\n").unwrap();
+        std::fs::write(inner.join("theirs.rs"), "fn theirs() {}\n").unwrap();
+        std::fs::write(inner.join("deep").join("also.rs"), "fn also() {}\n").unwrap();
+        std::fs::write(live_path(&root, "ours.rs"), "fn ours() {}\n").unwrap();
+
+        let look = live_look(&ledger, &root).await;
+        assert_eq!(look.recorded, vec![live_path(&root, "ours.rs")], "{look:?}");
+        assert_eq!(
+            live_dirty(&ledger, &root).into_keys().collect::<Vec<_>>(),
+            vec![live_path(&root, "ours.rs")]
+        );
+    }
+
+    /// Tickets 0176c376 and 72415ca7: with as many paths remembered as the
+    /// bound allows, a look still queues a changed file it remembers, leaves a
+    /// file it has never seen to the full ingest, and forgets nothing: so it
+    /// forces no full scan, which thousands of changed files would otherwise
+    /// force again after every scan.
+    #[tokio::test]
+    async fn ticket_72415ca7_a_look_forgets_no_remembered_path_to_make_room() {
+        let (_dir, root, ledger) = live_checkout(&[("a.rs", "fn a() {}\n")]);
+        live_shell(Path::new(&root), "sed -i 's/fn a()/fn b()/' a.rs");
+        let first = live_look(&ledger, &root).await;
+        assert_eq!(first.recorded, vec![live_path(&root, "a.rs")], "{first:?}");
+        live_drain_sent(&ledger, &root);
+
+        // The bound is reached: files remembered as gone, which they are.
+        let filler = (1..MAX_OBSERVED_PATHS_PER_WORKSPACE)
+            .map(|index| {
+                (
+                    live_path(&root, &format!("gone{index:05}.rs")),
+                    OBSERVED_GONE.to_string(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        with_locked_dirty_ledger_at_path(&ledger, |data| {
+            assert_eq!(observe_in_ledger(data, &root, &filler, Utc::now()), 0);
+            ((), true)
+        })
+        .unwrap();
+        let remembered = || observed_for_root(&live_entry_ledger(&ledger), &root).len();
+        assert_eq!(remembered(), MAX_OBSERVED_PATHS_PER_WORKSPACE);
+
+        live_shell(
+            Path::new(&root),
+            "sed -i 's/fn b()/fn c()/' a.rs && echo 'fn n() {}' > never_seen.rs",
+        );
+        let look = live_look(&ledger, &root).await;
+        assert_eq!(look.recorded, vec![live_path(&root, "a.rs")], "{look:?}");
+        assert_eq!(look.deferred, 1, "{look:?}");
+        assert!(look.rechecked.is_empty(), "{look:?}");
+        assert_eq!(remembered(), MAX_OBSERVED_PATHS_PER_WORKSPACE);
+        assert_ne!(live_entry(&ledger, &root)["force_full"], json!(true));
+    }
+
+    /// The whole ledger, as it is on disk.
+    fn live_entry_ledger(ledger: &Path) -> Value {
+        with_locked_dirty_ledger_at_path(ledger, |data| (data.clone(), false)).unwrap()
     }
 }

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.131
+
+- Search answers no longer wait up to 2.5 s for related projects. The searches of the related projects in your working set now start beside the main search, and the answer waits at most a quarter of a second more for them once its own results are ready. Results and ranking for your own project are unchanged.
+
 ## 1.0.130
 
 - Try ContextStream as a guest inside your editor, with no sign-up. Setup's first choice is "Try it now as a guest", and with no credentials `init` offers the guest route first. `account(action="start_guest")` saves a guest key and the full tool set turns on in the same session.

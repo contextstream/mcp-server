@@ -10028,6 +10028,167 @@ mod scope_widening_tests {
         }
     }
 
+    /// A compact row's score is the API's own, or it is absent. The pass
+    /// that demotes a row holding none of the query's words used to write
+    /// a tenth of the score into the row, and it did not read `snippet`, so
+    /// a row whose only text is a snippet holding the word was shown at 9%
+    /// beside a row at 90% as if the API had scored them so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shown_score_is_the_apis_own_or_absent() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                let rows = if body.contains("backoff") {
+                    json!([
+                        {"id": "a", "file_path": "src/net/a.rs", "start_line": 3,
+                         "content": "let backoff = base * 2;", "score": 0.9},
+                        // Holds no word of the query: it goes last, with
+                        // the score the API gave it.
+                        {"id": "c", "file_path": "src/net/c.rs", "start_line": 5,
+                         "content": "fn unrelated() {}", "score": 0.6},
+                    ])
+                } else {
+                    json!([
+                        {"id": "a", "file_path": "src/net/a.rs", "start_line": 3,
+                         "content": "retry(request);", "score": 0.9},
+                        // Its only text is a snippet, which holds the word.
+                        {"id": "b", "file_path": "src/net/b.rs", "start_line": 7,
+                         "snippet": "retry once", "score": 0.9},
+                    ])
+                };
+                return (200, json!({"results": rows, "total": 2}).to_string());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "retry", "mode": "keyword", "limit": 5}))
+        })
+        .await
+        .expect("the search answers");
+        let text = text_of(&result);
+        let structured = result.structured_content.as_ref().unwrap();
+        let (rows, in_text) = row_order(&result);
+        assert_eq!(rows, ["src/net/a.rs", "src/net/b.rs"], "{text}");
+        assert_eq!(in_text, ["src/net/a.rs", "src/net/b.rs"], "{text}");
+        // The API scored both 0.9: no score tells them apart, and none is
+        // invented.
+        for row in structured["results"].as_array().unwrap() {
+            assert!(
+                row.get("score").is_none() || row["score"] == 0.9,
+                "{structured}"
+            );
+        }
+        assert!(!text.contains(" 9%"), "{text}");
+
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "backoff", "mode": "keyword", "limit": 5}))
+        })
+        .await
+        .expect("the search answers");
+        let text = text_of(&result);
+        let structured = result.structured_content.as_ref().unwrap();
+        let (rows, in_text) = row_order(&result);
+        assert_eq!(rows, ["src/net/a.rs", "src/net/c.rs"], "{text}");
+        assert_eq!(in_text, ["src/net/a.rs", "src/net/c.rs"], "{text}");
+        assert_eq!(structured["results"][0]["score"], 0.9, "{structured}");
+        assert_eq!(structured["results"][1]["score"], 0.6, "{structured}");
+        assert!(!text.contains(" 6%"), "{text}");
+    }
+
+    /// A row the tool found itself in the local checkout is not a row of
+    /// the API: it says where it came from (`source`), and it carries no
+    /// score, where it used to carry a made-up 1.0 with its source removed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_row_found_locally_says_so_and_carries_no_score() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("src")).unwrap();
+        std::fs::write(
+            temp.path().join("src/indexed.rs"),
+            "fn caller() {\n    retry_budget_local();\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            temp.path().join("src/not_indexed_yet.rs"),
+            "fn retry_budget_local() {}\n",
+        )
+        .unwrap();
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({
+                        "results": [
+                            {"id": "a", "file_path": "src/indexed.rs", "start_line": 2,
+                             "content": "    retry_budget_local();", "score": 0.6},
+                        ],
+                        "total": 1, "project_index_state": "ready",
+                    })
+                    .to_string(),
+                );
+            }
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let mut config = TestFixtures::test_config();
+        config.api_url = server.base_url.clone();
+        config.default_workspace_id = Some(workspace);
+        config.default_project_id = Some(project);
+        let client = ContextStreamClient::new(config.clone());
+        let session = Arc::new(SessionManager::new(client.clone(), config));
+        session
+            .update_scope(
+                Some(workspace),
+                Some(project),
+                Some(temp.path().to_string_lossy().into_owned()),
+            )
+            .await;
+        let keeper = create_mock_index_keeper(&client, &session);
+        let tool = SearchTool::new(
+            client,
+            session,
+            keeper,
+            mcp_types::atlas_layer::noop_layer(),
+        );
+        let result = tool
+            .execute(json!({
+                "query": "retry_budget_local", "mode": "keyword", "limit": 5,
+                "project_id": project, "workspace_id": workspace,
+            }))
+            .await
+            .expect("the search answers");
+        let text = text_of(&result);
+        let structured = result.structured_content.as_ref().unwrap();
+        let rows = structured["results"].as_array().unwrap();
+        let local = rows
+            .iter()
+            .find(|row| {
+                row["file_path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with("not_indexed_yet.rs"))
+            })
+            .unwrap_or_else(|| panic!("the local row is listed: {text}\n{structured}"));
+        assert!(local["source"].is_string(), "{structured}");
+        assert!(local.get("score").is_none(), "{structured}");
+        for row in rows {
+            assert!(
+                row.get("score").is_none() || row["score"] == 0.6,
+                "{structured}"
+            );
+        }
+        assert!(!text.contains("100%"), "{text}");
+    }
+
     /// An exhaustive search of an identifier that names no format resolves
     /// to `minimal`: the compact answer follows the format the search
     /// resolved to, so its rows carry no text.

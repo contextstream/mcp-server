@@ -251,7 +251,7 @@ mod tests {
             Some("api_exhaustive")
         );
         assert_eq!(
-            api_stage_key("/projects/0b6a6f0e-0000-4000-8000-000000000000/working-set"),
+            api_stage_key("/projects/11111111-1111-4111-8111-111111111111/working-set"),
             Some("api_working_set")
         );
         assert_eq!(

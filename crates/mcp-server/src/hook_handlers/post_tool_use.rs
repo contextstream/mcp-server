@@ -1166,9 +1166,9 @@ pub async fn handle() -> Result<()> {
     }
     let host_session = host_session_id(&input);
     let working_set_host = super::common::host_session_key(&input);
-    let (mut mirror_notes, reached_drain, working_set_note) = tokio::join!(
+    let (mut mirror_notes, recorded, working_set_note) = tokio::join!(
         mirror_repo_docs(&absolute_paths, host_session.as_deref()),
-        index_written_files(&cwd, &absolute_paths),
+        record_written_files(&cwd, &absolute_paths),
         super::working_set::observe_edits(working_set_host.as_deref(), &cwd, &absolute_paths)
     );
     // Edits in another project's checkout: say so before anything else.
@@ -1176,13 +1176,9 @@ pub async fn handle() -> Result<()> {
         mirror_notes.insert(0, note);
     }
 
-    // PostToolUse-tail drain: flush any edits recorded this turn that the
-    // single-file push didn't commit (e.g. a MultiEdit fan-out, or a push that
-    // returned 202). Cooldown-gated, so it's a cheap no-op on most calls and
-    // never blocks the hook beyond the deadline.
-    if reached_drain {
-        super::dirty_drain::drain_best_effort(std::time::Duration::from_millis(1200)).await;
-    }
+    // The edit is in the ledger. Sending it to the index is not the edit's to
+    // wait for: a process of its own does that (see `LIVE_INDEX_PUSH_HOOK`).
+    send_recorded_edits(&cwd, recorded, spawn_live_index_push).await;
 
     // Only re-prewarm after edits that touch dependency manifests, lockfiles, or
     // toolchain pins — SessionStart already warms the workspace, and spawning
@@ -1397,7 +1393,217 @@ async fn capture_exit_plan_mode(
     Ok(())
 }
 
-async fn index_written_files(cwd: &str, paths: &[String]) -> bool {
+/// The hook's name for the detached process that sends recorded edits to the
+/// live index (`contextstream-mcp hook live-index-push`, its job on stdin).
+///
+/// Until 1.0.131 the edit hook sent each edited file itself and waited for
+/// the answer: an ownership check, the upload, then a drain of up to 1.2 s.
+/// In recorded sessions on a 6,469-file repository that held the first edit of
+/// every file for 0.9 to 3.6 s (PostToolUse on Edit and Write: 5.8 s, 12.2 s
+/// and 26.0 s of three sessions), and a hook the editor stopped at its time
+/// limit left its upload half made. Now the hook records the edit in the
+/// ledger, which is local and durable, starts this process and returns. A
+/// search that follows waits for an upload still on its way
+/// (`dirty_drain::drain_now_sync`), so it finds what was just written, as it
+/// did when the edit itself waited.
+pub(crate) const LIVE_INDEX_PUSH_HOOK: &str = "live-index-push";
+
+/// How long the detached process may spend on what an upload left to send.
+const LIVE_INDEX_PUSH_TAIL: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// What an edit left to send: each edited path with its checkout's ledger
+/// root and binding, and the version the ledger gave this edit of it.
+struct RecordedEdits {
+    targets: Vec<(String, String, Option<ProjectConfig>)>,
+    versions: std::collections::BTreeMap<String, String>,
+}
+
+impl RecordedEdits {
+    /// The paths an upload would be tried for, each with its version: an
+    /// indexable file, in a checkout linked to a project, that the ledger
+    /// recorded.
+    fn to_send(&self) -> Vec<(&str, &str)> {
+        self.targets
+            .iter()
+            .filter(|(path, _, config)| {
+                should_index(path)
+                    && config
+                        .as_ref()
+                        .is_some_and(|config| config.project_root.is_some())
+            })
+            .filter_map(|(path, _, _)| {
+                self.versions
+                    .get(path)
+                    .map(|version| (path.as_str(), version.as_str()))
+            })
+            .collect()
+    }
+
+    /// The job handed to the detached process: where the session works and
+    /// which edits to send. It carries no credential; the process reads the
+    /// checkout's own configuration, as the hook does.
+    fn job(&self, cwd: &str) -> Option<Value> {
+        let edits = self.to_send();
+        if edits.is_empty() {
+            return None;
+        }
+        Some(serde_json::json!({
+            "cwd": cwd,
+            "edits": edits
+                .into_iter()
+                .map(|(path, version)| serde_json::json!({"path": path, "version": version}))
+                .collect::<Vec<_>>(),
+        }))
+    }
+}
+
+/// How one recorded edit's upload came out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditPush {
+    /// Nothing to send for this path (not indexable, no linked checkout).
+    Skipped,
+    /// The upload was tried; the drain reconciles what it left.
+    Tried,
+    /// Another upload holds the checkout's slot: this edit waits in the ledger.
+    Held,
+}
+
+/// Hand what an edit recorded to `spawn`, the detached sender. Nothing is
+/// sent from here, so the edit waits for no network call. Only when no second
+/// process can be started is it sent from the hook, as it was before.
+async fn send_recorded_edits(
+    cwd: &str,
+    recorded: Option<RecordedEdits>,
+    spawn: impl FnOnce(&Value) -> bool,
+) {
+    let Some(recorded) = recorded else {
+        return;
+    };
+    let Some(job) = recorded.job(cwd) else {
+        return;
+    };
+    if spawn(&job) {
+        return;
+    }
+    if push_recorded_edits(cwd, recorded).await != EditPush::Skipped {
+        super::dirty_drain::drain_best_effort(std::time::Duration::from_millis(1200)).await;
+    }
+}
+
+/// Start the detached sender for `job`. False when it could not be started.
+fn spawn_live_index_push(job: &Value) -> bool {
+    use std::io::Write;
+
+    // A unit test's own binary is not the hook binary.
+    if cfg!(test) {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let mut command = Command::new(exe);
+    command
+        .args(["hook", LIVE_INDEX_PUSH_HOOK])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        return false;
+    };
+    stdin.write_all(job.to_string().as_bytes()).is_ok()
+}
+
+/// Start the detached process for the drain a session start owes: what
+/// earlier sessions left unsent. False when it could not be started.
+pub(crate) fn spawn_session_start_drain(cwd: &str) -> bool {
+    spawn_live_index_push(&serde_json::json!({"cwd": cwd, "drain": SESSION_START_DRAIN}))
+}
+
+/// The job that asks the detached process for a session start's drain.
+const SESSION_START_DRAIN: &str = "session-start";
+
+/// The edits a job names: each path with the version the hook recorded.
+fn live_index_push_edits(job: &Value) -> Vec<(String, String)> {
+    job.get("edits")
+        .and_then(Value::as_array)
+        .map(|edits| {
+            edits
+                .iter()
+                .filter_map(|edit| {
+                    Some((
+                        edit.get("path")?.as_str()?.to_owned(),
+                        edit.get("version")?.as_str()?.to_owned(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The detached sender: send the edits its job names, then what that left.
+pub(crate) async fn run_live_index_push() -> Result<()> {
+    let job = read_stdin_json().unwrap_or(Value::Null);
+    let Some(cwd) = job
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|cwd| !cwd.trim().is_empty())
+        .map(str::to_owned)
+    else {
+        return Ok(());
+    };
+    if job.get("drain").and_then(Value::as_str) == Some(SESSION_START_DRAIN) {
+        super::dirty_drain::drain_at_session_start(std::time::Duration::from_secs(60)).await;
+        return Ok(());
+    }
+    let edits = live_index_push_edits(&job);
+    if edits.is_empty() {
+        return Ok(());
+    }
+    let paths: Vec<String> = edits.iter().map(|(path, _)| path.clone()).collect();
+    let recorded = RecordedEdits {
+        targets: checkout_targets(&cwd, &paths).0,
+        versions: edits.into_iter().collect(),
+    };
+    match push_recorded_edits(&cwd, recorded).await {
+        EditPush::Skipped => {}
+        // What the upload did not commit (a push answered 202, the rest of a
+        // patch). Cooldown-gated, as the hook's own drain was.
+        EditPush::Tried => super::dirty_drain::drain_best_effort(LIVE_INDEX_PUSH_TAIL).await,
+        // Another sender has the checkout's one slot. Its upload ends within
+        // seconds; then this edit goes, with whatever else is waiting.
+        EditPush::Held => {
+            super::dirty_drain::flush_after_uploads_in_flight(&cwd, LIVE_INDEX_PUSH_TAIL).await
+        }
+    }
+    Ok(())
+}
+
+/// Each path with its checkout's ledger root and binding, the paths of each
+/// checkout, and the roots that are linked to a project.
+#[allow(clippy::type_complexity)]
+fn checkout_targets(
+    cwd: &str,
+    paths: &[String],
+) -> (
+    Vec<(String, String, Option<ProjectConfig>)>,
+    std::collections::BTreeMap<String, Vec<String>>,
+    std::collections::HashSet<String>,
+) {
     use std::collections::{BTreeMap, HashSet};
 
     let mut bound_roots = HashSet::new();
@@ -1426,9 +1632,16 @@ async fn index_written_files(cwd: &str, paths: &[String]) -> bool {
                 .entry(root.clone())
                 .or_default()
                 .push(path.clone());
-            (root, config)
+            (path.clone(), root, config)
         })
         .collect();
+    (targets, checkouts, bound_roots)
+}
+
+/// Record the edited files in the dirty ledger: local, durable, and all an
+/// edit waits for. `None` when the ledger could not be written.
+async fn record_written_files(cwd: &str, paths: &[String]) -> Option<RecordedEdits> {
+    let (targets, checkouts, bound_roots) = checkout_targets(cwd, paths);
     let versions = match tokio::task::spawn_blocking(move || {
         super::dirty_drain::record_hook_dirty_paths(&checkouts, &bound_roots)
     })
@@ -1437,15 +1650,37 @@ async fn index_written_files(cwd: &str, paths: &[String]) -> bool {
         Ok(versions) => versions,
         Err(error) => {
             tracing::warn!(%error, "Could not record hook edits in the dirty ledger");
-            return false;
+            return None;
         }
     };
+    Some(RecordedEdits { targets, versions })
+}
 
-    let mut reached_drain = false;
-    for (path, (root, config)) in paths.iter().zip(targets) {
-        reached_drain |= index_written_file(cwd, path, &root, config, versions.get(path)).await;
+/// Send each recorded edit. The strongest outcome of the lot: `Held` when any
+/// edit found the checkout's slot taken, else `Tried` when any was tried.
+async fn push_recorded_edits(cwd: &str, recorded: RecordedEdits) -> EditPush {
+    let mut outcome = EditPush::Skipped;
+    for (path, root, config) in recorded.targets {
+        let pushed =
+            index_written_file(cwd, &path, &root, config, recorded.versions.get(&path)).await;
+        outcome = match (outcome, pushed) {
+            (EditPush::Held, _) | (_, EditPush::Held) => EditPush::Held,
+            (EditPush::Tried, _) | (_, EditPush::Tried) => EditPush::Tried,
+            _ => EditPush::Skipped,
+        };
     }
-    reached_drain
+    outcome
+}
+
+/// Record the edited files and send them from this process: what the hook did
+/// for every edit until the upload got a process of its own. True when an
+/// upload was tried or is waiting.
+#[cfg(test)]
+async fn index_written_files(cwd: &str, paths: &[String]) -> bool {
+    match record_written_files(cwd, paths).await {
+        Some(recorded) => push_recorded_edits(cwd, recorded).await != EditPush::Skipped,
+        None => false,
+    }
 }
 
 /// Push one recorded edit. The exact saved version is used to finish its
@@ -1456,9 +1691,9 @@ async fn index_written_file(
     ledger_root: &str,
     project_config: Option<ProjectConfig>,
     version: Option<&String>,
-) -> bool {
+) -> EditPush {
     if !should_index(absolute_path) {
-        return false;
+        return EditPush::Skipped;
     }
 
     if let Some(config) = project_config {
@@ -1470,7 +1705,7 @@ async fn index_written_file(
         // root here.
         if let Some(tracked_root) = config.project_root.clone() {
             let Some(version) = version else {
-                return false;
+                return EditPush::Skipped;
             };
             let submitted_versions =
                 std::collections::BTreeMap::from([(absolute_path.to_owned(), version.clone())]);
@@ -1480,7 +1715,7 @@ async fn index_written_file(
             )
             .is_err()
             {
-                return false;
+                return EditPush::Skipped;
             }
             let checkout_guard = match ContextStreamClient::checkout_guard_for_scope(
                 &tracked_root,
@@ -1489,7 +1724,7 @@ async fn index_written_file(
             ) {
                 Ok(guard) => guard,
                 Err(_) => {
-                    return false;
+                    return EditPush::Skipped;
                 }
             };
             let Some(reservation) = super::dirty_drain::reserve_pending_submission(
@@ -1509,7 +1744,7 @@ async fn index_written_file(
                 // Answering "nothing to drain" here left every later edit of
                 // such a path unsent for the rest of the session (ticket
                 // f5d0441c).
-                return true;
+                return EditPush::Held;
             };
 
             let (files, deleted_paths) = match ContextStreamClient::targeted_text_file_decision(
@@ -1521,7 +1756,7 @@ async fn index_written_file(
                 TargetedFileDecision::Reject => {
                     let _ =
                         super::dirty_drain::cancel_pending_submission(ledger_root, &reservation);
-                    return false;
+                    return EditPush::Skipped;
                 }
             };
 
@@ -1535,7 +1770,7 @@ async fn index_written_file(
                     && fresh.project_root.as_deref() == Some(tracked_root.as_str())
             }) else {
                 let _ = super::dirty_drain::cancel_pending_submission(ledger_root, &reservation);
-                return false;
+                return EditPush::Skipped;
             };
             let client = build_hook_client(&fresh_config);
             // Automatic edits are checkout-scoped and never replace another
@@ -1567,7 +1802,7 @@ async fn index_written_file(
             }
         }
     }
-    true
+    EditPush::Tried
 }
 
 // ============================================================================
@@ -1818,6 +2053,147 @@ mod tests {
                 .collect();
         assert_eq!(recorded, paths.into_iter().collect());
         fs2::FileExt::unlock(&lock).unwrap();
+    }
+
+    /// Film 3, 2026-12-01: PostToolUse on Edit and Write held the first edit of
+    /// every file for 0.9 to 3.6 s, because the hook sent the file to the index
+    /// itself and waited for the answer. The edit is now recorded and handed to
+    /// a process of its own; the hook makes no network call.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_edit_is_recorded_and_handed_to_the_sender_without_a_network_call() {
+        const CHILD: &str = "EDIT_HANDED_TO_SENDER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "hook_handlers::post_tool_use::tests::an_edit_is_recorded_and_handed_to_the_sender_without_a_network_call", "--nocapture"])
+                .env("HOME", home.path())
+                .env(CHILD, "1")
+                .env_remove("CONTEXTSTREAM_API_KEY")
+                .env_remove("CONTEXTSTREAM_API_URL")
+                .env_remove("CONTEXTSTREAM_PROJECT_ID")
+                .env_remove("CONTEXTSTREAM_WORKSPACE_ID")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let home = dirs::home_dir().unwrap();
+        let root = home.join("checkout");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        write_repo_config(&root, Uuid::new_v4());
+        // An API that takes a connection and never answers: a hook that sent
+        // the edit itself would wait on it.
+        let api = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        api.set_nonblocking(true).unwrap();
+        std::fs::write(
+            root.join(".mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "contextstream": {
+                        "env": {
+                            "CONTEXTSTREAM_API_KEY": "test-api-key",
+                            "CONTEXTSTREAM_API_URL": format!("http://{}", api.local_addr().unwrap()),
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let file = root.join("src").join("lib.rs");
+        std::fs::write(&file, "pub fn edited() {}\n").unwrap();
+        let cwd = root.to_str().unwrap();
+        let paths = vec![file.to_string_lossy().into_owned()];
+        assert!(
+            find_project_config(&paths[0], cwd).is_some_and(|config| config.project_root.is_some()),
+            "the checkout is linked"
+        );
+
+        let started = std::time::Instant::now();
+        let recorded = record_written_files(cwd, &paths).await;
+        let mut jobs = Vec::new();
+        send_recorded_edits(cwd, recorded, |job| {
+            jobs.push(job.clone());
+            true
+        })
+        .await;
+        let took = started.elapsed();
+
+        assert!(
+            took < std::time::Duration::from_millis(750),
+            "the edit waited {took:?}"
+        );
+        assert!(
+            matches!(api.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "the edit hook called the API"
+        );
+        // One job: this edit, at the version the ledger holds for it, and no credential.
+        assert_eq!(jobs.len(), 1, "{jobs:?}");
+        assert_eq!(jobs[0]["cwd"], cwd);
+        let edits = live_index_push_edits(&jobs[0]);
+        assert_eq!(edits.len(), 1, "{edits:?}");
+        assert_eq!(edits[0].0, paths[0]);
+        let ledger_root = std::fs::canonicalize(&root)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let in_ledger =
+            super::super::dirty_drain::snapshot_dirty_path_versions(&ledger_root, &paths);
+        assert_eq!(in_ledger.get(&paths[0]), Some(&edits[0].1), "{in_ledger:?}");
+        assert!(!jobs[0].to_string().contains("test-api-key"));
+
+        // A file the index does not take, and a folder linked to no project:
+        // recorded or not, there is nothing to send and no process is started.
+        let notes = root.join("notes.bin");
+        std::fs::write(&notes, [0u8, 159, 146, 150]).unwrap();
+        let unlinked = home.join("scratch");
+        std::fs::create_dir_all(&unlinked).unwrap();
+        let loose = unlinked.join("main.rs");
+        std::fs::write(&loose, "fn main() {}\n").unwrap();
+        for (cwd, path) in [(cwd, &notes), (unlinked.to_str().unwrap(), &loose)] {
+            let paths = vec![path.to_string_lossy().into_owned()];
+            let recorded = record_written_files(cwd, &paths).await;
+            let mut started_sender = false;
+            send_recorded_edits(cwd, recorded, |_| {
+                started_sender = true;
+                true
+            })
+            .await;
+            assert!(!started_sender, "{} started a sender", path.display());
+        }
+        assert!(
+            matches!(api.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "an edit with nothing to send called the API"
+        );
+    }
+
+    #[test]
+    fn the_senders_job_names_each_edit_once_with_its_version() {
+        let job = serde_json::json!({
+            "cwd": "/work/app",
+            "edits": [
+                {"path": "/work/app/src/a.rs", "version": "v-a"},
+                {"path": "/work/app/src/b.rs", "version": "v-b"},
+                {"path": "/work/app/src/c.rs"},
+                "not an edit",
+            ],
+        });
+        assert_eq!(
+            live_index_push_edits(&job),
+            vec![
+                ("/work/app/src/a.rs".to_string(), "v-a".to_string()),
+                ("/work/app/src/b.rs".to_string(), "v-b".to_string()),
+            ]
+        );
+        assert!(live_index_push_edits(&serde_json::json!({"cwd": "/work/app"})).is_empty());
+        assert!(live_index_push_edits(&Value::Null).is_empty());
     }
 
     #[test]

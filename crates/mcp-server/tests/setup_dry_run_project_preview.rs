@@ -251,7 +251,7 @@ async fn setup_yes_dry_run_in_new_repo_previews_project_files_and_hooks_without_
     // appear in the dry-run preview.
     for expected_path in [
         repo.join(".mcp.json"),
-        repo.join("CLAUDE.md"),
+        repo.join(".claude/rules/contextstream.md"),
         repo.join("AGENTS.md"),
         repo.join(".contextstream/config.json"),
         repo.join(".git/hooks/post-commit"),

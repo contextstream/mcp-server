@@ -3,59 +3,110 @@
 //! tool and, where the tool does not take it, runs it right here.
 //!
 //! Only a Claude Code `Bash` call is changed, only when the hints the server
-//! keeps (`mcp_client::command_hints`) say a tool takes the command as typed,
-//! and only the command: the hook answers with the call's own input, its
-//! `command` replaced by
+//! keeps (`mcp_client::command_hints`) say a tool takes the command as typed
+//! and what this machine knows says the hosted runner helps
+//! (`mcp_client::check_routing`: the program is not installed here, the check
+//! was slow here, or there is no warm build cache for it; a formatter and a
+//! check that is fast here are left as typed), and only the command: the hook
+//! answers with the call's own input, its `command` replaced by
 //! `'<this binary>' run --tool <name> -- '<the command as typed>'`.
 //! The hook makes no network call and gives no permission decision, so what
 //! the editor would have asked about the original command it asks about the
 //! changed one, which it shows.
 
+use mcp_client::check_routing;
 use mcp_client::command_hints::{self, shell_quote};
 use serde_json::{json, Value};
+use std::path::Path;
 
 /// What the hook says to the editor about the model of the change.
 const NOTE: &str = "This command was handed to `contextstream-mcp run`, which sends it to a tool your ContextStream account has for it when that tool takes it, and otherwise runs it here. Its output and exit status are the command's own; the last line says if it ran remotely.";
 
-/// The hook's answer for a `Bash` call whose command a tool takes, or `None`
-/// to leave the call as it is.
-pub fn rewritten_bash(tool_input: &Value, cwd: &str) -> Option<Value> {
-    if command_hints::off_in_env() {
-        return None;
-    }
-    let _ = tool_input.get("command")?.as_str()?;
-    let config = super::common::load_config(cwd);
-    if !config.is_configured() {
-        return None;
-    }
-    let cache = command_hints::read(
-        &command_hints::local_identity(&config.api_key),
-        &config.api_url,
-    )?;
-    let binary = std::env::current_exe().ok()?;
-    rewrite_with_cache(tool_input, &binary.to_string_lossy(), &cache)
+/// What the hook makes of a `Bash` call.
+#[derive(Debug, Default, PartialEq)]
+pub struct Rewrite {
+    /// The hook's answer when a check of the line goes to the hosted runner;
+    /// `None` leaves the call as it is.
+    pub output: Option<Value>,
+    /// The checks of the line a tool takes that stay on this machine.
+    pub kept_here: Vec<String>,
 }
 
+/// What the hook makes of a `Bash` call: its answer when a check of the line
+/// goes to the hosted runner (a tool takes it, and the hosted runner helps
+/// with it), and the checks the line keeps on this machine.
+pub fn routed_bash(tool_input: &Value, cwd: &str) -> Rewrite {
+    let read = || {
+        if command_hints::off_in_env() {
+            return None;
+        }
+        let _ = tool_input.get("command")?.as_str()?;
+        let config = super::common::load_config(cwd);
+        if !config.is_configured() {
+            return None;
+        }
+        let cache = command_hints::read(
+            &command_hints::local_identity(&config.api_key),
+            &config.api_url,
+        )?;
+        let binary = std::env::current_exe().ok()?;
+        Some((cache, binary))
+    };
+    let Some((cache, binary)) = read() else {
+        return Rewrite::default();
+    };
+    rewrite_routed(tool_input, &binary.to_string_lossy(), &cache, &|check| {
+        check_routing::route(check, Path::new(cwd)).is_hosted()
+    })
+}
+
+/// Every check a tool takes goes to it: what the hook did before it asked
+/// where a check is better run.
+#[cfg(test)]
 fn rewrite_with_cache(
     tool_input: &Value,
     binary: &str,
     cache: &command_hints::Cache,
 ) -> Option<Value> {
-    let command = tool_input.get("command")?.as_str()?;
+    rewrite_routed(tool_input, binary, cache, &|_| true).output
+}
+
+/// Hand the checks of the line to `run` that a tool takes and `hosted` says
+/// belong on the hosted runner; the others stay as typed and are named in
+/// [`Rewrite::kept_here`].
+fn rewrite_routed(
+    tool_input: &Value,
+    binary: &str,
+    cache: &command_hints::Cache,
+    hosted: &dyn Fn(&str) -> bool,
+) -> Rewrite {
+    let mut rewrite = Rewrite::default();
+    let Some(command) = tool_input.get("command").and_then(Value::as_str) else {
+        return rewrite;
+    };
     let prefix = format!("{} run ", shell_quote(binary));
     // Already handed to `run`: never wrap a second time.
     if command.contains(&prefix) {
-        return None;
+        return rewrite;
     }
     // A line that names the switch as off runs as typed: the person or the agent said where.
     if command_hints::off_in_command(command) {
-        return None;
+        return rewrite;
     }
     if let Some(tool) = cache.tool_for(command) {
-        return wrap(tool_input, binary, &tool.name, command);
+        if hosted(command) {
+            rewrite.output = wrap(tool_input, binary, &tool.name, command);
+        } else {
+            rewrite.kept_here.push(command.trim().to_string());
+        }
+        return rewrite;
     }
-    let rewritten = rewrite_wrapped_command(command, &prefix, cache)?;
-    Some(build_rewrite_output(tool_input, rewritten))
+    if let Some(rewritten) =
+        rewrite_wrapped_command(command, &prefix, cache, hosted, &mut rewrite.kept_here)
+    {
+        rewrite.output = Some(build_rewrite_output(tool_input, rewritten));
+    }
+    rewrite
 }
 
 /// The hook's answer that replaces `command` in `tool_input` with `run` of it.
@@ -559,6 +610,8 @@ fn rewrite_wrapped_command(
     command: &str,
     prefix: &str,
     cache: &command_hints::Cache,
+    hosted: &dyn Fn(&str) -> bool,
+    kept_here: &mut Vec<String>,
 ) -> Option<String> {
     let tokens = tokenize_shell(command)?;
     if tokens.is_empty() {
@@ -651,6 +704,10 @@ fn rewrite_wrapped_command(
             continue;
         }
         if let Some(tool) = cache.tool_for(candidate) {
+            if !hosted(candidate) {
+                kept_here.push(candidate.to_string());
+                continue;
+            }
             replacements.push((
                 cmd_start,
                 cmd_end,
@@ -760,9 +817,11 @@ mod tests {
 
     #[test]
     fn only_a_command_given_is_looked_at() {
-        assert!(rewritten_bash(&json!({"description": "x"}), "/tmp").is_none());
-        assert!(rewritten_bash(&json!({"command": 7}), "/tmp").is_none());
-        assert!(rewritten_bash(&Value::Null, "/tmp").is_none());
+        assert!(routed_bash(&json!({"description": "x"}), "/tmp")
+            .output
+            .is_none());
+        assert!(routed_bash(&json!({"command": 7}), "/tmp").output.is_none());
+        assert!(routed_bash(&Value::Null, "/tmp").output.is_none());
     }
 
     fn test_cache() -> command_hints::Cache {
@@ -782,6 +841,51 @@ mod tests {
                 },
             }],
         )
+    }
+
+    /// Film 3, 2026-12-01: every check a tool took was sent to the hosted
+    /// runner, on a machine that ran each of them faster. Now only a check the
+    /// hosted runner helps with is handed to `run`; the others stay as typed.
+    #[test]
+    fn only_the_checks_the_hosted_runner_helps_with_are_handed_to_run() {
+        let cache = test_cache();
+        let bin = "/usr/local/bin/contextstream-mcp";
+        let input = |command: &str| json!({"command": command, "description": "Check"});
+        // This machine runs clippy fast; the test suite is slow here.
+        let hosted = |check: &str| check.contains("cargo test");
+
+        // A line whose only check stays here is not changed at all.
+        let kept = rewrite_routed(&input("cargo clippy --workspace"), bin, &cache, &hosted);
+        assert_eq!(kept.output, None);
+        assert_eq!(kept.kept_here, vec!["cargo clippy --workspace".to_string()]);
+
+        // A line with both: only the check that goes there is wrapped, and
+        // chaining with `&&` or `;` is no obstacle.
+        let line = "sed -i s/a/b/ src/lib.rs && cargo clippy --workspace; cargo test -p api 2>&1 | tail -5";
+        let mixed = rewrite_routed(&input(line), bin, &cache, &hosted);
+        assert_eq!(
+            mixed.output.as_ref().unwrap()["hookSpecificOutput"]["updatedInput"]["command"],
+            format!(
+                "sed -i s/a/b/ src/lib.rs && cargo clippy --workspace; '{bin}' run --tool 'check' -- 'cargo test -p api' 2>&1 | tail -5"
+            )
+        );
+        assert_eq!(
+            mixed.kept_here,
+            vec!["cargo clippy --workspace".to_string()]
+        );
+
+        // Nothing a tool takes: nothing sent, nothing kept.
+        let none = rewrite_routed(&input("ls -la && git status"), bin, &cache, &hosted);
+        assert_eq!(none, Rewrite::default());
+
+        // The switch on the line still keeps everything as typed, and is not timed as a check.
+        let off = rewrite_routed(
+            &input("CONTEXTSTREAM_HOSTED_TOOLS=off cargo test -p api"),
+            bin,
+            &cache,
+            &|_| true,
+        );
+        assert_eq!(off, Rewrite::default());
     }
 
     #[test]

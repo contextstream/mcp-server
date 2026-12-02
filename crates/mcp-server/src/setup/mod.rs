@@ -2399,10 +2399,12 @@ pub async fn update_rules_scoped(
 
         // Update project rules (some clients, e.g. Claude Desktop, have none)
         let mut project_note = None;
+        let mut moved_note = None;
         if include_project && editor.rules_path(Some(&cwd)).is_some() {
             // The global rules above are written first, so the form sees them.
             let (form, reason) =
                 rules::project_rules_decision_after(editor, updated.contains(&"global rules"));
+            let retired = rules::retired_project_rules_files(editor, &cwd);
             match rules::write_project_rules_as(
                 editor,
                 &cwd,
@@ -2414,6 +2416,7 @@ pub async fn update_rules_scoped(
                 Ok(()) => {
                     updated.push("project rules");
                     project_note = reason.describe(editor, form);
+                    moved_note = rules::retired_project_rules_line(editor, &cwd, &retired);
                 }
                 Err(e) => {
                     warn!("project rules for {}: {}", editor.display_name(), e);
@@ -2431,6 +2434,9 @@ pub async fn update_rules_scoped(
         }
         if let Some(project_note) = project_note {
             note!("  {project_note}");
+        }
+        if let Some(moved_note) = moved_note {
+            note!("  {moved_note}");
         }
     }
 
@@ -5078,6 +5084,7 @@ pub(crate) async fn configure_editor_with_workspace_and_project_name(
         // every editor reading it loads the whole block from its global file.
         let (form, reason) =
             rules::project_rules_decision_after(editor, rules_targets.contains(&"global"));
+        let retired = rules::retired_project_rules_files(editor, project_path);
         match rules::write_project_rules_as(
             editor,
             project_path,
@@ -5089,6 +5096,11 @@ pub(crate) async fn configure_editor_with_workspace_and_project_name(
             Ok(()) => {
                 rules_targets.push("project");
                 rules_notes.extend(reason.describe(editor, form));
+                rules_notes.extend(rules::retired_project_rules_line(
+                    editor,
+                    project_path,
+                    &retired,
+                ));
             }
             Err(e) => {
                 warn!(

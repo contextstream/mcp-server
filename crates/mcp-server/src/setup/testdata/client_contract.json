@@ -902,19 +902,20 @@
       },
       "paths": {
         "cleanup_rules_global": [],
-        "cleanup_rules_project": [],
+        "cleanup_rules_project": [
+          "<project>/CLAUDE.md",
+          "<project>/.claude/CLAUDE.md"
+        ],
         "hooks_config": "~/.claude/settings.json",
         "legacy_mcp_config": [
           "~/.claude/mcp.json"
         ],
         "legacy_rules_global": [],
-        "legacy_rules_project": [
-          "<project>/.claude/CLAUDE.md"
-        ],
+        "legacy_rules_project": [],
         "mcp_config": "~/.claude.json",
         "project_mcp_config": "<project>/.mcp.json",
         "rules_global": "~/.claude/CLAUDE.md",
-        "rules_project": "<project>/CLAUDE.md"
+        "rules_project": "<project>/.claude/rules/contextstream.md"
       },
       "writes": {
         "global_local": {

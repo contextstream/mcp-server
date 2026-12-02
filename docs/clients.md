@@ -12,7 +12,7 @@ contextstream-mcp setup --editors=kimi,qwen,zed
 <!-- BEGIN GENERATED: contextstream-mcp clients --format markdown -->
 | Client | `--editors` id | MCP config | Project config | Project rules | Hooks |
 |---|---|---|---|---|---|
-| Claude Code | `claude` | `~/.claude.json` | `.mcp.json` | `CLAUDE.md` | yes |
+| Claude Code | `claude` | `~/.claude.json` | `.mcp.json` | `.claude/rules/contextstream.md` | yes |
 | Cursor | `cursor` | `~/.cursor/mcp.json` | `.cursor/mcp.json` | `.cursor/rules/contextstream.mdc` | yes |
 | Windsurf | `windsurf` | `~/.codeium/windsurf/mcp_config.json` | — | `.windsurf/rules/contextstream.md` | yes |
 | GitHub Copilot (VS Code) | `copilot` | `<VS Code user dir>/mcp.json` | `.vscode/mcp.json` | `.github/copilot-instructions.md` | — |

@@ -231,6 +231,8 @@ async fn hosted_run_verbose_shows_the_call_id_and_the_decline() {
     let cli = Cli::new(api);
     for verbose in [false, true] {
         let options = if verbose { &["-v"][..] } else { &[] };
+        // Each of these two runs asks the host: what the first one learned is set aside.
+        let _ = std::fs::remove_file(cli.hints_dir().join("check-times.json"));
         let output = cli.run(options).output().await.unwrap();
         assert_local(&output);
         let text = String::from_utf8(output.stderr).unwrap();
@@ -246,6 +248,12 @@ async fn hosted_run_verbose_shows_the_call_id_and_the_decline() {
             "{text}"
         );
     }
+    // A command the host declined is not sent to it again for a day: it runs
+    // here at once, with no call (the worker has no third answer to give) and
+    // nothing to explain.
+    let again = cli.run(&["-v"]).output().await.unwrap();
+    assert_local(&again);
+    assert!(again.stderr.is_empty(), "{again:?}");
     worker.await.unwrap();
 }
 

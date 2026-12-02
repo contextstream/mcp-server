@@ -294,7 +294,7 @@ fn canonical_steps(harness_id: Option<HarnessId>) -> Vec<HarnessTeachingStep> {
         HarnessTeachingStep {
             id: HarnessTeachingStepId::SearchBeforeLocalDiscovery,
             title: "Search before local discovery".to_string(),
-            requirement: "Use ContextStream search before broad local code or file discovery. Read the returned paths; use local discovery only after a targeted zero-result retry or for known-new edits.".to_string(),
+            requirement: "Use ContextStream search before broad local code or file discovery. Work from the lines it returns, several files a step; search locally only after a zero-result retry.".to_string(),
             canonical_calls: vec![search],
         },
         HarnessTeachingStep {

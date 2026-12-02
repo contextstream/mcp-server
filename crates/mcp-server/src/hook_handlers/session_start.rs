@@ -101,11 +101,17 @@ pub async fn handle() -> Result<()> {
             crate::guest_trial::session_start_hook_line(&config.api_url, &config.api_key).await
         }
     };
-    let ((restored_context, context, standing_rules, refreshed_hints), _, guest_line) = tokio::join!(
-        context_fut,
-        super::dirty_drain::drain_at_session_start(std::time::Duration::from_secs(8)),
-        guest_fut,
-    );
+    // The drain can take seconds (an upload that does not answer held one
+    // recorded session's start for 8.0 s). A process of its own does it; the
+    // session's first search waits for an upload still on its way
+    // (`dirty_drain::drain_now_sync`), so it sees what the drain sent.
+    let drain_fut = async {
+        if !super::post_tool_use::spawn_session_start_drain(&cwd) {
+            super::dirty_drain::drain_at_session_start(std::time::Duration::from_secs(8)).await;
+        }
+    };
+    let ((restored_context, context, standing_rules, refreshed_hints), _, guest_line) =
+        tokio::join!(context_fut, drain_fut, guest_fut);
 
     let mut output_text = String::from("\u{2b21} ContextStream \u{2014} Smart Context & Memory\n");
     let harness_id = if super::input_is_cursor(&input) {
@@ -117,6 +123,11 @@ pub async fn handle() -> Result<()> {
     output_text.push('\n');
     output_text.push_str(&teaching.rendered_guidance);
     output_text.push('\n');
+    if let Some(line) = linked_init_line(&cwd, &config) {
+        output_text.push('\n');
+        output_text.push_str(&line);
+        output_text.push('\n');
+    }
 
     // Add index status info
     match index_info {
@@ -201,7 +212,7 @@ pub async fn handle() -> Result<()> {
         "\n\n📜 Past sessions are indexed (transcripts + snapshots at turning points). Continuing prior work?\n\
          1. `mcp__contextstream__session(action=\"recall\", query=\"...\")` — ranked fusion across transcripts/snapshots/docs/decisions.\n\
          2. If `recall` is thin: `mcp__contextstream__memory(action=\"search_transcripts\", query=\"...\")` for full-text, or `mcp__contextstream__memory(action=\"list_events\", event_type=\"session_snapshot\")` for turning-point bookmarks.\n\
-         3. End of this session: save a snapshot so the next one picks up — `mcp__contextstream__session(action=\"capture\", event_type=\"session_snapshot\", title=\"...\", content=\"...\")`."
+         This session is saved the same way as it goes: no closing snapshot call is needed."
     );
 
     // Knowledge-first pathway for non-code lookups — the answer to "how do
@@ -245,8 +256,33 @@ pub async fn handle() -> Result<()> {
     Ok(())
 }
 
+/// For a folder linked to a project: the `init` call with its real values, so
+/// the agent copies it instead of working out placeholders. One recorded
+/// session ran `git remote get-url origin` only because the generic call
+/// showed `repository_url="<git remote get-url origin>"`; with a project id,
+/// `init` needs no repository URL.
+fn linked_init_line(cwd: &str, config: &ApiConfig) -> Option<String> {
+    let id = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| uuid::Uuid::parse_str(value).is_ok())
+            .map(str::to_string)
+    };
+    let (workspace, project) = (id(&config.workspace_id)?, id(&config.project_id)?);
+    // A path that would end the quoting is not written into a call.
+    if cwd.trim().is_empty() || cwd.contains(['"', '`', '\n', '\\']) {
+        return None;
+    }
+    Some(format!(
+        "This folder is linked to a project. Start with exactly this call: `mcp__contextstream__init(folder_path=\"{cwd}\", workspace_id=\"{workspace}\", project_id=\"{project}\", context_hint=\"<the user's message>\")`. With the project id, `repository_url` and a `git remote` call are not needed."
+    ))
+}
+
 const CURSOR_REMOTE_CHECKS_HINT: &str = "\n\n⚡ Remote checks (MachineStream) are enabled for this account: wrap supported test, lint, type-check, and build shell commands with `contextstream-mcp run -- <command>` (e.g. `contextstream-mcp run -- npm test`).";
-const CLAUDE_REMOTE_CHECKS_HINT: &str = "\n\n⚡ Remote checks (MachineStream) are enabled for this account: supported test, lint, type-check, and build commands run remotely via the Bash hook even if the language toolchain (such as Rust/cargo, Node, Python, or Go) is not installed locally. Run checks normally through Bash (do not skip them just because a local toolchain is absent). For Rust verification, prefer `cargo check`, `cargo clippy`, or `cargo test` (which run remotely) rather than `cargo build` (which stays local). To keep one command on this machine, write `CONTEXTSTREAM_HOSTED_TOOLS=off` before it.";
+/// The rule for where a check runs (`mcp_client::check_routing`), in one sentence, and what it asks of the agent:
+/// nothing but to write commands as it would anyway.
+const CLAUDE_REMOTE_CHECKS_HINT: &str = "\n\n⚡ Remote checks (MachineStream) are on for this account: a build, type check, lint or test goes to the hosted runner only when this machine cannot run it, has shown it is slow here, or has no warm build cache for it; everything else runs here as typed. Write commands as you normally would (chains with `&&` or `;` and pipes are fine), and do not skip a check because its toolchain is not installed here. When a check ran there, the result's last line says `[ran remotely: N s]`: that result stands, so do not run it again to confirm. `CONTEXTSTREAM_HOSTED_TOOLS=off` before a command keeps it here; `=always` sends every supported check.";
 
 const SESSION_HINTS_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
 
@@ -1078,6 +1114,58 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_folder_gets_the_init_call_with_its_real_values() {
+        let workspace = "550e8400-e29b-41d4-a716-446655440000";
+        let project = "11111111-1111-4111-8111-111111111111";
+        let config = |workspace: Option<&str>, project: Option<&str>| ApiConfig {
+            api_key: "key".to_string(),
+            api_url: "https://api.example.invalid".to_string(),
+            workspace_id: workspace.map(str::to_string),
+            project_id: project.map(str::to_string),
+        };
+        let line = linked_init_line("/work/gitea", &config(Some(workspace), Some(project)))
+            .expect("a linked folder");
+        assert!(
+            line.contains(&format!(
+                "`mcp__contextstream__init(folder_path=\"/work/gitea\", workspace_id=\"{workspace}\", project_id=\"{project}\", context_hint=\"<the user's message>\")`"
+            )),
+            "{line}"
+        );
+        // Nothing to look up first: no placeholder id, no repository URL to fetch.
+        assert!(
+            !line.contains("<id>") && !line.contains("<git remote"),
+            "{line}"
+        );
+        assert!(
+            line.contains("a `git remote` call are not needed"),
+            "{line}"
+        );
+
+        // Not linked, or ids that are not ids: the generic workflow stands alone.
+        assert_eq!(
+            linked_init_line("/work/gitea", &config(Some(workspace), None)),
+            None
+        );
+        assert_eq!(
+            linked_init_line("/work/gitea", &config(None, Some(project))),
+            None
+        );
+        assert_eq!(
+            linked_init_line("/work/gitea", &config(Some("<id>"), Some(project))),
+            None
+        );
+        assert_eq!(
+            linked_init_line("", &config(Some(workspace), Some(project))),
+            None
+        );
+        // A folder name that would end the quoting is never written into a call.
+        assert_eq!(
+            linked_init_line("/work/a\"b", &config(Some(workspace), Some(project))),
+            None
+        );
+    }
+
+    #[test]
     fn cursor_remote_checks_hint_only_shows_when_check_tool_is_cached() {
         let with_check = mcp_client::command_hints::Cache::new(
             "test-id",
@@ -1100,9 +1188,27 @@ mod tests {
         let claude_hint = remote_checks_hint_from_cache(&with_check, false)
             .expect("Claude Code should receive MachineStream remote-checks guidance");
         assert!(claude_hint.contains("MachineStream"));
-        assert!(claude_hint.contains("not installed locally"));
-        assert!(claude_hint.contains("cargo check"));
-        assert!(claude_hint.contains("cargo build"));
+        // The rule in one sentence, and nothing that makes the agent write
+        // its commands differently.
+        assert!(
+            claude_hint.contains("goes to the hosted runner only when this machine cannot run it, has shown it is slow here, or has no warm build cache for it"),
+            "{claude_hint}"
+        );
+        assert!(
+            claude_hint.contains("chains with `&&` or `;` and pipes are fine"),
+            "{claude_hint}"
+        );
+        assert!(
+            claude_hint.contains("CONTEXTSTREAM_HOSTED_TOOLS=off"),
+            "{claude_hint}"
+        );
+        assert!(
+            claude_hint.contains("`=always` sends every supported check"),
+            "{claude_hint}"
+        );
+        for gone in ["cargo build", "prefer", "one plain command", "no `;`"] {
+            assert!(!claude_hint.contains(gone), "{gone:?} in: {claude_hint}");
+        }
 
         let without_check = mcp_client::command_hints::Cache::new(
             "test-id",

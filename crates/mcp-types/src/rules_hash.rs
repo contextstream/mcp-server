@@ -42,6 +42,9 @@ use std::sync::OnceLock;
 /// already know the binary's rules content was applied; finding it in
 /// every editor's surface is unnecessary.
 const KNOWN_RULES_FILENAMES: &[&str] = &[
+    // Claude Code's project block (a project `CLAUDE.md` is where releases
+    // before it wrote the block; one of those still names the installed rules).
+    ".claude/rules/contextstream.md",
     "CLAUDE.md",
     "AGENTS.md",
     ".cursorrules",

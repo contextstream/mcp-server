@@ -332,10 +332,27 @@ static CLAUDE_CODE: ClientDescriptor = ClientDescriptor {
     entry_fields: &[],
     root_fields: &[],
     tool_surface_profile: None,
+    // The project block lives in `.claude/rules/`, never in a project
+    // `CLAUDE.md`: Claude Code reads a repository's own `AGENTS.md` (the
+    // root's at session start, a subfolder's when it opens a file there) only
+    // while no `CLAUDE.md`, `.claude/CLAUDE.md` or `CLAUDE.local.md` exists in
+    // the working directory or above it, and a rules file does not count
+    // (Claude Code's memory documentation; checked with 2.1.334). A
+    // `CLAUDE.md` that setup created therefore hid the repository's
+    // instructions from every session. The two files earlier releases wrote
+    // are cleanup-only: the block is taken out, and a file that held nothing
+    // else is removed.
     rules: RulesLayout {
-        project: Some(ProjectPathSpec::At(&["CLAUDE.md"])),
+        project: Some(ProjectPathSpec::At(&[
+            ".claude",
+            "rules",
+            "contextstream.md",
+        ])),
         global: Some(PathSpec::At(Base::Home, &[".claude", "CLAUDE.md"])),
-        legacy_project: &[ProjectPathSpec::At(&[".claude", "CLAUDE.md"])],
+        cleanup_project: &[
+            ProjectPathSpec::At(&["CLAUDE.md"]),
+            ProjectPathSpec::At(&[".claude", "CLAUDE.md"]),
+        ],
         ..NO_RULES_LEGACY
     },
     // A bare ~/.claude is not evidence; plenty of tools create it. Require

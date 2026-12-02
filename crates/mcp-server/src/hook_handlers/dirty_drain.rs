@@ -3012,7 +3012,81 @@ pub async fn drain_now_sync(root: &str, budget: Duration) {
         return;
     }
     let filter = PathBuf::from(root);
+    // An edit's upload runs beside the session (`post_tool_use`'s detached
+    // sender). A search that follows the edit waits here for it, as long as
+    // the edit itself used to wait, so it still finds what was just written.
+    wait_for_uploads_in_flight(&filter, budget.max(IN_FLIGHT_SEARCH_WAIT)).await;
     let _ = tokio::time::timeout(budget, drain_tracked_roots(Some(&filter), true)).await;
+}
+
+/// How often a wait for an upload in flight looks at the ledger again.
+const IN_FLIGHT_POLL: Duration = Duration::from_millis(25);
+
+/// The longest a search waits for an edit's upload that is still on its way:
+/// what the slowest first edit of a file cost when the edit hook sent it
+/// itself (3.6 s in recorded sessions).
+const IN_FLIGHT_SEARCH_WAIT: Duration = Duration::from_secs(4);
+
+/// Whether a process is sending edits of a checkout under `filter` (or above
+/// it) right now: a reservation it made and has not finished or cancelled. One
+/// whose process is gone does not count; the next drain releases it.
+fn uploads_in_flight_at_path(state_path: &Path, filter: &Path) -> bool {
+    let Some(ledger) = read_dirty_ledger_at_path(state_path) else {
+        return false;
+    };
+    let Some(workspaces) = ledger.get("workspaces").and_then(Value::as_object) else {
+        return false;
+    };
+    workspaces.keys().any(|root| {
+        let root_path = Path::new(root);
+        (root_path.starts_with(filter) || filter.starts_with(root_path))
+            && pending_submissions_for_root(&ledger, root)
+                .iter()
+                .any(|submission| submission.reserved && !submission.abandoned)
+    })
+}
+
+/// Wait, at most `budget`, until no process is sending edits of a checkout
+/// under `filter`. Returns how long it waited: nothing when none was.
+async fn wait_for_uploads_in_flight_at_path(
+    state_path: PathBuf,
+    filter: PathBuf,
+    budget: Duration,
+) -> Duration {
+    let started = Instant::now();
+    loop {
+        let (state, scope) = (state_path.clone(), filter.clone());
+        let in_flight =
+            tokio::task::spawn_blocking(move || uploads_in_flight_at_path(&state, &scope))
+                .await
+                .unwrap_or(false);
+        let waited = started.elapsed();
+        if !in_flight || waited >= budget {
+            return waited;
+        }
+        tokio::time::sleep(IN_FLIGHT_POLL.min(budget - waited)).await;
+    }
+}
+
+async fn wait_for_uploads_in_flight(filter: &Path, budget: Duration) -> Duration {
+    match dirty_ledger_path() {
+        Some(state_path) => {
+            wait_for_uploads_in_flight_at_path(state_path, filter.to_path_buf(), budget).await
+        }
+        None => Duration::ZERO,
+    }
+}
+
+/// For the detached sender of an edit that found its checkout's one upload
+/// slot taken: wait for the upload in flight, then send what is waiting for
+/// the checkouts under `root`, all within `budget`.
+pub async fn flush_after_uploads_in_flight(root: &str, budget: Duration) {
+    let root = root.trim();
+    if root.is_empty() {
+        return;
+    }
+    let waited = wait_for_uploads_in_flight(Path::new(root), budget).await;
+    flush_best_effort(root, budget.saturating_sub(waited)).await;
 }
 
 /// Cooldown-bypassed, root-scoped drain for the end of a turn and of a session
@@ -4561,6 +4635,103 @@ mod tests {
         let (pending, _) = ticket_f5d0441c_state(&ledger);
         assert_eq!(pending.len(), 1, "a settled hold releases nothing");
         assert_eq!(pending[0].key, settled.key);
+    }
+
+    /// An edit's upload runs in a process of its own, so the edit does not
+    /// wait for it. A search that follows the edit does: it finds what was
+    /// just written, as it did when the edit itself waited.
+    #[tokio::test]
+    async fn a_search_waits_for_an_edits_upload_that_is_still_on_its_way() {
+        let (_dir, ledger, versions) = ticket_f5d0441c_ledger();
+        let (project, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+        let checkout = PathBuf::from("/checkout");
+
+        // Nothing is being sent: a search waits for nothing.
+        assert!(!uploads_in_flight_at_path(&ledger, &checkout));
+        let waited = wait_for_uploads_in_flight_at_path(
+            ledger.clone(),
+            checkout.clone(),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            waited < Duration::from_secs(1),
+            "waited {waited:?} for nothing"
+        );
+
+        // The sender reserved the edit and its request is out.
+        let reservation =
+            ticket_f5d0441c_reserve(&ledger, project, workspace, &versions).expect("reserved");
+        assert!(uploads_in_flight_at_path(&ledger, &checkout));
+        // The session may sit in a folder of the checkout, or above it.
+        assert!(uploads_in_flight_at_path(
+            &ledger,
+            Path::new("/checkout/src")
+        ));
+        assert!(uploads_in_flight_at_path(&ledger, Path::new("/")));
+        assert!(!uploads_in_flight_at_path(&ledger, Path::new("/elsewhere")));
+
+        // It finishes 150 ms later; the search's wait ends with it.
+        let sender = {
+            let ledger = ledger.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                cancel_pending_submission_at_path(&ledger, "/checkout", &reservation)
+            })
+        };
+        let waited = wait_for_uploads_in_flight_at_path(
+            ledger.clone(),
+            checkout.clone(),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(sender.await.unwrap(), "the sender released its reservation");
+        assert!(
+            waited >= Duration::from_millis(100) && waited < Duration::from_secs(4),
+            "waited {waited:?} for an upload that took 150 ms"
+        );
+        assert!(!uploads_in_flight_at_path(&ledger, &checkout));
+    }
+
+    /// An upload that does not finish holds a search only as long as its
+    /// budget, and one whose process is gone holds it not at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_search_does_not_wait_past_its_budget_or_for_a_sender_that_is_gone() {
+        let (_dir, ledger, versions) = ticket_f5d0441c_ledger();
+        let (project, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+        let checkout = PathBuf::from("/checkout");
+        let stuck =
+            ticket_f5d0441c_reserve(&ledger, project, workspace, &versions).expect("reserved");
+
+        let budget = Duration::from_millis(200);
+        let waited =
+            wait_for_uploads_in_flight_at_path(ledger.clone(), checkout.clone(), budget).await;
+        assert!(
+            waited >= budget && waited < Duration::from_secs(3),
+            "waited {waited:?} with a budget of {budget:?}"
+        );
+
+        // The sender's process ended without finishing or cancelling.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let gone = child.id();
+        child.wait().unwrap();
+        with_locked_dirty_ledger_at_path(&ledger, |data| {
+            let receipt = data["workspaces"]["/checkout"]["pending_submissions"][&stuck.key]
+                .as_object_mut()
+                .unwrap();
+            receipt.remove("owner_start");
+            receipt.insert("owner_pid".into(), json!(gone));
+            ((), true)
+        })
+        .unwrap();
+        assert!(!uploads_in_flight_at_path(&ledger, &checkout));
+        let waited =
+            wait_for_uploads_in_flight_at_path(ledger, checkout, Duration::from_secs(5)).await;
+        assert!(
+            waited < Duration::from_secs(1),
+            "waited {waited:?} for a sender that is gone"
+        );
     }
 
     /// Ticket f5d0441c: a hook the editor kills at its timeout runs no cleanup.

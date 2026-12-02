@@ -1,8 +1,9 @@
 //! The managed ContextStream block reaches each session once (2026-11-03).
 //!
 //! In a set-up checkout Claude Code loads `~/.claude/CLAUDE.md` and the
-//! checkout's `CLAUDE.md`; Codex loads `~/.codex/AGENTS.md` and the checkout's
-//! `AGENTS.md`. `update-rules` wrote the whole block into both, so every session
+//! checkout's project block (`.claude/rules/contextstream.md`; a project
+//! `CLAUDE.md` until 1.0.131); Codex loads `~/.codex/AGENTS.md` and the
+//! checkout's `AGENTS.md`. `update-rules` wrote the whole block into both, so every session
 //! in the project carried it twice (about 45 KB for Claude Code, 58 KB for
 //! Codex, whose 32 KiB project-doc limit then also cut off the checkout's own
 //! instructions after it). Now the global file holds the block and the
@@ -16,6 +17,9 @@ use std::process::Command;
 const WORKSPACE_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
 /// A line only the whole block holds.
 const FULL_BLOCK_LINE: &str = "Core ContextStream Workflow";
+/// Where Claude Code's project block lives. Never a project `CLAUDE.md`: its
+/// presence stops Claude Code reading the repository's own `AGENTS.md`.
+const CLAUDE_PROJECT_RULES: &str = ".claude/rules/contextstream.md";
 
 fn update_rules(home: &Path, project: &Path, editors: &str, env: &[(&str, &Path)]) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"));
@@ -72,12 +76,12 @@ fn a_claude_code_session_in_a_set_up_checkout_loads_the_block_once() {
     update_rules(&home, &project, "claude", &[]);
 
     let global = read(&home.join(".claude/CLAUDE.md"));
-    let local = read(&project.join("CLAUDE.md"));
+    let local = read(&project.join(CLAUDE_PROJECT_RULES));
     assert_eq!(global.matches(FULL_BLOCK_LINE).count(), 1, "{global}");
     assert_eq!(
         local.matches(FULL_BLOCK_LINE).count(),
         0,
-        "the checkout's CLAUDE.md repeats the whole block:\n{local}"
+        "the checkout's project block repeats the whole block:\n{local}"
     );
     assert!(
         local.contains(&format!("# Workspace ID: {WORKSPACE_ID}")),
@@ -86,14 +90,84 @@ fn a_claude_code_session_in_a_set_up_checkout_loads_the_block_once() {
     assert!(local.contains("# Workspace: Example Team"), "{local}");
     assert!(local.contains("# Project: app"), "{local}");
     assert!(local.contains("`~/.claude/CLAUDE.md`"), "{local}");
-    assert!(local.contains("Run the tests with make check."), "{local}");
+    // The checkout's own CLAUDE.md is the team's: nothing is added to it.
+    assert_eq!(
+        read(&project.join("CLAUDE.md")),
+        "# App notes\n\nRun the tests with make check.\n"
+    );
     assert!(local.len() < 2_000, "{} bytes", local.len());
     // The global file names no workspace: its rules apply to every folder.
     assert!(!global.contains("# Workspace ID:"), "{global}");
 
     // A second run changes nothing.
     update_rules(&home, &project, "claude", &[]);
-    assert_eq!(read(&project.join("CLAUDE.md")), local);
+    assert_eq!(read(&project.join(CLAUDE_PROJECT_RULES)), local);
+}
+
+/// Film 3, 2026-12-01: go-gitea/gitea keeps its contributor rules in
+/// `AGENTS.md`. Setup created a project `CLAUDE.md` holding only the
+/// ContextStream project block, and Claude Code, which reads `AGENTS.md` only
+/// in a project with no `CLAUDE.md`, stopped loading Gitea's rules: three
+/// sessions without ContextStream loaded them, six with it did not. A rules
+/// refresh now repairs such an install.
+#[test]
+fn update_rules_gives_a_repository_its_agents_md_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let project = checkout(temp.path());
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    record_setup_selection(&home, &["claude"]);
+    let agents = "# Instructions for agents\n\n- Run `make fmt` before committing.\n";
+    std::fs::write(project.join("AGENTS.md"), agents).unwrap();
+    // The project file as the earlier release wrote it: the block, nothing else.
+    std::fs::write(
+        project.join("CLAUDE.md"),
+        format!(
+            "<contextstream>\n<!-- contextstream-rules-hash: 6fecb0566e555aa0 -->\n<!-- contextstream-project-header -->\n# Workspace: Example Team\n# Project: app\n# Workspace ID: {WORKSPACE_ID}\n\nThis project uses ContextStream: use the workspace and project above with `mcp__contextstream__init(...)` and `mcp__contextstream__context(...)`.\nThe full ContextStream rules are not repeated here. They are in `~/.claude/CLAUDE.md`, which Claude Code loads in every session, in this project and outside it.\nIf your instructions hold no ContextStream rules block from `~/.claude/CLAUDE.md`, run `contextstream-mcp update-rules --scope=all` in a terminal to restore it.\n</contextstream>\n"
+        ),
+    )
+    .unwrap();
+
+    // The machine keeps its rules in the global file, as setup leaves it.
+    refresh_as_update_does(
+        &home,
+        temp.path(),
+        "global",
+        &[("CONTEXTSTREAM_PROJECT_RULES", "header")],
+    );
+    let printed = refresh_as_update_does(&home, &project, "all", &[]);
+
+    for hides_agents_md in ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"] {
+        assert!(
+            !project.join(hides_agents_md).exists(),
+            "{hides_agents_md} still stops Claude Code reading AGENTS.md: {printed}"
+        );
+    }
+    assert_eq!(read(&project.join("AGENTS.md")), agents);
+    let local = read(&project.join(CLAUDE_PROJECT_RULES));
+    assert!(local.contains("# Project: app"), "{local}");
+    assert!(
+        local.contains(&format!("# Workspace ID: {WORKSPACE_ID}")),
+        "{local}"
+    );
+    assert_eq!(
+        read(&home.join(".claude/CLAUDE.md"))
+            .matches(FULL_BLOCK_LINE)
+            .count(),
+        1
+    );
+    assert!(
+        printed.contains(
+            "moved the ContextStream block from `CLAUDE.md` to `.claude/rules/contextstream.md`"
+        ),
+        "{printed}"
+    );
+
+    // A second refresh has nothing to move and says nothing about it.
+    let again = refresh_as_update_does(&home, &project, "all", &[]);
+    assert!(!again.contains("moved the ContextStream block"), "{again}");
+    assert_eq!(read(&project.join(CLAUDE_PROJECT_RULES)), local);
+    assert!(!project.join("CLAUDE.md").exists());
 }
 
 #[test]
@@ -134,7 +208,7 @@ fn the_whole_block_stays_in_the_checkout_when_the_editor_would_miss_the_global_o
         &[("CLAUDE_CONFIG_DIR", &config_dir)],
     );
     assert_eq!(
-        read(&project.join("CLAUDE.md"))
+        read(&project.join(CLAUDE_PROJECT_RULES))
             .matches(FULL_BLOCK_LINE)
             .count(),
         1
@@ -194,7 +268,7 @@ fn contextstream_project_rules_full_keeps_the_whole_block_in_the_checkout() {
         &[("CONTEXTSTREAM_PROJECT_RULES", full)],
     );
     assert_eq!(
-        read(&project.join("CLAUDE.md"))
+        read(&project.join(CLAUDE_PROJECT_RULES))
             .matches(FULL_BLOCK_LINE)
             .count(),
         1
@@ -266,7 +340,7 @@ fn machine_keeping_the_rules_in_project_files(
     std::fs::write(home.join(".claude/CLAUDE.md"), "# My Claude notes\n").unwrap();
     std::fs::write(home.join(".codex/AGENTS.md"), "# My Codex notes\n").unwrap();
     let printed = refresh_as_update_does(&home, &project, "project", &[]);
-    for file in ["CLAUDE.md", "AGENTS.md"] {
+    for file in [CLAUDE_PROJECT_RULES, "AGENTS.md"] {
         assert_eq!(
             read(&project.join(file)).matches(FULL_BLOCK_LINE).count(),
             1,
@@ -313,7 +387,7 @@ fn update_leaves_the_rules_in_project_files_when_the_global_files_hold_none() {
     refresh_as_update_does(&home, &project, "global", &[]);
     refresh_as_update_does(&home, &project, "project", &[]);
     for (global, local) in [
-        (".claude/CLAUDE.md", "CLAUDE.md"),
+        (".claude/CLAUDE.md", CLAUDE_PROJECT_RULES),
         (".codex/AGENTS.md", "AGENTS.md"),
     ] {
         let loaded = read(&home.join(global)) + &read(&project.join(local));
@@ -339,7 +413,7 @@ fn the_header_choice_puts_the_block_back_in_the_global_file() {
         &[("CONTEXTSTREAM_PROJECT_RULES", "header")],
     );
     let global = read(&home.join(".claude/CLAUDE.md"));
-    let local = read(&project.join("CLAUDE.md"));
+    let local = read(&project.join(CLAUDE_PROJECT_RULES));
     assert!(global.contains("# My Claude notes"), "{global}");
     assert_eq!(global.matches(FULL_BLOCK_LINE).count(), 1, "{global}");
     assert_eq!(local.matches(FULL_BLOCK_LINE).count(), 0, "{local}");
@@ -348,14 +422,14 @@ fn the_header_choice_puts_the_block_back_in_the_global_file() {
         "{local}"
     );
     assert!(
-        printed.contains("`CLAUDE.md` names the project only"),
+        printed.contains("`.claude/rules/contextstream.md` names the project only"),
         "{printed}"
     );
 
     // Without the choice, refreshes keep this layout too.
     refresh_as_update_does(&home, temp.path(), "global", &[]);
     refresh_as_update_does(&home, &project, "project", &[]);
-    assert_eq!(read(&project.join("CLAUDE.md")), local);
+    assert_eq!(read(&project.join(CLAUDE_PROJECT_RULES)), local);
     assert_eq!(
         read(&home.join(".claude/CLAUDE.md"))
             .matches(FULL_BLOCK_LINE)
@@ -395,6 +469,10 @@ fn a_rules_refresh_in_the_home_folder_writes_no_project_rules() {
             "{scope}: {printed}"
         );
         assert!(!home.join("CLAUDE.md").exists(), "{scope}: {printed}");
+        assert!(
+            !home.join(".claude/rules").exists(),
+            "{scope}: a project block in ~/.claude/rules reaches every session: {printed}"
+        );
         assert!(
             printed.contains("Project rules: skipped"),
             "{scope}: {printed}"

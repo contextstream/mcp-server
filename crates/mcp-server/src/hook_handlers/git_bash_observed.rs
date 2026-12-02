@@ -214,6 +214,9 @@ const LIVE_INDEX_BUDGET: std::time::Duration = std::time::Duration::from_millis(
 
 pub async fn handle() -> Result<()> {
     let input = read_stdin_json()?;
+    // Before anything that takes time: how long a check the line kept on this
+    // machine took (`check_timing`).
+    super::check_timing::settle(&input);
     let command = extract_command(&input);
 
     let cwd = common::extract_cwd(&input);

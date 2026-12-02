@@ -3475,6 +3475,71 @@ mod auto_mode_tests {
         ));
     }
 
+    /// Only a query that is a pattern as a whole goes to pattern mode: a
+    /// glob of one word, or a regex by marks only a regex has. A sentence
+    /// that mentions a glob used to be sent there whole and matched nothing.
+    #[test]
+    fn only_a_whole_pattern_is_searched_as_a_pattern() {
+        use crate::domains::search::query_is_pattern;
+        for pattern in [
+            "func IsErr\\w+NotExist\\(",
+            "globallock\\.(Lock|TryLock)AndDo\\(",
+            "setting\\.Service\\.Disable\\w+",
+            "http\\.Status(Teapot|Locked|TooManyRequests)",
+            "**/merge_*.go",
+            "routers/api/v1/repo/*_test.go",
+            "web_src/js/**/*.vue",
+            "*.{ts, tsx}",
+            "handle_(upload|download)\\b",
+        ] {
+            assert!(query_is_pattern(pattern), "{pattern}");
+            assert_eq!(
+                recommend_search_mode(pattern, None).0,
+                SearchMode::Pattern,
+                "{pattern}"
+            );
+        }
+        for question in [
+            "where is the retry budget enforced in **/*.rs",
+            "error handling for uploads in src/**/*.ts files",
+            "how does the router match /api/* paths?",
+            "what calls handle_(upload|download) in the worker",
+            "is the size limit checked before foo.*bar runs",
+            "pull request is not mergeable",
+            "who calls CheckPullMergeable",
+        ] {
+            assert!(!query_is_pattern(question), "{question}");
+            assert_ne!(
+                recommend_search_mode(question, None).0,
+                SearchMode::Pattern,
+                "{question}"
+            );
+        }
+    }
+
+    /// A name written with separators is text to find as it is written.
+    #[test]
+    fn a_name_written_with_separators_is_searched_as_exact_text() {
+        use crate::domains::search::is_separated_name_query;
+        for name in [
+            "repo.pulls.merge_conflict",
+            "X-Gitea-Signature",
+            "routers/web/repo/pull.go",
+            "settings.service.disable_registration",
+        ] {
+            assert!(is_separated_name_query(name), "{name}");
+            assert_eq!(
+                recommend_search_mode(name, None).0,
+                SearchMode::Keyword,
+                "{name}"
+            );
+        }
+        for other in ["branch is protected", "upload", "v1.2", "...", "a-b c-d"] {
+            let separated = is_separated_name_query(other);
+            assert_eq!(separated, other == "v1.2", "{other}");
+        }
+    }
+
     #[test]
     fn test_no_retry_semantic_fallback_for_identifier_query() {
         let hybrid = response_with_scores(&[0.12]);

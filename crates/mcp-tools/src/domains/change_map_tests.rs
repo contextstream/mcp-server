@@ -7,6 +7,7 @@ fn hit(path: &str, line: u64, name: &str, kind: &str, head: &str) -> IndexHit {
     IndexHit {
         file_path: path.to_string(),
         start_line: line,
+        end_line: 0,
         name: name.to_string(),
         kind: kind.to_string(),
         head: head.to_string(),
@@ -149,13 +150,16 @@ fn publishing_table() -> Table {
         ],
         keyword: vec![(
             "func CheckPublish(",
-            vec![hit(
-                "services/release/check.go",
-                140,
-                "CheckPublish",
-                "function",
-                "func CheckPublish(",
-            )],
+            vec![IndexHit {
+                end_line: 229,
+                ..hit(
+                    "services/release/check.go",
+                    140,
+                    "CheckPublish",
+                    "function",
+                    "func CheckPublish(",
+                )
+            }],
         )],
         neighbors: vec![
             (
@@ -338,7 +342,7 @@ async fn the_map_finds_the_shared_call_sites_and_every_path_through_them() {
     // CheckPublish is called by both seeds' neighbourhoods; Publish is what the
     // callers of CheckPublish have in common. The logger, called by everything,
     // is in no seed's directory and is not a call site of this change.
-    let shared: Vec<(&str, Option<u64>)> = map
+    let shared: Vec<(&str, Option<(u64, u64)>)> = map
         .shared
         .iter()
         .map(|site| (site.node.id.as_str(), site.line))
@@ -346,7 +350,7 @@ async fn the_map_finds_the_shared_call_sites_and_every_path_through_them() {
     assert_eq!(
         shared,
         vec![
-            ("services/release/check.go::CheckPublish", Some(140)),
+            ("services/release/check.go::CheckPublish", Some((140, 229))),
             ("services/release/publish.go::Publish", None),
         ]
     );
@@ -418,7 +422,7 @@ async fn the_text_gives_paths_lines_and_callers_and_stays_within_its_limit() {
     let text = render(&map);
     assert!(text.starts_with("[CHANGE_MAP] "));
     assert!(text.contains(
-        "- services/release/check.go:140 CheckPublish <- called by: routers/api/release.go checkPublishable; routers/web/release.go PublishRelease; services/schedule/publish.go runScheduled"
+        "- services/release/check.go:140-229 CheckPublish <- called by: routers/api/release.go checkPublishable; routers/web/release.go PublishRelease; services/schedule/publish.go runScheduled"
     ));
     // What calls the callers: the API route above the API's checker.
     assert!(text.contains("\n  <- further up: routers/api/release.go PublishRelease\n"));

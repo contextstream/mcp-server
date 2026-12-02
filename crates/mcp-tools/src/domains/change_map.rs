@@ -64,7 +64,7 @@ const MAX_SHARED_FROM_SEEDS: usize = 3;
 const MAX_SHARED_FROM_CALLERS: usize = 2;
 const MAX_CALLERS_EXPANDED: usize = 6;
 const MAX_SITES_WALKED_UP: usize = 2;
-const LEVELS_WALKED_UP: usize = 2;
+const LEVELS_WALKED_UP: usize = 1;
 const MAX_WALK_READS: usize = 8;
 /// The map's own size limit, in characters (about 1,500 tokens).
 pub const MAX_RENDERED_CHARS: usize = 6000;
@@ -269,6 +269,8 @@ fn is_type_kind(kind: &str) -> bool {
 pub struct IndexHit {
     pub file_path: String,
     pub start_line: u64,
+    /// The chunk's last line, 0 when the index did not say.
+    pub end_line: u64,
     pub name: String,
     pub kind: String,
     /// The chunk's first line of text, for a method's receiver.
@@ -286,6 +288,15 @@ impl IndexHit {
         };
         let file_path = row.get("file_path").and_then(Value::as_str)?.to_string();
         let start_line = row.get("start_line").and_then(Value::as_u64).unwrap_or(0);
+        let end_line = row
+            .get("end_line")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                metadata
+                    .and_then(|m| m.get("end_line"))
+                    .and_then(Value::as_u64)
+            })
+            .unwrap_or(0);
         let head = row
             .get("content")
             .and_then(Value::as_str)
@@ -300,6 +311,7 @@ impl IndexHit {
         Some(Self {
             file_path,
             start_line,
+            end_line,
             name: text("chunk_name").to_string(),
             kind: text("chunk_type").to_string(),
             head,
@@ -547,12 +559,13 @@ impl Seed {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SharedCallSite {
     pub node: GraphNode,
-    /// Its first line, when the index confirmed it.
-    pub line: Option<u64>,
+    /// Its first and last line (the last 0 when unknown), when the index
+    /// confirmed them.
+    pub line: Option<(u64, u64)>,
     /// What calls it, tests left out.
     pub callers: Vec<GraphNode>,
-    /// What calls those callers, up to two levels above them: the routes,
-    /// jobs and commands this call site is reached from.
+    /// What calls those callers, one level above them: the routes, jobs and
+    /// commands this call site is reached from.
     pub further_up: Vec<GraphNode>,
 }
 
@@ -680,9 +693,9 @@ fn code_callers(neighbors: Option<&Neighbors>) -> Vec<GraphNode> {
         .unwrap_or_default()
 }
 
-/// The first line of a graph function, when a text search for its signature
+/// The lines of a graph function, when a text search for its signature
 /// returns the chunk with the same file and name. Never a guess.
-async fn confirmed_line(source: &dyn MapSource, node: &GraphNode) -> Option<u64> {
+async fn confirmed_line(source: &dyn MapSource, node: &GraphNode) -> Option<(u64, u64)> {
     let query = if node.signature.trim().is_empty() {
         node.name.clone()
     } else {
@@ -693,7 +706,7 @@ async fn confirmed_line(source: &dyn MapSource, node: &GraphNode) -> Option<u64>
         .await
         .into_iter()
         .find(|hit| hit.file_path == node.file_path && hit.name == node.name && hit.start_line > 0)
-        .map(|hit| hit.start_line)
+        .map(|hit| (hit.start_line, hit.end_line))
 }
 
 /// Build the map for a change request. `None` when the request gives nothing
@@ -849,9 +862,9 @@ pub async fn build(source: &dyn MapSource, message: &str) -> Option<ChangeMap> {
     }
 
     // Walk up from the first shared call sites, while there is time: what
-    // calls their callers, two levels, one round of graph reads per level for
-    // all of them together. The first of those rounds also confirms the lines
-    // of the call sites found in round three.
+    // calls their callers, one round of graph reads per level for all of them
+    // together. The first round also confirms the lines of the call sites
+    // found in round three.
     let walked = shared.len().min(MAX_SITES_WALKED_UP);
     let mut levels: Vec<Vec<GraphNode>> = shared[..walked]
         .iter()
@@ -994,12 +1007,19 @@ fn callers_text(callers: &[GraphNode], limit: usize, label: &str) -> String {
     format!(" <- {label}: {}{more}", shown.join("; "))
 }
 
-fn located(hit: &IndexHit) -> String {
-    let place = if hit.start_line > 0 {
-        format!("{}:{}", hit.file_path, hit.start_line)
+/// `path:first-last`, `path:first` when the last line is unknown, or the path.
+fn place(path: &str, first: u64, last: u64) -> String {
+    if first == 0 {
+        path.to_string()
+    } else if last > first {
+        format!("{path}:{first}-{last}")
     } else {
-        hit.file_path.clone()
-    };
+        format!("{path}:{first}")
+    }
+}
+
+fn located(hit: &IndexHit) -> String {
+    let place = place(&hit.file_path, hit.start_line, hit.end_line);
     if hit.name.is_empty() {
         place
     } else {
@@ -1011,15 +1031,13 @@ fn located(hit: &IndexHit) -> String {
 /// Whole lines only: a line that would pass the limit ends the text.
 pub fn render(map: &ChangeMap) -> String {
     let mut lines: Vec<String> = vec![
-        "[CHANGE_MAP] Where this change likely lives, from the code index and the call graph. Open these before searching; a number after a path is the definition's first line.".to_string(),
+        "[CHANGE_MAP] Where this change likely lives. Read these first, in one batch, before searching: the numbers after a path are the definition's lines in the indexed commit, and the callers come from its call graph.".to_string(),
     ];
     if !map.shared.is_empty() {
         lines.push("Shared call sites (several paths below go through these):".to_string());
         for site in &map.shared {
-            let place = match site.line {
-                Some(line) => format!("{}:{line}", site.node.file_path),
-                None => site.node.file_path.clone(),
-            };
+            let (first, last) = site.line.unwrap_or((0, 0));
+            let place = place(&site.node.file_path, first, last);
             lines.push(format!(
                 "- {place} {}{}",
                 site.node.name,

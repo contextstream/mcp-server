@@ -12449,8 +12449,9 @@ mod strict_answer_tests {
         assert!(normal.get("checkout_note").is_none(), "{normal}");
     }
 
-    /// A source that was not read goes before the rows; one that held no
-    /// match, or whose rows are not shown, does not.
+    /// A source that was not searched (not read, or it shares no code) goes
+    /// before the rows; one that held no match, or whose rows are not shown,
+    /// does not.
     #[test]
     fn only_a_source_that_was_not_read_is_said_before_the_rows() {
         for note in [
@@ -12460,13 +12461,69 @@ mod strict_answer_tests {
         ] {
             assert!(source_was_not_read(note), "{note}");
         }
+        assert!(source_was_not_read(
+            "linked workspace Legal (shares no code)"
+        ));
         for note in [
             "linked workspace Product (no match)",
-            "linked workspace Legal (shares no code)",
             "linked workspace Product (3 row(s) not shown)",
             "related project api: 2 row(s) not shown",
         ] {
             assert!(!source_was_not_read(note), "{note}");
+        }
+    }
+
+    /// Every key of a compact answer that changes how far its rows can be
+    /// trusted has a line for the text; a normal answer has none.
+    #[test]
+    fn every_trust_key_of_a_compact_answer_has_a_line_for_the_text() {
+        let normal =
+            strict_search_structured(complete_answer(), &answer(SearchMode::Keyword, None));
+        assert_eq!(strict_trust_notices(&normal), Vec::<String>::new());
+
+        for (compact, said) in [
+            (
+                json!({"fallback_used": true, "fallback_reason": "lexical_index_unavailable"}),
+                "[FALLBACK] The server answered from a fallback (lexical_index_unavailable).",
+            ),
+            (
+                json!({"project_index_state": "stale"}),
+                "[INDEX] The project's index is stale: rows can be missing or behind the code.",
+            ),
+            (
+                json!({"scope_valid": false, "scope_reason": "no_index_for_scope"}),
+                "[SCOPE] The requested scope is not valid (no_index_for_scope).",
+            ),
+            (
+                json!({"scope_reliability": {"usable": true, "reason": "checkout_not_attested"}}),
+                CHECKOUT_UNCONFIRMED_NOTE,
+            ),
+            (
+                json!({"scope_reliability": {"usable": true, "reason": "other_project_scope"}}),
+                "[SCOPE] These rows come from another project than the one asked for.",
+            ),
+            (
+                json!({"checkout_note": "3 file(s) changed locally and may not be indexed yet."}),
+                "3 file(s) changed locally and may not be indexed yet.",
+            ),
+            (
+                json!({"mode_note": "Hybrid search exceeded 6s; semantic results shown instead."}),
+                "Hybrid search exceeded 6s; semantic results shown instead.",
+            ),
+            (
+                json!({"active_index_repair": {"attempted": true, "complete": false, "reason": "drift"}}),
+                "[INDEX] The index was repaired before this search (drift): it did not finish, so rows can be behind the code.",
+            ),
+            (
+                json!({"confidence": "low"}),
+                "[CONFIDENCE] Low: the top row is a weak match; check that it holds the text.",
+            ),
+            (
+                json!({"local_changes": {"count": 14, "files": ["src/a.rs", "src/b.rs"]}}),
+                "[LOCAL] 14 file(s) changed in this checkout: src/a.rs, src/b.rs.",
+            ),
+        ] {
+            assert_eq!(strict_trust_notices(&compact), [said], "{compact}");
         }
     }
 

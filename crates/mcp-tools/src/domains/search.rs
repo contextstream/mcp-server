@@ -10319,13 +10319,15 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
     if !json_is(object.get("has_more"), true) {
         object.remove("has_more");
     }
-    // A linked workspace is named only when it could not be searched.
+    // A linked workspace is named only when it was not searched: it could
+    // not be read, or it shares no code.
     if let Some(Value::Array(workspaces)) = object.get_mut("linked_workspaces") {
         workspaces.retain(|workspace| {
             workspace
                 .get("status")
                 .and_then(Value::as_str)
                 .is_some_and(|status| status != "ok")
+                || json_is(workspace.get("include_code"), false)
         });
     }
     let format = answer.output_format.unwrap_or_default();
@@ -10443,10 +10445,109 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
     complete
 }
 
-/// Whether a note of the "Also searched" line says its source was not read
-/// (not in time, not from this region, not at all).
+/// Whether a note of the "Also searched" line says its source was not
+/// searched: not read (not in time, not from this region, not at all), or
+/// it shares no code. The absence of rows from such a source is not an
+/// answer.
 fn source_was_not_read(note: &str) -> bool {
-    note.contains("(not read")
+    note.contains("(not read") || note.contains("(shares no code)")
+}
+
+/// What a compact answer says that changes how far its rows can be
+/// trusted, read from its structured form: one line each. The text prints
+/// every one of them before its first row, so a client that gets the text
+/// alone (stdio) is told what the structured answer tells.
+fn strict_trust_notices(compact: &Value) -> Vec<String> {
+    let mut notices = Vec::new();
+    let text_of = |key: &str| compact.get(key).and_then(Value::as_str);
+    if json_is(compact.get("fallback_used"), true) {
+        notices.push(format!(
+            "[FALLBACK] The server answered from a fallback ({}).",
+            text_of("fallback_reason").unwrap_or("it gave no reason")
+        ));
+    }
+    if let Some(state) = text_of("project_index_state") {
+        notices.push(format!(
+            "[INDEX] The project's index is {state}: rows can be missing or behind the code."
+        ));
+    }
+    if json_is(compact.get("scope_valid"), false) {
+        notices.push(format!(
+            "[SCOPE] The requested scope is not valid ({}).",
+            text_of("scope_reason").unwrap_or("no reason given")
+        ));
+    }
+    if let Some(reason) = compact
+        .get("scope_reliability")
+        .and_then(|scope| scope.get("reason"))
+        .and_then(Value::as_str)
+    {
+        notices.push(match reason {
+            "checkout_not_attested" => CHECKOUT_UNCONFIRMED_NOTE.to_string(),
+            "other_project_scope" => {
+                "[SCOPE] These rows come from another project than the one asked for.".to_string()
+            }
+            "workspace_scope" => {
+                "[SCOPE] These rows come from the whole workspace, not from one project."
+                    .to_string()
+            }
+            "scope_mismatch_reindexing" => {
+                "[SCOPE] The index did not match the requested scope and is being rebuilt."
+                    .to_string()
+            }
+            "scope_invalid" => "[SCOPE] The requested scope is not valid.".to_string(),
+            other => format!("[SCOPE] The scope of this answer is not as asked ({other})."),
+        });
+    }
+    for key in ["checkout_note", "mode_note"] {
+        if let Some(note) = text_of(key) {
+            notices.push(note.to_string());
+        }
+    }
+    if let Some(repair) = compact.get("active_index_repair") {
+        let note = repair
+            .get("post_search_background_reingest")
+            .and_then(Value::as_str);
+        notices.push(match note {
+            Some(note) => format!("[INDEX] {note}"),
+            None => format!(
+                "[INDEX] The index was repaired before this search ({}): {}.",
+                repair
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("no reason given"),
+                if json_is(repair.get("complete"), true) {
+                    "it finished"
+                } else {
+                    "it did not finish, so rows can be behind the code"
+                }
+            ),
+        });
+    }
+    if text_of("confidence") == Some("low") {
+        notices.push(
+            "[CONFIDENCE] Low: the top row is a weak match; check that it holds the text."
+                .to_string(),
+        );
+    }
+    if let Some(changes) = compact.get("local_changes") {
+        let files = changes
+            .get("files")
+            .and_then(Value::as_array)
+            .map(|files| {
+                files
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        notices.push(format!(
+            "[LOCAL] {} file(s) changed in this checkout: {files}.",
+            changes.get("count").and_then(Value::as_u64).unwrap_or(0)
+        ));
+    }
+    notices
 }
 
 /// The one line of a compact answer about what else was searched: how many
@@ -15181,7 +15282,9 @@ impl SearchTool {
         // was not searched is learned after the rows are written, and is
         // said here in the compact answer: before the rows, so that a cut
         // for size takes rows and not the notice.
-        let mut strict_notice_at = text.len();
+        let strict_notice_at = text.len();
+        // The notices learned after the rows are written.
+        let mut late_notices: Vec<String> = Vec::new();
         // Where a compact answer says "No results", if it does.
         let mut strict_miss_headline: Option<(usize, usize)> = None;
 
@@ -15621,7 +15724,12 @@ impl SearchTool {
                 text.push_str(&format!("\n[SCOPE_DIAGNOSTICS] {}\n", diag_text));
             }
         } else if let Some(actionable) = scope_diag.to_actionable_text() {
-            text.push_str(&format!("\n[SCOPE] {}\n", actionable));
+            if strict_answer {
+                // Before the rows, with the other notices.
+                late_notices.push(format!("[SCOPE] {actionable}"));
+            } else {
+                text.push_str(&format!("\n[SCOPE] {}\n", actionable));
+            }
         }
 
         let fallback_depth = fallback_stages.len().saturating_sub(1);
@@ -16060,13 +16168,7 @@ impl SearchTool {
                 Some(skipped) => {
                     let mut line = String::new();
                     append_related_skip(&mut line, &mut structured, Some(skipped));
-                    let line = line.trim_start_matches('\n');
-                    text.insert_str(strict_notice_at, line);
-                    strict_notice_at += line.len();
-                    if let Some((start, end)) = strict_miss_headline.as_mut() {
-                        *start += line.len();
-                        *end += line.len();
-                    }
+                    late_notices.push(line.trim().to_string());
                 }
                 None => append_related_skip(&mut text, &mut structured, outcome.skipped.as_ref()),
             }
@@ -16115,9 +16217,9 @@ impl SearchTool {
             .flatten();
         if let Some(line) = searched_also.as_deref() {
             if searched_notes.iter().any(|note| source_was_not_read(note)) {
-                // The absence of rows from a source that was not read is
-                // not an answer: said before the rows.
-                text.insert_str(strict_notice_at, &format!("{line}\n"));
+                // The absence of rows from a source that was not searched
+                // is not an answer: said before the rows.
+                late_notices.push(line.to_string());
             } else {
                 if !text.is_empty() && !text.ends_with('\n') {
                     text.push('\n');
@@ -16215,6 +16317,22 @@ impl SearchTool {
         } else {
             structured
         };
+        // The text says before its rows whatever the structured answer says
+        // that changes how far they can be trusted: a client on stdio gets
+        // the text alone.
+        if strict_answer {
+            late_notices.extend(strict_trust_notices(&structured));
+            let mut block = String::new();
+            for notice in &late_notices {
+                let notice = notice.trim();
+                if notice.is_empty() || text.contains(notice) || block.contains(notice) {
+                    continue;
+                }
+                block.push_str(notice);
+                block.push('\n');
+            }
+            text.insert_str(strict_notice_at, &block);
+        }
         let (text, structured) = budget_search_tool_payload(text, structured);
         record_stage_ms("handler_ms", handler_started.elapsed());
 

@@ -24,6 +24,7 @@ pub mod command_hints;
 pub mod contract_check;
 pub mod credit_hold;
 pub mod deliveries;
+pub mod edge_deadline;
 pub mod environment;
 pub mod frames;
 pub mod harness_readiness;

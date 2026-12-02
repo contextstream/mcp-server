@@ -1533,6 +1533,12 @@ pub struct TaskContextSnapshot {
     model_id: Option<String>,
     installation_id: Option<Uuid>,
     tool_surface_profile: Option<ToolSurfaceProfile>,
+    /// When the edge router gives up on the request (`crate::edge_deadline`).
+    /// Work spawned for a request may be cut with it, so its API calls state
+    /// this deadline too. For work that outlives the request it only ever
+    /// makes a drop count as this gateway's own, which it then is: nothing
+    /// but this gateway can drop such a call.
+    caller_deadline: Option<std::time::SystemTime>,
 }
 
 pub fn capture_task_context() -> TaskContextSnapshot {
@@ -1545,6 +1551,7 @@ pub fn capture_task_context() -> TaskContextSnapshot {
         model_id: get_task_model_id(),
         installation_id: get_task_installation_id(),
         tool_surface_profile: get_task_tool_surface_profile(),
+        caller_deadline: crate::edge_deadline::task_caller_deadline(),
     }
 }
 
@@ -1561,6 +1568,12 @@ where
         let mut scoped: std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'static>> =
             Box::pin(future);
 
+        if let Some(deadline) = context.caller_deadline {
+            let inner = scoped;
+            scoped = Box::pin(async move {
+                crate::edge_deadline::run_with_caller_deadline(deadline, || inner).await
+            });
+        }
         if let Some(model_id) = context.model_id {
             let inner = scoped;
             scoped = Box::pin(async move { run_with_model_id(model_id, || inner).await });
@@ -5324,7 +5337,7 @@ impl ContextStreamClient {
             };
             let attempt_started = std::time::Instant::now();
             let attempt_stage = crate::stage_timings::api_stage(&api_path);
-            let sent = attempt_request.send().await;
+            let sent = send_attempt(attempt_request, attempt > 0).await;
             attempt_stage.answered();
             record_api_attempt(attempt_started.elapsed());
             let response = match sent {
@@ -5626,15 +5639,17 @@ impl ContextStreamClient {
         }
 
         let timeout = options.timeout.unwrap_or(Duration::from_secs(30));
-        let response = req.timeout(timeout).send().await.map_err(|e| {
-            if e.is_timeout() {
-                Error::Timeout(timeout.as_secs())
-            } else if e.is_connect() {
-                Error::Network(connect_failure(&e))
-            } else {
-                Error::Network(e.to_string())
-            }
-        })?;
+        let response = send_attempt(req.timeout(timeout), false)
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    Error::Timeout(timeout.as_secs())
+                } else if e.is_connect() {
+                    Error::Network(connect_failure(&e))
+                } else {
+                    Error::Network(e.to_string())
+                }
+            })?;
         observe_tenant_home_header(response.headers());
         if !review_cred_only {
             crate::run_progress::api_answered(effective_auth, &config, response.status().as_u16());
@@ -5817,15 +5832,17 @@ impl ContextStreamClient {
             None => {}
         }
 
-        let response = req.timeout(timeout).send().await.map_err(|e| {
-            if e.is_timeout() {
-                Error::Timeout(timeout.as_secs())
-            } else if e.is_connect() {
-                Error::Network(connect_failure(&e))
-            } else {
-                Error::Network(e.to_string())
-            }
-        })?;
+        let response = send_attempt(req.timeout(timeout), false)
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    Error::Timeout(timeout.as_secs())
+                } else if e.is_connect() {
+                    Error::Network(connect_failure(&e))
+                } else {
+                    Error::Network(e.to_string())
+                }
+            })?;
         observe_tenant_home_header(response.headers());
         let status = response.status().as_u16();
         if !review_cred_only {
@@ -25624,13 +25641,35 @@ pub const API_FORWARDER_SECRET_HEADER: &str = "x-contextmail-forwarder";
 /// The forwarder secret as a sensitive header value, read once. Unset, empty,
 /// or not a valid header value: none, and requests go out as before. The value
 /// is never logged; a malformed one is reported by the variable name only.
-fn api_forwarder_secret() -> Option<&'static reqwest::header::HeaderValue> {
+fn api_forwarder_secret() -> Option<reqwest::header::HeaderValue> {
+    if let Ok(secret) = TASK_API_FORWARDER_SECRET_FOR_TEST.try_with(Clone::clone) {
+        return Some(secret);
+    }
     static SECRET: OnceLock<Option<reqwest::header::HeaderValue>> = OnceLock::new();
     SECRET
         .get_or_init(|| {
             parse_api_forwarder_secret(std::env::var(API_FORWARDER_SECRET_ENV).ok().as_deref())
         })
-        .as_ref()
+        .clone()
+}
+
+tokio::task_local! {
+    /// A forwarder secret for the task of one test. The real one is read once
+    /// per process from the environment, which a test cannot set for itself.
+    static TASK_API_FORWARDER_SECRET_FOR_TEST: reqwest::header::HeaderValue;
+}
+
+/// Runs a future as a gateway that holds `secret` as its forwarder secret.
+/// For tests of what such a gateway sends and reads; product code never
+/// calls it, and a secret that is not a header value is a test's mistake.
+#[doc(hidden)]
+pub async fn run_with_api_forwarder_secret_for_test<F, Fut>(secret: &str, f: F) -> Fut::Output
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future,
+{
+    let secret = parse_api_forwarder_secret(Some(secret)).expect("a header value");
+    TASK_API_FORWARDER_SECRET_FOR_TEST.scope(secret, f()).await
 }
 
 fn parse_api_forwarder_secret(raw: Option<&str>) -> Option<reqwest::header::HeaderValue> {
@@ -25652,9 +25691,68 @@ fn parse_api_forwarder_secret(raw: Option<&str>) -> Option<reqwest::header::Head
 /// to the configured API and nowhere else.
 fn with_api_forwarder_header(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     match api_forwarder_secret() {
-        Some(secret) => req.header(API_FORWARDER_SECRET_HEADER, secret.clone()),
+        Some(secret) => req.header(API_FORWARDER_SECRET_HEADER, secret),
         None => req,
     }
+}
+
+/// Sends one attempt of an API request. A gateway that presents the forwarder
+/// secret also states when it gives up on the attempt
+/// (`crate::edge_deadline`), so that the API can tell this gateway's cut from
+/// a caller's cancel. `replay` says the same request was sent before.
+async fn send_attempt(
+    req: reqwest::RequestBuilder,
+    replay: bool,
+) -> reqwest::Result<reqwest::Response> {
+    let (client, request) = req.build_split();
+    let mut request = request?;
+    state_attempt_deadline(&mut request, replay);
+    client.execute(request).await
+}
+
+/// States the attempt's deadline on a request that presents the forwarder
+/// secret, signed with that secret over the method and the path as the API
+/// reads them. A request without the secret goes through the edge router,
+/// which states its own; one without a timeout of its own states nothing. The
+/// key is the secret's bytes as the request presents them. A deadline already
+/// on the request is replaced:
+/// the API ignores a request that carries two.
+fn state_attempt_deadline(request: &mut reqwest::Request, replay: bool) {
+    let stated = (|| {
+        let secret = request.headers().get(API_FORWARDER_SECRET_HEADER)?;
+        let timeout = *request.timeout()?;
+        let value = crate::edge_deadline::attempt_header(
+            secret.as_bytes(),
+            timeout,
+            replay,
+            request.method().as_str(),
+            request.url().path(),
+        )?;
+        reqwest::header::HeaderValue::from_str(&value).ok()
+    })();
+    if let Some(value) = stated {
+        request
+            .headers_mut()
+            .insert(crate::edge_deadline::EDGE_DEADLINE_HEADER, value);
+    }
+}
+
+/// When the edge router gives up on a request it sent this gateway, from the
+/// header it states that in (`crate::edge_deadline`), verified with the
+/// forwarder secret this gateway presents to the API. None without that
+/// secret, or for a value that does not verify for this method and path.
+pub fn verified_caller_deadline(
+    stated: &str,
+    method: &str,
+    path: &str,
+) -> Option<std::time::SystemTime> {
+    crate::edge_deadline::verified_edge_deadline(
+        stated,
+        api_forwarder_secret()?.as_bytes(),
+        method,
+        path,
+        std::time::SystemTime::now(),
+    )
 }
 
 /// The API's forwarder secret for a request to `url`, as headers to merge in:
@@ -25665,7 +25763,7 @@ fn with_api_forwarder_header(req: reqwest::RequestBuilder) -> reqwest::RequestBu
 /// host goes through the edge, which adds its own, so the secret never leaves
 /// the machine.
 pub fn loopback_api_forwarder_headers(url: &str) -> reqwest::header::HeaderMap {
-    loopback_forwarder_headers(api_forwarder_secret(), url)
+    loopback_forwarder_headers(api_forwarder_secret().as_ref(), url)
 }
 
 fn loopback_forwarder_headers(
@@ -26720,6 +26818,341 @@ fn api_url_host_is_loopback(api_url: &str) -> bool {
     host.parse::<std::net::IpAddr>()
         .map(|ip| ip.is_loopback())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod attempt_deadline_tests {
+    use super::{send_attempt, state_attempt_deadline, API_FORWARDER_SECRET_HEADER};
+    use crate::edge_deadline::{verified_edge_deadline, EDGE_DEADLINE_HEADER};
+    use std::time::{Duration, SystemTime};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const SECRET: &str = "a-forwarder-secret-of-32-chars-ok";
+    const PATH: &str = "/api/v1/memory/events";
+
+    fn write(timeout: Option<Duration>, secret: Option<&str>) -> reqwest::Request {
+        let mut req = crate::http::client().post(format!("http://127.0.0.1:9{PATH}?limit=1"));
+        if let Some(secret) = secret {
+            req = req.header(API_FORWARDER_SECRET_HEADER, secret);
+        }
+        if let Some(timeout) = timeout {
+            req = req.timeout(timeout);
+        }
+        req.build().expect("request")
+    }
+
+    fn stated(request: &reqwest::Request) -> Option<&str> {
+        request
+            .headers()
+            .get(EDGE_DEADLINE_HEADER)
+            .map(|value| value.to_str().expect("text"))
+    }
+
+    #[test]
+    fn an_attempt_that_presents_the_forwarder_secret_states_when_it_gives_up() {
+        let ten = Duration::from_secs(10);
+        for replay in [false, true] {
+            let before = SystemTime::now();
+            let mut request = write(Some(ten), Some(SECRET));
+            state_attempt_deadline(&mut request, replay);
+            let value = stated(&request).expect("the attempt states its deadline");
+            assert_eq!(
+                value.split('.').nth(1),
+                Some(if replay { "1" } else { "0" })
+            );
+            // Signed with the secret the attempt presents, over its method and
+            // its path without the query, as the API reads them.
+            let deadline = verified_edge_deadline(value, SECRET.as_bytes(), "POST", PATH, before)
+                .expect("the API can verify it");
+            let ahead = deadline.duration_since(before).expect("ahead");
+            assert!(
+                ahead > ten - Duration::from_millis(2) && ahead <= ten + Duration::from_secs(1)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_attempt_made_for_a_request_the_edge_cuts_sooner_states_that_deadline() {
+        let before = SystemTime::now();
+        let caller = before + Duration::from_secs(3);
+        let mut request = write(Some(Duration::from_secs(30)), Some(SECRET));
+        crate::edge_deadline::run_with_caller_deadline(caller, || async {
+            state_attempt_deadline(&mut request, false);
+        })
+        .await;
+        let deadline = verified_edge_deadline(
+            stated(&request).expect("stated"),
+            SECRET.as_bytes(),
+            "POST",
+            PATH,
+            before,
+        )
+        .expect("verifies");
+        assert!(caller.duration_since(deadline).expect("not later") < Duration::from_millis(1));
+    }
+
+    #[test]
+    fn an_attempt_without_the_secret_or_without_a_timeout_states_nothing() {
+        let mut request = write(Some(Duration::from_secs(10)), None);
+        state_attempt_deadline(&mut request, false);
+        assert!(stated(&request).is_none(), "the edge router states its own");
+
+        let mut request = write(None, Some(SECRET));
+        state_attempt_deadline(&mut request, false);
+        assert!(stated(&request).is_none());
+    }
+
+    #[test]
+    fn a_deadline_already_on_the_request_is_replaced_never_kept_beside_the_attempts_own() {
+        let mut request = write(Some(Duration::from_secs(10)), Some(SECRET));
+        request.headers_mut().append(
+            EDGE_DEADLINE_HEADER,
+            reqwest::header::HeaderValue::from_static("1800000015000.0.00"),
+        );
+        state_attempt_deadline(&mut request, false);
+        let values: Vec<_> = request
+            .headers()
+            .get_all(EDGE_DEADLINE_HEADER)
+            .iter()
+            .collect();
+        assert_eq!(values.len(), 1);
+        assert_ne!(values[0], "1800000015000.0.00");
+    }
+
+    /// What reaches the API: the header is on the wire, once, beside the
+    /// secret, and the attempt's connection is dropped at its timeout while
+    /// the API is still at work.
+    #[tokio::test]
+    async fn the_deadline_is_on_the_wire_and_the_connection_is_dropped_at_it() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let api = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            // The API never answers: read until the gateway hangs up.
+            let hung_up_at = loop {
+                match socket.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break SystemTime::now(),
+                    Ok(read) => received.extend_from_slice(&buffer[..read]),
+                }
+            };
+            let _ = socket.shutdown().await;
+            (
+                String::from_utf8_lossy(&received).to_lowercase(),
+                hung_up_at,
+            )
+        });
+
+        let timeout = Duration::from_millis(600);
+        let started = SystemTime::now();
+        let req = crate::http::client()
+            .post(format!("http://{address}{PATH}"))
+            .header(API_FORWARDER_SECRET_HEADER, SECRET)
+            .json(&serde_json::json!({"title": "t"}))
+            .timeout(timeout);
+        let error = send_attempt(req, false)
+            .await
+            .expect_err("the API never answers");
+        assert!(error.is_timeout());
+
+        let (received, hung_up_at) = api.await.unwrap();
+        let lines: Vec<&str> = received
+            .lines()
+            .filter(|line| line.starts_with(EDGE_DEADLINE_HEADER))
+            .collect();
+        assert_eq!(lines.len(), 1, "one deadline on the wire: {received}");
+        let value = lines[0].split_once(':').unwrap().1.trim();
+        let deadline = verified_edge_deadline(value, SECRET.as_bytes(), "POST", PATH, started)
+            .expect("the API can verify it");
+        // The API counts a drop as this gateway's cut from 2 s before the
+        // stated deadline: the hang-up must not come earlier than that, and
+        // here it comes within moments of the deadline itself.
+        let early = deadline.duration_since(hung_up_at).unwrap_or_default();
+        let late = hung_up_at.duration_since(deadline).unwrap_or_default();
+        assert!(
+            early < Duration::from_millis(250),
+            "hung up {early:?} early"
+        );
+        assert!(late < Duration::from_secs(2), "hung up {late:?} late");
+    }
+}
+
+#[cfg(test)]
+mod gateway_deadline_wire_tests {
+    use super::{
+        run_with_api_forwarder_secret_for_test, spawn_with_task_context, Config,
+        ContextStreamClient, API_FORWARDER_SECRET_HEADER,
+    };
+    use crate::edge_deadline::{
+        run_with_caller_deadline, verified_edge_deadline, EDGE_DEADLINE_HEADER,
+    };
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, SystemTime};
+
+    const SECRET: &str = "a-forwarder-secret-of-32-chars-ok";
+
+    /// The method, the path and the headers (lower-case names) of a request.
+    type Seen = Arc<Mutex<Vec<(String, String, Vec<(String, String)>)>>>;
+
+    /// An API that records every request it gets and answers an empty success.
+    async fn recording_api() -> (String, Seen) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let seen: Seen = Arc::default();
+        let record = seen.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let record = record.clone();
+                tokio::spawn(async move {
+                    let mut received = Vec::new();
+                    let mut buffer = [0_u8; 4096];
+                    while !received.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match socket.read(&mut buffer).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => received.extend_from_slice(&buffer[..read]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&received).into_owned();
+                    let mut lines = head.split("\r\n");
+                    let mut request_line = lines.next().unwrap_or_default().split(' ');
+                    let method = request_line.next().unwrap_or_default().to_owned();
+                    let target = request_line.next().unwrap_or_default();
+                    let path = target.split('?').next().unwrap_or_default().to_owned();
+                    let headers = lines
+                        .take_while(|line| !line.is_empty())
+                        .filter_map(|line| line.split_once(':'))
+                        .map(|(name, value)| (name.to_lowercase(), value.trim().to_owned()))
+                        .collect();
+                    record.lock().unwrap().push((method, path, headers));
+                    let body = r#"{"success":true,"data":{}}"#;
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{address}"), seen)
+    }
+
+    fn values<'a>(headers: &'a [(String, String)], name: &str) -> Vec<&'a str> {
+        headers
+            .iter()
+            .filter(|(header, _)| header == name)
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
+
+    fn gateway(api_url: String) -> ContextStreamClient {
+        ContextStreamClient::new(Config {
+            api_url,
+            api_key: Some("gateway-process-key".to_string()),
+            is_http_transport: true,
+            ..Config::default()
+        })
+    }
+
+    /// The deadline each recorded request stated, verified as the API does.
+    fn stated(seen: &Seen, not_before: SystemTime) -> Vec<SystemTime> {
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty(), "the API was called");
+        seen.iter()
+            .map(|(method, path, headers)| {
+                assert_eq!(values(headers, API_FORWARDER_SECRET_HEADER), [SECRET]);
+                let deadlines = values(headers, EDGE_DEADLINE_HEADER);
+                assert_eq!(deadlines.len(), 1, "{method} {path} states one deadline");
+                verified_edge_deadline(deadlines[0], SECRET.as_bytes(), method, path, not_before)
+                    .unwrap_or_else(|| panic!("{method} {path}: the API can verify it"))
+            })
+            .collect()
+    }
+
+    /// The main send site (`send_prepared_request`, every typed API call): a
+    /// call made through the client states its deadline on the wire. The tests
+    /// of `send_attempt` alone pass when this site sends without it.
+    #[tokio::test]
+    async fn an_api_call_made_through_the_client_states_its_deadline_on_the_wire() {
+        let (api_url, seen) = recording_api().await;
+        let client = gateway(api_url);
+        let before = SystemTime::now();
+        let _ = run_with_api_forwarder_secret_for_test(SECRET, || async {
+            client.account_learning_status().await
+        })
+        .await;
+        for deadline in stated(&seen, before) {
+            // The default timeout of a read.
+            let ahead = deadline.duration_since(before).unwrap();
+            assert!(
+                ahead > Duration::from_secs(29) && ahead <= Duration::from_secs(31),
+                "{ahead:?}"
+            );
+        }
+
+        // Inside a request the edge router cuts sooner, it states that deadline.
+        seen.lock().unwrap().clear();
+        let caller = SystemTime::now() + Duration::from_secs(5);
+        let _ = run_with_api_forwarder_secret_for_test(SECRET, || async {
+            run_with_caller_deadline(caller, || async { client.account_learning_status().await })
+                .await
+        })
+        .await;
+        for deadline in stated(&seen, before) {
+            assert!(caller.duration_since(deadline).unwrap() < Duration::from_millis(1));
+        }
+    }
+
+    /// A gateway without the secret sends neither the secret nor a deadline.
+    #[tokio::test]
+    async fn an_api_call_made_without_the_forwarder_secret_states_nothing() {
+        let (api_url, seen) = recording_api().await;
+        let _ = gateway(api_url).account_learning_status().await;
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty());
+        for (_, _, headers) in seen.iter() {
+            assert!(values(headers, API_FORWARDER_SECRET_HEADER).is_empty());
+            assert!(values(headers, EDGE_DEADLINE_HEADER).is_empty());
+        }
+    }
+
+    /// Work spawned for a request is cut with it when its handle is dropped
+    /// (the related-project pass of a search), so the calls it makes state the
+    /// edge router's deadline for that request, not their own later timeout.
+    #[tokio::test]
+    async fn work_spawned_with_the_task_context_states_the_edge_routers_deadline() {
+        let (api_url, seen) = recording_api().await;
+        let client = gateway(api_url);
+        let before = SystemTime::now();
+        let caller = before + Duration::from_secs(5);
+        run_with_api_forwarder_secret_for_test(SECRET, || async {
+            run_with_caller_deadline(caller, || async {
+                // The secret is a test seam and is not carried: scope it again
+                // inside the spawned task, as the process-wide one would be.
+                spawn_with_task_context(run_with_api_forwarder_secret_for_test(
+                    SECRET,
+                    || async move {
+                        let _ = client.account_learning_status().await;
+                    },
+                ))
+                .await
+                .unwrap()
+            })
+            .await
+        })
+        .await;
+        for deadline in stated(&seen, before) {
+            let early = caller
+                .duration_since(deadline)
+                .expect("not later than the router's");
+            assert!(
+                early < Duration::from_millis(1),
+                "{early:?} before the router's"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

@@ -10189,6 +10189,127 @@ mod scope_widening_tests {
         assert!(!text.contains("100%"), "{text}");
     }
 
+    /// The headline is composed from what the answer shows. A search whose
+    /// own project has no row, while a linked workspace returned one that
+    /// holds the query, must not open with an unqualified "No results" and
+    /// advise another mode above the matching row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_with_a_row_from_another_source_never_opens_with_a_plain_miss() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({
+                        "results": [], "total": 0, "query_time_ms": 12,
+                        "linked_results": [
+                            {"id": "", "file_path": "lib/upload.rs", "start_line": 41, "score": 1.0,
+                             "content": "pub fn handle_upload(request: Request) {",
+                             "metadata": {"linked": true, "workspace_name": "Product",
+                                          "workspace_id": "w-1", "literal_match": "exact"}},
+                        ],
+                        "linked_workspaces": [
+                            {"workspace_id": "w-1", "name": "Product", "include_code": true, "status": "ok", "hits": 1}
+                        ],
+                    })
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "handle_upload", "limit": 5, "mode": "keyword"}))
+        })
+        .await
+        .expect("the search answers");
+        let text = text_of(&result);
+        assert!(!text.contains("No results for \"handle_upload\""), "{text}");
+        assert!(
+            text.starts_with("No results in this project for \"handle_upload\""),
+            "{text}"
+        );
+        assert!(!text.contains("Try mode="), "{text}");
+        let headline_end = text.find('\n').unwrap_or(text.len());
+        assert!(text[..headline_end].contains("Product"), "{text}");
+        let row_at = text
+            .find("lib/upload.rs:41")
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(row_at > headline_end, "{text}");
+        let structured = result.structured_content.as_ref().unwrap();
+        assert_eq!(structured["results"], json!([]), "{structured}");
+        assert_eq!(
+            structured["linked_results"].as_array().map(Vec::len),
+            Some(1),
+            "{structured}"
+        );
+    }
+
+    /// The count in the headline agrees with the rows under it. The API can
+    /// send a total that its own page contradicts: zero with a row, one above
+    /// two rows, a negative number. The rows are evidence; the total is
+    /// corrected to them in the text and in the structured answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_headline_counts_the_rows_it_shows() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                let row = |path: &str, line: i64, text: &str| json!({"id": path, "file_path": path, "start_line": line, "content": text, "score": 0.9});
+                let answer = if body.contains("zero_total_fn") {
+                    json!({"total": 0, "results": [row("src/a.rs", 8, "fn zero_total_fn() {}")]})
+                } else if body.contains("one_total_fn") {
+                    json!({"total": 1, "results": [
+                        row("src/a.rs", 8, "fn one_total_fn() {}"),
+                        row("src/b.rs", 20, "one_total_fn();"),
+                    ]})
+                } else {
+                    json!({"total": -3, "results": [row("src/a.rs", 8, "fn negative_total_fn() {}")]})
+                };
+                return (200, answer.to_string());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        for (query, rows) in [
+            ("zero_total_fn", 1),
+            ("one_total_fn", 2),
+            ("negative_total_fn", 1),
+        ] {
+            let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(json!({"query": query, "limit": 5, "mode": "keyword"}))
+            })
+            .await
+            .expect("the search answers");
+            let text = text_of(&result);
+            let structured = result.structured_content.as_ref().unwrap();
+            assert!(!text.contains("No results"), "{query}: {text}");
+            assert!(
+                text.starts_with(&format!("{rows} result")),
+                "{query}: {text}"
+            );
+            assert!(text.contains("src/a.rs:8"), "{query}: {text}");
+            assert!(!text.contains("-3"), "{query}: {text}");
+            assert_eq!(
+                structured["results"].as_array().map(Vec::len),
+                Some(rows),
+                "{query}: {structured}"
+            );
+            assert_eq!(structured["total"], rows, "{query}: {structured}");
+        }
+    }
+
     /// An exhaustive search of an identifier that names no format resolves
     /// to `minimal`: the compact answer follows the format the search
     /// resolved to, so its rows carry no text.

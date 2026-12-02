@@ -1,5 +1,5 @@
 use super::*;
-use crate::client::automatic_ingest::{advance_test_clock, with_test_clock};
+use crate::client::automatic_ingest::{advance_test_clock, test_clock_now_ms, with_test_clock};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1036,10 +1036,7 @@ async fn review2_backward_clock_step_keeps_a_bounded_deletion_streak() {
             .unwrap()
             .with_extension("ingest-state.json");
         let path = "lib.rs";
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
+        let now = test_clock_now_ms();
         std::fs::write(
             journal,
             serde_json::to_vec(&json!({
@@ -1486,10 +1483,7 @@ async fn followup_retry_state_is_bounded_and_expires_on_read() {
         let path = ContextStreamClient::hash_manifest_path(&scope)
             .unwrap()
             .with_extension("ingest-state.json");
-        let start = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
+        let start = test_clock_now_ms();
         let deletes: BTreeMap<_, _> = (0..24_000)
             .map(|i| {
                 (
@@ -1713,9 +1707,7 @@ async fn review541_sender_withholds_tombstones_when_a_path_or_binding_changes() 
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn review541_deletion_capacity_does_not_hold_an_untracked_path() {
-    use crate::client::automatic_ingest::{
-        advance_test_clock, begin_mutation, filter_deletions, read, with_test_clock,
-    };
+    use crate::client::automatic_ingest::{begin_mutation, filter_deletions, read};
     let _env = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
     with_test_clock(async {
         let f = ReviewFixture::new();
@@ -1723,10 +1715,7 @@ async fn review541_deletion_capacity_does_not_hold_an_untracked_path() {
         let journal = ContextStreamClient::hash_manifest_path(&scope)
             .unwrap()
             .with_extension("ingest-state.json");
-        let start = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
+        let start = test_clock_now_ms();
         let deletions: BTreeMap<_, _> = (0..4096)
             .map(|i| {
                 (

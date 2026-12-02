@@ -182,11 +182,24 @@ pub(super) async fn sleep(duration: Duration) {
     tokio::time::sleep(duration).await;
 }
 
+// Fixed synthetic epoch for `with_test_clock` so tests under it cannot pass by
+// accident while mixing `SystemTime::now()` with the frozen task-local clock.
+#[cfg(test)]
+const TEST_CLOCK_EPOCH_MS: u64 = 1_700_000_000_000;
+
 #[cfg(test)]
 pub(super) async fn with_test_clock<T>(future: impl std::future::Future<Output = T>) -> T {
+    let millis = TEST_CLOCK
+        .try_with(|time| time.get().1)
+        .unwrap_or(TEST_CLOCK_EPOCH_MS);
     TEST_CLOCK
-        .scope(std::cell::Cell::new((Instant::now(), now_ms())), future)
+        .scope(std::cell::Cell::new((Instant::now(), millis)), future)
         .await
+}
+
+#[cfg(test)]
+pub(super) fn test_clock_now_ms() -> u64 {
+    TEST_CLOCK.with(|time| time.get().1)
 }
 
 #[cfg(test)]

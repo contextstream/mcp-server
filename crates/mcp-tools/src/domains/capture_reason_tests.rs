@@ -49,6 +49,9 @@ struct Api {
     /// Return the request's `metadata` in the created event, as an API that
     /// echoes what it stored does.
     echoes_metadata: bool,
+    /// Refuse every write with 422 and an error message that repeats the
+    /// request's body, as an API's validation message can.
+    refuses_repeating_body: bool,
 }
 
 /// Answers every request with a created item until the client goes quiet.
@@ -98,6 +101,8 @@ fn serve_as(listener: tokio::net::TcpListener, api: Api) -> tokio::task::JoinHan
                 .filter(|_| api.echoes_metadata)
                 .map(|body| body["metadata"].clone())
                 .unwrap_or_else(|| json!({}));
+            let refused = api.refuses_repeating_body && !line.starts_with("GET ");
+            let refusal = json!({"error": {"message": format!("cannot store {body}")}});
             requests.push((line, body));
             // One answer serves every request: the fields the API returns
             // for a created event, and those a scope lookup reads (values
@@ -115,6 +120,8 @@ fn serve_as(listener: tokio::net::TcpListener, api: Api) -> tokio::task::JoinHan
             .to_string();
             let (status, reply) = if not_found {
                 ("404 Not Found", json!({"error": "not found"}).to_string())
+            } else if refused {
+                ("422 Unprocessable Entity", refusal.to_string())
             } else {
                 ("200 OK", reply)
             };
@@ -882,4 +889,173 @@ fn argument_shaping_treats_the_new_arguments_as_it_treats_the_others() {
         &json!({"title": "T", "content": "Body", "rationle": "R", "titel": "T"}),
     );
     assert_eq!(near.len(), 2, "{near:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Third review of this change
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_api_refusal_that_repeats_the_capture_is_not_logged() {
+    // An API's refusal can repeat what was sent. With debug logging on, the
+    // whole error was logged, so a personal decision's rationale reached
+    // stderr by that way too. The caller still gets the API's message: it
+    // is the caller's own text.
+    for through in [Through::CaptureTool, Through::SessionAction] {
+        let (client, session, listener) = session().await;
+        let server = serve_as(
+            listener,
+            Api {
+                refuses_repeating_body: true,
+                ..Api::default()
+            },
+        );
+        let mut call = secret_decision();
+        call["workspace_id"] = json!(WORKSPACE);
+        call["project_id"] = json!(PROJECT);
+        let (logs, guard) = Logs::capture();
+        let outcome = match through {
+            Through::CaptureTool => SessionCaptureTool::new(client, session).execute(call).await,
+            Through::SessionAction => {
+                call["action"] = json!("capture");
+                SessionTool::new(client, session, mcp_types::atlas_layer::noop_layer())
+                    .execute(call)
+                    .await
+            }
+        };
+        drop(guard);
+        server.await.expect("server");
+        let error = outcome.expect_err("refused by the API").to_string();
+        assert!(error.contains("422"), "{through:?}: {error}");
+        let logged = logs.text();
+        assert!(
+            logged.contains("422"),
+            "{through:?}: the status is logged: {logged}"
+        );
+        for secret in [SECRET_RATIONALE, SECRET_ALTERNATIVE, SECRET_CONTENT] {
+            assert!(
+                !logged.contains(secret),
+                "{through:?}: {secret} was logged: {logged}"
+            );
+        }
+    }
+}
+
+/// A registry that serves the two capture tools as the server does, on a
+/// session on WORKSPACE against a mock API.
+async fn registry(
+    api: Api,
+) -> (
+    crate::registry::ToolRegistry,
+    tokio::task::JoinHandle<Vec<Request>>,
+) {
+    let (client, session, listener) = session().await;
+    let server = serve_as(listener, api);
+    let mut registry = crate::registry::ToolRegistry::new(&TestFixtures::test_config());
+    registry.register(
+        "session_capture",
+        Arc::new(SessionCaptureTool::new(client.clone(), session.clone())),
+    );
+    registry.register(
+        "session",
+        Arc::new(SessionTool::new(
+            client,
+            session,
+            mcp_types::atlas_layer::noop_layer(),
+        )),
+    );
+    (registry, server)
+}
+
+fn registry_call(tool: &str, fields: Value) -> Value {
+    let mut call = with(secret_decision(), fields);
+    call["workspace_id"] = json!(WORKSPACE);
+    call["project_id"] = json!(PROJECT);
+    if tool == "session" {
+        call["action"] = json!("capture");
+    }
+    call
+}
+
+fn writes_of(requests: Vec<Request>) -> Vec<Request> {
+    requests
+        .into_iter()
+        .filter(|(line, _)| !line.starts_with("GET "))
+        .collect()
+}
+
+#[tokio::test]
+async fn through_the_registry_a_refusal_names_the_field_and_kind_and_nothing_is_written() {
+    // As a client calls the tools: argument shaping, then the tool. An
+    // object for `alternatives` was repeated whole in the refusal, and an
+    // alternative that is a number or null was stored. (A decision with a
+    // reason through `session` goes to the typed create, which keeps its
+    // own handling of list items: it drops what is not text, as before.)
+    let object = json!({"option": "MySQL", "rejected_reason": SECRET_ALTERNATIVE});
+    for (tool, alternatives, named) in [
+        ("session_capture", object.clone(), "`alternatives`"),
+        ("session", object, "`alternatives`"),
+        ("session_capture", json!([SECRET_ALTERNATIVE, 7]), "alternatives[1]"),
+        ("session_capture", json!([null, SECRET_ALTERNATIVE]), "alternatives[0]"),
+    ] {
+        let (registry, server) = registry(Api::default()).await;
+        let (logs, guard) = Logs::capture();
+        let outcome = registry
+            .execute(
+                tool,
+                registry_call(tool, json!({"alternatives": alternatives})),
+            )
+            .await;
+        drop(guard);
+        let writes = writes_of(server.await.expect("server"));
+        let error = outcome.expect_err("refused").to_string();
+        assert!(error.contains(named), "{tool}: {error}");
+        for secret in [SECRET_RATIONALE, SECRET_ALTERNATIVE, SECRET_CONTENT] {
+            assert!(!error.contains(secret), "{tool}: {secret} in {error}");
+            assert!(!logs.text().contains(secret), "{tool}: {secret} was logged");
+        }
+        assert!(writes.is_empty(), "{tool}: nothing is written: {writes:?}");
+    }
+}
+
+#[tokio::test]
+async fn through_the_registry_a_capture_is_stored_and_its_text_is_not_logged() {
+    // With debug logging, through argument shaping and the tool: the reason
+    // is stored, the answer names no argument as not read (a rationale of
+    // null included), and no text of the capture is logged.
+    for tool in ["session_capture", "session"] {
+        for rationale in [json!(SECRET_RATIONALE), Value::Null] {
+            let (registry, server) = registry(Api::default()).await;
+            let (logs, guard) = Logs::capture();
+            let result = registry
+                .execute(tool, registry_call(tool, json!({"rationale": rationale})))
+                .await
+                .expect("captured");
+            drop(guard);
+            let writes = writes_of(server.await.expect("server"));
+            let text = match &result.content[0] {
+                ContentItem::Text { text } => text.clone(),
+                other => panic!("expected text, got {other:?}"),
+            };
+            assert!(
+                text.starts_with("Captured") || text.starts_with("Decision recorded"),
+                "{tool}: {text}"
+            );
+            assert!(!text.contains("Not read"), "{tool}: {text}");
+            assert_eq!(writes.len(), 1, "{tool}: {writes:?}");
+            assert_eq!(
+                writes[0].1.contains(SECRET_RATIONALE),
+                !rationale.is_null(),
+                "{tool}: {writes:?}"
+            );
+            assert!(
+                writes[0].1.contains(SECRET_ALTERNATIVE),
+                "{tool}: {writes:?}"
+            );
+            let logged = logs.text();
+            for secret in [SECRET_RATIONALE, SECRET_ALTERNATIVE, SECRET_CONTENT] {
+                assert!(!logged.contains(secret), "{tool}: {secret} was logged");
+            }
+        }
+    }
 }

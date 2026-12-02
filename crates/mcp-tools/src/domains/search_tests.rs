@@ -11001,6 +11001,233 @@ mod scope_widening_tests {
         assert!(named.get("mode").is_none(), "{named}");
     }
 
+    /// The literal account says only what the server supplied: no count it
+    /// did not send, no "the text" for a fragment it did not name, an
+    /// incomplete scan in every mode, and no checked absence it did not
+    /// state. On the text and the structured answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_literal_account_says_only_what_the_server_supplied() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                let row = json!({"id": "", "file_path": "src/a.rs", "start_line": 4,
+                                 "content": "struct WidgetId;", "score": 0.7});
+                let answer = if body.contains("WidgetIdNoCounts") {
+                    json!({"results": [row], "total": 1, "literal_match":
+                        {"found": true, "complete": false, "incomplete_reason": "one file unread"}})
+                } else if body.contains("WidgetIdNoText") {
+                    json!({"results": [row], "total": 1, "literal_match":
+                        {"found": true, "complete": false, "whole_query": false,
+                         "lines": 2, "files": 1, "incomplete_reason": "one file unread"}})
+                } else if body.contains("unread widget registry") {
+                    json!({"results": [row], "total": 1, "literal_match":
+                        {"found": false, "complete": false, "incomplete_reason": "one file unread"}})
+                } else {
+                    json!({"results": [], "total": 0, "literal_match": {"complete": true}})
+                };
+                return (200, answer.to_string());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let ask = |arguments: Value| {
+            let tool = &tool;
+            async move {
+                let result =
+                    mcp_client::run_with_auth_override(key_only_auth(), || tool.execute(arguments))
+                        .await
+                        .expect("the search answers");
+                (
+                    text_of(&result),
+                    result
+                        .structured_content
+                        .clone()
+                        .expect("structured answer"),
+                )
+            }
+        };
+
+        // Found, incomplete, no counts: no "0 line(s)", no zero counts.
+        let (text, structured) =
+            ask(json!({"query": "WidgetIdNoCounts", "mode": "keyword"})).await;
+        assert!(!text.contains("0 line"), "{text}");
+        assert!(text.contains("one file unread"), "{text}");
+        let literal = &structured["literal_match"];
+        assert!(literal.get("lines").is_none(), "{structured}");
+        assert!(literal.get("files").is_none(), "{structured}");
+
+        // A fragment the server did not name is still a fragment.
+        let (text, structured) = ask(json!({"query": "WidgetIdNoText", "mode": "keyword"})).await;
+        assert!(text.contains("fragment"), "{text}");
+        assert!(!text.contains("contain the text"), "{text}");
+        assert_eq!(structured["literal_match"]["whole_query"], false, "{structured}");
+
+        // A search by meaning whose literal scan was incomplete says so.
+        let (text, structured) =
+            ask(json!({"query": "unread widget registry", "mode": "hybrid"})).await;
+        assert!(text.contains("one file unread"), "{text}");
+        let first_row = text.find("src/a.rs").expect("the row");
+        assert!(text.find("one file unread").unwrap() < first_row, "{text}");
+        assert_eq!(
+            structured["literal_match"]["incomplete_reason"], "one file unread",
+            "{structured}"
+        );
+
+        // A complete scan that does not say it found nothing is no absence.
+        let (text, _) = ask(json!({"query": "WidgetIdSilent", "mode": "exhaustive"})).await;
+        assert!(!text.contains("No literal matches"), "{text}");
+    }
+
+    /// A successful reply that is not a search answer (an error object, an
+    /// empty body) is not a confident miss.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reply_that_is_not_a_search_answer_is_no_miss() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                if body.contains("WidgetIdBlank") {
+                    return (200, "{}".to_string());
+                }
+                return (200, json!({"error": "index unavailable"}).to_string());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        for query in ["WidgetIdError", "WidgetIdBlank"] {
+            let outcome = mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(json!({"query": query, "mode": "keyword", "limit": 5}))
+            })
+            .await;
+            match outcome {
+                Err(error) => {
+                    let message = error.to_string();
+                    assert!(message.contains("not a search answer"), "{message}");
+                    if query == "WidgetIdError" {
+                        assert!(message.contains("index unavailable"), "{message}");
+                    }
+                }
+                Ok(result) => {
+                    let text = text_of(&result);
+                    assert!(!text.contains("No results"), "{query}: {text}");
+                    assert!(!text.contains("No match"), "{query}: {text}");
+                }
+            }
+        }
+    }
+
+    /// Minimal is where a row is: a row known by its location and not its
+    /// path keeps the location and loses its text, and no row becomes `{}`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_minimal_row_without_a_path_keeps_its_place_and_no_text() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({
+                        "results": [
+                            {"id": "x", "location": "parser:18",
+                             "content": "fn parse_header() { the entire function body }"},
+                            {"id": "y", "file_path": "", "location": "lexer:4",
+                             "content": "fn parse_header_token() { another body }"},
+                        ],
+                        "total": 2,
+                    })
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "parse_header", "mode": "keyword",
+                                "output_format": "minimal"}))
+        })
+        .await
+        .expect("the search answers");
+        let text = text_of(&result);
+        let structured = result.structured_content.clone().expect("structured");
+        let rows = structured["results"].as_array().expect("rows");
+        assert_eq!(rows.len(), 2, "{structured}");
+        for row in rows {
+            assert!(row.get("content").is_none(), "{structured}");
+            assert!(row.get("location").is_some(), "{structured}");
+        }
+        assert!(!text.contains("entire function body"), "{text}");
+        assert!(!text.contains("another body"), "{text}");
+        assert!(text.contains("lexer:4"), "{text}");
+    }
+
+    /// Two hits in one file whose lines the API put in their metadata are
+    /// two rows, and the server's total stands; a row's number of copies is
+    /// kept beside the copies it lists.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hits_on_two_lines_of_one_file_are_two_rows() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                let copies: Vec<Value> = (0..20)
+                    .map(|n| json!({"file_path": format!("copies/c{n}.rs"), "start_line": 1}))
+                    .collect();
+                return (
+                    200,
+                    json!({
+                        "results": [
+                            {"id": "a", "file_path": "src/a.rs", "content": "retry_upload(1);",
+                             "metadata": {"start_line": 12, "duplicate_count": 29,
+                                          "duplicate_locations": copies}},
+                            {"id": "b", "file_path": "src/a.rs", "content": "retry_upload(2);",
+                             "metadata": {"start_line": 38}},
+                        ],
+                        "total": 40,
+                    })
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "retry_upload", "mode": "keyword", "limit": 10}))
+        })
+        .await
+        .expect("the search answers");
+        let text = text_of(&result);
+        let structured = result.structured_content.clone().expect("structured");
+        assert!(text.contains("src/a.rs:12"), "{text}");
+        assert!(text.contains("src/a.rs:38"), "{text}");
+        assert_eq!(structured["results"].as_array().map(Vec::len), Some(2), "{structured}");
+        assert_eq!(structured["total"], 40, "{structured}");
+        assert_eq!(
+            structured["results"][0]["metadata"]["duplicate_count"], 29,
+            "{structured}"
+        );
+    }
+
     /// An exhaustive search of an identifier that names no format resolves
     /// to `minimal`: the compact answer follows the format the search
     /// resolved to, so its rows carry no text.

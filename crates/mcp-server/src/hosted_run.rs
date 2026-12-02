@@ -15,8 +15,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mcp_client::check_routing::{self, Outcome};
 use mcp_client::command_hints::{self, CachedTool};
 use mcp_client::frames::{self, Delivery, Event};
 use mcp_client::ContextStreamClient;
@@ -48,6 +49,15 @@ pub struct RemoteRunReceipt {
     pub ran_seconds: Option<f64>,
     pub cached: bool,
     pub line: String,
+    /// Set when the hosted run was not used and the command ran here: why.
+    /// The command's own output can be cut by a pipe (`2>&1 | grep ...`), which
+    /// took the line that says so with it; the hook after the command reads
+    /// this and tells the agent and the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran_here_because: Option<String>,
+    /// Whether the hosted run had already printed output when it was dropped.
+    #[serde(default)]
+    pub hosted_output_shown: bool,
 }
 
 /// How a try at running the command on the service came out.
@@ -76,9 +86,24 @@ pub async fn run(tool: Option<String>, command: String) -> i32 {
 /// Run the command, reporting the API's call ID when verbose.
 pub async fn run_with_verbosity(tool: Option<String>, command: String, verbose: bool) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-    match try_remote(tool.as_deref(), &command, &cwd, verbose).await {
+    // A command typed with no tool named (`contextstream-mcp run -- cmd`, as
+    // editors without the rewriting hook are told to write it) goes where the
+    // evidence says. One that names its tool was routed already: by the hook,
+    // or by the person.
+    // With the switch off nothing is asked and nothing is kept.
+    let off = command_hints::off_in_env() || command_hints::off_in_command(&command);
+    if tool.is_none() && !off && !check_routing::route(&command, &cwd).is_hosted() {
+        return run_here_timed(&command, &cwd);
+    }
+    let started = Instant::now();
+    let (remote, hosted_output_shown) = try_remote(tool.as_deref(), &command, &cwd, verbose).await;
+    match remote {
         Remote::Ran(status, said, receipt) => {
             if let Some(mut receipt) = receipt {
+                // An answer from the host's cache says nothing of how long the check takes.
+                if !receipt.cached {
+                    check_routing::remember(&cwd, &command, Outcome::RanHosted(started.elapsed()));
+                }
                 receipt.cwd = cwd.to_string_lossy().to_string();
                 receipt.command = command.clone();
                 write_remote_receipt(&receipt);
@@ -88,20 +113,68 @@ pub async fn run_with_verbosity(tool: Option<String>, command: String, verbose: 
         }
         Remote::OutOfCredits => {
             write_stderr_line(&out_of_credits_line());
-            run_here(&command, &cwd)
+            run_here_timed(&command, &cwd)
         }
         Remote::Broken => {
             write_stderr_line("contextstream: the remote run ended without a result");
             1
         }
-        Remote::Here(reason) => {
-            if let Some(reason) = reason {
-                write_stderr_line(&format!(
-                    "contextstream: running it here instead ({reason})"
-                ));
-            }
-            run_here(&command, &cwd)
+        // No hosted tool was asked (the switch is off, no account, no tool
+        // takes it): the command runs as it would without ContextStream.
+        Remote::Here(None) => run_here(&command, &cwd),
+        Remote::Here(Some(reason)) => {
+            write_stderr_line(&format!(
+                "contextstream: running it here instead ({reason})"
+            ));
+            // The host did not take it, or did not stand by what it ran: for a
+            // day this command is not sent again.
+            check_routing::remember(&cwd, &command, Outcome::HostRefused);
+            let ran = Instant::now();
+            let status = run_here_timed(&command, &cwd);
+            write_remote_receipt(&ran_here_receipt(
+                &command,
+                &cwd,
+                status,
+                ran.elapsed(),
+                &reason,
+                hosted_output_shown,
+            ));
+            status
         }
+    }
+}
+
+/// Run the command here and remember how long it took, for the next routing decision.
+fn run_here_timed(command: &str, cwd: &Path) -> i32 {
+    let started = Instant::now();
+    let status = run_here(command, cwd);
+    check_routing::remember(cwd, command, Outcome::RanHere(started.elapsed()));
+    status
+}
+
+/// The receipt of a command the hosted runner did not complete and this machine then ran.
+fn ran_here_receipt(
+    command: &str,
+    cwd: &Path,
+    exit: i32,
+    took: Duration,
+    reason: &str,
+    hosted_output_shown: bool,
+) -> RemoteRunReceipt {
+    let seconds = took.as_secs_f64();
+    RemoteRunReceipt {
+        written_at_ms: now_unix_ms(),
+        cwd: cwd.to_string_lossy().to_string(),
+        command: command.to_string(),
+        exit,
+        seconds: Some(seconds),
+        ran_seconds: None,
+        cached: false,
+        line: format!(
+            "[ran here in {seconds:.1} s, exit {exit}: the hosted run was not used ({reason})]"
+        ),
+        ran_here_because: Some(reason.to_string()),
+        hosted_output_shown,
     }
 }
 
@@ -109,7 +182,27 @@ fn out_of_credits_line() -> String {
     format!("contextstream: {CREDIT_MESSAGE} Running the command locally. {ADD_CREDITS}")
 }
 
-async fn try_remote(tool: Option<&str>, command: &str, cwd: &Path, verbose: bool) -> Remote {
+/// Try the hosted runner. The second value says whether the hosted run's
+/// output was already written when it was not used.
+async fn try_remote(
+    tool: Option<&str>,
+    command: &str,
+    cwd: &Path,
+    verbose: bool,
+) -> (Remote, bool) {
+    let mut wrote = false;
+    let remote = try_remote_inner(tool, command, cwd, verbose, &mut wrote).await;
+    let shown = wrote && matches!(remote, Remote::Here(_));
+    (remote, shown)
+}
+
+async fn try_remote_inner(
+    tool: Option<&str>,
+    command: &str,
+    cwd: &Path,
+    verbose: bool,
+    wrote_output: &mut bool,
+) -> Remote {
     if command_hints::off_in_env() || command_hints::off_in_command(command) {
         return Remote::Here(None);
     }
@@ -230,6 +323,7 @@ async fn try_remote(tool: Option<&str>, command: &str, cwd: &Path, verbose: bool
     };
     let (mut result, wrote) =
         tokio::join!(drive_stream(&call, &snapshot, DELIVERY, events), writer);
+    *wrote_output = wrote;
     if let Ok(ref mut frame) = result {
         mcp_tools::domains::hosted_tools::enrich_frame_diagnostics(
             &client,
@@ -305,6 +399,8 @@ fn outcome(result: Result<Value, String>, wrote: bool) -> Remote {
                         ran_seconds: frame.get("ran_seconds").and_then(Value::as_f64),
                         cached: frame.get("cache").and_then(Value::as_str) == Some("hit"),
                         line: summary_line.clone(),
+                        ran_here_because: None,
+                        hosted_output_shown: false,
                     };
                     let mut line = summary_line;
                     if exit != 0 {
@@ -567,6 +663,12 @@ fn take_shell_word(input: &str) -> Option<(String, &str)> {
 /// Format a concise user-facing banner for Claude Code's `systemMessage` field
 /// (shown outside collapsed Bash output).
 pub(crate) fn format_user_notice(receipt: &RemoteRunReceipt) -> String {
+    if let Some(reason) = receipt.ran_here_because.as_deref() {
+        return format!(
+            "MachineStream: not used ({reason}); ran here (exit {})",
+            receipt.exit
+        );
+    }
     let timing = match (receipt.seconds, receipt.cached, receipt.ran_seconds) {
         (Some(s), true, Some(ran_s)) => format!(
             "ran remotely in {s:.1} s (verified exact-tree cache hit; previously ran in {ran_s:.1} s)"
@@ -665,7 +767,28 @@ pub(crate) fn remote_run_hook_feedback_in(
             .map(format_user_notice)
             .collect::<Vec<_>>()
             .join(" · ");
-        let agent_ctx = if output_shows_remote {
+        // A hosted run that was dropped and run again here is said every
+        // time: the command's own line about it may have been cut by a pipe,
+        // and what the hosted run printed before it was dropped is still in
+        // the output.
+        let ran_here: Vec<String> = receipts
+            .iter()
+            .filter_map(|receipt| {
+                let reason = receipt.ran_here_because.as_deref()?;
+                let shown = if receipt.hosted_output_shown {
+                    " The output holds what the hosted run printed before it was dropped, then the run on this machine: only the later part counts."
+                } else {
+                    ""
+                };
+                Some(format!(
+                    "The hosted runner did not complete `{}` ({reason}), so it ran on this machine instead: exit {}.{shown} This command will run here for the next day; do not run it again to check.",
+                    receipt.command, receipt.exit
+                ))
+            })
+            .collect();
+        let agent_ctx = if !ran_here.is_empty() {
+            Some(ran_here.join(" "))
+        } else if output_shows_remote {
             None
         } else {
             let lines = receipts
@@ -845,6 +968,80 @@ mod tests {
         );
     }
 
+    /// Film 3, 2026-12-01: an integration test went to the hosted runner, failed there for the host's own reasons and
+    /// ran again here, inside `2>&1 | grep -E ...`. The pipe took the line that said so, the agent saw FAIL then PASS
+    /// and ran the test twice more (46 s). The hook after the command now says what happened, whatever the pipe kept.
+    #[test]
+    fn a_hosted_run_that_was_dropped_and_run_here_is_never_silent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cmd = "go test -count=1 -run TestPullMerge gitea.dev/tests/integration";
+        let receipt = ran_here_receipt(
+            cmd,
+            Path::new("/work/gitea"),
+            0,
+            Duration::from_millis(6900),
+            "the host's fault, not your change: the test database is not set",
+            true,
+        );
+        assert_eq!(
+            format_user_notice(&receipt),
+            "MachineStream: not used (the host's fault, not your change: the test database is not set); ran here (exit 0)"
+        );
+        write_remote_receipt_in(tmp.path(), &receipt);
+
+        // What the agent typed, as the hook rewrote it; the pipe kept only test lines.
+        let wrapped = format!(
+            "'/usr/local/bin/contextstream-mcp' run --tool 'check' -- '{cmd}' 2>&1 | grep -E \"^(--- |FAIL|ok)\""
+        );
+        let input = json!({"tool_response": {"stdout": "--- FAIL: TestPullMerge (0.21s)\nFAIL\nok  \tgitea.dev/tests/integration\t4.577s"}});
+        let (user, agent) = remote_run_hook_feedback_in(
+            &input,
+            &wrapped,
+            "/work/gitea",
+            Some(tmp.path()),
+            receipt.written_at_ms + 1_000,
+        )
+        .expect("the hook says what happened");
+        assert!(
+            user.contains("not used") && user.contains("ran here"),
+            "{user}"
+        );
+        let agent = agent.expect("the agent is told, though the output shows test results");
+        for said in [
+            "did not complete",
+            "the test database is not set",
+            "ran on this machine instead: exit 0",
+            "only the later part counts",
+            "do not run it again",
+        ] {
+            assert!(agent.contains(said), "missing {said:?} in: {agent}");
+        }
+
+        // With no hosted output shown, there is nothing above to discount.
+        let quiet = ran_here_receipt(
+            cmd,
+            Path::new("/work/gitea"),
+            1,
+            Duration::from_secs(2),
+            "the service declined to run it",
+            false,
+        );
+        write_remote_receipt_in(tmp.path(), &quiet);
+        let (_, agent) = remote_run_hook_feedback_in(
+            &input,
+            &wrapped,
+            "/work/gitea",
+            Some(tmp.path()),
+            quiet.written_at_ms + 1_000,
+        )
+        .unwrap();
+        let agent = agent.unwrap();
+        assert!(
+            agent.contains("exit 1") && !agent.contains("only the later part counts"),
+            "{agent}"
+        );
+    }
+
     /// Review of ee2f156 (review-lever8-mcp): with the output streamed, mcd's refusals after a run (a tool missing on
     /// the host, a run that wrote the tree) come after the output, as `ran: false` and 75. On main such a command ran
     /// here; it still does, and the last line says the output shown does not count, with the host's own reason.
@@ -907,6 +1104,8 @@ mod tests {
             ran_seconds: Some(12.93),
             cached: true,
             line: "[ran remotely: 0.8 s, verified exact-tree cache hit (previously ran in 12.9 s; identical git tree and command, no rerun needed)]".to_string(),
+            ran_here_because: None,
+            hosted_output_shown: false,
         };
         write_remote_receipt_in(tmp.path(), &receipt);
 

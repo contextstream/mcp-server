@@ -5,6 +5,7 @@
 
 pub mod antigravity;
 mod capsule_intent;
+pub(crate) mod check_timing;
 pub mod client_model_extractor;
 pub mod coaching_turn;
 pub mod command_rewrite;
@@ -620,6 +621,7 @@ pub async fn dispatch_hook(name: &str) -> Result<()> {
             "codex-notify"
             | mid_run_notices::BACKGROUND_POLL_HOOK
             | prewarm::PREPARE_HOOK
+            | post_tool_use::LIVE_INDEX_PUSH_HOOK
             | speculative::SPECULATIVE_HOOK
             | run_progress::BEAT_HOOK
             | run_progress::EVENT_HOOK => return Ok(()),
@@ -707,6 +709,8 @@ pub async fn dispatch_hook(name: &str) -> Result<()> {
         run_progress::BEAT_HOOK => run_progress::run_beater().await,
         // Detached predictive workspace pre-warming (`:prepare`).
         prewarm::PREPARE_HOOK => prewarm::run_background_prepare().await,
+        // Detached sender of the edits a PostToolUse hook recorded.
+        post_tool_use::LIVE_INDEX_PUSH_HOOK => post_tool_use::run_live_index_push().await,
         // Detached debounced speculative background checks.
         speculative::SPECULATIVE_HOOK => speculative::run_background_speculative().await,
         // Codex `PostToolUse` and `Stop`: live progress only.

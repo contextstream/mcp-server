@@ -624,7 +624,7 @@ pub(crate) async fn check_gate_with_client(
     }
 }
 
-/// Check verification gates for a PreToolUse invocation before `rewritten_bash`.
+/// Check verification gates for a PreToolUse invocation before `routed_bash`.
 /// Returns `Some(block_message)` when the call must be blocked, or `None` to allow.
 pub(crate) async fn check_pre_tool_use(
     input: &Value,

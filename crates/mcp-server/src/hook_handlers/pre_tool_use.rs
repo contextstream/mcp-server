@@ -2487,7 +2487,7 @@ pub async fn handle() -> Result<()> {
     super::run_progress::tool_started(&input, &cwd, &tool);
     let is_contextstream_call =
         is_contextstream_tool_call(&editor, &input, &mcp_server_name, &tool, &tool_input);
-    // Verification gates run before command_rewrite::rewritten_bash so blocked
+    // Verification gates run before command_rewrite::routed_bash so blocked
     // git push / gh pr create / completion calls cannot be rewritten and skipped.
     if let Some(msg) = super::verification_gate::check_pre_tool_use(
         &input,
@@ -2511,7 +2511,11 @@ pub async fn handle() -> Result<()> {
         && !super::input_is_codex(&input)
         && tool_lower == "bash"
     {
-        if let Some(rewritten) = super::command_rewrite::rewritten_bash(&tool_input, &cwd) {
+        let routed = super::command_rewrite::routed_bash(&tool_input, &cwd);
+        // A check the line keeps on this machine is timed, so the next
+        // decision about it rests on a measurement.
+        super::check_timing::stamp(&input, &cwd, &routed);
+        if let Some(rewritten) = routed.output {
             println!("{rewritten}");
             return Ok(());
         }

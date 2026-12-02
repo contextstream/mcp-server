@@ -30,6 +30,8 @@ const FAILURE_IDLE_RESET_MS: u64 = 30 * 60 * 1000;
 /// Handle the PostToolUseFailure hook.
 pub async fn handle() -> Result<()> {
     let input = read_stdin_json()?;
+    // A check that failed took its time too (`check_timing`).
+    super::check_timing::settle(&input);
     super::run_progress::tool_failed(&input);
     let cwd = extract_cwd(&input);
     let config = load_config(&cwd);

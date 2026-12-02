@@ -510,7 +510,9 @@ fn search_cache_key_at(
     append_cache_text(
         &mut canonical,
         "answer_shape",
-        Some(if search_answer_is_strict(input) {
+        Some(if mode == SearchMode::Guided {
+            "guided"
+        } else if search_answer_is_strict(input) {
             "strict"
         } else {
             "complete"
@@ -4176,7 +4178,7 @@ fn literal_empty_page_message(result: &SearchResponse) -> Option<&'static str> {
     if summary.get("complete").and_then(Value::as_bool) != Some(true) {
         Some("Literal check is incomplete; absence has not been established. Check project(action=\"index_status\") and retry.\n")
     } else if summary.get("found").and_then(Value::as_bool) == Some(true) {
-        Some("No rows on this page; the [LITERAL] line above counts the matching lines.\n")
+        Some("No rows on this page; the [LITERAL] line counts the matching lines.\n")
     } else {
         Some("No literal matches.\n")
     }
@@ -10202,12 +10204,19 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
                 .is_some_and(|status| status != "ok")
         });
     }
+    let format = answer.output_format.unwrap_or_default();
+    let paths_answer = format.eq_ignore_ascii_case("paths");
+    let count_answer = format.eq_ignore_ascii_case("count");
     for key in [
         "linked_workspaces",
         "linked_results",
         "related_project_results",
         "paths",
     ] {
+        // A paths answer with no path says so with an empty list.
+        if key == "paths" && paths_answer {
+            continue;
+        }
         if object
             .get(key)
             .and_then(Value::as_array)
@@ -10230,18 +10239,30 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
     }
 
     // The rows. A paths answer is its paths, a count answer its count.
-    let format = answer.output_format.unwrap_or_default();
     let has_rows = object
         .get("results")
         .and_then(Value::as_array)
         .is_some_and(|rows| !rows.is_empty());
-    if format.eq_ignore_ascii_case("paths") && object.contains_key("paths") {
+    if paths_answer {
         object.remove("results");
-    } else if format.eq_ignore_ascii_case("count") && !has_rows && object.contains_key("count") {
+        if !object.contains_key("paths") {
+            object.insert("paths".to_string(), Value::Array(Vec::new()));
+        }
+    } else if count_answer && !has_rows {
         object.remove("results");
-        // The count is the answer; `total` repeats it.
+        // The count is the answer: the API's count, or its total when it
+        // sent no count. `total` then repeats it, and there is no next page
+        // of a count.
+        if !object.contains_key("count") {
+            if let Some(total) = object.get("total").cloned() {
+                object.insert("count".to_string(), total);
+            }
+        }
         if object.get("total") == object.get("count") {
             object.remove("total");
+        }
+        if !json_is(object.get("has_more"), true) {
+            object.remove("next_offset");
         }
     } else if let Some(Value::Array(rows)) = object.get_mut("results") {
         // A score is shown only when it tells rows apart: when the rows
@@ -10284,7 +10305,7 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
             Value::from(answer.executed_mode.as_str()),
         );
     }
-    if low_confidence && has_rows {
+    if low_confidence && has_rows && mode_matches_text(answer.executed_mode) {
         object.insert("confidence".to_string(), Value::from("low"));
     }
     if let Some(line) = answer.searched_also.as_deref() {
@@ -15947,7 +15968,10 @@ impl SearchTool {
                     mode_auto_selected,
                     requested_mode,
                     executed_mode,
-                    output_format: input.output_format.as_deref(),
+                    output_format: input
+                        .output_format
+                        .as_deref()
+                        .or(base_params.output_format.as_deref()),
                     project_id: resolved_project_id.map(|id| id.to_string()),
                     searched_also,
                 },
@@ -16316,6 +16340,17 @@ impl ToolHandler for SemanticSearchTool {
             .uuid("workspace_id", "Workspace ID", false)
             .uuid("project_id", "Project ID", false)
             .integer("limit", "Maximum results", false)
+            .string_enum(
+                "output_format",
+                "Response format. Unset: compact rows with their content. full: complete rows and every diagnostic.",
+                &["full", "paths", "minimal", "count"],
+                false,
+            )
+            .boolean(
+                "explain",
+                "true returns the complete answer with every diagnostic. Default false.",
+                false,
+            )
             .build()
     }
 }
@@ -16383,6 +16418,17 @@ impl ToolHandler for HybridSearchTool {
             .uuid("workspace_id", "Workspace ID", false)
             .uuid("project_id", "Project ID", false)
             .integer("limit", "Maximum results", false)
+            .string_enum(
+                "output_format",
+                "Response format. Unset: compact rows with their content. full: complete rows and every diagnostic.",
+                &["full", "paths", "minimal", "count"],
+                false,
+            )
+            .boolean(
+                "explain",
+                "true returns the complete answer with every diagnostic. Default false.",
+                false,
+            )
             .build()
     }
 }
@@ -16450,6 +16496,17 @@ impl ToolHandler for KeywordSearchTool {
             .uuid("workspace_id", "Workspace ID", false)
             .uuid("project_id", "Project ID", false)
             .integer("limit", "Maximum results", false)
+            .string_enum(
+                "output_format",
+                "Response format. Unset: compact rows with their content. full: complete rows and every diagnostic.",
+                &["full", "paths", "minimal", "count"],
+                false,
+            )
+            .boolean(
+                "explain",
+                "true returns the complete answer with every diagnostic. Default false.",
+                false,
+            )
             .build()
     }
 }

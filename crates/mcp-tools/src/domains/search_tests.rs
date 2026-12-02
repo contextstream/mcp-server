@@ -1383,6 +1383,40 @@ mod metadata_tests {
         assert_eq!(metadata.category, ToolCategory::Search);
     }
 
+    /// The tools that delegate to `search` with a fixed mode honour its
+    /// `explain` and `output_format`, and say so in their schemas: a client
+    /// that validates arguments could not ask them for the complete answer.
+    #[test]
+    fn the_delegating_search_tools_advertise_the_arguments_they_honour() {
+        let client = create_mock_client();
+        let session = create_mock_session(&client);
+        let ik = create_mock_index_keeper(&client, &session);
+        let schemas = [
+            SemanticSearchTool::new(client.clone(), session.clone(), ik.clone()).input_schema(),
+            HybridSearchTool::new(client.clone(), session.clone(), ik.clone()).input_schema(),
+            KeywordSearchTool::new(client, session, ik).input_schema(),
+        ];
+        for schema in schemas {
+            assert_eq!(
+                schema["properties"]["explain"]["type"], "boolean",
+                "{schema}"
+            );
+            assert_eq!(
+                schema["properties"]["output_format"]["enum"],
+                serde_json::json!(["full", "paths", "minimal", "count"]),
+                "{schema}"
+            );
+        }
+        // What they pass on to `search` carries both.
+        let input: crate::domains::search::SearchInput = serde_json::from_value(
+            serde_json::json!({"query": "x", "explain": true, "output_format": "full"}),
+        )
+        .unwrap();
+        let passed = serde_json::to_value(&input).unwrap();
+        assert_eq!(passed["explain"], true);
+        assert_eq!(passed["output_format"], "full");
+    }
+
     #[test]
     fn test_keyword_search_tool_metadata() {
         let client = create_mock_client();
@@ -8700,7 +8734,7 @@ mod scope_widening_tests {
             keeper,
             mcp_types::atlas_layer::noop_layer(),
         );
-        let result = tool.execute(json!({"query":"quasarTune","mode":"exhaustive","project_id":project,"workspace_id":workspace})).await.unwrap();
+        let result = tool.execute(json!({"query":"quasarTune","mode":"exhaustive","explain":true,"project_id":project,"workspace_id":workspace})).await.unwrap();
         let structured = result.structured_content.as_ref().unwrap();
         let rows = structured["results"].as_array().unwrap();
         assert_eq!(rows.len(), 3, "{}", text_of(&result));
@@ -9819,6 +9853,68 @@ mod scope_widening_tests {
         );
         let stages = structured["search_explainability"]["fallback_stages"].to_string();
         assert!(stages.contains("token_demotion"), "{stages}");
+    }
+
+    /// An exhaustive search of an identifier that names no format resolves
+    /// to `minimal`: the compact answer follows the format the search
+    /// resolved to, so its rows carry no text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_compact_answer_follows_the_format_the_search_resolved_to() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({
+                        "results": [
+                            {"id": "", "file_path": "src/a.rs", "start_line": 3, "end_line": 3,
+                             "content": "let n = quasar_tune();", "score": 1.0},
+                            {"id": "", "file_path": "src/b.rs", "start_line": 9, "end_line": 9,
+                             "content": "quasar_tune()", "score": 1.0},
+                        ],
+                        "total": 2,
+                        "literal_match": {"found": true, "complete": true, "lines": 2, "files": 2,
+                            "case_sensitive": true, "whole_query": true, "text": "quasar_tune",
+                            "statement": "Every committed indexed file was checked. 2 line(s) in 2 file(s) contain the text exactly (case-sensitive)."},
+                    })
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "quasar_tune", "mode": "exhaustive"}))
+        })
+        .await
+        .expect("the search answers");
+        let structured = result.structured_content.as_ref().unwrap();
+        assert_eq!(
+            structured["results"],
+            json!([
+                {"file_path": "src/a.rs", "start_line": 3},
+                {"file_path": "src/b.rs", "start_line": 9},
+            ]),
+            "{structured}"
+        );
+        // A complete scan that found the whole text is routine: the rows
+        // come first and the literal account follows them.
+        let text = text_of(&result);
+        assert!(
+            text.starts_with("2 results for \"quasar_tune\" (exhaustive"),
+            "{text}"
+        );
+        let rows_at = text.find("src/b.rs:9").unwrap_or_else(|| panic!("{text}"));
+        let literal_at = text
+            .find("[LITERAL] Every committed")
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(rows_at < literal_at, "{text}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11325,7 +11421,27 @@ mod strict_answer_tests {
             strict_search_structured(count, &answer(SearchMode::Exhaustive, Some("count")));
         assert_eq!(
             compact,
-            json!({"count": 9, "next_offset": 2, "query": "handle_upload", "query_time_ms": 21})
+            json!({"count": 9, "query": "handle_upload", "query_time_ms": 21})
+        );
+
+        // A paths answer with no path is an empty list of paths, not rows.
+        let none = strict_search_structured(
+            complete_answer(),
+            &answer(SearchMode::Keyword, Some("paths")),
+        );
+        assert_eq!(none["paths"], json!([]));
+        assert!(none.get("results").is_none());
+
+        // A count the API gave only as a total is still the count, and a
+        // count has no next page.
+        let mut total_only = complete_answer();
+        total_only["results"] = json!([]);
+        total_only["has_more"] = json!(false);
+        let compact =
+            strict_search_structured(total_only, &answer(SearchMode::Exhaustive, Some("count")));
+        assert_eq!(
+            compact,
+            json!({"count": 9, "query": "handle_upload", "query_time_ms": 21})
         );
     }
 
@@ -11345,7 +11461,13 @@ mod strict_answer_tests {
             },
         );
         assert_eq!(compact["mode"], "semantic");
-        assert_eq!(compact["confidence"], "low");
+        // "Low" is said of text: rows that do not hold the query. The scores
+        // of a search by meaning are not on that scale.
+        assert!(compact.get("confidence").is_none());
+        let mut weak_text = complete_answer();
+        weak_text["search_explainability"]["top_result_confidence_band"] = json!("low");
+        let weak_text = strict_search_structured(weak_text, &answer(SearchMode::Keyword, None));
+        assert_eq!(weak_text["confidence"], "low");
         assert_eq!(
             compact["searched_also"],
             "Also searched 2 related projects: no match."

@@ -25628,13 +25628,35 @@ pub const API_FORWARDER_SECRET_HEADER: &str = "x-contextmail-forwarder";
 /// The forwarder secret as a sensitive header value, read once. Unset, empty,
 /// or not a valid header value: none, and requests go out as before. The value
 /// is never logged; a malformed one is reported by the variable name only.
-fn api_forwarder_secret() -> Option<&'static reqwest::header::HeaderValue> {
+fn api_forwarder_secret() -> Option<reqwest::header::HeaderValue> {
+    if let Ok(secret) = TASK_API_FORWARDER_SECRET_FOR_TEST.try_with(Clone::clone) {
+        return Some(secret);
+    }
     static SECRET: OnceLock<Option<reqwest::header::HeaderValue>> = OnceLock::new();
     SECRET
         .get_or_init(|| {
             parse_api_forwarder_secret(std::env::var(API_FORWARDER_SECRET_ENV).ok().as_deref())
         })
-        .as_ref()
+        .clone()
+}
+
+tokio::task_local! {
+    /// A forwarder secret for the task of one test. The real one is read once
+    /// per process from the environment, which a test cannot set for itself.
+    static TASK_API_FORWARDER_SECRET_FOR_TEST: reqwest::header::HeaderValue;
+}
+
+/// Runs a future as a gateway that holds `secret` as its forwarder secret.
+/// For tests of what such a gateway sends and reads; product code never
+/// calls it, and a secret that is not a header value is a test's mistake.
+#[doc(hidden)]
+pub async fn run_with_api_forwarder_secret_for_test<F, Fut>(secret: &str, f: F) -> Fut::Output
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future,
+{
+    let secret = parse_api_forwarder_secret(Some(secret)).expect("a header value");
+    TASK_API_FORWARDER_SECRET_FOR_TEST.scope(secret, f()).await
 }
 
 fn parse_api_forwarder_secret(raw: Option<&str>) -> Option<reqwest::header::HeaderValue> {
@@ -25656,7 +25678,7 @@ fn parse_api_forwarder_secret(raw: Option<&str>) -> Option<reqwest::header::Head
 /// to the configured API and nowhere else.
 fn with_api_forwarder_header(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     match api_forwarder_secret() {
-        Some(secret) => req.header(API_FORWARDER_SECRET_HEADER, secret.clone()),
+        Some(secret) => req.header(API_FORWARDER_SECRET_HEADER, secret),
         None => req,
     }
 }
@@ -25678,8 +25700,9 @@ async fn send_attempt(
 /// States the attempt's deadline on a request that presents the forwarder
 /// secret, signed with that secret over the method and the path as the API
 /// reads them. A request without the secret goes through the edge router,
-/// which states its own; one without a timeout of its own, or whose secret is
-/// not text, states nothing. A deadline already on the request is replaced:
+/// which states its own; one without a timeout of its own states nothing. The
+/// key is the secret's bytes as the request presents them. A deadline already
+/// on the request is replaced:
 /// the API ignores a request that carries two.
 fn state_attempt_deadline(request: &mut reqwest::Request, replay: bool) {
     let stated = (|| {
@@ -25727,7 +25750,7 @@ pub fn verified_caller_deadline(
 /// host goes through the edge, which adds its own, so the secret never leaves
 /// the machine.
 pub fn loopback_api_forwarder_headers(url: &str) -> reqwest::header::HeaderMap {
-    loopback_forwarder_headers(api_forwarder_secret(), url)
+    loopback_forwarder_headers(api_forwarder_secret().as_ref(), url)
 }
 
 fn loopback_forwarder_headers(
@@ -26939,6 +26962,183 @@ mod attempt_deadline_tests {
             "hung up {early:?} early"
         );
         assert!(late < Duration::from_secs(2), "hung up {late:?} late");
+    }
+}
+
+#[cfg(test)]
+mod gateway_deadline_wire_tests {
+    use super::{
+        run_with_api_forwarder_secret_for_test, spawn_with_task_context, Config,
+        ContextStreamClient, API_FORWARDER_SECRET_HEADER,
+    };
+    use crate::edge_deadline::{
+        run_with_caller_deadline, verified_edge_deadline, EDGE_DEADLINE_HEADER,
+    };
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, SystemTime};
+
+    const SECRET: &str = "a-forwarder-secret-of-32-chars-ok";
+
+    /// The method, the path and the headers (lower-case names) of a request.
+    type Seen = Arc<Mutex<Vec<(String, String, Vec<(String, String)>)>>>;
+
+    /// An API that records every request it gets and answers an empty success.
+    async fn recording_api() -> (String, Seen) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let seen: Seen = Arc::default();
+        let record = seen.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let record = record.clone();
+                tokio::spawn(async move {
+                    let mut received = Vec::new();
+                    let mut buffer = [0_u8; 4096];
+                    while !received.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match socket.read(&mut buffer).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => received.extend_from_slice(&buffer[..read]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&received).into_owned();
+                    let mut lines = head.split("\r\n");
+                    let mut request_line = lines.next().unwrap_or_default().split(' ');
+                    let method = request_line.next().unwrap_or_default().to_owned();
+                    let target = request_line.next().unwrap_or_default();
+                    let path = target.split('?').next().unwrap_or_default().to_owned();
+                    let headers = lines
+                        .take_while(|line| !line.is_empty())
+                        .filter_map(|line| line.split_once(':'))
+                        .map(|(name, value)| (name.to_lowercase(), value.trim().to_owned()))
+                        .collect();
+                    record.lock().unwrap().push((method, path, headers));
+                    let body = r#"{"success":true,"data":{}}"#;
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{address}"), seen)
+    }
+
+    fn values<'a>(headers: &'a [(String, String)], name: &str) -> Vec<&'a str> {
+        headers
+            .iter()
+            .filter(|(header, _)| header == name)
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
+
+    fn gateway(api_url: String) -> ContextStreamClient {
+        ContextStreamClient::new(Config {
+            api_url,
+            api_key: Some("gateway-process-key".to_string()),
+            is_http_transport: true,
+            ..Config::default()
+        })
+    }
+
+    /// The deadline each recorded request stated, verified as the API does.
+    fn stated(seen: &Seen, not_before: SystemTime) -> Vec<SystemTime> {
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty(), "the API was called");
+        seen.iter()
+            .map(|(method, path, headers)| {
+                assert_eq!(values(headers, API_FORWARDER_SECRET_HEADER), [SECRET]);
+                let deadlines = values(headers, EDGE_DEADLINE_HEADER);
+                assert_eq!(deadlines.len(), 1, "{method} {path} states one deadline");
+                verified_edge_deadline(deadlines[0], SECRET.as_bytes(), method, path, not_before)
+                    .unwrap_or_else(|| panic!("{method} {path}: the API can verify it"))
+            })
+            .collect()
+    }
+
+    /// The main send site (`send_prepared_request`, every typed API call): a
+    /// call made through the client states its deadline on the wire. The tests
+    /// of `send_attempt` alone pass when this site sends without it.
+    #[tokio::test]
+    async fn an_api_call_made_through_the_client_states_its_deadline_on_the_wire() {
+        let (api_url, seen) = recording_api().await;
+        let client = gateway(api_url);
+        let before = SystemTime::now();
+        let _ = run_with_api_forwarder_secret_for_test(SECRET, || async {
+            client.account_learning_status().await
+        })
+        .await;
+        for deadline in stated(&seen, before) {
+            // The default timeout of a read.
+            let ahead = deadline.duration_since(before).unwrap();
+            assert!(
+                ahead > Duration::from_secs(29) && ahead <= Duration::from_secs(31),
+                "{ahead:?}"
+            );
+        }
+
+        // Inside a request the edge router cuts sooner, it states that deadline.
+        seen.lock().unwrap().clear();
+        let caller = SystemTime::now() + Duration::from_secs(5);
+        let _ = run_with_api_forwarder_secret_for_test(SECRET, || async {
+            run_with_caller_deadline(caller, || async { client.account_learning_status().await })
+                .await
+        })
+        .await;
+        for deadline in stated(&seen, before) {
+            assert!(caller.duration_since(deadline).unwrap() < Duration::from_millis(1));
+        }
+    }
+
+    /// A gateway without the secret sends neither the secret nor a deadline.
+    #[tokio::test]
+    async fn an_api_call_made_without_the_forwarder_secret_states_nothing() {
+        let (api_url, seen) = recording_api().await;
+        let _ = gateway(api_url).account_learning_status().await;
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty());
+        for (_, _, headers) in seen.iter() {
+            assert!(values(headers, API_FORWARDER_SECRET_HEADER).is_empty());
+            assert!(values(headers, EDGE_DEADLINE_HEADER).is_empty());
+        }
+    }
+
+    /// Work spawned for a request is cut with it when its handle is dropped
+    /// (the related-project pass of a search), so the calls it makes state the
+    /// edge router's deadline for that request, not their own later timeout.
+    #[tokio::test]
+    async fn work_spawned_with_the_task_context_states_the_edge_routers_deadline() {
+        let (api_url, seen) = recording_api().await;
+        let client = gateway(api_url);
+        let before = SystemTime::now();
+        let caller = before + Duration::from_secs(5);
+        run_with_api_forwarder_secret_for_test(SECRET, || async {
+            run_with_caller_deadline(caller, || async {
+                // The secret is a test seam and is not carried: scope it again
+                // inside the spawned task, as the process-wide one would be.
+                spawn_with_task_context(run_with_api_forwarder_secret_for_test(
+                    SECRET,
+                    || async move {
+                        let _ = client.account_learning_status().await;
+                    },
+                ))
+                .await
+                .unwrap()
+            })
+            .await
+        })
+        .await;
+        for deadline in stated(&seen, before) {
+            let early = caller
+                .duration_since(deadline)
+                .expect("not later than the router's");
+            assert!(
+                early < Duration::from_millis(1),
+                "{early:?} before the router's"
+            );
+        }
     }
 }
 

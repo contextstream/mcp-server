@@ -4253,9 +4253,6 @@ fn publish_tenant_home(headers: &mut HeaderMap, captured: Option<mcp_client::Cap
     }
 }
 
-/// What the Cloudflare router said about the caller's location. Both values
-/// are validated to their canonical shapes; anything else is dropped so no
-/// caller text reaches API telemetry through this path.
 /// When the edge router in front of this gateway gives up on the request, as
 /// it states in its deadline header, verified with the forwarder secret (a
 /// gateway without that secret reads none). One value only: a request that
@@ -4275,6 +4272,9 @@ fn edge_caller_deadline(
     mcp_client::client::verified_caller_deadline(stated, method, path)
 }
 
+/// What the Cloudflare router said about the caller's location. Both values
+/// are validated to their canonical shapes; anything else is dropped so no
+/// caller text reaches API telemetry through this path.
 fn extract_edge_geography(headers: &HeaderMap) -> Option<EdgeGeography> {
     let geography = EdgeGeography {
         nearest_region: header_str(headers, NearestRegion::HEADER_NAME)
@@ -4549,6 +4549,208 @@ mod tests {
             .expect("tool call");
         assert_eq!(response.status(), StatusCode::OK);
         response.headers().clone()
+    }
+
+    const EDGE_SECRET: &str = "a-forwarder-secret-of-32-chars-ok";
+
+    /// An API that records the method, path and headers of every request.
+    type SeenByApi = Arc<std::sync::Mutex<Vec<(String, String, HeaderMap)>>>;
+
+    async fn recording_api() -> (String, SeenByApi) {
+        let seen: SeenByApi = Arc::default();
+        let record = seen.clone();
+        let app = axum::Router::new().fallback(move |request: Request<Body>| {
+            let record = record.clone();
+            async move {
+                record.lock().unwrap().push((
+                    request.method().to_string(),
+                    request.uri().path().to_owned(),
+                    request.headers().clone(),
+                ));
+                Json(json!({"success": true, "data": {"items": [], "total": 0}}))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind recording API");
+        let address = listener.local_addr().expect("recording API address");
+        tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+        (format!("http://{address}"), seen)
+    }
+
+    /// A workspace-list tool call sent through the router as the edge router
+    /// sends it, carrying `edge_deadline` in its deadline header, by a gateway
+    /// that holds the forwarder secret. Returns the deadline each API call
+    /// made for it stated, verified as the API verifies it.
+    async fn deadlines_stated_to_the_api(
+        edge_deadline: impl FnOnce(&str, &str) -> Vec<String>,
+    ) -> Vec<std::time::SystemTime> {
+        let (api_url, seen) = recording_api().await;
+        let config = Config {
+            api_url,
+            api_key: Some("test-api-key".to_string()),
+            is_http_transport: true,
+            ..Config::default()
+        };
+        let client = ContextStreamClient::new(config.clone());
+        let session = Arc::new(SessionManager::new(client.clone(), config.clone()));
+        let registry = build_registry(&config, client.clone(), session.clone());
+        let state = HttpState {
+            registry: Arc::new(registry),
+            client: client.clone(),
+            session: session.clone(),
+            jwt_secret: None,
+            require_auth: false,
+            telemetry: AgenticTelemetry::new(client, session),
+            tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
+            concurrency_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            metrics_handle: None,
+        };
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": "edge-deadline",
+            "method": "tools/call",
+            "params": {
+                "name": "workspace",
+                "arguments": {"action": "list"},
+                "_meta": stateless_params(MCP_PROTOCOL_2026_07_28)["_meta"].clone()
+            }
+        });
+        let mut request = stateless_streamable_request(
+            call,
+            MCP_PROTOCOL_2026_07_28,
+            "tools/call",
+            Some("workspace"),
+            None,
+        );
+        let (method, path) = (
+            request.method().to_string(),
+            request.uri().path().to_owned(),
+        );
+        request.headers_mut().insert(
+            "x-contextstream-api-key",
+            "caller-request-key".parse().unwrap(),
+        );
+        for value in edge_deadline(&method, &path) {
+            request.headers_mut().append(
+                mcp_client::edge_deadline::EDGE_DEADLINE_HEADER,
+                value.parse().unwrap(),
+            );
+        }
+        let before = std::time::SystemTime::now();
+        let response =
+            mcp_client::client::run_with_api_forwarder_secret_for_test(EDGE_SECRET, || async {
+                create_router(state).oneshot(request).await
+            })
+            .await
+            .expect("tool call");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let seen = seen.lock().unwrap();
+        // Work the transport detaches is outside the test's secret, as it is
+        // outside the request: only calls that present the secret count.
+        let stated: Vec<_> = seen
+            .iter()
+            .filter(|(_, _, headers)| {
+                headers.contains_key(mcp_client::client::API_FORWARDER_SECRET_HEADER)
+            })
+            .map(|(method, path, headers)| {
+                let values: Vec<_> = headers
+                    .get_all(mcp_client::edge_deadline::EDGE_DEADLINE_HEADER)
+                    .iter()
+                    .collect();
+                assert_eq!(values.len(), 1, "{method} {path} states one deadline");
+                mcp_client::edge_deadline::verified_edge_deadline(
+                    values[0].to_str().unwrap(),
+                    EDGE_SECRET.as_bytes(),
+                    method,
+                    path,
+                    before,
+                )
+                .unwrap_or_else(|| panic!("{method} {path}: the API can verify it"))
+            })
+            .collect();
+        assert!(!stated.is_empty(), "the tool call reached the API");
+        stated
+    }
+
+    fn unix_ms(at: std::time::SystemTime) -> u64 {
+        at.duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+
+    /// The whole hop: the edge router's signed deadline on a request reaches
+    /// the API on the calls made for that request. If the middleware, the
+    /// scope or the tool call moved apart, every cut by the edge router would
+    /// be read by the API as a client's cancel, and nothing else would show it.
+    #[tokio::test]
+    async fn the_edge_routers_deadline_on_a_request_is_stated_on_its_api_calls() {
+        let edge = std::time::SystemTime::now() + Duration::from_secs(5);
+        let stated = deadlines_stated_to_the_api(|method, path| {
+            vec![mcp_client::edge_deadline::edge_deadline_header(
+                EDGE_SECRET.as_bytes(),
+                unix_ms(edge),
+                false,
+                method,
+                path,
+            )]
+        })
+        .await;
+        for deadline in stated {
+            assert_eq!(
+                unix_ms(deadline),
+                unix_ms(edge),
+                "the edge router's deadline"
+            );
+        }
+    }
+
+    /// A deadline the edge router did not sign for this request, two of them,
+    /// or none: each API call states its own timeout, well after 5 s.
+    #[tokio::test]
+    async fn a_deadline_that_does_not_verify_leaves_each_api_call_its_own_timeout() {
+        let edge = std::time::SystemTime::now() + Duration::from_secs(5);
+        let signed = move |key: &str, method: &str, path: &str| {
+            mcp_client::edge_deadline::edge_deadline_header(
+                key.as_bytes(),
+                unix_ms(edge),
+                false,
+                method,
+                path,
+            )
+        };
+        type Case = Box<dyn FnOnce(&str, &str) -> Vec<String>>;
+        let cases: Vec<(&str, Case)> = vec![
+            ("none", Box::new(|_, _| vec![])),
+            (
+                "another key",
+                Box::new(move |method, path| {
+                    vec![signed("another-forwarder-secret-32-chars", method, path)]
+                }),
+            ),
+            (
+                "another path",
+                Box::new(move |method, _| vec![signed(EDGE_SECRET, method, "/client")]),
+            ),
+            (
+                "two copies",
+                Box::new(move |method, path| {
+                    vec![
+                        signed(EDGE_SECRET, method, path),
+                        signed(EDGE_SECRET, method, path),
+                    ]
+                }),
+            ),
+        ];
+        for (name, case) in cases {
+            for deadline in deadlines_stated_to_the_api(case).await {
+                assert!(
+                    deadline > edge + Duration::from_secs(2),
+                    "{name}: the call's own timeout"
+                );
+            }
+        }
     }
 
     #[tokio::test]

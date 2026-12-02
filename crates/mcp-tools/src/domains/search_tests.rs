@@ -10563,6 +10563,255 @@ mod scope_widening_tests {
         assert!(notice_at < row_at, "{text}");
     }
 
+    /// Whose project a row is from and whether the server checked it are
+    /// not the first things a cut for size removes. A row of another
+    /// project that the server did not check, among a hundred large rows:
+    /// after the cut it still names its project and says it is unchecked,
+    /// in the structured answer and on its line of the text. The text of a
+    /// keyword search does not call the query a regex.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_size_cut_keeps_whose_row_it_is_and_whether_it_was_checked() {
+        let (workspace, project, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                let request: Value = serde_json::from_str(body).unwrap_or_default();
+                let many = request["limit"].as_i64().unwrap_or(0) > 50;
+                let rows: Vec<Value> = (1..=if many { 100 } else { 2 })
+                    .map(|n| {
+                        let filler: String = if many {
+                            (0..12)
+                                .map(|i| format!("    let value_{i} = \"{}\";\n", "x".repeat(90)))
+                                .collect()
+                        } else {
+                            String::new()
+                        };
+                        let mut row = json!({
+                            "id": "", "file_path": format!("src/upload/part_{n}.rs"), "start_line": n,
+                            "score": 1.0, "project_id": project,
+                            "content": format!("pub fn handle_upload() {{\n{filler}}}"),
+                        });
+                        if n == 1 {
+                            row["project_id"] = json!(other);
+                            row["metadata"] = json!({"literal_verified": false, "literal_match": "fragment"});
+                        }
+                        row
+                    })
+                    .collect();
+                let total = rows.len();
+                return (
+                    200,
+                    json!({"results": rows, "total": total, "query_time_ms": 21}).to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        for limit in [5, 100] {
+            let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(json!({"query": "handle_upload", "limit": limit, "mode": "keyword"}))
+            })
+            .await
+            .expect("the search answers");
+            let text = text_of(&result);
+            let structured = result.structured_content.as_ref().unwrap();
+            assert_eq!(
+                structured["structured_budget"]["applied"]
+                    .as_bool()
+                    .unwrap_or(false),
+                limit == 100,
+                "limit {limit}"
+            );
+            let row = &structured["results"][0];
+            assert_eq!(
+                row["file_path"], "src/upload/part_1.rs",
+                "limit {limit}: {row}"
+            );
+            assert_eq!(row["project_id"], json!(other), "limit {limit}: {row}");
+            assert_eq!(row["unverified"], true, "limit {limit}: {row}");
+            assert_eq!(
+                row["metadata"]["literal_verified"], false,
+                "limit {limit}: {row}"
+            );
+            assert_eq!(
+                row["metadata"]["literal_match"], "fragment",
+                "limit {limit}: {row}"
+            );
+            // A row of the searched project does not repeat the project.
+            assert!(structured["results"][1].get("project_id").is_none());
+
+            let head: String = text.chars().take(900).collect();
+            let row_line = text
+                .lines()
+                .find(|line| line.contains("src/upload/part_1.rs:1"))
+                .unwrap_or_else(|| panic!("limit {limit}: {head}"));
+            assert!(
+                row_line.contains(&other.to_string()),
+                "limit {limit}: {row_line}"
+            );
+            assert!(
+                row_line.contains("not checked"),
+                "limit {limit}: {row_line}"
+            );
+            assert!(!text.contains("regex"), "limit {limit}: {head}");
+        }
+    }
+
+    /// One caveat of 40,000 characters does not push the others out. It is
+    /// cut with a mark, and the answer keeps the row, the literal account
+    /// and the linked workspace that was not read, in both halves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_oversized_caveat_is_cut_with_a_mark_and_evicts_nothing() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                let reason = format!(
+                    "these files were not searched: {}",
+                    "big.bin, ".repeat(4_000)
+                );
+                return (
+                    200,
+                    json!({
+                        "results": [{"id": "", "file_path": "src/upload/handler.rs", "start_line": 30,
+                                     "content": "pub fn handle_upload() {}", "score": 1.0}],
+                        "total": 1, "query_time_ms": 21,
+                        "linked_workspaces": [
+                            {"workspace_id": "w-2", "name": "Design", "include_code": true, "status": "timed_out", "hits": 0}
+                        ],
+                        "literal_match": {
+                            "found": true, "complete": false, "lines": 1, "files": 1,
+                            "case_sensitive": true, "whole_query": true, "text": "handle_upload",
+                            "incomplete_reason": reason,
+                            "statement": format!("The scan is incomplete: {reason}."),
+                        },
+                    })
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "handle_upload", "limit": 5, "mode": "keyword"}))
+        })
+        .await
+        .expect("the search answers");
+        let text = text_of(&result);
+        let structured = result.structured_content.as_ref().unwrap();
+        let head: String = text.chars().take(1_200).collect();
+
+        assert_eq!(
+            structured["results"][0]["file_path"],
+            "src/upload/handler.rs"
+        );
+        assert_eq!(
+            structured["literal_match"]["complete"], false,
+            "{structured}"
+        );
+        let reason = structured["literal_match"]["incomplete_reason"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{structured}"));
+        assert!(
+            reason.starts_with("these files were not searched: big.bin"),
+            "{reason}"
+        );
+        assert!(
+            reason.chars().count() <= 700 && reason.ends_with('…'),
+            "{reason}"
+        );
+        assert!(
+            structured["searched_also"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Design (not read in time)"),
+            "{structured}"
+        );
+
+        let row_at = text
+            .find("src/upload/handler.rs:30")
+            .unwrap_or_else(|| panic!("{head}"));
+        let literal_at = text.find("[LITERAL]").unwrap_or_else(|| panic!("{head}"));
+        let unread_at = text
+            .find("Design (not read in time)")
+            .unwrap_or_else(|| panic!("{head}"));
+        assert!(literal_at < row_at && unread_at < row_at, "{head}");
+        assert!(text.len() < 4_000, "{} bytes", text.len());
+        assert!(text[..row_at].contains('…'), "{head}");
+    }
+
+    /// A `paths` answer does not fold two files of the same name in two
+    /// projects into one, and does not lose that the server left one of
+    /// them unchecked: both are captured before the rows become paths.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_paths_answer_keeps_the_project_and_the_check_of_each_path() {
+        let (workspace, project, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({
+                        "results": [
+                            {"id": "a", "file_path": "src/config.rs", "start_line": 3, "score": 1.0,
+                             "project_id": project},
+                            {"id": "b", "file_path": "src/config.rs", "start_line": 9, "score": 0.9,
+                             "project_id": other, "metadata": {"literal_verified": false}},
+                            {"id": "c", "file_path": "src/main.rs", "start_line": 1, "score": 0.8,
+                             "project_id": project},
+                        ],
+                        "total": 3, "query_time_ms": 8,
+                    })
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({
+                "query": "load_config", "limit": 5, "mode": "keyword", "output_format": "paths",
+            }))
+        })
+        .await
+        .expect("the search answers");
+        let text = text_of(&result);
+        let structured = result.structured_content.as_ref().unwrap();
+        assert_eq!(
+            structured["paths"],
+            json!(["src/config.rs", "src/config.rs", "src/main.rs"]),
+            "{structured}"
+        );
+        // What a path carries beyond its name is said beside the paths.
+        assert_eq!(
+            structured["path_notes"],
+            json!([{"path": "src/config.rs", "index": 1, "project_id": other, "unverified": true}]),
+            "{structured}"
+        );
+        let noted = text
+            .lines()
+            .find(|line| line.starts_with("2. src/config.rs"))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(noted.contains(&other.to_string()), "{text}");
+        assert!(noted.contains("not checked"), "{text}");
+        assert!(!text.contains("regex"), "{text}");
+    }
+
     /// An exhaustive search of an identifier that names no format resolves
     /// to `minimal`: the compact answer follows the format the search
     /// resolved to, so its rows carry no text.

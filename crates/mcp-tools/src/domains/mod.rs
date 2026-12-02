@@ -41,6 +41,7 @@ pub mod run_deliveries;
 pub(crate) mod scope;
 pub(crate) mod scope_resolution;
 pub mod search;
+pub(crate) mod search_structure;
 pub mod session;
 pub mod skill;
 pub mod slipstream;

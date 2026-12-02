@@ -9917,6 +9917,430 @@ mod scope_widening_tests {
         assert!(rows_at < literal_at, "{text}");
     }
 
+    /// An answer too large for the wire is cut from its end. What changes how
+    /// far the rows can be trusted (a scan that is not the whole story, a
+    /// linked workspace that was not read) is before the rows in the text
+    /// and outside them in the structured answer, so the cut takes rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oversized_compact_answer_is_cut_from_its_rows_not_its_notices() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                let rows: Vec<Value> = (1..=100)
+                    .map(|n| {
+                        let body: String = (0..12)
+                            .map(|i| format!("    let value_{i} = \"{}\";\n", "x".repeat(90)))
+                            .collect();
+                        json!({
+                            "id": "",
+                            "file_path": format!("src/upload/part_{n}.rs"),
+                            "start_line": n,
+                            "score": 1.0,
+                            "content": format!("pub fn handle_upload() {{\n{body}}}"),
+                        })
+                    })
+                    .collect();
+                return (
+                    200,
+                    json!({
+                        "results": rows,
+                        "total": 100,
+                        "query_time_ms": 21,
+                        "linked_results": [],
+                        "linked_workspaces": [
+                            {"workspace_id": "w-2", "name": "Design", "include_code": true, "status": "timed_out", "hits": 0}
+                        ],
+                        "literal_match": {
+                            "found": true, "complete": false, "lines": 35, "files": 16,
+                            "case_sensitive": true, "whole_query": true, "text": "handle_upload",
+                            "incomplete_reason": "3 files over 5 MiB are not indexed, so they were not searched",
+                            "statement": "The scan is incomplete: 3 files over 5 MiB are not indexed, so they were not searched. at least 35 line(s) in at least 16 file(s) contain the text exactly (case-sensitive); one row per matching line, with its true line number.",
+                        },
+                    })
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "handle_upload", "limit": 100, "mode": "keyword"}))
+        })
+        .await
+        .expect("the search answers");
+
+        let text = text_of(&result);
+        let structured = result
+            .structured_content
+            .clone()
+            .expect("structured answer");
+        // Both notices are before the first row.
+        assert!(text.starts_with("[LITERAL] At least 35 line(s)"), "{text}");
+        let unread_at = text
+            .find("Also searched: linked workspace Design (not read in time).")
+            .unwrap_or_else(|| panic!("{text}"));
+        let first_row_at = text
+            .find("src/upload/part_1.rs")
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(unread_at < first_row_at, "{text}");
+        // The answer fits the wire, and the structured side gave up rows.
+        assert!(
+            serialized_tool_result_bytes(&result) <= SEARCH_TOOL_RESULT_WIRE_BUDGET_DEFAULT,
+            "{} bytes",
+            serialized_tool_result_bytes(&result)
+        );
+        let kept_rows = structured["results"].as_array().unwrap().len();
+        assert!((1..100).contains(&kept_rows), "{kept_rows} rows");
+        assert_eq!(structured["structured_budget"]["applied"], true);
+        assert_eq!(structured["literal_match"]["complete"], false);
+        assert!(
+            structured["searched_also"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Design (not read in time)"),
+            "{}",
+            structured["searched_also"]
+        );
+
+        // Cut to half the wire: rows go, the notices stay.
+        let (cut_text, cut_structured) =
+            budget_search_tool_payload_at_limit(text.clone(), structured, 16_000);
+        assert!(cut_text.len() < text.len(), "{} bytes", cut_text.len());
+        assert!(
+            cut_text.starts_with("[LITERAL] At least 35 line(s)"),
+            "{cut_text}"
+        );
+        assert!(
+            cut_text.contains("Also searched: linked workspace Design (not read in time)."),
+            "{cut_text}"
+        );
+        assert!(!cut_text.contains("src/upload/part_100.rs"), "{cut_text}");
+        assert_eq!(cut_structured["literal_match"]["complete"], false);
+        assert!(
+            cut_structured["literal_match"]["incomplete_reason"].is_string(),
+            "{cut_structured}"
+        );
+        assert!(
+            cut_structured["searched_also"].is_string(),
+            "{cut_structured}"
+        );
+    }
+
+    /// What a caller acts on survives the compact answer, end to end: where
+    /// the copies of a row are, that the server did not check a row, a score
+    /// that tells rows apart, and that the server answered from a fallback.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_a_caller_acts_on_survives_the_compact_answer() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({
+                        "results": [
+                            {"id": "a", "file_path": "src/upload/handler.rs", "start_line": 12, "end_line": 14,
+                             "content": "fn resize_uploaded_picture() {\n    shrink();\n}", "score": 0.98,
+                             "metadata": {"duplicate_count": 1, "duplicate_locations": [
+                                 {"file_path": "src/legacy/handler.rs", "start_line": 40, "end_line": 42}]}},
+                            {"id": "b", "file_path": "src/profile/avatar.rs", "start_line": 3,
+                             "content": "fn avatar_thumbnail() {}", "score": 0.51,
+                             "metadata": {"literal_verified": false}},
+                        ],
+                        "total": 2,
+                        "query_time_ms": 30,
+                        "fallback_used": true,
+                        "fallback_reason": "lexical_index_unavailable",
+                    })
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({
+                "query": "how is an uploaded profile picture made smaller",
+                "limit": 5, "mode": "semantic",
+            }))
+        })
+        .await
+        .expect("the search answers");
+
+        let structured = result.structured_content.as_ref().unwrap();
+        let rows = structured["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{structured}");
+        assert_eq!(rows[0]["file_path"], "src/upload/handler.rs");
+        assert!(
+            rows[0]["metadata"]["duplicate_locations"].is_array(),
+            "{structured}"
+        );
+        assert_eq!(rows[1]["unverified"], true, "{structured}");
+        assert_eq!(rows[1]["metadata"]["literal_verified"], false);
+        // 0.98 and 0.51 tell the rows apart: shown, as the API gave them.
+        assert_eq!(rows[0]["score"], 0.98, "{structured}");
+        assert_eq!(rows[1]["score"], 0.51, "{structured}");
+        assert_eq!(structured["fallback_used"], true, "{structured}");
+        assert_eq!(structured["fallback_reason"], "lexical_index_unavailable");
+    }
+
+    /// `search_keyword` (and the other tools that delegate to `search` with a
+    /// fixed mode) answers compactly, and gives the complete answer to a
+    /// caller that asks with `explain: true` or `output_format: "full"`:
+    /// arguments its schema lists, so no call is told they were not read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delegating_search_tool_gives_the_complete_answer_when_asked() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                return (200, compact_keyword_answer());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let mut config = TestFixtures::test_config();
+        config.api_url = server.base_url.clone();
+        config.default_workspace_id = None;
+        config.default_project_id = None;
+        config.is_http_transport = true;
+        let client = ContextStreamClient::new(config.clone());
+        let session = Arc::new(SessionManager::new(client.clone(), config));
+        let keeper = create_mock_index_keeper(&client, &session);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let tool = KeywordSearchTool::new(client.clone(), session.clone(), keeper.clone());
+
+        let compact = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "handle_upload", "limit": 5}))
+        })
+        .await
+        .expect("the search answers");
+        let compact = compact.structured_content.as_ref().unwrap();
+        assert!(compact.get("search_explainability").is_none(), "{compact}");
+        assert!(compact.get("linked_results").is_none(), "{compact}");
+        assert_eq!(compact["results"].as_array().unwrap().len(), 5);
+
+        for arguments in [
+            json!({"query": "handle_upload", "limit": 5, "explain": true}),
+            json!({"query": "handle_upload", "limit": 5, "output_format": "full"}),
+        ] {
+            let complete = mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(arguments.clone())
+            })
+            .await
+            .expect("the search answers");
+            let complete = complete.structured_content.as_ref().unwrap();
+            for diagnostic in [
+                "search_explainability",
+                "scope_reliability",
+                "active_index_repair",
+            ] {
+                assert!(
+                    complete.get(diagnostic).is_some(),
+                    "{diagnostic} for {arguments}: {complete}"
+                );
+            }
+            assert_eq!(
+                complete["linked_results"].as_array().unwrap().len(),
+                3,
+                "{arguments}: {complete}"
+            );
+            // The registry names an argument a tool's schema lacks as not
+            // read: these are read.
+            for schema in [
+                tool.input_schema(),
+                SemanticSearchTool::new(client.clone(), session.clone(), keeper.clone())
+                    .input_schema(),
+                HybridSearchTool::new(client.clone(), session.clone(), keeper.clone())
+                    .input_schema(),
+            ] {
+                assert_eq!(
+                    crate::input_shape::undeclared_arguments(&schema, &arguments),
+                    Vec::<String>::new()
+                );
+            }
+        }
+    }
+
+    /// The compact answer on a local checkout with changed files (the stdio
+    /// server reads the files it finds, and knows which ones changed).
+    /// `minimal` rows carry no text anywhere, the changed files are a count
+    /// and at most three paths, and five rows fit in 1.5 KB. `explain: true`
+    /// still gives the text and every changed file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_minimal_answer_on_a_local_checkout_with_changed_files_stays_small() {
+        let git = |folder: &std::path::Path, arguments: &[&str]| {
+            std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(folder)
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+        };
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let temp = tempfile::tempdir().unwrap();
+        if !git(temp.path(), &["init", "-q"]) {
+            return;
+        }
+        std::fs::create_dir_all(temp.path().join("src/upload")).unwrap();
+        for n in 1..=5 {
+            let body: String = (1..=40)
+                .map(|line| {
+                    if line == n * 3 {
+                        "pub fn handle_upload(request: Request) {\n".to_string()
+                    } else {
+                        format!("    let local_only_text_{line} = {line};\n")
+                    }
+                })
+                .collect();
+            std::fs::write(temp.path().join(format!("src/upload/part_{n}.rs")), body).unwrap();
+        }
+        std::fs::write(temp.path().join("notes.txt"), "local_only_text scratch\n").unwrap();
+        let folder = temp.path().to_string_lossy().into_owned();
+        // The checkout's changed files are read in the background: wait
+        // until they are known.
+        for _ in 0..100 {
+            if !read_git_dirty_file_hints(&folder).is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains("/search/") {
+                let rows: Vec<Value> = (1..=5)
+                    .map(|n| {
+                        json!({
+                            "id": "",
+                            "file_path": format!("src/upload/part_{n}.rs"),
+                            "start_line": n * 3,
+                            "end_line": n * 3,
+                            "content": "pub fn handle_upload(request: Request) {",
+                            "score": 1.0,
+                            "metadata": {"literal_match": "exact"},
+                        })
+                    })
+                    .collect();
+                return (
+                    200,
+                    json!({
+                        "results": rows, "total": 5, "query_time_ms": 14,
+                        "project_index_state": "ready",
+                        "literal_match": {"found": true, "complete": true, "lines": 5, "files": 5,
+                            "case_sensitive": true, "whole_query": true, "text": "handle_upload",
+                            "statement": "Every committed indexed file was checked. 5 line(s) in 5 file(s) contain the text exactly (case-sensitive)."},
+                    })
+                    .to_string(),
+                );
+            }
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let mut config = TestFixtures::test_config();
+        config.api_url = server.base_url.clone();
+        config.default_workspace_id = Some(workspace);
+        config.default_project_id = Some(project);
+        let client = ContextStreamClient::new(config.clone());
+        let session = Arc::new(SessionManager::new(client.clone(), config));
+        session
+            .update_scope(Some(workspace), Some(project), Some(folder.clone()))
+            .await;
+        let keeper = create_mock_index_keeper(&client, &session);
+        let tool = SearchTool::new(
+            client,
+            session,
+            keeper,
+            mcp_types::atlas_layer::noop_layer(),
+        );
+
+        let result = tool
+            .execute(json!({
+                "query": "handle_upload", "mode": "keyword", "output_format": "minimal",
+                "limit": 5, "project_id": project, "workspace_id": workspace,
+            }))
+            .await
+            .expect("the search answers");
+        let text = text_of(&result);
+        let structured = result
+            .structured_content
+            .clone()
+            .expect("structured answer");
+        let rows = structured["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 5, "{text}\n{structured}");
+        for row in rows {
+            for field in ["content", "snippet", "end_line"] {
+                assert!(row.get(field).is_none(), "{field} in {row}");
+            }
+            assert!(
+                row["file_path"].is_string() && row["start_line"].is_i64(),
+                "{row}"
+            );
+        }
+        // No line of a local file is in the answer, in either half.
+        assert!(
+            !structured.to_string().contains("local_only_text"),
+            "{structured}"
+        );
+        assert!(!structured.to_string().contains("Request"), "{structured}");
+        assert!(!text.contains("local_only_text"), "{text}");
+        // The changed files: how many, and at most three of them by their
+        // path in the checkout.
+        for diagnostic in ["session_dirty_files", "hot_path_hint"] {
+            assert!(
+                structured.get(diagnostic).is_none(),
+                "{diagnostic} in {structured}"
+            );
+        }
+        let changes = &structured["local_changes"];
+        assert!(changes["count"].as_u64().unwrap_or(0) >= 1, "{structured}");
+        let listed = changes["files"].as_array().unwrap();
+        assert!((1..=3).contains(&listed.len()), "{changes}");
+        assert!(
+            listed
+                .iter()
+                .all(|path| !path.as_str().unwrap_or("/").starts_with('/')),
+            "{changes}"
+        );
+        let bytes = serde_json::to_vec(&structured).unwrap().len();
+        assert!(bytes <= 1_500, "{bytes} bytes: {structured}");
+        assert!(text.len() <= 1_500, "{} bytes: {text}", text.len());
+
+        // The complete answer keeps the text and every changed file.
+        let explained = tool
+            .execute(json!({
+                "query": "handle_upload", "mode": "keyword", "output_format": "minimal",
+                "limit": 5, "project_id": project, "workspace_id": workspace, "explain": true,
+            }))
+            .await
+            .expect("the explained search answers");
+        let complete = explained.structured_content.as_ref().unwrap();
+        assert!(
+            complete["session_dirty_files"]["count"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1,
+            "{complete}"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn search_served_by_another_project_says_so_and_labels_its_rows() {
         let (workspace, project, related) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
@@ -11139,6 +11563,7 @@ mod strict_answer_tests {
             output_format,
             project_id: Some("p-1".to_string()),
             searched_also: None,
+            checkout_note: None,
         }
     }
 
@@ -11267,6 +11692,7 @@ mod strict_answer_tests {
                 output_format: None,
                 project_id: Some("p-1".to_string()),
                 searched_also: None,
+                checkout_note: None,
             },
         );
         assert!(compact.get("active_index_repair").is_some(), "{compact}");
@@ -11281,6 +11707,61 @@ mod strict_answer_tests {
     /// place of a collapsed duplicate, the line and the project wherever the
     /// API put them, where the content starts, and that a row was not
     /// checked against the query.
+    /// Files changed in this checkout that the index may not hold, and a
+    /// service that did not confirm it searched the checkout: the compact
+    /// answer says so. Changes that were indexed before the search, in a
+    /// checkout the service confirmed, are not a caveat.
+    #[test]
+    fn an_answer_that_may_not_hold_local_edits_says_so() {
+        let lag = "3 file(s) changed locally and may not be indexed yet; results can lag those edits for a moment.";
+        let indexed =
+            "3 locally changed file(s) were indexed before this search, so it includes them.";
+        assert_eq!(checkout_caveat(None, false, false), None);
+        assert_eq!(checkout_caveat(Some(indexed), true, true), None);
+        assert_eq!(
+            checkout_caveat(Some(lag), false, true).as_deref(),
+            Some(lag)
+        );
+        assert_eq!(
+            checkout_caveat(Some(indexed), true, false).as_deref(),
+            Some(CHECKOUT_UNCONFIRMED_NOTE)
+        );
+        let both = checkout_caveat(Some(lag), false, false).unwrap();
+        assert!(
+            both.starts_with(lag) && both.ends_with(CHECKOUT_UNCONFIRMED_NOTE),
+            "{both}"
+        );
+
+        let mut noted = answer(SearchMode::Keyword, None);
+        noted.checkout_note = Some(lag);
+        let compact = strict_search_structured(complete_answer(), &noted);
+        assert_eq!(compact["checkout_note"], lag);
+        let normal =
+            strict_search_structured(complete_answer(), &answer(SearchMode::Keyword, None));
+        assert!(normal.get("checkout_note").is_none(), "{normal}");
+    }
+
+    /// A source that was not read goes before the rows; one that held no
+    /// match, or whose rows are not shown, does not.
+    #[test]
+    fn only_a_source_that_was_not_read_is_said_before_the_rows() {
+        for note in [
+            "linked workspace Design (not read in time)",
+            "linked workspace Ops (not readable from this region)",
+            "linked workspace Data (not read)",
+        ] {
+            assert!(source_was_not_read(note), "{note}");
+        }
+        for note in [
+            "linked workspace Product (no match)",
+            "linked workspace Legal (shares no code)",
+            "linked workspace Product (3 row(s) not shown)",
+            "related project api: 2 row(s) not shown",
+        ] {
+            assert!(!source_was_not_read(note), "{note}");
+        }
+    }
+
     #[test]
     fn a_row_keeps_what_a_caller_acts_on() {
         let mut complete = complete_answer();
@@ -11458,6 +11939,7 @@ mod strict_answer_tests {
                 output_format: Some("minimal"),
                 project_id: None,
                 searched_also: Some("Also searched 2 related projects: no match.".to_string()),
+                checkout_note: None,
             },
         );
         assert_eq!(compact["mode"], "semantic");
@@ -11674,6 +12156,30 @@ mod strict_answer_tests {
         let short = RowVerifier::new("what is the S3 API", SearchMode::Hybrid);
         let s3 = row("src/storage/s3.rs", 1, Some("/// The S3 API client."));
         assert!(short.verified(&s3).is_some());
+    }
+
+    /// A regex with an escaped mark (`foo\.bar`) is a pattern, and the
+    /// server matched it: a row is kept though its text holds `foo.bar` and
+    /// not the backslash. A row the server says it did not check is kept
+    /// only on what its own text shows.
+    #[test]
+    fn a_row_matched_by_an_escaped_pattern_is_kept() {
+        let dotted = row("src/a.rs", 4, Some("let x = foo.bar;"));
+        assert_eq!(
+            RowVerifier::new("foo\\.bar", SearchMode::Pattern).verified(&dotted),
+            Some((Some(4), "let x = foo.bar;".to_string()))
+        );
+        let indexed = row("src/a.rs", 9, Some("items[0] = 1;"));
+        assert_eq!(
+            RowVerifier::new("items\\[0\\]", SearchMode::Pattern).verified(&indexed),
+            Some((Some(9), "items[0] = 1;".to_string()))
+        );
+        let mut unchecked = row("src/b.rs", 2, Some("fn other() {}"));
+        unchecked.metadata = Some(json!({"literal_verified": false}));
+        assert_eq!(
+            RowVerifier::new("foo\\.bar", SearchMode::Pattern).verified(&unchecked),
+            None
+        );
     }
 
     #[test]

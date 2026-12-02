@@ -9951,6 +9951,32 @@ struct StrictAnswer<'a> {
     /// The one line about linked workspaces and related projects that were
     /// searched and held no match.
     searched_also: Option<String>,
+    /// Why the answer may not hold this checkout's own edits, if it may not.
+    checkout_note: Option<&'a str>,
+}
+
+/// The service did not say it searched the checkout the caller named.
+const CHECKOUT_UNCONFIRMED_NOTE: &str = "The service did not confirm it searched this checkout's uncommitted changes; these results come from the committed index.";
+
+/// Why an answer may not hold this checkout's own edits: files changed here
+/// that were not indexed before the search (`drift_note` says how many), and
+/// a service that did not confirm it searched the checkout. `None` when the
+/// checkout has no change, or its changes were indexed and the checkout was
+/// confirmed.
+fn checkout_caveat(
+    drift_note: Option<&str>,
+    drift_indexed: bool,
+    checkout_confirmed: bool,
+) -> Option<String> {
+    let drift_note = drift_note?;
+    let mut caveat = None;
+    if !drift_indexed {
+        caveat = append_note(caveat, drift_note);
+    }
+    if !checkout_confirmed {
+        caveat = append_note(caveat, CHECKOUT_UNCONFIRMED_NOTE);
+    }
+    caveat
 }
 
 fn json_is(value: Option<&Value>, expected: bool) -> bool {
@@ -10311,7 +10337,16 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
     if let Some(line) = answer.searched_also.as_deref() {
         object.insert("searched_also".to_string(), Value::from(line));
     }
+    if let Some(note) = answer.checkout_note {
+        object.insert("checkout_note".to_string(), Value::from(note));
+    }
     complete
+}
+
+/// Whether a note of the "Also searched" line says its source was not read
+/// (not in time, not from this region, not at all).
+fn source_was_not_read(note: &str) -> bool {
+    note.contains("(not read")
 }
 
 /// The one line of a compact answer about what else was searched: how many
@@ -13820,14 +13855,18 @@ impl SearchTool {
         // Whether this checkout has changes the index may not hold; only then
         // can an unconfirmed checkout overlay change the answer.
         let local_changes_detected = sync_drift_note.is_some();
+        // What says the answer may not hold this checkout's own edits: the
+        // compact answer says it too, before its rows.
+        let checkout_note = checkout_caveat(
+            sync_drift_note.as_deref(),
+            active_index_repair.complete,
+            checkout_scope_confirmed,
+        );
         if let Some(note) = sync_drift_note {
             mode_fallback_note = append_note(mode_fallback_note, &note);
         }
         if !checkout_scope_confirmed && local_changes_detected {
-            mode_fallback_note = append_note(
-                mode_fallback_note,
-                "The service did not confirm it searched this checkout's uncommitted changes; these results come from the committed index.",
-            );
+            mode_fallback_note = append_note(mode_fallback_note, CHECKOUT_UNCONFIRMED_NOTE);
         }
 
         let target_project_id = resolved_project_id.or(project_id);
@@ -14997,12 +15036,24 @@ impl SearchTool {
                 mode_reason
             ));
         }
-        if let Some(note) = mode_fallback_note.as_deref() {
-            // Another mode answered than the one asked for: said in the
-            // compact answer too.
-            if !concise_text || no_hits || (strict_answer && executed_mode != requested_mode) {
-                text.push_str(&format!("{}\n", note));
-            }
+        // Another mode answered than the one asked for: said in the compact
+        // answer too.
+        let fallback_note_shown = mode_fallback_note.is_some()
+            && (!concise_text || no_hits || (strict_answer && executed_mode != requested_mode));
+        if let Some(note) = mode_fallback_note
+            .as_deref()
+            .filter(|_| fallback_note_shown)
+        {
+            text.push_str(&format!("{}\n", note));
+        }
+        // The note above holds the caveat about this checkout's own edits;
+        // a compact answer that leaves the note out still says the caveat.
+        if let Some(caveat) = checkout_note
+            .as_deref()
+            .filter(|_| strict_answer && !fallback_note_shown)
+        {
+            text.push_str(caveat);
+            text.push('\n');
         }
         if let Some(note) = local_enrichment_warning.as_deref() {
             text.push_str(&format!("{}\n", note));
@@ -15013,6 +15064,11 @@ impl SearchTool {
         if !concise_text && (mode_auto_selected || mode_fallback_note.is_some()) {
             text.push('\n');
         }
+        // Where the notices end and the answer's rows begin. A source that
+        // was not searched is learned after the rows are written, and is
+        // said here in the compact answer: before the rows, so that a cut
+        // for size takes rows and not the notice.
+        let mut strict_notice_at = text.len();
 
         let health_footer = if let Some(health) = index_health.as_ref() {
             if should_surface_index_health_before_results(health, no_hits, scope_invalid) {
@@ -15866,7 +15922,18 @@ impl SearchTool {
                 related_without_match = outcome.searched.saturating_sub(outcome.sections.len());
                 searched_notes.extend(notes);
             }
-            append_related_skip(&mut text, &mut structured, outcome.skipped.as_ref());
+            match outcome.skipped.as_ref().filter(|_| strict_answer) {
+                // Related projects that were not searched: the absence of
+                // their rows is not an answer.
+                Some(skipped) => {
+                    let mut line = String::new();
+                    append_related_skip(&mut line, &mut structured, Some(skipped));
+                    let line = line.trim_start_matches('\n');
+                    text.insert_str(strict_notice_at, line);
+                    strict_notice_at += line.len();
+                }
+                None => append_related_skip(&mut text, &mut structured, outcome.skipped.as_ref()),
+            }
         }
         drop(related_pass);
 
@@ -15885,11 +15952,17 @@ impl SearchTool {
             .then(|| searched_also_line(related_without_match, &searched_notes))
             .flatten();
         if let Some(line) = searched_also.as_deref() {
-            if !text.is_empty() && !text.ends_with('\n') {
+            if searched_notes.iter().any(|note| source_was_not_read(note)) {
+                // The absence of rows from a source that was not read is
+                // not an answer: said before the rows.
+                text.insert_str(strict_notice_at, &format!("{line}\n"));
+            } else {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(line);
                 text.push('\n');
             }
-            text.push_str(line);
-            text.push('\n');
         }
 
         // Rollout logging (requirement #11)
@@ -15974,6 +16047,7 @@ impl SearchTool {
                         .or(base_params.output_format.as_deref()),
                     project_id: resolved_project_id.map(|id| id.to_string()),
                     searched_also,
+                    checkout_note: checkout_note.as_deref(),
                 },
             )
         } else {
@@ -16112,7 +16186,7 @@ const SEARCH_MODE_DESCRIPTION: &str = "Search mode; omit for auto. exhaustive: e
 
 /// Complete tool reference, served by `help(action="reference", topic="search")`
 /// rather than on every tool listing.
-pub(crate) const SEARCH_TOOL_REFERENCE: &str = "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\nModes and what each guarantees:\n- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Page with offset/next_offset; output_format='paths' lists the files, 'count' gives the line total. `literal_match.statement` says what was checked. Zero results there means no indexed file contains the text: grep on the same commit finds nothing more (only uncommitted local edits differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n- pattern: regex/glob over paths and content.\n- semantic: by meaning; hybrid: meaning plus words.\n- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment.\n- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol), team (cross-project), crawl (deep multi-source).\nConfidence: 'high' or a score near 1.0 only for a row that contains the query (`literal_match` 'exact'); a row the server checked and found without it is 'low'.\n\nThe answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). Rows of linked workspaces and related projects are shown only when their own text holds the query. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic.";
+pub(crate) const SEARCH_TOOL_REFERENCE: &str = "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\nModes and what each guarantees:\n- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Page with offset/next_offset; output_format='paths' lists the files, 'count' gives the line total. `literal_match.statement` says what was checked. Zero results there means no indexed file contains the text: grep on the same commit finds nothing more (only uncommitted local edits differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n- pattern: regex/glob over paths and content.\n- semantic: by meaning; hybrid: meaning plus words.\n- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment.\n- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol), team (cross-project), crawl (deep multi-source).\nConfidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; `confidence: 'low'` on an exact-text answer says its top row was checked and does not hold the text. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\nThe answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic.";
 
 #[async_trait]
 impl ToolHandler for SearchTool {
@@ -16195,7 +16269,7 @@ impl ToolHandler for SearchTool {
             )
             .string_enum(
                 "output_format",
-                "Response format. Unset: compact rows with their content. minimal: path:line rows. paths: file paths. count: the number of matches. full: complete rows and every diagnostic.",
+                "Response format. Unset: compact rows with their content; refactor and exhaustive answer an identifier with file paths (refactor) or path:line rows (exhaustive), and a question that asks how many with a count. minimal: path:line rows. paths: file paths. count: the number of matches. full: complete rows and every diagnostic.",
                 &["full", "paths", "minimal", "count"],
                 false,
             )
@@ -16342,7 +16416,7 @@ impl ToolHandler for SemanticSearchTool {
             .integer("limit", "Maximum results", false)
             .string_enum(
                 "output_format",
-                "Response format. Unset: compact rows with their content. full: complete rows and every diagnostic.",
+                "Response format. Unset: compact rows with their content. minimal: path:line rows. paths: file paths. count: the number of matches. full: complete rows and every diagnostic.",
                 &["full", "paths", "minimal", "count"],
                 false,
             )
@@ -16420,7 +16494,7 @@ impl ToolHandler for HybridSearchTool {
             .integer("limit", "Maximum results", false)
             .string_enum(
                 "output_format",
-                "Response format. Unset: compact rows with their content. full: complete rows and every diagnostic.",
+                "Response format. Unset: compact rows with their content. minimal: path:line rows. paths: file paths. count: the number of matches. full: complete rows and every diagnostic.",
                 &["full", "paths", "minimal", "count"],
                 false,
             )
@@ -16498,7 +16572,7 @@ impl ToolHandler for KeywordSearchTool {
             .integer("limit", "Maximum results", false)
             .string_enum(
                 "output_format",
-                "Response format. Unset: compact rows with their content. full: complete rows and every diagnostic.",
+                "Response format. Unset: compact rows with their content. minimal: path:line rows. paths: file paths. count: the number of matches. full: complete rows and every diagnostic.",
                 &["full", "paths", "minimal", "count"],
                 false,
             )

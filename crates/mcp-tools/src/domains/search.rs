@@ -8225,7 +8225,13 @@ fn apply_post_rank_fusion(response: &mut SearchResponse, query: &str) -> Option<
             } else {
                 0.0
             };
-            let content = item.content.as_deref().unwrap_or_default().to_lowercase();
+            let content = item
+                .content
+                .as_deref()
+                .filter(|content| !content.trim().is_empty())
+                .or(item.snippet.as_deref())
+                .unwrap_or_default()
+                .to_lowercase();
             let path = item.file_path.as_deref().unwrap_or_default().to_lowercase();
             let location = item.location.as_deref().unwrap_or_default().to_lowercase();
             let haystack = format!("{} {} {}", content, path, location);
@@ -8315,9 +8321,20 @@ fn demote_keyword_false_positives(response: &mut SearchResponse, query: &str) ->
         return 0;
     }
 
+    // A row is demoted by where it is put, not by rewriting its score: the
+    // score stays the API's own, and is shown as such.
     let mut demoted = 0usize;
-    for item in response.results.iter_mut() {
-        let content_lower = item.content.as_deref().unwrap_or_default().to_lowercase();
+    let mut holds_no_token = vec![false; response.results.len()];
+    for (index, item) in response.results.iter().enumerate() {
+        // The row's text is its content, or its snippet in the formats
+        // that carry no content.
+        let content_lower = item
+            .content
+            .as_deref()
+            .filter(|content| !content.trim().is_empty())
+            .or(item.snippet.as_deref())
+            .unwrap_or_default()
+            .to_lowercase();
         let path_lower = item.file_path.as_deref().unwrap_or_default().to_lowercase();
         let location_lower = item.location.as_deref().unwrap_or_default().to_lowercase();
 
@@ -8326,19 +8343,25 @@ fn demote_keyword_false_positives(response: &mut SearchResponse, query: &str) ->
         });
 
         if !has_any_token {
-            if let Some(ref mut score) = item.score {
-                *score *= 0.1;
-            }
+            holds_no_token[index] = true;
             demoted += 1;
         }
     }
 
     if demoted > 0 {
-        response.results.sort_by(|a, b| {
-            let sa = a.score.unwrap_or(0.0);
-            let sb = b.score.unwrap_or(0.0);
-            sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
-        });
+        // The order a tenth of the score used to give: a demoted row sorts
+        // by a tenth of its score, every other row by its score.
+        let mut keyed: Vec<(f64, mcp_types::api::SearchResult)> = response
+            .results
+            .drain(..)
+            .zip(holds_no_token)
+            .map(|(item, demoted)| {
+                let score = item.score.unwrap_or(0.0);
+                (if demoted { score * 0.1 } else { score }, item)
+            })
+            .collect();
+        keyed.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        response.results = keyed.into_iter().map(|(_, item)| item).collect();
     }
 
     demoted
@@ -10028,6 +10051,17 @@ const KEPT_ROW_METADATA: &[&str] = &[
     "exact_search_only",
 ];
 
+/// Where a row came from when it is not a row of the API: the tool found it
+/// itself in the local checkout (`local_ripgrep`, `local_filesystem`). Such
+/// a row has no score of the API's. A row of the API whose text was read
+/// again from the local file is still the API's row.
+fn row_local_source(metadata: Option<&Value>) -> Option<&str> {
+    metadata
+        .and_then(|metadata| metadata.get("source"))
+        .and_then(Value::as_str)
+        .filter(|source| matches!(*source, "local_ripgrep" | "local_filesystem"))
+}
+
 /// One row of a compact answer: its file and line, its symbol, its text
 /// when the row carries text (not in `minimal`, which is where a row is and
 /// no more, on a hosted server and on a local checkout alike), and a score
@@ -10123,7 +10157,13 @@ fn strict_result_row(row: &Value, answer: &StrictAnswer<'_>, with_score: bool) -
     if !kept.is_empty() {
         compact.insert("metadata".to_string(), Value::Object(kept));
     }
-    if with_score {
+    // A row the tool found itself says so, and carries no score: the score
+    // in it is not the API's.
+    let local_source = row_local_source(source.get("metadata"));
+    if let Some(local) = local_source {
+        compact.insert("source".to_string(), Value::from(local));
+    }
+    if with_score && local_source.is_none() {
         if let Some(score) = source.get("score").filter(|score| score.is_number()) {
             compact.insert("score".to_string(), score.clone());
         }
@@ -10332,8 +10372,10 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
             answer.executed_mode,
             SearchMode::Exhaustive | SearchMode::Pattern | SearchMode::Refactor
         );
+        // Only the API's own scores: a row the tool found itself has none.
         let scores: Vec<f64> = rows
             .iter()
+            .filter(|row| row_local_source(row.get("metadata")).is_none())
             .filter_map(|row| row.get("score").and_then(Value::as_f64))
             .collect();
         let top = scores.iter().copied().fold(f64::MIN, f64::max);
@@ -14620,6 +14662,14 @@ impl SearchTool {
         let api_order_kept = keeps_api_order(executed_mode, &input.query);
         if literal_page {
             // nothing to rerank
+        } else if api_order_kept {
+            // The API's order, with the rows it labels exact first when its
+            // literal check found the whole query in the code.
+            if whole_query_found_literally(&input.query, &result)
+                && lead_with_exact_rows(&mut result)
+            {
+                push_fallback_stage(&mut fallback_stages, "exact_rows_first".to_string());
+            }
         } else if let Some(note) = apply_symbol_anchor_rerank(
             &mut result,
             &input.query,
@@ -14662,14 +14712,6 @@ impl SearchTool {
         // Recalculate no_hits after local enrichment
         let mut no_hits = result.total.unwrap_or(result.results.len() as i64) == 0;
 
-        } else if api_order_kept {
-            // The API's order, with the rows it labels exact first when its
-            // literal check found the whole query in the code.
-            if whole_query_found_literally(&input.query, &result)
-                && lead_with_exact_rows(&mut result)
-            {
-                push_fallback_stage(&mut fallback_stages, "exact_rows_first".to_string());
-            }
         // Phase 5: Final ripgrep safety-net. When every API and enrichment path
         // yielded zero results and we have a folder path, run one last ripgrep
         // scan so we never return empty when Grep would have found something.
@@ -15403,7 +15445,14 @@ impl SearchTool {
                 let output_budget = search_text_output_budget();
                 let mut idx = 0;
                 let mut omitted_rows = 0usize;
-                let show_scores = scores_follow_order(&code_results);
+                // Only the API's own scores are shown: a row the tool found
+                // itself in the checkout has none.
+                let api_scored: Vec<&mcp_types::api::SearchResult> = code_results
+                    .iter()
+                    .copied()
+                    .filter(|item| row_local_source(item.metadata.as_ref()).is_none())
+                    .collect();
+                let show_scores = scores_follow_order(&api_scored);
                 for item in &code_results {
                     if text.len() >= output_budget {
                         omitted_rows = code_results.len().saturating_sub(idx);
@@ -15411,7 +15460,8 @@ impl SearchTool {
                     }
                     idx += 1;
                     let position = page_offset as usize + idx;
-                    let line = if show_scores {
+                    let line = if show_scores && row_local_source(item.metadata.as_ref()).is_none()
+                    {
                         format_result_line(position, item, show_content)
                     } else {
                         let mut unscored = (*item).clone();

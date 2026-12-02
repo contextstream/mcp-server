@@ -7252,10 +7252,10 @@ mod search_quality_tests {
             response.results[0].id, "true_match",
             "The CSS file with the actual class should rank first after demotion"
         );
-        assert!(
-            response.results[1].score.unwrap() < 0.15,
-            "False positive should be heavily demoted (0.1x of 1.0 = 0.1)"
-        );
+        // The false positive is demoted by its place, sorted as a tenth of
+        // its score; the score itself stays the API's.
+        assert_eq!(response.results[1].id, "false_positive");
+        assert_eq!(response.results[1].score, Some(1.0));
     }
 
     #[test]

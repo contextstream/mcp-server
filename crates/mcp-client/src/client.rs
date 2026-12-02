@@ -457,10 +457,70 @@ pub enum TargetedFileDecision {
     Reject,
 }
 
-/// Per-directory ignore files automatic ingest honours besides git's, lowest
-/// precedence first: Perforce's `.p4ignore`, then `.contextignore`, which wins
-/// when the two disagree.
+/// Per-directory custom ignore files added to `WalkBuilder` besides git's and
+/// ripgrep's built-in `.ignore`, lowest precedence first: Perforce's
+/// `.p4ignore`, then `.contextignore`, which wins when the two disagree.
 const INGEST_CUSTOM_IGNORE_FILENAMES: [&str; 2] = [".p4ignore", ".contextignore"];
+
+/// Per-directory non-Git ignore files automatic ingest honours, lowest
+/// precedence first: ripgrep's `.ignore`, Perforce's `.p4ignore`, then
+/// `.contextignore`. Unlike Git ignore rules (`.gitignore`, `.git/info/exclude`,
+/// global excludes), these apply to Git-tracked files as well as untracked ones.
+const INGEST_NON_GIT_IGNORE_FILENAMES: [&str; 3] = [".ignore", ".p4ignore", ".contextignore"];
+
+type NonGitAncestorMatchers = Vec<(std::path::PathBuf, ignore::gitignore::Gitignore)>;
+type CachedNonGitRootMatcher = std::result::Result<Option<ignore::gitignore::Gitignore>, ()>;
+
+#[derive(Default)]
+struct NonGitIgnoreScanCache {
+    ancestors: Option<std::result::Result<NonGitAncestorMatchers, ()>>,
+    by_parent: std::collections::HashMap<std::path::PathBuf, CachedNonGitRootMatcher>,
+}
+
+impl NonGitIgnoreScanCache {
+    fn matches(
+        &mut self,
+        root: &Path,
+        candidate: &Path,
+        relative: &str,
+    ) -> std::result::Result<bool, ()> {
+        let rel_parent = Path::new(relative)
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .to_path_buf();
+        let root_matcher = self
+            .by_parent
+            .entry(rel_parent.clone())
+            .or_insert_with(|| ContextStreamClient::build_non_git_root_matcher(root, &rel_parent));
+        match root_matcher {
+            Ok(Some(matcher))
+                if ContextStreamClient::gitignore_matches_path_top_down(
+                    matcher, root, candidate,
+                ) =>
+            {
+                return Ok(true);
+            }
+            Ok(_) => {}
+            Err(()) => return Err(()),
+        }
+        let ancestors = self
+            .ancestors
+            .get_or_insert_with(|| ContextStreamClient::build_non_git_ancestor_matchers(root));
+        match ancestors {
+            Ok(matchers) => {
+                for (parent, matcher) in matchers.iter() {
+                    if ContextStreamClient::gitignore_matches_path_top_down(
+                        matcher, parent, candidate,
+                    ) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Err(()) => Err(()),
+        }
+    }
+}
 
 /// Project-level exclusion file that setup and the data-handling docs tell
 /// users to create, read as gitignore with patterns relative to the project
@@ -4013,6 +4073,268 @@ impl ContextStreamClient {
         })
     }
 
+    /// Evaluate a `Gitignore` matcher top-down from `base` to `candidate`.
+    ///
+    /// Matches Git's rule ("it is not possible to re-include a file if a parent
+    /// directory of that file is excluded") and `WalkBuilder`'s top-down
+    /// directory pruning, whereas `Gitignore::matched_path_or_any_parents`
+    /// checks the leaf first and lets a child `!` rule bypass an ignored parent
+    /// directory.
+    fn gitignore_matches_path_top_down(
+        matcher: &ignore::gitignore::Gitignore,
+        base: &Path,
+        candidate: &Path,
+    ) -> bool {
+        let Ok(relative) = candidate.strip_prefix(base) else {
+            return matcher
+                .matched_path_or_any_parents(candidate, false)
+                .is_ignore();
+        };
+        let mut current = base.to_path_buf();
+        if let Some(parent) = relative.parent() {
+            for component in parent.components() {
+                let std::path::Component::Normal(part) = component else {
+                    return true;
+                };
+                current.push(part);
+                if matcher.matched(&current, true).is_ignore() {
+                    return true;
+                }
+            }
+        }
+        matcher.matched(candidate, false).is_ignore()
+    }
+
+    /// Return every Git-tracked path under `root`, relative to `root`, sorted
+    /// in the same `Path::cmp` order that `WalkBuilder::sort_by_file_path`
+    /// produces. Returns an empty list for non-Git folders, fake/unreadable
+    /// `.git` directories, or when `git` is unavailable.
+    fn git_tracked_relative_paths(root: &Path) -> Vec<String> {
+        use std::process::Stdio;
+
+        if !root
+            .ancestors()
+            .any(|ancestor| ancestor.join(".git").exists())
+        {
+            return Vec::new();
+        }
+        let Ok(output) = Command::new("git")
+            // Reading a checkout never takes its index lock (ticket 1c22b5c1).
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args(["ls-files", "-z"])
+            .current_dir(root)
+            // A caller running inside a Git hook may have these set for
+            // another repository.
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !output.status.success() {
+            return Vec::new();
+        }
+        let mut paths: Vec<String> = output
+            .stdout
+            .split(|&byte| byte == 0)
+            .filter(|raw| !raw.is_empty())
+            .filter_map(|raw| std::str::from_utf8(raw).ok())
+            .map(|rel| rel.replace('\\', "/"))
+            .filter(|rel| {
+                !rel.is_empty()
+                    && !rel.starts_with('/')
+                    && Path::new(rel)
+                        .components()
+                        .all(|component| matches!(component, std::path::Component::Normal(_)))
+            })
+            .collect();
+        paths.sort_by(|left, right| Path::new(left).cmp(Path::new(right)));
+        paths.dedup();
+        paths
+    }
+
+    /// Return whether `relative` is a tracked file in the Git checkout owning
+    /// `root`. Uses `--literal-pathspecs` so filenames containing glob
+    /// metacharacters match literally, and disables optional Git index locks.
+    fn is_git_tracked_relative_path(root: &Path, candidate: &Path, relative: &str) -> bool {
+        use std::process::Stdio;
+
+        if relative.is_empty()
+            || relative.starts_with('/')
+            || candidate.is_dir()
+            || !Path::new(relative)
+                .components()
+                .all(|component| matches!(component, std::path::Component::Normal(_)))
+        {
+            return false;
+        }
+        Command::new("git")
+            // Reading a checkout never takes its index lock (ticket 1c22b5c1).
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args([
+                "--literal-pathspecs",
+                "ls-files",
+                "--error-unmatch",
+                "--",
+                relative,
+            ])
+            .current_dir(root)
+            // A caller running inside a Git hook may have these set for
+            // another repository.
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    /// Build a matcher for non-Git ignore files (`.ignore`, `.p4ignore`,
+    /// `.contextignore`) from `root` down through `relative_parent`.
+    fn build_non_git_root_matcher(
+        root: &Path,
+        relative_parent: &Path,
+    ) -> std::result::Result<Option<ignore::gitignore::Gitignore>, ()> {
+        let mut builder = ignore::gitignore::GitignoreBuilder::new(root);
+        let mut ignore_files: Vec<std::path::PathBuf> = INGEST_NON_GIT_IGNORE_FILENAMES
+            .iter()
+            .map(|name| root.join(name))
+            .collect();
+        let mut current = root.to_path_buf();
+        for component in relative_parent.components() {
+            let std::path::Component::Normal(part) = component else {
+                return Err(());
+            };
+            current.push(part);
+            ignore_files.extend(INGEST_NON_GIT_IGNORE_FILENAMES.map(|name| current.join(name)));
+        }
+        let mut found = false;
+        for ignore_file in ignore_files {
+            if ignore_file.is_file() {
+                found = true;
+                if builder.add(ignore_file).is_some() {
+                    return Err(());
+                }
+            }
+        }
+        if !found {
+            return Ok(None);
+        }
+        builder.build().map(Some).map_err(|_| ())
+    }
+
+    /// Build matchers for non-Git ignore files (`.ignore`, `.p4ignore`,
+    /// `.contextignore`) in ancestor directories above `root`.
+    fn build_non_git_ancestor_matchers(
+        root: &Path,
+    ) -> std::result::Result<Vec<(std::path::PathBuf, ignore::gitignore::Gitignore)>, ()> {
+        let mut matchers = Vec::new();
+        let mut ancestor = root.parent();
+        while let Some(parent) = ancestor {
+            let mut parent_builder = ignore::gitignore::GitignoreBuilder::new(parent);
+            let mut found = false;
+            for filename in INGEST_NON_GIT_IGNORE_FILENAMES {
+                let path = parent.join(filename);
+                if path.is_file() {
+                    found = true;
+                    if parent_builder.add(path).is_some() {
+                        return Err(());
+                    }
+                }
+            }
+            if found {
+                let parent_matcher = parent_builder.build().map_err(|_| ())?;
+                matchers.push((parent.to_path_buf(), parent_matcher));
+            }
+            ancestor = parent.parent();
+        }
+        Ok(matchers)
+    }
+
+    /// Check only non-Git ignore files (`.ignore`, `.p4ignore`,
+    /// `.contextignore`) from `root`, subdirectories along `relative`, and
+    /// ancestor directories above `root`. Unlike Git ignore rules, these still
+    /// exclude Git-tracked files.
+    fn targeted_path_is_ignored_by_non_git_ignores(
+        root: &Path,
+        candidate: &Path,
+        relative: &str,
+    ) -> std::result::Result<bool, ()> {
+        let relative_parent = Path::new(relative)
+            .parent()
+            .unwrap_or_else(|| Path::new(""));
+        if let Some(matcher) = Self::build_non_git_root_matcher(root, relative_parent)? {
+            if Self::gitignore_matches_path_top_down(&matcher, root, candidate) {
+                return Ok(true);
+            }
+        }
+        for (parent, parent_matcher) in Self::build_non_git_ancestor_matchers(root)? {
+            if Self::gitignore_matches_path_top_down(&parent_matcher, &parent, candidate) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn has_nested_repository_ancestor(root: &Path, candidate: &Path) -> bool {
+        let mut current = candidate.parent();
+        while let Some(dir) = current {
+            if dir == root {
+                break;
+            }
+            if Self::is_nested_repository_root(dir) {
+                return true;
+            }
+            current = dir.parent();
+        }
+        false
+    }
+
+    fn tracked_file_eligible_for_scan(
+        root: &Path,
+        candidate: &Path,
+        relative: &str,
+        layout: &IngestRootLayout,
+        root_filters: &[ignore::gitignore::Gitignore],
+        non_git_cache: &mut NonGitIgnoreScanCache,
+        pass_valid: &mut bool,
+    ) -> bool {
+        if layout.prunes_relative_path(relative)
+            || Self::has_nested_repository_ancestor(root, candidate)
+        {
+            return false;
+        }
+        if root_filters
+            .iter()
+            .any(|matcher| Self::gitignore_matches_path_top_down(matcher, root, candidate))
+        {
+            return false;
+        }
+        match non_git_cache.matches(root, candidate, relative) {
+            Ok(true) => return false,
+            Ok(false) => {}
+            Err(()) => {
+                *pass_valid = false;
+                return false;
+            }
+        }
+        match std::fs::symlink_metadata(candidate) {
+            Ok(metadata) => metadata.file_type().is_file(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => {
+                *pass_valid = false;
+                false
+            }
+        }
+    }
+
     fn targeted_path_is_ignored(
         root: &Path,
         candidate: &Path,
@@ -4023,14 +4345,30 @@ impl ContextStreamClient {
             return Ok(true);
         }
 
-        let mut builder = ignore::gitignore::GitignoreBuilder::new(root);
-        let mut ignore_files = vec![root.join(".gitignore")];
-        ignore_files.extend(INGEST_CUSTOM_IGNORE_FILENAMES.map(|name| root.join(name)));
-        match Self::git_common_dir_for_checkout(root) {
-            Ok(Some(common_dir)) => ignore_files.push(common_dir.join("info").join("exclude")),
-            Ok(None) => {}
-            Err(_) => return Err(()),
+        let git_common_dir = Self::git_common_dir_for_checkout(root).map_err(|_| ())?;
+
+        // The full scan applies Plastic's ignore.conf and the project's
+        // `.contextstream/ignore` as their own filters, so neither another
+        // ignore file's `!` rule nor Git tracking can re-include what they
+        // exclude.
+        for filter_file in layout.root_filter_ignore_files(root) {
+            let mut filter_builder = ignore::gitignore::GitignoreBuilder::new(root);
+            if filter_builder.add(filter_file).is_some() {
+                return Err(());
+            }
+            let matcher = filter_builder.build().map_err(|_| ())?;
+            if Self::gitignore_matches_path_top_down(&matcher, root, candidate) {
+                return Ok(true);
+            }
         }
+
+        let mut builder = ignore::gitignore::GitignoreBuilder::new(root);
+        let mut ignore_files = Vec::new();
+        if let Some(common_dir) = &git_common_dir {
+            ignore_files.push(common_dir.join("info").join("exclude"));
+        }
+        ignore_files.push(root.join(".gitignore"));
+        ignore_files.extend(INGEST_NON_GIT_IGNORE_FILENAMES.map(|name| root.join(name)));
         let mut current = root.to_path_buf();
         if let Some(parent) = Path::new(relative).parent() {
             for component in parent.components() {
@@ -4039,7 +4377,7 @@ impl ContextStreamClient {
                 };
                 current.push(part);
                 ignore_files.push(current.join(".gitignore"));
-                ignore_files.extend(INGEST_CUSTOM_IGNORE_FILENAMES.map(|name| current.join(name)));
+                ignore_files.extend(INGEST_NON_GIT_IGNORE_FILENAMES.map(|name| current.join(name)));
             }
         }
         for ignore_file in ignore_files {
@@ -4048,69 +4386,65 @@ impl ContextStreamClient {
             }
         }
         let matcher = builder.build().map_err(|_| ())?;
-        if matcher
-            .matched_path_or_any_parents(candidate, false)
-            .is_ignore()
-        {
-            return Ok(true);
-        }
+        let mut ignored_by_stack = Self::gitignore_matches_path_top_down(&matcher, root, candidate);
 
-        // The full scan applies Plastic's ignore.conf and the project's
-        // `.contextstream/ignore` as their own filters, so another ignore
-        // file's `!` rule cannot re-include what they exclude.
-        for filter_file in layout.root_filter_ignore_files(root) {
-            let mut filter_builder = ignore::gitignore::GitignoreBuilder::new(root);
-            if filter_builder.add(filter_file).is_some() {
-                return Err(());
-            }
-            if filter_builder
-                .build()
-                .map_err(|_| ())?
-                .matched_path_or_any_parents(candidate, false)
-                .is_ignore()
-            {
-                return Ok(true);
-            }
-        }
-
-        // Match WalkBuilder's parent/global git-ignore behavior. Automatic
+        // Match WalkBuilder's parent/global ignore behavior. Automatic
         // exact-file writers fail closed if ignore parsing is unavailable;
         // privacy takes precedence over an eager repair.
-        let mut ancestor = root.parent();
-        while let Some(parent) = ancestor {
-            let mut parent_builder = ignore::gitignore::GitignoreBuilder::new(parent);
-            let mut found = false;
-            for filename in std::iter::once(".gitignore").chain(INGEST_CUSTOM_IGNORE_FILENAMES) {
-                let path = parent.join(filename);
-                if path.is_file() {
-                    found = true;
-                    if parent_builder.add(path).is_some() {
-                        return Err(());
+        if !ignored_by_stack {
+            let mut ancestor = root.parent();
+            while let Some(parent) = ancestor {
+                let mut parent_builder = ignore::gitignore::GitignoreBuilder::new(parent);
+                let mut found = false;
+                for filename in std::iter::once(".gitignore").chain(INGEST_NON_GIT_IGNORE_FILENAMES)
+                {
+                    let path = parent.join(filename);
+                    if path.is_file() {
+                        found = true;
+                        if parent_builder.add(path).is_some() {
+                            return Err(());
+                        }
                     }
                 }
+                if found {
+                    let parent_matcher = parent_builder.build().map_err(|_| ())?;
+                    if Self::gitignore_matches_path_top_down(&parent_matcher, parent, candidate) {
+                        ignored_by_stack = true;
+                        break;
+                    }
+                }
+                ancestor = parent.parent();
             }
-            if found
-                && parent_builder
-                    .build()
-                    .map_err(|_| ())?
-                    .matched_path_or_any_parents(candidate, false)
-                    .is_ignore()
-            {
-                return Ok(true);
-            }
-            ancestor = parent.parent();
         }
 
-        // `Gitignore::global()` roots the matcher at the process cwd. Hooks
-        // can drain edits from another checkout, so matching that checkout's
-        // absolute paths against the cwd-rooted matcher would panic.
-        let (global, global_error) = ignore::gitignore::GitignoreBuilder::new(root).build_global();
-        if global_error.is_some() {
-            return Err(());
+        if !ignored_by_stack {
+            // `Gitignore::global()` roots the matcher at the process cwd. Hooks
+            // can drain edits from another checkout, so matching that checkout's
+            // absolute paths against the cwd-rooted matcher would panic.
+            let (global, global_error) =
+                ignore::gitignore::GitignoreBuilder::new(root).build_global();
+            if global_error.is_some() {
+                return Err(());
+            }
+            ignored_by_stack = Self::gitignore_matches_path_top_down(&global, root, candidate);
         }
-        Ok(global
-            .matched_path_or_any_parents(candidate, false)
-            .is_ignore())
+
+        if !ignored_by_stack {
+            return Ok(false);
+        }
+
+        // Git ignore rules decide about untracked files only: a file tracked by
+        // Git is selected unless excluded by non-Git ignore files (`.ignore`,
+        // `.contextstream/ignore`, Plastic `ignore.conf`, `.p4ignore`, or
+        // `.contextignore`).
+        if git_common_dir.is_some()
+            && !Self::targeted_path_is_ignored_by_non_git_ignores(root, candidate, relative)?
+            && Self::is_git_tracked_relative_path(root, candidate, relative)
+        {
+            return Ok(false);
+        }
+
+        Ok(true)
     }
 
     /// Resolve a project-relative path only when its bytes (or, for a deleted
@@ -14022,22 +14356,25 @@ impl ContextStreamClient {
             )));
         }
         let layout = IngestRootLayout::detect(root);
-        let root_filters = layout
-            .root_filter_ignore_files(root)
-            .into_iter()
-            .filter_map(|path| {
-                let mut filter_builder = ignore::gitignore::GitignoreBuilder::new(root);
-                if let Some(error) = filter_builder.add(&path) {
-                    debug!(
-                        "Applying the readable rules of {} while indexing {}: {}",
-                        path.display(),
-                        root_path,
-                        error
-                    );
-                }
-                filter_builder.build().ok()
-            })
-            .collect::<Vec<_>>();
+        let root_filters = Arc::new(
+            layout
+                .root_filter_ignore_files(root)
+                .into_iter()
+                .filter_map(|path| {
+                    let mut filter_builder = ignore::gitignore::GitignoreBuilder::new(root);
+                    if let Some(error) = filter_builder.add(&path) {
+                        debug!(
+                            "Applying the readable rules of {} while indexing {}: {}",
+                            path.display(),
+                            root_path,
+                            error
+                        );
+                    }
+                    filter_builder.build().ok()
+                })
+                .collect::<Vec<_>>(),
+        );
+        let root_filters_for_walk = Arc::clone(&root_filters);
         let mut builder = ignore::WalkBuilder::new(root);
         let root_for_filter = root.to_path_buf();
         builder
@@ -14078,7 +14415,7 @@ impl ContextStreamClient {
             if entry.depth() == 1 && name.is_some_and(|name| layout.skips_root_entry(name)) {
                 return false;
             }
-            !root_filters
+            !root_filters_for_walk
                 .iter()
                 .any(|matcher| matcher.matched(entry.path(), is_dir).is_ignore())
         });
@@ -14097,33 +14434,115 @@ impl ContextStreamClient {
             .unwrap_or(true);
         let mut pass_valid = true;
         let mut capped = false;
-        for entry in builder.build() {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    pass_valid = false;
-                    debug!(
-                        "Skipping unreadable file or directory while indexing {}: {}",
-                        root_path, error
-                    );
+        let tracked_paths = Self::git_tracked_relative_paths(root);
+        let has_tracked = !tracked_paths.is_empty();
+        let mut tracked_iter = tracked_paths.into_iter().peekable();
+        let mut non_git_cache = NonGitIgnoreScanCache::default();
+        let mut walk_iter = builder.build();
+        let mut next_walk: Option<(std::path::PathBuf, String)> = None;
+        let mut seen_relatives = std::collections::HashSet::new();
+
+        let pull_next_walk = |iter: &mut ignore::Walk,
+                              pass_valid: &mut bool|
+         -> Option<(std::path::PathBuf, String)> {
+            for entry in iter.by_ref() {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        *pass_valid = false;
+                        debug!(
+                            "Skipping unreadable file or directory while indexing {}: {}",
+                            root_path, error
+                        );
+                        continue;
+                    }
+                };
+                if !entry
+                    .file_type()
+                    .map(|file_type| file_type.is_file())
+                    .unwrap_or(false)
+                {
                     continue;
+                }
+                let path = entry.into_path();
+                let relative = path
+                    .strip_prefix(root)
+                    .map(|value| value.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"));
+                return Some((path, relative));
+            }
+            None
+        };
+
+        loop {
+            if next_walk.is_none() {
+                next_walk = pull_next_walk(&mut walk_iter, &mut pass_valid);
+            }
+            let (path, relative) = match (&next_walk, tracked_iter.peek()) {
+                (None, None) => break,
+                (Some(_), None) => {
+                    let item = next_walk.take().expect("checked Some");
+                    if has_tracked {
+                        seen_relatives.insert(item.1.clone());
+                    }
+                    item
+                }
+                (Some((_, walk_rel)), Some(tracked_rel)) => {
+                    match Path::new(walk_rel).cmp(Path::new(tracked_rel)) {
+                        std::cmp::Ordering::Equal => {
+                            let _ = tracked_iter.next();
+                            let item = next_walk.take().expect("checked Some");
+                            seen_relatives.insert(item.1.clone());
+                            item
+                        }
+                        std::cmp::Ordering::Less => {
+                            let item = next_walk.take().expect("checked Some");
+                            seen_relatives.insert(item.1.clone());
+                            item
+                        }
+                        std::cmp::Ordering::Greater => {
+                            let tracked_rel = tracked_iter.next().expect("checked Some");
+                            if !seen_relatives.insert(tracked_rel.clone()) {
+                                continue;
+                            }
+                            let candidate = root.join(&tracked_rel);
+                            if !Self::tracked_file_eligible_for_scan(
+                                root,
+                                &candidate,
+                                &tracked_rel,
+                                &layout,
+                                &root_filters,
+                                &mut non_git_cache,
+                                &mut pass_valid,
+                            ) {
+                                continue;
+                            }
+                            (candidate, tracked_rel)
+                        }
+                    }
+                }
+                (None, Some(_)) => {
+                    let tracked_rel = tracked_iter.next().expect("checked Some");
+                    if !seen_relatives.insert(tracked_rel.clone()) {
+                        continue;
+                    }
+                    let candidate = root.join(&tracked_rel);
+                    if !Self::tracked_file_eligible_for_scan(
+                        root,
+                        &candidate,
+                        &tracked_rel,
+                        &layout,
+                        &root_filters,
+                        &mut non_git_cache,
+                        &mut pass_valid,
+                    ) {
+                        continue;
+                    }
+                    (candidate, tracked_rel)
                 }
             };
 
-            if !entry
-                .file_type()
-                .map(|file_type| file_type.is_file())
-                .unwrap_or(false)
-            {
-                continue;
-            }
-
-            let path = entry.into_path();
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let relative = path
-                .strip_prefix(root)
-                .map(|value| value.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"));
             if Self::should_skip_file(name, include_media) {
                 policy_deleted_paths.push(relative);
                 continue;
@@ -14580,7 +14999,7 @@ impl ContextStreamClient {
     }
 
     /// Whether automatic ingest excludes a project-relative path through its
-    /// ignore rules (`.gitignore`, `.p4ignore`, `.contextignore`,
+    /// ignore rules (`.gitignore`, `.ignore`, `.p4ignore`, `.contextignore`,
     /// `.contextstream/ignore`, Plastic `ignore.conf`, Unity output and pruned
     /// directories). Local search fallbacks use this so content ingest skips
     /// never reaches an agent through a disk scan. Fails closed: an ignore
@@ -27360,6 +27779,10 @@ mod tests {
     #[cfg(unix)]
     mod git_index_lock {
         include!("git_index_lock_tests.rs");
+    }
+
+    mod git_tracked_ignore {
+        include!("git_tracked_ignore_tests.rs");
     }
 
     #[tokio::test]

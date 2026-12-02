@@ -5802,7 +5802,12 @@ impl ContextStreamClient {
 
             // Handle error response
             let error = self.parse_error_for_mode(response, review_cred_only).await;
-            debug!("Error response: {:?}", error);
+            if is_capture_write(&url) {
+                // An API's refusal can repeat the captured text it refuses.
+                debug!("Error response for {}: {} {:?}", url, status, error.code());
+            } else {
+                debug!("Error response: {:?}", error);
+            }
 
             // A resend whose first attempt is still running is answered 409
             // after a short wait: ask again with the same key, and if it is

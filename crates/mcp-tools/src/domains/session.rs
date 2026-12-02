@@ -11130,7 +11130,7 @@ impl ToolHandler for SessionCaptureTool {
             .string("session_id", "Session identifier", false)
             .boolean(
                 "is_personal",
-                "true: only you see it; false: the workspace's team does. Omitted: a decision or a lesson is the team's, anything else stays yours.",
+                "true: only you see it; false: the workspace's team does. Omit for the default.",
                 false,
             )
             .object(
@@ -13178,7 +13178,7 @@ impl ToolHandler for SessionCaptureLessonTool {
             .uuid("project_id", "Project ID", false)
             .boolean(
                 "is_personal",
-                "true: only you see it; false: the workspace's team does. Omitted: the lesson is the team's.",
+                "true: only you see it; false: the workspace's team does. Omit for the default.",
                 false,
             )
             .build()
@@ -15624,13 +15624,10 @@ impl ToolHandler for CapturePlanTool {
         .await?;
 
         let session_state = self.session.state().await;
-        // The plan states a visibility only when the caller did; the API
-        // stores an unstated plan, and its tasks, as their author's.
-        let is_personal = crate::domains::account_mode::write_is_personal(
+        let is_personal = crate::domains::account_mode::resolve_is_personal(
             session_state.active_execution_mode,
             input.is_personal,
             session_state.team_context_degraded,
-            crate::domains::account_mode::UnstatedAtApi::Personal,
         );
         let normalized_linked_items = normalize_plan_linked_items(input.linked_items.clone())?;
         let inline_tasks = inline_plan_tasks_allowed(task_blueprints.len()).then(|| {
@@ -19131,7 +19128,7 @@ impl ToolHandler for SessionTool {
             )
             .boolean(
                 "is_personal",
-                "For capture, capture_lesson and capture_plan: true keeps it to you, false shares it with the workspace's team. Omitted: a decision or a lesson is the team's; a plan, a note and anything else stay yours.",
+                "For capture, capture_lesson and capture_plan: true keeps it to you, false shares it with the workspace's team. Omit for the default.",
                 false,
             )
             .string_enum(

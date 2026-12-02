@@ -95,50 +95,48 @@ fn default_execution_from_account(ctx: Option<&AccountContextSnapshot>) -> Execu
     }
 }
 
-/// What the API stores for a kind of record when a write states no visibility.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnstatedAtApi {
-    /// Its author's: an event (of these a decision or a lesson is still the
-    /// team's), a plan, a task, a todo, a diagram, a doc, a handoff.
-    Personal,
-    /// The workspace's: a knowledge node, a graph entity, a ticket, a goal, a
-    /// backlog view, and the kinds that carry no visibility.
-    Shared,
-}
-
-/// The `is_personal` a create sends: the one rule for every write tool.
-///
-/// What the caller stated, always. With nothing stated the tool sends nothing
-/// and the API decides, so the same record gets the same readers whichever
-/// tool wrote it. The account mode's default is not sent as if the caller had
-/// stated it: the API records every value it receives as stated.
-///
-/// Two unstated writes are still sent personal. While team context is
-/// degraded (an account mismatch) every one is. And from a personal-mode
-/// session, one of a kind the API would store for the whole workspace: it was
-/// personal before this rule, and a write must not reach more readers than
-/// its caller asked for.
-pub fn write_is_personal(
+/// Apply mode-aware default for `is_personal` when caller did not specify.
+/// Inject mode-aware `is_personal` when the caller did not specify it.
+pub fn apply_is_personal_to_body(
+    body: &mut serde_json::Value,
     execution_mode: ExecutionMode,
-    explicit: Option<bool>,
     team_context_degraded: bool,
-    unstated_at_api: UnstatedAtApi,
-) -> Option<bool> {
-    let kept_personal = team_context_degraded
-        || (unstated_at_api == UnstatedAtApi::Shared && execution_mode.default_is_personal());
-    explicit.or(kept_personal.then_some(true))
+) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    if obj.contains_key("is_personal") {
+        return;
+    }
+    if let Some(val) = resolve_is_personal(execution_mode, None, team_context_degraded) {
+        obj.insert("is_personal".to_string(), serde_json::Value::Bool(val));
+    }
 }
 
-/// The `is_personal` a list filters on: what the caller passed, else personal
-/// while team context is degraded, else the account mode's default.
-pub fn list_is_personal(
+pub fn resolve_is_personal(
     execution_mode: ExecutionMode,
     explicit: Option<bool>,
     team_context_degraded: bool,
 ) -> Option<bool> {
-    explicit.or(Some(
-        team_context_degraded || execution_mode.default_is_personal(),
-    ))
+    if let Some(value) = explicit {
+        return Some(value);
+    }
+    if team_context_degraded {
+        return Some(true);
+    }
+    Some(execution_mode.default_is_personal())
+}
+
+/// The `is_personal` a write sends when only personal mode's default is to be
+/// stated: what the caller passed, else personal in personal mode or while
+/// team context is degraded, else nothing, which leaves an unstated team write
+/// to the API's own rule.
+pub fn stated_or_personal_default(
+    execution_mode: ExecutionMode,
+    explicit: Option<bool>,
+    team_context_degraded: bool,
+) -> Option<bool> {
+    explicit.or((team_context_degraded || execution_mode.default_is_personal()).then_some(true))
 }
 
 /// A stored item's visibility, said the same way for every kind of item.
@@ -417,63 +415,46 @@ mod tests {
     }
 
     #[test]
-    fn a_write_states_is_personal_only_when_the_caller_did() {
-        let modes = [ExecutionMode::Team, ExecutionMode::Personal];
-        let kinds = [UnstatedAtApi::Personal, UnstatedAtApi::Shared];
-        // A stated value always wins, degraded or not.
-        for mode in modes {
-            for kind in kinds {
-                for degraded in [false, true] {
-                    for stated in [true, false] {
-                        assert_eq!(
-                            write_is_personal(mode, Some(stated), degraded, kind),
-                            Some(stated)
-                        );
-                    }
-                }
+    fn stated_or_personal_default_sends_nothing_for_an_unstated_team_write() {
+        // A stated value always wins.
+        for mode in [ExecutionMode::Team, ExecutionMode::Personal] {
+            for stated in [true, false] {
+                assert_eq!(
+                    stated_or_personal_default(mode, Some(stated), false),
+                    Some(stated)
+                );
             }
         }
-        // Nothing stated: nothing sent, and the API decides.
-        for mode in modes {
-            assert_eq!(
-                write_is_personal(mode, None, false, UnstatedAtApi::Personal),
-                None
-            );
-        }
         assert_eq!(
-            write_is_personal(ExecutionMode::Team, None, false, UnstatedAtApi::Shared),
-            None
-        );
-        // While team context is degraded an unstated write is personal.
-        for mode in modes {
-            for kind in kinds {
-                assert_eq!(write_is_personal(mode, None, true, kind), Some(true));
-            }
-        }
-        // Personal mode never lets an unstated write land where the API
-        // would store it for the whole workspace.
-        assert_eq!(
-            write_is_personal(ExecutionMode::Personal, None, false, UnstatedAtApi::Shared),
+            stated_or_personal_default(ExecutionMode::Personal, None, false),
             Some(true)
+        );
+        assert_eq!(
+            stated_or_personal_default(ExecutionMode::Team, None, true),
+            Some(true)
+        );
+        assert_eq!(
+            stated_or_personal_default(ExecutionMode::Team, None, false),
+            None
         );
     }
 
     #[test]
-    fn a_list_takes_the_account_modes_default() {
+    fn resolve_is_personal_defaults_by_mode() {
         assert_eq!(
-            list_is_personal(ExecutionMode::Team, None, false),
+            resolve_is_personal(ExecutionMode::Team, None, false),
             Some(false)
         );
         assert_eq!(
-            list_is_personal(ExecutionMode::Personal, None, false),
+            resolve_is_personal(ExecutionMode::Personal, None, false),
             Some(true)
         );
         assert_eq!(
-            list_is_personal(ExecutionMode::Team, Some(true), false),
+            resolve_is_personal(ExecutionMode::Team, Some(true), false),
             Some(true)
         );
         assert_eq!(
-            list_is_personal(ExecutionMode::Team, None, true),
+            resolve_is_personal(ExecutionMode::Team, None, true),
             Some(true)
         );
     }

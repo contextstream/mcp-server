@@ -179,11 +179,11 @@ async fn create_decision_sends_the_callers_is_personal() {
 }
 
 #[tokio::test]
-async fn create_decision_with_no_visibility_stated_leaves_it_to_the_api() {
-    // The account mode's default is not sent as if the caller had stated it:
-    // the API stores an unstated decision for the team (ticket c77f955c).
+async fn create_decision_in_personal_mode_is_personal_unless_the_caller_says_otherwise() {
+    // The account mode's default stands in for a caller who said nothing, as
+    // it does for a doc, a todo, a task and an event.
     let (_, body) = memory_write(decision(), "/api/v1/memory/decisions", Api::default()).await;
-    assert!(body.get("is_personal").is_none(), "{body}");
+    assert_eq!(body["is_personal"], json!(true), "{body}");
 }
 
 #[tokio::test]
@@ -340,8 +340,7 @@ async fn create_node_sends_the_callers_is_personal() {
         .await;
         assert_eq!(body["context"]["is_personal"], json!(is_personal), "{body}");
     }
-    // The API stores an unstated node for the workspace, so personal mode
-    // still states its own.
+    // Personal mode's default, as for every other create of this tool.
     let (_, body) = memory_write(node(), "/api/v1/memory/nodes", Api::default()).await;
     assert_eq!(body["context"]["is_personal"], json!(true), "{body}");
     // `create`, the older name of create_node, sends it too.
@@ -371,6 +370,44 @@ async fn memory_create_node_sends_is_personal_only_when_given() {
     }
     let body = posted(call(None)).await;
     assert!(body.get("context").is_none(), "{body}");
+}
+
+#[tokio::test]
+async fn import_batch_states_is_personal_on_each_event_that_has_none() {
+    let call = |is_personal: Option<bool>| {
+        with_is_personal(
+            json!({"action": "import_batch", "workspace_id": WORKSPACE, "project_id": PROJECT,
+            "events": [
+                {"event_type": "note", "title": "One", "content": "Body"},
+                {"event_type": "note", "title": "Two", "content": "Body",
+                 "is_personal": false}
+            ]}),
+            is_personal,
+        )
+    };
+    let (_, body) = memory_write(
+        call(Some(true)),
+        "/api/v1/memory/events/ingest",
+        Api::default(),
+    )
+    .await;
+    assert_eq!(body["events"][0]["is_personal"], json!(true), "{body}");
+    // An event that states its own keeps it.
+    assert_eq!(body["events"][1]["is_personal"], json!(false), "{body}");
+    assert!(body.get("is_personal").is_none(), "{body}");
+
+    let (_, body) = memory_write(
+        call(Some(false)),
+        "/api/v1/memory/events/ingest",
+        Api::default(),
+    )
+    .await;
+    assert_eq!(body["events"][0]["is_personal"], json!(false), "{body}");
+
+    // Personal mode's default, as for create_event.
+    let (_, body) = memory_write(call(None), "/api/v1/memory/events/ingest", Api::default()).await;
+    assert_eq!(body["events"][0]["is_personal"], json!(true), "{body}");
+    assert_eq!(body["events"][1]["is_personal"], json!(false), "{body}");
 }
 
 fn entity() -> Value {
@@ -406,11 +443,10 @@ async fn entity_upsert_in_personal_mode_is_personal_when_the_caller_says_nothing
     assert_eq!(body["is_personal"], json!(true), "{body}");
 }
 
-// One visibility rule for every write (ticket c77f955c): a tool sends
-// `is_personal` only when the caller states it, and the API decides the rest.
-// While team context is degraded an unstated write is sent personal. A kind
-// the API would store shared when nothing is said still goes personal from a
-// personal-mode session, so no write reaches more readers than it did.
+// The session's mode is the default for every write, a stated value always
+// wins, and no write becomes readable by more people than it is on main
+// (ticket c77f955c). The tools below send exactly what main sends; only the
+// captures change, further down.
 
 /// The session a write is made from.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -423,17 +459,8 @@ enum Mode {
 
 const MODES: [Mode; 3] = [Mode::Personal, Mode::Team, Mode::Degraded];
 
-/// What the API stores for a kind when the write states no visibility.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Unstated {
-    /// Its author's (an event, a plan, a task, a doc, a todo, a diagram, a handoff).
-    Personal,
-    /// The workspace's (a node, a ticket, a goal, a backlog view, a graph entity).
-    Shared,
-}
-
 /// The tool a write goes through.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Through {
     Memory,
     Plan,
@@ -449,7 +476,6 @@ struct Write {
     route: &'static str,
     /// Where the request body carries the visibility (a JSON pointer).
     at: &'static str,
-    unstated: Unstated,
 }
 
 fn scoped(mut call: Value) -> Value {
@@ -462,153 +488,136 @@ fn entity_create(kind: &str, body: Value) -> Value {
     scoped(json!({"kind": kind, "action": "create", "body": body}))
 }
 
+/// Every write that takes the session mode's default.
 fn every_write() -> Vec<Write> {
-    let memory = |name, call: Value, route, unstated| Write {
+    let memory = |name, call: Value, route| Write {
         name,
         through: Through::Memory,
         call: scoped(call),
         route,
         at: "/is_personal",
-        unstated,
     };
-    let record = |name, kind: &str, body: Value, route, unstated| Write {
+    let record = |name, kind: &str, body: Value, route| Write {
         name,
         through: Through::Entity,
         call: entity_create(kind, body),
         route,
         at: "/is_personal",
-        unstated,
     };
-    let mut writes = vec![
+    vec![
         memory(
             "memory create_event (note)",
             json!({"action": "create_event", "event_type": "note", "title": "Note",
                    "content": "Body"}),
             "POST /api/v1/memory/events ",
-            Unstated::Personal,
         ),
         memory(
             "memory create_event (decision)",
             json!({"action": "create_event", "event_type": "decision", "title": "Decision",
                    "content": "Body"}),
             "POST /api/v1/memory/events ",
-            Unstated::Personal,
         ),
         memory(
             "memory create_decision",
             decision(),
             "POST /api/v1/memory/decisions ",
-            Unstated::Personal,
         ),
         memory(
             "memory create_task",
             json!({"action": "create_task", "title": "Task", "content": "Body"}),
             "POST /api/v1/tasks ",
-            Unstated::Personal,
         ),
         memory(
             "memory create_todo",
             json!({"action": "create_todo", "title": "Todo"}),
             "POST /api/v1/todos ",
-            Unstated::Personal,
         ),
         memory(
             "memory create_diagram",
             json!({"action": "create_diagram", "title": "Diagram", "diagram_type": "flowchart",
                    "content": "flowchart TD; A-->B"}),
             "POST /api/v1/diagrams ",
-            Unstated::Personal,
         ),
         memory(
             "memory create_doc",
             json!({"action": "create_doc", "title": "Doc", "content": "Body"}),
             "POST /api/v1/docs ",
-            Unstated::Personal,
         ),
         memory(
             "memory create_roadmap",
             json!({"action": "create_roadmap", "title": "Roadmap"}),
             "POST /api/v1/docs/roadmap ",
-            Unstated::Personal,
         ),
+        Write {
+            name: "memory create_node",
+            through: Through::Memory,
+            call: node(),
+            route: "POST /api/v1/memory/nodes ",
+            at: "/context/is_personal",
+        },
+        Write {
+            name: "capture_plan",
+            through: Through::Plan,
+            call: scoped(
+                json!({"title": "Move the ledger", "description": "Move the ledger to \
+                Postgres in one release, with a rollback path.",
+                "steps": [{"id": "plan-step-1", "title": "Write the migration", "order": 1,
+                           "description": "Add the ledger tables in a new migration and verify \
+                            it applies to an empty database."}],
+                "create_tasks": false}),
+            ),
+            route: "POST /api/v1/plans ",
+            at: "/is_personal",
+        },
         record(
             "entity create handoff",
             "handoff",
             json!({"title": "Hand over", "summary": "Where it stands", "scope": "ledger",
                    "next_steps": ["Run the migration"]}),
             "POST /api/v1/handoffs ",
-            Unstated::Personal,
         ),
         record(
             "entity create ticket",
             "ticket",
             json!({"title": "Fix the hook", "kind": "bug"}),
             "POST /api/v1/tickets ",
-            Unstated::Shared,
         ),
         record(
             "entity create goal",
             "goal",
             json!({"objective": "Ship the ledger", "period": "2026-Q4"}),
             "POST /api/v1/goals ",
-            Unstated::Shared,
         ),
         record(
             "entity create backlog_view",
             "backlog_view",
             json!({"name": "Now", "bucket": "now"}),
             "POST /api/v1/backlog-views ",
-            Unstated::Shared,
         ),
         record(
             "entity create risk",
             "risk",
             json!({"title": "Vendor lock-in", "likelihood": "possible", "impact": "major"}),
             "POST /api/v1/risks ",
-            Unstated::Shared,
         ),
-    ];
-    writes.push(Write {
-        name: "memory create_node",
-        through: Through::Memory,
-        call: node(),
-        route: "POST /api/v1/memory/nodes ",
-        at: "/context/is_personal",
-        unstated: Unstated::Shared,
-    });
-    writes.push(Write {
-        name: "capture_plan",
-        through: Through::Plan,
-        call: scoped(
-            json!({"title": "Move the ledger", "description": "Move the ledger to \
-            Postgres in one release, with a rollback path.",
-            "steps": [{"id": "plan-step-1", "title": "Write the migration", "order": 1,
-                       "description": "Add the ledger tables in a new migration and verify \
-                        it applies to an empty database."}],
-            "create_tasks": false}),
-        ),
-        route: "POST /api/v1/plans ",
-        at: "/is_personal",
-        unstated: Unstated::Personal,
-    });
-    writes.push(Write {
-        name: "graph entity_upsert",
-        through: Through::Graph,
-        call: entity(),
-        route: "POST /api/v1/graph/entities ",
-        at: "/is_personal",
-        unstated: Unstated::Shared,
-    });
-    writes
+        Write {
+            name: "graph entity_upsert",
+            through: Through::Graph,
+            call: entity(),
+            route: "POST /api/v1/graph/entities ",
+            at: "/is_personal",
+        },
+    ]
 }
 
-/// What an unstated write must carry: nothing, unless team context is
-/// degraded, or the session is in personal mode and the API would store the
-/// kind shared.
-fn sent_when_unstated(mode: Mode, unstated: Unstated) -> Option<bool> {
-    match (mode, unstated) {
-        (Mode::Degraded, _) | (Mode::Personal, Unstated::Shared) => Some(true),
-        (Mode::Personal, Unstated::Personal) | (Mode::Team, _) => None,
+/// What main (16ac18df) sends for a write that states no visibility, cell by
+/// cell: the session mode's default, personal while team context is degraded.
+/// `graph(entity_upsert)` alone leaves an unstated team write to the API.
+fn main_sends_when_unstated(through: Through, mode: Mode) -> Option<bool> {
+    match (through, mode) {
+        (_, Mode::Personal | Mode::Degraded) => Some(true),
+        (Through::Graph, Mode::Team) => None,
+        (_, Mode::Team) => Some(false),
     }
 }
 
@@ -620,29 +629,18 @@ async fn session_in(
     tokio::net::TcpListener,
 ) {
     let (client, session, listener) = personal_mode_session().await;
-    match mode {
-        Mode::Personal => {}
-        Mode::Team => {
-            session
-                .set_account_execution_state(
-                    mcp_types::AccountModePreference::Team,
-                    ExecutionMode::Team,
-                    None,
-                    false,
-                )
-                .await;
-        }
-        Mode::Degraded => {
-            session
-                .set_account_execution_state(
-                    mcp_types::AccountModePreference::Team,
-                    ExecutionMode::Team,
-                    None,
-                    false,
-                )
-                .await;
-            session.degrade_team_context("account mismatch").await;
-        }
+    if mode != Mode::Personal {
+        session
+            .set_account_execution_state(
+                mcp_types::AccountModePreference::Team,
+                ExecutionMode::Team,
+                None,
+                false,
+            )
+            .await;
+    }
+    if mode == Mode::Degraded {
+        session.degrade_team_context("account mismatch").await;
     }
     (client, session, listener)
 }
@@ -684,8 +682,8 @@ async fn visibility_sent(
     body.pointer(at).filter(|value| !value.is_null()).cloned()
 }
 
-/// Every case of the table, run together: (write, mode, stated, sent).
-async fn visibility_table() -> Vec<(&'static str, Mode, Option<bool>, Unstated, Option<Value>)> {
+#[tokio::test]
+async fn every_write_that_takes_the_mode_default_sends_what_main_sends() {
     let mut cases = Vec::new();
     for write in every_write() {
         for mode in MODES {
@@ -698,41 +696,30 @@ async fn visibility_table() -> Vec<(&'static str, Mode, Option<bool>, Unstated, 
                     }
                     _ => with_is_personal(write.call.clone(), stated),
                 };
-                let (name, through, route, at, unstated) = (
-                    write.name,
-                    write.through,
-                    write.route,
-                    write.at,
-                    write.unstated,
-                );
+                let (name, through, route, at) = (write.name, write.through, write.route, write.at);
                 cases.push(async move {
                     let sent = visibility_sent(through, call, route, at, mode).await;
-                    (name, mode, stated, unstated, sent)
+                    (name, through, mode, stated, sent)
                 });
             }
         }
     }
-    futures::future::join_all(cases).await
-}
-
-#[tokio::test]
-async fn a_write_sends_is_personal_only_when_stated_or_to_keep_it_from_widening() {
-    let mut wrong = Vec::new();
-    for (name, mode, stated, unstated, sent) in visibility_table().await {
-        let expected = stated
-            .or(sent_when_unstated(mode, unstated))
+    let mut changed = Vec::new();
+    for (name, through, mode, stated, sent) in futures::future::join_all(cases).await {
+        let on_main = stated
+            .or(main_sends_when_unstated(through, mode))
             .map(Value::Bool);
-        if sent != expected {
-            wrong.push(format!(
-                "{name}, {mode:?} mode, stated {stated:?}: sent {sent:?}, expected {expected:?}"
+        if sent != on_main {
+            changed.push(format!(
+                "{name}, {mode:?} mode, stated {stated:?}: sent {sent:?}, main sends {on_main:?}"
             ));
         }
     }
-    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    assert!(changed.is_empty(), "\n{}", changed.join("\n"));
 }
 
 #[tokio::test]
-async fn import_batch_states_only_the_batchs_own_is_personal_on_its_events() {
+async fn import_batch_sends_what_main_sends_on_each_event() {
     let batch = |stated: Option<bool>| {
         with_is_personal(
             json!({"action": "import_batch", "workspace_id": WORKSPACE, "project_id": PROJECT,
@@ -756,14 +743,332 @@ async fn import_batch_states_only_the_batchs_own_is_personal_on_its_events() {
                 &server.await.expect("server"),
                 "/api/v1/memory/events/ingest",
             );
-            let expected = stated.or(sent_when_unstated(mode, Unstated::Personal));
+            let on_main = stated.or(main_sends_when_unstated(Through::Memory, mode));
             assert_eq!(
                 body["events"][0].get("is_personal").cloned(),
-                expected.map(Value::Bool),
+                on_main.map(Value::Bool),
                 "{mode:?}, stated {stated:?}: {body}"
             );
             // An event that states its own keeps it.
             assert_eq!(body["events"][1]["is_personal"], json!(false), "{body}");
         }
     }
+}
+
+// The captures. They state a visibility only when the caller does, except
+// that a session known to be personal keeps an unstated capture personal, as
+// the tools above do. Known: the person chose personal mode, or a loaded
+// account context says so. A session that is personal only because no account
+// context could be loaded still sends nothing, so a failed load cannot hide a
+// team's decisions and lessons.
+
+/// The session a capture is made from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CaptureSession {
+    /// Personal by the person's choice, kept in the session.
+    ChosenPersonal,
+    /// Personal by the startup setting; the session resolved nothing yet.
+    StartupPersonal,
+    /// Personal because the loaded account context says so.
+    ContextPersonal,
+    /// Personal only because no account context was loaded.
+    FallbackPersonal,
+    Team,
+    /// Team context disabled by an account mismatch.
+    Degraded,
+}
+
+const CAPTURE_SESSIONS: [CaptureSession; 6] = [
+    CaptureSession::ChosenPersonal,
+    CaptureSession::StartupPersonal,
+    CaptureSession::ContextPersonal,
+    CaptureSession::FallbackPersonal,
+    CaptureSession::Team,
+    CaptureSession::Degraded,
+];
+
+/// What an unstated capture carries.
+fn capture_sends_when_unstated(session: CaptureSession) -> Option<bool> {
+    match session {
+        CaptureSession::ChosenPersonal
+        | CaptureSession::StartupPersonal
+        | CaptureSession::ContextPersonal
+        | CaptureSession::Degraded => Some(true),
+        CaptureSession::FallbackPersonal | CaptureSession::Team => None,
+    }
+}
+
+fn team_context() -> mcp_types::AccountContextSnapshot {
+    mcp_types::AccountContextSnapshot {
+        account_type: "dual".to_string(),
+        has_team_membership: true,
+        selected_context: "team".to_string(),
+        team_capabilities: vec!["shared_tasks".to_string()],
+        ..Default::default()
+    }
+}
+
+async fn capture_session(
+    kind: CaptureSession,
+) -> (
+    ContextStreamClient,
+    Arc<SessionManager>,
+    tokio::net::TcpListener,
+) {
+    use mcp_types::AccountModePreference as Preference;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let mut config = TestFixtures::test_config();
+    config.api_url = format!("http://{}", listener.local_addr().expect("listener addr"));
+    config.api_key = Some("test-key".to_string());
+    config.default_project_id = None;
+    config.account_mode_preference = if kind == CaptureSession::StartupPersonal {
+        Preference::Personal
+    } else {
+        Preference::Auto
+    };
+    let client = ContextStreamClient::new(config.clone());
+    let session = Arc::new(SessionManager::new(client.clone(), config));
+    session
+        .initialize(Some(WORKSPACE.parse().unwrap()), None, None, None)
+        .await;
+    match kind {
+        CaptureSession::StartupPersonal | CaptureSession::FallbackPersonal => {}
+        CaptureSession::ChosenPersonal => {
+            session
+                .set_account_execution_state(
+                    Preference::Personal,
+                    ExecutionMode::Personal,
+                    None,
+                    false,
+                )
+                .await;
+        }
+        CaptureSession::ContextPersonal => {
+            let individual = mcp_types::AccountContextSnapshot {
+                account_type: "individual".to_string(),
+                selected_context: "personal".to_string(),
+                ..Default::default()
+            };
+            session
+                .set_account_execution_state(
+                    Preference::Auto,
+                    ExecutionMode::Personal,
+                    Some(individual),
+                    false,
+                )
+                .await;
+        }
+        CaptureSession::Team | CaptureSession::Degraded => {
+            session
+                .set_account_execution_state(
+                    Preference::Auto,
+                    ExecutionMode::Team,
+                    Some(team_context()),
+                    false,
+                )
+                .await;
+            if kind == CaptureSession::Degraded {
+                session.degrade_team_context("account mismatch").await;
+            }
+        }
+    }
+    let expected_mode = if kind == CaptureSession::Team {
+        ExecutionMode::Team
+    } else {
+        ExecutionMode::Personal
+    };
+    assert_eq!(session.active_execution_mode().await, expected_mode);
+    (client, session, listener)
+}
+
+/// The tool a capture goes through.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Capture {
+    /// The `session` tool.
+    Session,
+    /// The standalone `session_capture` tool.
+    CaptureTool,
+    /// The standalone `session_capture_lesson` tool.
+    LessonTool,
+}
+
+struct CaptureCase {
+    name: &'static str,
+    through: Capture,
+    call: Value,
+    route: &'static str,
+    /// A route the API answers 404 on, so the tool takes its other one.
+    missing: Option<&'static str>,
+    /// Whether an unstated capture takes a known personal session's default.
+    takes_the_default: bool,
+}
+
+fn lesson(action: Option<&str>) -> Value {
+    let mut call = scoped(json!({"title": "Quote paths with spaces",
+        "trigger": "A path with a space broke the command",
+        "impact": "The build failed", "prevention": "Quote every path"}));
+    if let Some(action) = action {
+        call["action"] = json!(action);
+    }
+    call
+}
+
+fn every_capture() -> Vec<CaptureCase> {
+    let note = json!({"event_type": "note", "title": "Note", "content": "Body"});
+    let typed_decision = scoped(json!({"action": "capture", "event_type": "decision",
+        "title": "Use Postgres", "content": "Postgres for the store.",
+        "rationale": "It is what the team runs."}));
+    let mut session_note = scoped(note.clone());
+    session_note["action"] = json!("capture");
+    let mut retro = scoped(note.clone());
+    retro["action"] = json!("retro_capture");
+    vec![
+        CaptureCase {
+            name: "session capture (note)",
+            through: Capture::Session,
+            call: session_note,
+            route: "POST /api/v1/memory/events ",
+            missing: None,
+            takes_the_default: true,
+        },
+        CaptureCase {
+            name: "session capture (typed decision)",
+            through: Capture::Session,
+            call: typed_decision.clone(),
+            route: "POST /api/v1/memory/decisions ",
+            missing: None,
+            takes_the_default: true,
+        },
+        CaptureCase {
+            name: "session capture (typed decision, events route)",
+            through: Capture::Session,
+            call: typed_decision,
+            route: "POST /api/v1/memory/events ",
+            missing: Some("/memory/decisions"),
+            takes_the_default: true,
+        },
+        CaptureCase {
+            name: "session retro_capture",
+            through: Capture::Session,
+            call: retro,
+            route: "POST /api/v1/memory/events ",
+            missing: None,
+            takes_the_default: true,
+        },
+        CaptureCase {
+            name: "session_capture tool",
+            through: Capture::CaptureTool,
+            call: scoped(note),
+            route: "POST /api/v1/memory/events ",
+            missing: None,
+            takes_the_default: true,
+        },
+        CaptureCase {
+            name: "session capture_lesson",
+            through: Capture::Session,
+            call: lesson(Some("capture_lesson")),
+            route: "POST /api/v1/lessons ",
+            missing: None,
+            takes_the_default: true,
+        },
+        CaptureCase {
+            name: "session capture_lesson (events route)",
+            through: Capture::Session,
+            call: lesson(Some("capture_lesson")),
+            route: "POST /api/v1/memory/events ",
+            missing: Some("/api/v1/lessons"),
+            takes_the_default: true,
+        },
+        // Unchanged: the standalone lesson tool states only what it is given.
+        CaptureCase {
+            name: "session_capture_lesson tool",
+            through: Capture::LessonTool,
+            call: lesson(None),
+            route: "POST /api/v1/lessons ",
+            missing: None,
+            takes_the_default: false,
+        },
+    ]
+}
+
+/// The visibility one capture carried.
+async fn capture_sent(
+    case: &CaptureCase,
+    kind: CaptureSession,
+    stated: Option<bool>,
+) -> Option<Value> {
+    let (client, session, listener) = capture_session(kind).await;
+    let server = serve(
+        listener,
+        Api {
+            missing: case.missing,
+            ..Api::default()
+        },
+    );
+    let mut call = with_is_personal(case.call.clone(), stated);
+    // Each lesson is a new one: the tool drops a repeat within two minutes.
+    if call.get("trigger").is_some() {
+        call["title"] = json!(format!(
+            "{} ({}, {kind:?}, {stated:?})",
+            "Quote paths", case.name
+        ));
+    }
+    let result = match case.through {
+        Capture::Session => {
+            crate::domains::session::SessionTool::new(
+                client,
+                session,
+                mcp_types::atlas_layer::noop_layer(),
+            )
+            .execute(call.clone())
+            .await
+        }
+        Capture::CaptureTool => {
+            crate::domains::session::SessionCaptureTool::new(client, session)
+                .execute(call.clone())
+                .await
+        }
+        Capture::LessonTool => {
+            crate::domains::session::SessionCaptureLessonTool::new(client, session)
+                .execute(call.clone())
+                .await
+        }
+    };
+    result.unwrap_or_else(|error| panic!("{call}: {error}"));
+    let body = one_write(&server.await.expect("server"), case.route);
+    body.get("is_personal")
+        .filter(|value| !value.is_null())
+        .cloned()
+}
+
+#[tokio::test]
+async fn an_unstated_capture_is_personal_only_in_a_session_known_to_be_personal() {
+    let captures = every_capture();
+    let mut cases = Vec::new();
+    for case in &captures {
+        for kind in CAPTURE_SESSIONS {
+            for stated in [None, Some(true), Some(false)] {
+                cases.push(
+                    async move { (case, kind, stated, capture_sent(case, kind, stated).await) },
+                );
+            }
+        }
+    }
+    let mut wrong = Vec::new();
+    for (case, kind, stated, sent) in futures::future::join_all(cases).await {
+        let default = case
+            .takes_the_default
+            .then(|| capture_sends_when_unstated(kind))
+            .flatten();
+        let expected = stated.or(default).map(Value::Bool);
+        if sent != expected {
+            wrong.push(format!(
+                "{}, {kind:?}, stated {stated:?}: sent {sent:?}, expected {expected:?}",
+                case.name
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }

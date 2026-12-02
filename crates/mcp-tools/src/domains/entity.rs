@@ -62,7 +62,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::domains::account_mode::{write_is_personal, UnstatedAtApi};
+use crate::domains::account_mode::apply_is_personal_to_body;
 use crate::domains::lookup::{self, Lookup, LookupAction, LookupContext, RecordKind};
 use crate::domains::scope::{is_project_scope_error, is_scope_access_error};
 use crate::registry::ToolHandler;
@@ -960,21 +960,8 @@ const HANDOFF_KEPT_FIELDS: [&str; 5] = [
     "environment",
 ];
 
-/// What the API stores for a new item of this kind when the create states no
-/// visibility. A handoff is its author's. A ticket, a goal and a backlog view
-/// are the workspace's, and the other kinds carry no visibility at all, which
-/// reads the same: everyone in the workspace sees them.
-fn unstated_at_api(kind: &str) -> UnstatedAtApi {
-    if kind == "handoff" {
-        UnstatedAtApi::Personal
-    } else {
-        UnstatedAtApi::Shared
-    }
-}
-
-/// The body fields the tool added to a create itself (the scope ids, an
-/// `is_personal` the caller did not state): in `sent` and not in what the
-/// caller gave.
+/// The body fields the tool added to a create itself (the scope ids, the
+/// session mode's `is_personal`): in `sent` and not in what the caller gave.
 fn fields_added_by_tool(given: &[String], sent: &Value) -> Vec<String> {
     sent.as_object()
         .map(|fields| {
@@ -1689,9 +1676,8 @@ const ENTITY_TOOL_REFERENCE: &str = "Structured taxonomy entities — tickets, h
                 project_id. When both are omitted, the item goes to the session's project; \
                 the reply names the project it was filed in. A new ticket assigned to a team, \
                 or to a member other than you (by user_id), is shared with the workspace unless \
-                you pass is_personal; the reply says so. With is_personal left out, a \
-                new handoff is yours and any other kind the workspace's (yours in personal \
-                mode). Updates send is_personal only when you set it. An update that names no field the kind has changes nothing: \
+                you pass is_personal; the reply says so. Updates send is_personal only \
+                when you set it. An update that names no field the kind has changes nothing: \
                 the reply begins \"Nothing changed\" and names each field that was not saved."
                 ;
 
@@ -1944,19 +1930,13 @@ impl ToolHandler for EntityTool {
                 if shared_because.is_some() {
                     body["is_personal"] = Value::Bool(false);
                 }
-                // Any other new item states a visibility only when the
-                // caller set one, and the API decides the rest; the reply
-                // says which it got.
-                if body.get("is_personal").is_none() {
-                    if let Some(is_personal) = write_is_personal(
-                        state.active_execution_mode,
-                        None,
-                        state.team_context_degraded,
-                        unstated_at_api(&kind),
-                    ) {
-                        body["is_personal"] = Value::Bool(is_personal);
-                    }
-                }
+                // Any other new item takes the session mode's visibility
+                // unless the caller set one; the reply says which it got.
+                apply_is_personal_to_body(
+                    &mut body,
+                    state.active_execution_mode,
+                    state.team_context_degraded,
+                );
                 let result = match self.client.entity_create(&kind, body.clone()).await {
                     Ok(result) => result,
                     Err(err) => {

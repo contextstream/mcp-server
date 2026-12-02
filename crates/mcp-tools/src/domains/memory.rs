@@ -2970,7 +2970,7 @@ impl ToolHandler for CreateMemoryNodeTool {
             .uuid("project_id", "Project ID", false)
             .boolean(
                 "is_personal",
-                "true keeps the node to you, false shares it with the workspace's team. Omitted: the team sees it.",
+                "true keeps the node to you, false shares it with the workspace's team. Omit for the default.",
                 false,
             )
             .build()
@@ -4681,39 +4681,22 @@ impl MemoryTool {
             }
         });
 
-        // What the caller explicitly passed: update actions only send is_personal when the
-        // caller set it, and their title lookups must not filter by the new visibility value
-        // being applied.
+        // Preserve what the caller explicitly passed before applying account-mode defaults:
+        // update actions only send is_personal when the caller set it, and their title lookups
+        // must not filter by the new visibility value being applied.
         let explicit_is_personal = input.is_personal;
-        // Lookups by reference filter on the caller's own is_personal.
+        // Lookups by reference filter on the caller's own is_personal; creates and lists take
+        // the account mode's default below.
         let lookup_is_personal = crate::domains::account_mode::lookup_is_personal(
             explicit_is_personal,
             state.team_context_degraded,
         );
         let update_lookup_is_personal =
             crate::domains::account_mode::lookup_is_personal(None, state.team_context_degraded);
-        // A list takes the account mode's default.
-        let list_is_personal = crate::domains::account_mode::list_is_personal(
+        input.is_personal = crate::domains::account_mode::resolve_is_personal(
             state.active_execution_mode,
             explicit_is_personal,
             state.team_context_degraded,
-        );
-        // A create states a visibility only when the caller did; the API decides the rest (an
-        // event, a task, a todo, a diagram and a doc are their author's, and of the events a
-        // decision or a lesson is still the team's).
-        let create_is_personal = crate::domains::account_mode::write_is_personal(
-            state.active_execution_mode,
-            explicit_is_personal,
-            state.team_context_degraded,
-            crate::domains::account_mode::UnstatedAtApi::Personal,
-        );
-        // A knowledge node nobody stated a visibility for is the workspace's at the API, so
-        // personal mode still states its own.
-        let node_is_personal = crate::domains::account_mode::write_is_personal(
-            state.active_execution_mode,
-            explicit_is_personal,
-            state.team_context_degraded,
-            crate::domains::account_mode::UnstatedAtApi::Shared,
         );
 
         match normalized_action.as_str() {
@@ -4753,7 +4736,7 @@ impl MemoryTool {
                     workspace_id: None,
                     project_id: None,
                     metadata: input.metadata,
-                    is_personal: node_is_personal,
+                    is_personal: input.is_personal,
                 };
                 let (mut result, scope) = execute_write_with_scope_recovery(
                     &self.client,
@@ -5120,7 +5103,7 @@ impl MemoryTool {
                     category: input.category,
                     tags: input.tags,
                     session_id: input.session_id,
-                    is_personal: create_is_personal,
+                    is_personal: input.is_personal,
                 };
                 execute_create_decision(&self.client, self.session.as_ref(), decision_input).await
             }
@@ -5222,7 +5205,7 @@ impl MemoryTool {
                     workspace_id: None,
                     project_id: None,
                     metadata,
-                    is_personal: create_is_personal,
+                    is_personal: input.is_personal,
                 };
                 let (created, scope) = execute_write_with_scope_recovery(
                     &self.client,
@@ -5624,13 +5607,14 @@ impl MemoryTool {
                     .events
                     .ok_or_else(|| Error::Validation("events array is required".to_string()))?;
                 let event_count = events.len();
-                // The batch's visibility, when the caller gave one, is stated
-                // on each event that states none (as for create_event).
+                // The batch's visibility (the caller's, else the account
+                // mode's default, as for create_event) is stated on each
+                // event that states none.
                 let params = ImportMemoryEventsParams {
                     events,
                     workspace_id: None,
                     project_id: None,
-                    is_personal: create_is_personal,
+                    is_personal: input.is_personal,
                 };
                 let (mut result, scope) = execute_write_with_scope_recovery(
                     &self.client,
@@ -5688,7 +5672,7 @@ impl MemoryTool {
                     plan_step_id: input.plan_step_id,
                     tags: input.tags,
                     order: input.order,
-                    is_personal: create_is_personal,
+                    is_personal: input.is_personal,
                     workspace_id: None,
                     project_id: None,
                 };
@@ -6060,7 +6044,7 @@ impl MemoryTool {
                     content: input.content,
                     priority: input.todo_priority,
                     due_at: input.due_at,
-                    is_personal: create_is_personal,
+                    is_personal: input.is_personal,
                     workspace_id: None,
                     project_id: None,
                 };
@@ -6344,7 +6328,7 @@ impl MemoryTool {
                     project_id,
                     status: input.todo_status,
                     priority: input.todo_priority,
-                    is_personal: list_is_personal,
+                    is_personal: input.is_personal,
                     scope: input.scope,
                     query: input.query,
                     created_after: input.created_after,
@@ -6431,7 +6415,7 @@ impl MemoryTool {
                     metadata: input.metadata,
                     workspace_id: None,
                     project_id: None,
-                is_personal: create_is_personal,
+                is_personal: input.is_personal,
                 };
                 let (mut result, scope) = execute_write_with_scope_recovery(
                     &self.client,
@@ -6614,7 +6598,7 @@ impl MemoryTool {
                     self.client.list_diagrams(
                         workspace_id,
                         project_id,
-                        list_is_personal,
+                        input.is_personal,
                         input.limit,
                         input.diagram_type,
                     ),
@@ -6646,7 +6630,7 @@ impl MemoryTool {
                     metadata: input.metadata,
                     workspace_id: None,
                     project_id: None,
-                is_personal: create_is_personal,
+                is_personal: input.is_personal,
                 };
                 let (mut result, scope) = execute_write_with_scope_recovery(
                     &self.client,
@@ -6955,7 +6939,7 @@ impl MemoryTool {
                             workspace_id,
                             project_id,
                             input.doc_type.as_deref(),
-                            list_is_personal,
+                            input.is_personal,
                             trimmed,
                             input.limit,
                         )
@@ -6990,7 +6974,7 @@ impl MemoryTool {
                         workspace_id,
                         project_id,
                         input.doc_type,
-                        list_is_personal,
+                        input.is_personal,
                         None,
                         input.limit,
                     ),
@@ -7026,7 +7010,7 @@ impl MemoryTool {
                     milestones,
                     workspace_id: None,
                     project_id: None,
-                is_personal: create_is_personal,
+                is_personal: input.is_personal,
                 };
                 let (mut result, scope) = execute_write_with_scope_recovery(
                     &self.client,
@@ -7662,7 +7646,7 @@ impl MemoryTool {
                     workspace_id: input.workspace_id,
                     project_id: input.project_id,
                     metadata: input.metadata,
-                    is_personal: node_is_personal,
+                    is_personal: input.is_personal,
                 };
                 let tool = CreateMemoryNodeTool::new(self.client.clone(), self.session.clone());
                 tool.execute(serde_json::to_value(&create_input).unwrap())
@@ -8017,7 +8001,7 @@ impl ToolHandler for MemoryTool {
             // Personal flag
             .boolean(
                 "is_personal",
-                "Visibility flag: true for personal, false for team-visible (for create/update/list on todos, diagrams, docs; create_event; create_task; create_node; create_decision; import_batch, for each event that states none). Omitted on a create: a todo, task, diagram, doc or event stays yours, except that a decision or a lesson is the team's; a node is the team's (yours from a personal-mode session). On update_todo/update_diagram/update_doc, pass explicitly to change visibility or omit to leave unchanged.",
+                "Visibility flag: true for personal, false for team-visible (for create/update/list on todos, diagrams, docs; create_event; create_task; create_node; create_decision; import_batch, for each event that states none). On update_todo/update_diagram/update_doc, pass explicitly to change visibility or omit to leave unchanged.",
                 false,
             )
             .build()

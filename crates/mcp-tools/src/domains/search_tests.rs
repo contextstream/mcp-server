@@ -2884,6 +2884,67 @@ mod auto_mode_tests {
         assert_eq!(bounded["scope_diagnostics"]["scope_valid"], true);
     }
 
+    /// The deeper levels of the structured size cut keep what says how far
+    /// the rows can be trusted for as long as they keep rows: a path note
+    /// for every path kept (paths are kept up to 20), and at the hardest
+    /// level the server's fallback, the scope's validity and the mode.
+    #[test]
+    fn the_deeper_cut_levels_keep_what_the_kept_rows_need() {
+        let paths: Vec<String> = (0..30)
+            .map(|n| format!("src/{n:02}/{}.rs", "p".repeat(140)))
+            .collect();
+        let notes: Vec<Value> = paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| json!({"path": path, "index": index, "project_id": "p-2"}))
+            .collect();
+        let value = json!({
+            "query": "x", "paths": paths, "path_notes": notes, "total": 30,
+            "padding": "z".repeat(12_000),
+        });
+        let (bounded, _) =
+            budget_search_structured_value_with_stats(value, SEARCH_STRUCTURED_OUTPUT_BUDGET_MIN);
+        assert!(serde_json::to_vec(&bounded).unwrap().len() <= SEARCH_STRUCTURED_OUTPUT_BUDGET_MIN);
+        let kept = bounded["paths"].as_array().map_or(0, Vec::len);
+        assert!(kept > 10, "the paths level keeps up to 20: {kept}");
+        let noted: Vec<u64> = bounded["path_notes"]
+            .as_array()
+            .map(|notes| {
+                notes
+                    .iter()
+                    .filter_map(|note| note["index"].as_u64())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for index in 0..kept as u64 {
+            assert!(
+                noted.contains(&index),
+                "path {index} lost its note: {bounded}"
+            );
+        }
+
+        let value = json!({
+            "query": "x", "mode": "semantic", "fallback_used": true,
+            "fallback_reason": "lexical_index_unavailable", "scope_valid": false,
+            "scope_reason": "no_index_for_scope", "total": 1,
+            "results": [{"file_path": "src/a.rs", "start_line": 3, "project_id": "p-2",
+                         "unverified": true, "content": "c".repeat(40_000)}],
+        });
+        let (bounded, _) =
+            budget_search_structured_value_with_stats(value, SEARCH_STRUCTURED_OUTPUT_BUDGET_MIN);
+        assert!(serde_json::to_vec(&bounded).unwrap().len() <= SEARCH_STRUCTURED_OUTPUT_BUDGET_MIN);
+        assert_eq!(bounded["results"][0]["file_path"], "src/a.rs", "{bounded}");
+        assert_eq!(bounded["results"][0]["project_id"], "p-2", "{bounded}");
+        assert_eq!(bounded["results"][0]["unverified"], true, "{bounded}");
+        assert_eq!(bounded["fallback_used"], true, "{bounded}");
+        assert_eq!(
+            bounded["fallback_reason"], "lexical_index_unavailable",
+            "{bounded}"
+        );
+        assert_eq!(bounded["scope_valid"], false, "{bounded}");
+        assert_eq!(bounded["mode"], "semantic", "{bounded}");
+    }
+
     #[test]
     fn absolute_structured_envelope_keeps_cursor_and_all_scope_controls() {
         const RF2_SIGNATURE_BYTES: usize = 43;

@@ -15,22 +15,22 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const WORKSPACE: &str = "22222222-2222-4222-8222-222222222222";
-const PROJECT: &str = "44444444-4444-4444-8444-444444444444";
-const CREATED: &str = "33333333-3333-4333-8333-333333333333";
+pub(super) const WORKSPACE: &str = "22222222-2222-4222-8222-222222222222";
+pub(super) const PROJECT: &str = "44444444-4444-4444-8444-444444444444";
+pub(super) const CREATED: &str = "33333333-3333-4333-8333-333333333333";
 
 /// What the mock API answers a write with, beside the created item's id.
 #[derive(Clone, Default)]
-struct Api {
+pub(super) struct Api {
     /// Fields added to the created item, as the API would return them.
-    stored: Value,
+    pub(super) stored: Value,
     /// A route answered with 404, as an older API without it would.
-    missing: Option<&'static str>,
+    pub(super) missing: Option<&'static str>,
 }
 
 /// Answers every request with a created item until the client goes quiet;
 /// returns each request's line and JSON body.
-fn serve(
+pub(super) fn serve(
     listener: tokio::net::TcpListener,
     api: Api,
 ) -> tokio::task::JoinHandle<Vec<(String, Value)>> {
@@ -100,7 +100,7 @@ fn serve(
 
 /// A client and a session on WORKSPACE against a mock API. The session is in
 /// personal mode, the default for an individual account.
-async fn personal_mode_session() -> (
+pub(super) async fn personal_mode_session() -> (
     ContextStreamClient,
     Arc<SessionManager>,
     tokio::net::TcpListener,
@@ -124,7 +124,7 @@ async fn personal_mode_session() -> (
     (client, session, listener)
 }
 
-fn text_of(result: &ToolResult) -> String {
+pub(super) fn text_of(result: &ToolResult) -> String {
     match &result.content[0] {
         ContentItem::Text { text } => text.clone(),
         other => panic!("expected text, got {other:?}"),
@@ -142,7 +142,7 @@ async fn memory_write(call: Value, route: &str, api: Api) -> (String, Value) {
     (text_of(&result), one_write(&requests, route))
 }
 
-fn one_write(requests: &[(String, Value)], route: &str) -> Value {
+pub(super) fn one_write(requests: &[(String, Value)], route: &str) -> Value {
     let writes: Vec<&Value> = requests
         .iter()
         .filter(|(line, _)| !line.starts_with("GET ") && line.contains(route))

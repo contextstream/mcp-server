@@ -3,7 +3,12 @@
 #[path = "recall_supplements.rs"]
 mod recall_supplements;
 
+use crate::domains::decision_why;
 use crate::domains::display_title::one_line;
+use crate::domains::excerpt::{
+    bounded_text, AnswerBudget, ReadWith, CONTEXT_LINE_CHARS, CONTEXT_READABLE_SECTION_CHARS,
+    CONTEXT_SECTION_CHARS,
+};
 use crate::domains::scope_resolution::{
     self, classify_scope_id_arg, refuse_malformed_scope_id, with_scope_repair, ScopeRepair,
     UnmatchedFolderScope, UnreadableFolderScope, SCOPE_REPAIRS_KEY,
@@ -6860,7 +6865,7 @@ fn format_typed_preferences(items: &[&SmartContextItem], compact: bool) -> Strin
     let mut text = String::new();
     if compact {
         for item in items.iter().take(5) {
-            let preview: String = item.value.chars().take(500).collect();
+            let preview = bounded_text(&item.value, CONTEXT_LINE_CHARS);
             text.push_str(&format!(
                 "\n[PREFERENCE] score={:.2} {}",
                 item.score, preview
@@ -6869,7 +6874,7 @@ fn format_typed_preferences(items: &[&SmartContextItem], compact: bool) -> Strin
     } else {
         text.push_str("📌 [PREFERENCES] User preferences (High precedence — MUST FOLLOW):\n");
         for (i, item) in items.iter().take(5).enumerate() {
-            let preview: String = item.value.chars().take(500).collect();
+            let preview = bounded_text(&item.value, CONTEXT_LINE_CHARS);
             text.push_str(&format!(
                 "{}. [PREFERENCE] {} (score: {:.2})\n",
                 i + 1,
@@ -6891,13 +6896,13 @@ fn format_typed_vcs(items: &[&SmartContextItem], compact: bool) -> String {
     if compact {
         text.push_str("\n[VCS]");
         for item in items.iter().take(5) {
-            let preview: String = item.value.chars().take(500).collect();
+            let preview = bounded_text(&item.value, CONTEXT_LINE_CHARS);
             text.push_str(&format!("\n {}", preview));
         }
     } else {
         text.push_str("🔀 [VCS] Version control context:\n");
         for item in items.iter().take(5) {
-            let preview: String = item.value.chars().take(500).collect();
+            let preview = bounded_text(&item.value, CONTEXT_LINE_CHARS);
             text.push_str(&format!("  {}\n", preview));
         }
         text.push('\n');
@@ -6949,7 +6954,7 @@ fn format_typed_skills(items: &[&SmartContextItem], compact: bool) -> String {
             let run_hint = skill_name_from_typed_value(&item.value)
                 .map(|name| format!(" → skill(action=\"run\", name=\"{}\")", name))
                 .unwrap_or_default();
-            let preview: String = item.value.chars().take(300).collect();
+            let preview = bounded_text(&item.value, 300);
             text.push_str(&format!("\n {} {}{}", urgency, preview, run_hint));
         }
     } else {
@@ -6963,7 +6968,7 @@ fn format_typed_skills(items: &[&SmartContextItem], compact: bool) -> String {
             let run_hint = skill_name_from_typed_value(&item.value)
                 .map(|name| format!(" → skill(action=\"run\", name=\"{}\")", name))
                 .unwrap_or_default();
-            let preview: String = item.value.chars().take(500).collect();
+            let preview = bounded_text(&item.value, CONTEXT_LINE_CHARS);
             text.push_str(&format!(
                 "{}. [{}] {} (score: {:.2}){}\n",
                 i + 1,
@@ -6987,7 +6992,7 @@ fn format_typed_snapshots(items: &[&SmartContextItem], compact: bool) -> String 
     if compact {
         text.push_str("\n[SNAPSHOT] historical=true verify_current_state_before_relying");
         for item in items.iter().take(3) {
-            let preview = one_line_preview(&item.value, 500);
+            let preview = bounded_text(&one_line(&item.value), CONTEXT_LINE_CHARS);
             text.push_str("\n prior-session evidence: ");
             text.push_str(&preview);
             if looks_like_historical_status_claim(&item.value) {
@@ -6999,7 +7004,7 @@ fn format_typed_snapshots(items: &[&SmartContextItem], compact: bool) -> String 
     } else {
         text.push_str("📸 [TRANSCRIPT_SNAPSHOTS] Historical prior session context for continuity; verify current-state claims before relying:\n");
         for (i, item) in items.iter().take(3).enumerate() {
-            let preview = one_line_preview(&item.value, 500);
+            let preview = bounded_text(&one_line(&item.value), CONTEXT_LINE_CHARS);
             text.push_str(&format!("{}. {}", i + 1, preview));
             if looks_like_historical_status_claim(&item.value) {
                 text.push_str(
@@ -7696,8 +7701,10 @@ fn condense_context_for_concise(raw: &str) -> String {
                 let kept = &mut out[index];
                 let room = CONCISE_MEMORY_LINE_MAX_CHARS.saturating_sub(kept.chars().count());
                 if room > 1 {
+                    // The line's last addition ends on a whole word, marked
+                    // when it is cut.
                     kept.push(' ');
-                    kept.extend(trimmed.chars().take(room - 1));
+                    kept.push_str(&crate::domains::excerpt::bounded_title(trimmed, room - 1));
                 }
             }
             continue;
@@ -10101,7 +10108,7 @@ impl ToolHandler for ContextTool {
                             text.push_str("\n[PREFS]");
                             for item in items.iter().take(5) {
                                 let content = item.content.as_deref().unwrap_or("");
-                                let preview: String = content.chars().take(500).collect();
+                                let preview = bounded_text(content, CONTEXT_LINE_CHARS);
                                 text.push_str(&format!("\n {}", preview));
                             }
                         }
@@ -10183,13 +10190,20 @@ impl ToolHandler for ContextTool {
             if !result.recent_decisions.is_empty() {
                 text.push_str("\n[DECISIONS]");
                 let mut conflicts_seen = false;
+                // The section's room is what five 300-character previews
+                // took; within it a decision is whole or cut where a
+                // sentence ends, with the call that reads the rest.
+                let mut budget = AnswerBudget::new(CONTEXT_SECTION_CHARS);
                 for dec in result.recent_decisions.iter().take(5) {
                     let title = dec
                         .get("title")
                         .and_then(|v| v.as_str())
                         .unwrap_or("Untitled");
                     let content = dec.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                    let preview: String = content.chars().take(300).collect();
+                    let preview = budget
+                        .show(content, ReadWith::for_item(dec))
+                        .line()
+                        .unwrap_or_default();
                     text.push_str(&format!("\n  📋 {}: {}", title, preview));
                     if let Some(note) = crate::domains::grounding::decision_conflict_note(dec) {
                         conflicts_seen = true;
@@ -10211,7 +10225,7 @@ impl ToolHandler for ContextTool {
                         .or_else(|| suggestion.get("text").and_then(|v| v.as_str()))
                         .unwrap_or("");
                     if !content.is_empty() {
-                        let preview: String = content.chars().take(500).collect();
+                        let preview = bounded_text(content, CONTEXT_LINE_CHARS);
                         text.push_str(&format!("\n  💡 {}", preview));
                     }
                 }
@@ -10220,6 +10234,7 @@ impl ToolHandler for ContextTool {
             // Surface memory nodes (facts, preferences) from API
             if !result.memory_nodes.is_empty() {
                 text.push_str("\n[MEMORY]");
+                let mut budget = AnswerBudget::new(CONTEXT_SECTION_CHARS);
                 for node in result.memory_nodes.iter().take(5) {
                     let node_type = node
                         .get("node_type")
@@ -10235,12 +10250,15 @@ impl ToolHandler for ContextTool {
                         .and_then(|v| v.as_str())
                         .or_else(|| node.get("details").and_then(|v| v.as_str()))
                         .unwrap_or("");
-                    let preview: String = content.chars().take(300).collect();
+                    let preview = budget
+                        .show(content, ReadWith::for_item(node))
+                        .line()
+                        .unwrap_or_default();
                     text.push_str(&format!(
                         "\n  [{}] {}: {}",
                         one_line(node_type).to_uppercase(),
                         one_line(title),
-                        one_line(&preview)
+                        preview
                     ));
                 }
             }
@@ -10431,7 +10449,7 @@ impl ToolHandler for ContextTool {
                                 _ => "📌",
                             };
                             let content = item.content.as_deref().unwrap_or("");
-                            let preview: String = content.chars().take(500).collect();
+                            let preview = bounded_text(content, CONTEXT_LINE_CHARS);
                             text.push_str(&format!("{}. {} {}\n", i + 1, importance, preview));
                         }
                         text.push('\n');
@@ -10585,13 +10603,17 @@ impl ToolHandler for ContextTool {
             if !result.recent_decisions.is_empty() {
                 text.push_str("📋 [RECENT_DECISIONS] Relevant past decisions:\n");
                 let mut conflicts_seen = false;
+                let mut budget = AnswerBudget::new(CONTEXT_READABLE_SECTION_CHARS);
                 for (i, dec) in result.recent_decisions.iter().take(5).enumerate() {
                     let title = dec
                         .get("title")
                         .and_then(|v| v.as_str())
                         .unwrap_or("Untitled");
                     let content = dec.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                    let preview: String = content.chars().take(500).collect();
+                    let preview = budget
+                        .show(content, ReadWith::for_item(dec))
+                        .line()
+                        .unwrap_or_default();
                     match crate::domains::grounding::decision_conflict_note(dec) {
                         Some(note) => {
                             conflicts_seen = true;
@@ -10624,7 +10646,7 @@ impl ToolHandler for ContextTool {
                         .or_else(|| suggestion.get("text").and_then(|v| v.as_str()))
                         .unwrap_or("");
                     if !content.is_empty() {
-                        let preview: String = content.chars().take(500).collect();
+                        let preview = bounded_text(content, CONTEXT_LINE_CHARS);
                         text.push_str(&format!("  💡 {}\n", preview));
                     }
                 }
@@ -10634,6 +10656,7 @@ impl ToolHandler for ContextTool {
             // Surface memory nodes (facts, preferences) from API
             if !result.memory_nodes.is_empty() {
                 text.push_str("🧠 [MEMORY_NODES] Relevant stored knowledge:\n");
+                let mut budget = AnswerBudget::new(CONTEXT_READABLE_SECTION_CHARS);
                 for (i, node) in result.memory_nodes.iter().take(5).enumerate() {
                     let node_type = node
                         .get("node_type")
@@ -10649,13 +10672,16 @@ impl ToolHandler for ContextTool {
                         .and_then(|v| v.as_str())
                         .or_else(|| node.get("details").and_then(|v| v.as_str()))
                         .unwrap_or("");
-                    let preview: String = content.chars().take(500).collect();
+                    let preview = budget
+                        .show(content, ReadWith::for_item(node))
+                        .line()
+                        .unwrap_or_default();
                     text.push_str(&format!(
                         "{}. [{}] {} — {}\n",
                         i + 1,
                         one_line(node_type).to_uppercase(),
                         one_line(title),
-                        one_line(&preview)
+                        preview
                     ));
                 }
                 text.push('\n');
@@ -10919,6 +10945,31 @@ pub struct SessionCaptureInput {
     /// Passed to the API only when given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_personal: Option<bool>,
+    /// Why a decision was made (`event_type="decision"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+    /// Options a decision did not take: strings or
+    /// `{option, rejected_reason}` objects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternatives: Option<Vec<Value>>,
+}
+
+/// True when a decision captured through `session_capture` is saved as a
+/// typed decision (`POST /memory/decisions`, which keeps `rationale` and
+/// `alternatives` as fields) instead of a plain event: the caller gave one
+/// of them, or the content states one and the typed route drops nothing the
+/// caller sent (it takes no `provenance`, `code_refs` or `importance`).
+fn decision_capture_is_typed(input: &SessionCaptureInput, why: &decision_why::CapturedWhy) -> bool {
+    let given = crate::domains::memory::has_structured_decision_fields(
+        input.rationale.as_deref(),
+        input.alternatives.as_deref(),
+        None,
+        None,
+    );
+    let stated = why.derived || !why.alternatives.is_empty();
+    let nothing_dropped =
+        input.provenance.is_none() && input.code_refs.is_none() && input.importance.is_none();
+    given || (stated && nothing_dropped)
 }
 
 /// `event_type` as one of the event types memory advertises, `default` when
@@ -10982,6 +11033,44 @@ impl ToolHandler for SessionCaptureTool {
             input.event_type.take(),
             "uncategorized",
         )?);
+
+        // A decision carries its why. The caller's rationale, or the reason
+        // the content itself states, is saved with it as a typed decision;
+        // a decision with neither is saved as it is, tagged, and the answer
+        // says so. Nothing is inferred and no model is asked.
+        let captured_why = (input.event_type.as_deref() == Some("decision")).then(|| {
+            decision_why::captured_why(
+                &input.title,
+                &input.content,
+                input.rationale.as_deref(),
+                input
+                    .alternatives
+                    .as_ref()
+                    .is_some_and(|list| !list.is_empty()),
+            )
+        });
+        if let Some(why) = captured_why.as_ref() {
+            if decision_capture_is_typed(&input, why) {
+                return crate::domains::memory::execute_create_decision(
+                    &self.client,
+                    self.session.as_ref(),
+                    crate::domains::memory::CreateDecisionInput {
+                        workspace_id: input.workspace_id,
+                        project_id: input.project_id,
+                        title: input.title,
+                        content: Some(input.content),
+                        rationale: input.rationale,
+                        alternatives: input.alternatives,
+                        tags: input.tags,
+                        session_id: input.session_id,
+                        is_personal: input.is_personal,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            }
+            input.tags = crate::domains::memory::tags_marking_a_missing_why(input.tags.take(), why);
+        }
 
         let mut scope = resolve_write_scope(
             &self.client,
@@ -11096,6 +11185,30 @@ impl ToolHandler for SessionCaptureTool {
             text.push('\n');
             text.push_str(notice);
         }
+        if let Some(why) = captured_why.as_ref() {
+            // On this route the reason the content states stays where it
+            // is, in the content; only a decision with no why is told. The
+            // event's node is made after this answer: its id is not known.
+            if why.is_missing() {
+                if let Some(line) =
+                    crate::domains::memory::captured_why_line(why, None, &input.title)
+                {
+                    text.push('\n');
+                    text.push_str(&line);
+                }
+            }
+            if let Some(obj) = result.as_object_mut() {
+                let status = if why.is_missing() {
+                    "not_recorded"
+                } else {
+                    "in_content"
+                };
+                obj.insert(
+                    "rationale_status".to_string(),
+                    Value::String(status.to_string()),
+                );
+            }
+        }
         let mut output = ToolResult::with_structured(text, result);
         if let Some(note) = scope.note {
             output = output.with_prefix(format!("{}\n", note));
@@ -11127,6 +11240,20 @@ impl ToolHandler for SessionCaptureTool {
             )
             .string("title", "Short descriptive title", true)
             .string("content", "Full content/body", true)
+            .string(
+                "rationale",
+                "For a decision: why it was made (the reason, constraint or request behind it), as the session stated it. Leave out when no reason was stated; never invent one.",
+                false,
+            )
+            .property(
+                "alternatives",
+                serde_json::json!({
+                    "type": "array",
+                    "description": "For a decision: options considered and not taken, when the session named them: strings or {option, rejected_reason} objects",
+                    "items": { "anyOf": [{ "type": "string" }, { "type": "object" }] }
+                }),
+                false,
+            )
             .string_enum(
                 "importance",
                 "Importance level",
@@ -11673,7 +11800,25 @@ async fn search_recall_project_sources(
     Ok(dedupe_recall_project_results(results, limit))
 }
 
-fn format_recall_doc_matches(docs: &[Value]) -> String {
+/// The text of a recalled row, whole: on the row (`content_preview`,
+/// `content`, `details`, `summary`) or, for a node row, in its `metadata`.
+fn recall_row_text<'a>(row: &'a Value, fields: &[&str]) -> Option<&'a str> {
+    let text = |value: Option<&'a Value>| {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    };
+    fields
+        .iter()
+        .find_map(|field| text(row.get(*field)))
+        .or_else(|| {
+            let metadata = row.get("metadata")?;
+            fields.iter().find_map(|field| text(metadata.get(*field)))
+        })
+}
+
+fn format_recall_doc_matches(docs: &[Value], budget: &mut AnswerBudget) -> String {
     let mut text = format!("Found {} related docs:\n\n", docs.len());
 
     for (index, doc) in docs.iter().enumerate() {
@@ -11692,14 +11837,17 @@ fn format_recall_doc_matches(docs: &[Value]) -> String {
             None => text.push_str(&format!("{}. **{}**\n", index + 1, title)),
         }
 
-        if let Some(preview) = doc
-            .get("content_preview")
-            .or_else(|| doc.get("content"))
-            .or_else(|| doc.get("summary"))
-            .and_then(|value| value.as_str())
-        {
-            let preview: String = preview.chars().take(200).collect();
-            text.push_str(&format!("   {}\n", preview.replace('\n', " ")));
+        if let Some(body) = recall_row_text(doc, &["content_preview", "content", "summary"]) {
+            // The API sends the start of a long doc: its length, when the
+            // row says it, makes that an excerpt.
+            let doc_chars = doc
+                .get("content_chars")
+                .and_then(Value::as_u64)
+                .map(|chars| chars as usize);
+            let shown = budget.show_with_call(body, ReadWith::for_item(doc).call(), doc_chars);
+            if let Some(line) = shown.line() {
+                text.push_str(&format!("   {line}\n"));
+            }
         }
 
         text.push('\n');
@@ -11708,7 +11856,7 @@ fn format_recall_doc_matches(docs: &[Value]) -> String {
     text
 }
 
-fn format_recall_decision_matches(decisions: &[Value]) -> String {
+fn format_recall_decision_matches(decisions: &[Value], budget: &mut AnswerBudget) -> String {
     let mut text = format!("Found {} related decisions:\n\n", decisions.len());
 
     for (index, decision) in decisions.iter().enumerate() {
@@ -11727,14 +11875,26 @@ fn format_recall_decision_matches(decisions: &[Value]) -> String {
             None => text.push_str(&format!("{}. **{}**\n", index + 1, title)),
         }
 
-        if let Some(preview) = decision
-            .get("details")
-            .or_else(|| decision.get("content"))
-            .or_else(|| decision.get("description"))
-            .and_then(|value| value.as_str())
-        {
-            let preview: String = preview.chars().take(200).collect();
-            text.push_str(&format!("   {}\n", preview.replace('\n', " ")));
+        let reader = ReadWith::for_item(decision);
+        let body = recall_row_text(decision, &["details", "content", "description"]).unwrap_or("");
+        if let Some(line) = budget.show(body, reader).line() {
+            text.push_str(&format!("   {line}\n"));
+        }
+        match decision_why::recorded_rationale(decision) {
+            Some(rationale) => {
+                if let Some(line) = budget.show(rationale, reader).line() {
+                    text.push_str(&format!("   rationale: {line}\n"));
+                }
+            }
+            // A recalled row does not say whether a rationale was saved
+            // (the API sends its text alone), so it is not called missing
+            // here: the reader is pointed at the call that shows it.
+            None if !body.is_empty() => {
+                if let Some(line) = decision_why::missing_why_line(decision, body, reader.call()) {
+                    text.push_str(&format!("   {line}\n"));
+                }
+            }
+            None => {}
         }
 
         if let Some(created_at) = decision.get("created_at").and_then(|value| value.as_str()) {
@@ -11797,7 +11957,7 @@ fn recall_item_str<'a>(item: &'a Value, keys: &[&str]) -> Option<&'a str> {
         })
 }
 
-fn format_recall_memory_items(items: &[Value], limit: usize) -> String {
+fn format_recall_memory_items(items: &[Value], limit: usize, budget: &mut AnswerBudget) -> String {
     let mut text = String::new();
     for (index, item) in items.iter().take(limit).enumerate() {
         let title = recall_item_str(item, &["title"]).unwrap_or("Untitled");
@@ -11820,13 +11980,12 @@ fn format_recall_memory_items(items: &[Value], limit: usize) -> String {
             text.push_str(&format!("   When: {}\n", when));
         }
 
-        if let Some(preview) = item
-            .get("content_preview")
-            .or_else(|| item.get("content"))
-            .and_then(|value| value.as_str())
-        {
-            let preview: String = preview.chars().take(200).collect();
-            text.push_str(&format!("   {}\n", preview.replace('\n', " ")));
+        // A node row keeps its text in `metadata.details`; it showed
+        // nothing before.
+        if let Some(body) = recall_row_text(item, &["content_preview", "content", "details"]) {
+            if let Some(line) = budget.show(body, ReadWith::for_item(item)).line() {
+                text.push_str(&format!("   {line}\n"));
+            }
         }
 
         text.push('\n');
@@ -11843,6 +12002,10 @@ fn format_recall_augmented_text(
 ) -> String {
     let memory_count = memory_items.len();
     let mut text = format!("Recalled {} items for query: {}", memory_count, query);
+    // One budget for the whole answer, in the order it lists its items: a
+    // decision recalled as its event, its node and a decision match shows
+    // its text once (`excerpt`).
+    let mut budget = AnswerBudget::knowledge_answer();
 
     if memory_count > 0 {
         if memory_items.iter().any(|item| {
@@ -11854,17 +12017,17 @@ fn format_recall_augmented_text(
             );
         }
         text.push_str("\n\n");
-        text.push_str(&format_recall_memory_items(memory_items, 5));
+        text.push_str(&format_recall_memory_items(memory_items, 5, &mut budget));
     }
 
     if !decisions.is_empty() {
         text.push_str("\n\n");
-        text.push_str(&format_recall_decision_matches(decisions));
+        text.push_str(&format_recall_decision_matches(decisions, &mut budget));
     }
 
     if !docs.is_empty() {
         text.push_str("\n\n");
-        text.push_str(&format_recall_doc_matches(docs));
+        text.push_str(&format_recall_doc_matches(docs, &mut budget));
     }
 
     if !project_matches.is_empty() {
@@ -13448,6 +13611,8 @@ fn extract_related_knowledge_title(item: &Value) -> String {
         .unwrap_or_else(|| "Memory item".to_string())
 }
 
+/// The text of a related memory item, whole and on one line. How much of
+/// it the answer shows is the answer's budget to decide (`excerpt`).
 fn extract_related_knowledge_preview(item: &Value) -> String {
     for field in [
         "preview",
@@ -13457,7 +13622,7 @@ fn extract_related_knowledge_preview(item: &Value) -> String {
         "description",
     ] {
         if let Some(raw) = item.get(field).and_then(|v| v.as_str()) {
-            let preview = truncate_related_knowledge_preview(raw, 1000);
+            let preview = raw.trim().replace('\n', " ");
             if !preview.is_empty() {
                 return preview;
             }
@@ -13468,7 +13633,7 @@ fn extract_related_knowledge_preview(item: &Value) -> String {
             .and_then(|metadata| metadata.get(field))
             .and_then(|v| v.as_str())
         {
-            let preview = truncate_related_knowledge_preview(raw, 1000);
+            let preview = raw.trim().replace('\n', " ");
             if !preview.is_empty() {
                 return preview;
             }
@@ -13476,18 +13641,6 @@ fn extract_related_knowledge_preview(item: &Value) -> String {
     }
 
     String::new()
-}
-
-fn truncate_related_knowledge_preview(raw: &str, max_chars: usize) -> String {
-    let normalized = raw.trim().replace('\n', " ");
-    if normalized.chars().count() > max_chars {
-        format!(
-            "{}...",
-            normalized.chars().take(max_chars).collect::<String>()
-        )
-    } else {
-        normalized
-    }
 }
 
 fn related_knowledge_type(item: &Value) -> Option<String> {
@@ -13631,6 +13784,9 @@ fn render_typed_lessons_result(
                 items.len()
             ));
         }
+        // Every listed lesson shows its text (the caller's `limit` sizes the
+        // answer); a long one is cut where a sentence ends (`excerpt`).
+        let mut lesson_budget = AnswerBudget::per_item();
         for (index, lesson) in items.iter().enumerate() {
             let title = extract_lesson_title(lesson);
             let severity = extract_lesson_severity(lesson);
@@ -13652,13 +13808,8 @@ fn render_typed_lessons_result(
                         .and_then(Value::as_str)
                         .map(str::to_string)
                 })
-                .map(|value| {
-                    let mut short = value.chars().take(1000).collect::<String>();
-                    if value.chars().count() > 1000 {
-                        short.push_str("...");
-                    }
-                    short.replace('\n', " ")
-                })
+                // A lesson is read whole as the memory event it is.
+                .and_then(|value| lesson_budget.show(&value, ReadWith::Event(id)).line())
                 .unwrap_or_default();
             text.push_str(&format!(
                 "{}. [{}] {} {}\n   {}\n",
@@ -13910,6 +14061,10 @@ impl ToolHandler for SessionGetLessonsTool {
         } else {
             let mut out = String::new();
 
+            // Every listed lesson shows its text; a long one is cut where
+            // a sentence ends (`excerpt`).
+            let mut lesson_budget = AnswerBudget::per_item();
+            let mut related_budget = AnswerBudget::knowledge_answer();
             // Render lessons
             if !lessons.is_empty() {
                 out.push_str(&format!("Found {} lessons.\n\n", lessons.len()));
@@ -13922,16 +14077,14 @@ impl ToolHandler for SessionGetLessonsTool {
                             .and_then(|v| v.as_str())
                             .map(|content| content.to_string())
                     });
+                    let lesson_id = lesson.get("id").and_then(Value::as_str).unwrap_or("");
                     let preview = prevention
-                        .map(|value| {
-                            let mut s = value.chars().take(1000).collect::<String>();
-                            if value.chars().count() > 1000 {
-                                s.push_str("...");
-                            }
-                            s
+                        .and_then(|value| {
+                            lesson_budget
+                                .show(&value, ReadWith::Event(lesson_id))
+                                .line()
                         })
-                        .unwrap_or_default()
-                        .replace('\n', " ");
+                        .unwrap_or_default();
                     out.push_str(&format!(
                         "{}. [{}] {}\n   {}\n\n",
                         i + 1,
@@ -13953,7 +14106,13 @@ impl ToolHandler for SessionGetLessonsTool {
                     let node_type =
                         related_knowledge_type(item).unwrap_or_else(|| "memory".to_string());
                     let title = extract_related_knowledge_title(item);
-                    let preview = extract_related_knowledge_preview(item);
+                    let preview = related_budget
+                        .show(
+                            &extract_related_knowledge_preview(item),
+                            ReadWith::for_item(item),
+                        )
+                        .line()
+                        .unwrap_or_default();
                     out.push_str(&format!(
                         "{}. [{}] {}\n   {}\n\n",
                         i + 1,
@@ -14726,6 +14885,7 @@ pub(crate) fn render_decision_trace(query: &str, result: &Value) -> String {
     if decisions.is_empty() {
         text.push_str("No matching decisions.\n");
     }
+    let mut budget = AnswerBudget::knowledge_answer();
     for (index, decision) in decisions.iter().take(5).enumerate() {
         let title = decision
             .get("title")
@@ -14763,15 +14923,26 @@ pub(crate) fn render_decision_trace(query: &str, result: &Value) -> String {
             "{}. {title} — status={status} ({date}) id={id}\n",
             index + 1
         ));
-        if let Some(rationale) = decision
-            .get("structured")
-            .and_then(|value| value.get("rationale"))
-            .and_then(Value::as_str)
-            .or_else(|| text_of("details"))
-            .filter(|value| !value.trim().is_empty())
-        {
-            let preview: String = rationale.chars().take(160).collect();
-            text.push_str(&format!("   rationale: {}\n", preview.replace('\n', " ")));
+        // The decision's text is not its rationale: a decision saved with
+        // none showed its first 160 characters under "rationale:".
+        let reader = ReadWith::Node(id);
+        let body = text_of("details")
+            .or_else(|| text_of("content"))
+            .unwrap_or("");
+        match decision_why::recorded_rationale(decision) {
+            Some(rationale) => {
+                if let Some(line) = budget.show(rationale, reader).line() {
+                    text.push_str(&format!("   rationale: {line}\n"));
+                }
+            }
+            None => {
+                if let Some(line) = budget.show(body, reader).line() {
+                    text.push_str(&format!("   {line}\n"));
+                }
+                if let Some(line) = decision_why::missing_why_line(decision, body, reader.call()) {
+                    text.push_str(&format!("   {line}\n"));
+                }
+            }
         }
     }
     if let Some(reason) = result.get("fallback_reason").and_then(Value::as_str) {
@@ -17589,13 +17760,14 @@ async fn execute_session_ground(
     text.push_str(&crate::domains::grounding::format_grounding_block(
         hits, false,
     ));
+    let mut budget = AnswerBudget::knowledge_answer();
     if grounding_recall.selection_mode == "shadow" && !decisions.is_empty() {
         text.push('\n');
-        text.push_str(&format_recall_decision_matches(&decisions));
+        text.push_str(&format_recall_decision_matches(&decisions, &mut budget));
     }
     if grounding_recall.selection_mode == "shadow" && !docs.is_empty() {
         text.push('\n');
-        text.push_str(&format_recall_doc_matches(&docs));
+        text.push_str(&format_recall_doc_matches(&docs, &mut budget));
     }
     let recent_media_count = recent_media
         .as_array()
@@ -17986,6 +18158,10 @@ impl ToolHandler for SessionTool {
                     provenance: input.provenance,
                     code_refs: input.code_refs,
                     is_personal: input.is_personal,
+                    // None here: a capture that gave either took the typed
+                    // route above.
+                    rationale: None,
+                    alternatives: None,
                 };
                 let tool = SessionCaptureTool::new(self.client.clone(), self.session.clone());
                 tool.execute(serde_json::to_value(&capture_input).unwrap())
@@ -18088,6 +18264,8 @@ impl ToolHandler for SessionTool {
                     provenance: Some(provenance),
                     code_refs: input.code_refs,
                     is_personal: input.is_personal,
+                    rationale: None,
+                    alternatives: None,
                 };
                 let tool = SessionCaptureTool::new(self.client.clone(), self.session.clone());
                 let mut result = tool

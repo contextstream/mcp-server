@@ -1481,6 +1481,316 @@ mod memory_result_normalization_tests {
     }
 }
 
+mod knowledge_excerpt_tests {
+    use super::{
+        build_hybrid_search_results, format_hybrid_search_results, render_decisions_envelope,
+        slim_listed_doc,
+    };
+    use crate::domains::excerpt::ANSWER_CHARS;
+    use serde_json::{json, Value};
+
+    const EVENT: &str = "11111111-1111-4111-8111-111111111111";
+    const NODE: &str = "22222222-2222-4222-8222-222222222222";
+    const DOC: &str = "33333333-3333-4333-8333-333333333333";
+    /// Ten different record ids.
+    const IDS: [&str; 10] = [
+        "10101010-1010-4010-8010-101010101010",
+        "20202020-2020-4020-8020-202020202020",
+        "30303030-3030-4030-8030-303030303030",
+        "40404040-4040-4040-8040-404040404040",
+        "50505050-5050-4050-8050-505050505050",
+        "60606060-6060-4060-8060-606060606060",
+        "70707070-7070-4070-8070-707070707070",
+        "80808080-8080-4080-8080-808080808080",
+        "90909090-9090-4090-8090-909090909090",
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    ];
+
+    /// `count` sentences of 40 characters, 41 * count - 1 in all.
+    fn sentences(count: usize) -> String {
+        (1..=count)
+            .map(|n| format!("Sentence {n:03} says a little more in here."))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// A decision as memory search returns it: an event row whose text is in
+    /// `metadata.content_preview`, and the node row made from it, whose text
+    /// is in `metadata.details` and whose summary is its title.
+    fn event_and_node(text: &str) -> Vec<Value> {
+        vec![
+            json!({"id": EVENT, "result_type": "event", "score": 0.9, "highlights": [],
+                   "metadata": {"event_id": EVENT, "event_type": "decision",
+                                "title": "Linear history per branch",
+                                "content_preview": text, "tags": ["decision"]}}),
+            json!({"id": NODE, "result_type": "node", "score": 0.8, "highlights": [],
+                   "metadata": {"node_id": NODE, "node_type": "decision",
+                                "summary": "Linear history per branch",
+                                "details": text, "tags": ["decision"]}}),
+        ]
+    }
+
+    #[test]
+    fn search_shows_a_short_decision_whole_in_one_row() {
+        // The report: the event row showed no text, the node row its title
+        // again, and neither the decision. 404 characters.
+        let text = sentences(10);
+        let results = build_hybrid_search_results(&event_and_node(&text), &[], 10);
+        assert_eq!(results.len(), 1, "{results:?}");
+        let row = &results[0];
+        // The row reads as the node, and names the event it came from.
+        assert_eq!(row["id"], NODE);
+        assert_eq!(row["same_record_ids"], json!([EVENT]));
+        assert_eq!(row["preview"], text);
+        assert_eq!(row["content_chars"], 409);
+        assert_eq!(row["truncated"], false);
+        assert!(row.get("read_more").is_none(), "{row}");
+        assert_eq!(
+            row["read_with"],
+            format!("memory(action=\"get_node\", node_id=\"{NODE}\")")
+        );
+        let answer = format_hybrid_search_results("linear history", &results);
+        assert!(
+            answer.contains(&format!(
+                "1. [decision] **Linear history per branch** (id: {NODE})\n   {text}\n"
+            )),
+            "{answer}"
+        );
+        assert!(!answer.contains("excerpt"), "{answer}");
+    }
+
+    #[test]
+    fn rows_of_different_records_are_not_merged() {
+        let mut rows = event_and_node(&sentences(10));
+        rows[1]["metadata"]["details"] = json!(sentences(9));
+        let results = build_hybrid_search_results(&rows, &[], 10);
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert!(results
+            .iter()
+            .all(|row| row.get("same_record_ids").is_none()));
+        // Rows without text are never merged, whatever their titles.
+        let bare: Vec<_> = (0..3)
+            .map(|n| json!({"id": format!("m{n}"), "title": "same title", "score": 0.5}))
+            .collect();
+        assert_eq!(build_hybrid_search_results(&bare, &[], 10).len(), 3);
+    }
+
+    #[test]
+    fn search_cuts_a_long_record_at_a_sentence_and_names_the_call_that_reads_the_rest() {
+        let text = sentences(60);
+        let results = build_hybrid_search_results(&event_and_node(&text)[..1], &[], 10);
+        let row = &results[0];
+        let preview = row["preview"].as_str().unwrap();
+        assert!(
+            preview.ends_with("Sentence 029 says a little more in here."),
+            "{preview}"
+        );
+        assert_eq!(preview.chars().count(), 1_188);
+        assert_eq!(row["content_chars"], 2_459);
+        assert_eq!(row["truncated"], true);
+        let read_more = format!(
+            "[excerpt: 1,188 of 2,459 characters; read the rest with memory(action=\"get_event\", event_id=\"{EVENT}\")]"
+        );
+        assert_eq!(row["read_more"], read_more);
+        let answer = format_hybrid_search_results("linear history", &results);
+        assert!(
+            answer.contains(&format!("more in here. {read_more}\n")),
+            "{answer}"
+        );
+    }
+
+    #[test]
+    fn a_doc_row_shows_the_start_of_its_body_and_the_matches_carry_no_bodies() {
+        // 1,300 sentences: 41 * 1,300 - 1 characters, and one more for each
+        // of the 301 numbered 1000 and up.
+        let body = sentences(1_300);
+        assert_eq!(body.chars().count(), 53_600);
+        let docs = vec![json!({"id": DOC, "title": "Runbook", "doc_type": "runbook",
+                               "content": body, "match_score": 1800})];
+        let results = build_hybrid_search_results(&[], &docs, 10);
+        let row = &results[0];
+        assert_eq!(row["content_chars"], 53_600);
+        assert_eq!(row["truncated"], true);
+        assert_eq!(
+            row["read_more"],
+            format!(
+                "[excerpt: 1,188 of 53,600 characters; read the rest with memory(action=\"get_doc\", doc_id=\"{DOC}\")]"
+            )
+        );
+        // What the structured answer carries for the doc beside its row:
+        // two docs made one answer 355 KB.
+        let mut listed = docs[0].clone();
+        slim_listed_doc(&mut listed);
+        assert!(listed.get("content").is_none());
+        assert_eq!(listed["content_chars"], 53_600);
+        assert!(serde_json::to_string(&listed).unwrap().len() < 500);
+        // A doc the API listed without its body keeps the length it gave.
+        let slim = vec![json!({"id": DOC, "title": "Runbook", "doc_type": "runbook",
+            "content": "", "preview": "Start of the runbook.", "content_chars": 54_304})];
+        let row = &build_hybrid_search_results(&[], &slim, 10)[0];
+        assert_eq!(row["preview"], "Start of the runbook.");
+        assert_eq!(row["content_chars"], 54_304);
+        assert_eq!(row["truncated"], true);
+    }
+
+    #[test]
+    fn search_shows_fewer_records_in_full_instead_of_every_record_cut() {
+        let rows: Vec<_> = (0..10)
+            .map(|n| {
+                json!({"id": IDS[n],
+                       "result_type": "node", "score": 0.9 - (n as f64) * 0.01,
+                       "metadata": {"node_id": IDS[n],
+                                    "node_type": "decision", "summary": format!("Decision {n}"),
+                                    "details": format!("Decision {n}. {}", sentences(24))}})
+            })
+            .collect();
+        let results = build_hybrid_search_results(&rows, &[], 10);
+        assert_eq!(results.len(), 10);
+        let whole = results
+            .iter()
+            .filter(|row| row["truncated"] == false)
+            .count();
+        assert_eq!(whole, 6);
+        let shown: usize = results
+            .iter()
+            .filter_map(|row| row["preview"].as_str())
+            .map(|preview| preview.chars().count())
+            .sum();
+        assert!(shown <= ANSWER_CHARS, "{shown}");
+        assert!(results[9]["preview"].is_null());
+        assert_eq!(
+            results[9]["read_more"],
+            format!(
+                "[text not shown, to keep this answer short: 995 characters; read it with memory(action=\"get_node\", node_id=\"{}\")]",
+                IDS[9]
+            )
+        );
+        for row in &results {
+            let preview = row["preview"].as_str().unwrap_or("");
+            assert!(preview.is_empty() || preview.ends_with('.'), "{preview}");
+        }
+    }
+
+    fn decision(id: &str, text: &str) -> Value {
+        json!({"id": id, "summary": "Linear history per branch", "status": "active",
+               "freshness": "fresh", "source": "node", "details": text,
+               "structured": {"scope": "project"}, "created_at": "2026-12-01T00:00:00Z"})
+    }
+
+    #[test]
+    fn decisions_show_a_short_decision_whole_and_say_when_no_why_was_saved() {
+        let text = sentences(10);
+        let page = json!({"items": [decision(NODE, &text)], "total": 1});
+        let answer = render_decisions_envelope(&page, None, None, None);
+        assert!(answer.contains(&format!("\n   {text}\n")), "{answer}");
+        assert!(
+            answer.contains(
+                "\n   why: not recorded (this decision was saved without a rationale; the text shown is all it holds)\n"
+            ),
+            "{answer}"
+        );
+        assert!(!answer.contains("excerpt"), "{answer}");
+    }
+
+    #[test]
+    fn decisions_show_the_whole_rationale_and_no_marker_when_a_why_exists() {
+        // A 327-character rationale: cut at 160 before.
+        let rationale = sentences(8);
+        let mut with_rationale = decision(NODE, "Postgres for the store.");
+        with_rationale["structured"] = json!({"rationale": rationale});
+        let in_text = decision(EVENT, "Postgres, because the team already runs it.");
+        let page = json!({"items": [with_rationale, in_text], "total": 2});
+        let answer = render_decisions_envelope(&page, None, None, None);
+        assert!(
+            answer.contains(&format!("\n   rationale: {rationale}\n")),
+            "{answer}"
+        );
+        assert!(!answer.contains("why: not recorded"), "{answer}");
+    }
+
+    #[test]
+    fn decisions_cut_a_long_one_at_a_sentence_and_read_an_event_sourced_one_as_an_event() {
+        let mut from_event = decision(EVENT, &sentences(60));
+        from_event["source"] = json!("event");
+        let page = json!({"items": [decision(NODE, &sentences(60).replace("Sentence", "Clause")), from_event], "total": 2});
+        let answer = render_decisions_envelope(&page, None, None, None);
+        assert!(
+            answer.contains(&format!(
+                "Clause 030 says a little more in here. [excerpt: 1,169 of 2,339 characters; read the rest with memory(action=\"get_node\", node_id=\"{NODE}\")]\n"
+            )),
+            "{answer}"
+        );
+        assert!(
+            answer.contains(&format!(
+                "[excerpt: 1,188 of 2,459 characters; read the rest with memory(action=\"get_event\", event_id=\"{EVENT}\")]\n"
+            )),
+            "{answer}"
+        );
+    }
+
+    #[test]
+    fn a_decision_read_by_id_shows_its_rationale_and_its_alternatives() {
+        // get_node showed the 657-character text and not the 458-character
+        // rationale kept beside it.
+        let node = json!({"id": NODE, "node_type": "decision",
+            "summary": "Linear history per branch", "details": "Checked on every merge path.",
+            "context": {"decision": {"rationale": "Every way of merging\nmust respect it.",
+                "alternatives": [{"option": "a CI check", "rejected_reason": "skippable"},
+                                 "a server-side hook"]}}});
+        let answer = super::format_node_detail(&node);
+        assert!(
+            answer.ends_with(
+                "Checked on every merge path.\n\nRationale:\nEvery way of merging\nmust respect it.\n\nAlternatives considered:\n- a CI check (rejected: skippable)\n- a server-side hook"
+            ),
+            "{answer}"
+        );
+        // One saved without a why says so; a fact is not a decision.
+        let bare = json!({"id": NODE, "node_type": "decision",
+            "summary": "Linear history per branch", "details": "Checked on every merge path."});
+        assert!(
+            super::format_node_detail(&bare).ends_with(
+                "Checked on every merge path.\n\nwhy: not recorded (this decision was saved without a rationale; the text shown is all it holds)"
+            )
+        );
+        let fact = json!({"id": NODE, "node_type": "fact", "summary": "A fact",
+                          "details": "The API listens on 8080."});
+        assert!(super::format_node_detail(&fact).ends_with("The API listens on 8080."));
+    }
+
+    #[test]
+    fn a_page_of_decisions_shows_whole_ones_first_and_lists_the_rest() {
+        let items: Vec<_> = (0..20)
+            .map(|n| {
+                decision(
+                    IDS[n % 10],
+                    &format!("Decision {n:02}, because of it. {}", sentences(23)),
+                )
+            })
+            .collect();
+        let page = json!({"items": items, "total": 20});
+        let answer = render_decisions_envelope(&page, None, None, None);
+        // Every decision keeps its header line: title, status and id.
+        assert_eq!(answer.matches(" — status=active").count(), 20);
+        // Six are whole (970 characters each), the seventh gets the 180
+        // characters left, up to the end of a sentence, and thirteen are
+        // listed with the call that reads them.
+        assert_eq!(answer.matches("Sentence 023").count(), 6, "{answer}");
+        assert_eq!(
+            answer.matches("[excerpt: 150 of 970 characters;").count(),
+            1
+        );
+        assert_eq!(
+            answer
+                .matches("[text not shown, to keep this answer short:")
+                .count(),
+            13,
+            "{answer}"
+        );
+        let shown = answer.matches("says a little more in here.").count() * 40;
+        assert!(shown <= ANSWER_CHARS);
+    }
+}
+
 mod scope_resolution_tests {
     use super::build_memory_search_input;
     use uuid::Uuid;

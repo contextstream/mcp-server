@@ -9,10 +9,12 @@ pub mod capsule;
 pub mod charts;
 pub mod coach;
 pub mod coordination;
+pub mod decision_why;
 pub mod destructive;
 pub mod display_title;
 pub mod doc_ops;
 pub mod entity;
+pub mod excerpt;
 pub mod feed;
 pub mod flash;
 pub mod graph;
@@ -52,6 +54,8 @@ pub mod workspace_drift;
 
 #[cfg(test)]
 mod coached_rules_tests;
+#[cfg(test)]
+mod decision_why_capture_tests;
 #[cfg(test)]
 mod hosted_tools_contract_tests;
 #[cfg(test)]

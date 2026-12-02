@@ -4046,9 +4046,11 @@ mod tests {
             "8a4b30126d8332181735686dbcc1dd5e8d9b09395577b75a5f616f27e5315c12",
         ),
         (
-            // Advanced for `is_personal`, as for `session`.
+            // Advanced for `is_personal`, as for `session`, then for
+            // `rationale` and `alternatives`, which only add
+            // (the_why_of_a_decision_only_adds_to_the_capture_schema).
             "session_capture",
-            "9a0a89688b0e4360483fc450c6c50df793d99344084e0f46bc76f662bbe74a88",
+            "e54d53eef1d292fddadb512479e31e06eee6c17f936a57794e24d61a2982ed78",
         ),
         (
             // Advanced for `is_personal`, as for `session`.
@@ -4467,6 +4469,46 @@ mod tests {
         tools
     }
 
+    /// The tool list as it was before `session_capture` took the why of a
+    /// decision: without its optional `rationale` and `alternatives`.
+    fn before_decision_why(mut tools: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+        for tool in &mut tools {
+            if tool["name"] != "session_capture" {
+                continue;
+            }
+            let properties = tool["inputSchema"]["properties"]
+                .as_object_mut()
+                .expect("schema properties");
+            let rationale = properties.remove("rationale").expect("rationale");
+            assert_eq!(rationale["type"], "string");
+            let alternatives = properties.remove("alternatives").expect("alternatives");
+            assert_eq!(alternatives["type"], "array");
+        }
+        tools
+    }
+
+    #[test]
+    fn the_why_of_a_decision_only_adds_to_the_capture_schema() {
+        // `session_capture` is the tool the rules name for recording a
+        // decision, and it had no field for the reason. `rationale` and
+        // `alternatives` are optional; without them its schema is exactly
+        // the contract it had before, and neither is required.
+        let tools = before_decision_why(tools_with_questions(&test_registry(Config::default())));
+        let schema = &tool_by_name(&tools, "session_capture")["inputSchema"];
+        assert_eq!(
+            schema_contract_hash(schema),
+            "9a0a89688b0e4360483fc450c6c50df793d99344084e0f46bc76f662bbe74a88"
+        );
+        let listed = tools_with_questions(&test_registry(Config::default()));
+        let required = tool_by_name(&listed, "session_capture")["inputSchema"]["required"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for field in ["rationale", "alternatives"] {
+            assert!(!required.contains(&serde_json::json!(field)), "{field}");
+        }
+    }
+
     #[test]
     fn a_team_assignee_only_adds_to_the_loop_ticket_schemas() {
         // The API takes entity_type team for a ticket's assignees, so a
@@ -4589,7 +4631,7 @@ mod tests {
         // an agent's is_personal although the API takes it. Advertising it
         // added one optional boolean; without it each schema is exactly the
         // contract it had before.
-        let tools = before_team_assignees(tools_before_remote_checks());
+        let tools = before_decision_why(before_team_assignees(tools_before_remote_checks()));
         for (name, before) in [
             (
                 "session",

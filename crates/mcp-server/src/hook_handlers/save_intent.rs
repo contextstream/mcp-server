@@ -30,7 +30,7 @@ pub const SAVE_INTENT_GUIDANCE: &str = r#"[CONTEXTSTREAM DOCUMENT STORAGE]
 Save durable knowledge to ContextStream, not to local files (no Claude auto-memory files, MEMORY.md, HANDOFF.md, or notes/*.md):
 - Preference, "remember", "always/never" -> mcp__contextstream__session(action="remember", content="<the rule and why>")
 - Lesson from a mistake or correction -> mcp__contextstream__session(action="capture_lesson", title="...", trigger="...", impact="...", prevention="...")
-- Decision -> mcp__contextstream__session(action="capture", event_type="decision", title="...", content="...")
+- Decision -> mcp__contextstream__session(action="capture", event_type="decision", title="...", content="...", rationale="<why, as stated; leave out if no reason was given>")
 - Doc, runbook, spec, ADR -> mcp__contextstream__memory(action="create_doc", doc_type="runbook|spec|adr|general", title="...", content="...")
 - Plan -> mcp__contextstream__session(action="capture_plan", title="...", steps=[...])
 - Todo -> mcp__contextstream__memory(action="create_todo", title="...", content="...")

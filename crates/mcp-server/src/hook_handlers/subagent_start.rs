@@ -12,7 +12,8 @@ use anyhow::Result;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-use super::common::truncate_with_ellipsis;
+use mcp_tools::domains::excerpt::{AnswerBudget, ReadWith};
+
 use super::{write_stdout_json, HookOutput};
 
 /// Search protocol: tool guidance for every subagent.
@@ -362,6 +363,7 @@ async fn fetch_plan_context(config: &ApiConfig) -> Option<String> {
     {
         if !decisions.is_empty() {
             let mut text = String::from("## Recent Decisions\n");
+            let mut budget = AnswerBudget::new(PLAN_DECISIONS_CHARS);
             for decision in decisions.iter().take(3) {
                 let title = decision
                     .get("title")
@@ -377,9 +379,8 @@ async fn fetch_plan_context(config: &ApiConfig) -> Option<String> {
                 if content.is_empty() {
                     text.push_str(&format!("- **{}**{}\n", title, conflict));
                 } else {
-                    // Truncate long decision content for context efficiency
-                    let truncated = decision_content_preview(content);
-                    text.push_str(&format!("- **{}**: {}{}\n", title, truncated, conflict));
+                    let shown = decision_content_preview(&mut budget, content, decision);
+                    text.push_str(&format!("- **{}**: {}{}\n", title, shown, conflict));
                 }
             }
             sections.push(text);
@@ -393,9 +394,18 @@ async fn fetch_plan_context(config: &ApiConfig) -> Option<String> {
     Some(sections.join("\n"))
 }
 
-/// Decision content shortened to 200 bytes for the plan-agent context.
-fn decision_content_preview(content: &str) -> String {
-    truncate_with_ellipsis(content, 200)
+/// What the plan-agent context shows of its decisions' text, over all of
+/// them: what three 200-byte previews took before.
+const PLAN_DECISIONS_CHARS: usize = 600;
+
+/// A decision's content for the plan-agent context, under the knowledge
+/// excerpt rule: whole when it fits the room left, else cut where a sentence
+/// ends and marked with the call that reads the rest.
+fn decision_content_preview(budget: &mut AnswerBudget, content: &str, decision: &Value) -> String {
+    budget
+        .show(content, ReadWith::for_item(decision))
+        .line()
+        .unwrap_or_default()
 }
 
 // ============================================================================
@@ -518,28 +528,43 @@ mod tests {
     #[test]
     fn decision_preview_does_not_split_a_multi_byte_character() {
         for ch in MULTI_BYTE_CHARS {
-            // Put the cut after 1..len-1 bytes of the character.
-            for inside in 1..ch.len() {
-                let head = "a".repeat(200 - inside);
-                let content = format!("{head}{ch}tail");
-                assert_eq!(
-                    decision_content_preview(&content),
-                    format!("{head}..."),
-                    "{ch:?} cut {inside} byte(s) in"
-                );
-            }
+            let content = ch.repeat(900);
+            let mut budget = AnswerBudget::new(PLAN_DECISIONS_CHARS);
+            let shown = decision_content_preview(&mut budget, &content, &Value::Null);
+            assert_eq!(
+                shown,
+                format!(
+                    "{}… [excerpt: {PLAN_DECISIONS_CHARS} of 900 characters]",
+                    ch.repeat(PLAN_DECISIONS_CHARS)
+                ),
+                "{ch:?}"
+            );
         }
     }
 
     #[test]
-    fn decision_preview_output_for_ascii_is_unchanged() {
-        let exact = "a".repeat(200);
-        assert_eq!(decision_content_preview(&exact), exact);
+    fn a_short_decision_is_whole_and_a_long_one_ends_at_a_sentence_with_its_reader() {
+        let id = "01234567-89ab-4cde-8fab-0123456789ab";
+        let decision = serde_json::json!({ "id": id });
+        let mut budget = AnswerBudget::new(PLAN_DECISIONS_CHARS);
+        // 404 characters: cut at 200 bytes, mid-word, before.
+        let short = "The rule is checked on every merge path. ".repeat(10);
         assert_eq!(
-            decision_content_preview(&"a".repeat(201)),
-            format!("{}...", "a".repeat(200))
+            decision_content_preview(&mut budget, &short, &decision),
+            short.trim_end()
         );
-        assert_eq!(decision_content_preview("short"), "short");
+        let long = "A second decision that is longer than the room left. ".repeat(10);
+        let shown = decision_content_preview(&mut budget, &long, &decision);
+        assert!(
+            shown.starts_with("A second decision that is longer than the room left. A second"),
+            "{shown}"
+        );
+        assert!(
+            shown.ends_with(&format!(
+                "room left. [excerpt: 158 of 529 characters; read the rest with memory(action=\"get_node\", node_id=\"{id}\")]"
+            )),
+            "{shown}"
+        );
     }
 
     #[test]

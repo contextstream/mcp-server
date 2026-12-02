@@ -401,7 +401,7 @@ pub fn decision_conflict_note(value: &Value) -> Option<String> {
             }
             Some(format!(
                 "\"{}\" ({})",
-                summary.chars().take(100).collect::<String>(),
+                super::excerpt::bounded_title(summary, 100),
                 qualifiers.join(", ")
             ))
         })
@@ -1014,13 +1014,14 @@ fn format_hit_label(hit: &GroundingHit) -> String {
     if hit.conflict_note.is_some() {
         append_label_part(&mut prefix, "conflict-check");
     }
+    // A long title ends on a whole word with an ellipsis, not mid-word.
     if prefix.is_empty() {
-        hit.title.chars().take(120).collect()
+        super::excerpt::bounded_title(&hit.title, 120)
     } else {
         format!(
             "[{}] {}",
             prefix,
-            hit.title.chars().take(100).collect::<String>()
+            super::excerpt::bounded_title(&hit.title, 100)
         )
     }
 }

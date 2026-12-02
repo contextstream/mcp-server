@@ -3339,6 +3339,218 @@ mod recall_augmentation_tests {
     }
 }
 
+mod knowledge_excerpt_tests {
+    use super::{format_recall_augmented_text, render_decision_trace};
+    use crate::domains::excerpt::ANSWER_CHARS;
+    use serde_json::json;
+
+    const EVENT: &str = "11111111-1111-4111-8111-111111111111";
+    const NODE: &str = "22222222-2222-4222-8222-222222222222";
+    const DOC: &str = "33333333-3333-4333-8333-333333333333";
+    /// Ten different record ids.
+    const IDS: [&str; 10] = [
+        "10101010-1010-4010-8010-101010101010",
+        "20202020-2020-4020-8020-202020202020",
+        "30303030-3030-4030-8030-303030303030",
+        "40404040-4040-4040-8040-404040404040",
+        "50505050-5050-4050-8050-505050505050",
+        "60606060-6060-4060-8060-606060606060",
+        "70707070-7070-4070-8070-707070707070",
+        "80808080-8080-4080-8080-808080808080",
+        "90909090-9090-4090-8090-909090909090",
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    ];
+
+    /// `count` sentences of 40 characters, 41 * count - 1 in all.
+    fn sentences(count: usize) -> String {
+        (1..=count)
+            .map(|n| format!("Sentence {n:03} says a little more in here."))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// One decision as recall returns it: its event, its node, and the
+    /// decision match, all with the same text.
+    fn recalled(text: &str) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+        let memory = vec![
+            json!({"id": EVENT, "event_id": EVENT, "kind": "event", "event_type": "decision",
+                   "title": "Linear history per branch", "content_preview": text}),
+            json!({"id": NODE, "node_id": NODE, "kind": "node", "node_type": "decision",
+                   "title": "Linear history per branch",
+                   "metadata": {"node_id": NODE, "summary": "Linear history per branch",
+                                "details": text}}),
+        ];
+        let decisions = vec![json!({"id": NODE, "node_id": NODE,
+            "summary": "Linear history per branch", "details": text})];
+        (memory, decisions)
+    }
+
+    #[test]
+    fn recall_shows_a_short_decision_whole_once_and_says_where_its_why_is() {
+        // The report: a 404-character decision showed its first 200, cut
+        // mid-word, three times over; the facts that answered two of three
+        // questions came after the cut.
+        let text = sentences(10);
+        assert_eq!(text.chars().count(), 409);
+        let (memory, decisions) = recalled(&text);
+        let answer = format_recall_augmented_text("linear history", &memory, &decisions, &[], &[]);
+        assert_eq!(answer.matches(text.as_str()).count(), 1, "{answer}");
+        assert!(
+            answer.contains("Sentence 010 says a little more in here.\n"),
+            "{answer}"
+        );
+        // The node row and the decision match carry the same text: said, not repeated.
+        assert_eq!(
+            answer.matches("[same text as an item above]").count(),
+            2,
+            "{answer}"
+        );
+        // A recalled row cannot say whether a rationale was saved (measured:
+        // three decisions that have one were called "not recorded"), so the
+        // answer names the call that shows it.
+        assert!(
+            answer.contains(&format!(
+                "   why: not part of this answer; memory(action=\"get_node\", node_id=\"{NODE}\") shows the rationale, or says none was saved\n"
+            )),
+            "{answer}"
+        );
+        assert!(!answer.contains("why: not recorded"), "{answer}");
+        assert!(!answer.contains("excerpt:"), "{answer}");
+    }
+
+    #[test]
+    fn recall_shows_the_rationale_a_decision_carries_and_no_marker() {
+        let mut decision = json!({"id": NODE, "node_id": NODE, "summary": "Use Postgres",
+            "details": "Postgres for the store.",
+            "structured": {"rationale": "The team already runs it. ".repeat(12)}});
+        let answer = format_recall_augmented_text(
+            "postgres",
+            &[],
+            std::slice::from_ref(&decision),
+            &[],
+            &[],
+        );
+        assert!(answer.contains("   Postgres for the store.\n"), "{answer}");
+        assert!(
+            answer.contains(&format!(
+                "   rationale: {}\n",
+                "The team already runs it. ".repeat(12).trim_end()
+            )),
+            "{answer}"
+        );
+        assert!(!answer.contains("why:"), "{answer}");
+        // A reason in the text counts too.
+        decision["structured"] = json!({});
+        decision["details"] = json!("Postgres, because the team already runs it.");
+        let answer = format_recall_augmented_text("postgres", &[], &[decision], &[], &[]);
+        assert!(!answer.contains("why:"), "{answer}");
+    }
+
+    #[test]
+    fn recall_cuts_a_long_item_at_a_sentence_and_names_the_call_that_reads_the_rest() {
+        let text = sentences(60);
+        let (memory, _) = recalled(&text);
+        let answer = format_recall_augmented_text("linear history", &memory[..1], &[], &[], &[]);
+        assert!(
+            answer.contains(&format!(
+                "Sentence 029 says a little more in here. [excerpt: 1,188 of 2,459 characters; read the rest with memory(action=\"get_event\", event_id=\"{EVENT}\")]\n"
+            )),
+            "{answer}"
+        );
+        assert!(!answer.contains("Sentence 030"), "{answer}");
+        // A node row, whose text is in its metadata, showed nothing before.
+        let answer = format_recall_augmented_text("linear history", &memory[1..], &[], &[], &[]);
+        assert!(
+            answer.contains(&format!(
+                "[excerpt: 1,188 of 2,459 characters; read the rest with memory(action=\"get_node\", node_id=\"{NODE}\")]"
+            )),
+            "{answer}"
+        );
+    }
+
+    #[test]
+    fn recall_marks_the_start_of_a_doc_the_api_sent_as_an_excerpt() {
+        let docs = vec![json!({"id": DOC, "doc_id": DOC, "title": "Runbook",
+            "content_preview": sentences(10), "content_chars": 54_304})];
+        let answer = format_recall_augmented_text("runbook", &[], &[], &docs, &[]);
+        assert!(
+            answer.contains(&format!(
+                "more in here. [excerpt: 409 of 54,304 characters; read the rest with memory(action=\"get_doc\", doc_id=\"{DOC}\")]"
+            )),
+            "{answer}"
+        );
+    }
+
+    #[test]
+    fn recall_keeps_its_answer_inside_the_budget_with_whole_items_first() {
+        // Five events and eight decisions of about 1,000 characters each.
+        let memory: Vec<_> = (0..5)
+            .map(|n| {
+                json!({"id": format!("00000000-0000-4000-8000-00000000000{n}"), "kind": "event",
+                   "event_type": "note", "title": format!("Note {n}"),
+                   "content_preview": format!("Note {n}. {}", sentences(24))})
+            })
+            .collect();
+        let decisions: Vec<_> = (0..8)
+            .map(|n| {
+                json!({"id": IDS[n], "node_id": IDS[n],
+                   "summary": format!("Decision {n}"),
+                   "details": format!("Decision {n}, because of {n}. {}", sentences(24))})
+            })
+            .collect();
+        let answer = format_recall_augmented_text("q", &memory, &decisions, &[], &[]);
+        let shown: usize = answer.matches("says a little more in here.").count() * 40;
+        assert!(shown <= ANSWER_CHARS, "{shown}");
+        // Six items are whole; the rest name the call that reads them.
+        assert_eq!(answer.matches("Sentence 024").count(), 6, "{answer}");
+        assert_eq!(
+            answer
+                .matches("[text not shown, to keep this answer short:")
+                .count(),
+            7,
+            "{answer}"
+        );
+        assert!(
+            answer.contains(&format!(
+                "read it with memory(action=\"get_node\", node_id=\"{}\")]",
+                IDS[7]
+            )),
+            "{answer}"
+        );
+        // Nothing ends mid-sentence.
+        for line in answer.lines().filter(|line| line.contains("Sentence")) {
+            assert!(
+                line.trim_end().ends_with("in here.") || line.contains("[excerpt:"),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn decision_trace_shows_the_rationale_whole_and_the_text_of_a_decision_without_one() {
+        let rationale = sentences(8);
+        let result = json!({"decisions": [
+            {"id": NODE, "title": "Use Postgres", "status": "active",
+             "details": "Postgres for the store.",
+             "structured": {"rationale": rationale}},
+            {"id": EVENT, "title": "Linear history", "status": "active",
+             "details": sentences(60), "structured": {"scope": "project"}}
+        ]});
+        let text = render_decision_trace("why", &result);
+        // 327 characters: cut at 160 before.
+        assert!(
+            text.contains(&format!("   rationale: {rationale}\n")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "[excerpt: 1,188 of 2,459 characters; read the rest with memory(action=\"get_node\", node_id=\"{EVENT}\")]\n   why: not recorded"
+            )),
+            "{text}"
+        );
+    }
+}
+
 mod lesson_parsing_tests {
     use super::{
         extract_lesson_prevention, extract_lesson_severity, extract_lesson_title,
@@ -6686,7 +6898,15 @@ mod typed_item_formatting_tests {
         }]});
         let text = crate::domains::session::render_decision_trace("bilby134651", &result);
         assert!(text.contains("1. Shape probe bilby134651 — status=current (2026-10-30T13:46:00Z) id=11111111-1111-4111-8111-111111111111"), "{text}");
-        assert!(text.contains("rationale: Probe (bilby134651)."), "{text}");
+        // Its text is shown as its text, not labelled a rationale. The row
+        // carries no decision fields, so the reader is pointed at the call
+        // that shows the rationale.
+        assert!(text.contains("\n   Probe (bilby134651).\n"), "{text}");
+        assert!(!text.contains("rationale: Probe"), "{text}");
+        assert!(
+            text.contains("\n   why: not part of this answer; memory(action=\"get_node\", node_id=\"11111111-1111-4111-8111-111111111111\") shows the rationale, or says none was saved\n"),
+            "{text}"
+        );
         assert_eq!(
             crate::domains::session::first_decision_id(&result)
                 .map(|id| id.to_string())

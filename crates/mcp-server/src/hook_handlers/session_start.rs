@@ -119,10 +119,19 @@ pub async fn handle() -> Result<()> {
     } else {
         HarnessId::ClaudeCode
     };
-    let teaching = build_harness_teaching(Some(harness_id), HarnessTeachingDelivery::HookReminder);
-    output_text.push('\n');
-    output_text.push_str(&teaching.rendered_guidance);
-    output_text.push('\n');
+    // Claude Code loads `~/.claude/CLAUDE.md` in every session. When that
+    // file holds the rules block, the workflow and the knowledge reminders
+    // below are in the session already, and repeating them here put about
+    // 900 tokens into every model call of every session a second time.
+    let rules_loaded =
+        !super::input_is_cursor(&input) && crate::setup::claude_code_rules_are_loaded();
+    if !rules_loaded {
+        let teaching =
+            build_harness_teaching(Some(harness_id), HarnessTeachingDelivery::HookReminder);
+        output_text.push('\n');
+        output_text.push_str(&teaching.rendered_guidance);
+        output_text.push('\n');
+    }
     if let Some(line) = linked_init_line(&cwd, &config) {
         output_text.push('\n');
         output_text.push_str(&line);
@@ -203,30 +212,32 @@ pub async fn handle() -> Result<()> {
         );
     }
 
-    // Past-session awareness — three-line escalation ladder. Every exchange
-    // is saved as a transcript and key turning points are captured as
-    // snapshots (manual + auto pre-compaction). When continuing prior work,
-    // walk the ladder: recall → search_transcripts → list_events for
-    // snapshots. Full guidance lives in CLAUDE.md.
-    output_text.push_str(
-        "\n\n📜 Past sessions are indexed (transcripts + snapshots at turning points). Continuing prior work?\n\
-         1. `mcp__contextstream__session(action=\"recall\", query=\"...\")` — ranked fusion across transcripts/snapshots/docs/decisions.\n\
-         2. If `recall` is thin: `mcp__contextstream__memory(action=\"search_transcripts\", query=\"...\")` for full-text, or `mcp__contextstream__memory(action=\"list_events\", event_type=\"session_snapshot\")` for turning-point bookmarks.\n\
-         This session is saved the same way as it goes: no closing snapshot call is needed."
-    );
+    if !rules_loaded {
+        // Past-session awareness — three-line escalation ladder. Every exchange
+        // is saved as a transcript and key turning points are captured as
+        // snapshots (manual + auto pre-compaction). When continuing prior work,
+        // walk the ladder: recall → search_transcripts → list_events for
+        // snapshots. Full guidance lives in CLAUDE.md.
+        output_text.push_str(
+            "\n\n📜 Past sessions are indexed (transcripts + snapshots at turning points). Continuing prior work?\n\
+             1. `mcp__contextstream__session(action=\"recall\", query=\"...\")` — ranked fusion across transcripts/snapshots/docs/decisions.\n\
+             2. If `recall` is thin: `mcp__contextstream__memory(action=\"search_transcripts\", query=\"...\")` for full-text, or `mcp__contextstream__memory(action=\"list_events\", event_type=\"session_snapshot\")` for turning-point bookmarks.\n\
+             This session is saved the same way as it goes: no closing snapshot call is needed."
+        );
 
-    // Knowledge-first pathway for non-code lookups — the answer to "how do
-    // we do X / why did we choose Y / did we already decide Q" usually
-    // lives in docs, decisions, lessons, or skills, not in the source.
-    output_text.push_str(
-        "\n\n🧠 Not every answer lives in code. When you need decisions, docs, lessons, preferences, plans, tasks, or skills, use the matching ContextStream tool:\n\
-         - decisions → `mcp__contextstream__memory(action=\"decisions\", query=\"...\", workspace_id=\"<current_workspace_id>\", project_id=\"<current_project_id>\")` when ids are available\n\
-         - docs/specs → `mcp__contextstream__memory(action=\"list_docs\")` + `get_doc(doc_id=\"...\")`\n\
-         - lessons → `mcp__contextstream__session(action=\"get_lessons\", query=\"...\")`\n\
-         - tasks/todos/plans → `memory(action=\"list_tasks\"|\"list_todos\")`, `session(action=\"list_plans\")`\n\
-         - skills → `mcp__contextstream__skill(action=\"list\")` + `skill(action=\"run\", name=\"...\")`\n\
-         - unsure → `mcp__contextstream__memory(action=\"search\", query=\"...\")` (hybrid memory + docs)."
-    );
+        // Knowledge-first pathway for non-code lookups — the answer to "how do
+        // we do X / why did we choose Y / did we already decide Q" usually
+        // lives in docs, decisions, lessons, or skills, not in the source.
+        output_text.push_str(
+            "\n\n🧠 Not every answer lives in code. When you need decisions, docs, lessons, preferences, plans, tasks, or skills, use the matching ContextStream tool:\n\
+             - decisions → `mcp__contextstream__memory(action=\"decisions\", query=\"...\", workspace_id=\"<current_workspace_id>\", project_id=\"<current_project_id>\")` when ids are available\n\
+             - docs/specs → `mcp__contextstream__memory(action=\"list_docs\")` + `get_doc(doc_id=\"...\")`\n\
+             - lessons → `mcp__contextstream__session(action=\"get_lessons\", query=\"...\")`\n\
+             - tasks/todos/plans → `memory(action=\"list_tasks\"|\"list_todos\")`, `session(action=\"list_plans\")`\n\
+             - skills → `mcp__contextstream__skill(action=\"list\")` + `skill(action=\"run\", name=\"...\")`\n\
+             - unsure → `mcp__contextstream__memory(action=\"search\", query=\"...\")` (hybrid memory + docs)."
+        );
+    }
 
     // Cursor loads `sessionStart` output via a top-level snake_case
     // `additional_context` field and uses raw (unprefixed) tool names. Strip the
@@ -742,7 +753,7 @@ fn render_initial_context(data: &Value, standing_rules: &str) -> Option<String> 
         return None;
     }
 
-    sections.push("\n---\nOn the first message in a new session call `mcp__contextstream__init(...)` then `mcp__contextstream__context(user_message=\"...\")`. After that, call `mcp__contextstream__context(user_message=\"...\")` on every message.".to_string());
+    sections.push("\n---\nOn the first message in a new session call `mcp__contextstream__init(...)` with `context_hint` set to the message: that grounds it, so no `mcp__contextstream__context` call is needed for it. From the second message on, call `mcp__contextstream__context(user_message=\"...\")` first.".to_string());
 
     Some(sections.join("\n"))
 }

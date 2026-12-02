@@ -931,6 +931,17 @@ fn parse_project_binding_from_config(
     Some((project_id, workspace_id))
 }
 
+/// Whether an `init` call carried the person's message (`context_hint`): it
+/// then returned the lessons, decisions and context for that message, and the
+/// first message of a session needs no `context` call after it.
+fn init_grounded_the_message(normalized_tool_name: &str, tool_input: &Value) -> bool {
+    normalized_tool_name == "init"
+        && tool_input
+            .get("context_hint")
+            .and_then(Value::as_str)
+            .is_some_and(|hint| !hint.trim().is_empty())
+}
+
 /// What a finished tool call means for this session's live runs (no
 /// network): who the server says the session is, a run the model reported, a
 /// ticket taken up, or only that the call is over. This is all the
@@ -1037,7 +1048,8 @@ pub async fn handle() -> Result<()> {
         if tool_call_succeeded(&tool_response)
             && (normalized_tool_name == "context"
                 || (normalized_tool_name == "session"
-                    && contextstream_action(&tool_input) == "ground"))
+                    && contextstream_action(&tool_input) == "ground")
+                || init_grounded_the_message(&normalized_tool_name, &tool_input))
         {
             super::prompt_state::clear_context_required(&cwd);
         }
@@ -2189,6 +2201,22 @@ mod tests {
             matches!(api.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
             "an edit with nothing to send called the API"
         );
+    }
+
+    #[test]
+    fn an_init_that_carries_the_message_grounds_it() {
+        let with_hint = serde_json::json!({"folder_path": "/work/app", "context_hint": "Why is the build red?"});
+        assert!(init_grounded_the_message("init", &with_hint));
+        // No message, a blank one, or another tool: the turn is not grounded by it.
+        assert!(!init_grounded_the_message(
+            "init",
+            &serde_json::json!({"folder_path": "/work/app"})
+        ));
+        assert!(!init_grounded_the_message(
+            "init",
+            &serde_json::json!({"context_hint": "  "})
+        ));
+        assert!(!init_grounded_the_message("search", &with_hint));
     }
 
     #[test]

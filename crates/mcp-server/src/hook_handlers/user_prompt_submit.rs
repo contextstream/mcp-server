@@ -249,10 +249,25 @@ fn build_context_message(editor: EditorFormat, base_context: String, input: &Val
 /// session would repeat, and goes through `standing_filter`. The guidance
 /// chosen from this prompt's own words (save, handoff, resume) follows it and
 /// is never filtered.
+#[cfg(test)]
 fn build_context_message_with(
     editor: EditorFormat,
     base_context: String,
     input: &Value,
+    standing_filter: impl FnOnce(String) -> String,
+) -> String {
+    build_context_message_for(editor, base_context, input, false, standing_filter)
+}
+
+/// [`build_context_message_with`], told whether the session already carries
+/// the workflow (`rules_loaded`: Claude Code with the rules block in its
+/// global rules file). It is then not said again: the standing text is the
+/// hook context alone.
+fn build_context_message_for(
+    editor: EditorFormat,
+    base_context: String,
+    input: &Value,
+    rules_loaded: bool,
     standing_filter: impl FnOnce(String) -> String,
 ) -> String {
     let core = build_harness_teaching(
@@ -260,7 +275,11 @@ fn build_context_message_with(
         HarnessTeachingDelivery::HookReminder,
     )
     .rendered_guidance;
-    let mut standing_parts = vec![core, base_context];
+    let mut standing_parts = if rules_loaded && matches!(editor, EditorFormat::Claude) {
+        vec![base_context]
+    } else {
+        vec![core, base_context]
+    };
 
     if !matches!(editor, EditorFormat::Claude) {
         standing_parts.push(MISSING_LIFECYCLE_COMPENSATION.to_string());
@@ -607,13 +626,18 @@ pub async fn handle() -> Result<()> {
     // Only for the Claude Code and Codex format: both run the session-start
     // hook that makes the next prompt full again after a compaction. Editors
     // without that hook keep getting everything with every prompt.
-    let mut combined = build_context_message_with(editor, context, &input, |standing| {
-        if matches!(editor, EditorFormat::Claude) {
-            super::mid_run_notices::throttle_prompt_standing_text(&input, &cwd, standing)
-        } else {
-            standing
-        }
-    });
+    // The workflow is in Claude Code's session already when its global rules
+    // file holds the block (see `session_start`).
+    let rules_loaded =
+        matches!(editor, EditorFormat::Claude) && crate::setup::claude_code_rules_are_loaded();
+    let mut combined =
+        build_context_message_for(editor, context, &input, rules_loaded, |standing| {
+            if matches!(editor, EditorFormat::Claude) {
+                super::mid_run_notices::throttle_prompt_standing_text(&input, &cwd, standing)
+            } else {
+                standing
+            }
+        });
     // Indexing paused because the account is out of credits: told once.
     let credit_notice = super::credit_notice::take(&cwd);
     if let Some(hold) = credit_notice.as_ref() {
@@ -1112,6 +1136,27 @@ mod tests {
         // Whatever it returns, the prompt's own guidance follows.
         assert!(message.starts_with("[FILTERED]\n\n"));
         assert!(message.contains("CONTEXTSTREAM DOCUMENT STORAGE"));
+
+        // A session that already carries the workflow is not told it again;
+        // an editor that does not load the global rules file still is.
+        let lean = build_context_message_for(
+            EditorFormat::Claude,
+            "base".to_string(),
+            &input,
+            true,
+            |text| text,
+        );
+        assert!(lean.starts_with("base"), "{lean}");
+        assert!(!lean.contains("[CONTEXTSTREAM WORKFLOW "), "{lean}");
+        assert!(lean.contains("CONTEXTSTREAM DOCUMENT STORAGE"));
+        let cursor = build_context_message_for(
+            EditorFormat::Cursor,
+            "base".to_string(),
+            &input,
+            true,
+            |text| text,
+        );
+        assert!(cursor.starts_with("[CONTEXTSTREAM WORKFLOW "), "{cursor}");
 
         // With nothing filtered the message is the one every prompt got before.
         assert_eq!(

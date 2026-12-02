@@ -2220,6 +2220,26 @@ fn insert_structured_budget_report(
         if compacted_duplicates {
             report["duplicate_locations"] = Value::String(COMPACT_DUPLICATE_LOCATIONS_DOC.into());
         }
+        // The next page starts at the first row this cut left out, not where
+        // the API's page ended: following the API's offset skipped them. The
+        // API's own offset is kept in the report, so a second pass over the
+        // same page counts from it again.
+        let omitted = original_results.saturating_sub(kept_results) as i64;
+        let api_next_offset = object
+            .get("structured_budget")
+            .and_then(|previous| previous.get("api_next_offset"))
+            .or_else(|| object.get("next_offset"))
+            .and_then(Value::as_i64);
+        if let Some(api_next) = api_next_offset {
+            report["api_next_offset"] = Value::from(api_next);
+            if omitted > 0 {
+                object.insert(
+                    "next_offset".to_string(),
+                    Value::from((api_next - omitted).max(0)),
+                );
+                object.insert("has_more".to_string(), Value::Bool(true));
+            }
+        }
         object.insert("structured_budget".to_string(), report);
     }
 }
@@ -5918,11 +5938,13 @@ fn read_recorded_dirty_file_hints(folder_path: &str) -> Vec<DirtyFileHint> {
                 return None;
             }
 
+            // A file recorded for a parent folder that is not inside this
+            // checkout is not one of its changes, and its absolute path is
+            // never shown.
             let display_path = Path::new(abs_path)
                 .strip_prefix(folder)
                 .ok()
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|| abs_path.to_string());
+                .map(|p| p.to_string_lossy().replace('\\', "/"))?;
 
             Some(DirtyFileHint {
                 absolute_path: abs_path.clone(),
@@ -9858,11 +9880,30 @@ fn search_answer_is_strict(input: &SearchInput) -> bool {
         && !is_debug_enabled()
 }
 
-/// One rendered row of the text answer, if it is added: the row is added
-/// while the text is within its budget.
-fn fit_text_row(text_len: usize, line: String, budget: usize, _first: bool) -> Option<String> {
-    (text_len < budget).then_some(line)
+/// One rendered row of the text answer, if it is added: a row is added when
+/// it fits in what is left of the budget.
+fn fit_text_row(text_len: usize, line: String, budget: usize, first: bool) -> Option<String> {
+    let room = budget.saturating_sub(text_len);
+    if line.len() <= room {
+        return Some(line);
+    }
+    if !first {
+        return None;
+    }
+    // The first row of a page is always shown, cut to the room left (and
+    // never below a path's worth), so the next offset is past it.
+    const ELLIPSIS: &str = "…\n";
+    let keep = room.max(TEXT_FIRST_ROW_MIN_BYTES);
+    let mut cut = keep.saturating_sub(ELLIPSIS.len()).min(line.len());
+    while !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    Some(format!("{}{ELLIPSIS}", line[..cut].trim_end_matches('\n')))
 }
+
+/// The least of a first row the text answer shows when its notices already
+/// fill the budget.
+const TEXT_FIRST_ROW_MIN_BYTES: usize = 300;
 
 /// The number a count answer is: the API's count, else its total, else the
 /// number of rows it sent. Never negative.
@@ -10616,6 +10657,11 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
                     files
                         .iter()
                         .filter_map(|file| file.get("display_path").cloned())
+                        // Only paths inside the checkout: never an absolute one.
+                        .filter(|path| {
+                            path.as_str()
+                                .is_some_and(|path| !Path::new(path).is_absolute())
+                        })
                         .take(3)
                         .collect()
                 })
@@ -15986,13 +16032,22 @@ impl SearchTool {
                         }
                     }
                     line.push('\n');
+                    let Some(line) =
+                        fit_text_row(text.len(), line, search_text_output_budget(), idx == 0)
+                    else {
+                        text.push_str(&format!(
+                            "… +{} more path(s) omitted to stay within the output budget; the structured `paths` list them.\n",
+                            result.paths.len() - idx
+                        ));
+                        break;
+                    };
                     text.push_str(&line);
                 }
                 if result.paths.is_empty() {
                     if let Some(note) = &past_end_note {
                         text.push_str(note);
                     }
-                } else if strict_answer {
+                } else if strict_answer && result.has_more != Some(false) {
                     if let Some(next) = result.next_offset.filter(|next| *next > page_offset) {
                         text.push_str(&format!("More: offset={next}\n"));
                     }
@@ -16091,7 +16146,10 @@ impl SearchTool {
                     let offset = page_offset;
                     let shown = idx as i64;
                     if shown < total - offset {
-                        let next = result.next_offset.filter(|next| *next > offset);
+                        // A page the server marks as the last has no next one.
+                        let next = result
+                            .next_offset
+                            .filter(|next| *next > offset && result.has_more != Some(false));
                         match next {
                             // The header of a compact answer says how many
                             // of how many are listed.
@@ -16379,7 +16437,8 @@ impl SearchTool {
                 obj.insert(
                     "session_dirty_files".to_string(),
                     serde_json::json!({
-                        "count": dirty_file_hints.len(),
+                        // Every changed file, not the sample listed below.
+                        "count": repair_file_hints.len().max(dirty_file_hints.len()),
                         "files": dirty_file_hints
                             .iter()
                             .map(|item| serde_json::json!({

@@ -223,11 +223,16 @@ async fn a_short_text_is_shown_even_when_the_page_is_full() {
         text.contains("\n   Rollback now\n   rationale: The migration lost rows.\n"),
         "{text}"
     );
-    // The long text after the page filled is listed, with its call.
+    // The long text after the page filled shows its first 200 characters,
+    // as it did before, with its call and where the list goes on.
+    assert!(
+        text.contains(&format!("\n   {}\n", "y".repeat(200))),
+        "{text}"
+    );
     assert_eq!(
         marker_lines(&text),
         [format!(
-            "[none of the 201 characters in this row are shown: this answer shows at most 18,000 characters of longer texts; read the record with {}]",
+            "[200 of the 201 characters in this row are shown: this answer shows at most 18,000 characters of longer texts; read the record with {}; the list goes on from here with offset=15]",
             node_call(&sixteenth)
         )]
     );
@@ -352,10 +357,11 @@ fn a_row_keeps_its_id_and_gets_a_call_only_when_it_is_a_node_under_that_id() {
     assert!(text.contains(&format!("2. [DECISION] {TITLE} — status=active freshness=fresh category=none id={EVENT}\n   One store.\n")), "{text}");
 }
 
-#[test]
-fn a_page_shows_at_most_its_limit_of_row_text_and_lists_the_rest() {
+#[tokio::test]
+async fn a_page_shows_at_most_its_limit_of_row_text_and_lists_the_rest() {
     // A default page: 50 decisions of 1,000 characters. It showed 200 of
-    // each, 10,000 in all, every one cut inside a word.
+    // each, 10,000 in all, every one cut inside a word. A row past the
+    // limit showed nothing; it shows its start, as much as it did before.
     let details = format!("{} Twenty-three more ones.", sentences(24));
     assert_eq!(details.chars().count(), 1_007);
     let rows: Vec<Value> = (0..50)
@@ -367,11 +373,20 @@ fn a_page_shows_at_most_its_limit_of_row_text_and_lists_the_rest() {
             )
         })
         .collect();
-    let text = rendered(rows);
-    // 17 fit in 18,000 characters; the 18th would pass it.
-    assert_eq!(row_text_chars(&text), 17 * 1_007, "10,000 before");
+    let text = decisions_answer(Caller::Bare, rows).await;
+    // 17 fit in 18,000 characters; the 18th would pass it. The 33 after
+    // them show their first four sentences: 163 characters, at most 200.
     assert_eq!(text.matches(&details).count(), 17);
-    assert!(row_text_chars(&text) <= 18_000);
+    assert_eq!(
+        text.matches(&format!("\n   {}\n", sentences(4))).count(),
+        33
+    );
+    assert_eq!(
+        row_text_chars(&text),
+        17 * 1_007 + 33 * 163,
+        "10,000 before"
+    );
+    assert!(row_text_chars(&text) <= 18_000 + 33 * 200);
     let markers = marker_lines(&text);
     assert_eq!(markers.len(), 33);
     for (at, marker) in markers.iter().enumerate() {
@@ -379,7 +394,7 @@ fn a_page_shows_at_most_its_limit_of_row_text_and_lists_the_rest() {
         assert_eq!(
             *marker,
             format!(
-                "[none of the 1,007 characters in this row are shown: this answer shows at most 18,000 characters of longer texts; read the record with {}]",
+                "[163 of the 1,007 characters in this row are shown: this answer shows at most 18,000 characters of longer texts; read the record with {}; the list goes on from here with offset={n}]",
                 node_call(&format!("00000000-0000-4000-8000-{n:012}"))
             )
         );

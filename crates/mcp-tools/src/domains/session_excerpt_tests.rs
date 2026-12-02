@@ -86,9 +86,12 @@ fn a_long_row_ends_at_a_sentence_and_no_recalled_row_names_a_call() {
         format!(
             "Recalled 1 items for query: ledger\n\n{EVENTS_NOTE}\n\n\
              1. [event/decision · historical record] **{TITLE}**\n   When: 2026-01-01T00:00:00.000000+00:00\n   \
-             {shown}\n   {MARKER}\n\n\n\n\
-             Found 1 related decisions:\n\n1. **{TITLE}**\n   {shown}\n   {MARKER}\n\n\n\n\
-             Found 1 related docs:\n\n1. **Release runbook**\n   {shown}\n   {MARKER}\n\n",
+             {shown}\n   {}\n\n\n\n\
+             Found 1 related decisions:\n\n1. **{TITLE}**\n   {shown}\n   {}\n\n\n\n\
+             Found 1 related docs:\n\n1. **Release runbook**\n   {shown}\n   {}\n\n",
+            marker(EVENT),
+            marker(NODE),
+            marker(DOC),
             shown = sentences(29)
         )
     );
@@ -122,15 +125,19 @@ fn a_long_row_ends_at_a_sentence_and_no_recalled_row_names_a_call() {
         json!({"id": DOC, "title": "Release runbook", "summary": long.clone()}),
     ];
     let text = recalled(&rows, &decisions, &docs);
-    assert_eq!(marker_lines(&text), [MARKER; 10], "{text}");
+    // Each cut row's line gives its id, so the record can be found again;
+    // none names a call.
+    let mut expected = vec![marker(EVENT); 5];
+    expected.extend([marker(NODE), marker(NODE)]);
+    expected.extend([marker(DOC), marker(DOC), marker(DOC)]);
+    assert_eq!(marker_lines(&text), expected, "{text}");
     assert!(!text.contains("memory("), "{text}");
-    assert!(
-        !text.contains(" id"),
-        "no id is added to a row that is shown: {text}"
-    );
 }
 
-const MARKER: &str = "[1,188 of the 2,459 characters in this row are shown]";
+/// The line under a recalled row of 2,459 characters cut at 1,188.
+fn marker(id: &str) -> String {
+    format!("[1,188 of the 2,459 characters in this row are shown; id: {id}]")
+}
 
 #[tokio::test]
 async fn a_bare_caller_s_recall_names_no_call_for_any_row_the_api_returns() {
@@ -143,7 +150,7 @@ async fn a_bare_caller_s_recall_names_no_call_for_any_row_the_api_returns() {
     // ordinary event of the caller's workspace, and one that says it is in
     // another workspace. Each got `get_event`: the snapshot's is not a
     // reader of snapshots, and the call carried no workspace, so the bare
-    // caller could not run it.
+    // caller could not run it. Each now gets its id, and no call.
     let long = sentences(42);
     let snapshot = json!({
         "result_type": "Event", "kind": "session_snapshot", "id": EVENT,
@@ -169,7 +176,8 @@ async fn a_bare_caller_s_recall_names_no_call_for_any_row_the_api_returns() {
     let text = text.expect("the recall is answered");
     assert_eq!(
         marker_lines(&text),
-        ["[1,188 of the 1,721 characters in this row are shown]"; 3],
+        [EVENT, EVENT, NODE]
+            .map(|id| format!("[1,188 of the 1,721 characters in this row are shown; id: {id}]")),
         "{text}"
     );
     assert!(
@@ -205,7 +213,7 @@ fn recalled_text_is_counted_and_cut_as_the_client_receives_it() {
     let text = recalled(&[], &[], &[doc_row(&accent)]);
     assert!(
         text.contains(&format!(
-            "\n   {}\n   [1,199 of the 1,386 characters in this row are shown]\n",
+            "\n   {}\n   [1,199 of the 1,386 characters in this row are shown; id: {DOC}]\n",
             "a".repeat(1_199)
         )),
         "{text}"
@@ -215,7 +223,8 @@ fn recalled_text_is_counted_and_cut_as_the_client_receives_it() {
 #[test]
 fn a_recall_shows_at_most_its_limit_of_long_texts_and_lists_the_rest_by_title_and_id() {
     // More rows than a recall asks for (5 memory items, 10 decisions, 10
-    // docs) of 1,007 characters each. It showed 200 of each: 5,000.
+    // docs) of 1,007 characters each. It showed 200 of each: 5,000. A row
+    // past the limit showed nothing; it shows its start, as it did.
     let body = format!("{} Twenty-three more ones.", sentences(24));
     assert_eq!(body.chars().count(), 1_007);
     let id = |n: usize| format!("00000000-0000-4000-8000-{n:012}");
@@ -242,14 +251,21 @@ fn a_recall_shows_at_most_its_limit_of_long_texts_and_lists_the_rest_by_title_an
     docs[9]["content"] = json!("Rollback now");
     let text = recalled(&items, &decisions, &docs);
     // 17 rows fit in 18,000 characters: the items, the decisions, two docs.
-    assert_eq!(row_text_chars(&text), 17 * 1_007 + 12, "5,000 before");
+    // The 7 after them show their first four sentences (163 characters, at
+    // most 200), as much as they showed before.
+    assert_eq!(
+        row_text_chars(&text),
+        17 * 1_007 + 12 + 7 * 163,
+        "5,000 before"
+    );
+    assert_eq!(text.matches(&format!("\n   {}\n", sentences(4))).count(), 7);
     let markers = marker_lines(&text);
     assert_eq!(markers.len(), 7);
     for (at, marker) in markers.iter().enumerate() {
         assert_eq!(
             *marker,
             format!(
-                "[none of the 1,007 characters in this row are shown: this answer shows at most 18,000 characters of longer texts; id: {}]",
+                "[163 of the 1,007 characters in this row are shown: this answer shows at most 18,000 characters of longer texts; id: {}]",
                 id(at + 17)
             )
         );

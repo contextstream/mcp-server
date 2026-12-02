@@ -3407,13 +3407,15 @@ impl GraphTool {
                     "attributes": input.attributes,
                     "status": input.status,
                 });
-                // The caller's visibility, else personal mode's default; an
-                // unstated team upsert leaves it to the API.
+                // The caller's visibility, else nothing: the API decides. It
+                // stores an unstated entity for the workspace, so personal
+                // mode still states its own.
                 let state = self.session.state().await;
-                if let Some(is_personal) = crate::domains::account_mode::stated_or_personal_default(
+                if let Some(is_personal) = crate::domains::account_mode::write_is_personal(
                     state.active_execution_mode,
                     input.is_personal,
                     state.team_context_degraded,
+                    crate::domains::account_mode::UnstatedAtApi::Shared,
                 ) {
                     body["is_personal"] = Value::Bool(is_personal);
                 }
@@ -3940,7 +3942,7 @@ impl ToolHandler for GraphTool {
             .array("aliases", "Entity aliases (entity_upsert)", "string", false)
             .object("external_refs", "External refs e.g. file_path, figma_key, sku_code (entity_upsert)", false)
             .object("attributes", "Live entity state attributes (entity_upsert)", false)
-            .boolean("is_personal", "entity_upsert: true only you see it, false the team does; omit for the default", false)
+            .boolean("is_personal", "entity_upsert: true only you see it, false the team does; omitted: the team (you in personal mode)", false)
             .string("status", "Entity status: active, at_risk, blocked, archived; resolve_drift: resolved, dismissed (default), open", false)
             .uuid("from_entity_id", "Source entity UUID (relation_upsert)", false)
             .uuid("to_entity_id", "Target entity UUID (relation_upsert)", false)

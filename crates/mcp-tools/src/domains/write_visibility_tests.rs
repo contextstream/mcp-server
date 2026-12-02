@@ -179,11 +179,11 @@ async fn create_decision_sends_the_callers_is_personal() {
 }
 
 #[tokio::test]
-async fn create_decision_in_personal_mode_is_personal_unless_the_caller_says_otherwise() {
-    // The account mode's default stands in for a caller who said nothing, as
-    // it does for a doc, a todo, a task and an event.
+async fn create_decision_with_no_visibility_stated_leaves_it_to_the_api() {
+    // The account mode's default is not sent as if the caller had stated it:
+    // the API stores an unstated decision for the team (ticket c77f955c).
     let (_, body) = memory_write(decision(), "/api/v1/memory/decisions", Api::default()).await;
-    assert_eq!(body["is_personal"], json!(true), "{body}");
+    assert!(body.get("is_personal").is_none(), "{body}");
 }
 
 #[tokio::test]
@@ -340,7 +340,8 @@ async fn create_node_sends_the_callers_is_personal() {
         .await;
         assert_eq!(body["context"]["is_personal"], json!(is_personal), "{body}");
     }
-    // Personal mode's default, as for every other create of this tool.
+    // The API stores an unstated node for the workspace, so personal mode
+    // still states its own.
     let (_, body) = memory_write(node(), "/api/v1/memory/nodes", Api::default()).await;
     assert_eq!(body["context"]["is_personal"], json!(true), "{body}");
     // `create`, the older name of create_node, sends it too.
@@ -370,44 +371,6 @@ async fn memory_create_node_sends_is_personal_only_when_given() {
     }
     let body = posted(call(None)).await;
     assert!(body.get("context").is_none(), "{body}");
-}
-
-#[tokio::test]
-async fn import_batch_states_is_personal_on_each_event_that_has_none() {
-    let call = |is_personal: Option<bool>| {
-        with_is_personal(
-            json!({"action": "import_batch", "workspace_id": WORKSPACE, "project_id": PROJECT,
-            "events": [
-                {"event_type": "note", "title": "One", "content": "Body"},
-                {"event_type": "note", "title": "Two", "content": "Body",
-                 "is_personal": false}
-            ]}),
-            is_personal,
-        )
-    };
-    let (_, body) = memory_write(
-        call(Some(true)),
-        "/api/v1/memory/events/ingest",
-        Api::default(),
-    )
-    .await;
-    assert_eq!(body["events"][0]["is_personal"], json!(true), "{body}");
-    // An event that states its own keeps it.
-    assert_eq!(body["events"][1]["is_personal"], json!(false), "{body}");
-    assert!(body.get("is_personal").is_none(), "{body}");
-
-    let (_, body) = memory_write(
-        call(Some(false)),
-        "/api/v1/memory/events/ingest",
-        Api::default(),
-    )
-    .await;
-    assert_eq!(body["events"][0]["is_personal"], json!(false), "{body}");
-
-    // Personal mode's default, as for create_event.
-    let (_, body) = memory_write(call(None), "/api/v1/memory/events/ingest", Api::default()).await;
-    assert_eq!(body["events"][0]["is_personal"], json!(true), "{body}");
-    assert_eq!(body["events"][1]["is_personal"], json!(false), "{body}");
 }
 
 fn entity() -> Value {

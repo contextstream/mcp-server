@@ -1460,6 +1460,7 @@ async fn capture_plan_sends_the_same_plan_on_both_entry_points() {
         assert_eq!(post.target, "/api/v1/plans");
     }
     // The plan payload as it was before the loop actions: no loop field.
+    // No visibility either: the caller stated none (ticket c77f955c).
     assert_eq!(
         posts[0].body,
         json!({
@@ -1471,7 +1472,6 @@ async fn capture_plan_sends_the_same_plan_on_both_entry_points() {
                  "description": "Tables for loops, gates and events; verified by the store tests."},
             ],
             "workspace_id": scope.workspace,
-            "is_personal": true,
         }),
         "{:#}",
         posts[0].body

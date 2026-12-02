@@ -13,6 +13,7 @@ pub mod destructive;
 pub mod display_title;
 pub mod doc_ops;
 pub mod entity;
+pub(crate) mod excerpt;
 pub mod feed;
 pub mod flash;
 pub mod graph;

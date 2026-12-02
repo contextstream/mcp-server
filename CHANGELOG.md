@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `memory(action="decisions")` and `session(action="recall")` no longer cut a row's text at 200 characters (160 for a decision's rationale), and neither does the list of decisions and docs in `session(action="ground")`. A text of up to 1,200 characters is shown whole. A longer one is shown up to the last sentence end in the second half of its first 1,200 characters (the last word end there when no sentence ends there, the limit when there is no white space either; never inside a character or a grapheme cluster), followed by one line such as `[1,188 of the 2,459 characters in this row are shown; read the record with memory(action="get_node", node_id="...")]`. The line names a call for a decision node (`get_node`), for an event of your own workspace in a recall (`get_event`) and for a doc of your own workspace (`get_doc` with the `offset` to read on from); for any other row it gives the counts alone. The counts are of the text the row carries.
+- One of these answers shows at most 18,000 characters of row text. The first text that does not fit and every text after it are not shown; each such row keeps its title and id and gets the same line.
+- Rows, their ids, their order and the structured content of these answers are unchanged, and a text that was not cut before reads exactly as it did.
+
 ## 1.0.137
 
 - A remote check whose connection breaks mid-run now joins the run again and continues its output, instead of ending without a result; a run that cannot be joined says how its stream ended.

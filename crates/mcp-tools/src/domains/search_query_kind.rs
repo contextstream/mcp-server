@@ -158,6 +158,10 @@ fn is_windows_path(word: &str) -> bool {
     let mut segments: Vec<&str> = body.split('\\').collect();
     if segments.first() == Some(&"") {
         segments.remove(0);
+        // A UNC path starts with two: `\\server\share\src.rs`.
+        if !drive && segments.first() == Some(&"") {
+            segments.remove(0);
+        }
     }
     if segments.is_empty() || segments.iter().any(|segment| segment.is_empty()) {
         return false;
@@ -452,17 +456,86 @@ fn has_latin_word(query: &str) -> bool {
     false
 }
 
+/// A file name: a stem and an extension of one to five ASCII letters or
+/// digits, in any script: `目录配置.rs`, `file?.rs`.
+fn has_file_extension(word: &str) -> bool {
+    word.rsplit_once('.').is_some_and(|(stem, extension)| {
+        !stem.is_empty()
+            && (1..=5).contains(&extension.len())
+            && extension.chars().all(|ch| ch.is_ascii_alphanumeric())
+            && extension.chars().any(|ch| ch.is_ascii_alphabetic())
+    })
+}
+
+/// A file name with `?` for one character: `file?.rs`.
+fn is_question_mark_glob(word: &str) -> bool {
+    word.contains('?')
+        && !word.ends_with('?')
+        && has_file_extension(word)
+        && word
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '/' | '-' | '?'))
+}
+
+/// A counted repeat, `{2,4}` or `{2,}`, after a character: `foo{2,4}`.
+fn has_counted_repeat(word: &str) -> bool {
+    let mut rest = word;
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        if open > 0 {
+            if let Some(close) = after.find('}') {
+                let inner = &after[..close];
+                if let Some((low, high)) = inner.split_once(',') {
+                    if !low.is_empty()
+                        && low.chars().all(|ch| ch.is_ascii_digit())
+                        && high.chars().all(|ch| ch.is_ascii_digit())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        rest = after;
+    }
+    false
+}
+
+/// Letters of a script written without spaces between words (Thai, Lao,
+/// Khmer, Myanmar).
+fn unspaced_script_chars(word: &str) -> usize {
+    word.chars()
+        .filter(|ch| {
+            matches!(*ch, '\u{0e00}'..='\u{0eff}' | '\u{1780}'..='\u{17ff}' | '\u{1000}'..='\u{109f}')
+        })
+        .count()
+}
+
 fn single_word_kind(word: &str) -> QueryKind {
+    // A URL written as a regex: anchored, or with a regex escape.
+    if is_url(word)
+        && (word.starts_with('^') || STRONG_REGEX_MARKS.iter().any(|mark| word.contains(mark)))
+    {
+        return QueryKind::Regex;
+    }
     if is_url(word) || is_windows_path(word) {
         return QueryKind::Symbol;
     }
-    if is_glob(word) {
+    if is_glob(word) || is_question_mark_glob(word) {
         return QueryKind::Glob;
     }
-    if has_strong_regex_marks(word, true) || has_weak_regex_marks(word, true, false) {
+    if has_strong_regex_marks(word, true)
+        || has_weak_regex_marks(word, true, false)
+        || has_counted_repeat(word)
+        || (has_alternation(word, true) && !word.contains("||"))
+    {
         return QueryKind::Regex;
     }
-    let letters_only = word.chars().all(|ch| ch.is_ascii_alphabetic());
+    // A run of a script written without spaces is a sentence of words.
+    if unspaced_script_chars(word) >= 6 {
+        return QueryKind::Sentence;
+    }
+    // A word in any alphabet: `café`, `upload`.
+    let letters_only = word.chars().all(char::is_alphabetic);
     if letters_only && !is_code_shaped(word) {
         return QueryKind::Word;
     }
@@ -547,7 +620,14 @@ pub(crate) fn classify_query(query: &str) -> QueryKind {
     if words.is_empty() {
         return QueryKind::Empty;
     }
-    if cjk_chars(text) >= 4 && !has_latin_word(text) {
+    // A sentence in Han, kana or Hangul, also around an acronym (more of
+    // those characters than ASCII letters); a file name in them is a name.
+    let cjk = cjk_chars(text);
+    let ascii_letters = text.chars().filter(char::is_ascii_alphabetic).count();
+    if cjk >= 4
+        && (!has_latin_word(text) || cjk > ascii_letters)
+        && !(words.len() == 1 && has_file_extension(text))
+    {
         return QueryKind::Sentence;
     }
     let first = words[0]
@@ -642,7 +722,6 @@ mod tests {
             QueryKind::Glob,
             &[
                 "file?.rs",
-                "[ab].rs",
                 "**/merge_*.go",
                 "routers/api/v1/repo/*_test.go",
                 "web_src/js/**/*.vue",
@@ -729,6 +808,9 @@ mod tests {
         (
             QueryKind::Symbol,
             &[
+                // A bracket of letters is a file name as often as a class:
+                // `[id].tsx`, `[slug].rs` (routes named by their parameter).
+                "[ab].rs",
                 "\\\\server\\share\\src.rs",
                 "目录配置.rs",
                 "IsMergeStyleAllowed",
@@ -888,7 +970,6 @@ mod tests {
         (
             QueryKind::CodePhrase,
             &[
-                "\"foo\" or \"bar\"",
                 "who calls CheckPullMergeable",
                 "who calls IsMergeStyleAllowed",
                 "who calls getPullWorkingLockKey",

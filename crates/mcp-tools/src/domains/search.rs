@@ -2011,8 +2011,11 @@ fn compact_search_result_value(value: &Value) -> Value {
         "project_id",
         "unverified",
         "source",
+        // The row's place in the API's page, until the cut has run.
+        API_ROW_KEY,
     ];
     const METADATA_FIELDS: &[&str] = &[
+        API_ROW_KEY,
         "start_line",
         "end_line",
         "symbol",
@@ -2095,7 +2098,7 @@ fn hard_search_result_value(value: &Value) -> Value {
         ("project_id", 64),
         ("source", 64),
     ];
-    const SCALAR_FIELDS: &[&str] = &["start_line", "end_line", "score", "unverified"];
+    const SCALAR_FIELDS: &[&str] = &["start_line", "end_line", "score", "unverified", API_ROW_KEY];
     let mut compact = serde_json::Map::new();
     for (field, max_chars) in STRING_FIELDS {
         if let Some(Value::String(text)) = source.get(*field) {
@@ -2226,26 +2229,6 @@ fn insert_structured_budget_report(
         if compacted_duplicates {
             report["duplicate_locations"] = Value::String(COMPACT_DUPLICATE_LOCATIONS_DOC.into());
         }
-        // The next page starts at the first row this cut left out, not where
-        // the API's page ended: following the API's offset skipped them. The
-        // API's own offset is kept in the report, so a second pass over the
-        // same page counts from it again.
-        let omitted = original_results.saturating_sub(kept_results) as i64;
-        let api_next_offset = object
-            .get("structured_budget")
-            .and_then(|previous| previous.get("api_next_offset"))
-            .or_else(|| object.get("next_offset"))
-            .and_then(Value::as_i64);
-        if let Some(api_next) = api_next_offset {
-            report["api_next_offset"] = Value::from(api_next);
-            if omitted > 0 {
-                object.insert(
-                    "next_offset".to_string(),
-                    Value::from((api_next - omitted).max(0)),
-                );
-                object.insert("has_more".to_string(), Value::Bool(true));
-            }
-        }
         object.insert("structured_budget".to_string(), report);
     }
 }
@@ -2294,13 +2277,26 @@ fn fit_search_result_rows(
     // probe serializes once, so 300 rows need at most ten probes instead of
     // hundreds of pop + report stabilization cycles.
     let target = max_bytes.saturating_sub(64);
+    // The rows a cut keeps are the API's first rows of the page, shown in
+    // the answer's order: then the next page starts at the first row left
+    // out. Rows the API did not send (found locally) are the first to go.
+    let mut priority: Vec<usize> = (0..all_results.len()).collect();
+    priority.sort_by_key(|index| api_row_of(&all_results[*index]).unwrap_or(u64::MAX));
+    let keep = |count: usize| -> Vec<Value> {
+        let mut chosen: Vec<usize> = priority[..count].to_vec();
+        chosen.sort_unstable();
+        chosen
+            .into_iter()
+            .map(|index| all_results[index].clone())
+            .collect()
+    };
     let mut low = 1usize;
     let mut high = all_results.len();
     let mut best = 1usize;
     while low <= high {
         let middle = low + (high - low) / 2;
         if let Some(results) = value.get_mut("results").and_then(Value::as_array_mut) {
-            *results = all_results[..middle].to_vec();
+            *results = keep(middle);
         }
         insert_structured_budget_report(value, max_bytes, bytes_before, original_results);
         if serialized_json_size_capped_counted(value, target, stats).bytes <= target {
@@ -2314,7 +2310,7 @@ fn fit_search_result_rows(
         }
     }
     if let Some(results) = value.get_mut("results").and_then(Value::as_array_mut) {
-        *results = all_results[..best].to_vec();
+        *results = keep(best);
     }
 }
 
@@ -2539,9 +2535,15 @@ fn budget_search_structured_value_impl(
             );
         }
         if let Some(results) = source.get("results").and_then(Value::as_array) {
+            // The row with the first place in the API's page, so the next
+            // page starts after it.
+            let first = results
+                .iter()
+                .min_by_key(|row| api_row_of(row).unwrap_or(u64::MAX))
+                .cloned();
             minimal.insert(
                 "results".to_string(),
-                Value::Array(results.iter().take(1).cloned().collect()),
+                Value::Array(first.into_iter().collect()),
             );
         }
     }
@@ -2674,7 +2676,7 @@ fn budget_search_structured_value_impl(
                         break;
                     }
                 }
-                for field in ["start_line", "end_line", "unverified"] {
+                for field in ["start_line", "end_line", "unverified", API_ROW_KEY] {
                     if let Some(value) =
                         source.get(field).and_then(|value| bounded_scalar(value, 0))
                     {
@@ -2874,6 +2876,33 @@ fn fit_search_text_to_wire(text: &str, structured: &Value, max_wire_bytes: usize
 /// exact serialized JSON bytes for `ToolResult`; it is intentionally described
 /// as a transport proxy rather than tokenizer truth.
 fn budget_search_tool_payload_at_limit(
+    text: String,
+    mut structured: Value,
+    max_wire_bytes: usize,
+) -> (String, Value) {
+    // The page this answer shows, and its rows and paths before any cut.
+    let page = structured
+        .as_object_mut()
+        .and_then(|object| object.remove(PAGE_KEY));
+    let rows_before: Vec<u64> = structured
+        .get("results")
+        .and_then(Value::as_array)
+        .map(|rows| rows.iter().filter_map(api_row_of).collect())
+        .unwrap_or_default();
+    let paths_before = structured
+        .get("paths")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let (text, mut structured) =
+        budget_search_tool_payload_fitted(text, structured, max_wire_bytes);
+    if let Some(page) = page.as_ref() {
+        settle_cut_continuation(&mut structured, page, &rows_before, paths_before);
+    }
+    strip_api_row_tags(&mut structured);
+    (text, structured)
+}
+
+fn budget_search_tool_payload_fitted(
     text: String,
     structured: Value,
     max_wire_bytes: usize,
@@ -4542,7 +4571,9 @@ fn recommend_search_mode(query: &str, default_mode: Option<&str>) -> (SearchMode
         );
     }
 
-    let starts_with_question = QUESTION_WORDS.iter().any(|w| lower.starts_with(w));
+    // The first word, not its first letters: `island` is no question.
+    let first_word = lower.split_whitespace().next().unwrap_or_default();
+    let starts_with_question = QUESTION_WORDS.contains(&first_word);
     if starts_with_question || trimmed.ends_with('?') {
         if contains_code_identifiers(trimmed) || contains_ui_component_terms(&lower) {
             return (
@@ -9940,6 +9971,169 @@ fn search_answer_is_strict(input: &SearchInput) -> bool {
         && !is_debug_enabled()
 }
 
+/// The metadata key that holds a row's place in the API's page while the
+/// answer is built. A cut for size keeps only the API's first rows of the
+/// page, so `next_offset` can point at the first row it left out and
+/// following it returns every row once. Removed before the answer leaves.
+const API_ROW_KEY: &str = "_api_row";
+
+/// Mark each row of the API's page with its place in that page. Rows added
+/// later (found locally) carry no mark.
+fn tag_api_rows(result: &mut SearchResponse) {
+    for (index, row) in result.results.iter_mut().enumerate() {
+        match row.metadata.as_mut() {
+            Some(Value::Object(metadata)) => {
+                metadata
+                    .entry(API_ROW_KEY.to_string())
+                    .or_insert_with(|| Value::from(index as u64));
+            }
+            Some(_) => {}
+            None => row.metadata = Some(serde_json::json!({ API_ROW_KEY: index as u64 })),
+        }
+    }
+}
+
+/// A row's place in the API's page, from its compact copy or its metadata.
+fn api_row_of(row: &Value) -> Option<u64> {
+    row.get(API_ROW_KEY)
+        .or_else(|| {
+            row.get("metadata")
+                .and_then(|metadata| metadata.get(API_ROW_KEY))
+        })
+        .and_then(Value::as_u64)
+}
+
+/// A row's place in the API's page, from its metadata.
+fn api_row_of_result(row: &mcp_types::api::SearchResult) -> Option<u64> {
+    row.metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(API_ROW_KEY))
+        .and_then(Value::as_u64)
+}
+
+/// Remove the marks of [`tag_api_rows`] from an answer's rows.
+fn strip_api_row_tags(value: &mut Value) {
+    let Some(rows) = value.get_mut("results").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for row in rows {
+        let Some(object) = row.as_object_mut() else {
+            continue;
+        };
+        object.remove(API_ROW_KEY);
+        let empty = match object.get_mut("metadata") {
+            Some(Value::Object(metadata)) => {
+                metadata.remove(API_ROW_KEY);
+                metadata.is_empty()
+            }
+            _ => false,
+        };
+        if empty {
+            object.remove("metadata");
+        }
+    }
+}
+
+/// Where the page an answer shows starts, and whether a paths page counts
+/// files (an exhaustive search does; a ranked search pages its rows and then
+/// lists their files). Carried in the structured answer as `_page` until the
+/// size cut has run.
+const PAGE_KEY: &str = "_page";
+
+/// What a cut for size took out of a page, and where the next page starts so
+/// that following `next_offset` returns every row once and ends.
+///
+/// Rows: the cut keeps the API's first K rows of the page (by their marks)
+/// and `next_offset` is the page's offset plus K. Paths: the paths kept are
+/// the page's first ones; when the page counts files the next page starts
+/// after them, and when it counts rows no offset leads to the paths left
+/// out, so the answer gives none and says to ask again with a smaller limit.
+fn settle_cut_continuation(
+    structured: &mut Value,
+    page: &Value,
+    rows_before: &[u64],
+    paths_before: usize,
+) {
+    let offset = page["offset"].as_i64().unwrap_or(0).max(0);
+    let kept: Vec<u64> = structured
+        .get("results")
+        .and_then(Value::as_array)
+        .map(|rows| rows.iter().filter_map(api_row_of).collect())
+        .unwrap_or_default();
+    let omitted_first = rows_before
+        .iter()
+        .copied()
+        .filter(|row| !kept.contains(row))
+        .min();
+    let Some(object) = structured.as_object_mut() else {
+        return;
+    };
+    if let Some(first_left_out) = omitted_first {
+        if first_left_out == 0 {
+            // Not even the page's first row survived: no offset makes
+            // progress, so none is given.
+            object.remove("next_offset");
+            object.insert("continuation_unavailable".to_string(), Value::Bool(true));
+            return;
+        }
+        // A kept row at or after the first one left out would come again on
+        // the next page: it goes too.
+        if let Some(rows) = object.get_mut("results").and_then(Value::as_array_mut) {
+            rows.retain(|row| api_row_of(row).is_none_or(|place| place < first_left_out));
+        }
+        object.insert(
+            "next_offset".to_string(),
+            Value::from(offset + first_left_out as i64),
+        );
+        object.insert("has_more".to_string(), Value::Bool(true));
+        let left = object
+            .get("results")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if let Some(report) = object
+            .get_mut("structured_budget")
+            .and_then(Value::as_object_mut)
+        {
+            report.insert(
+                "result_rows_omitted".to_string(),
+                Value::from(rows_before.len().saturating_sub(left)),
+            );
+        }
+        return;
+    }
+    let paths_after = object
+        .get("paths")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if paths_after < paths_before {
+        if let Some(report) = object
+            .get_mut("structured_budget")
+            .and_then(Value::as_object_mut)
+        {
+            report.insert(
+                "paths_omitted".to_string(),
+                Value::from(paths_before - paths_after),
+            );
+        }
+        object.insert("has_more".to_string(), Value::Bool(true));
+        if page["paths_count_files"].as_bool() == Some(true) {
+            object.insert(
+                "next_offset".to_string(),
+                Value::from(offset + paths_after as i64),
+            );
+        } else {
+            object.remove("next_offset");
+            object.insert(
+                "continuation_note".to_string(),
+                Value::from(format!(
+                    "The paths were cut for size and this page counts rows, not files: ask again with limit={} to page through them.",
+                    paths_after.max(1)
+                )),
+            );
+        }
+    }
+}
+
 /// One rendered row of the text answer, if it is added: a row is added when
 /// it fits in what is left of the budget.
 fn fit_text_row(text_len: usize, line: String, budget: usize, first: bool) -> Option<String> {
@@ -10514,6 +10708,7 @@ fn strict_result_row(row: &Value, answer: &StrictAnswer<'_>, with_score: bool) -
     let Some(source) = row.as_object() else {
         return row.clone();
     };
+    let api_row = api_row_of(row);
     let minimal = answer
         .output_format
         .is_some_and(|format| format.eq_ignore_ascii_case("minimal"));
@@ -10570,7 +10765,8 @@ fn strict_result_row(row: &Value, answer: &StrictAnswer<'_>, with_score: bool) -
             // The default origin is the server's index.
             Some(Value::String(origin)) if key == "origin" && origin == "server_index" => {}
             // `minimal` is where a row is, without its text.
-            Some(_) if minimal && matches!(key, "content" | "snippet" | "end_line") => {}
+            // A title can hold a line of source: in `minimal` it is text too.
+            Some(_) if minimal && matches!(key, "content" | "snippet" | "end_line" | "title") => {}
             // An end line says where content stops: without content it says nothing.
             Some(_) if key == "end_line" && !has_text("content") => {}
             Some(value) => {
@@ -10641,6 +10837,9 @@ fn strict_result_row(row: &Value, answer: &StrictAnswer<'_>, with_score: bool) -
         if let Some(score) = source.get("score").filter(|score| score.is_number()) {
             compact.insert("score".to_string(), score.clone());
         }
+    }
+    if let Some(place) = api_row {
+        compact.insert(API_ROW_KEY.to_string(), Value::from(place));
     }
     Value::Object(compact)
 }
@@ -14619,6 +14818,7 @@ impl SearchTool {
                 }
             })?;
         ensure_search_query_echo(&mut result, &input.query);
+        tag_api_rows(&mut result);
         normalize_count_index_trust(&mut result, base_params.output_format.as_deref());
         let checkout_scope_confirmed = if checkout_scope_requested {
             checkout_routing_scope.as_ref().is_some_and(|expected| {
@@ -15516,6 +15716,7 @@ impl SearchTool {
                             !retry_result.results.is_empty() || retry_result.total.unwrap_or(0) > 0;
                         if retry_has_hits {
                             result = retry_result;
+                            tag_api_rows(&mut result);
                             executed_mode = retry_executed_mode;
                             no_hits = false;
                             mode_fallback_note = append_note(
@@ -16047,6 +16248,10 @@ impl SearchTool {
                 .query_time_ms
                 .map(|ms| format!(" in {}ms", ms))
                 .unwrap_or_default();
+            // Where the compact header is, so a page the text cuts for its
+            // budget can say how many rows it lists.
+            let mut strict_header_at: Option<(usize, usize)> = None;
+            let mut text_listed: Option<usize> = None;
             let unchecked = regex_unchecked_rows(&result.results);
             // A row the server checked and found without the text is marked
             // when another row of the page holds it: there the mark tells the
@@ -16073,7 +16278,7 @@ impl SearchTool {
                     &timing,
                 ));
             } else if strict_answer {
-                text.push_str(&strict_results_header(
+                let header = strict_results_header(
                     total,
                     result.results.len().max(result.paths.len()),
                     count_only_output,
@@ -16081,7 +16286,9 @@ impl SearchTool {
                     &input.query,
                     executed_mode.as_str(),
                     result.query_time_ms,
-                ));
+                );
+                strict_header_at = Some((text.len(), text.len() + header.len()));
+                text.push_str(&header);
             } else {
                 text.push_str(&format!(
                     "\u{1f50d} {} results for \"{}\" ({} search{}):\n\n",
@@ -16156,10 +16363,21 @@ impl SearchTool {
                     let Some(line) =
                         fit_text_row(text.len(), line, search_text_output_budget(), idx == 0)
                     else {
-                        text.push_str(&format!(
-                            "… +{} more path(s) omitted to stay within the output budget; the structured `paths` list them.\n",
-                            result.paths.len() - idx
-                        ));
+                        // A client with the text alone is told where the
+                        // paths left out are: after these on a page that
+                        // counts files, else on a smaller page.
+                        let left = result.paths.len() - idx;
+                        if executed_mode == SearchMode::Exhaustive {
+                            text.push_str(&format!(
+                                "… +{left} more path(s) omitted to stay within the output budget. Pass offset={} for them.\n",
+                                page_offset as usize + idx
+                            ));
+                        } else {
+                            text.push_str(&format!(
+                                "… +{left} more path(s) omitted to stay within the output budget; ask again with limit={idx} to page through them.\n"
+                            ));
+                        }
+                        text_listed = Some(idx);
                         break;
                     };
                     text.push_str(&line);
@@ -16168,6 +16386,8 @@ impl SearchTool {
                     if let Some(note) = &past_end_note {
                         text.push_str(note);
                     }
+                } else if text_listed.is_some() {
+                    // The note above says where the next paths are.
                 } else if strict_answer && result.has_more != Some(false) {
                     if let Some(next) = result.next_offset.filter(|next| *next > page_offset) {
                         text.push_str(&format!("More: offset={next}\n"));
@@ -16215,6 +16435,8 @@ impl SearchTool {
                 let output_budget = search_text_output_budget();
                 let mut idx = 0;
                 let mut omitted_rows = 0usize;
+                let mut printed: Vec<(String, Option<u64>)> = Vec::new();
+                let mut printed_len = 0usize;
                 // Only the API's own scores are shown: a row the tool found
                 // itself in the checkout has none.
                 let api_scored: Vec<&mcp_types::api::SearchResult> = code_results
@@ -16251,18 +16473,41 @@ impl SearchTool {
                         line,
                         (mark_lacking_rows && row_lacks_text(item)).then_some(LACKS_TEXT_ROW_LABEL),
                     );
-                    let Some(line) = fit_text_row(text.len(), line, output_budget, idx == 0) else {
+                    let Some(line) =
+                        fit_text_row(text.len() + printed_len, line, output_budget, idx == 0)
+                    else {
                         omitted_rows = code_results.len().saturating_sub(idx);
                         break;
                     };
-                    text.push_str(&line);
+                    printed_len += line.len();
+                    printed.push((line, api_row_of_result(item)));
                     idx += 1;
                 }
+                // A page the text cuts lists the API's first rows of the page
+                // only, so the next page starts at the first row left out and
+                // no row comes twice.
+                let mut next_row_offset = None;
                 if omitted_rows > 0 {
-                    let next_offset = resolved_offset.unwrap_or(0).max(0) as usize + idx;
+                    if let Some(first_left_out) = code_results[idx..]
+                        .iter()
+                        .filter_map(|item| api_row_of_result(item))
+                        .min()
+                    {
+                        printed
+                            .retain(|(_, place)| place.is_none_or(|place| place < first_left_out));
+                        next_row_offset = Some(page_offset as usize + first_left_out as usize);
+                    }
+                    text_listed = Some(printed.len());
+                }
+                for (line, _) in &printed {
+                    text.push_str(line);
+                }
+                if omitted_rows > 0 {
+                    let next_offset = next_row_offset.unwrap_or(page_offset as usize + idx);
                     text.push_str(&format!(
                         "… +{} more result(s) omitted to stay within the output budget. Paginate with offset={}, or use output_format=\"paths\"/\"minimal\".\n",
-                        omitted_rows, next_offset
+                        code_results.len() - printed.len(),
+                        next_offset
                     ));
                 } else {
                     // The header counts every match: say when fewer are listed
@@ -16311,12 +16556,31 @@ impl SearchTool {
                 }
             }
 
+            // A page the text cut for its budget says in its header how many
+            // rows or paths it lists.
+            if let (Some((start, end)), Some(listed)) = (strict_header_at, text_listed) {
+                let header = strict_results_header(
+                    total,
+                    listed,
+                    count_only_output,
+                    count_only_output && result.count_is_lower_bound == Some(true),
+                    &input.query,
+                    executed_mode.as_str(),
+                    result.query_time_ms,
+                );
+                text.replace_range(start..end, &header);
+            }
+
             // Verbose mode includes full JSON payload in text for debugging.
             // Concise mode keeps this in structured content only. The dump is
             // skipped when it would exceed the output budget — the same data
             // is always available in structured content.
             if !concise_text && !requested_paths_output {
-                if let Ok(json) = serde_json::to_string(&result) {
+                let dump = serde_json::to_value(&result).map(|mut value| {
+                    strip_api_row_tags(&mut value);
+                    value.to_string()
+                });
+                if let Ok(json) = dump {
                     if text.len() + json.len() <= search_text_output_budget() {
                         text.push_str("\n--- Full Results ---\n");
                         text.push_str(&json);
@@ -17009,6 +17273,16 @@ impl SearchTool {
                 block.push('\n');
             }
             text.insert_str(strict_notice_at, &block);
+        }
+        let mut structured = structured;
+        if let Some(object) = structured.as_object_mut() {
+            object.insert(
+                PAGE_KEY.to_string(),
+                serde_json::json!({
+                    "offset": resolved_offset.unwrap_or(0).max(0),
+                    "paths_count_files": executed_mode == SearchMode::Exhaustive,
+                }),
+            );
         }
         let (text, structured) = budget_search_tool_payload(text, structured);
         record_stage_ms("handler_ms", handler_started.elapsed());

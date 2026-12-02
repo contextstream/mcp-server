@@ -10333,6 +10333,236 @@ mod scope_widening_tests {
         }
     }
 
+    /// A search tool on a local checkout (the stdio server: it reads the
+    /// files it finds), against `base_url`.
+    async fn local_checkout_tool(
+        base_url: &str,
+        workspace: Uuid,
+        project: Uuid,
+        folder: &std::path::Path,
+    ) -> SearchTool {
+        let mut config = TestFixtures::test_config();
+        config.api_url = base_url.to_string();
+        config.default_workspace_id = Some(workspace);
+        config.default_project_id = Some(project);
+        let client = ContextStreamClient::new(config.clone());
+        let session = Arc::new(SessionManager::new(client.clone(), config));
+        session
+            .update_scope(
+                Some(workspace),
+                Some(project),
+                Some(folder.to_string_lossy().into_owned()),
+            )
+            .await;
+        let keeper = create_mock_index_keeper(&client, &session);
+        SearchTool::new(
+            client,
+            session,
+            keeper,
+            mcp_types::atlas_layer::noop_layer(),
+        )
+    }
+
+    /// A client on stdio gets the text alone. Whatever the structured
+    /// answer says that changes how far the rows can be trusted, the text
+    /// says before its first row: that the server answered from a fallback
+    /// and why, the state of an index that is not ready, a linked workspace
+    /// that shares no code or was not read, a scan that did not read every
+    /// file. On a small answer and on one cut for size alike.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_trust_notice_of_the_structured_answer_is_in_the_text_before_the_rows() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                let request: Value = serde_json::from_str(body).unwrap_or_default();
+                let query = request["query"].as_str().unwrap_or_default().to_string();
+                let many = request["limit"].as_i64().unwrap_or(0) > 50;
+                let rows: Vec<Value> = (1..=if many { 100 } else { 2 })
+                    .map(|n| {
+                        let filler: String = if many {
+                            (0..12)
+                                .map(|i| format!("    let value_{i} = \"{}\";\n", "x".repeat(90)))
+                                .collect()
+                        } else {
+                            String::new()
+                        };
+                        json!({
+                            "id": "", "file_path": format!("src/case/row_{n}.rs"), "start_line": n,
+                            "score": 1.0, "content": format!("fn {query}() {{\n{filler}}}"),
+                        })
+                    })
+                    .collect();
+                let total = rows.len();
+                let mut answer = json!({"results": rows, "total": total, "query_time_ms": 9});
+                match query.as_str() {
+                    "fallback_case_fn" => {
+                        answer["fallback_used"] = json!(true);
+                        answer["fallback_reason"] = json!("lexical_index_unavailable");
+                    }
+                    "unavailable_index_fn" => {
+                        answer["project_index_state"] = json!("unavailable");
+                    }
+                    "stale_index_fn" => answer["project_index_state"] = json!("stale"),
+                    "no_code_fn" => {
+                        answer["linked_workspaces"] = json!([{"workspace_id": "w-3", "name": "Legal",
+                            "include_code": false, "status": "ok", "hits": 0}]);
+                    }
+                    "timed_out_fn" => {
+                        answer["linked_workspaces"] = json!([{"workspace_id": "w-2", "name": "Design",
+                            "include_code": true, "status": "timed_out", "hits": 0}]);
+                    }
+                    _ => {
+                        answer["literal_match"] = json!({
+                            "found": true, "complete": false, "lines": 35, "files": 16,
+                            "case_sensitive": true, "whole_query": true, "text": query,
+                            "incomplete_reason": "3 files over 5 MiB are not indexed, so they were not searched",
+                            "statement": "The scan is incomplete: 3 files over 5 MiB are not indexed, so they were not searched.",
+                        });
+                    }
+                }
+                return (200, answer.to_string());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+
+        // The query, where the structured answer says the notice, what it
+        // says there, and the words of it the text must hold.
+        let cases: [(&str, &str, Value, &str); 6] = [
+            (
+                "fallback_case_fn",
+                "/fallback_reason",
+                json!("lexical_index_unavailable"),
+                "lexical_index_unavailable",
+            ),
+            (
+                "unavailable_index_fn",
+                "/project_index_state",
+                json!("unavailable"),
+                "unavailable",
+            ),
+            (
+                "stale_index_fn",
+                "/project_index_state",
+                json!("stale"),
+                "stale",
+            ),
+            (
+                "no_code_fn",
+                "/searched_also",
+                Value::Null,
+                "Legal (shares no code)",
+            ),
+            (
+                "timed_out_fn",
+                "/searched_also",
+                Value::Null,
+                "Design (not read in time)",
+            ),
+            (
+                "incomplete_scan_fn",
+                "/literal_match/complete",
+                json!(false),
+                "3 files over 5 MiB are not indexed",
+            ),
+        ];
+        for limit in [5, 100] {
+            for (query, pointer, said, words) in &cases {
+                let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                    tool.execute(json!({"query": query, "limit": limit, "mode": "keyword"}))
+                })
+                .await
+                .expect("the search answers");
+                let text = text_of(&result);
+                let structured = result.structured_content.as_ref().unwrap();
+                let in_structured = structured.pointer(pointer).cloned().unwrap_or(Value::Null);
+                if said.is_null() {
+                    assert!(
+                        in_structured
+                            .as_str()
+                            .is_some_and(|line| line.contains(words)),
+                        "{query} limit {limit}: {pointer} in {structured}"
+                    );
+                } else {
+                    assert_eq!(&in_structured, said, "{query} limit {limit}: {structured}");
+                }
+                let first_row_at = text
+                    .find("src/case/row_1.rs")
+                    .unwrap_or_else(|| panic!("{query} limit {limit}: {text}"));
+                let notice_at = text.find(words).unwrap_or_else(|| {
+                    panic!(
+                        "{query} limit {limit}: the text does not say \"{words}\": {}",
+                        text.chars().take(700).collect::<String>()
+                    )
+                });
+                assert!(
+                    notice_at < first_row_at,
+                    "{query} limit {limit}: \"{words}\" is after the rows: {}",
+                    text.chars().take(700).collect::<String>()
+                );
+            }
+        }
+    }
+
+    /// On a local checkout the service is asked about the checkout itself.
+    /// When it does not confirm that it searched it, the structured answer
+    /// says so (`scope_reliability`), and the text must say it too, before
+    /// the rows: the rows then come from the committed index, not from the
+    /// files as they are on disk.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unconfirmed_checkout_is_said_in_the_text_before_the_rows() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("src")).unwrap();
+        std::fs::write(
+            temp.path().join("src/lib.rs"),
+            "fn unconfirmed_checkout_fn() {}\n",
+        )
+        .unwrap();
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({
+                        "results": [{"id": "", "file_path": "src/lib.rs", "start_line": 1,
+                                     "content": "fn unconfirmed_checkout_fn() {}", "score": 1.0}],
+                        "total": 1, "project_index_state": "ready",
+                    })
+                    .to_string(),
+                );
+            }
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let tool = local_checkout_tool(&server.base_url, workspace, project, temp.path()).await;
+        let result = tool
+            .execute(json!({
+                "query": "unconfirmed_checkout_fn", "mode": "keyword", "limit": 5,
+                "project_id": project, "workspace_id": workspace,
+            }))
+            .await
+            .expect("the search answers");
+        let text = text_of(&result);
+        let structured = result.structured_content.as_ref().unwrap();
+        assert_eq!(
+            structured["scope_reliability"]["reason"], "checkout_not_attested",
+            "{structured}"
+        );
+        let row_at = text.find("src/lib.rs").unwrap_or_else(|| panic!("{text}"));
+        let notice_at = text
+            .find("did not confirm it searched this checkout")
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(notice_at < row_at, "{text}");
+    }
+
     /// An exhaustive search of an identifier that names no format resolves
     /// to `minimal`: the compact answer follows the format the search
     /// resolved to, so its rows carry no text.

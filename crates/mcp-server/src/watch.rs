@@ -48,7 +48,6 @@ use uuid::Uuid;
 use crate::hook_handlers::dirty_drain::{
     self, PendingSubmissionMode, PendingSubmissionReservation, WatchSubmissionRetry, WATCH_ORIGIN,
 };
-use crate::hook_handlers::post_tool_use::should_index;
 
 /// Quiet window after the last change before a project is re-ingested.
 const DEBOUNCE: Duration = Duration::from_millis(1500);
@@ -1401,10 +1400,6 @@ fn targeted_watch_delta(root: &Path, changed: &HashSet<PathBuf>) -> TargetedWatc
 
     for path in changed {
         let path_str = path.to_string_lossy();
-        if !should_index(&path_str) {
-            delta.rejected += 1;
-            continue;
-        }
         match ContextStreamClient::targeted_text_file_decision(&root_str, &path_str) {
             TargetedFileDecision::Upload(payload) => {
                 delta.files.push(payload);
@@ -4250,5 +4245,78 @@ mod tests {
         assert!(delta.deleted_paths.is_empty());
         assert!(delta.completed_paths.is_empty());
         assert_eq!(delta.rejected, 1);
+    }
+
+    #[test]
+    fn live_selection_matches_full_scan_for_watch_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_COMMON_DIR")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "watch@example.invalid"]);
+        git(&["config", "user.name", "Watch"]);
+        std::fs::write(root.join(".gitignore"), "/custom/*\n").unwrap();
+        std::fs::write(root.join(".ignore"), "/options/\n").unwrap();
+        std::fs::create_dir_all(root.join("custom/conf")).unwrap();
+        std::fs::create_dir_all(root.join("options")).unwrap();
+        let selected_rels = [
+            "home.tmpl",
+            "index.gohtml",
+            "go.mod",
+            "app.conf",
+            "custom/conf/app.example.conf",
+        ];
+        let rejected_rels = [
+            "blob.tmpl",
+            "options/excluded.tmpl",
+            "oversized.tmpl",
+            "secret.key",
+        ];
+        for rel in selected_rels {
+            std::fs::write(root.join(rel), format!("content for {rel}\n")).unwrap();
+        }
+        std::fs::write(root.join("options/excluded.tmpl"), "ignored by .ignore\n").unwrap();
+        std::fs::write(root.join("blob.tmpl"), [0x00, 0xff, 0xfe]).unwrap();
+        std::fs::write(root.join("oversized.tmpl"), vec![b'a'; 5 * 1024 * 1024 + 1]).unwrap();
+        std::fs::write(root.join("secret.key"), "placeholder\n").unwrap();
+        let mut add = vec!["add", "-f", ".gitignore", ".ignore"];
+        add.extend(selected_rels);
+        add.extend(rejected_rels);
+        git(&add);
+        git(&["commit", "-qm", "init"]);
+
+        let changed: HashSet<PathBuf> = selected_rels
+            .iter()
+            .chain(&rejected_rels)
+            .map(|rel| root.join(rel))
+            .collect();
+        let mut delta = targeted_watch_delta(root, &changed);
+        let mut uploaded: Vec<String> = delta
+            .files
+            .iter()
+            .filter_map(|file| file["path"].as_str().map(str::to_string))
+            .collect();
+        uploaded.sort();
+        let mut expected_selected: Vec<String> =
+            selected_rels.iter().map(|s| s.to_string()).collect();
+        expected_selected.sort();
+        assert_eq!(uploaded, expected_selected);
+        delta.deleted_paths.sort();
+        assert_eq!(delta.deleted_paths, rejected_rels);
+        assert_eq!(delta.rejected, 0);
     }
 }

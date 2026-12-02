@@ -11235,6 +11235,264 @@ mod scope_widening_tests {
         );
     }
 
+    /// A row of a linked workspace is listed only on evidence that it is a
+    /// match, says when the server did not check it, belongs to the
+    /// workspace its id names, and keeps the line its metadata gives. A
+    /// workspace report that is partial says no more than it holds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_linked_row_is_listed_on_evidence_and_under_its_own_workspace() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let linked = |id: &str, name: Option<&str>, extra: Value| {
+            let mut metadata = json!({"linked": true, "workspace_id": id});
+            if let Some(name) = name {
+                metadata["workspace_name"] = json!(name);
+            }
+            for (key, value) in extra.as_object().cloned().unwrap_or_default() {
+                metadata[key] = value;
+            }
+            metadata
+        };
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if !line.contains("/search/") {
+                return (404, json!({"error": "not found"}).to_string());
+            }
+            let primary = json!([{"id": "", "file_path": "src/main.rs", "start_line": 1,
+                                  "content": "foo.bar handle_upload allow access", "score": 1.0}]);
+            let answer = if body.contains("foo\\\\.bar") {
+                json!({
+                    "results": primary, "total": 1,
+                    "linked_results": [
+                        {"id": "", "file_path": "lib/x.rs", "start_line": 3, "content": "fn unrelated()",
+                         "metadata": linked("w-1", Some("Product"), json!({}))},
+                        {"id": "", "file_path": "lib/y.rs", "start_line": 5, "content": "foo\nbar",
+                         "metadata": linked("w-1", Some("Product"), json!({"literal_verified": false}))},
+                        {"id": "", "file_path": "lib/z.rs", "start_line": 9, "content": "let v = foo.bar;",
+                         "metadata": linked("w-1", Some("Product"), json!({"literal_verified": false}))},
+                    ],
+                    "linked_workspaces": [
+                        {"workspace_id": "w-1", "name": "Product", "include_code": true, "status": "ok", "hits": 3}
+                    ],
+                })
+            } else if body.contains("allow access") {
+                json!({
+                    "results": primary, "total": 1,
+                    "linked_results": [
+                        {"id": "", "file_path": "lib/deny.rs", "start_line": 2,
+                         "content": "access denied\nallow later",
+                         "metadata": linked("w-1", Some("Product"), json!({}))},
+                    ],
+                    "linked_workspaces": [
+                        {"workspace_id": "w-1", "name": "Product", "include_code": true, "status": "ok", "hits": 1}
+                    ],
+                })
+            } else {
+                json!({
+                    "results": primary, "total": 1,
+                    "linked_results": [
+                        {"id": "", "file_path": "lib/a.rs", "start_line": 7, "content": "handle_upload()",
+                         "metadata": linked("w-1", None, json!({"literal_match": "exact"}))},
+                        {"id": "", "file_path": "lib/l1.rs", "start_line": 1, "content": "handle_upload(1)",
+                         "metadata": linked("w-5", Some("Lab"), json!({}))},
+                        {"id": "", "file_path": "lib/l2.rs", "start_line": 2, "content": "handle_upload(2)",
+                         "metadata": linked("w-5", Some("Lab"), json!({}))},
+                        {"id": "", "file_path": "lib/d.rs", "snippet": "handle_upload(x)",
+                         "metadata": linked("w-6", Some("Docs"), json!({"start_line": 20}))},
+                    ],
+                    "linked_workspaces": [
+                        {"workspace_id": "w-1", "name": "Design", "include_code": true, "status": "ok"},
+                        {"workspace_id": "w-2", "name": "Design", "include_code": true, "status": "ok", "hits": 0},
+                        {"workspace_id": "w-3", "status": "timed_out"},
+                        {"workspace_id": "w-4", "name": "Ops", "include_code": true},
+                        {"workspace_id": "w-5", "name": "Lab", "include_code": true, "status": "ok", "hits": 10},
+                        {"workspace_id": "w-6", "name": "Docs", "include_code": true, "status": "ok", "hits": 1},
+                    ],
+                })
+            };
+            (200, answer.to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let ask = |arguments: Value| {
+            let tool = &tool;
+            async move {
+                let result =
+                    mcp_client::run_with_auth_override(key_only_auth(), || tool.execute(arguments))
+                        .await
+                        .expect("the search answers");
+                (
+                    text_of(&result),
+                    result
+                        .structured_content
+                        .clone()
+                        .expect("structured answer"),
+                )
+            }
+        };
+
+        // A pattern: no evidence, or the words on two lines, is no match; a
+        // row the regex matches is listed and marked as not checked.
+        let (text, structured) = ask(json!({"query": "foo\\.bar", "mode": "pattern"})).await;
+        assert!(!text.contains("lib/x.rs"), "{text}");
+        assert!(!text.contains("lib/y.rs"), "{text}");
+        let z = text
+            .lines()
+            .find(|line| line.contains("lib/z.rs:9"))
+            .expect("z listed");
+        assert!(z.contains("not checked"), "{text}");
+        let hits = structured["linked_results"]
+            .as_array()
+            .expect("linked rows");
+        assert_eq!(hits.len(), 1, "{structured}");
+        assert_eq!(hits[0]["unverified"], true, "{structured}");
+
+        // Quoted exact text is held as written, not word by word.
+        let (text, _) = ask(json!({"query": "\"allow access\"", "mode": "keyword"})).await;
+        assert!(!text.contains("lib/deny.rs"), "{text}");
+
+        // Workspaces by id; partial reports say no more than they hold.
+        let (text, structured) = ask(json!({"query": "handle_upload", "mode": "keyword"})).await;
+        let a = text
+            .lines()
+            .find(|line| line.contains("lib/a.rs:7"))
+            .expect("a listed");
+        assert!(a.contains("from Design"), "{text}");
+        assert_eq!(text.matches("no match").count(), 1, "{text}");
+        assert!(text.contains("not read in time"), "{text}");
+        assert!(!text.contains("Ops (no match)"), "{text}");
+        assert!(text.contains("Lab (8"), "{text}");
+        assert!(text.contains("lib/d.rs:20"), "{text}");
+        let a_hit = structured["linked_results"]
+            .as_array()
+            .and_then(|hits| hits.iter().find(|hit| hit["file_path"] == "lib/a.rs"))
+            .cloned()
+            .expect("a in the structured answer");
+        assert_eq!(a_hit["workspace_id"], "w-1", "{structured}");
+        assert_eq!(a_hit["workspace_name"], "Design", "{structured}");
+    }
+
+    /// One rule says what a quoted literal is, for routing and for the text
+    /// sent to the API: one pair of quotes (or backticks) around the whole
+    /// query, an escaped quote inside it being part of the text. Two quoted
+    /// terms are not one literal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_quoted_literal_is_one_thing_to_routing_and_to_the_api() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({"results": [{"id": "", "file_path": "src/a.rs", "start_line": 1,
+                                        "content": "x", "score": 0.5}], "total": 1})
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let searches = |query: &'static str| {
+            let (tool, server) = (&tool, &server);
+            async move {
+                let before = server.requests.lock().unwrap().len();
+                mcp_client::run_with_auth_override(key_only_auth(), || {
+                    tool.execute(json!({"query": query, "limit": 5}))
+                })
+                .await
+                .expect("the search answers");
+                server.requests.lock().unwrap()[before..]
+                    .iter()
+                    .filter(|(line, _)| line.contains("/search/"))
+                    .map(|(line, body)| {
+                        let body: Value = serde_json::from_str(body).unwrap_or_default();
+                        (
+                            line.clone(),
+                            body["query"].as_str().unwrap_or_default().to_string(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        // Two quoted terms: never the text between the first and last quote.
+        let sent = searches("\"foo\" or \"bar\"").await;
+        assert!(!sent.is_empty());
+        for (line, query) in &sent {
+            assert_ne!(query, "foo\" or \"bar", "{line}");
+        }
+
+        // A backtick-wrapped command is exact text, sent without backticks.
+        let sent = searches("`cargo build --release`").await;
+        assert!(sent[0].0.contains("keyword"), "{sent:?}");
+        assert_eq!(sent[0].1, "cargo build --release", "{sent:?}");
+
+        // An escaped quote inside a quoted literal is part of the literal.
+        let sent = searches("\"log \\\"file\\\" missing\"").await;
+        assert!(sent[0].0.contains("keyword"), "{sent:?}");
+        assert_eq!(sent[0].1, "log \"file\" missing", "{sent:?}");
+    }
+
+    /// `confidence: "low"` says the server checked the top row and it does
+    /// not hold the text; a low score alone does not say that.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn low_confidence_is_said_only_of_a_row_the_server_checked() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                let label = if body.contains("WidgetLabelled") {
+                    json!({"literal_match": "none"})
+                } else {
+                    json!({})
+                };
+                return (
+                    200,
+                    json!({
+                        "results": [
+                            {"id": "a", "file_path": "src/a.rs", "start_line": 3, "score": 0.35,
+                             "content": "struct Widget;", "metadata": label},
+                            {"id": "b", "file_path": "src/b.rs", "start_line": 9, "score": 0.30,
+                             "content": "impl Widget {}"},
+                        ],
+                        "total": 2,
+                    })
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        for (query, low) in [("WidgetScored", false), ("WidgetLabelled", true)] {
+            let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(json!({"query": query, "mode": "keyword", "limit": 2}))
+            })
+            .await
+            .expect("the search answers");
+            let text = text_of(&result);
+            let structured = result.structured_content.clone().expect("structured");
+            assert_eq!(
+                structured.get("confidence").is_some(),
+                low,
+                "{query}: {structured}"
+            );
+            assert_eq!(text.contains("[CONFIDENCE]"), low, "{query}: {text}");
+        }
+    }
+
     /// An exhaustive search of an identifier that names no format resolves
     /// to `minimal`: the compact answer follows the format the search
     /// resolved to, so its rows carry no text.

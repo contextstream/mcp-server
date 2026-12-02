@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.133
+
+- A shell command that changed files, and the end of a turn, no longer wait for the index upload (each used to take 1.7 to 3.5 s); the upload goes out in the background.
+- A new session's first message needs one ContextStream call: `init` with a context hint grounds it, and `context` is used from the second message on.
+- Session start no longer repeats the workflow when your global rules file already holds it. The rules text changed, so run `contextstream-mcp update` to refresh installed rules.
+
 ## 1.0.132
 
 - Claude Code reads your repository's AGENTS.md again: ContextStream's project block now lives in `.claude/rules/contextstream.md`, and `contextstream-mcp update` moves it there. The rules text changed, so installs show a rules notice until `update` runs.

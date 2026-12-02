@@ -376,22 +376,31 @@ impl ApiSource<'_> {
         }
     }
 
-    async fn search(&self, mode: &str, query: &str, limit: usize) -> Vec<IndexHit> {
+    async fn search(
+        &self,
+        mode: &str,
+        query: &str,
+        limit: usize,
+        timeout: Duration,
+    ) -> Vec<IndexHit> {
         let query: String = query.chars().take(300).collect();
         let body = json!({
             "query": query,
             "limit": limit,
             "search_type": mode,
             "filters": {},
+            // This project's own code only: the pass over linked workspaces
+            // can hold a search's answer for a second and adds nothing here.
+            "linked": false,
             "workspace_id": self.workspace_id,
             "project_id": self.project_id,
         });
         let answer = tokio::time::timeout(
-            SEARCH_TIMEOUT,
+            timeout,
             self.client.post_with_options::<Value, _>(
                 &format!("/search/{mode}"),
                 body,
-                self.options(SEARCH_TIMEOUT),
+                self.options(timeout),
             ),
         )
         .await;
@@ -430,11 +439,12 @@ fn payload(answer: &Value) -> &Value {
 #[async_trait]
 impl MapSource for ApiSource<'_> {
     async fn semantic(&self, query: &str, limit: usize) -> Vec<IndexHit> {
-        self.search("semantic", query, limit).await
+        self.search("semantic", query, limit, SEARCH_TIMEOUT).await
     }
 
     async fn keyword(&self, query: &str, limit: usize) -> Vec<IndexHit> {
-        self.search("keyword", query, limit).await
+        // Only a call site's line rides on this: it gets a graph read's time.
+        self.search("keyword", query, limit, GRAPH_TIMEOUT).await
     }
 
     async fn neighbors(&self, function_id: &str) -> Neighbors {

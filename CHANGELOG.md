@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- Knowledge answers show a record instead of its first 150 to 200 characters. `memory(action="decisions")`, `memory(action="search")`, `session(action="recall")`, `session(action="decision_trace")` and `session(action="get_lessons")` show an item of up to 1,200 characters whole and a longer one up to the end of a sentence, marked `[excerpt: N of M characters; read the rest with memory(action="get_node", node_id="...")]` (`get_event` for an event or a lesson, `get_doc` for a doc). One answer shows at most 6,000 characters of item text (12,000 for lessons); an item past that keeps its title and id and names the call that reads it.
+- `memory(action="search")` shows a decision's own text (a node row repeated its title and an event row showed nothing), and each row is shown under the id its read call takes.
+- `memory(action="get_node")` and `memory(action="get_event")` show a decision's rationale and alternatives, or say that no rationale was recorded.
+- `session_capture` takes `rationale` and `alternatives` for a decision. The capture stays a memory event and keeps every other field it was given. A decision saved without a rationale says so in its answer, and readers are told `rationale: none recorded`. Nothing is read out of a decision's text as its rationale.
+- `session(action="capture")` no longer drops `provenance`, `code_refs` or `importance` from a decision that also carries a rationale: such a capture is saved as a memory event that carries all of them. A field a capture cannot keep (`category` or `supersedes` on a decision saved as an event) is named in the answer on a `[NOT_SAVED]` line.
+- When the API answers a new decision with one it already holds under that title (`deduplicated: true`), the answer says so on a `[DEDUPLICATED]` line and no longer reports the new rationale as saved.
+- `context` and the plan-agent hook cut a long decision or memory item where a sentence ends and give each listed item an equal share of the section, instead of cutting each mid-word.
+
+**Changed in structured content (migration):**
+
+- `memory(action="search")`: `doc_matches[].content` is removed. Each matched doc carries `content_chars` and a `preview` of at most 200 characters, as `list_docs` rows do. To read a doc, call `memory(action="get_doc", doc_id=...)`; the doc's row in `results[]` carries its first 1,200 characters and that call.
+- `memory(action="search")`: `results[].preview` holds up to 1,200 characters (150 before) and is `null` for a row whose text the answer does not show (the answer's 6,000 characters are used, or the same long text is shown in a row above). New fields on each row: `content_chars`, `truncated`, `read_with` (the call that reads the record) and `read_more` (the marker, when the text is cut or not shown).
+- `memory(action="search")`: `resolved_doc` (the doc a query names) carries one window of at most 40,000 characters with a `content_window` object, as `get_doc` does, instead of the whole doc.
+- `session_capture` and `session(action="capture")` with `event_type="decision"`: the answer gains `rationale_status` (`given`, `not_recorded`, or `existing_decision_returned` for a typed decision the API deduplicated). A capture that could not keep a field gains `not_saved`.
+- `session(action="capture")` of a decision with a rationale and `provenance`, `code_refs` or `importance`: answered as a memory event (`operation_status.operation` is `session_capture`, the id is the event's) instead of as a typed decision.
+
 ## 1.0.136
 
 - `contextstream-mcp doctor` and `setup` no longer stop with no output when a Codex hook exits before reading its input.

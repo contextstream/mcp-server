@@ -16,7 +16,10 @@
 //!   checkout (`mcp_client::frames`), answers what the service asks for of the
 //!   checkout, and returns the result the service made. The service's
 //!   heartbeats become progress notifications. When the service does not run
-//!   the call, or cannot be reached, the caller is told to do it itself.
+//!   the call, or cannot be reached, the caller is told to do it itself. When
+//!   the stream of a run the service keeps breaks before its result, the call
+//!   is made again with the run's key and the run is joined where its output
+//!   stopped ([`drive_run`]).
 //!
 //! A caller that gives up on a call (its own timeout came first) and asks the
 //! same thing again, of the same checkout, is handed the finished result
@@ -993,6 +996,21 @@ pub enum CallRefusal {
 }
 
 impl CallRefusal {
+    /// Why the call was not taken, in one line.
+    pub fn reason(&self) -> String {
+        match self {
+            Self::OutOfCredits => CREDIT_MESSAGE.to_string(),
+            Self::Other(result) => result
+                .content
+                .iter()
+                .find_map(|item| match item {
+                    ContentItem::Text { text } => frames::display_text(text),
+                    _ => None,
+                })
+                .unwrap_or_else(|| "the call was not taken".to_string()),
+        }
+    }
+
     fn into_result(self) -> ToolResult {
         match self {
             Self::OutOfCredits => ToolResult::error(format!(
@@ -1151,6 +1169,8 @@ pub(crate) async fn run_with_trace(
             return done;
         }
     }
+    // What a call that comes back for its run sends again: who the repository is.
+    let checkout_again = checkout.clone().filter(|_| streamed);
     let data = match call_api_with_trace(
         client,
         session,
@@ -1214,6 +1234,18 @@ pub(crate) async fn run_with_trace(
             client,
             workspace_id.as_deref(),
             project_id.as_deref(),
+            || async {
+                call_api_with_trace(
+                    client,
+                    session,
+                    tool,
+                    &arguments,
+                    checkout_again.clone(),
+                    verification_trace_id,
+                )
+                .await
+                .map_err(|refusal| refusal.reason())
+            },
         )
         .await
         {
@@ -1295,20 +1327,8 @@ pub async fn drive_stream(
     delivery: Delivery,
     events: tokio::sync::mpsc::UnboundedSender<Event>,
 ) -> Result<Value, String> {
-    if call.protocol != Some(frames::PROTOCOL) {
-        return Err("its stream is of a kind this client does not know".to_string());
-    }
-    // A variable that changes the command and never leaves this machine: the
-    // stream is not opened, and the caller runs the command here.
-    if let Some(name) = frames::set_here(call.request, |variable| {
-        std::env::var_os(variable).is_some()
-    }) {
-        return Err(format!(
-            "this session sets {name}, which changes what the command does and is never sent"
-        ));
-    }
-    let env = frames::forwarded_env(call.request, |variable| std::env::var(variable).ok());
-    let hello = frames::hello(call.request, snapshot.request_fields(), env, delivery)?;
+    stream_usable(call)?;
+    let hello = hello_of(call, snapshot, delivery)?;
     let deadline = frames::deadline_of(call.request);
     let outcome = async {
         let (socket, pack, environment) = tokio::join!(
@@ -1325,16 +1345,288 @@ pub async fn drive_stream(
     outcome.map_err(|error| reason_of(&error).to_string())
 }
 
+/// Whether the call's stream is one this client opens: a protocol it knows,
+/// and no variable set here that changes the command and is never sent (then
+/// the stream is not opened, and the caller runs the command here).
+fn stream_usable(call: &StreamCall<'_>) -> Result<(), String> {
+    if call.protocol != Some(frames::PROTOCOL) {
+        return Err("its stream is of a kind this client does not know".to_string());
+    }
+    if let Some(name) = frames::set_here(call.request, |variable| {
+        std::env::var_os(variable).is_some()
+    }) {
+        return Err(format!(
+            "this session sets {name}, which changes what the command does and is never sent"
+        ));
+    }
+    Ok(())
+}
+
+/// The hello of a call, before the local environment is added.
+fn hello_of(
+    call: &StreamCall<'_>,
+    snapshot: &CheckoutSnapshot,
+    delivery: Delivery,
+) -> Result<Value, String> {
+    let env = frames::forwarded_env(call.request, |variable| std::env::var(variable).ok());
+    frames::hello(call.request, snapshot.request_fields(), env, delivery)
+}
+
+/// When a call comes back for a run whose stream broke: at once, and once
+/// more two seconds later.
+const REJOIN_WAITS: [Duration; 2] = [Duration::ZERO, Duration::from_secs(2)];
+/// How long after the break a call may still come back. The service keeps a
+/// run for a minute.
+const REJOIN_WINDOW: Duration = Duration::from_secs(50);
+/// How long the API is given to answer the call that comes back.
+const REJOIN_CALL_WAIT: Duration = Duration::from_secs(15);
+/// The most times one run is joined again.
+const REJOINS_MAX: usize = 8;
+/// What the person is told when the stream of a kept run breaks.
+pub const REJOIN_NOTICE: &str = "the connection to the remote run broke; joining the run again";
+
+/// Why a call on a stream came to no result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoResult {
+    /// Why, in the words every caller of a stream is given.
+    pub reason: String,
+    /// How the stream ended, when it was open and ended before a result.
+    pub ended: Option<String>,
+    /// Why the run was not joined again, when a call came back for it.
+    pub not_joined: Option<String>,
+    /// The caller's stop was given: the socket was closed with a closing frame.
+    pub stopped: bool,
+}
+
+impl NoResult {
+    fn plain(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            ended: None,
+            not_joined: None,
+            stopped: false,
+        }
+    }
+
+    fn with_join(&self, mut words: String) -> String {
+        if let Some(why) = &self.not_joined {
+            words.push_str("; the run could not be joined again: ");
+            words.push_str(why);
+        }
+        words
+    }
+
+    /// All of it in one clause: the reason, how the stream ended, and why
+    /// the run was not joined again.
+    pub fn words(&self) -> String {
+        self.with_join(match &self.ended {
+            Some(ended) => format!("{}: {ended}", self.reason),
+            None => self.reason.clone(),
+        })
+    }
+
+    /// The same for a line that already says the run ended without a result:
+    /// how the stream ended (else the reason), and why it was not joined again.
+    pub fn how(&self) -> String {
+        self.with_join(self.ended.clone().unwrap_or_else(|| self.reason.clone()))
+    }
+}
+
+/// What a run on a stream came to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Driven {
+    /// The service's `result` frame.
+    pub frame: Value,
+    /// The API's answer to the call that was given the result, when that was
+    /// a call that came back for the run and not the first one. The run's
+    /// record is that call's.
+    pub joined_call: Option<Value>,
+}
+
+/// [`drive_stream`] for a run a person waits on. Every hello carries the
+/// run's key ([`frames::Run`]). When the stream ends before a result, the
+/// service said it keeps the run and `stop` was not given, the call is made
+/// again (`call_again` asks the API for a new call of the same tool and
+/// arguments, and returns its data or why there is none) with the same key
+/// and what this client holds of the run. A call that is answered `joined`
+/// goes on where the output stopped; `events` is told once per break
+/// ([`Event::Notice`]). A service that no longer has the run, or cannot be
+/// reached in [`REJOIN_WAITS`], ends the call as it ended before, with the
+/// reason. When `stop` is given, the socket is closed with a closing frame so
+/// the service stops the run at once.
+pub async fn drive_run<F, Fut>(
+    call: &StreamCall<'_>,
+    snapshot: &CheckoutSnapshot,
+    delivery: Delivery,
+    events: tokio::sync::mpsc::UnboundedSender<Event>,
+    stop: frames::Stop,
+    mut call_again: F,
+) -> Result<Driven, NoResult>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
+    stream_usable(call).map_err(NoResult::plain)?;
+    let hello = hello_of(call, snapshot, delivery).map_err(NoResult::plain)?;
+    let mut stopping = stop.clone();
+    let mut run = frames::Run::new(stop);
+    let mut described = None;
+    let mut outcome = one_call(call, hello, snapshot, &events, &mut run, &mut described).await;
+    let mut joined_call = None;
+    let mut joins = 0;
+    loop {
+        let error = match outcome {
+            Ok(frame) => return Ok(Driven { frame, joined_call }),
+            Err(error) => error,
+        };
+        let broke = Instant::now();
+        let mut failure = NoResult {
+            reason: reason_of(&error).to_string(),
+            ended: run.end().map(frames::StreamEnd::words),
+            not_joined: None,
+            stopped: matches!(error, ExchangeError::Stopped),
+        };
+        let stopped = |mut failure: NoResult| {
+            failure.reason = reason_of(&ExchangeError::Stopped).to_string();
+            failure.stopped = true;
+            failure
+        };
+        // A stop given as the stream ended is a stop: no call comes back for the run.
+        if stopping.is_set() {
+            return Err(stopped(failure));
+        }
+        let comes_back = matches!(error, ExchangeError::Ended | ExchangeError::Wire(_))
+            && run.kept()
+            && run.end().is_some();
+        if !comes_back {
+            return Err(failure);
+        }
+        if joins >= REJOINS_MAX {
+            failure.not_joined = Some(format!("its stream broke {} times", joins + 1));
+            return Err(failure);
+        }
+        joins += 1;
+        let _ = events.send(Event::Notice(REJOIN_NOTICE.to_string()));
+        run.join_next();
+        let mut why = String::new();
+        let mut next = None;
+        for wait in REJOIN_WAITS {
+            tokio::select! {
+                biased;
+                () = stopping.given() => return Err(stopped(failure)),
+                () = tokio::time::sleep(wait) => {}
+            }
+            if broke.elapsed() >= REJOIN_WINDOW {
+                why = "the time the service keeps a run for had passed".to_string();
+                break;
+            }
+            let answer = tokio::select! {
+                biased;
+                () = stopping.given() => return Err(stopped(failure)),
+                answer = tokio::time::timeout(REJOIN_CALL_WAIT, call_again()) => answer,
+            };
+            let data = match answer {
+                Ok(Ok(data)) => data,
+                Ok(Err(reason)) => {
+                    why = reason;
+                    continue;
+                }
+                Err(_) => {
+                    why = "the API did not answer in time".to_string();
+                    continue;
+                }
+            };
+            let prepared = stream_call(&data).and_then(|again| {
+                stream_usable(&again)?;
+                let hello = hello_of(&again, snapshot, delivery)?;
+                Ok((again, hello))
+            });
+            let (again, hello) = match prepared {
+                Ok(prepared) => prepared,
+                Err(reason) => {
+                    why = reason;
+                    continue;
+                }
+            };
+            match one_call(&again, hello, snapshot, &events, &mut run, &mut described).await {
+                Err(ExchangeError::Stopped) => return Err(stopped(failure)),
+                // The service has no such run any more: asking again would only start it again.
+                Err(ExchangeError::NotJoined(reason)) => {
+                    why = reason;
+                    break;
+                }
+                Err(error) if !run.joined() => why = reason_of(&error).to_string(),
+                result => {
+                    next = Some(result);
+                    joined_call = Some(data);
+                    break;
+                }
+            }
+        }
+        match next {
+            Some(result) => outcome = result,
+            None => {
+                failure.not_joined = Some(why);
+                return Err(failure);
+            }
+        }
+    }
+}
+
+/// One call of a run with a key: open its socket and exchange its frames. The
+/// local environment is described once a run (`described`).
+async fn one_call(
+    call: &StreamCall<'_>,
+    hello: Value,
+    snapshot: &CheckoutSnapshot,
+    events: &tokio::sync::mpsc::UnboundedSender<Event>,
+    run: &mut frames::Run,
+    described: &mut Option<Option<Value>>,
+) -> Result<Value, ExchangeError> {
+    let deadline = frames::deadline_of(call.request);
+    let known = described.clone();
+    let describe = async {
+        match known {
+            Some(environment) => environment,
+            None => environment::describe(call.request, &snapshot.root).await,
+        }
+    };
+    let (socket, pack, environment) = tokio::join!(
+        frames::connect(call.url, call.token),
+        snapshot.initial_pack(),
+        describe
+    );
+    *described = Some(environment.clone());
+    let socket = socket?;
+    let pack = pack.map_err(|e| ExchangeError::Snapshot(e.to_string()))?;
+    let hello = frames::with_environment(hello, environment);
+    frames::exchange_run(
+        socket,
+        &hello,
+        pack,
+        snapshot,
+        deadline,
+        events.clone(),
+        run,
+    )
+    .await
+}
+
 /// Run the call the API answered with a stream for, and turn its result into the tool's;
 /// the service's heartbeats are reported as progress while it runs.
-async fn run_stream(
+async fn run_stream<F, Fut>(
     name: &str,
     data: &Value,
     snapshot: Option<&CheckoutSnapshot>,
     client: &ContextStreamClient,
     workspace_id: Option<&str>,
     project_id: Option<&str>,
-) -> Streamed {
+    call_again: F,
+) -> Streamed
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
     let call = match stream_call(data) {
         Ok(call) => call,
         Err(message) => {
@@ -1378,28 +1670,50 @@ async fn run_stream(
                     peer.progress(step as f64, Some(total as f64), Some(&summary))
                         .await;
                 }
+                // The stream broke and the run is being joined again: said as progress.
+                Event::Notice(text) => {
+                    let (progress, total) = match active_stage {
+                        Some((step, total)) => (step as f64, Some(total as f64)),
+                        None => (started.elapsed().as_secs_f64().clamp(0.1, 0.9), None),
+                    };
+                    peer.progress(progress, total, Some(&text)).await;
+                }
                 Event::Output(_) => {}
             }
         }
     };
+    // A caller that gives up on a tool call does not stop its run: the result is kept for
+    // the same call asked again (see `keep_given_up`), so no stop is ever given here.
     let (outcome, ()) = tokio::join!(
-        drive_stream(&call, snapshot, Delivery::ToolResult, events),
+        drive_run(
+            &call,
+            snapshot,
+            Delivery::ToolResult,
+            events,
+            frames::Stop::never(),
+            call_again,
+        ),
         pump
     );
     match outcome {
-        Ok(mut frame) => {
+        Ok(Driven {
+            mut frame,
+            joined_call,
+        }) => {
+            // A run that was joined again is recorded under the call that got its result.
+            let answered = joined_call.as_ref().unwrap_or(data);
             enrich_frame_diagnostics(
                 client,
-                call_id_of(data),
+                call_id_of(answered),
                 workspace_id,
                 project_id,
-                repo_key_of(data),
+                repo_key_of(answered),
                 &mut frame,
             )
             .await;
             interpret(name, call.command, call.cwd, &frame)
         }
-        Err(reason) => Streamed::NotRun(not_run(name, call.command, call.cwd, &reason)),
+        Err(failure) => Streamed::NotRun(not_run(name, call.command, call.cwd, &failure.words())),
     }
 }
 
@@ -1512,6 +1826,8 @@ fn reason_of(error: &ExchangeError) -> &'static str {
             "the service answered in a way this client does not understand"
         }
         ExchangeError::Snapshot(_) => "the checkout could not be offered to it",
+        ExchangeError::Stopped => "it was stopped here",
+        ExchangeError::NotJoined(_) => "the run could not be joined again",
     }
 }
 

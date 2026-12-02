@@ -109,6 +109,54 @@ impl Worker {
     async fn send_json(&mut self, value: Value) {
         self.send(b'J', value.to_string().as_bytes()).await;
     }
+
+    /// Send the run's frames, and say how many bytes of them a client that took each whole holds.
+    async fn send_all(&mut self, frames: &[(u8, Vec<u8>)]) -> u64 {
+        let mut bytes = 0;
+        for (kind, payload) in frames {
+            self.send(*kind, payload).await;
+            bytes += 5 + payload.len() as u64;
+        }
+        bytes
+    }
+
+    /// How the client ended the socket: the code and word of its closing frame, or `None`
+    /// when the socket ended with no closing frame.
+    async fn closing(&mut self) -> Option<(u16, String)> {
+        loop {
+            match self.ws.next().await {
+                Some(Ok(Message::Close(Some(frame)))) => {
+                    return Some((u16::from(frame.code), frame.reason.to_string()))
+                }
+                Some(Ok(Message::Close(None))) => return Some((1005, String::new())),
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => return None,
+            }
+        }
+    }
+}
+
+fn info(fields: Value) -> (u8, Vec<u8>) {
+    let mut frame = json!({"type": "info"});
+    for (key, value) in fields.as_object().unwrap() {
+        frame[key] = value.clone();
+    }
+    (b'J', frame.to_string().into_bytes())
+}
+
+/// The `info` frame a service that keeps runs sends once it asks its client for nothing more.
+fn kept_frame() -> (u8, Vec<u8>) {
+    info(json!({"kept": true, "text": "this run is kept for a minute if its stream breaks"}))
+}
+
+fn outputs(seen: &mut tokio::sync::mpsc::UnboundedReceiver<Event>) -> Vec<String> {
+    let mut got = Vec::new();
+    while let Ok(event) = seen.try_recv() {
+        if let Event::Output(bytes) = event {
+            got.push(String::from_utf8(bytes).unwrap());
+        }
+    }
+    got
 }
 
 /// A client socket and the service's end of it.
@@ -826,4 +874,453 @@ async fn hello_forwards_optional_speculative_bool() {
     )
     .unwrap();
     assert!(non_bool.get("speculative").is_none());
+}
+
+// ---- A run with a key: kept when its stream breaks, joined again by the call that comes back ----
+
+#[test]
+fn a_run_key_is_128_random_bits_in_the_form_the_service_takes() {
+    let key = run_key();
+    let digits = key.strip_prefix("r-").expect("r- and the digits");
+    assert_eq!(digits.len(), 32, "{key}");
+    assert!(
+        digits.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+        "{key}"
+    );
+    // The service takes 1 to 80 of A-Z, a-z, 0-9, ':', '_' and '-'.
+    assert!(
+        key.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '-')),
+        "{key}"
+    );
+    let many: std::collections::HashSet<String> = (0..64).map(|_| run_key()).collect();
+    assert_eq!(many.len(), 64, "every run has its own key");
+}
+
+#[test]
+fn a_hello_says_what_is_held_only_when_the_call_comes_back() {
+    let base = json!({"type": "hello", "v": 1, "id": "call-1"});
+    let first = with_run_key(base.clone(), "r-00", None);
+    assert_eq!(first["run_key"], "r-00");
+    assert!(first.get("have").is_none(), "{first}");
+    let back = with_run_key(base.clone(), "r-00", Some(4096));
+    assert_eq!(
+        (&back["run_key"], &back["have"]),
+        (&json!("r-00"), &json!(4096))
+    );
+    // Nothing else of the hello changes.
+    assert_eq!(back["id"], base["id"]);
+    assert_eq!(back.as_object().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn a_call_without_a_key_sends_none_and_a_run_with_one_counts_what_it_holds() {
+    let repo = changed_repo(0);
+    let snapshot = CheckoutSnapshot::capture(repo.path()).await.unwrap();
+    let hello = hello_for(&snapshot).await;
+
+    // A call that is not a run a person waits on: its hello is what it always was.
+    let (client, mut worker) = pair().await;
+    let (events, _seen) = tokio::sync::mpsc::unbounded_channel();
+    let service = tokio::spawn(async move {
+        let (_, payload) = worker.recv().await.unwrap();
+        worker.recv().await.unwrap();
+        worker
+            .send_json(json!({"type": "result", "ran": true, "exit": 0}))
+            .await;
+        serde_json::from_slice::<Value>(&payload).unwrap()
+    });
+    exchange(client, &hello, &snapshot, Duration::from_secs(30), events)
+        .await
+        .unwrap();
+    let plain = service.await.unwrap();
+    assert!(
+        plain.get("run_key").is_none() && plain.get("have").is_none(),
+        "{plain}"
+    );
+
+    // A run with a key: the same frames, the same events, the same result.
+    let (client, mut worker) = pair().await;
+    let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let service = tokio::spawn(async move {
+        let (_, payload) = worker.recv().await.unwrap();
+        worker.recv().await.unwrap();
+        // The gateway's own frame comes before the run's and is not one of them.
+        worker
+            .send_json(json!({"type": "info", "text": "gateway timings", "gateway_timings_ms": {"admission": 3}}))
+            .await;
+        let run = [
+            info(json!({"text": "accepted"})),
+            kept_frame(),
+            (b'O', b"some output".to_vec()),
+            (b'A', b"an artifact".to_vec()),
+            (
+                b'J',
+                json!({"type": "result", "ran": true, "exit": 0})
+                    .to_string()
+                    .into_bytes(),
+            ),
+        ];
+        let bytes = worker.send_all(&run).await;
+        (serde_json::from_slice::<Value>(&payload).unwrap(), bytes)
+    });
+    let mut run = Run::new(Stop::never());
+    let pack = snapshot.initial_pack().await.unwrap();
+    let result = exchange_run(
+        client,
+        &hello,
+        pack,
+        &snapshot,
+        Duration::from_secs(30),
+        events,
+        &mut run,
+    )
+    .await
+    .unwrap();
+    assert_eq!((&result["ran"], &result["exit"]), (&json!(true), &json!(0)));
+    let (sent, bytes) = service.await.unwrap();
+    assert_eq!(sent["run_key"], run.key());
+    assert!(
+        sent.get("have").is_none(),
+        "a first call holds nothing: {sent}"
+    );
+    // Without the key the hello is the plain one.
+    let mut without = sent.clone();
+    without.as_object_mut().unwrap().remove("run_key");
+    assert_eq!(without, plain);
+    assert!(run.kept());
+    assert_eq!(
+        run.have(),
+        bytes,
+        "five bytes and the payload of every frame of the run"
+    );
+    assert_eq!(run.end(), None);
+    let mut got = Vec::new();
+    while let Ok(event) = seen.try_recv() {
+        got.push(event);
+    }
+    assert_eq!(
+        got,
+        vec![
+            Event::Heartbeat,
+            Event::Heartbeat,
+            Event::Heartbeat,
+            Event::Output(b"some output".to_vec())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_stream_cut_mid_output_is_joined_and_every_byte_comes_once_in_order() {
+    let repo = changed_repo(0);
+    let snapshot = CheckoutSnapshot::capture(repo.path()).await.unwrap();
+    let hello = hello_for(&snapshot).await;
+    let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let mut run = Run::new(Stop::never());
+
+    // The first call: the stream is cut in the middle of a frame.
+    let (client, mut worker) = pair().await;
+    let service = tokio::spawn(async move {
+        let (_, payload) = worker.recv().await.unwrap();
+        worker.recv().await.unwrap();
+        let whole = [
+            info(json!({"text": "accepted"})),
+            kept_frame(),
+            (b'O', b"one\n".to_vec()),
+        ];
+        let bytes = worker.send_all(&whole).await;
+        let cut_short = encode_frame(b'O', b"two\n");
+        worker
+            .ws
+            .send(Message::binary(cut_short[..7].to_vec()))
+            .await
+            .unwrap();
+        drop(worker);
+        (serde_json::from_slice::<Value>(&payload).unwrap(), bytes)
+    });
+    let pack = snapshot.initial_pack().await.unwrap();
+    let error = exchange_run(
+        client,
+        &hello,
+        pack.clone(),
+        &snapshot,
+        Duration::from_secs(30),
+        events.clone(),
+        &mut run,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, ExchangeError::Ended), "{error}");
+    let (first, bytes) = service.await.unwrap();
+    assert!(run.kept());
+    assert_eq!(run.have(), bytes, "the frame the cut took is not held");
+    let end = run.end().expect("how the stream ended").clone();
+    assert_eq!(
+        (end.close_code, &end.close_reason, &end.error),
+        (None, &None, &None)
+    );
+    assert_eq!(
+        end.words(),
+        format!(
+            "the stream was cut {} s into the call, with no closing exchange",
+            end.after.as_secs()
+        )
+    );
+
+    // The call that comes back: the same key, what is held, and the pack as always.
+    run.join_next();
+    let (client, mut worker) = pair().await;
+    let service = tokio::spawn(async move {
+        let (_, payload) = worker.recv().await.unwrap();
+        let back: Value = serde_json::from_slice(&payload).unwrap();
+        let (kind, pack) = worker.recv().await.unwrap();
+        assert_eq!((kind, &pack[..4]), (b'D', &b"PACK"[..]));
+        worker
+            .send_json(json!({"type": "info", "joined": true, "have": back["have"],
+                "text": "joined the run in progress"}))
+            .await;
+        worker.send(b'O', b"two\n").await;
+        worker.send(b'O', b"three\n").await;
+        worker
+            .send_json(json!({"type": "result", "ran": true, "exit": 0}))
+            .await;
+        back
+    });
+    let result = exchange_run(
+        client,
+        &hello,
+        pack,
+        &snapshot,
+        Duration::from_secs(30),
+        events,
+        &mut run,
+    )
+    .await
+    .unwrap();
+    assert_eq!((&result["ran"], &result["exit"]), (&json!(true), &json!(0)));
+    let back = service.await.unwrap();
+    assert_eq!(back["run_key"], first["run_key"]);
+    assert_eq!(back["have"], json!(bytes));
+    assert!(run.joined());
+    assert_eq!(outputs(&mut seen), ["one\n", "two\n", "three\n"]);
+}
+
+#[tokio::test]
+async fn a_call_that_comes_back_for_a_run_that_is_gone_is_closed_and_says_so() {
+    let repo = changed_repo(0);
+    let snapshot = CheckoutSnapshot::capture(repo.path()).await.unwrap();
+    let hello = hello_for(&snapshot).await;
+    let pack = snapshot.initial_pack().await.unwrap();
+    for (first_frame, expect) in [
+        // The service started the run again: its first word is not `joined`.
+        (
+            json!({"type": "info", "text": "accepted"}),
+            "the service no longer had it",
+        ),
+        // The service declined the call.
+        (
+            json!({"type": "result", "ran": false, "exit": 75, "refused": "every slot is taken"}),
+            "every slot is taken",
+        ),
+    ] {
+        let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let mut run = Run::new(Stop::never());
+        run.join_next();
+        let (client, mut worker) = pair().await;
+        let service = tokio::spawn(async move {
+            worker.recv().await.unwrap();
+            worker.send_json(first_frame).await;
+            // The run it started prints from the start again: none of it is shown.
+            worker.send(b'O', b"one\n").await;
+            worker.closing().await
+        });
+        let error = exchange_run(
+            client,
+            &hello,
+            pack.clone(),
+            &snapshot,
+            Duration::from_secs(30),
+            events,
+            &mut run,
+        )
+        .await
+        .unwrap_err();
+        let ExchangeError::NotJoined(reason) = &error else {
+            panic!("{error}");
+        };
+        assert_eq!(reason, expect);
+        assert!(!run.joined());
+        assert_eq!(run.have(), 0, "nothing of another run is counted");
+        assert!(outputs(&mut seen).is_empty());
+        // Closed with a closing frame, so the service stops what it started at once.
+        assert_eq!(service.await.unwrap(), Some((1000, "stopped".to_string())));
+    }
+}
+
+#[tokio::test]
+async fn a_run_joined_at_another_place_than_is_held_is_not_gone_on_with() {
+    let repo = changed_repo(0);
+    let snapshot = CheckoutSnapshot::capture(repo.path()).await.unwrap();
+    let hello = hello_for(&snapshot).await;
+    let pack = snapshot.initial_pack().await.unwrap();
+    let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let mut run = Run::new(Stop::never());
+    run.join_next();
+    let (client, mut worker) = pair().await;
+    let service = tokio::spawn(async move {
+        worker.recv().await.unwrap();
+        worker
+            .send_json(json!({"type": "info", "joined": true, "have": 77}))
+            .await;
+        worker.send(b'O', b"from somewhere else").await;
+        worker.closing().await
+    });
+    let error = exchange_run(
+        client,
+        &hello,
+        pack,
+        &snapshot,
+        Duration::from_secs(30),
+        events,
+        &mut run,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, ExchangeError::Protocol(_)), "{error}");
+    assert!(outputs(&mut seen).is_empty());
+    assert_eq!(service.await.unwrap(), Some((1000, "stopped".to_string())));
+}
+
+#[tokio::test]
+async fn a_stop_closes_the_socket_with_a_closing_frame() {
+    let repo = changed_repo(0);
+    let snapshot = CheckoutSnapshot::capture(repo.path()).await.unwrap();
+    let hello = hello_for(&snapshot).await;
+    let pack = snapshot.initial_pack().await.unwrap();
+    let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let (stopper, stop) = stop_switch();
+    let mut run = Run::new(stop);
+    let (client, mut worker) = pair().await;
+    let service = tokio::spawn(async move {
+        worker.recv().await.unwrap();
+        worker.recv().await.unwrap();
+        worker
+            .send_all(&[kept_frame(), (b'O', b"one\n".to_vec())])
+            .await;
+        worker.closing().await
+    });
+    // The person stops the run once its first output is on the screen.
+    let person = async {
+        while let Some(event) = seen.recv().await {
+            if matches!(event, Event::Output(_)) {
+                break;
+            }
+        }
+        stopper.stop();
+    };
+    let call = exchange_run(
+        client,
+        &hello,
+        pack,
+        &snapshot,
+        Duration::from_secs(30),
+        events,
+        &mut run,
+    );
+    let (result, ()) = tokio::join!(call, person);
+    let error = result.unwrap_err();
+    assert!(matches!(error, ExchangeError::Stopped), "{error}");
+    // A normal close: the service reads it as a stop, never as a stream that broke.
+    assert_eq!(service.await.unwrap(), Some((1000, "stopped".to_string())));
+    assert!(run.kept());
+    assert_eq!(run.end(), None, "the stream did not end by itself");
+}
+
+#[tokio::test]
+async fn a_call_its_caller_drops_closes_the_socket_with_a_closing_frame() {
+    let repo = changed_repo(0);
+    let snapshot = CheckoutSnapshot::capture(repo.path()).await.unwrap();
+    let hello = hello_for(&snapshot).await;
+    let pack = snapshot.initial_pack().await.unwrap();
+    let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let mut run = Run::new(Stop::never());
+    let (client, mut worker) = pair().await;
+    let service = tokio::spawn(async move {
+        worker.recv().await.unwrap();
+        worker.recv().await.unwrap();
+        worker
+            .send_all(&[kept_frame(), (b'O', b"one\n".to_vec())])
+            .await;
+        worker.closing().await
+    });
+    let first_output = async {
+        while let Some(event) = seen.recv().await {
+            if matches!(event, Event::Output(_)) {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        result = exchange_run(client, &hello, pack, &snapshot, Duration::from_secs(30), events, &mut run) => {
+            panic!("the call was to be dropped: {result:?}")
+        }
+        () = first_output => {}
+    }
+    assert_eq!(service.await.unwrap(), Some((1000, "stopped".to_string())));
+}
+
+#[tokio::test]
+async fn a_service_that_says_nothing_of_kept_runs_ends_a_call_as_before() {
+    let repo = changed_repo(0);
+    let snapshot = CheckoutSnapshot::capture(repo.path()).await.unwrap();
+    let hello = hello_for(&snapshot).await;
+    let pack = snapshot.initial_pack().await.unwrap();
+    let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let mut run = Run::new(Stop::never());
+    let (client, mut worker) = pair().await;
+    let service = tokio::spawn(async move {
+        // It reads the hello it knows and ignores the key.
+        worker.recv().await.unwrap();
+        worker.recv().await.unwrap();
+        worker
+            .send_all(&[info(json!({"text": "accepted"})), (b'O', b"one\n".to_vec())])
+            .await;
+        // The service ends the call itself, with a closing frame and a word.
+        worker
+            .ws
+            .close(Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "done".into(),
+            }))
+            .await
+            .unwrap();
+    });
+    let error = exchange_run(
+        client,
+        &hello,
+        pack,
+        &snapshot,
+        Duration::from_secs(30),
+        events,
+        &mut run,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, ExchangeError::Ended), "{error}");
+    service.await.unwrap();
+    assert!(
+        !run.kept(),
+        "nothing says the run is kept: no call comes back for it"
+    );
+    assert_eq!(outputs(&mut seen), ["one\n"]);
+    let end = run.end().expect("how the stream ended");
+    assert_eq!(end.close_code, Some(1000));
+    assert_eq!(end.close_reason.as_deref(), Some("done"));
+    assert_eq!(
+        end.words(),
+        format!(
+            "the service closed the stream {} s into the call with close code 1000, \"done\"",
+            end.after.as_secs()
+        )
+    );
 }

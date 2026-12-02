@@ -28,6 +28,21 @@ token. The CLI and the MCP `check` tool share this stream protocol. Editor
 hooks can start background `:prepare` and opted-in speculative checks through
 the same path. The hosted MCP gateway cannot read the editor's checkout.
 
+An explicit `check` or `run` carries a random run key in the stream's first
+message. A worker that keeps runs says so once it has the checkout, and then
+keeps the run for up to a minute if the stream breaks before the result. The
+client counts the bytes of the worker's frames it has taken whole. When the
+stream ends early it asks the API for a new call, opens the new stream with
+the same key and that count, and reads on from there after the worker's
+`joined` frame, so no output is lost or repeated. It tries at once and once
+more two seconds later. If the worker no longer has the run, the client
+closes the new stream and reports how the first one ended. A gateway or
+worker that does not know the key ignores it, never says a run is kept, and
+the call ends as it did before. When the client itself ends a keyed call
+(you stopped it, its time limit passed, or the answer was unusable) it sends
+a normal WebSocket close, which the service reads as a stop and not as a
+broken stream.
+
 The local `verify` tool asks the hosted planner for graph-selected and
 verification-map checks. It can execute planned commands through `check` or
 fall back to local execution. After an eligible MCP `check`, the client can

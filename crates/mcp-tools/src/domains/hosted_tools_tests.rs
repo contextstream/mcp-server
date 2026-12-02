@@ -558,6 +558,8 @@ struct SocketSeen {
     headers: Vec<(String, String)>,
     hello: Value,
     pack_start: Vec<u8>,
+    /// The code and word of the closing frame the client ended the socket with, once it has.
+    closed: Arc<StdMutex<Option<(u16, String)>>>,
 }
 
 /// What a stand-in service does after it has read the hello and the first pack.
@@ -566,21 +568,46 @@ enum Step {
     Json(Value),
     Pause(u64),
     Output(&'static str),
-    /// End the connection.
+    /// End the connection, with no closing frame.
     Close,
+    /// Bytes as they are: a frame the end of the connection cuts short.
+    Raw(Vec<u8>),
+    /// What a call that comes back for its run is answered first: joined, from the bytes its
+    /// hello says it holds.
+    Joined,
+}
+
+/// The bytes of the run's frames a client holds after `steps`, when it took each one whole.
+fn held(steps: &[Step]) -> u64 {
+    steps
+        .iter()
+        .map(|step| match step {
+            Step::Json(value) => 5 + value.to_string().len() as u64,
+            Step::Output(text) => 5 + text.len() as u64,
+            _ => 0,
+        })
+        .sum()
 }
 
 /// A stand-in service on this machine: each socket gets `steps` after its hello and pack.
 /// Returns its address and what the sockets showed.
-#[allow(clippy::result_large_err)]
 async fn frames_service(steps: Vec<Step>) -> (String, Arc<StdMutex<Vec<SocketSeen>>>) {
+    scripted_service(vec![steps]).await
+}
+
+/// [`frames_service`] with steps of its own for each socket, in the order they are opened;
+/// sockets past the last get the last's.
+#[allow(clippy::result_large_err)]
+async fn scripted_service(scripts: Vec<Vec<Step>>) -> (String, Arc<StdMutex<Vec<SocketSeen>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/v1/run", listener.local_addr().unwrap());
     let seen = Arc::new(StdMutex::new(Vec::new()));
     let log = seen.clone();
     tokio::spawn(async move {
+        let mut opened = 0;
         while let Ok((stream, _)) = listener.accept().await {
-            let steps = steps.clone();
+            let steps = scripts[opened.min(scripts.len() - 1)].clone();
+            opened += 1;
             let log = log.clone();
             tokio::spawn(async move {
                 let head = Arc::new(StdMutex::new(None));
@@ -625,12 +652,15 @@ async fn frames_service(steps: Vec<Step>) -> (String, Arc<StdMutex<Vec<SocketSee
                     .iter()
                     .find(|(name, _)| name == "authorization")
                     .map(|(_, value)| value.clone());
+                let hello: Value = serde_json::from_slice(&frames[0].1).unwrap();
+                let closed = Arc::new(StdMutex::new(None));
                 log.lock().unwrap().push(SocketSeen {
                     path,
                     authorization,
                     headers,
-                    hello: serde_json::from_slice(&frames[0].1).unwrap(),
+                    hello: hello.clone(),
                     pack_start: frames[1].1.iter().take(4).copied().collect(),
+                    closed: closed.clone(),
                 });
                 for step in steps {
                     match step {
@@ -646,10 +676,27 @@ async fn frames_service(steps: Vec<Step>) -> (String, Arc<StdMutex<Vec<SocketSee
                         }
                         Step::Pause(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
                         Step::Close => return,
+                        Step::Raw(bytes) => {
+                            let _ = ws.send(Message::binary(bytes)).await;
+                        }
+                        Step::Joined => {
+                            let joined = json!({"type": "info", "joined": true,
+                                "have": hello.get("have").cloned().unwrap_or(json!(0)),
+                                "text": "joined the run in progress"});
+                            let frame = encode_frame(b'J', joined.to_string().as_bytes());
+                            let _ = ws.send(Message::binary(frame)).await;
+                        }
                     }
                 }
                 // Hold the socket until the client closes it.
-                while ws.next().await.is_some() {}
+                while let Some(message) = ws.next().await {
+                    if let Ok(Message::Close(frame)) = message {
+                        *closed.lock().unwrap() = Some(match frame {
+                            Some(frame) => (u16::from(frame.code), frame.reason.to_string()),
+                            None => (1005, String::new()),
+                        });
+                    }
+                }
             });
         }
     });
@@ -3300,5 +3347,364 @@ async fn speculative_check_forwards_flag_and_429_does_not_poison_explicit_credit
     assert!(
         explicit.is_ok(),
         "explicit check must not be blocked: {explicit:?}"
+    );
+}
+
+// ---- A run with a key: joined again when its stream breaks ------------------------------------
+
+/// The `info` frame a service that keeps runs sends once it asks its client for nothing more.
+fn kept_frame() -> Step {
+    Step::Json(
+        json!({"type": "info", "kept": true, "text": "this run is kept for a minute if its stream breaks"}),
+    )
+}
+
+fn accepted() -> Step {
+    Step::Json(json!({"type": "info", "text": "accepted"}))
+}
+
+fn posts(seen: &Arc<StdMutex<Vec<Seen>>>) -> usize {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.method == "POST")
+        .count()
+}
+
+/// What a run on a stream showed its caller, in order: its output, and this client's own lines.
+fn shown(inbox: &mut tokio::sync::mpsc::UnboundedReceiver<Event>) -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Ok(event) = inbox.try_recv() {
+        match event {
+            Event::Output(bytes) => lines.push(String::from_utf8(bytes).unwrap()),
+            Event::Notice(text) => lines.push(format!("[{text}]")),
+            _ => {}
+        }
+    }
+    lines
+}
+
+/// A run of `check` on a stand-in API and service, driven as `contextstream-mcp run` drives it.
+struct KeptRun {
+    client: ContextStreamClient,
+    session: SessionManager,
+    tool: HostedTool,
+    checkout: Value,
+    data: Value,
+    snapshot: CheckoutSnapshot,
+    api_seen: Arc<StdMutex<Vec<Seen>>>,
+    sockets: Arc<StdMutex<Vec<SocketSeen>>>,
+    _repo: tempfile::TempDir,
+}
+
+impl KeptRun {
+    async fn begin(scripts: Vec<Vec<Step>>) -> Self {
+        let (ws_url, sockets) = scripted_service(scripts).await;
+        let (url, api_seen) = stream_api(stream_answer(&ws_url, "frames/1")).await;
+        let client = client_in_workspace(&url);
+        let (repo, session) = changed_checkout(&client).await;
+        let tool = check_tool(&client, &session).await;
+        let pending = begin_snapshot(&session, &tool).await.unwrap().unwrap();
+        let checkout = pending.identity.clone();
+        let data = call_api(
+            &client,
+            &session,
+            &tool,
+            &json!({"command": "run the thing"}),
+            Some(checkout.clone()),
+        )
+        .await
+        .unwrap();
+        let snapshot = pending.finish(&tool.name).await.unwrap();
+        Self {
+            client,
+            session,
+            tool,
+            checkout,
+            data,
+            snapshot,
+            api_seen,
+            sockets,
+            _repo: repo,
+        }
+    }
+
+    /// Drive the run to its end; `stop` is given by whoever holds its other end.
+    async fn drive(
+        &self,
+        stop: frames::Stop,
+        events: tokio::sync::mpsc::UnboundedSender<Event>,
+    ) -> Result<Driven, NoResult> {
+        let call = stream_call(&self.data).unwrap();
+        let arguments = json!({"command": "run the thing"});
+        drive_run(
+            &call,
+            &self.snapshot,
+            Delivery::Streamed,
+            events,
+            stop,
+            || async {
+                call_api(
+                    &self.client,
+                    &self.session,
+                    &self.tool,
+                    &arguments,
+                    Some(self.checkout.clone()),
+                )
+                .await
+                .map_err(|refusal| refusal.reason())
+            },
+        )
+        .await
+    }
+
+    fn sockets(&self) -> Vec<SocketSeen> {
+        self.sockets.lock().unwrap().clone()
+    }
+}
+
+#[tokio::test]
+async fn a_clean_run_has_a_key_in_its_hello_and_is_one_call_as_before() {
+    let run = KeptRun::begin(vec![vec![
+        accepted(),
+        kept_frame(),
+        Step::Output("one\n"),
+        Step::Output("two\n"),
+        Step::Json(json!({"type": "result", "ran": true, "exit": 3, "seconds": 1.5})),
+    ]])
+    .await;
+    let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+    let driven = run.drive(frames::Stop::never(), events).await.unwrap();
+    assert_eq!(
+        (driven.frame["ran"].clone(), driven.frame["exit"].clone()),
+        (json!(true), json!(3))
+    );
+    assert_eq!(driven.joined_call, None, "the first call got the result");
+    assert_eq!(shown(&mut inbox), ["one\n", "two\n"]);
+    let sockets = run.sockets();
+    assert_eq!(sockets.len(), 1);
+    let key = sockets[0].hello["run_key"].as_str().expect("a key");
+    assert!(key.starts_with("r-") && key.len() == 34, "{key}");
+    assert!(sockets[0].hello.get("have").is_none());
+    assert_eq!(posts(&run.api_seen), 1);
+}
+
+#[tokio::test]
+async fn a_stream_cut_mid_output_is_joined_by_a_new_call_and_the_output_is_whole_and_in_order() {
+    let first = vec![accepted(), kept_frame(), Step::Output("one\n")];
+    let holds = held(&first);
+    let cut_short = encode_frame(b'O', b"two\n")[..6].to_vec();
+    let run = KeptRun::begin(vec![
+        [first, vec![Step::Raw(cut_short), Step::Close]].concat(),
+        vec![
+            Step::Joined,
+            Step::Output("two\n"),
+            Step::Output("three\n"),
+            Step::Json(json!({"type": "result", "ran": true, "exit": 0, "seconds": 9.0})),
+        ],
+    ])
+    .await;
+    let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+    let driven = run.drive(frames::Stop::never(), events).await.unwrap();
+    assert_eq!(
+        (driven.frame["ran"].clone(), driven.frame["exit"].clone()),
+        (json!(true), json!(0))
+    );
+    // Nothing twice, nothing lost, and one line where the stream broke.
+    assert_eq!(
+        shown(&mut inbox),
+        [
+            "one\n".to_string(),
+            format!("[{REJOIN_NOTICE}]"),
+            "two\n".to_string(),
+            "three\n".to_string()
+        ]
+    );
+    // The call that came back: a new call of the API, the same key, and what was held.
+    assert_eq!(posts(&run.api_seen), 2);
+    assert!(driven.joined_call.is_some());
+    let sockets = run.sockets();
+    assert_eq!(sockets.len(), 2);
+    assert_eq!(sockets[1].hello["run_key"], sockets[0].hello["run_key"]);
+    assert!(sockets[0].hello.get("have").is_none());
+    assert_eq!(sockets[1].hello["have"], json!(holds));
+    assert_eq!(sockets[1].pack_start, b"PACK", "the pack is sent as always");
+    // Apart from the key and what is held, the two hellos are the same.
+    let mut back = sockets[1].hello.clone();
+    back.as_object_mut().unwrap().remove("have");
+    assert_eq!(back, sockets[0].hello);
+}
+
+#[tokio::test]
+async fn a_cut_after_which_the_run_is_gone_ends_with_the_reason() {
+    let run = KeptRun::begin(vec![
+        vec![accepted(), kept_frame(), Step::Output("one\n"), Step::Close],
+        // The service no longer has the run: it starts it again, from its first frame.
+        vec![accepted(), kept_frame(), Step::Output("one\n")],
+    ])
+    .await;
+    let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+    let failure = run.drive(frames::Stop::never(), events).await.unwrap_err();
+    assert_eq!(failure.reason, "the connection ended before a result");
+    let ended = failure.ended.clone().expect("how the stream ended");
+    assert!(
+        ended.starts_with("the stream was cut ")
+            && ended.ends_with(" s into the call, with no closing exchange"),
+        "{ended}"
+    );
+    assert_eq!(
+        failure.not_joined.as_deref(),
+        Some("the service no longer had it")
+    );
+    assert!(!failure.stopped);
+    assert_eq!(
+        failure.how(),
+        format!("{ended}; the run could not be joined again: the service no longer had it")
+    );
+    assert_eq!(
+        failure.words(),
+        format!("the connection ended before a result: {}", failure.how())
+    );
+    // The output is not shown a second time.
+    assert_eq!(
+        shown(&mut inbox),
+        ["one\n".to_string(), format!("[{REJOIN_NOTICE}]")]
+    );
+    // One call came back and was closed with a closing frame, so what the service started
+    // stops at once; no further call is made for a run that is gone.
+    let sockets = run.sockets();
+    assert_eq!(sockets.len(), 2);
+    assert_eq!(posts(&run.api_seen), 2);
+    assert_eq!(
+        sockets[1].closed.lock().unwrap().clone(),
+        Some((1000, "stopped".to_string()))
+    );
+}
+
+#[tokio::test]
+async fn a_stop_by_the_person_closes_cleanly_and_no_call_comes_back() {
+    let run = KeptRun::begin(vec![vec![accepted(), kept_frame(), Step::Output("one\n")]]).await;
+    let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+    let (stopper, stop) = frames::stop_switch();
+    let person = async {
+        while let Some(event) = inbox.recv().await {
+            if matches!(event, Event::Output(_)) {
+                break;
+            }
+        }
+        stopper.stop();
+    };
+    let (result, ()) = tokio::join!(run.drive(stop, events), person);
+    let failure = result.unwrap_err();
+    assert!(failure.stopped, "{failure:?}");
+    assert_eq!(failure.not_joined, None);
+    // The service is told with a normal close, which it never takes for a stream that broke.
+    let sockets = run.sockets();
+    assert_eq!(sockets.len(), 1);
+    assert_eq!(
+        sockets[0].closed.lock().unwrap().clone(),
+        Some((1000, "stopped".to_string()))
+    );
+    assert_eq!(posts(&run.api_seen), 1);
+    assert!(
+        shown(&mut inbox).is_empty(),
+        "no line says it is joined again"
+    );
+}
+
+#[tokio::test]
+async fn a_service_that_knows_nothing_of_kept_runs_ends_as_before_with_how_the_stream_ended() {
+    // It reads the hello it knows, ignores the key, and never says `kept`.
+    let run = KeptRun::begin(vec![vec![accepted(), Step::Output("one\n"), Step::Close]]).await;
+    let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+    let failure = run.drive(frames::Stop::never(), events).await.unwrap_err();
+    assert_eq!(failure.reason, "the connection ended before a result");
+    assert!(failure.ended.is_some());
+    assert_eq!(failure.not_joined, None, "no call came back");
+    assert_eq!(shown(&mut inbox), ["one\n"]);
+    assert_eq!(run.sockets().len(), 1);
+    assert_eq!(posts(&run.api_seen), 1);
+}
+
+#[tokio::test]
+async fn a_run_that_cannot_be_asked_for_again_is_given_up_on_after_two_tries() {
+    let run = KeptRun::begin(vec![vec![
+        accepted(),
+        kept_frame(),
+        Step::Output("one\n"),
+        Step::Close,
+    ]])
+    .await;
+    let call = stream_call(&run.data).unwrap();
+    let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+    let asked = std::cell::Cell::new(0);
+    let started = Instant::now();
+    let failure = drive_run(
+        &call,
+        &run.snapshot,
+        Delivery::Streamed,
+        events,
+        frames::Stop::never(),
+        || {
+            asked.set(asked.get() + 1);
+            async { Err("the call was not taken".to_string()) }
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(asked.get(), 2, "at once, and once more");
+    assert!(
+        started.elapsed() >= Duration::from_secs(2),
+        "with a short wait between"
+    );
+    assert_eq!(
+        failure.not_joined.as_deref(),
+        Some("the call was not taken")
+    );
+    assert_eq!(
+        shown(&mut inbox),
+        ["one\n".to_string(), format!("[{REJOIN_NOTICE}]")],
+        "one line for the break, not one for each try"
+    );
+    assert_eq!(run.sockets().len(), 1);
+}
+
+#[tokio::test]
+async fn a_check_whose_stream_is_cut_is_joined_and_returns_what_the_run_made() {
+    let first = vec![accepted(), kept_frame()];
+    let holds = held(&first);
+    let (ws_url, sockets) = scripted_service(vec![
+        [first, vec![Step::Close]].concat(),
+        vec![Step::Joined, Step::Json(made_result())],
+    ])
+    .await;
+    let (url, api_seen) = stream_api(stream_answer(&ws_url, "frames/1")).await;
+    let client = client_in_workspace(&url);
+    let (_repo, session) = changed_checkout(&client).await;
+    let tool = check_tool(&client, &session).await;
+    let channel = Arc::new(Recording::default());
+    let peer = crate::peer::CallPeer::new(channel.clone(), Some(json!("progress-9")), false);
+    let result = crate::peer::run_with_call_peer(
+        peer,
+        run(
+            &client,
+            &session,
+            &tool,
+            json!({"command": "run the thing"}),
+        ),
+    )
+    .await;
+    assert_eq!(text_of(&result), ["1 test failed"]);
+    assert_eq!(posts(&api_seen), 2);
+    let sockets = sockets.lock().unwrap().clone();
+    assert_eq!(sockets.len(), 2);
+    assert_eq!(sockets[1].hello["run_key"], sockets[0].hello["run_key"]);
+    assert_eq!(sockets[1].hello["have"], json!(holds));
+    // The caller is told as progress, in this client's own words.
+    let sent = channel.sent.lock().unwrap().clone();
+    assert!(
+        sent.iter()
+            .any(|(_, params)| params["message"] == REJOIN_NOTICE),
+        "{sent:?}"
     );
 }

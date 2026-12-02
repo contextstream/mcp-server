@@ -13,9 +13,10 @@ use serde_json::{json, Value};
 use std::process::Output;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::task::JoinHandle;
@@ -67,11 +68,15 @@ impl Cli {
     }
 
     fn run(&self, options: &[&str]) -> Command {
+        self.run_command(options, COMMAND)
+    }
+
+    fn run_command(&self, options: &[&str], run: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"));
         command
             .arg("run")
             .args(options)
-            .args(["--", COMMAND])
+            .args(["--", run])
             .current_dir(self.repo.path())
             .env_clear()
             .env("HOME", self.home.path())
@@ -334,4 +339,350 @@ async fn hosted_run_explains_api_refusals_before_a_stream_opens() {
 fn assert_local(output: &Output) {
     assert_eq!(output.status.code(), Some(7), "{output:?}");
     assert_eq!(output.stdout, b"local-output");
+}
+
+// ---- A run whose stream breaks is joined again; a run that is stopped is closed ---------------
+
+/// What a scripted worker does with a socket once it has the hello and the pack.
+#[derive(Clone)]
+enum Act {
+    Frame(u8, Vec<u8>),
+    /// Bytes as they are: a frame the cut takes.
+    Raw(Vec<u8>),
+    /// The first answer to a call that comes back for its run: joined, from the bytes its
+    /// hello says it holds.
+    Joined,
+    /// End the connection with no closing frame.
+    Cut,
+}
+
+fn json_frame(value: Value) -> Act {
+    Act::Frame(b'J', value.to_string().into_bytes())
+}
+
+fn output(text: &str) -> Act {
+    Act::Frame(b'O', text.as_bytes().to_vec())
+}
+
+fn accepted() -> Act {
+    json_frame(json!({"type": "info", "text": "accepted"}))
+}
+
+/// The `info` frame a worker that keeps runs sends once it asks its client for nothing more.
+fn kept() -> Act {
+    json_frame(
+        json!({"type": "info", "kept": true, "text": "this run is kept for a minute if its stream breaks"}),
+    )
+}
+
+/// The bytes of the run's frames a client holds after `acts`, when it took each one whole.
+fn held(acts: &[Act]) -> u64 {
+    acts.iter()
+        .map(|act| match act {
+            Act::Frame(_, payload) => 5 + payload.len() as u64,
+            _ => 0,
+        })
+        .sum()
+}
+
+/// What a scripted worker saw of one socket.
+#[derive(Debug, Clone, Default)]
+struct Opened {
+    hello: Value,
+    /// The code and word of the closing frame the client ended the socket with.
+    closed: Option<(u16, String)>,
+}
+
+/// A worker whose sockets each get their own acts, in the order they are opened. A socket past
+/// the last script gets nothing and is held.
+async fn scripted_worker(scripts: Vec<Vec<Act>>) -> (String, Arc<Mutex<Vec<Opened>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let log = opened.clone();
+    tokio::spawn(async move {
+        let mut scripts = scripts.into_iter();
+        while let Ok((stream, _)) = listener.accept().await {
+            let acts = scripts.next().unwrap_or_default();
+            let log = log.clone();
+            tokio::spawn(async move {
+                let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                let mut buffer = FrameBuffer::default();
+                let mut received = Vec::new();
+                while received.len() < 2 {
+                    let Some(Ok(Message::Binary(bytes))) = socket.next().await else {
+                        return;
+                    };
+                    buffer.push(&bytes);
+                    while let Some(frame) = buffer.next_frame().unwrap() {
+                        received.push(frame);
+                    }
+                }
+                let hello: Value = serde_json::from_slice(&received[0].1).unwrap();
+                assert_eq!(received[1].0, b'D', "the pack is sent as always");
+                let index = {
+                    let mut log = log.lock().unwrap();
+                    log.push(Opened {
+                        hello: hello.clone(),
+                        closed: None,
+                    });
+                    log.len() - 1
+                };
+                for act in acts {
+                    let bytes = match act {
+                        Act::Frame(kind, payload) => encode_frame(kind, &payload),
+                        Act::Raw(bytes) => bytes,
+                        Act::Joined => encode_frame(
+                            b'J',
+                            json!({"type": "info", "joined": true,
+                                "have": hello.get("have").cloned().unwrap_or(json!(0)),
+                                "text": "joined the run in progress"})
+                            .to_string()
+                            .as_bytes(),
+                        ),
+                        Act::Cut => return,
+                    };
+                    let _ = socket.send(Message::binary(bytes)).await;
+                }
+                // Hold the socket until the client ends it, and note how.
+                while let Some(message) = socket.next().await {
+                    if let Ok(Message::Close(frame)) = message {
+                        log.lock().unwrap()[index].closed = Some(match frame {
+                            Some(frame) => (u16::from(frame.code), frame.reason.to_string()),
+                            None => (1005, String::new()),
+                        });
+                    }
+                }
+            });
+        }
+    });
+    (url, opened)
+}
+
+/// An API that answers every call to `check` with a stream at `worker_url`, and counts them.
+async fn calls_api(worker_url: String) -> (String, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let url = serve(
+        Router::new()
+            .route(
+                CATALOG,
+                get(|| async { Json(json!({"success": true, "data": catalog()})) }),
+            )
+            .route(
+                CALL,
+                post(move |Json(body): Json<Value>| async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "call": {"id": CALL_ID},
+                        "stream": {
+                            "url": worker_url, "token": "one-call", "protocol": "frames/1",
+                            "request": {"id": CALL_ID, "repo_key": "test-repo",
+                                "command": body["arguments"]["command"], "timeout_s": 60, "wait_s": 5}
+                        }
+                    }))
+                }),
+            ),
+    )
+    .await;
+    (url, calls)
+}
+
+fn stderr_lines(output: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+const BROKE: &str = "contextstream: the connection to the remote run broke; joining the run again";
+
+#[tokio::test]
+async fn hosted_run_joins_a_run_whose_stream_was_cut_and_shows_its_output_once_in_order() {
+    let first = vec![accepted(), kept(), output("one\n")];
+    let holds = held(&first);
+    let cut_short = encode_frame(b'O', b"two\n")[..6].to_vec();
+    let (worker_url, opened) = scripted_worker(vec![
+        [first, vec![Act::Raw(cut_short), Act::Cut]].concat(),
+        vec![
+            Act::Joined,
+            output("two\n"),
+            output("three\n"),
+            json_frame(json!({"type": "result", "ran": true, "exit": 5, "seconds": 1.5})),
+        ],
+    ])
+    .await;
+    let (api, calls) = calls_api(worker_url).await;
+    let cli = Cli::new(api);
+    let output = cli.run(&["--tool", "check"]).output().await.unwrap();
+    // The run's own status and all of its output, each byte once.
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "one\ntwo\nthree\n");
+    let lines = stderr_lines(&output);
+    assert_eq!(
+        lines.iter().filter(|line| *line == BROKE).count(),
+        1,
+        "one plain line says the run is joined again: {lines:?}"
+    );
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("[ran remotely: 1.5 s]")
+    );
+    // The call that came back: a new call of the API, the same key, and what was held.
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let opened = opened.lock().unwrap().clone();
+    assert_eq!(opened.len(), 2);
+    let key = opened[0].hello["run_key"].as_str().expect("a key");
+    assert!(key.starts_with("r-") && key.len() == 34, "{key}");
+    assert!(
+        opened[0].hello.get("have").is_none(),
+        "{:?}",
+        opened[0].hello
+    );
+    assert_eq!(opened[1].hello["run_key"], key);
+    assert_eq!(opened[1].hello["have"], json!(holds));
+}
+
+#[tokio::test]
+async fn hosted_run_says_why_a_run_ended_without_a_result() {
+    // A worker that keeps runs, and no longer has this one when the call comes back: it
+    // starts the run again, and the call is closed. Then a worker that knows nothing of keys.
+    let gone = vec![
+        vec![accepted(), kept(), output("one\n"), Act::Cut],
+        vec![accepted(), kept(), output("one\n")],
+    ];
+    let knows_no_keys = vec![vec![accepted(), output("one\n"), Act::Cut]];
+    for (scripts, expect_calls, expect_end) in [
+        (
+            gone,
+            2,
+            " s into the call, with no closing exchange; the run could not be joined again: the service no longer had it)",
+        ),
+        (
+            knows_no_keys,
+            1,
+            " s into the call, with no closing exchange)",
+        ),
+    ] {
+        let (worker_url, opened) = scripted_worker(scripts).await;
+        let (api, calls) = calls_api(worker_url).await;
+        let cli = Cli::new(api);
+        let output = cli.run(&["--tool", "check"]).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        // Its output is shown once; nothing runs here after it.
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "one\n");
+        let lines = stderr_lines(&output);
+        let last = lines.last().expect("a last line");
+        assert!(
+            last.starts_with(
+                "contextstream: the remote run ended without a result (the stream was cut "
+            ) && last.ends_with(expect_end),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines.iter().filter(|line| *line == BROKE).count(),
+            expect_calls - 1,
+            "{lines:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), expect_calls);
+        let opened = opened.lock().unwrap().clone();
+        assert_eq!(opened.len(), expect_calls);
+        if expect_calls == 2 {
+            // What the worker started for the call that came back is stopped at once.
+            assert_eq!(opened[1].closed, Some((1000, "stopped".to_string())));
+        }
+    }
+}
+
+/// Read the process's output until it holds `marker`.
+async fn read_until(stdout: &mut tokio::process::ChildStdout, marker: &str) {
+    let mut got = Vec::new();
+    let mut buffer = [0u8; 256];
+    while !String::from_utf8_lossy(&got).contains(marker) {
+        let read = tokio::time::timeout(Duration::from_secs(60), stdout.read(&mut buffer))
+            .await
+            .expect("the output came in time")
+            .unwrap();
+        assert!(
+            read > 0,
+            "it ended early: {:?}",
+            String::from_utf8_lossy(&got)
+        );
+        got.extend_from_slice(&buffer[..read]);
+    }
+}
+
+fn send_signal(name: &str, pid: u32) {
+    assert!(std::process::Command::new("kill")
+        .args([format!("-{name}"), pid.to_string()])
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[tokio::test]
+async fn hosted_run_stopped_by_a_signal_closes_its_stream_and_no_call_comes_back() {
+    use std::os::unix::process::ExitStatusExt;
+    // Ctrl-C, and the signal a caller's timeout sends.
+    for (name, number) in [("INT", 2), ("TERM", 15)] {
+        let (worker_url, opened) =
+            scripted_worker(vec![vec![accepted(), kept(), output("one\n")]]).await;
+        let (api, calls) = calls_api(worker_url).await;
+        let cli = Cli::new(api);
+        let mut child = cli
+            .run(&["--tool", "check"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        read_until(&mut stdout, "one\n").await;
+        send_signal(name, child.id().unwrap());
+        let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
+            .await
+            .expect("it ended")
+            .unwrap();
+        // It ends as that signal ends a process, after closing its stream with a normal close:
+        // the worker reads that as a stop, never as a stream that broke, and keeps no run.
+        assert_eq!(status.signal(), Some(number), "{name}: {status:?}");
+        let opened = opened.lock().unwrap().clone();
+        assert_eq!(opened.len(), 1, "{name}");
+        assert_eq!(
+            opened[0].closed,
+            Some((1000, "stopped".to_string())),
+            "{name}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_signal_while_the_command_runs_here_ends_the_process_at_once_as_before() {
+    use std::os::unix::process::ExitStatusExt;
+    let declined = json_frame(json!({"type": "result", "ran": false, "exit": 75,
+        "refused": "every slot is taken, so it runs in the session"}));
+    let (worker_url, _) = scripted_worker(vec![vec![declined]]).await;
+    let (api, _) = calls_api(worker_url).await;
+    let cli = Cli::new(api);
+    let mut child = cli
+        .run_command(&["--tool", "check"], "printf started && sleep 5")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    read_until(&mut stdout, "started").await;
+    let asked = Instant::now();
+    send_signal("TERM", child.id().unwrap());
+    let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
+        .await
+        .expect("it ended")
+        .unwrap();
+    assert_eq!(status.signal(), Some(15), "{status:?}");
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "it did not wait for the command"
+    );
 }

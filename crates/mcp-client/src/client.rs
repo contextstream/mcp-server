@@ -15663,6 +15663,30 @@ impl ContextStreamClient {
         user_message: Option<&str>,
         folder_path: Option<&str>,
     ) -> Result<serde_json::Value> {
+        self.context_fast_saving_exchange(
+            workspace_id,
+            project_id,
+            session_id,
+            user_message,
+            folder_path,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::context_fast_for_checkout`], also asking the hook to save the
+    /// exchange (`user_message`, and `exchange.assistant_message`) to the
+    /// session's transcript after its answer. The answer's `exchange_saved`
+    /// says whether it took it.
+    pub async fn context_fast_saving_exchange(
+        &self,
+        workspace_id: Option<Uuid>,
+        project_id: Option<Uuid>,
+        session_id: Option<&str>,
+        user_message: Option<&str>,
+        folder_path: Option<&str>,
+        exchange: Option<&FastContextExchange>,
+    ) -> Result<serde_json::Value> {
         let config = self.config.read().await;
         let (ws_id, proj_id) = scope_ids_with_defaults(workspace_id, project_id, &config);
         drop(config);
@@ -15683,6 +15707,15 @@ impl ContextStreamClient {
         if let Some(scope) = folder_path.and_then(Self::checkout_routing_scope) {
             body["installation_id"] = serde_json::json!(scope.installation_id);
             body["checkout_locator"] = serde_json::json!(scope.checkout_locator);
+        }
+        if let Some(exchange) = exchange {
+            body["save_exchange"] = serde_json::json!(true);
+            if let Some(message) = exchange.assistant_message.as_deref() {
+                body["assistant_message"] = serde_json::json!(message);
+            }
+            if let Some(name) = exchange.client_name.as_deref() {
+                body["client_name"] = serde_json::json!(name);
+            }
         }
 
         self.post_with_options(
@@ -22458,6 +22491,14 @@ impl SearchParams {
     }
 }
 
+/// The exchange a fast `context()` call asks the context hook to save.
+#[derive(Debug, Clone, Default)]
+pub struct FastContextExchange {
+    /// The assistant's previous reply, saved before the user's message.
+    pub assistant_message: Option<String>,
+    pub client_name: Option<String>,
+}
+
 /// Context parameters.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ContextParams {
@@ -29023,6 +29064,51 @@ mod tests {
         assert!(request_line.contains("checkout_locator=checkout-locator-v1%3A"));
         assert!(!requests[0].contains(folder_path));
         assert!(!requests[0].contains("/Users/alice"));
+    }
+
+    #[tokio::test]
+    async fn fast_context_asks_the_hook_to_save_the_exchange_only_when_saving() {
+        let (client, server) = client_with_http_sequence(vec![
+            (
+                "200 OK",
+                serde_json::json!({"context": "ready"}).to_string(),
+            ),
+            (
+                "200 OK",
+                serde_json::json!({"context": "ready", "exchange_saved": true}).to_string(),
+            ),
+        ])
+        .await;
+        client
+            .context_fast_for_checkout(None, None, Some("session-1"), Some("continue"), None)
+            .await
+            .expect("fast context");
+        let exchange = FastContextExchange {
+            assistant_message: Some("done".to_string()),
+            client_name: Some("claude-code".to_string()),
+        };
+        client
+            .context_fast_saving_exchange(
+                None,
+                None,
+                Some("session-1"),
+                Some("continue"),
+                None,
+                Some(&exchange),
+            )
+            .await
+            .expect("fast context saving");
+        let requests = server.await.expect("fast context server");
+        let body = |n: usize| -> serde_json::Value {
+            let raw = &requests[n];
+            let start = raw.find("\r\n\r\n").map(|at| at + 4).unwrap_or(0);
+            serde_json::from_str(&raw[start..]).expect("a JSON body")
+        };
+        assert!(body(0).get("save_exchange").is_none());
+        assert_eq!(body(1)["save_exchange"], true);
+        assert_eq!(body(1)["assistant_message"], "done");
+        assert_eq!(body(1)["client_name"], "claude-code");
+        assert_eq!(body(1)["user_message"], "continue");
     }
 
     #[tokio::test]

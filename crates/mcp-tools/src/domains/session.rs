@@ -2022,6 +2022,9 @@ struct ImplicitFastContextGuard {
     save_exchange: bool,
     has_assistant_message: bool,
     restore_after_compaction: bool,
+    /// The call has a session to save its exchange to, so explicit fast mode
+    /// can save it through the context hook instead of leaving its fast route.
+    session_for_save: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2148,7 +2151,11 @@ fn context_fast_route(
     guard: ImplicitFastContextGuard,
 ) -> Option<ContextFastRoute> {
     if explicit_mode == Some("fast") {
-        return (!guard.save_exchange && !guard.restore_after_compaction)
+        // A saved exchange goes with the hook call, which saves it after the
+        // answer (`/context/hook` `save_exchange`); without a session to save
+        // it to, the full path keeps it.
+        return ((!guard.save_exchange || guard.session_for_save)
+            && !guard.restore_after_compaction)
             .then_some(ContextFastRoute::Explicit);
     }
     if explicit_mode.is_some()
@@ -2163,6 +2170,18 @@ fn context_fast_route(
         return None;
     }
     Some(ContextFastRoute::ImplicitReadOnlyLookup)
+}
+
+/// Whether a context hook answer says it queued the exchange to be saved
+/// (`exchange_saved`, at the top or inside the API envelope's `data`).
+fn fast_answer_saved_exchange(data: &Value) -> bool {
+    data.get("exchange_saved")
+        .or_else(|| {
+            data.get("data")
+                .and_then(|inner| inner.get("exchange_saved"))
+        })
+        .and_then(Value::as_bool)
+        == Some(true)
 }
 
 fn attach_context_fast_route_metadata(data: &mut Value, route: ContextFastRoute) {
@@ -9025,6 +9044,9 @@ impl ToolHandler for ContextTool {
                 save_exchange: should_save,
                 has_assistant_message: input.assistant_message.is_some(),
                 restore_after_compaction,
+                session_for_save: context_session_id
+                    .as_deref()
+                    .is_some_and(|session| !session.trim().is_empty()),
             },
         );
         let is_fast_mode = fast_route.is_some();
@@ -9036,20 +9058,38 @@ impl ToolHandler for ContextTool {
                 "outcome" => "attempted",
             )
             .increment(1);
+            // Saving: the hook saves the exchange after its answer, in the
+            // session's order, and says so (`exchange_saved`).
+            let fast_save = should_save.then(|| mcp_client::FastContextExchange {
+                assistant_message: input.assistant_message.clone(),
+                client_name: input.client_name.clone(),
+            });
             let fast_result = self
                 .client
-                .context_fast_for_checkout(
+                .context_fast_saving_exchange(
                     workspace_id,
                     project_id,
                     context_session_id.as_deref(),
                     Some(&input.user_message),
                     cache_folder_path.as_deref(),
+                    fast_save.as_ref(),
                 )
                 .await;
 
             self.session.increment_turn().await;
 
             match fast_result {
+                // The hook did not take the exchange (it fell back to its
+                // default answer): the full path below saves it.
+                Ok(data) if should_save && !fast_answer_saved_exchange(&data) => {
+                    metrics::counter!(
+                        "mcp_context_route_total",
+                        "route" => "hook_fast",
+                        "reason" => fast_route.reason(),
+                        "outcome" => "fallback_unsaved",
+                    )
+                    .increment(1);
+                }
                 Ok(data) => {
                     metrics::counter!(
                         "mcp_context_route_total",

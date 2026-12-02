@@ -112,6 +112,7 @@ pub use client::{
     // Project params
     ExactFilePartition,
     ExportSkillParams,
+    FastContextExchange,
     // Context Feed params
     FeedCreateParams,
     FeedFollowParams,

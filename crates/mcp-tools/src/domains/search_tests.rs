@@ -10812,6 +10812,195 @@ mod scope_widening_tests {
         assert!(!text.contains("regex"), "{text}");
     }
 
+    /// The request, the text, the structured answer and the cache read one
+    /// format: the one the caller named, else the one the search resolved
+    /// to. Each case is a search whose halves disagreed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_text_and_the_structured_answer_follow_one_format() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                let answer = if body.contains("quasar_tune") {
+                    json!({
+                        "results": [
+                            {"id": "", "file_path": "src/a.rs", "start_line": 3, "end_line": 3,
+                             "content": "let n = quasar_tune();", "score": 1.0},
+                        ],
+                        "total": 1,
+                    })
+                } else if body.contains("rows_only_fn") || body.contains("stray_row_fn") {
+                    json!({"results": [{"id": "", "file_path": "src/a.rs", "start_line": 7}], "total": 1})
+                } else if body.contains("two_numbers_fn") {
+                    json!({"results": [], "count": 5, "total": 9})
+                } else if body.contains("zero_total_count_fn") {
+                    json!({"results": [], "count": 5, "total": 0})
+                } else {
+                    json!({"results": [], "count": 5, "total": 5, "count_is_lower_bound": true})
+                };
+                return (200, answer.to_string());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let ask = |arguments: Value| {
+            let tool = &tool;
+            async move {
+                let result =
+                    mcp_client::run_with_auth_override(key_only_auth(), || tool.execute(arguments))
+                        .await
+                        .expect("the search answers");
+                (
+                    text_of(&result),
+                    result
+                        .structured_content
+                        .clone()
+                        .expect("structured answer"),
+                )
+            }
+        };
+
+        // An exhaustive search of an identifier resolves to `minimal`: no
+        // line of code in the rows, in either half.
+        let (text, structured) = ask(json!({"query": "quasar_tune", "mode": "exhaustive"})).await;
+        assert_eq!(
+            structured["results"],
+            json!([{"file_path": "src/a.rs", "start_line": 3}]),
+            "{structured}"
+        );
+        assert!(text.contains("src/a.rs:3"), "{text}");
+        assert!(!text.contains("let n ="), "{text}");
+
+        // A refactor search of an identifier resolves to `paths`: a row the
+        // API sent in place of a path is a path, in both halves.
+        let (text, structured) = ask(json!({"query": "rows_only_fn", "mode": "refactor"})).await;
+        assert_eq!(structured["paths"], json!(["src/a.rs"]), "{structured}");
+        assert!(structured.get("results").is_none(), "{structured}");
+        assert!(text.contains("1. src/a.rs\n"), "{text}");
+
+        // A count answer is its count, whatever else the API sent with it.
+        let count =
+            |query: &str| json!({"query": query, "mode": "keyword", "output_format": "count"});
+        let (text, structured) = ask(count("stray_row_fn")).await;
+        assert_eq!(structured["count"], 1, "{structured}");
+        assert!(structured.get("results").is_none(), "{structured}");
+        assert!(text.starts_with("1 match"), "{text}");
+        assert!(!text.contains("src/a.rs"), "{text}");
+
+        let (text, structured) = ask(count("two_numbers_fn")).await;
+        assert_eq!(structured["count"], 5, "{structured}");
+        assert!(structured.get("total").is_none(), "{structured}");
+        assert!(text.starts_with("5 matches"), "{text}");
+        assert!(!text.contains('9'), "{text}");
+
+        let (text, structured) = ask(count("zero_total_count_fn")).await;
+        assert_eq!(structured["count"], 5, "{structured}");
+        assert!(text.starts_with("5 matches"), "{text}");
+        assert!(!text.contains("No results"), "{text}");
+
+        let (text, structured) = ask(count("lower_bound_fn")).await;
+        assert_eq!(structured["count"], 5, "{structured}");
+        assert_eq!(structured["count_is_lower_bound"], true, "{structured}");
+        assert!(text.starts_with("At least 5 matches"), "{text}");
+    }
+
+    /// An answer kept for a repeat of the same search is kept under
+    /// everything that changes how it is rendered. Two calls that ask the
+    /// API for the same thing and differ in the format the caller named, or
+    /// in whether the caller named the mode, are two answers, in either
+    /// order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_kept_answer_is_never_replayed_in_another_format() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                let request: Value = serde_json::from_str(body).unwrap_or_default();
+                let query = request["query"].as_str().unwrap_or_default().to_string();
+                return (
+                    200,
+                    json!({
+                        "results": [
+                            {"id": "a", "file_path": "src/a.rs", "start_line": 3, "score": 0.9,
+                             "content": format!("fn {}() {{}}", query.replace(' ', "_"))},
+                            {"id": "b", "file_path": "src/b.rs", "start_line": 9, "score": 0.8,
+                             "content": format!("{}();", query.replace(' ', "_"))},
+                        ],
+                        "total": 2, "project_index_state": "ready",
+                    })
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        // A caller the answer cache knows: without one nothing is kept.
+        let ask = |arguments: Value| {
+            let tool = &tool;
+            mcp_client::run_with_session_key(mcp_types::SessionKey::Local, move || async move {
+                let result = tool.execute(arguments).await.expect("the search answers");
+                (
+                    text_of(&result),
+                    result
+                        .structured_content
+                        .clone()
+                        .expect("structured answer"),
+                )
+            })
+        };
+        let unique = Uuid::new_v4().simple().to_string();
+        let with_text = |structured: &Value| structured["results"][0].get("content").is_some();
+
+        // Named `minimal` first, then no format: the second has its text.
+        let minimal = |query: &str| json!({"query": query, "mode": "keyword", "output_format": "minimal", "include_content": true});
+        let plain =
+            |query: &str| json!({"query": query, "mode": "keyword", "include_content": true});
+        let (text, structured) = ask(minimal(&format!("kept_answer_one_fn_{unique}"))).await;
+        assert!(!with_text(&structured), "{structured}");
+        assert!(
+            !text.contains(&format!("fn kept_answer_one_fn_{unique}")),
+            "{text}"
+        );
+        let (text, structured) = ask(plain(&format!("kept_answer_one_fn_{unique}"))).await;
+        assert!(with_text(&structured), "{structured}");
+        assert!(
+            text.contains(&format!("fn kept_answer_one_fn_{unique}")),
+            "{text}"
+        );
+        // And the reverse: a caller that named `minimal` gets no line of code.
+        let (_, structured) = ask(plain(&format!("kept_answer_two_fn_{unique}"))).await;
+        assert!(with_text(&structured), "{structured}");
+        let (text, structured) = ask(minimal(&format!("kept_answer_two_fn_{unique}"))).await;
+        assert!(!with_text(&structured), "{structured}");
+        assert!(
+            !text.contains(&format!("fn kept_answer_two_fn_{unique}")),
+            "{text}"
+        );
+
+        // The mode named, then left to the tool, and the reverse: only the
+        // answer whose mode the tool chose says which mode it chose.
+        let question = "resize the uploaded profile picture file";
+        let (_, named) = ask(json!({"query": question, "mode": "hybrid"})).await;
+        assert!(named.get("mode").is_none(), "{named}");
+        let (_, chosen) = ask(json!({"query": question})).await;
+        assert_eq!(chosen["mode"], "hybrid", "{chosen}");
+        let question = "shrink an uploaded avatar image file";
+        let (_, chosen) = ask(json!({"query": question})).await;
+        assert_eq!(chosen["mode"], "hybrid", "{chosen}");
+        let (_, named) = ask(json!({"query": question, "mode": "hybrid"})).await;
+        assert!(named.get("mode").is_none(), "{named}");
+    }
+
     /// An exhaustive search of an identifier that names no format resolves
     /// to `minimal`: the compact answer follows the format the search
     /// resolved to, so its rows carry no text.

@@ -3520,6 +3520,104 @@ fn is_glob_like(query: &str) -> bool {
     trimmed.contains('*') || (trimmed.contains('?') && !trimmed.ends_with('?'))
 }
 
+/// The words of a query, split at whitespace that is not inside brackets,
+/// braces or parentheses (`{a, b}` and `[a b]` are one word of a pattern).
+fn words_outside_brackets(query: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    let mut depth = 0usize;
+    let mut start = None;
+    for (index, ch) in query.char_indices() {
+        match ch {
+            '[' | '{' | '(' => depth += 1,
+            ']' | '}' | ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if ch.is_whitespace() && depth == 0 {
+            if let Some(begin) = start.take() {
+                words.push(&query[begin..index]);
+            }
+        } else if start.is_none() {
+            start = Some(index);
+        }
+    }
+    if let Some(begin) = start {
+        words.push(&query[begin..]);
+    }
+    words
+}
+
+/// Marks only a regex is written with: an escaped class or metacharacter, a
+/// group construct, or an alternation inside parentheses.
+fn has_clear_regex_marks(query: &str) -> bool {
+    const MARKS: &[&str] = &[
+        "\\w", "\\d", "\\s", "\\b", "\\(", "\\)", "\\.", "\\[", "\\]", "(?:", "(?=", "(?!", "(?<",
+    ];
+    if MARKS.iter().any(|mark| query.contains(mark)) {
+        return true;
+    }
+    // `(Lock|TryLock)`: a bar between a pair of parentheses.
+    let mut open = None;
+    for (index, ch) in query.char_indices() {
+        match ch {
+            '(' => open = Some(index),
+            ')' => {
+                if open.is_some_and(|begin| query[begin..index].contains('|')) {
+                    return true;
+                }
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the whole query is a pattern, to be matched as one: a glob (one
+/// word with glob marks, such as `**/merge_*.go`), or a regex by marks only
+/// a regex has (`func IsErr\w+NotExist\(`). A sentence that mentions a glob
+/// or holds a fragment of a regex is a question about code and stays a
+/// ranked search: sent to pattern mode whole, it matched nothing.
+fn query_is_pattern(query: &str) -> bool {
+    let trimmed = query.trim();
+    if !is_glob_like(trimmed) && !has_regex_characters(trimmed) && !has_clear_regex_marks(trimmed) {
+        return false;
+    }
+    let words = words_outside_brackets(trimmed);
+    if words.len() <= 1 {
+        return true;
+    }
+    let first_word = words[0].to_lowercase();
+    let asks = QUESTION_WORDS.contains(&first_word.as_str())
+        || (trimmed.ends_with('?') && !trimmed.ends_with("\\?"));
+    let plain_words = words
+        .iter()
+        .filter(|word| {
+            word.chars()
+                .all(|ch| ch.is_alphanumeric() || ch == '\'' || ch == '_')
+        })
+        .count();
+    !asks && plain_words < 3 && has_clear_regex_marks(trimmed)
+}
+
+/// One word that is a name written with separators: a translation key
+/// (`repo.pulls.merge_conflict`), a header (`X-Request-Id`), a path. It is
+/// text to find as it is written, not a question.
+fn is_separated_name_query(query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.len() < 3 || trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    let separators = ['.', '-', '/', ':'];
+    let written_as_a_name = trimmed
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || ch == '_' || separators.contains(&ch));
+    let parts = trimmed
+        .split(separators)
+        .filter(|part| !part.is_empty())
+        .count();
+    written_as_a_name && parts >= 2 && trimmed.chars().any(char::is_alphabetic)
+}
+
 /// Check if the query asks for a count.
 fn is_count_query(query_lower: &str) -> bool {
     COUNT_QUERY_PREFIXES
@@ -4278,7 +4376,7 @@ fn recommend_search_mode(query: &str, default_mode: Option<&str>) -> (SearchMode
         );
     }
 
-    if is_glob_like(trimmed) || has_regex_characters(trimmed) {
+    if query_is_pattern(trimmed) {
         return (SearchMode::Pattern, "Detected glob/regex pattern.");
     }
 
@@ -4313,6 +4411,13 @@ fn recommend_search_mode(query: &str, default_mode: Option<&str>) -> (SearchMode
         return (
             SearchMode::Keyword,
             "Detected identifier-like query; using keyword mode for precise symbol matching.",
+        );
+    }
+
+    if is_separated_name_query(trimmed) {
+        return (
+            SearchMode::Keyword,
+            "Detected a name written with separators (a key, a header, a path); keyword finds the exact text.",
         );
     }
 

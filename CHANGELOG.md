@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.137
+
+- A remote check whose connection breaks mid-run now joins the run again and continues its output, instead of ending without a result; a run that cannot be joined says how its stream ended.
+
 ## 1.0.136
 
 - `contextstream-mcp doctor` and `setup` no longer stop with no output when a Codex hook exits before reading its input.

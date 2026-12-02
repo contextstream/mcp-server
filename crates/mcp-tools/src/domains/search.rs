@@ -9373,10 +9373,11 @@ impl RelatedSearchPass {
     /// could not be read) in a task of their own, reporting each finished
     /// one with its place in the working set. The task runs as the caller:
     /// on the hosted gateway the caller's credentials and cache identity
-    /// live in task locals, which a bare `tokio::spawn` drops. The call's
-    /// stage list (`mcp_client::stage_timings`) is not carried: the related
-    /// searches' own API attempts are not timed as the primary's are, and
-    /// `finish_within` records how each related search ended instead.
+    /// live in task locals, which a bare `tokio::spawn` drops. The API
+    /// requests the task makes are recorded in the call's stages under
+    /// `related_` (`mcp_client::stage_timings::carry_stages`), for as long
+    /// as the call runs; `finish_within` records how each related search
+    /// ended.
     fn spawn<S>(primary: Uuid, searches: S) -> Self
     where
         S: std::future::Future<
@@ -9385,7 +9386,7 @@ impl RelatedSearchPass {
             + 'static,
     {
         let (sender, reports) = tokio::sync::mpsc::unbounded_channel();
-        let task = mcp_client::spawn_with_task_context(async move {
+        let work = mcp_client::stage_timings::carry_stages("related", async move {
             let Some(searches) = searches.await else {
                 return;
             };
@@ -9411,6 +9412,7 @@ impl RelatedSearchPass {
                 }
             }
         });
+        let task = mcp_client::spawn_with_task_context(work);
         Self {
             primary,
             started: tokio::time::Instant::now(),

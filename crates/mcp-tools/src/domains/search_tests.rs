@@ -137,6 +137,21 @@ fn spawn_search_recording_server_holding(
     std::sync::mpsc::Receiver<(String, String)>,
     std::thread::JoinHandle<()>,
 ) {
+    let headers = responses.iter().map(|_| Vec::new()).collect();
+    spawn_search_recording_server_answering(responses, holds, headers)
+}
+
+/// [`spawn_search_recording_server_holding`], where the answer to the n-th
+/// request also carries the header lines `headers[n]` (`name: value` each).
+fn spawn_search_recording_server_answering(
+    responses: Vec<RecordingHttpResponse>,
+    holds: Vec<Option<std::sync::mpsc::Receiver<()>>>,
+    headers: Vec<Vec<&'static str>>,
+) -> (
+    String,
+    std::sync::mpsc::Receiver<(String, String)>,
+    std::thread::JoinHandle<()>,
+) {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -147,7 +162,7 @@ fn spawn_search_recording_server_holding(
     let (sender, receiver) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
         let mut workers = Vec::new();
-        for (response_spec, hold) in responses.into_iter().zip(holds) {
+        for ((response_spec, hold), headers) in responses.into_iter().zip(holds).zip(headers) {
             let (mut stream, _) = listener.accept().expect("accept search request");
             let sender = sender.clone();
             workers.push(std::thread::spawn(move || {
@@ -211,11 +226,14 @@ fn spawn_search_recording_server_holding(
                 } else {
                     "ERROR"
                 };
+                let extra_headers: String =
+                    headers.iter().map(|line| format!("{line}\r\n")).collect();
                 let response = format!(
-                    "HTTP/1.1 {} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{}connection: close\r\n\r\n{}",
                     response_spec.status,
                     reason,
                     response_spec.body.len(),
+                    extra_headers,
                     response_spec.body,
                 );
                 // A deliberately timed-out client may already have closed the
@@ -10148,6 +10166,60 @@ mod related_pass_tests {
         );
     }
 
+    /// The related searches' API requests are stages of the call that
+    /// started them, under `related_`, and the task that makes them still
+    /// runs as the caller.
+    #[tokio::test]
+    async fn related_searches_report_their_api_requests_into_the_calls_stages() {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let record = seen.clone();
+        let auth = mcp_types::AuthOverride {
+            api_key: Some("caller-key".to_string()),
+            ..Default::default()
+        };
+        let (_, stages) = mcp_client::stage_timings::run_collecting_stages(
+            mcp_client::run_with_caller_cache_identity("related-caller".to_string(), || {
+                mcp_client::run_with_auth_override(auth, || async move {
+                    let pass = RelatedSearchPass::spawn(Uuid::new_v4(), async move {
+                        *record.lock().unwrap() = Some((
+                            mcp_client::get_task_auth_override().and_then(|auth| auth.api_key),
+                            mcp_client::get_task_caller_cache_identity(),
+                        ));
+                        mcp_client::stage_timings::api_stage("/projects/p/working-set").answered();
+                        Some(vec![async {
+                            mcp_client::stage_timings::api_stage("/search/keyword")
+                                .answered_with_server_timing(["cs-literal;dur=18, cs-api;dur=25"]);
+                            RelatedSearchOutcome::Answered(Some(hits("neighbour")))
+                        }
+                        .boxed()])
+                    });
+                    // The primary search's own request.
+                    mcp_client::stage_timings::api_stage("/search/keyword")
+                        .answered_with_server_timing(["cs-api;dur=70"]);
+                    let outcome = pass.finish_within(Duration::from_secs(5)).await;
+                    assert_eq!(names(&outcome.sections), vec!["neighbour"]);
+                })
+            }),
+        )
+        .await;
+
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            Some((
+                Some("caller-key".to_string()),
+                Some("related-caller".to_string())
+            ))
+        );
+        assert_eq!(stages["related_api_working_set_n"], json!(1), "{stages:?}");
+        assert_eq!(stages["related_api_keyword_n"], json!(1));
+        assert_eq!(stages["related_api_keyword_cs_literal_ms"], json!(18));
+        assert_eq!(stages["related_api_keyword_cs_api_ms"], json!(25));
+        // The primary's request is counted apart from the related ones.
+        assert_eq!(stages["api_keyword_n"], json!(1));
+        assert_eq!(stages["api_keyword_cs_api_ms"], json!(70));
+        assert_eq!(stages["related_finished"], json!(1));
+    }
+
     #[test]
     fn the_pass_starts_before_the_primary_search_and_is_collected_after_it() {
         let source = include_str!("search.rs");
@@ -10223,6 +10295,60 @@ mod stage_timing_tests {
             "{stages:?}"
         );
         assert!(!stages.contains_key("api_keyword_cancelled"));
+    }
+
+    /// The API says where it spent its time in a `Server-Timing` header on
+    /// each search answer. Its stages go into the call's stages under the
+    /// request they belong to, so the time of a request is split into the
+    /// API's own stages, the body, and what is left: the way there and back.
+    #[tokio::test]
+    async fn the_apis_own_stages_of_a_search_request_are_recorded() {
+        let (base_url, _requests, server) = spawn_search_recording_server_answering(
+            vec![RecordingHttpResponse {
+                expected_path: "/search/keyword",
+                status: 200,
+                body: keyword_body(),
+                delay: std::time::Duration::ZERO,
+            }],
+            vec![None],
+            vec![vec![
+                "server-timing: cs-permit;dur=0, cs-retrieval;dur=21, cs-api;dur=40",
+                "Server-Timing: cs-later-stage;dur=3, edge;dur=900",
+            ]],
+        );
+        let mut config = TestFixtures::test_config();
+        config.api_url = base_url;
+        let client = ContextStreamClient::new(config);
+        // A query of its own, so no earlier answer is reused from a cache.
+        let query = format!("stage timing phrase {}", uuid::Uuid::new_v4().simple());
+        let params = SearchParams {
+            query: query.clone(),
+            ..Default::default()
+        };
+        let (outcome, stages) =
+            mcp_client::stage_timings::run_collecting_stages(run_search_for_mode(
+                &client,
+                SearchMode::Keyword,
+                params,
+                "unique_stage_literal",
+                false,
+            ))
+            .await;
+        outcome.expect("keyword search answers");
+        server.join().unwrap();
+
+        assert_eq!(stages["api_keyword_n"], json!(1), "{stages:?}");
+        assert_eq!(stages["api_keyword_cs_permit_ms"], json!(0));
+        assert_eq!(stages["api_keyword_cs_retrieval_ms"], json!(21));
+        assert_eq!(stages["api_keyword_cs_api_ms"], json!(40));
+        // A stage this client has never heard of is recorded as it is named.
+        assert_eq!(stages["api_keyword_cs_later_stage_ms"], json!(3));
+        assert!(stages["api_keyword_body_ms"].is_u64());
+        // Only the API's own `cs-` stages are taken, and nothing of the query.
+        assert!(!stages.keys().any(|name| name.contains("edge")));
+        let recorded = serde_json::to_string(&stages).unwrap();
+        assert!(!recorded.contains("stage timing phrase"));
+        assert!(!recorded.contains("unique_stage_literal"));
     }
 
     #[tokio::test]

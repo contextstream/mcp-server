@@ -3550,13 +3550,10 @@ mod auto_mode_tests {
             // A concept described in plain words.
             "shrink an uploaded profile picture",
         ] {
-            assert!(
-                keeps_api_order(SearchMode::Hybrid, question, &rows),
-                "{question}"
-            );
+            assert!(keeps_api_order(SearchMode::Hybrid, question), "{question}");
             // The text modes verify rows against the text they were asked for.
-            assert!(!keeps_api_order(SearchMode::Keyword, question, &rows));
-            assert!(!keeps_api_order(SearchMode::Exhaustive, question, &rows));
+            assert!(!keeps_api_order(SearchMode::Keyword, question));
+            assert!(!keeps_api_order(SearchMode::Exhaustive, question));
         }
         // Symbols, quoted and copied text, code, patterns and a pair of
         // words keep the passes that exist for them.
@@ -3573,22 +3570,41 @@ mod auto_mode_tests {
             "repo.pulls.merge_conflict error message",
             "src/**/*.rs",
         ] {
-            assert!(
-                !keeps_api_order(SearchMode::Hybrid, other, &rows),
-                "{other}"
-            );
+            assert!(!keeps_api_order(SearchMode::Hybrid, other), "{other}");
         }
-        // Plain words the server found as they are written were copied from
-        // the code: the passes run. Without that evidence they ask by meaning.
+        // Plain words keep the API's order whether or not they are in the
+        // code. When the server's literal check found the whole query, the
+        // rows it labels exact lead, in the API's order among themselves.
+        use crate::domains::search::{lead_with_exact_rows, whole_query_found_literally};
         let copied = "pull request is not mergeable";
-        assert!(keeps_api_order(SearchMode::Hybrid, copied, &rows));
-        let mut found = response_with_scores(&[0.7, 0.6]);
+        assert!(keeps_api_order(SearchMode::Hybrid, copied));
+        assert!(!whole_query_found_literally(copied, &rows));
+        let mut found = response_with_scores(&[0.7, 0.6, 0.5]);
         found.literal_match =
             Some(serde_json::json!({"found": true, "whole_query": true, "lines": 2}));
-        assert!(!keeps_api_order(SearchMode::Hybrid, copied, &found));
+        assert!(whole_query_found_literally(copied, &found));
+        found.results[2].metadata = Some(serde_json::json!({"literal_match": "exact"}));
+        let api_order: Vec<String> = found.results.iter().map(|row| row.id.clone()).collect();
+        assert!(lead_with_exact_rows(&mut found));
+        let order: Vec<String> = found.results.iter().map(|row| row.id.clone()).collect();
+        assert_eq!(
+            order,
+            [
+                api_order[2].clone(),
+                api_order[0].clone(),
+                api_order[1].clone()
+            ]
+        );
+        assert!(!lead_with_exact_rows(&mut found), "already leading");
+        // A fragment of the query that was found is not the query, and a
+        // summary that names another text is not about it either.
         let mut fragment = response_with_scores(&[0.7, 0.6]);
         fragment.literal_match = Some(serde_json::json!({"found": true, "whole_query": false}));
-        assert!(keeps_api_order(SearchMode::Hybrid, copied, &fragment));
+        assert!(!whole_query_found_literally(copied, &fragment));
+        fragment.literal_match = Some(serde_json::json!({"found": true, "text": "pull request"}));
+        assert!(!whole_query_found_literally(copied, &fragment));
+        fragment.literal_match = Some(serde_json::json!({"found": true, "text": copied}));
+        assert!(whole_query_found_literally(copied, &fragment));
     }
 
     /// Auto sends a query to pattern mode only when it is a pattern as a

@@ -3442,6 +3442,11 @@ fn looks_like_symbol_anchor_query(query: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
+    // A question is ranked by the API whatever it mentions: one that names
+    // a symbol is not a lookup of that symbol.
+    if classify_query(trimmed) == QueryKind::Sentence {
+        return false;
+    }
     if is_glob_like(trimmed) || has_regex_characters(trimmed) {
         return false;
     }
@@ -8062,6 +8067,9 @@ fn apply_symbol_anchor_rerank(
         return None;
     }
     let compact_paths = is_compact_paths_response(response);
+    if classify_query(query) == QueryKind::Sentence {
+        return None;
+    }
     let normalized_query = normalized_symbol_retry_query(query);
     if !looks_like_symbol_anchor_query(query) && !is_identifier_query(&normalized_query) {
         return None;
@@ -8119,27 +8127,32 @@ fn apply_symbol_anchor_rerank(
     ))
 }
 
-/// Whether the whole query was found as it is written: the server's
-/// literal check says so. A phrase of plain words that occurs literally in
-/// the code is text copied from a screen, not a question.
-fn whole_query_found_literally(result: &SearchResponse) -> bool {
+/// Whether the server's literal check found the whole query as it is
+/// written: it says so, or the text it names is the query. A fragment of
+/// the query that was found is not the query.
+fn whole_query_found_literally(query: &str, result: &SearchResponse) -> bool {
     result.literal_match.as_ref().is_some_and(|literal| {
-        literal.get("found").and_then(Value::as_bool) == Some(true)
-            && literal.get("whole_query").and_then(Value::as_bool) != Some(false)
+        if literal.get("found").and_then(Value::as_bool) != Some(true) {
+            return false;
+        }
+        match literal.get("whole_query").and_then(Value::as_bool) {
+            Some(whole) => whole,
+            None => literal
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.trim().eq_ignore_ascii_case(query.trim())),
+        }
     })
 }
 
 /// Whether a query asks by meaning: a sentence, or four or more plain words
-/// that do not ask by their form (a concept described in words) unless the
-/// server found those very words in the code (then they were copied from
-/// it). What a query is, is decided in one place: `search_query_kind`.
-fn asks_by_meaning(query: &str, result: &SearchResponse) -> bool {
+/// that do not ask by their form. Such words are a concept described in
+/// words or a message copied from a screen; the two have the same form.
+/// What a query is, is decided in one place: `search_query_kind`.
+fn asks_by_meaning(query: &str) -> bool {
     match classify_query(query) {
         QueryKind::Sentence => true,
-        QueryKind::ProsePhrase => {
-            crate::domains::search_query_kind::word_count(query) >= 4
-                && !whole_query_found_literally(result)
-        }
+        QueryKind::ProsePhrase => crate::domains::search_query_kind::word_count(query) >= 4,
         _ => false,
     }
 }
@@ -8148,13 +8161,34 @@ fn asks_by_meaning(query: &str, result: &SearchResponse) -> bool {
 /// meaning and was answered by hybrid is ranked by the API with everything
 /// it knows about the question. Sorting the rows again here by which of the
 /// query's words each one holds moved the right row by several places, and
-/// would undo any ranking the API improves. Symbols, quoted and copied text,
-/// phrases with code in them and the text modes keep the passes below, which
-/// exist for them: a row that holds the exact text goes first, and a row
-/// that holds none of the words of an exact-text search goes last. Semantic
-/// answers are not re-sorted by those passes in the first place.
-fn keeps_api_order(executed_mode: SearchMode, query: &str, result: &SearchResponse) -> bool {
-    executed_mode == SearchMode::Hybrid && asks_by_meaning(query, result)
+/// would undo any ranking the API improves. One thing is added to the API's
+/// order: when the server's literal check found the whole query in the
+/// code, the rows it labels exact lead ([`lead_with_exact_rows`]). Symbols,
+/// quoted text, phrases with code in them and the text modes keep the
+/// passes below, which exist for them. Semantic answers are not re-sorted
+/// by those passes in the first place.
+fn keeps_api_order(executed_mode: SearchMode, query: &str) -> bool {
+    executed_mode == SearchMode::Hybrid && asks_by_meaning(query)
+}
+
+/// Put the rows the server labels as holding the query exactly before the
+/// others, each group in the API's order. Returns whether a row moved.
+fn lead_with_exact_rows(response: &mut SearchResponse) -> bool {
+    let exact = |item: &mcp_types::api::SearchResult| {
+        item.metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("literal_match"))
+            .and_then(Value::as_str)
+            == Some("exact")
+    };
+    let labels: Vec<bool> = response.results.iter().map(exact).collect();
+    let leading = labels.iter().take_while(|label| **label).count();
+    if labels.iter().skip(leading).all(|label| !*label) {
+        return false;
+    }
+    // A stable sort: `false` (labelled exact) sorts before `true`.
+    response.results.sort_by_key(|item| !exact(item));
+    true
 }
 
 fn supports_token_fusion(mode: SearchMode) -> bool {
@@ -11081,7 +11115,7 @@ fn should_retry_semantic_fallback(query: &str, mode: SearchMode, result: &Search
     // A question that hybrid answered is answered: a second request to the
     // API for the same question, made because the top score looked low, cost
     // a round trip and replaced the API's ranking with a guess about scores.
-    if asks_by_meaning(query, result) {
+    if asks_by_meaning(query) {
         return false;
     }
 
@@ -14583,7 +14617,7 @@ impl SearchTool {
             }
         }
 
-        let api_order_kept = keeps_api_order(executed_mode, &input.query, &result);
+        let api_order_kept = keeps_api_order(executed_mode, &input.query);
         if literal_page {
             // nothing to rerank
         } else if let Some(note) = apply_symbol_anchor_rerank(
@@ -14628,6 +14662,14 @@ impl SearchTool {
         // Recalculate no_hits after local enrichment
         let mut no_hits = result.total.unwrap_or(result.results.len() as i64) == 0;
 
+        } else if api_order_kept {
+            // The API's order, with the rows it labels exact first when its
+            // literal check found the whole query in the code.
+            if whole_query_found_literally(&input.query, &result)
+                && lead_with_exact_rows(&mut result)
+            {
+                push_fallback_stage(&mut fallback_stages, "exact_rows_first".to_string());
+            }
         // Phase 5: Final ripgrep safety-net. When every API and enrichment path
         // yielded zero results and we have a folder path, run one last ripgrep
         // scan so we never return empty when Grep would have found something.
@@ -16186,7 +16228,7 @@ const SEARCH_MODE_DESCRIPTION: &str = "Search mode; omit for auto. exhaustive: e
 
 /// Complete tool reference, served by `help(action="reference", topic="search")`
 /// rather than on every tool listing.
-pub(crate) const SEARCH_TOOL_REFERENCE: &str = "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\nModes and what each guarantees:\n- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Page with offset/next_offset; output_format='paths' lists the files, 'count' gives the line total. `literal_match.statement` says what was checked. Zero results there means no indexed file contains the text: grep on the same commit finds nothing more (only uncommitted local edits differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n- pattern: regex/glob over paths and content.\n- semantic: by meaning; hybrid: meaning plus words.\n- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment.\n- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol), team (cross-project), crawl (deep multi-source).\nConfidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; `confidence: 'low'` on an exact-text answer says its top row was checked and does not hold the text. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\nThe answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic.";
+pub(crate) const SEARCH_TOOL_REFERENCE: &str = "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\nModes and what each guarantees:\n- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Page with offset/next_offset; output_format='paths' lists the files, 'count' gives the line total. `literal_match.statement` says what was checked. Zero results there means no indexed file contains the text: grep on the same commit finds nothing more (only uncommitted local edits differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n- pattern: regex/glob over paths and content.\n- semantic: by meaning; hybrid: meaning plus words.\n- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment. Several plain words that are in the code as written lead the answer; words that describe a concept keep the ranking by meaning. To search text exactly as written, put it in quotes or use mode='exhaustive'.\n- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol), team (cross-project), crawl (deep multi-source).\nConfidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; `confidence: 'low'` on an exact-text answer says its top row was checked and does not hold the text. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\nThe answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic.";
 
 #[async_trait]
 impl ToolHandler for SearchTool {

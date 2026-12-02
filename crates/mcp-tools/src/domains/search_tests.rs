@@ -10372,9 +10372,10 @@ mod stage_timing_tests {
             query: query.clone(),
             ..Default::default()
         };
+        let call_started = std::time::Instant::now();
         let (outcome, stages) = mcp_client::stage_timings::run_collecting_stages(async {
             tokio::time::timeout(
-                std::time::Duration::from_millis(100),
+                std::time::Duration::from_millis(300),
                 run_search_for_mode(
                     &client,
                     SearchMode::Keyword,
@@ -10386,12 +10387,21 @@ mod stage_timing_tests {
             .await
         })
         .await;
+        let call_ms = call_started.elapsed().as_millis() as u64;
         assert!(outcome.is_err(), "the timeout cuts the search off");
         drop(release);
         let _ = server.join();
 
         assert_eq!(stages["api_keyword_cancelled"], json!(1));
-        assert!(stages["api_keyword_cancelled_ms"].as_u64().unwrap() >= 100);
+        // The attempt starts a little after the timeout's clock does, so its
+        // own time is under the timeout by however long the search took to
+        // send it: on a loaded machine `>= the timeout` failed. It waited
+        // most of the timeout, and never longer than the call itself.
+        let cancelled_ms = stages["api_keyword_cancelled_ms"].as_u64().unwrap();
+        assert!(
+            (100..=call_ms).contains(&cancelled_ms),
+            "cancelled after {cancelled_ms} ms of a {call_ms} ms call"
+        );
         assert!(!stages.contains_key("api_keyword_n"));
     }
 

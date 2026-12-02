@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.135
+
+- Files Git tracks are indexed even when .gitignore, .git/info/exclude or a global excludes file lists them. The repository's own .ignore, .contextignore, .p4ignore and .contextstream/ignore still keep files out.
+- An edit to any text file the full scan indexes (for example .tmpl, .gohtml, .mod or .conf) now reaches the index right away instead of waiting for the next full scan.
+
 ## 1.0.134
 
 - On the hosted server, each search also records the API's own stage timings for every request it makes, how long each answer body took, and the requests of the related-project searches (stage names and numbers only, never your query or paths).

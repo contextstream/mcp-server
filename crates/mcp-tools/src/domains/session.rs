@@ -10964,6 +10964,13 @@ impl ToolHandler for SessionCaptureTool {
     async fn execute(&self, input: Value) -> Result<ToolResult> {
         let mut input: SessionCaptureInput =
             serde_json::from_value(input).map_err(|e| Error::Validation(e.to_string()))?;
+        // An unstated capture is personal in a session known to be personal.
+        input.is_personal = crate::domains::account_mode::capture_is_personal(
+            &self.client,
+            self.session.as_ref(),
+            input.is_personal,
+        )
+        .await;
 
         if is_reserved_plan_event_type(input.event_type.as_deref()) {
             return Err(reserved_plan_event_error());
@@ -11130,7 +11137,7 @@ impl ToolHandler for SessionCaptureTool {
             .string("session_id", "Session identifier", false)
             .boolean(
                 "is_personal",
-                "true: only you see it; false: the workspace's team does. Omit for the default.",
+                "true: only you see it; false: the workspace's team does. Omitted: in a personal mode you chose it is yours; otherwise a decision or a lesson is the team's and anything else stays yours.",
                 false,
             )
             .object(
@@ -17945,7 +17952,13 @@ impl ToolHandler for SessionTool {
                         category: input.category,
                         tags: input.tags,
                         session_id: input.session_id,
-                        is_personal: input.is_personal,
+                        // As the events route of capture does.
+                        is_personal: crate::domains::account_mode::capture_is_personal(
+                            &self.client,
+                            self.session.as_ref(),
+                            input.is_personal,
+                        )
+                        .await,
                     };
                     return crate::domains::memory::execute_create_decision(
                         &self.client,
@@ -18119,7 +18132,15 @@ impl ToolHandler for SessionTool {
                     keywords: input.keywords,
                     workspace_id: input.workspace_id,
                     project_id: input.project_id,
-                    is_personal: input.is_personal,
+                    // An unstated lesson is personal in a session known to be
+                    // personal. The standalone tool and a superseding lesson
+                    // state only what they are given.
+                    is_personal: crate::domains::account_mode::capture_is_personal(
+                        &self.client,
+                        self.session.as_ref(),
+                        input.is_personal,
+                    )
+                    .await,
                 };
                 let tool = SessionCaptureLessonTool::new(self.client.clone(), self.session.clone());
                 tool.execute(serde_json::to_value(&lesson_input).unwrap())
@@ -19128,7 +19149,7 @@ impl ToolHandler for SessionTool {
             )
             .boolean(
                 "is_personal",
-                "For capture, capture_lesson and capture_plan: true keeps it to you, false shares it with the workspace's team. Omit for the default.",
+                "For capture, capture_lesson and capture_plan: true keeps it to you, false shares it with the workspace's team. Omitted: a plan follows the session's mode; a capture is yours in a personal mode you chose, otherwise a decision or a lesson is the team's and anything else stays yours.",
                 false,
             )
             .string_enum(

@@ -139,6 +139,62 @@ pub fn stated_or_personal_default(
     explicit.or((team_context_degraded || execution_mode.default_is_personal()).then_some(true))
 }
 
+/// Whether the session is known to be personal: the execution mode is
+/// personal because the person chose it. That is a tool override or a kept
+/// preference (both held as the session's preference), the startup setting,
+/// or, on an account that has a team, a selected context of personal
+/// (`team_available`: an account context is loaded and its team features are
+/// available, so personal mode was not the only one there was).
+///
+/// Not known: a session that is personal because no account context could be
+/// loaded, because the account has no team, or because team mode was asked
+/// for on an account with no team membership. A solo account has nobody to
+/// keep anything from, and the team it later invites must still read the
+/// decisions and lessons it captured.
+pub fn known_personal(
+    execution_mode: ExecutionMode,
+    session_preference: AccountModePreference,
+    startup_preference: AccountModePreference,
+    team_available: bool,
+) -> bool {
+    execution_mode == ExecutionMode::Personal
+        && (session_preference == AccountModePreference::Personal
+            || startup_preference == AccountModePreference::Personal
+            || team_available)
+}
+
+/// The `is_personal` a capture sends: what the caller passed, else personal
+/// in a session known to be personal ([`known_personal`]) or while team
+/// context is degraded, else nothing.
+///
+/// Nothing in team mode: the API stores an unstated capture as its author's
+/// and still treats a decision or a lesson as the team's, and a stated
+/// `false` would share every note. Nothing either when the session is
+/// personal only for want of an account context or of a team: a failed load
+/// must not hide a team's decisions and lessons, and a solo account's stay
+/// readable by the team it later invites.
+pub async fn capture_is_personal(
+    client: &mcp_client::ContextStreamClient,
+    session: &SessionManager,
+    explicit: Option<bool>,
+) -> Option<bool> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    let state = session.state().await;
+    let personal = state.team_context_degraded
+        || known_personal(
+            state.active_execution_mode,
+            state.account_mode_preference,
+            client.config().await.account_mode_preference,
+            state
+                .account_context
+                .as_ref()
+                .is_some_and(|context| context.team_features_available()),
+        );
+    personal.then_some(true)
+}
+
 /// A stored item's visibility, said the same way for every kind of item.
 pub(crate) fn visibility_line(is_personal: bool) -> &'static str {
     if is_personal {
@@ -457,5 +513,28 @@ mod tests {
             resolve_is_personal(ExecutionMode::Team, None, true),
             Some(true)
         );
+    }
+
+    #[test]
+    fn a_session_is_known_personal_only_when_the_person_chose_it() {
+        use AccountModePreference::{Auto, Personal, Team};
+        let personal = ExecutionMode::Personal;
+        // The person chose it: in the session, or at startup.
+        assert!(known_personal(personal, Personal, Auto, false));
+        assert!(known_personal(personal, Auto, Personal, false));
+        // The account has a team and its selected context is personal.
+        assert!(known_personal(personal, Auto, Auto, true));
+        // No team to choose against (no account context loaded, or a solo
+        // account) and no stated choice: not known. Neither is team mode
+        // asked for without a team membership.
+        assert!(!known_personal(personal, Auto, Auto, false));
+        assert!(!known_personal(personal, Team, Auto, false));
+        // Team mode never is.
+        assert!(!known_personal(
+            ExecutionMode::Team,
+            Personal,
+            Personal,
+            true
+        ));
     }
 }

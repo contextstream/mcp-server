@@ -10563,12 +10563,15 @@ mod scope_widening_tests {
         assert!(notice_at < row_at, "{text}");
     }
 
-    /// Whose project a row is from and whether the server checked it are
-    /// not the first things a cut for size removes. A row of another
-    /// project that the server did not check, among a hundred large rows:
-    /// after the cut it still names its project and says it is unchecked,
-    /// in the structured answer and on its line of the text. The text of a
-    /// keyword search does not call the query a regex.
+    /// Whose project a row is from and what the server's check of it found
+    /// are not the first things a cut for size removes. A row of another
+    /// project that the server checked and found without the text (the pair
+    /// the hosted keyword lane sends: `literal_match: "none"`,
+    /// `literal_verified: false`), among a hundred large rows: after the cut
+    /// it still names its project and says it does not hold the text, in
+    /// the structured answer and on its line of the text, and is never
+    /// called unchecked. The text of a keyword search does not call the
+    /// query a regex.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_size_cut_keeps_whose_row_it_is_and_whether_it_was_checked() {
         let (workspace, project, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
@@ -10595,7 +10598,7 @@ mod scope_widening_tests {
                         });
                         if n == 1 {
                             row["project_id"] = json!(other);
-                            row["metadata"] = json!({"literal_verified": false, "literal_match": "fragment"});
+                            row["metadata"] = json!({"literal_verified": false, "literal_match": "none"});
                         }
                         row
                     })
@@ -10633,13 +10636,10 @@ mod scope_widening_tests {
                 "limit {limit}: {row}"
             );
             assert_eq!(row["project_id"], json!(other), "limit {limit}: {row}");
-            assert_eq!(row["unverified"], true, "limit {limit}: {row}");
+            // Checked, and without the text: not "unverified".
+            assert!(row.get("unverified").is_none(), "limit {limit}: {row}");
             assert_eq!(
-                row["metadata"]["literal_verified"], false,
-                "limit {limit}: {row}"
-            );
-            assert_eq!(
-                row["metadata"]["literal_match"], "fragment",
+                row["metadata"]["literal_match"], "none",
                 "limit {limit}: {row}"
             );
             // A row of the searched project does not repeat the project.
@@ -10655,11 +10655,111 @@ mod scope_widening_tests {
                 "limit {limit}: {row_line}"
             );
             assert!(
-                row_line.contains("not checked"),
+                row_line.contains("does not hold the query text"),
                 "limit {limit}: {row_line}"
             );
+            assert!(!text.contains("not checked"), "limit {limit}: {head}");
             assert!(!text.contains("regex"), "limit {limit}: {head}");
         }
+    }
+
+    /// The three states a row's check can be in, read from both fields the
+    /// API sends, each worded truthfully on the text and the structured
+    /// answer. The hosted ranked lanes (keyword, hybrid) label every row:
+    /// `literal_match` names what holds the text and `literal_verified` is
+    /// true, or `literal_match: "none"` with `literal_verified: false` when
+    /// the row does not hold it. Only the pattern lane sends
+    /// `literal_verified: false` without a label, for a row it did not check
+    /// against the regex.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_checked_row_without_the_text_is_never_called_unchecked() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if !line.contains("/search/") {
+                return (404, json!({"error": "not found"}).to_string());
+            }
+            let answer = if line.contains("/search/pattern") || body.contains("widget_\\\\d") {
+                json!({"results": [
+                    {"id": "", "file_path": "src/a.rs", "start_line": 3, "score": 0.9,
+                     "content": "let widget_1 = 1;",
+                     "metadata": {"match_type": "content", "literal_verified": true}},
+                    {"id": "", "file_path": "src/b.rs", "start_line": 9, "score": 0.4,
+                     "content": "struct Other;", "metadata": {"literal_verified": false}},
+                ], "total": 2})
+            } else {
+                json!({"results": [
+                    {"id": "", "file_path": "src/a.rs", "start_line": 3, "score": 0.9,
+                     "content": "struct WidgetId;",
+                     "metadata": {"literal_match": "exact", "literal_verified": true}},
+                    {"id": "", "file_path": "src/b.rs", "start_line": 9, "score": 0.4,
+                     "content": "struct Other;",
+                     "metadata": {"literal_match": "none", "literal_verified": false}},
+                ], "total": 2})
+            };
+            (200, answer.to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let ask = |arguments: Value| {
+            let tool = &tool;
+            async move {
+                let result =
+                    mcp_client::run_with_auth_override(key_only_auth(), || tool.execute(arguments))
+                        .await
+                        .expect("the search answers");
+                (
+                    text_of(&result),
+                    result
+                        .structured_content
+                        .clone()
+                        .expect("structured answer"),
+                )
+            }
+        };
+        let line_of = |text: &str, path: &str| {
+            text.lines()
+                .find(|line| line.contains(path))
+                .unwrap_or_else(|| panic!("{path} in {text}"))
+                .to_string()
+        };
+
+        // Keyword: checked and holds it; checked and does not hold it.
+        for mode in ["keyword", "hybrid"] {
+            let (text, structured) =
+                ask(json!({"query": "WidgetId", "mode": mode, "limit": 2})).await;
+            assert!(!text.contains("not checked"), "{mode}: {text}");
+            assert!(
+                !line_of(&text, "src/a.rs").contains("does not hold"),
+                "{text}"
+            );
+            assert!(
+                line_of(&text, "src/b.rs").contains("does not hold the query text"),
+                "{mode}: {text}"
+            );
+            let rows = structured["results"].as_array().expect("rows");
+            assert!(
+                rows.iter().all(|row| row.get("unverified").is_none()),
+                "{structured}"
+            );
+            assert_eq!(rows[1]["metadata"]["literal_match"], "none", "{structured}");
+        }
+
+        // Pattern: a row the lane did not check against the regex.
+        let (text, structured) =
+            ask(json!({"query": "widget_\\d", "mode": "pattern", "limit": 2})).await;
+        assert!(line_of(&text, "src/b.rs").contains("not checked"), "{text}");
+        assert!(
+            !line_of(&text, "src/b.rs").contains("does not hold"),
+            "{text}"
+        );
+        let rows = structured["results"].as_array().expect("rows");
+        assert!(rows[0].get("unverified").is_none(), "{structured}");
+        assert_eq!(rows[1]["unverified"], true, "{structured}");
     }
 
     /// One caveat of 40,000 characters does not push the others out. It is

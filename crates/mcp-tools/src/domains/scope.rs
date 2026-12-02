@@ -1290,13 +1290,42 @@ pub fn deduplicate_results(response: &mut SearchResponse) -> usize {
         if canonical.is_empty() {
             return true;
         }
-        let key = format!("{}:{}", canonical, item.start_line.unwrap_or(0));
-        seen.insert(key)
+        let metadata = item.metadata.as_ref();
+        // The line wherever the API put it. A row whose line is not known
+        // is not a copy of another: two such rows can be two hits.
+        let Some(line) = item.start_line.or_else(|| {
+            metadata
+                .and_then(|metadata| metadata.get("start_line"))
+                .and_then(serde_json::Value::as_i64)
+        }) else {
+            return true;
+        };
+        // The same file and line in two projects are two hits.
+        let project = item
+            .project_id
+            .as_deref()
+            .or_else(|| {
+                metadata
+                    .and_then(|metadata| metadata.get("project_id"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        seen.insert((project, canonical, line))
     });
 
     let removed = before - response.results.len();
     if removed > 0 {
-        response.total = Some(response.results.len() as i64);
+        // The server's total counts every page: it loses the copies removed
+        // here, and is never below the rows left.
+        let left = response.results.len() as i64;
+        response.total = Some(
+            response
+                .total
+                .map(|total| total.saturating_sub(removed as i64).max(left))
+                .unwrap_or(left),
+        );
         debug!("Deduplicated {} mirror-prefix duplicate(s)", removed);
     }
     removed

@@ -4289,10 +4289,16 @@ fn literal_empty_page_message(result: &SearchResponse) -> Option<&'static str> {
     let summary = result.literal_match.as_ref()?;
     if summary.get("complete").and_then(Value::as_bool) != Some(true) {
         Some("Literal check is incomplete; absence has not been established. Check project(action=\"index_status\") and retry.\n")
-    } else if summary.get("found").and_then(Value::as_bool) == Some(true) {
-        Some("No rows on this page; the [LITERAL] line counts the matching lines.\n")
     } else {
-        Some("No literal matches.\n")
+        match summary.get("found").and_then(Value::as_bool) {
+            Some(true) => {
+                Some("No rows on this page; the [LITERAL] line counts the matching lines.\n")
+            }
+            Some(false) => Some("No literal matches.\n"),
+            // A complete scan that does not say what it found states no
+            // absence: the ordinary miss is said instead.
+            None => None,
+        }
     }
 }
 
@@ -9991,21 +9997,38 @@ fn literal_account_is_a_caveat(literal: &Value) -> bool {
 /// ignored. A search by meaning that found no literal match says nothing.
 fn strict_literal_match(literal: &Value, mode: SearchMode) -> Option<Value> {
     let found = literal.get("found").and_then(Value::as_bool) == Some(true);
-    if !found && !mode_matches_text(mode) {
-        return None;
-    }
     let complete = literal.get("complete").and_then(Value::as_bool) == Some(true);
-    let lines = literal.get("lines").and_then(Value::as_i64).unwrap_or(0);
-    let files = literal.get("files").and_then(Value::as_i64).unwrap_or(0);
-    let fragment = (literal.get("whole_query").and_then(Value::as_bool) == Some(false))
-        .then(|| literal.get("text").and_then(Value::as_str))
-        .flatten();
-    let ignoring_case = literal.get("case_sensitive").and_then(Value::as_bool) == Some(false);
     let reason = literal
         .get("incomplete_reason")
         .and_then(Value::as_str)
         .map(|reason| reason.trim().trim_end_matches('.'))
         .filter(|reason| !reason.is_empty());
+    if !found && !mode_matches_text(mode) {
+        // That a search by meaning found no literal match says nothing about
+        // its rows; that some files were never checked does.
+        let reason = reason.filter(|_| !complete)?;
+        let reason = truncate_json_string(reason, STRICT_CAVEAT_MAX_CHARS - 1);
+        let mut compact = serde_json::Map::new();
+        compact.insert("found".to_string(), Value::Bool(false));
+        compact.insert("complete".to_string(), Value::Bool(false));
+        compact.insert(
+            "statement".to_string(),
+            Value::String(truncate_json_string(
+                &format!("Not every file was checked for the exact text. Not searched: {reason}."),
+                STRICT_CAVEAT_MAX_CHARS - 1,
+            )),
+        );
+        compact.insert("incomplete_reason".to_string(), Value::from(reason));
+        return Some(Value::Object(compact));
+    }
+    // Only the counts the server sent: a missing one is not a zero.
+    let lines = literal.get("lines").and_then(Value::as_i64);
+    let files = literal.get("files").and_then(Value::as_i64);
+    let partial_query = literal.get("whole_query").and_then(Value::as_bool) == Some(false);
+    let fragment = partial_query
+        .then(|| literal.get("text").and_then(Value::as_str))
+        .flatten();
+    let ignoring_case = literal.get("case_sensitive").and_then(Value::as_bool) == Some(false);
     let statement = match reason.filter(|_| !complete) {
         Some(reason) => {
             let what = match fragment {
@@ -10013,13 +10036,22 @@ fn strict_literal_match(literal: &Value, mode: SearchMode) -> Option<Value> {
                     "the fragment \"{}\" (the whole query was not found)",
                     fragment.chars().take(80).collect::<String>()
                 ),
+                None if partial_query => {
+                    "a fragment of the query (the whole query was not found)".to_string()
+                }
                 None => "the text".to_string(),
             };
             let how = if ignoring_case { ", ignoring case" } else { "" };
             if found {
-                format!(
-                    "At least {lines} line(s) in at least {files} file(s) contain {what}{how}. Not searched: {reason}."
-                )
+                let counted = match (lines, files) {
+                    (Some(lines), Some(files)) => {
+                        format!("At least {lines} line(s) in at least {files} file(s) contain")
+                    }
+                    (Some(lines), None) => format!("At least {lines} line(s) contain"),
+                    (None, Some(files)) => format!("At least {files} file(s) contain"),
+                    (None, None) => "Some searched files contain".to_string(),
+                };
+                format!("{counted} {what}{how}. Not searched: {reason}.")
             } else {
                 format!("No searched file contains {what}{how}. Not searched: {reason}.")
             }
@@ -10037,8 +10069,12 @@ fn strict_literal_match(literal: &Value, mode: SearchMode) -> Option<Value> {
     compact.insert("found".to_string(), Value::Bool(found));
     compact.insert("complete".to_string(), Value::Bool(complete));
     if found {
-        compact.insert("lines".to_string(), Value::from(lines));
-        compact.insert("files".to_string(), Value::from(files));
+        if let Some(lines) = lines {
+            compact.insert("lines".to_string(), Value::from(lines));
+        }
+        if let Some(files) = files {
+            compact.insert("files".to_string(), Value::from(files));
+        }
     }
     if ignoring_case {
         compact.insert("case_sensitive".to_string(), Value::Bool(false));
@@ -10276,6 +10312,7 @@ fn json_is(value: Option<&Value>, expected: bool) -> bool {
 /// starts when that is not the row's line, and what the server did not
 /// check. The rest is the index's own bookkeeping.
 const KEPT_ROW_METADATA: &[&str] = &[
+    "duplicate_count",
     "literal_match",
     "duplicate_locations",
     "content_start_line",
@@ -10305,13 +10342,38 @@ fn strict_result_row(row: &Value, answer: &StrictAnswer<'_>, with_score: bool) -
     let Some(source) = row.as_object() else {
         return row.clone();
     };
-    if source.get("file_path").and_then(Value::as_str).is_none() {
-        // Not a code row (a memory or document row): left as it is.
-        return row.clone();
-    }
     let minimal = answer
         .output_format
         .is_some_and(|format| format.eq_ignore_ascii_case("minimal"));
+    let has_path = source
+        .get("file_path")
+        .and_then(Value::as_str)
+        .is_some_and(|path| !path.trim().is_empty());
+    if !has_path {
+        // A memory row is left as it is. Any other row without a path is
+        // known by its location, which it keeps; in `minimal` it carries no
+        // text, as a row with a path does not.
+        let memory = source
+            .get("breadcrumb")
+            .and_then(Value::as_str)
+            .is_some_and(|crumb| {
+                crumb.starts_with("memory_event") || crumb.starts_with("knowledge_node")
+            });
+        let mut kept = source.clone();
+        if kept
+            .get("file_path")
+            .and_then(Value::as_str)
+            .is_some_and(|path| path.trim().is_empty())
+        {
+            kept.remove("file_path");
+        }
+        if minimal && !memory {
+            for key in ["content", "snippet", "end_line"] {
+                kept.remove(key);
+            }
+        }
+        return Value::Object(kept);
+    }
     let metadata = source.get("metadata").and_then(Value::as_object);
     let has_text = |key: &str| {
         source

@@ -16081,7 +16081,8 @@ impl ContextStreamClient {
                 });
             }
         }
-        let result: SearchResponse = self.post(endpoint, body).await?;
+        let reply: serde_json::Value = self.post(endpoint, body).await?;
+        let result: SearchResponse = search_answer_from_reply(reply)?;
         if cacheable {
             if let Ok(serialized) = serde_json::to_value(&result) {
                 self.cache_response(cache_key, serialized, SEARCH_CACHE_TTL);
@@ -25904,6 +25905,40 @@ fn failed_success_envelope(body: &serde_json::Value, status: u16) -> Option<Erro
 
 /// A success status with a body ContextStream's API never sends (an HTML
 /// login page, plain text): something else answered at the API URL (#420).
+/// A successful search reply is a search answer only when it holds one of
+/// the fields a search answers with. An error object, or an empty body, sent
+/// with a success status is not an empty page: read as one it became a
+/// confident "no results".
+fn search_answer_from_reply(reply: serde_json::Value) -> Result<SearchResponse> {
+    const ANSWER_FIELDS: [&str; 4] = ["results", "paths", "count", "total"];
+    let is_answer = reply.as_object().is_some_and(|object| {
+        ANSWER_FIELDS
+            .iter()
+            .any(|field| object.contains_key(*field))
+    });
+    if !is_answer {
+        let said = reply
+            .get("error")
+            .or_else(|| reply.get("message"))
+            .map(|error| match error {
+                serde_json::Value::String(text) => text.clone(),
+                other => other.to_string(),
+            })
+            .map(|error| {
+                let error: String = error.chars().take(200).collect();
+                format!(" It said: {error}.")
+            })
+            .unwrap_or_default();
+        return Err(Error::http(
+            200,
+            format!(
+                "The search API answered with a success status but not a search answer (no results, paths, count or total).{said} Retry the search."
+            ),
+        ));
+    }
+    serde_json::from_value(reply).map_err(Error::Serialization)
+}
+
 fn not_an_api_reply(status: u16, host: &str, kind: &str) -> Error {
     Error::http(
         status,

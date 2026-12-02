@@ -11054,8 +11054,7 @@ mod scope_widening_tests {
         };
 
         // Found, incomplete, no counts: no "0 line(s)", no zero counts.
-        let (text, structured) =
-            ask(json!({"query": "WidgetIdNoCounts", "mode": "keyword"})).await;
+        let (text, structured) = ask(json!({"query": "WidgetIdNoCounts", "mode": "keyword"})).await;
         assert!(!text.contains("0 line"), "{text}");
         assert!(text.contains("one file unread"), "{text}");
         let literal = &structured["literal_match"];
@@ -11066,7 +11065,10 @@ mod scope_widening_tests {
         let (text, structured) = ask(json!({"query": "WidgetIdNoText", "mode": "keyword"})).await;
         assert!(text.contains("fragment"), "{text}");
         assert!(!text.contains("contain the text"), "{text}");
-        assert_eq!(structured["literal_match"]["whole_query"], false, "{structured}");
+        assert_eq!(
+            structured["literal_match"]["whole_query"], false,
+            "{structured}"
+        );
 
         // A search by meaning whose literal scan was incomplete says so.
         let (text, structured) =
@@ -11212,7 +11214,8 @@ mod scope_widening_tests {
             .update_scope(Some(workspace), Some(project), None)
             .await;
         let result = mcp_client::run_with_auth_override(key_only_auth(), || {
-            tool.execute(json!({"query": "retry_upload", "mode": "keyword", "limit": 10}))
+            // A full page: the server's total is not the end of this page.
+            tool.execute(json!({"query": "retry_upload", "mode": "keyword", "limit": 2}))
         })
         .await
         .expect("the search answers");
@@ -11220,7 +11223,11 @@ mod scope_widening_tests {
         let structured = result.structured_content.clone().expect("structured");
         assert!(text.contains("src/a.rs:12"), "{text}");
         assert!(text.contains("src/a.rs:38"), "{text}");
-        assert_eq!(structured["results"].as_array().map(Vec::len), Some(2), "{structured}");
+        assert_eq!(
+            structured["results"].as_array().map(Vec::len),
+            Some(2),
+            "{structured}"
+        );
         assert_eq!(structured["total"], 40, "{structured}");
         assert_eq!(
             structured["results"][0]["metadata"]["duplicate_count"], 29,

@@ -4658,17 +4658,26 @@ impl MemoryTool {
             .project_id
             .as_ref()
             .and_then(|s| Uuid::parse_str(s).ok());
-        let workspace_id = explicit_workspace_id.or(state.workspace_id);
+        // The scope a call leaves out is the one entity, session and the
+        // other tools fall back to (`read_scope_defaults`): the session's,
+        // else the connection's (the hosted gateway's workspace and project
+        // headers), else the configured one. With the session's alone, a
+        // stateless hosted call, whose session state is its own, was refused
+        // "workspace_id is required" by get_node and its siblings although
+        // the connection named the workspace.
+        let (default_workspace_id, default_project_id) =
+            super::scope::read_scope_defaults(&self.client, Some(self.session.as_ref())).await;
+        let workspace_id = explicit_workspace_id.or(default_workspace_id);
         let project_id = explicit_project_id.or_else(|| {
             if input
                 .workspace_id
                 .as_deref()
                 .is_some_and(|value| !value.trim().is_empty())
-                && explicit_workspace_id != state.workspace_id
+                && explicit_workspace_id != default_workspace_id
             {
                 None
             } else {
-                state.project_id
+                default_project_id
             }
         });
 

@@ -608,6 +608,39 @@ pub fn refused_argument(schema: &Value, message: &str) -> Option<String> {
         .find(|word| declared.contains_key(word.as_str()))
 }
 
+/// The class of a failure a tool answered with an `isError` result instead of
+/// an error, and the argument it is about when it names one, for telemetry.
+/// Such answers read as a bare `tool_result` that said nothing about why (a
+/// `session` decision capture whose `supersedes` named several decisions, for
+/// one). `None` for an answer none of these describes.
+pub fn error_result_class(result: &ToolResult) -> Option<(&'static str, Option<String>)> {
+    if !result.is_error {
+        return None;
+    }
+    let text = result.content.iter().find_map(|item| match item {
+        mcp_types::tool::ContentItem::Text { text } => Some(text.as_str()),
+        _ => None,
+    })?;
+    if text.starts_with("[CANDIDATES]") {
+        // A reference that named no single record: nothing was done, and the
+        // answer lists the records to choose from (`lookup`).
+        let argument = result
+            .structured_content
+            .as_ref()
+            .and_then(|structured| structured.get("argument"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        return Some(("validation:ambiguous_reference", argument));
+    }
+    if text.starts_with("[PLAN_RESTRICTED]") {
+        return Some(("plan_restricted", None));
+    }
+    if text.contains(crate::go_ahead::NOT_ASKED) {
+        return Some(("go_ahead_not_asked", None));
+    }
+    None
+}
+
 type WriteTiming = ((&'static str, &'static str), Instant);
 
 fn write_timing_start(name: &str, input: &Value, observed_as_read: bool) -> Option<WriteTiming> {

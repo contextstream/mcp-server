@@ -894,6 +894,41 @@ async fn create_decision_does_not_supersede_a_guess() {
     assert_eq!(api.writes(), no_writes());
 }
 
+/// `session(action="capture", event_type="decision")` answers a `supersedes`
+/// that names no single decision with candidates, an `isError` result that
+/// telemetry counted as a bare `tool_result`: it now says it is a reference to
+/// correct, and which argument holds it.
+#[tokio::test]
+async fn a_decision_capture_whose_supersedes_names_no_one_decision_says_which_argument() {
+    let old = Uuid::new_v4();
+    let new = Uuid::new_v4();
+    let api = Api::start(decision_routes(old, new)).await;
+
+    let result = api
+        .session_tool()
+        .execute(json!({
+            "action": "capture",
+            "event_type": "decision",
+            "title": "Move the ledger to Postgres 17",
+            "content": "Postgres 17 for the ledger.",
+            "rationale": "Logical replication slots survive failover.",
+            "supersedes": "postgres 16",
+            "workspace_id": api.ws
+        }))
+        .await
+        .expect("a candidate answer");
+
+    assert_refused(&result, "not_exact", &[old, new]);
+    assert_eq!(
+        crate::registry::error_result_class(&result),
+        Some((
+            "validation:ambiguous_reference",
+            Some("supersedes".to_string())
+        ))
+    );
+    assert_eq!(api.writes(), no_writes());
+}
+
 // ---------------------------------------------------------------------------
 // Lessons
 // ---------------------------------------------------------------------------
@@ -1749,6 +1784,117 @@ async fn entity_names_id_when_an_id_names_no_ticket_on_get_and_update() {
         );
     }
     assert_eq!(api.writes(), no_writes());
+}
+
+/// A workspace files tickets under several projects, and an agent working in
+/// one quotes the ids of tickets filed in another: those lookups were answered
+/// `reference_not_found` from the session's own project alone.
+#[tokio::test]
+async fn entity_finds_a_ticket_of_another_project_in_the_workspace() {
+    const ELSEWHERE: Uuid = Uuid::from_u128(0x6666abcd_0000_4000_8000_000000000004);
+    let ws = Uuid::new_v4();
+    let project = Uuid::new_v4();
+    let elsewhere = json!({"id": ELSEWHERE, "title": "Name the refused filter", "kind": "bug", "status": "open"});
+    let mut routes = scope_routes(ws, Some(project));
+    routes.extend([
+        route(
+            "GET",
+            &format!("project_id={project}"),
+            200,
+            items(json!([
+                {"id": TICKET_A, "title": "Fix replication lag", "kind": "bug", "status": "open"},
+            ])),
+        ),
+        route(
+            "GET",
+            "/api/v1/tickets?",
+            200,
+            items(json!([
+                {"id": TICKET_A, "title": "Fix replication lag", "kind": "bug", "status": "open"},
+                elsewhere.clone(),
+            ])),
+        ),
+        route("GET", "/api/v1/tickets/", 200, elsewhere.clone()),
+        route("PATCH", "/api/v1/tickets/", 200, elsewhere),
+    ]);
+    let mock = MockApi::start(routes).await;
+    let (client, session) = client_and_session(&mock.base_url, ws, Some(project));
+    session
+        .initialize(Some(ws), Some(project), None, None)
+        .await;
+    let entity = EntityTool::new(client, session);
+
+    for input in [
+        json!({"kind": "ticket", "action": "get", "id": "6666abcd"}),
+        json!({"kind": "ticket", "action": "get", "id": "Name the refused filter"}),
+        json!({"kind": "ticket", "action": "update", "id": "6666abcd", "body": {"description": "x"}}),
+    ] {
+        let result = entity
+            .execute(input.clone())
+            .await
+            .unwrap_or_else(|error| panic!("{input}: {error}"));
+        assert!(!result.is_error, "{input}: {}", text_of(&result));
+    }
+    assert!(mock.saw(&format!("GET /api/v1/tickets/{ELSEWHERE} ")));
+    assert!(mock.saw(&format!("PATCH /api/v1/tickets/{ELSEWHERE} ")));
+    // The second listing is the workspace's: no project filter.
+    assert!(mock
+        .requests()
+        .iter()
+        .any(|line| line.starts_with("GET /api/v1/tickets?")
+            && line.contains(&format!("workspace_id={ws}"))
+            && !line.contains("project_id=")));
+
+    // A project the caller names is the only one looked in.
+    let error = entity
+        .execute(
+            json!({"kind": "ticket", "action": "get", "id": "6666abcd", "project_id": project}),
+        )
+        .await
+        .expect_err("not in the named project");
+    assert_eq!(
+        error.validation_reason(),
+        Some(mcp_types::ValidationReason::ReferenceNotFound),
+        "{error}"
+    );
+}
+
+/// A stateless hosted call has session state of its own, empty, and its
+/// connection names the workspace. memory's node actions took the workspace
+/// from the session alone and were refused "workspace_id is required", while
+/// entity (and memory's own event actions) took the connection's.
+#[tokio::test]
+async fn memory_node_actions_take_the_connections_workspace() {
+    let ws = Uuid::new_v4();
+    let node = Uuid::from_u128(0x9999abcd_0000_4000_8000_000000000001);
+    let mock = MockApi::start(node_routes(
+        ws,
+        json!([{"id": node, "title": "Ledger database choice", "node_type": "decision"}]),
+    ))
+    .await;
+    let config = mcp_types::Config {
+        api_url: mock.base_url.clone(),
+        api_key: Some("test-key".to_string()),
+        ..Default::default()
+    };
+    let client = ContextStreamClient::new(config.clone());
+    let session = Arc::new(SessionManager::new(client.clone(), config));
+    let memory = MemoryTool::new(client, session, mcp_types::atlas_layer::noop_layer());
+    let connection = mcp_types::AuthOverride {
+        api_key: Some("test-key".to_string()),
+        workspace_id: Some(ws),
+        ..Default::default()
+    };
+    let result = mcp_client::run_with_auth_override(connection, || async {
+        memory
+            .execute(json!({"action": "get_node", "node_id": "9999abcd"}))
+            .await
+    })
+    .await
+    .expect("get_node in the connection's workspace");
+    assert!(!result.is_error, "{}", text_of(&result));
+    assert!(mock.saw(&format!("GET /api/v1/memory/nodes/workspace/{ws}")));
+    assert!(mock.saw(&format!("GET /api/v1/memory/nodes/{node}")));
 }
 
 #[tokio::test]

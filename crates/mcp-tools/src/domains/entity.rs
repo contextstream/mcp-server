@@ -502,6 +502,7 @@ impl EntityTool {
         action: LookupAction,
         action_name: &str,
         hint: Option<&str>,
+        project_named: bool,
     ) -> Result<Lookup> {
         let retry = if crate::domains::destructive::separated("entity", action_name).is_some() {
             format!("delete(action=\"entity.{action_name}\", kind=\"{kind}\", id=\"<id>\")")
@@ -517,6 +518,7 @@ impl EntityTool {
                 retry: &retry,
                 hint,
                 ids_only: false,
+                project_named,
             },
             lookup,
             workspace_id,
@@ -543,12 +545,59 @@ pub(crate) struct EntityReference<'a> {
     /// The argument takes only an id (a whole UUID or the start of one), never
     /// a title.
     pub ids_only: bool,
+    /// The caller named the project. Otherwise the project is the session's
+    /// default, and a reference it does not hold is looked for in the rest of
+    /// the workspace.
+    pub project_named: bool,
 }
 
 /// Resolve an entity reference: a UUID as given; the start of an id among the
 /// records the caller's listing returns (up to [`ID_PREFIX_PAGES`] pages);
 /// anything else as a title (see `lookup`).
+///
+/// The listing is first read in `project_id`. When that project is only the
+/// session's default and holds nothing that matches, the workspace's listing
+/// is read: a workspace files tickets under several projects, and an agent
+/// working in one quotes the ids of tickets filed in another (most of the
+/// `reference_not_found` answers on entity get and update were those).
 pub(crate) async fn resolve_entity_reference(
+    client: &ContextStreamClient,
+    reference_for: &EntityReference<'_>,
+    lookup: &str,
+    workspace_id: &Option<String>,
+    project_id: &Option<String>,
+) -> Result<Lookup> {
+    let in_project =
+        resolve_entity_reference_in(client, reference_for, lookup, workspace_id, project_id).await;
+    let defaulted_project = !reference_for.project_named
+        && project_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty());
+    // A title found elsewhere is not acted on by a removal; the start of an id
+    // only ever lists the candidates for one.
+    let may_widen = !reference_for.action.destructive || lookup::id_prefix(lookup).is_some();
+    match in_project {
+        Err(error)
+            if defaulted_project
+                && may_widen
+                && error.validation_reason() == Some(ValidationReason::ReferenceNotFound) =>
+        {
+            // An empty project_id keeps the client from adding its default
+            // project and is left out of the request: the whole workspace.
+            resolve_entity_reference_in(
+                client,
+                reference_for,
+                lookup,
+                workspace_id,
+                &Some(String::new()),
+            )
+            .await
+        }
+        other => other,
+    }
+}
+
+async fn resolve_entity_reference_in(
     client: &ContextStreamClient,
     reference_for: &EntityReference<'_>,
     lookup: &str,
@@ -562,6 +611,7 @@ pub(crate) async fn resolve_entity_reference(
         retry,
         hint,
         ids_only,
+        project_named: _,
     } = *reference_for;
     let reference = lookup.trim();
     if let Ok(id) = Uuid::parse_str(reference) {
@@ -1685,6 +1735,7 @@ impl ToolHandler for EntityTool {
                         LookupAction::READ,
                         "get",
                         None,
+                        project_id.is_some(),
                     )
                     .await?
                 {
@@ -1847,7 +1898,14 @@ impl ToolHandler for EntityTool {
                 let hint = action.destructive.then_some(STATUS_CHANGE_HINT);
                 let found = match self
                     .resolve_entity_id_for_action(
-                        &kind, &lookup, &ws, &proj, action, "update", hint,
+                        &kind,
+                        &lookup,
+                        &ws,
+                        &proj,
+                        action,
+                        "update",
+                        hint,
+                        project_id.is_some(),
                     )
                     .await?
                 {
@@ -1955,6 +2013,7 @@ impl ToolHandler for EntityTool {
                         LookupAction::DELETE,
                         "delete",
                         None,
+                        project_id.is_some(),
                     )
                     .await?
                 {

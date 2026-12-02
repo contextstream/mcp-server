@@ -1360,10 +1360,12 @@ async fn serve_mcp_streamable(
         .then(|| tool_call_client_name(&headers, &request.params))
         .flatten();
     // The class of the error a tool call was answered with, set where the error
-    // becomes the answer (`tool_call_error_response`), for telemetry (#490).
-    // Stages a tool recorded (`mcp_client::stage_timings`) go into the call's
-    // telemetry event, beside its total.
-    let (((result, api_calls), call_stages), call_error_class) = TOOL_CALL_ERROR_CLASS
+    // becomes the answer (`tool_call_error_response`), for telemetry (#490);
+    // for an `isError` result that says what it is, also the argument it is
+    // about (`note_error_result_class`). Stages a tool recorded
+    // (`mcp_client::stage_timings`) go into the call's telemetry event,
+    // beside its total.
+    let (((result, api_calls), call_stages), call_error) = TOOL_CALL_ERROR_CLASS
         .scope(std::cell::RefCell::new(None), async {
             let answered =
             // Boxed: the request's future is large, and one more wrapper
@@ -1471,6 +1473,10 @@ async fn serve_mcp_streamable(
             (answered, class)
         })
         .await;
+    let (call_error_class, call_error_argument) = match call_error {
+        Some(NotedError { class, argument }) => (Some(class), argument),
+        None => (None, None),
+    };
 
     if stateless_handshake && !review_cred_only && result.is_ok() {
         state
@@ -1491,7 +1497,18 @@ async fn serve_mcp_streamable(
             return None;
         }
         let tool = state.registry.get(name)?;
-        mcp_tools::registry::refused_argument(&tool.input_schema, &tool_call_failure_text(&result)?)
+        let declared = |argument: &String| {
+            tool.input_schema
+                .pointer("/properties")
+                .and_then(Value::as_object)
+                .is_some_and(|properties| properties.contains_key(argument))
+        };
+        call_error_argument.filter(declared).or_else(|| {
+            mcp_tools::registry::refused_argument(
+                &tool.input_schema,
+                &tool_call_failure_text(&result)?,
+            )
+        })
     });
     if let (Some(name), Some(failure)) = (tool_name.as_deref(), call_failure.as_ref()) {
         log_failed_tool_call(
@@ -2699,7 +2716,31 @@ tokio::task_local! {
     /// The class of the error a tool call was answered with, set where the
     /// error becomes the answer: a JSON-RPC error or an `isError` result
     /// (#490).
-    static TOOL_CALL_ERROR_CLASS: std::cell::RefCell<Option<String>>;
+    static TOOL_CALL_ERROR_CLASS: std::cell::RefCell<Option<NotedError>>;
+}
+
+/// What [`TOOL_CALL_ERROR_CLASS`] holds: the class, and for an `isError`
+/// result that says what it is, the argument it is about
+/// (`mcp_tools::registry::error_result_class`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NotedError {
+    class: String,
+    argument: Option<String>,
+}
+
+/// The class, and the argument, of a failure a tool answered with an
+/// `isError` result, where that result says what it is: without them it was
+/// counted as a bare `tool_result`.
+fn note_error_result_class(result: &mcp_types::tool::ToolResult) {
+    let Some((class, argument)) = mcp_tools::registry::error_result_class(result) else {
+        return;
+    };
+    let _ = TOOL_CALL_ERROR_CLASS.try_with(|slot| {
+        *slot.borrow_mut() = Some(NotedError {
+            class: class.to_string(),
+            argument,
+        });
+    });
 }
 
 /// The class of a tool's error: its reason when the tool gave one, else from
@@ -3260,6 +3301,9 @@ async fn handle_call_tool_method(
 
     match outcome {
         Ok(result) => {
+            if result.is_error {
+                note_error_result_class(&result);
+            }
             if !review_cred_only {
                 state
                     .telemetry
@@ -3307,7 +3351,10 @@ fn tool_call_error_response(
     // The class telemetry reports, from the error itself rather than from
     // its text afterwards, and for an `isError` answer as well (#490).
     let _ = TOOL_CALL_ERROR_CLASS.try_with(|slot| {
-        *slot.borrow_mut() = Some(typed_tool_error_class(&err));
+        *slot.borrow_mut() = Some(NotedError {
+            class: typed_tool_error_class(&err),
+            argument: None,
+        });
     });
     if strict_protocol_errors
         && matches!(
@@ -7838,7 +7885,9 @@ mod tests {
                     None,
                     "icon",
                 );
-                let typed = TOOL_CALL_ERROR_CLASS.with(|slot| slot.borrow_mut().take());
+                let typed = TOOL_CALL_ERROR_CLASS
+                    .with(|slot| slot.borrow_mut().take())
+                    .map(|noted| noted.class);
                 (answer, typed)
             })
             .await;
@@ -7865,7 +7914,9 @@ mod tests {
                     None,
                     "icon",
                 );
-                let typed = TOOL_CALL_ERROR_CLASS.with(|slot| slot.borrow_mut().take());
+                let typed = TOOL_CALL_ERROR_CLASS
+                    .with(|slot| slot.borrow_mut().take())
+                    .map(|noted| noted.class);
                 (answer, typed)
             })
             .await;
@@ -7888,6 +7939,58 @@ mod tests {
             tool_call_failure(&Ok(json!({"content": [], "isError": true})), None)
                 .map(|failure| failure.class),
             Some("tool_result".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn an_is_error_result_that_says_what_it_is_is_not_a_bare_tool_result() {
+        // A decision capture whose `supersedes` named several decisions was
+        // answered with candidates and counted as a bare `tool_result`.
+        let noted = |result: mcp_types::tool::ToolResult| async move {
+            TOOL_CALL_ERROR_CLASS
+                .scope(std::cell::RefCell::new(None), async {
+                    note_error_result_class(&result);
+                    match TOOL_CALL_ERROR_CLASS.with(|slot| slot.borrow_mut().take()) {
+                        Some(NotedError { class, argument }) => (Some(class), argument),
+                        None => (None, None),
+                    }
+                })
+                .await
+        };
+        let mut candidates = mcp_types::tool::ToolResult::with_structured(
+            "[CANDIDATES] 2 decisions match \"cache\" equally well; nothing was recorded.",
+            json!({"resolved": false, "argument": "supersedes", "reason": "ambiguous"}),
+        );
+        candidates.is_error = true;
+        assert_eq!(
+            noted(candidates).await,
+            (
+                Some("validation:ambiguous_reference".to_string()),
+                Some("supersedes".to_string())
+            )
+        );
+        let plan =
+            mcp_types::tool::ToolResult::plan_restricted("Graph", Some("free"), "pro", false);
+        assert_eq!(
+            noted(plan).await,
+            (Some("plan_restricted".to_string()), None)
+        );
+        let go_ahead = mcp_types::tool::ToolResult::error(format!(
+            "Not done: {} (`session` does not ask them). Nothing was changed.",
+            mcp_tools::go_ahead::NOT_ASKED
+        ));
+        assert_eq!(
+            noted(go_ahead).await,
+            (Some("go_ahead_not_asked".to_string()), None)
+        );
+        // Anything else stays `tool_result`, and a success is never classed.
+        assert_eq!(
+            noted(mcp_types::tool::ToolResult::error("it failed")).await,
+            (None, None)
+        );
+        assert_eq!(
+            noted(mcp_types::tool::ToolResult::text("[CANDIDATES] none")).await,
+            (None, None)
         );
     }
 

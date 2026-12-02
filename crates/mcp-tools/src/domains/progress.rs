@@ -976,6 +976,10 @@ impl ProgressTool {
                 retry: &retry,
                 hint: None,
                 ids_only: true,
+                project_named: input
+                    .project_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty()),
             },
             &raw,
             &workspace_id.map(|id| id.to_string()),

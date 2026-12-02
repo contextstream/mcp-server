@@ -2411,6 +2411,9 @@ struct PreparedRequest {
     is_write: bool,
     resend_unsafe: bool,
     review_cred_only: bool,
+    /// A POST or PATCH to a memory event or decision route: with a body, it
+    /// carries captured text (see [`carries_capture`]).
+    capture_route: bool,
 }
 
 /// ContextStream API client.
@@ -5593,6 +5596,7 @@ impl ContextStreamClient {
         #[cfg(test)]
         automatic_ingest::request_prepared(path);
 
+        let capture_route = carries_capture(method, &api_path, true);
         Ok(PreparedRequest {
             builder: req,
             config,
@@ -5603,6 +5607,7 @@ impl ContextStreamClient {
             is_write,
             resend_unsafe,
             review_cred_only,
+            capture_route,
         })
     }
 
@@ -5622,16 +5627,19 @@ impl ContextStreamClient {
             is_write,
             resend_unsafe,
             review_cred_only,
+            capture_route,
         } = request;
+        // Captured text, the caller's own and personal ones included, is
+        // kept out of the logs: its size is logged, and an error the API
+        // answers it with by its status and code.
+        let capture = capture_route && body.is_some();
         let effective_auth = auth.as_ref();
 
         // Add body
         if let Some(ref b) = body {
             if review_cred_only {
                 debug!("{} (review-credential mode)", api_path);
-            } else if is_capture_write(&url) {
-                // A captured event or decision is the caller's own text,
-                // personal ones included: its size is logged, not its body.
+            } else if capture {
                 debug!(
                     "{} body: {} bytes",
                     url,
@@ -5801,8 +5809,10 @@ impl ContextStreamClient {
             let response_is_replay = response_is_idempotent_replay(response.headers());
 
             // Handle error response
-            let error = self.parse_error_for_mode(response, review_cred_only).await;
-            if is_capture_write(&url) {
+            let error = self
+                .parse_error_for_mode(response, review_cred_only, capture)
+                .await;
+            if capture {
                 // An API's refusal can repeat the captured text it refuses.
                 debug!("Error response for {}: {} {:?}", url, status, error.code());
             } else {
@@ -6015,7 +6025,13 @@ impl ContextStreamClient {
         }
 
         if !response.status().is_success() {
-            return Err(self.parse_error_for_mode(response, review_cred_only).await);
+            return Err(self
+                .parse_error_for_mode(
+                    response,
+                    review_cred_only,
+                    carries_capture(method, &api_path, body.is_some()),
+                )
+                .await);
         }
 
         response
@@ -6268,7 +6284,15 @@ impl ContextStreamClient {
         }
     }
 
-    async fn parse_error_for_mode(&self, response: Response, review_cred_only: bool) -> Error {
+    /// The API's error for `response`. `capture` says the request carried
+    /// captured text, which the API's message can repeat: it is then logged
+    /// by status and code only.
+    async fn parse_error_for_mode(
+        &self,
+        response: Response,
+        review_cred_only: bool,
+        capture: bool,
+    ) -> Error {
         let status = response.status().as_u16();
         let headers = response.headers().clone();
         let content_type = headers
@@ -6291,11 +6315,19 @@ impl ContextStreamClient {
         };
         let code = extract_error_code(&body);
         if mcp_types::is_non_blocking_parser_error_message(&message) {
-            warn!(
-                status,
-                error = %message,
-                "API returned non-blocking ParserError; preserving for logs while sanitizing client-facing error"
-            );
+            if capture {
+                warn!(
+                    status,
+                    code = ?code,
+                    "API returned non-blocking ParserError for a capture; its message can repeat the captured text and is not logged"
+                );
+            } else {
+                warn!(
+                    status,
+                    error = %message,
+                    "API returned non-blocking ParserError; preserving for logs while sanitizing client-facing error"
+                );
+            }
         }
 
         if review_cred_only && status == 401 {
@@ -15781,7 +15813,9 @@ impl ContextStreamClient {
             )
             .await?;
         if !response.status().is_success() {
-            return Err(self.parse_error_for_mode(response, review_cred_only).await);
+            return Err(self
+                .parse_error_for_mode(response, review_cred_only, false)
+                .await);
         }
         let header_str = |name: &str| {
             response
@@ -15864,7 +15898,9 @@ impl ContextStreamClient {
             ));
         }
         if !status.is_success() {
-            return Err(self.parse_error_for_mode(response, review_cred_only).await);
+            return Err(self
+                .parse_error_for_mode(response, review_cred_only, false)
+                .await);
         }
         let parsed: ReviewAnswerSuccess = self.parse_response(response).await?;
         Ok(ReviewAnswerOutcome::Accepted(parsed))
@@ -23528,10 +23564,14 @@ pub struct SessionCaptureParams {
     pub is_personal: Option<bool>,
 }
 
-/// True for a request that writes a memory event or a decision.
-fn is_capture_write(url: &str) -> bool {
-    let path = url.split('?').next().unwrap_or(url);
-    path.contains("/memory/events") || path.contains("/memory/decisions")
+/// True for a request that carries captured text: a POST or PATCH with a
+/// body to a memory event or decision route. Reads, lists and deletes there
+/// carry none.
+fn carries_capture(method: &str, api_path: &str, has_body: bool) -> bool {
+    let path = api_path.split('?').next().unwrap_or(api_path);
+    has_body
+        && (method.eq_ignore_ascii_case("POST") || method.eq_ignore_ascii_case("PATCH"))
+        && (path.contains("/memory/events") || path.contains("/memory/decisions"))
 }
 
 /// The reason a captured decision carries: why it was made and what was

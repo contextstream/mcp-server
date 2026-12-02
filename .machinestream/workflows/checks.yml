@@ -1,0 +1,39 @@
+# Checks on MachineStream for every push to main (and by hand). The same commands a change is checked with before it
+# lands: format, clippy and the workspace's tests, then the public boundary and the script and package tests.
+name: Checks
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+jobs:
+  rust:
+    runs-on: machinestream
+    network: registries
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked --workspace --all-targets
+
+  scripts:
+    runs-on: machinestream
+    network: registries
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Public boundary
+        run: python3 .github/scripts/public_boundary.py .
+      - name: Script tests
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+      - name: Package tests
+        run: npm test

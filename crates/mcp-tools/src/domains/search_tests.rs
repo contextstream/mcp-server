@@ -11929,6 +11929,78 @@ mod scope_widening_tests {
         );
     }
 
+    /// A file-level row folded into a chunk row of its file gives it its
+    /// place, never its score; and a file-level row of one project is not
+    /// folded into a chunk row of another, wherever the row names its
+    /// project.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_folded_row_keeps_its_own_score_and_project() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if !line.contains("/search/") {
+                return (404, json!({"error": "not found"}).to_string());
+            }
+            let answer = if body.contains("fold_score_fn") {
+                json!({"results": [
+                    {"id": "f", "file_path": "src/a.rs", "start_line": 0, "score": 0.9,
+                     "content": "fold_score_fn file summary"},
+                    {"id": "c", "file_path": "src/a.rs", "start_line": 12, "score": 0.3,
+                     "content": "fn fold_score_fn() {}"},
+                    {"id": "b", "file_path": "src/b.rs", "start_line": 5, "score": 0.5,
+                     "content": "fold_score_fn();"},
+                ], "total": 3})
+            } else {
+                json!({"results": [
+                    {"id": "f", "file_path": "src/a.rs", "start_line": 0, "score": 0.9,
+                     "project_id": "p-one", "content": "fold_project_fn file summary"},
+                    {"id": "c", "file_path": "src/a.rs", "start_line": 12, "score": 0.3,
+                     "project_id": "p-two", "content": "fn fold_project_fn() {}"},
+                ], "total": 2})
+            };
+            (200, answer.to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let ask = |query: &'static str| {
+            let tool = &tool;
+            async move {
+                let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                    tool.execute(json!({"query": query, "mode": "hybrid", "limit": 3}))
+                })
+                .await
+                .expect("the search answers");
+                (
+                    text_of(&result),
+                    result.structured_content.clone().expect("structured"),
+                )
+            }
+        };
+        let (text, structured) = ask("fold_score_fn").await;
+        let rows = structured["results"].as_array().expect("rows");
+        let chunk = rows
+            .iter()
+            .find(|row| row["start_line"] == 12)
+            .unwrap_or_else(|| panic!("{structured}"));
+        assert_ne!(chunk.get("score"), Some(&json!(0.9)), "{structured}");
+        let chunk_line = text
+            .lines()
+            .find(|line| line.contains("src/a.rs:12"))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(!chunk_line.contains("90%"), "{text}");
+
+        let (text, structured) = ask("fold_project_fn").await;
+        assert_eq!(
+            structured["results"].as_array().map(Vec::len),
+            Some(2),
+            "{text}\n{structured}"
+        );
+    }
+
     /// An exhaustive search of an identifier that names no format resolves
     /// to `minimal`: the compact answer follows the format the search
     /// resolved to, so its rows carry no text.

@@ -251,11 +251,10 @@ pub(crate) fn append_linked_code(
                     .unwrap_or_default(),
             ),
         };
-        // A row the server did not check against the query says so.
-        let unverified = item["metadata"]
-            .get("literal_verified")
-            .and_then(Value::as_bool)
-            == Some(false);
+        // A row the server did not check against the query says so; one it
+        // checked and found without the text says that.
+        let check = crate::domains::search::row_check(hit.metadata.as_ref());
+        let unverified = check == crate::domains::search::RowCheck::Unchecked;
         let location = match (hit.file_path.as_deref(), line) {
             (Some(path), Some(line)) => format!("{path}:{line}"),
             (Some(path), None) => path.to_string(),
@@ -265,10 +264,10 @@ pub(crate) fn append_linked_code(
             Some(project) => format!("from {workspace}, project {project}"),
             None => format!("from {workspace}"),
         };
-        let mark = if unverified {
-            " [not checked against the query]"
-        } else {
-            ""
+        let mark = match check {
+            crate::domains::search::RowCheck::Unchecked => " [not checked against the query]",
+            crate::domains::search::RowCheck::Lacks => " [does not hold the query text]",
+            _ => "",
         };
         if snippet.is_empty() {
             listed.push_str(&format!("  {location}  · {source}{mark}\n"));

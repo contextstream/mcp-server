@@ -10591,10 +10591,13 @@ mod scope_widening_tests {
                         } else {
                             String::new()
                         };
+                        // As the hosted keyword lane sends them: every row
+                        // labelled with what its check found.
                         let mut row = json!({
                             "id": "", "file_path": format!("src/upload/part_{n}.rs"), "start_line": n,
                             "score": 1.0, "project_id": project,
                             "content": format!("pub fn handle_upload() {{\n{filler}}}"),
+                            "metadata": {"literal_match": "exact", "literal_verified": true},
                         });
                         if n == 1 {
                             row["project_id"] = json!(other);

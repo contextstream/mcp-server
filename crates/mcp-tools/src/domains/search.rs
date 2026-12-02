@@ -4028,17 +4028,55 @@ fn score_confidence_band(score: Option<f64>) -> &'static str {
     }
 }
 
-/// Whether the server returned this row without checking it against the
-/// query's regex (`metadata.literal_verified: false`). Its pattern lane can't
-/// run a regex with `\b`, `\s`, `\w`, `\d`, `.*`, `|` or `(?`, so it returns
-/// rows that share words with the pattern and marks them (#364).
-fn row_is_regex_unchecked(item: &mcp_types::api::SearchResult) -> bool {
-    item.metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("literal_verified"))
-        .and_then(Value::as_bool)
-        == Some(false)
+/// What the server's check of a row against the query found, read from the
+/// two fields it sends. The ranked lanes (keyword, hybrid) label every row:
+/// `literal_match` names what holds the text and `literal_verified` is true,
+/// or `literal_match` is "none" and `literal_verified` false when the row does
+/// not hold it. The pattern lane sends `literal_verified` alone, false for a
+/// row it did not check against the regex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowCheck {
+    /// Checked: the row holds the text (or matches the pattern).
+    Holds,
+    /// Checked: the row does not hold the text.
+    Lacks,
+    /// Not checked against the query.
+    Unchecked,
+    /// The server said nothing.
+    Unknown,
 }
+
+pub(crate) fn row_check(metadata: Option<&Value>) -> RowCheck {
+    let label = metadata
+        .and_then(|metadata| metadata.get("literal_match"))
+        .and_then(Value::as_str);
+    let verified = metadata
+        .and_then(|metadata| metadata.get("literal_verified"))
+        .and_then(Value::as_bool);
+    match (label, verified) {
+        (Some("none"), _) => RowCheck::Lacks,
+        (Some(_), _) | (None, Some(true)) => RowCheck::Holds,
+        (None, Some(false)) => RowCheck::Unchecked,
+        (None, None) => RowCheck::Unknown,
+    }
+}
+
+/// Whether the server returned this row without checking it against the
+/// query (`literal_verified: false` with no `literal_match` label). Its
+/// pattern lane can't run a regex with `\b`, `\s`, `\w`, `\d`, `.*`, `|` or
+/// `(?`, so it returns rows that share words with the pattern and marks them
+/// (#364). A row labelled `none` was checked: it does not hold the text.
+fn row_is_regex_unchecked(item: &mcp_types::api::SearchResult) -> bool {
+    row_check(item.metadata.as_ref()) == RowCheck::Unchecked
+}
+
+/// Whether the server checked this row and found it does not hold the text.
+fn row_lacks_text(item: &mcp_types::api::SearchResult) -> bool {
+    row_check(item.metadata.as_ref()) == RowCheck::Lacks
+}
+
+/// The mark of a row the server checked and found without the query's text.
+const LACKS_TEXT_ROW_LABEL: &str = "[does not hold the query text]";
 
 /// How many rows of a page the server did not check against the regex.
 fn regex_unchecked_rows(results: &[mcp_types::api::SearchResult]) -> usize {
@@ -8050,10 +8088,7 @@ fn strict_path_notes(rows: &[Value], searched_project: Option<&str>) -> Vec<Valu
                 .get("project_id")
                 .and_then(Value::as_str)
                 .filter(|project| searched_project != Some(*project));
-            let unverified = row
-                .pointer("/metadata/literal_verified")
-                .and_then(Value::as_bool)
-                == Some(false);
+            let unverified = row_check(row.get("metadata")) == RowCheck::Unchecked;
             if project.is_none() && !unverified {
                 return None;
             }
@@ -10550,14 +10585,23 @@ fn strict_result_row(row: &Value, answer: &StrictAnswer<'_>, with_score: bool) -
             kept.insert((*key).to_string(), value.clone());
         }
     }
-    // A row the server did not check against the query.
-    if metadata
-        .and_then(|metadata| metadata.get("literal_verified"))
-        .and_then(Value::as_bool)
-        == Some(false)
-    {
-        kept.insert("literal_verified".to_string(), Value::Bool(false));
-        compact.insert("unverified".to_string(), Value::Bool(true));
+    // What the server's check found, as it sent it. Only a row it did not
+    // check is `unverified`; one it checked and found without the text says
+    // so in `literal_match: "none"`.
+    match row_check(source.get("metadata")) {
+        RowCheck::Unchecked => {
+            kept.insert("literal_verified".to_string(), Value::Bool(false));
+            compact.insert("unverified".to_string(), Value::Bool(true));
+        }
+        RowCheck::Lacks
+            if metadata
+                .and_then(|metadata| metadata.get("literal_verified"))
+                .and_then(Value::as_bool)
+                == Some(false) =>
+        {
+            kept.insert("literal_verified".to_string(), Value::Bool(false));
+        }
+        RowCheck::Lacks | RowCheck::Holds | RowCheck::Unknown => {}
     }
     if !kept.is_empty() {
         compact.insert("metadata".to_string(), Value::Object(kept));
@@ -10949,9 +10993,26 @@ fn strict_trust_notices(compact: &Value) -> Vec<String> {
         });
     }
     if text_of("confidence") == Some("low") {
+        // Which of the two the server said of the top row, when the row is
+        // still in the answer.
+        let top = compact
+            .get("results")
+            .and_then(Value::as_array)
+            .and_then(|rows| rows.first())
+            .and_then(|row| row.get("metadata"));
         notices.push(
-            "[CONFIDENCE] Low: the server found the top row does not hold the text, or did not check it."
-                .to_string(),
+            match row_check(top) {
+                RowCheck::Lacks => {
+                    "[CONFIDENCE] Low: the server checked the top row and it does not hold the text."
+                }
+                RowCheck::Unchecked => {
+                    "[CONFIDENCE] Low: the server did not check the top row against the query."
+                }
+                _ => {
+                    "[CONFIDENCE] Low: the server found the top row does not hold the text, or did not check it."
+                }
+            }
+            .to_string(),
         );
     }
     if let Some(changes) = compact.get("local_changes") {
@@ -11067,6 +11128,8 @@ fn append_related_project_results(
             let unverified = row_is_regex_unchecked(hit);
             let mark = if unverified {
                 format!(" {UNCHECKED_ROW_LABEL}")
+            } else if row_lacks_text(hit) {
+                format!(" {LACKS_TEXT_ROW_LABEL}")
             } else {
                 String::new()
             };
@@ -15936,6 +15999,15 @@ impl SearchTool {
                 .map(|ms| format!(" in {}ms", ms))
                 .unwrap_or_default();
             let unchecked = regex_unchecked_rows(&result.results);
+            // A row the server checked and found without the text is marked
+            // when another row of the page holds it: there the mark tells the
+            // rows apart. (A page of rows matched by meaning, none of which
+            // holds the words as written, is not marked row by row.)
+            let mark_lacking_rows = result.results.iter().any(row_lacks_text)
+                && result
+                    .results
+                    .iter()
+                    .any(|item| row_check(item.metadata.as_ref()) == RowCheck::Holds);
             // A row the server did not check is marked in every mode; that
             // the server cannot run a regex is said of a pattern only.
             let unchecked_label = if executed_mode == SearchMode::Pattern {
@@ -16125,6 +16197,10 @@ impl SearchTool {
                     let line = label_widened_scope_row(
                         line,
                         row_is_regex_unchecked(item).then_some(unchecked_label),
+                    );
+                    let line = label_widened_scope_row(
+                        line,
+                        (mark_lacking_rows && row_lacks_text(item)).then_some(LACKS_TEXT_ROW_LABEL),
                     );
                     let Some(line) = fit_text_row(text.len(), line, output_budget, idx == 0) else {
                         omitted_rows = code_results.len().saturating_sub(idx);
@@ -16994,7 +17070,7 @@ const SEARCH_MODE_DESCRIPTION: &str = "Search mode; omit for auto. exhaustive: e
 
 /// Complete tool reference, served by `help(action="reference", topic="search")`
 /// rather than on every tool listing.
-pub(crate) const SEARCH_TOOL_REFERENCE: &str = "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\nModes and what each guarantees:\n- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Page with offset/next_offset; output_format='paths' lists the files, 'count' gives the line total. `literal_match.statement` says what was checked. Zero results there means no indexed file contains the text: grep on the same commit finds nothing more (only uncommitted local edits differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n- pattern: regex/glob over paths and content.\n- semantic: by meaning; hybrid: meaning plus words.\n- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment. Several plain words that are in the code as written lead the answer; words that describe a concept keep the ranking by meaning. To search text exactly as written, put it in quotes or use mode='exhaustive'.\n- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol), team (cross-project), crawl (deep multi-source).\nConfidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; `confidence: 'low'` on an exact-text answer says the server found its top row does not hold the text, or did not check it; a low score alone does not set it. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\nThe answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic.";
+pub(crate) const SEARCH_TOOL_REFERENCE: &str = "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\nModes and what each guarantees:\n- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Page with offset/next_offset; output_format='paths' lists the files, 'count' gives the line total. `literal_match.statement` says what was checked. Zero results there means no indexed file contains the text: grep on the same commit finds nothing more (only uncommitted local edits differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n- pattern: regex/glob over paths and content.\n- semantic: by meaning; hybrid: meaning plus words.\n- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment. Several plain words that are in the code as written lead the answer; words that describe a concept keep the ranking by meaning. To search text exactly as written, put it in quotes or use mode='exhaustive'.\n- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol), team (cross-project), crawl (deep multi-source).\nConfidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; a row the server checked and found without the text carries `metadata.literal_match: 'none'` (marked in the text when another row holds the text); `confidence: 'low'` on an exact-text answer says the server found its top row does not hold the text, or did not check it; a low score alone does not set it. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\nThe answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic.";
 
 #[async_trait]
 impl ToolHandler for SearchTool {

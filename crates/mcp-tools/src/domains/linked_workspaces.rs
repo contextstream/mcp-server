@@ -185,15 +185,20 @@ pub(crate) fn append_linked_code(
     structured: &mut Value,
     linked_results: &[mcp_types::api::SearchResult],
     linked_workspaces: &[Value],
-) {
+    verifier: Option<&crate::domains::search::RowVerifier>,
+) -> Vec<String> {
     let Some(footer) =
         linked_footer(&serde_json::json!({ "linked_workspaces": linked_workspaces }))
     else {
-        return;
+        return Vec::new();
     };
-    text.push('\n');
-    text.push_str(&footer);
-    text.push('\n');
+    // With a `verifier` (the compact answer) a row is shown only when its
+    // own text holds the query, with that line and its number. The API ranks
+    // linked rows among themselves, so a row's score says nothing about the
+    // query. The workspaces that were searched and hold no such row are
+    // returned, for one line that says so.
+    let mut listed = String::new();
+    let mut with_match: Vec<String> = Vec::new();
     let mut hits = Vec::new();
     for hit in linked_results {
         let item = serde_json::json!({ "metadata": hit.metadata.clone().unwrap_or(Value::Null) });
@@ -205,34 +210,66 @@ pub(crate) fn append_linked_code(
             .and_then(Value::as_str)
             .map(one_line)
             .filter(|name| !name.is_empty());
-        let location = match (hit.file_path.as_deref(), hit.start_line) {
+        let (line, snippet) = match verifier {
+            Some(verifier) => match verifier.verified(hit) {
+                Some(verified) => verified,
+                None => continue,
+            },
+            None => (
+                hit.start_line,
+                hit.content
+                    .as_deref()
+                    .or(hit.snippet.as_deref())
+                    .and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
+                    .map(|line| line.chars().take(140).collect::<String>())
+                    .unwrap_or_default(),
+            ),
+        };
+        let location = match (hit.file_path.as_deref(), line) {
             (Some(path), Some(line)) => format!("{path}:{line}"),
             (Some(path), None) => path.to_string(),
             _ => hit.location.clone().unwrap_or_else(|| hit.id.clone()),
         };
-        let snippet = hit
-            .content
-            .as_deref()
-            .and_then(|content| content.lines().map(str::trim).find(|line| !line.is_empty()))
-            .map(|line| line.chars().take(140).collect::<String>())
-            .unwrap_or_default();
         let source = match &project {
             Some(project) => format!("from {workspace}, project {project}"),
             None => format!("from {workspace}"),
         };
         if snippet.is_empty() {
-            text.push_str(&format!("  {location}  · {source}\n"));
+            listed.push_str(&format!("  {location}  · {source}\n"));
         } else {
-            text.push_str(&format!("  {location}  {snippet}  · {source}\n"));
+            listed.push_str(&format!("  {location}  {snippet}  · {source}\n"));
+        }
+        if !with_match.contains(&workspace) {
+            with_match.push(workspace.clone());
         }
         hits.push(serde_json::json!({
             "workspace_id": linked_workspace_id(&item),
             "workspace_name": workspace,
             "project_name": project,
             "file_path": hit.file_path,
-            "start_line": hit.start_line,
+            "start_line": line,
             "snippet": snippet,
         }));
+    }
+    let without_match: Vec<String> = match verifier {
+        Some(_) => linked_workspaces
+            .iter()
+            .filter(|workspace| workspace.get("status").and_then(Value::as_str) == Some("ok"))
+            .filter_map(|workspace| workspace.get("name").and_then(Value::as_str))
+            .map(one_line)
+            .filter(|name| !name.is_empty() && !with_match.contains(name))
+            .collect(),
+        None => Vec::new(),
+    };
+    if verifier.is_none() || !hits.is_empty() {
+        text.push('\n');
+        if verifier.is_some() {
+            text.push_str("[LINKED_WORKSPACES] Also found in linked workspaces (read-only here):");
+        } else {
+            text.push_str(&footer);
+        }
+        text.push('\n');
+        text.push_str(&listed);
     }
     if let Some(object) = structured.as_object_mut() {
         object.insert("linked_results".to_string(), Value::Array(hits));
@@ -241,6 +278,7 @@ pub(crate) fn append_linked_code(
             Value::Array(linked_workspaces.to_vec()),
         );
     }
+    without_match
 }
 
 fn one_line(text: &str) -> String {
@@ -334,7 +372,9 @@ mod tests {
         })];
         let mut text = String::from("results\n");
         let mut structured = json!({"results": []});
-        append_linked_code(&mut text, &mut structured, &[hit], &reports);
+        let hits = [hit];
+        let without_match = append_linked_code(&mut text, &mut structured, &hits, &reports, None);
+        assert!(without_match.is_empty());
         assert!(text.contains(
             "\n[LINKED_WORKSPACES] Also searched the workspaces linked to this one: Product (1 shown)."
         ));
@@ -346,8 +386,40 @@ mod tests {
 
         let mut untouched = String::from("results\n");
         let mut untouched_structured = json!({});
-        append_linked_code(&mut untouched, &mut untouched_structured, &[], &[]);
+        append_linked_code(&mut untouched, &mut untouched_structured, &[], &[], None);
         assert_eq!(untouched, "results\n");
         assert_eq!(untouched_structured, json!({}));
+
+        // The compact answer shows a linked row only when its own text holds
+        // the query, with that line and its number.
+        let verifier = crate::domains::search::RowVerifier::new(
+            "handle_upload",
+            crate::domains::search::SearchMode::Keyword,
+        );
+        let mut text = String::from("results\n");
+        let mut structured = json!({"results": []});
+        let without_match =
+            append_linked_code(&mut text, &mut structured, &hits, &reports, Some(&verifier));
+        assert!(without_match.is_empty());
+        assert!(text.contains("[LINKED_WORKSPACES] Also found in linked workspaces"));
+        // The row's content starts at line 42 with an empty line: the text
+        // is on the next one.
+        assert!(text
+            .ends_with("  src/upload.rs:43  pub fn handle_upload(  · from Product, project api\n"));
+        assert_eq!(structured["linked_results"][0]["start_line"], 43);
+
+        // A row that does not hold the query is not shown, whatever its
+        // score: the workspace is named as searched without a match.
+        let verifier = crate::domains::search::RowVerifier::new(
+            "delete_account",
+            crate::domains::search::SearchMode::Keyword,
+        );
+        let mut text = String::from("results\n");
+        let mut structured = json!({"results": []});
+        let without_match =
+            append_linked_code(&mut text, &mut structured, &hits, &reports, Some(&verifier));
+        assert_eq!(without_match, vec!["Product".to_string()]);
+        assert_eq!(text, "results\n");
+        assert_eq!(structured["linked_results"], json!([]));
     }
 }

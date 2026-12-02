@@ -1873,6 +1873,7 @@ mod auto_mode_tests {
                     id: format!("r{}", i),
                     title: None,
                     content: None,
+                    snippet: None,
                     file_path: None,
                     score: Some(*score),
                     start_line: None,
@@ -1903,6 +1904,9 @@ mod auto_mode_tests {
             include_memory: None,
             include_vcs: None,
             output_format: None,
+            // These tests read the complete answer, diagnostics included;
+            // the compact default has tests of its own.
+            explain: Some(true),
             context_lines: None,
             content_max_chars: None,
             exact_match_boost: None,
@@ -8441,8 +8445,10 @@ mod scope_widening_tests {
         );
 
         let (own, other) = mcp_client::run_with_installation_id(Uuid::new_v4(), || async {
+            // The footer that names each linked workspace's id is part of
+            // the complete answer.
             let own = tool
-                .execute(json!({"query": "revoke_fn_487", "mode": "keyword"}))
+                .execute(json!({"query": "revoke_fn_487", "mode": "keyword", "explain": true}))
                 .await
                 .unwrap();
             let footer = text_of(&own);
@@ -8623,14 +8629,7 @@ mod scope_widening_tests {
         assert!(text.contains("2 related rows below"), "{text}");
         assert!(!text.contains("2 results"), "{text}");
         let structured = unchecked_only.structured_content.as_ref().unwrap();
-        assert_eq!(
-            structured["why_this_result"]["confidence_band"], "low",
-            "{structured}"
-        );
-        assert_eq!(
-            structured["search_explainability"]["top_result_confidence_band"], "low",
-            "{structured}"
-        );
+        assert_eq!(structured["confidence"], "low", "{structured}");
 
         let plain = tool
             .execute(json!({"query":"zebrafin_3[5]","mode":"pattern"}))
@@ -8860,11 +8859,8 @@ mod scope_widening_tests {
             .await
             .unwrap();
         let text = text_of(&result);
-        assert!(text.contains("24 results for"), "{text}");
-        assert!(
-            text.contains("Showing 10 of 24. Pass offset=10 for the next page."),
-            "{text}"
-        );
+        assert!(text.starts_with("10 of 24 results for"), "{text}");
+        assert!(text.contains("\nMore: offset=10\n"), "{text}");
 
         let result = tool
             .execute(json!({"query":"loyalty discount","mode":"semantic","limit":10,"offset":90}))
@@ -8990,7 +8986,7 @@ mod scope_widening_tests {
             "{text}"
         );
         assert!(
-            text.contains("No match for \"zzzqqq_nonexistent_token_12345\" (keyword search"),
+            text.starts_with("No results for \"zzzqqq_nonexistent_token_12345\" (keyword"),
             "{text}"
         );
         for absent in [
@@ -9311,6 +9307,245 @@ mod scope_widening_tests {
                 .all(|body| body["project_id"] == json!(project.to_string())),
             "{bodies:?}"
         );
+    }
+
+    /// What the API answers a compact keyword search with: five rows, three
+    /// rows of a linked workspace that do not hold the query, and a literal
+    /// account of an incomplete scan.
+    fn compact_keyword_answer() -> String {
+        let rows: Vec<Value> = (1..=5)
+            .map(|n| {
+                json!({
+                    "id": "",
+                    "file_path": format!("src/upload/part_{n}.rs"),
+                    "location": format!("src/upload/part_{n}.rs:{}", n * 10),
+                    "start_line": n * 10,
+                    "score": 1.0 - f64::from(n) / 100.0,
+                    "snippet": "pub fn handle_upload(",
+                })
+            })
+            .collect();
+        let linked: Vec<Value> = (1..=3)
+            .map(|n| {
+                json!({
+                    "id": "",
+                    "file_path": format!("notes/plan_{n}.md"),
+                    "start_line": n,
+                    "score": 1.0,
+                    "snippet": "quarterly planning notes",
+                    "metadata": {"linked": true, "workspace_name": "Product", "workspace_id": "w-1"},
+                })
+            })
+            .collect();
+        json!({
+            "results": rows,
+            "total": 32,
+            "has_more": true,
+            "next_offset": 5,
+            "query_time_ms": 21,
+            "linked_results": linked,
+            "linked_workspaces": [
+                {"workspace_id": "w-1", "name": "Product", "include_code": true, "status": "ok", "hits": 3}
+            ],
+            "literal_match": {
+                "found": true, "complete": false, "lines": 35, "files": 16,
+                "case_sensitive": true, "whole_query": true, "text": "handle_upload",
+                "incomplete_reason": "3 files over 5 MiB are not indexed, so they were not searched",
+                "statement": "The scan is incomplete: 3 files over 5 MiB are not indexed, so they were not searched. at least 35 line(s) in at least 16 file(s) contain the text exactly (case-sensitive); one row per matching line, with its true line number.",
+            },
+        })
+        .to_string()
+    }
+
+    /// The compact answer: the results come first in the text, the answer
+    /// holds the rows and nothing that says "all is normal", rows of a linked
+    /// workspace that do not hold the query are one line, and the complete
+    /// answer is still there for a caller that asks for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_answers_with_its_results_first_and_no_routine_diagnostics() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                return (200, compact_keyword_answer());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({
+                "query": "handle_upload", "limit": 5, "mode": "keyword", "output_format": "minimal",
+            }))
+        })
+        .await
+        .expect("the search answers");
+
+        let text = text_of(&result);
+        assert!(
+            text.starts_with("5 of 32 results for \"handle_upload\" (keyword, 21 ms)\n"),
+            "{text}"
+        );
+        assert!(text.contains("src/upload/part_1.rs:10"), "{text}");
+        assert!(text.contains("\nMore: offset=5\n"), "{text}");
+        assert!(
+            text.contains(
+                "\n[LITERAL] At least 35 line(s) in at least 16 file(s) contain the text. Not searched: 3 files over 5 MiB are not indexed, so they were not searched.\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("\nAlso searched linked workspace Product: no match.\n"),
+            "{text}"
+        );
+        assert!(!text.contains("notes/plan_"), "{text}");
+
+        let structured = result
+            .structured_content
+            .clone()
+            .expect("structured answer");
+        let object = structured.as_object().unwrap();
+        for routine in [
+            "active_index_repair",
+            "scope_reliability",
+            "scope_diagnostics",
+            "search_explainability",
+            "skills_enrichment",
+            "memory_inclusion",
+            "hot_path_hint",
+            "why_this_result",
+            "linked_results",
+            "linked_workspaces",
+            "resolved_project_id",
+            "resolution_rank",
+            "fallback_used",
+            "paths",
+        ] {
+            assert!(!object.contains_key(routine), "{routine} in {structured}");
+        }
+        // Every row the API returned is there, in its order, with its file
+        // and its line, and nothing else.
+        let rows: Vec<Value> = (1..=5)
+            .map(|n| {
+                json!({
+                    "file_path": format!("src/upload/part_{n}.rs"),
+                    "start_line": n * 10,
+                })
+            })
+            .collect();
+        assert_eq!(structured["results"], Value::Array(rows));
+        assert_eq!(structured["total"], 32);
+        assert_eq!(structured["next_offset"], 5);
+        assert_eq!(structured["literal_match"]["found"], true);
+        assert_eq!(structured["literal_match"]["complete"], false);
+        assert_eq!(
+            structured["searched_also"],
+            "Also searched linked workspace Product: no match."
+        );
+        let bytes = serde_json::to_vec(&structured).unwrap().len();
+        assert!(bytes <= 1_500, "{bytes} bytes: {structured}");
+        assert!(text.len() <= 1_500, "{} bytes: {text}", text.len());
+
+        // `explain: true` is the complete answer, as every answer was.
+        let explained = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({
+                "query": "handle_upload", "limit": 5, "mode": "keyword",
+                "output_format": "minimal", "explain": true,
+            }))
+        })
+        .await
+        .expect("the explained search answers");
+        let complete = explained
+            .structured_content
+            .clone()
+            .expect("structured answer");
+        for diagnostic in [
+            "active_index_repair",
+            "scope_reliability",
+            "search_explainability",
+            "skills_enrichment",
+            "memory_inclusion",
+            "hot_path_hint",
+            "linked_workspaces",
+        ] {
+            assert!(
+                complete.get(diagnostic).is_some(),
+                "{diagnostic} in {complete}"
+            );
+        }
+        assert_eq!(complete["linked_results"].as_array().unwrap().len(), 3);
+        assert_eq!(complete["results"].as_array().unwrap().len(), 5);
+        assert!(text_of(&explained).contains("[LINKED_WORKSPACES] Also searched"));
+    }
+
+    /// A compact answer with no result says so in a few hundred bytes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_with_no_result_answers_in_a_few_lines() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({
+                        "results": [], "total": 0, "query_time_ms": 12,
+                        "linked_results": [],
+                        "linked_workspaces": [
+                            {"workspace_id": "w-1", "name": "Product", "include_code": true, "status": "ok", "hits": 0}
+                        ],
+                        "literal_match": {
+                            "found": false, "complete": true, "lines": 0, "files": 0,
+                            "case_sensitive": true, "whole_query": true, "text": "no_such_symbol_here",
+                            "statement": "Every committed indexed file was checked, like `git grep -F -n`. No indexed file contains this text, exactly or ignoring case.",
+                        },
+                    })
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "no_such_symbol_here", "limit": 5, "mode": "keyword"}))
+        })
+        .await
+        .expect("the search answers");
+
+        let text = text_of(&result);
+        assert!(
+            text.starts_with("No results for \"no_such_symbol_here\" (keyword, 12 ms).\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[LITERAL] Every committed indexed file was checked"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Also searched linked workspace Product: no match."),
+            "{text}"
+        );
+        let structured = result
+            .structured_content
+            .clone()
+            .expect("structured answer");
+        assert_eq!(structured["results"], json!([]));
+        assert_eq!(structured["total"], 0);
+        assert_eq!(structured["literal_match"]["found"], false);
+        assert_eq!(structured["literal_match"]["complete"], true);
+        let bytes = serde_json::to_vec(&structured).unwrap().len();
+        assert!(bytes <= 400, "{bytes} bytes: {structured}");
+        assert!(text.len() <= 400, "{} bytes: {text}", text.len());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10518,5 +10753,424 @@ mod related_search_linked_tests {
         let body = &source[source.find("    async fn execute_inner(").unwrap()..];
         // The primary search's parameters leave `linked` unset.
         assert!(body.contains("            linked: None,\n        };"));
+    }
+}
+
+/// The compact answer (the default, and `minimal`, `paths`, `count`): what
+/// is kept of the complete answer, what a row of a linked workspace or a
+/// related project must hold to be shown, and how the literal account reads.
+mod strict_answer_tests {
+    use super::*;
+
+    fn answer(mode: SearchMode, output_format: Option<&str>) -> StrictAnswer<'_> {
+        StrictAnswer {
+            mode_auto_selected: false,
+            requested_mode: mode,
+            executed_mode: mode,
+            output_format,
+            project_id: Some("p-1".to_string()),
+            searched_also: None,
+        }
+    }
+
+    /// A complete answer in which nothing is abnormal.
+    fn complete_answer() -> Value {
+        json!({
+            "active_index_repair": {"attempted": false, "succeeded": false, "complete": false, "reason": null},
+            "effective_explicit_project_id": "p-1",
+            "explicit_project_autocorrected": false,
+            "fallback_reason": "exact_literal",
+            "fallback_used": false,
+            "has_more": true,
+            "hot_path_hint": {"active": false, "fallback_behavior": "baseline ranking only"},
+            "index_generation": 7,
+            "index_source": {"branch": "main", "current": true, "head": "abc", "repository": "o/r"},
+            "linked_results": [],
+            "linked_workspaces": [{"name": "Product", "status": "ok", "hits": 0}],
+            "memory_inclusion": {"enabled": false},
+            "next_offset": 2,
+            "paths": [],
+            "project_index_state": "ready",
+            "query": "handle_upload",
+            "query_time_ms": 21,
+            "requested_explicit_project_id": "p-1",
+            "resolution_rank": 0,
+            "resolved_project_id": "p-1",
+            "results": [
+                {"file_path": "src/a.rs", "id": "", "location": "src/a.rs:10", "project_id": "p-1", "score": 0.97, "start_line": 10},
+                {"file_path": "src/b.rs", "id": "", "location": "src/b.rs:20", "project_id": "p-1", "score": 0.91, "start_line": 20},
+            ],
+            "scope_reason": "project_scope",
+            "scope_reliability": {"usable": true, "scope_match": true, "scope_invalid": false, "reason": "ok"},
+            "scope_valid": true,
+            "search_explainability": {"executed_mode": "keyword", "top_result_confidence_band": "high"},
+            "skills_enrichment": {"enabled": false},
+            "total": 9,
+            "why_this_result": {"file_path": "src/a.rs"},
+        })
+    }
+
+    #[test]
+    fn a_normal_answer_keeps_its_results_and_drops_what_says_all_is_normal() {
+        let compact =
+            strict_search_structured(complete_answer(), &answer(SearchMode::Keyword, None));
+        assert_eq!(
+            compact,
+            json!({
+                "has_more": true,
+                "next_offset": 2,
+                "query": "handle_upload",
+                "query_time_ms": 21,
+                "results": [
+                    {"file_path": "src/a.rs", "start_line": 10},
+                    {"file_path": "src/b.rs", "start_line": 20},
+                ],
+                "total": 9,
+            })
+        );
+    }
+
+    #[test]
+    fn what_is_abnormal_stays_in_the_answer() {
+        let mut complete = complete_answer();
+        complete["active_index_repair"]["attempted"] = json!(true);
+        complete["scope_reliability"]["reason"] = json!("scope_widened");
+        complete["explicit_project_autocorrected"] = json!(true);
+        complete["project_index_state"] = json!("indexing");
+        complete["hot_path_hint"]["active"] = json!(true);
+        complete["scope_valid"] = json!(false);
+        complete["resolution_rank"] = json!(1);
+        complete["linked_workspaces"][0]["status"] = json!("timed_out");
+        complete["related_projects_skipped"] =
+            json!({"reason": "not_in_time", "projects": 1, "of": 3});
+        // A section this function does not know is content: it is kept.
+        complete["memory_docs_fallback"] = json!({"count": 1, "docs": [{"title": "Uploads"}]});
+        let compact = strict_search_structured(complete, &answer(SearchMode::Keyword, None));
+        for kept in [
+            "active_index_repair",
+            "scope_reliability",
+            "explicit_project_autocorrected",
+            "requested_explicit_project_id",
+            "resolved_project_id",
+            "project_index_state",
+            "hot_path_hint",
+            "scope_valid",
+            "resolution_rank",
+            "linked_workspaces",
+            "related_projects_skipped",
+            "memory_docs_fallback",
+        ] {
+            assert!(compact.get(kept).is_some(), "{kept} in {compact}");
+        }
+        assert!(compact.get("search_explainability").is_none());
+    }
+
+    #[test]
+    fn a_row_keeps_its_text_and_a_score_only_when_rows_differ() {
+        let mut complete = complete_answer();
+        complete["results"] = json!([
+            {"file_path": "src/a.rs", "id": "r1", "location": "src/a.rs:10", "project_id": "p-1",
+             "score": 0.974, "start_line": 10, "end_line": 14, "breadcrumb": "impl Upload > handle_upload",
+             "content": "pub fn handle_upload(", "language": "rust", "chunk_type": "function",
+             "metadata": {"literal_match": "exact", "index_generation": 7, "size_bytes": 120}},
+            {"file_path": "src/b.rs", "id": "r2", "location": "src/b.rs:20", "project_id": "p-2",
+             "score": 0.09, "start_line": 20, "content": "fn other()", "origin": "local_overlay_filesystem",
+             "metadata": {"literal_match": "none"}},
+            {"id": "m1", "title": "A decision", "content": "kept as it is", "score": 0.5},
+        ]);
+        let compact = strict_search_structured(complete, &answer(SearchMode::Keyword, None));
+        assert_eq!(
+            compact["results"],
+            json!([
+                {"file_path": "src/a.rs", "start_line": 10, "end_line": 14,
+                 "breadcrumb": "impl Upload > handle_upload", "content": "pub fn handle_upload(",
+                 "metadata": {"literal_match": "exact"}, "score": 0.97},
+                {"file_path": "src/b.rs", "start_line": 20, "content": "fn other()",
+                 "origin": "local_overlay_filesystem", "project_id": "p-2",
+                 "metadata": {"literal_match": "none"}, "score": 0.09},
+                {"id": "m1", "title": "A decision", "content": "kept as it is", "score": 0.5},
+            ])
+        );
+
+        // `minimal` is where a row is: its text is left out.
+        let mut with_snippet = complete_answer();
+        with_snippet["results"] =
+            json!([{"file_path": "src/a.rs", "start_line": 10, "snippet": "fn a()", "score": 0.9}]);
+        let kept =
+            strict_search_structured(with_snippet.clone(), &answer(SearchMode::Keyword, None));
+        assert_eq!(kept["results"][0]["snippet"], "fn a()");
+        let minimal =
+            strict_search_structured(with_snippet, &answer(SearchMode::Keyword, Some("minimal")));
+        assert_eq!(
+            minimal["results"],
+            json!([{"file_path": "src/a.rs", "start_line": 10}])
+        );
+    }
+
+    #[test]
+    fn a_paths_answer_is_its_paths_and_a_count_answer_its_count() {
+        let mut paths = complete_answer();
+        paths["paths"] = json!(["src/a.rs", "src/b.rs"]);
+        let compact = strict_search_structured(paths, &answer(SearchMode::Keyword, Some("paths")));
+        assert_eq!(compact["paths"], json!(["src/a.rs", "src/b.rs"]));
+        assert!(compact.get("results").is_none());
+
+        let mut count = complete_answer();
+        count["results"] = json!([]);
+        count["count"] = json!(9);
+        count["has_more"] = json!(false);
+        let compact =
+            strict_search_structured(count, &answer(SearchMode::Exhaustive, Some("count")));
+        assert_eq!(
+            compact,
+            json!({"count": 9, "next_offset": 2, "query": "handle_upload", "query_time_ms": 21})
+        );
+    }
+
+    #[test]
+    fn the_mode_that_ran_and_low_confidence_are_said_only_when_they_matter() {
+        let mut complete = complete_answer();
+        complete["search_explainability"]["top_result_confidence_band"] = json!("low");
+        let compact = strict_search_structured(
+            complete,
+            &StrictAnswer {
+                mode_auto_selected: false,
+                requested_mode: SearchMode::Hybrid,
+                executed_mode: SearchMode::Semantic,
+                output_format: Some("minimal"),
+                project_id: None,
+                searched_also: Some("Also searched 2 related projects: no match.".to_string()),
+            },
+        );
+        assert_eq!(compact["mode"], "semantic");
+        assert_eq!(compact["confidence"], "low");
+        assert_eq!(
+            compact["searched_also"],
+            "Also searched 2 related projects: no match."
+        );
+
+        let same = strict_search_structured(complete_answer(), &answer(SearchMode::Hybrid, None));
+        assert!(same.get("mode").is_none());
+        assert!(same.get("confidence").is_none());
+    }
+
+    #[test]
+    fn the_literal_account_reads_as_a_sentence() {
+        let complete = json!({
+            "found": false, "complete": true, "lines": 0, "files": 0, "case_sensitive": true,
+            "whole_query": true, "text": "x", "scan_ms": 40,
+            "statement": "Every committed indexed file was checked, like `git grep -F -n`. No indexed file contains this text, exactly or ignoring case.",
+        });
+        assert_eq!(
+            strict_literal_match(&complete, SearchMode::Exhaustive).unwrap(),
+            json!({
+                "found": false, "complete": true,
+                "statement": "Every committed indexed file was checked, like `git grep -F -n`. No indexed file contains this text, exactly or ignoring case.",
+            })
+        );
+        let incomplete = json!({
+            "found": true, "complete": false, "lines": 15, "files": 9, "case_sensitive": true,
+            "whole_query": false, "text": "longest fragment",
+            "incomplete_reason": "3 files over 5 MiB are not indexed, so they were not searched",
+            "statement": "The scan is incomplete: 3 files over 5 MiB are not indexed, so they were not searched. at least 15 line(s) in at least 9 file(s) contain the text exactly (case-sensitive); one row per matching line, with its true line number.",
+        });
+        assert_eq!(
+            strict_literal_match(&incomplete, SearchMode::Keyword).unwrap(),
+            json!({
+                "found": true, "complete": false, "lines": 15, "files": 9,
+                "whole_query": false, "text": "longest fragment",
+                "statement": "At least 15 line(s) in at least 9 file(s) contain the text. Not searched: 3 files over 5 MiB are not indexed, so they were not searched.",
+            })
+        );
+        // A search by meaning that found no literal match says nothing.
+        let absent = json!({"found": false, "complete": false, "statement": "No file read so far contains this text."});
+        assert!(strict_literal_match(&absent, SearchMode::Hybrid).is_none());
+        // An incomplete check that names no reason keeps the server's words.
+        assert_eq!(
+            strict_literal_match(&absent, SearchMode::Keyword).unwrap()["statement"],
+            "No file read so far contains this text."
+        );
+    }
+
+    fn row(path: &str, start_line: i64, content: Option<&str>) -> mcp_types::api::SearchResult {
+        mcp_types::api::SearchResult {
+            id: path.to_string(),
+            file_path: Some(path.to_string()),
+            start_line: Some(start_line),
+            content: content.map(str::to_string),
+            score: Some(1.0),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_row_is_shown_only_when_its_own_text_holds_the_query() {
+        let verifier = RowVerifier::new("handle_upload", SearchMode::Keyword);
+        // The line that holds the text, at its own number.
+        let hit = row(
+            "src/a.rs",
+            40,
+            Some("// uploads\n\npub fn Handle_Upload(req: Request) {\n"),
+        );
+        assert_eq!(
+            verifier.verified(&hit),
+            Some((Some(42), "pub fn Handle_Upload(req: Request) {".to_string()))
+        );
+        // Content that starts on another line than the row says so.
+        let mut shifted = row("src/a.rs", 40, Some("x\nhandle_upload()\n"));
+        shifted.metadata = Some(json!({"content_start_line": 100}));
+        assert_eq!(verifier.verified(&shifted).unwrap().0, Some(101));
+        // A row that scores 1.0 in its own source and does not hold the text.
+        assert!(verifier
+            .verified(&row("notes/plan.md", 1, Some("quarterly planning notes")))
+            .is_none());
+        // A row with no text cannot be verified.
+        assert!(verifier.verified(&row("src/a.rs", 40, None)).is_none());
+        // The text of a compact row is its snippet, at the row's line.
+        let mut compact = row("src/a.rs", 40, None);
+        compact.snippet = Some("fn handle_upload()".to_string());
+        assert_eq!(
+            verifier.verified(&compact),
+            Some((Some(40), "fn handle_upload()".to_string()))
+        );
+        // A row the server checked is taken at its word.
+        let mut checked = row("src/a.rs", 40, Some("fn other()"));
+        checked.metadata = Some(json!({"literal_match": "exact"}));
+        assert!(verifier.verified(&checked).is_some());
+        // So is a row of a pattern search, which the server matched: its
+        // text does not contain the pattern's own text.
+        let matched = row("src/a.rs", 40, Some("fn handle_upload()"));
+        let pattern = RowVerifier::new("handle_(up|down)load\\b", SearchMode::Pattern);
+        assert_eq!(
+            pattern.verified(&matched),
+            Some((Some(40), "fn handle_upload()".to_string()))
+        );
+        // Plain words sent to pattern mode are text to find, not a pattern.
+        let words = RowVerifier::new("where is the upload limit", SearchMode::Pattern);
+        assert!(words.verified(&matched).is_none());
+    }
+
+    #[test]
+    fn a_question_asked_by_meaning_needs_most_of_its_words_in_the_row() {
+        let verifier = RowVerifier::new(
+            "where does the upload handler check the file size limit",
+            SearchMode::Hybrid,
+        );
+        let close = row(
+            "src/upload/handler.rs",
+            10,
+            Some("fn check(file: &File) {\n    if file.size > LIMIT { return Err(TooLarge) }\n}"),
+        );
+        let (line, snippet) = verifier.verified(&close).expect("most words are there");
+        assert_eq!(line, Some(11));
+        assert!(snippet.contains("LIMIT"));
+        let far = row(
+            "bin/release.sh",
+            1,
+            Some("#!/usr/bin/env bash\nset -euo pipefail"),
+        );
+        assert!(verifier.verified(&far).is_none());
+        // The same words are not enough for an exact-text search.
+        let literal = RowVerifier::new(
+            "where does the upload handler check the file size limit",
+            SearchMode::Keyword,
+        );
+        assert!(literal.verified(&close).is_none());
+    }
+
+    #[test]
+    fn related_projects_are_listed_only_with_rows_that_hold_the_query() {
+        let section = |name: &str, content: &str| RelatedProjectHits {
+            project: crate::domains::working_set::RelatedProject {
+                id: Uuid::new_v4(),
+                name: name.to_string(),
+            },
+            total: 7,
+            hits: vec![row("src/lib.rs", 5, Some(content))],
+        };
+        let sections = vec![
+            section("api", "fn a() {}\nfn handle_upload() {}"),
+            section("ops", "#!/usr/bin/env bash"),
+        ];
+        let verifier = RowVerifier::new("handle_upload", SearchMode::Keyword);
+        let mut text = String::new();
+        let mut structured = json!({});
+        let shown =
+            append_related_project_results(&mut text, &mut structured, &sections, Some(&verifier));
+        assert_eq!(shown, 1);
+        assert!(
+            text.contains("    src/lib.rs:6  fn handle_upload() {}\n"),
+            "{text}"
+        );
+        assert!(!text.contains("ops"), "{text}");
+        let listed = structured["related_project_results"].as_array().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["project_name"], "api");
+        assert_eq!(listed[0]["results"][0]["start_line"], 6);
+
+        // The complete answer lists every section, as before.
+        let mut text = String::new();
+        let mut structured = json!({});
+        assert_eq!(
+            append_related_project_results(&mut text, &mut structured, &sections, None),
+            2
+        );
+        assert!(text.contains("ops"));
+
+        // No row holds the query: no section at all.
+        let verifier = RowVerifier::new("delete_account", SearchMode::Keyword);
+        let mut text = String::new();
+        let mut structured = json!({});
+        assert_eq!(
+            append_related_project_results(&mut text, &mut structured, &sections, Some(&verifier)),
+            0
+        );
+        assert!(text.is_empty());
+        assert!(structured.get("related_project_results").is_none());
+    }
+
+    #[test]
+    fn the_first_and_last_lines_of_a_compact_answer() {
+        assert_eq!(
+            strict_results_header(32, 5, false, "handle_upload", "keyword", Some(199)),
+            "5 of 32 results for \"handle_upload\" (keyword, 199 ms)\n"
+        );
+        assert_eq!(
+            strict_results_header(3, 3, false, "x", "hybrid", None),
+            "3 results for \"x\" (hybrid)\n"
+        );
+        assert_eq!(
+            strict_results_header(15, 0, true, "x", "exhaustive", Some(40)),
+            "15 matches for \"x\" (exhaustive, 40 ms)\n"
+        );
+        assert_eq!(
+            strict_no_results_text("x", SearchMode::Exhaustive, Some(40)),
+            "No results for \"x\" (exhaustive, 40 ms).\n"
+        );
+        assert!(strict_no_results_text("x", SearchMode::Keyword, None)
+            .ends_with("Try mode=\"semantic\" if you do not know the exact text.\n"));
+        assert_eq!(searched_also_line(0, &[]), None);
+        assert_eq!(
+            searched_also_line(2, &["Product".to_string()]).unwrap(),
+            "Also searched 2 related projects and linked workspace Product: no match."
+        );
+        assert_eq!(
+            searched_also_line(1, &[]).unwrap(),
+            "Also searched 1 related project: no match."
+        );
+    }
+
+    #[test]
+    fn the_complete_answer_is_asked_for_by_name() {
+        let mut input = auto_mode_tests::base_input("x");
+        input.explain = None;
+        assert!(search_answer_is_strict(&input));
+        input.output_format = Some("minimal".to_string());
+        assert!(search_answer_is_strict(&input));
+        input.output_format = Some("FULL".to_string());
+        assert!(!search_answer_is_strict(&input));
+        input.output_format = None;
+        input.explain = Some(true);
+        assert!(!search_answer_is_strict(&input));
     }
 }

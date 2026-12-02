@@ -4022,7 +4022,7 @@ mod tests {
         ),
         (
             "search",
-            "72b6dc57fa1afead49d7515ed2a1480a59e868a6cd90dae8d04817090c927d38",
+            "35f2a4daf9aebfbd96033da85e20345a0fc06c594515b008d4929c49441fcdc6",
         ),
         (
             // Advanced in Wave 3b: additive inputs (successor_id, rationale,

@@ -1,15 +1,15 @@
 //! `session(action="recall")` shows a recalled row's text whole when short
-//! and up to a sentence end when long, with one line that says how much is
-//! shown and names the call that reads the record when there is one.
-//! `session(action="ground")` lists decisions and docs with the same code.
+//! and up to a likely sentence end when long, with one line that says how
+//! much is shown. `session(action="ground")` lists decisions and docs with
+//! the same code. No recalled row names a call.
 //!
 //! The rows are in the shape recorded from the API (`excerpt_test_support`).
 
 use super::format_recall_augmented_text;
 use crate::domains::excerpt_test_support::{
-    doc_detail, doc_row, event_detail, named_call, node_detail, recall_decision_row,
-    recall_event_row, recall_node_row, recorded_length_text, row_text_chars, run_call, sentences,
-    sentences_with, DOC, EVENT, NODE, TITLE,
+    doc_row, recall_decision_row, recall_event_row, recall_node_row, received,
+    recorded_length_text, row_text_chars, run_session, sentences, sentences_with, Caller, DOC,
+    EVENT, NODE, TITLE, WORKSPACE,
 };
 use serde_json::{json, Value};
 
@@ -31,6 +31,17 @@ fn marker_lines(text: &str) -> Vec<&str> {
         .map(str::trim_start)
         .filter(|line| line.contains("characters in this row"))
         .collect()
+}
+
+/// The recall answer for these rows, as the client receives it.
+fn recalled(items: &[Value], decisions: &[Value], docs: &[Value]) -> String {
+    received(format_recall_augmented_text(
+        "ledger",
+        items,
+        decisions,
+        docs,
+        &[],
+    ))
 }
 
 #[test]
@@ -61,152 +72,150 @@ fn the_recorded_recall_shows_the_decision_whole() {
     assert!(marker_lines(&text).is_empty());
 }
 
-#[tokio::test]
-async fn a_long_event_ends_at_a_sentence_and_its_call_returns_the_whole_text() {
-    let content = sentences_with(60, "\n");
-    let text = format_recall_augmented_text("ledger", &[recall_event_row(&content)], &[], &[], &[]);
-    let call = format!("memory(action=\"get_event\", event_id=\"{EVENT}\")");
+#[test]
+fn a_long_row_ends_at_a_sentence_and_no_recalled_row_names_a_call() {
+    // An event, a decision and a doc of 60 sentences on several lines.
+    let long = sentences_with(60, "\n");
+    let text = recalled(
+        &[recall_event_row(&long)],
+        &[recall_decision_row(&long)],
+        &[doc_row(&long)],
+    );
     assert_eq!(
         text,
         format!(
             "Recalled 1 items for query: ledger\n\n{EVENTS_NOTE}\n\n\
              1. [event/decision · historical record] **{TITLE}**\n   When: 2026-01-01T00:00:00.000000+00:00\n   \
-             {}\n   [1,188 of the 2,459 characters in this row are shown; read the record with {call}]\n\n",
-            sentences(29)
+             {shown}\n   {MARKER}\n\n\n\n\
+             Found 1 related decisions:\n\n1. **{TITLE}**\n   {shown}\n   {MARKER}\n\n\n\n\
+             Found 1 related docs:\n\n1. **Release runbook**\n   {shown}\n   {MARKER}\n\n",
+            shown = sentences(29)
         )
     );
-    let named = named_call(&text);
-    assert_eq!(named, json!({"action": "get_event", "event_id": EVENT}));
-    let record = run_call(
-        named,
-        &format!("/memory/events/{EVENT}"),
-        event_detail(&content),
-    )
-    .await;
-    assert!(record.contains(&content), "{record}");
-}
 
-#[tokio::test]
-async fn a_long_decision_ends_at_a_sentence_and_its_call_returns_the_whole_text() {
-    let details = sentences_with(60, "\n");
-    let text =
-        format_recall_augmented_text("ledger", &[], &[recall_decision_row(&details)], &[], &[]);
-    let call = format!("memory(action=\"get_node\", node_id=\"{NODE}\")");
-    assert!(
-        text.ends_with(&format!(
-            "Found 1 related decisions:\n\n1. **{TITLE}**\n   {}\n   [1,188 of the 2,459 characters in this row are shown; read the record with {call}]\n\n",
-            sentences(29)
-        )),
-        "{text}"
-    );
-    let record = run_call(
-        named_call(&text),
-        &format!("/memory/nodes/{NODE}"),
-        node_detail(&details),
-    )
-    .await;
-    assert!(record.contains(&details), "{record}");
-}
-
-#[tokio::test]
-async fn a_long_doc_ends_at_a_sentence_and_its_call_reads_on_from_there() {
-    // A docs list row carries the doc's whole content, on several lines.
-    let content = sentences_with(60, "\n\n");
-    let text = format_recall_augmented_text("runbook", &[], &[], &[doc_row(&content)], &[]);
-    // 28 sentences, with the two line breaks between them as two spaces.
-    let shown = sentences_with(28, "  ");
-    assert_eq!(shown.chars().count(), 1_174);
-    assert!(
-        text.ends_with(&format!(
-            "Found 1 related docs:\n\n1. **Release runbook**\n   {shown}\n   [1,174 of the 2,518 characters in this row are shown; read on with memory(action=\"get_doc\", doc_id=\"{DOC}\", offset=1174)]\n\n"
-        )),
-        "{text}"
-    );
-    let named = named_call(&text);
-    assert_eq!(
-        named,
-        json!({"action": "get_doc", "doc_id": DOC, "offset": 1174})
-    );
-    let record = run_call(named, &format!("/docs/{DOC}"), doc_detail(&content)).await;
-    // The rest of the doc, from the sentence after the last one shown to
-    // the last, and none of what was shown.
-    let rest = content.split_at(shown.len()).1.trim();
-    assert!(rest.starts_with("Sentence number 00028 has forty letters."));
-    assert!(record.contains(rest), "{record}");
-    assert!(
-        !record.contains("Sentence number 00027 has forty letters."),
-        "{record}"
-    );
-}
-
-#[test]
-fn a_row_of_a_kind_with_no_proven_call_says_only_how_much_is_shown() {
-    let long = sentences(60);
+    // Rows that got a call, or would by their ids: an event whose `id` and
+    // `event_id` agree, a snapshot and a transcript that the API also marks
+    // as events, a row of another workspace, a decision node, a doc.
     let rows = [
-        // A transcript and a snapshot: their getters do not return a row's
-        // whole text.
+        recall_event_row(&long),
         with(
             recall_event_row(&long),
-            json!({"kind": "transcript", "result_type": "transcript", "event_id": null}),
+            json!({"kind": "session_snapshot", "event_type": "session_snapshot"}),
         ),
+        with(recall_event_row(&long), json!({"kind": "transcript"})),
         with(
             recall_event_row(&long),
-            json!({"kind": "session_snapshot", "result_type": "session_snapshot"}),
+            json!({"workspace_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc"}),
         ),
-        // An event row that also names another record, one with no event
-        // id, and one of a linked workspace.
         with(recall_event_row(&long), json!({"event_id": NODE})),
+    ];
+    let decisions = [
+        recall_decision_row(&long),
         with(
-            recall_event_row(&long),
-            json!({"event_id": "row-4", "id": "row-4"}),
-        ),
-        with(
-            recall_event_row(&long),
-            json!({"linked": true, "workspace_name": "Other"}),
+            recall_decision_row(&long),
+            json!({"source": "event", "node_id": null}),
         ),
     ];
-    let text = format_recall_augmented_text("ledger", &rows, &[], &[], &[]);
-    assert_eq!(
-        marker_lines(&text),
-        ["[1,188 of the 2,459 characters in this row are shown]"; 5],
-        "{text}"
-    );
+    let docs = [
+        doc_row(&long),
+        with(doc_row(&long), json!({"content_preview": long.clone()})),
+        json!({"id": DOC, "title": "Release runbook", "summary": long.clone()}),
+    ];
+    let text = recalled(&rows, &decisions, &docs);
+    assert_eq!(marker_lines(&text), [MARKER; 10], "{text}");
     assert!(!text.contains("memory("), "{text}");
     assert!(
         !text.contains(" id"),
         "no id is added to a row that is shown: {text}"
     );
+}
 
-    // The same for a decision that is not a node under its own id, and for
-    // a doc whose row shows something other than its content.
-    let decisions = [
-        with(
-            recall_decision_row(&long),
-            json!({"source": "event", "node_id": null}),
-        ),
-        with(recall_decision_row(&long), json!({"node_id": DOC})),
-    ];
-    let docs = [
-        with(doc_row(&long), json!({"content_preview": long.clone()})),
-        json!({"id": DOC, "title": "Release runbook", "summary": long.clone()}),
-        with(
-            doc_row(&long),
-            json!({"linked": true, "workspace_name": "Other"}),
-        ),
-    ];
-    let text = format_recall_augmented_text("ledger", &[], &decisions, &docs, &[]);
+const MARKER: &str = "[1,188 of the 2,459 characters in this row are shown]";
+
+#[tokio::test]
+async fn a_bare_caller_s_recall_names_no_call_for_any_row_the_api_returns() {
+    // Through `session(action="recall")`, from a caller with an API key and
+    // nothing else: no session, no folder mapping, no default workspace. It
+    // names the workspace in the call.
+    //
+    // The API returns a session snapshot stored as an event, with no
+    // `event_id` (the recall's own normalization copies its `id` there), an
+    // ordinary event of the caller's workspace, and one that says it is in
+    // another workspace. Each got `get_event`: the snapshot's is not a
+    // reader of snapshots, and the call carried no workspace, so the bare
+    // caller could not run it.
+    let long = sentences(42);
+    let snapshot = json!({
+        "result_type": "Event", "kind": "session_snapshot", "id": EVENT,
+        "event_type": "session_snapshot", "title": "Snapshot", "content_preview": long
+    });
+    let other_workspace = with(
+        recall_event_row(&long),
+        json!({"id": NODE, "event_id": NODE,
+               "workspace_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc"}),
+    );
+    let (text, asked) = run_session(
+        Caller::Bare,
+        json!({"action": "recall", "query": "ledger", "workspace_id": WORKSPACE,
+               "include_related": false, "include_decisions": false}),
+        vec![(
+            "POST /session/recall".to_string(),
+            json!({"success": true, "data": {
+                "results": [snapshot, recall_event_row(&long), other_workspace]}}),
+        )],
+    )
+    .await;
+    assert!(asked, "the recall was asked for");
+    let text = text.expect("the recall is answered");
     assert_eq!(
         marker_lines(&text),
-        ["[1,188 of the 2,459 characters in this row are shown]"; 5],
+        ["[1,188 of the 1,721 characters in this row are shown]"; 3],
         "{text}"
     );
-    assert!(!text.contains("memory("), "{text}");
+    assert!(
+        text.contains(&format!("\n   {}\n", sentences(29))),
+        "{text}"
+    );
+    assert!(!text.contains("get_event"), "{text}");
+    assert!(!text.contains("memory(action="), "{text}");
 }
 
 #[test]
-fn a_recall_shows_at_most_its_limit_of_row_text_and_lists_the_rest_by_title_and_id() {
-    // The most rows a recall lists: 5 memory items, 10 decisions, 10 docs,
-    // here of 1,000 characters each. It showed 200 of each: 5,000.
+fn recalled_text_is_counted_and_cut_as_the_client_receives_it() {
+    // The server removes control characters from every answer. They were
+    // counted, and a cut was placed, before that.
+    // 401 lines ending in CR LF: 802 characters arrive, all of them shown.
+    let text = recalled(&[recall_event_row(&"a\r\n".repeat(401))], &[], &[]);
+    assert!(marker_lines(&text).is_empty(), "{text}");
+    assert!(
+        text.contains(&format!("\n   {}\n", "a ".repeat(401))),
+        "{text}"
+    );
+    // 1,201 bells and a word.
+    let bells = format!("{}visible", "\u{0007}".repeat(1_201));
+    let text = recalled(&[], &[recall_decision_row(&bells)], &[]);
+    assert!(text.contains("\n   visible\n"), "{text}");
+    assert!(marker_lines(&text).is_empty(), "{text}");
+    // A bell between a letter and its accent.
+    let accent = format!(
+        "{}\u{0007}\u{0301} tail{}",
+        "a".repeat(1_200),
+        " x".repeat(90)
+    );
+    let text = recalled(&[], &[], &[doc_row(&accent)]);
+    assert!(
+        text.contains(&format!(
+            "\n   {}\n   [1,199 of the 1,386 characters in this row are shown]\n",
+            "a".repeat(1_199)
+        )),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_recall_shows_at_most_its_limit_of_long_texts_and_lists_the_rest_by_title_and_id() {
+    // More rows than a recall asks for (5 memory items, 10 decisions, 10
+    // docs) of 1,007 characters each. It showed 200 of each: 5,000.
     let body = format!("{} Twenty-three more ones.", sentences(24));
     assert_eq!(body.chars().count(), 1_007);
     let id = |n: usize| format!("00000000-0000-4000-8000-{n:012}");
@@ -214,7 +223,7 @@ fn a_recall_shows_at_most_its_limit_of_row_text_and_lists_the_rest_by_title_and_
         .map(|n| {
             with(
                 recall_event_row(&body),
-                json!({"kind": "transcript", "result_type": "transcript", "id": id(n)}),
+                json!({"id": id(n), "event_id": id(n)}),
             )
         })
         .collect();
@@ -226,63 +235,42 @@ fn a_recall_shows_at_most_its_limit_of_row_text_and_lists_the_rest_by_title_and_
             )
         })
         .collect();
-    let docs: Vec<Value> = (15..25)
+    let mut docs: Vec<Value> = (15..25)
         .map(|n| with(doc_row(&body), json!({"id": id(n)})))
         .collect();
-    let text = format_recall_augmented_text("ledger", &items, &decisions, &docs, &[]);
+    // The last doc is short: it is shown although the answer is full.
+    docs[9]["content"] = json!("Rollback now");
+    let text = recalled(&items, &decisions, &docs);
     // 17 rows fit in 18,000 characters: the items, the decisions, two docs.
-    assert_eq!(row_text_chars(&text), 17 * 1_007, "5,000 before");
+    assert_eq!(row_text_chars(&text), 17 * 1_007 + 12, "5,000 before");
     let markers = marker_lines(&text);
-    assert_eq!(markers.len(), 8);
+    assert_eq!(markers.len(), 7);
     for (at, marker) in markers.iter().enumerate() {
         assert_eq!(
             *marker,
-            format!("[none of the 1,007 characters in this row are shown: this answer shows at most 18,000 characters of row text; read the doc with memory(action=\"get_doc\", doc_id=\"{}\")]", id(at + 17))
+            format!(
+                "[none of the 1,007 characters in this row are shown: this answer shows at most 18,000 characters of longer texts; id: {}]",
+                id(at + 17)
+            )
         );
     }
-    // With rows that have no call, the row left out is listed by its id.
-    let transcripts: Vec<Value> = (0..5)
-        .map(|n| {
-            with(
-                recall_event_row(&"x".repeat(1_200)),
-                json!({"kind": "transcript", "result_type": "transcript", "id": id(n)}),
-            )
-        })
-        .collect();
-    let decisions: Vec<Value> = (5..15)
-        .map(|n| {
-            with(
-                recall_decision_row(&"x".repeat(1_200)),
-                json!({"id": id(n), "node_id": id(n)}),
-            )
-        })
-        .collect();
-    let docs = [with(
-        doc_row(&"x".repeat(1_200)),
-        json!({"id": id(15), "linked": true, "workspace_name": "Other"}),
-    )];
-    let text = format_recall_augmented_text("ledger", &transcripts, &decisions, &docs, &[]);
-    assert_eq!(row_text_chars(&text), 18_000);
-    assert_eq!(
-        marker_lines(&text),
-        [format!("[none of the 1,200 characters in this row are shown: this answer shows at most 18,000 characters of row text; id: {}]", id(15))]
-    );
     assert!(
-        text.contains("1. **Release runbook** (from Other)\n   [none of the 1,200"),
+        text.ends_with("10. **Release runbook**\n   Rollback now\n\n"),
         "{text}"
     );
+    assert!(!text.contains("memory("), "{text}");
 }
 
 #[test]
-fn short_rows_and_code_matches_read_as_they_did() {
-    // A text of at most 200 characters is shown as before, byte for byte,
+fn short_rows_and_code_matches_arrive_as_they_did() {
+    // A text of at most 200 characters arrives as before, byte for byte,
     // and a project or code match (220 characters, no knowledge row) is
     // not touched.
     let code = "c".repeat(300);
-    let text = format_recall_augmented_text(
+    let text = received(format_recall_augmented_text(
         "ledger",
         &[
-            recall_event_row("  First line.\r\n\tSecond line.  \n"),
+            recall_event_row("  First line.\r\n\tSecond\u{0007} line.  \n"),
             with(
                 recall_event_row(""),
                 json!({"kind": "transcript", "result_type": "transcript"}),
@@ -304,12 +292,12 @@ fn short_rows_and_code_matches_read_as_they_did() {
             json!({"title": "ledger.rs", "kind": "code_context", "file_path": "src/ledger.rs",
                  "content": code}),
         ],
-    );
+    ));
     assert_eq!(
         text,
         format!(
             "Recalled 3 items for query: ledger\n\n{EVENTS_NOTE}\n\n\
-             1. [event/decision · historical record] **{TITLE}**\n   When: 2026-01-01T00:00:00.000000+00:00\n     First line.\r \tSecond line.   \n\n\
+             1. [event/decision · historical record] **{TITLE}**\n   When: 2026-01-01T00:00:00.000000+00:00\n     First line. \tSecond line.   \n\n\
              2. [transcript] **{TITLE}**\n   When: 2026-01-01T00:00:00.000000+00:00\n   \n\n\
              3. [knowledgenode] **{TITLE}**\n\n\n\n\
              Found 1 related decisions:\n\n\
@@ -323,4 +311,8 @@ fn short_rows_and_code_matches_read_as_they_did() {
             "c".repeat(220)
         )
     );
+    // Nothing here names the event, the node or the doc it shows.
+    for id in [EVENT, NODE, DOC] {
+        assert!(!text.contains(id), "{id}");
+    }
 }

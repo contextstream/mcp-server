@@ -3,6 +3,7 @@
 //! mock API that serves them, and a way to run the call an answer names.
 
 use crate::domains::memory::MemoryTool;
+use crate::domains::session::SessionTool;
 use crate::registry::ToolHandler;
 use crate::testing::TestFixtures;
 use mcp_client::ContextStreamClient;
@@ -81,22 +82,6 @@ pub(crate) fn node_detail(details: &str) -> Value {
     }, "error": null})
 }
 
-/// `GET /memory/events/{id}` of a captured decision.
-pub(crate) fn event_detail(content: &str) -> Value {
-    json!({"success": true, "data": {
-        "id": EVENT, "workspace_id": WORKSPACE, "project_id": PROJECT,
-        "event_type": "decision", "source_type": "mcp", "source_id": null,
-        "title": TITLE, "content": content, "content_preview": null, "participants": [],
-        "occurred_at": "2026-01-01T00:00:00.000000Z",
-        "metadata": {"source": "mcp_auto_capture", "importance": "medium",
-                     "original_type": "decision", "project_id": PROJECT},
-        "tags": [], "agent": null, "mode": null, "status": "indexed",
-        "is_personal": false, "indexing_status": "indexed",
-        "created_at": "2026-01-01T00:00:00.000000Z",
-        "updated_at": "2026-01-01T00:00:01.000000Z", "deleted_at": null
-    }, "error": null})
-}
-
 /// An event row of a recall's `results`.
 pub(crate) fn recall_event_row(preview: &str) -> Value {
     json!({
@@ -141,11 +126,6 @@ pub(crate) fn doc_row(content: &str) -> Value {
     })
 }
 
-/// `GET /docs/{id}`.
-pub(crate) fn doc_detail(content: &str) -> Value {
-    json!({"success": true, "data": doc_row(content), "error": null})
-}
-
 /// The one `memory(...)` call `text` names, as the arguments it shows:
 /// nothing is added to them.
 pub(crate) fn named_call(text: &str) -> Value {
@@ -174,51 +154,111 @@ pub(crate) fn named_call(text: &str) -> Value {
     Value::Object(arguments)
 }
 
-/// Runs `call` (as [`named_call`] read it) through the `memory` tool, in a
-/// session on WORKSPACE, against an API that answers a `GET` of `route` with
-/// `response` and any other request with an empty list. Returns the tool's
-/// text.
-pub(crate) async fn run_call(call: Value, route: &str, response: Value) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind listener");
+/// Who calls the tool.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Caller {
+    /// A session initialized on WORKSPACE.
+    InSession,
+    /// An API key and nothing else: no session, no folder mapping, no
+    /// default workspace or project.
+    Bare,
+}
+
+/// What a client receives of `text`: the server removes control characters
+/// from every answer before it is sent.
+pub(crate) fn received(text: String) -> String {
+    let result = crate::registry::drop_control_characters(mcp_types::tool::ToolResult::text(text));
+    match &result.content[0] {
+        ContentItem::Text { text } => text.clone(),
+        other => panic!("expected text, got {other:?}"),
+    }
+}
+
+/// A client and a session for `caller`, against the API at `api_url`.
+async fn client_for(caller: Caller, api_url: String) -> (ContextStreamClient, Arc<SessionManager>) {
     let mut config = TestFixtures::test_config();
-    config.api_url = format!("http://{}", listener.local_addr().expect("listener addr"));
+    config.api_url = api_url;
     config.api_key = Some("test-key".to_string());
     config.default_project_id = None;
+    if caller == Caller::Bare {
+        config.default_workspace_id = None;
+    }
     let client = ContextStreamClient::new(config.clone());
     let session = Arc::new(SessionManager::new(client.clone(), config));
-    session
-        .initialize(Some(WORKSPACE.parse().unwrap()), None, None, None)
-        .await;
-    let route = format!("GET /api/v1{route}");
-    let served = route.clone();
-    let server = mcp_client::spawn_with_task_context(async move {
-        let mut answered = false;
+    match caller {
+        Caller::InSession => {
+            session
+                .initialize(Some(WORKSPACE.parse().unwrap()), None, None, None)
+                .await;
+        }
+        Caller::Bare => {
+            let state = session.state().await;
+            assert!(
+                state.workspace_id.is_none()
+                    && state.project_id.is_none()
+                    && state.folder_path.is_none(),
+                "a bare caller has no session scope and no folder"
+            );
+        }
+    }
+    (client, session)
+}
+
+/// Serves `routes` on `listener` until no request comes for two seconds. A
+/// route is `"/path"` (a `GET`) or `"METHOD /path"`: a request whose line
+/// starts with that method and `/api/v1` and the path gets the route's
+/// response, any other an empty list. Returns whether every route was asked
+/// for.
+fn serve(
+    listener: tokio::net::TcpListener,
+    routes: Vec<(String, Value)>,
+) -> tokio::task::JoinHandle<bool> {
+    let wanted = routes.len();
+    mcp_client::spawn_with_task_context(async move {
+        let mut asked = std::collections::HashSet::new();
         while let Ok(Ok((mut socket, _))) =
             tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()).await
         {
             let mut request = Vec::new();
             let mut buffer = [0u8; 8192];
-            loop {
+            // The head, then as much body as it announces.
+            let head_end = loop {
                 let read = socket.read(&mut buffer).await.expect("read request");
                 request.extend_from_slice(&buffer[..read]);
-                if read == 0 || request.windows(4).any(|window| window == b"\r\n\r\n") {
+                if let Some(at) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break at + 4;
+                }
+                if read == 0 {
+                    break request.len();
+                }
+            };
+            let head = String::from_utf8_lossy(&request[..head_end]).to_string();
+            let body_len = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            while request.len() < head_end + body_len {
+                let read = socket.read(&mut buffer).await.expect("read body");
+                if read == 0 {
                     break;
                 }
+                request.extend_from_slice(&buffer[..read]);
             }
-            let line = String::from_utf8_lossy(&request)
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .to_string();
-            let reply = if line.starts_with(&route) {
-                answered = true;
-                response.to_string()
-            } else {
-                json!({"success": true, "data": {"id": WORKSPACE, "name": "workspace",
-                                                 "items": [], "total": 0}})
-                .to_string()
+            let line = head.lines().next().unwrap_or_default().to_string();
+            let route = routes.iter().position(|(route, _)| {
+                let (method, path) = route.split_once(' ').unwrap_or(("GET", route));
+                line.starts_with(&format!("{method} /api/v1{path}"))
+            });
+            let reply = match route {
+                Some(at) => {
+                    asked.insert(at);
+                    routes[at].1.to_string()
+                }
+                None => json!({"success": true, "data": {"id": WORKSPACE, "name": "workspace",
+                                                        "items": [], "total": 0}})
+                .to_string(),
             };
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
@@ -229,20 +269,78 @@ pub(crate) async fn run_call(call: Value, route: &str, response: Value) -> Strin
                 .await
                 .expect("write response");
         }
-        answered
-    });
-    let result = MemoryTool::new(client, session, mcp_types::atlas_layer::noop_layer())
-        .execute(call.clone())
-        .await
-        .unwrap_or_else(|error| panic!("{call} is a call the tool takes: {error}"));
-    assert!(
-        server.await.expect("server"),
-        "{call} asked the API for {served}"
-    );
-    match &result.content[0] {
-        ContentItem::Text { text } => text.clone(),
-        other => panic!("expected text, got {other:?}"),
+        asked.len() == wanted
+    })
+}
+
+/// The text a client receives of a tool's result, or the tool's error.
+fn received_result(
+    result: mcp_types::Result<mcp_types::tool::ToolResult>,
+) -> Result<String, String> {
+    match result {
+        Ok(result) => match &crate::registry::drop_control_characters(result).content[0] {
+            ContentItem::Text { text } => Ok(text.clone()),
+            other => panic!("expected text, got {other:?}"),
+        },
+        Err(error) => Err(error.to_string()),
     }
+}
+
+/// Runs `call` through the `memory` tool against an API that answers the
+/// requests `routes` name (see [`serve`]) and any other with an empty list.
+/// Returns the text the client receives, or the tool's error, and whether
+/// every route was asked for.
+pub(crate) async fn run_memory(
+    caller: Caller,
+    call: Value,
+    routes: Vec<(String, Value)>,
+) -> (Result<String, String>, bool) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let api_url = format!("http://{}", listener.local_addr().expect("listener addr"));
+    let (client, session) = client_for(caller, api_url).await;
+    let server = serve(listener, routes);
+    let result = MemoryTool::new(client, session, mcp_types::atlas_layer::noop_layer())
+        .execute(call)
+        .await;
+    let asked_all = server.await.expect("server");
+    (received_result(result), asked_all)
+}
+
+/// As [`run_memory`], through the `session` tool.
+pub(crate) async fn run_session(
+    caller: Caller,
+    call: Value,
+    routes: Vec<(String, Value)>,
+) -> (Result<String, String>, bool) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let api_url = format!("http://{}", listener.local_addr().expect("listener addr"));
+    let (client, session) = client_for(caller, api_url).await;
+    let server = serve(listener, routes);
+    let result = SessionTool::new(client, session, mcp_types::atlas_layer::noop_layer())
+        .execute(call)
+        .await;
+    let asked_all = server.await.expect("server");
+    (received_result(result), asked_all)
+}
+
+/// `memory(action="decisions", workspace_id=WORKSPACE)` as `caller`, against
+/// an API whose list holds `items`: the text the client receives.
+pub(crate) async fn decisions_answer(caller: Caller, items: Vec<Value>) -> String {
+    let (text, asked) = run_memory(
+        caller,
+        json!({"action": "decisions", "workspace_id": WORKSPACE}),
+        vec![(
+            "/memory/decisions".to_string(),
+            json!({"success": true, "data": decisions_envelope(items), "error": null}),
+        )],
+    )
+    .await;
+    assert!(asked, "the list was asked for");
+    text.expect("the list is answered")
 }
 
 /// The characters of the lines of `text` that hold row text: the lines

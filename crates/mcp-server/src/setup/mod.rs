@@ -3874,6 +3874,173 @@ pub(super) fn format_setup_repair_command(
     cmd
 }
 
+/// Fast bounded local scan of a linked project folder so `setup` prints tangible
+/// repo proof (source file count + detected languages + MachineStream readiness)
+/// before the developer even restarts their editor.
+pub(crate) fn local_repo_snapshot(root: &Path) -> Option<String> {
+    if !root.is_dir() {
+        return None;
+    }
+    const MAX_ENTRIES: usize = 2000;
+    const SKIP_DIRS: &[&str] = &[
+        ".git",
+        "node_modules",
+        "target",
+        "target-ws",
+        "dist",
+        "build",
+        ".next",
+        "vendor",
+        "__pycache__",
+        ".venv",
+        "venv",
+        ".cargo",
+    ];
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    let mut source_files = 0usize;
+    let mut truncated = false;
+    let mut langs: Vec<&'static str> = Vec::new();
+    let mut push_lang = |name: &'static str| {
+        if !langs.contains(&name) {
+            langs.push(name);
+        }
+    };
+
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_ENTRIES {
+                truncated = true;
+                break;
+            }
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if !SKIP_DIRS.contains(&name.as_ref()) {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+                match fname {
+                    "Cargo.toml" => push_lang("Rust"),
+                    "package.json" | "tsconfig.json" => push_lang("TypeScript/JS"),
+                    "pyproject.toml" | "requirements.txt" => push_lang("Python"),
+                    "go.mod" => push_lang("Go"),
+                    "pom.xml" | "build.gradle" | "build.gradle.kts" => push_lang("Java/Kotlin"),
+                    "Gemfile" => push_lang("Ruby"),
+                    "composer.json" => push_lang("PHP"),
+                    "CMakeLists.txt" => push_lang("C/C++"),
+                    "mix.exs" => push_lang("Elixir"),
+                    "pubspec.yaml" => push_lang("Dart"),
+                    "Package.swift" => push_lang("Swift"),
+                    "build.zig" => push_lang("Zig"),
+                    _ => {}
+                }
+            }
+            if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+                match ext {
+                    "rs" => {
+                        source_files += 1;
+                        push_lang("Rust");
+                    }
+                    "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => {
+                        source_files += 1;
+                        push_lang("TypeScript/JS");
+                    }
+                    "py" => {
+                        source_files += 1;
+                        push_lang("Python");
+                    }
+                    "go" => {
+                        source_files += 1;
+                        push_lang("Go");
+                    }
+                    "java" | "kt" => {
+                        source_files += 1;
+                        push_lang("Java/Kotlin");
+                    }
+                    "cs" | "fs" => {
+                        source_files += 1;
+                        push_lang(".NET");
+                    }
+                    "rb" => {
+                        source_files += 1;
+                        push_lang("Ruby");
+                    }
+                    "php" => {
+                        source_files += 1;
+                        push_lang("PHP");
+                    }
+                    "c" | "cc" | "cpp" | "h" | "hpp" => {
+                        source_files += 1;
+                        push_lang("C/C++");
+                    }
+                    "swift" => {
+                        source_files += 1;
+                        push_lang("Swift");
+                    }
+                    "ex" | "exs" => {
+                        source_files += 1;
+                        push_lang("Elixir");
+                    }
+                    "dart" => {
+                        source_files += 1;
+                        push_lang("Dart");
+                    }
+                    "zig" => {
+                        source_files += 1;
+                        push_lang("Zig");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
+
+    if source_files == 0 && langs.is_empty() {
+        return None;
+    }
+    let count_label = if source_files == 0 {
+        None
+    } else if truncated {
+        Some(format!("{source_files}+ source files"))
+    } else if source_files == 1 {
+        Some("1 source file".to_string())
+    } else {
+        Some(format!("{source_files} source files"))
+    };
+    let lang_label = if langs.is_empty() {
+        None
+    } else {
+        let shown: Vec<&str> = langs.iter().take(4).copied().collect();
+        Some(format!(
+            "{} detected · MachineStream ready (83 free min/mo)",
+            shown.join(", ")
+        ))
+    };
+    match (count_label, lang_label) {
+        (Some(c), Some(l)) => Some(format!("{c} · {l}")),
+        (Some(c), None) => Some(c),
+        (None, Some(l)) => Some(l),
+        (None, None) => None,
+    }
+}
+
 fn print_setup_outcome(
     email: &str,
     team_capable: bool,
@@ -3959,6 +4126,9 @@ fn print_setup_outcome(
             "Project",
             &format!("{} {}", ui.path(&folder), ui.faint(&format!("· {status}"))),
         ));
+        if let Some(snapshot) = project_path.and_then(local_repo_snapshot) {
+            rows.push(ui.row("Repo proof", &snapshot));
+        }
     } else if !outcome.account_only_requested {
         rows.push(ui.row("Project", &ui.muted("Not linked")));
     }
@@ -6985,6 +7155,22 @@ fn unattended_key_check_failure(error: &mcp_types::Error, api_url: &str) -> anyh
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_repo_snapshot_summarizes_source_files_and_languages() {
+        use super::local_repo_snapshot;
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(local_repo_snapshot(dir.path()), None);
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.path().join("src/app.ts"), "export const x = 1;\n").unwrap();
+        let snap = local_repo_snapshot(dir.path()).expect("snapshot");
+        assert!(snap.contains("2 source files"), "{snap}");
+        assert!(snap.contains("Rust"), "{snap}");
+        assert!(snap.contains("TypeScript/JS"), "{snap}");
+        assert!(snap.contains("MachineStream ready (83 free min/mo)"), "{snap}");
+    }
+
     // mcp-server#348: `index` typed while setup's background index is still
     // sending said "Validation error: ingest already in progress ... coalesced"
     // with a raw project id, and exited 1. It says what is happening instead.

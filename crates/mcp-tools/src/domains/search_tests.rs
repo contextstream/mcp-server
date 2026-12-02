@@ -9544,18 +9544,22 @@ mod scope_widening_tests {
         .expect("the search answers");
 
         let text = text_of(&result);
+        // The scan was incomplete, which changes how far the rows can be
+        // trusted: it is said before them, so a cut for size takes rows first.
         assert!(
-            text.starts_with("5 of 32 results for \"handle_upload\" (keyword, 21 ms)\n"),
-            "{text}"
-        );
-        assert!(text.contains("src/upload/part_1.rs:10"), "{text}");
-        assert!(text.contains("\nMore: offset=5\n"), "{text}");
-        assert!(
-            text.contains(
-                "\n[LITERAL] At least 35 line(s) in at least 16 file(s) contain the text. Not searched: 3 files over 5 MiB are not indexed, so they were not searched.\n"
+            text.starts_with(
+                "[LITERAL] At least 35 line(s) in at least 16 file(s) contain the text. Not searched: 3 files over 5 MiB are not indexed, so they were not searched.\n"
             ),
             "{text}"
         );
+        let header_at = text
+            .find("5 of 32 results for \"handle_upload\" (keyword, 21 ms)\n")
+            .unwrap_or_else(|| panic!("{text}"));
+        let first_row_at = text
+            .find("src/upload/part_1.rs:10")
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(header_at < first_row_at, "{text}");
+        assert!(text.contains("\nMore: offset=5\n"), "{text}");
         // The three linked rows were returned for the query and their text
         // does not show a match: they are counted, not called "no match".
         assert!(
@@ -11107,6 +11111,14 @@ mod strict_answer_tests {
         complete["explicit_project_autocorrected"] = json!(true);
         complete["project_index_state"] = json!("indexing");
         complete["hot_path_hint"]["active"] = json!(true);
+        complete["fallback_used"] = json!(true);
+        complete["scope_reason"] = json!("no_index_for_scope");
+        complete["session_dirty_files"] = json!({"count": 14, "files": [
+            {"absolute_path": "/home/someone/repo/src/a.rs", "display_path": "src/a.rs", "modified_at": "2026-01-01T00:00:00Z", "exists": true},
+            {"absolute_path": "/home/someone/repo/src/b.rs", "display_path": "src/b.rs", "modified_at": null, "exists": true},
+            {"absolute_path": "/home/someone/repo/src/c.rs", "display_path": "src/c.rs", "modified_at": null, "exists": true},
+            {"absolute_path": "/home/someone/repo/src/d.rs", "display_path": "src/d.rs", "modified_at": null, "exists": true},
+        ]});
         complete["scope_valid"] = json!(false);
         complete["resolution_rank"] = json!(1);
         complete["linked_workspaces"][0]["status"] = json!("timed_out");
@@ -11122,8 +11134,10 @@ mod strict_answer_tests {
             "requested_explicit_project_id",
             "resolved_project_id",
             "project_index_state",
-            "hot_path_hint",
             "scope_valid",
+            "scope_reason",
+            "fallback_used",
+            "fallback_reason",
             "resolution_rank",
             "linked_workspaces",
             "related_projects_skipped",
@@ -11132,6 +11146,125 @@ mod strict_answer_tests {
             assert!(compact.get(kept).is_some(), "{kept} in {compact}");
         }
         assert!(compact.get("search_explainability").is_none());
+        // The files changed in the checkout: how many and the first three,
+        // without absolute paths or timestamps. The ranking hint is not a
+        // fact about the answer.
+        assert_eq!(
+            compact["local_changes"],
+            json!({"count": 14, "files": ["src/a.rs", "src/b.rs", "src/c.rs"]})
+        );
+        assert!(compact.get("session_dirty_files").is_none());
+        assert!(compact.get("hot_path_hint").is_none());
+
+        // A repair that only left a note is said; a fallback of the tool to
+        // another mode is said with its reason.
+        let mut noted = complete_answer();
+        noted["active_index_repair"]["post_search_background_reingest"] = json!("queued");
+        noted["search_explainability"]["fallback_note"] =
+            json!("Hybrid search exceeded 6s; semantic results shown instead.");
+        let compact = strict_search_structured(
+            noted,
+            &StrictAnswer {
+                mode_auto_selected: false,
+                requested_mode: SearchMode::Hybrid,
+                executed_mode: SearchMode::Semantic,
+                output_format: None,
+                project_id: Some("p-1".to_string()),
+                searched_also: None,
+            },
+        );
+        assert!(compact.get("active_index_repair").is_some(), "{compact}");
+        assert_eq!(compact["mode"], "semantic");
+        assert_eq!(
+            compact["mode_note"],
+            "Hybrid search exceeded 6s; semantic results shown instead."
+        );
+    }
+
+    /// What a caller acts on in a row survives the compact answer: every
+    /// place of a collapsed duplicate, the line and the project wherever the
+    /// API put them, where the content starts, and that a row was not
+    /// checked against the query.
+    #[test]
+    fn a_row_keeps_what_a_caller_acts_on() {
+        let mut complete = complete_answer();
+        complete["results"] = json!([
+            {"file_path": "src/a.rs", "id": "r1", "score": 0.98, "content": "fn a()",
+             "metadata": {"start_line": 12, "project_id": "p-2", "content_start_line": 10,
+                          "duplicate_locations": [{"file_path": "vendor/a.rs", "start_line": 12}],
+                          "exact_search_only": true, "literal_verified": true, "size_bytes": 9}},
+            {"file_path": "src/b.rs", "id": "r2", "start_line": 3, "end_line": 20, "content": null,
+             "score": 0.51, "metadata": {"literal_verified": false}},
+        ]);
+        let compact = strict_search_structured(complete, &answer(SearchMode::Keyword, None));
+        assert_eq!(
+            compact["results"],
+            json!([
+                {"file_path": "src/a.rs", "start_line": 12, "project_id": "p-2", "content": "fn a()",
+                 "score": 0.98,
+                 "metadata": {"content_start_line": 10, "exact_search_only": true,
+                              "duplicate_locations": [{"file_path": "vendor/a.rs", "start_line": 12}]}},
+                // An end line without content says nothing; the row the
+                // server did not check says so.
+                {"file_path": "src/b.rs", "start_line": 3, "score": 0.51, "unverified": true,
+                 "metadata": {"literal_verified": false}},
+            ])
+        );
+    }
+
+    /// A score is shown when the rows' scores tell them apart, as the API
+    /// gave it; small rank-fusion scores are not rounded into each other.
+    #[test]
+    fn a_score_is_shown_as_given_when_it_tells_rows_apart() {
+        let rows = |scores: &[f64]| {
+            let mut complete = complete_answer();
+            complete["results"] = Value::Array(
+                scores
+                    .iter()
+                    .enumerate()
+                    .map(|(n, score)| {
+                        json!({"file_path": format!("src/{n}.rs"), "start_line": 1, "score": score})
+                    })
+                    .collect(),
+            );
+            strict_search_structured(complete, &answer(SearchMode::Hybrid, None))["results"].clone()
+        };
+        assert_eq!(rows(&[0.98, 0.51])[1]["score"], 0.51);
+        let fused = rows(&[0.0163, 0.0158, 0.0151, 0.0149, 0.0120]);
+        assert_eq!(fused[0]["score"], 0.0163);
+        assert_eq!(fused[4]["score"], 0.0120);
+        // Scores that say the same of every row are left out.
+        assert!(rows(&[0.91, 0.90, 0.89])[0].get("score").is_none());
+    }
+
+    /// `minimal` is where a row is and no more, also where a local checkout
+    /// has put the file's text on the row.
+    #[test]
+    fn a_minimal_row_carries_no_text_anywhere() {
+        let mut complete = complete_answer();
+        complete["results"] = json!([
+            {"file_path": "src/a.rs", "start_line": 10, "end_line": 40,
+             "content": "fn a() {\n    // forty lines of the local file\n}", "snippet": "fn a() {", "score": 0.9},
+        ]);
+        let compact =
+            strict_search_structured(complete, &answer(SearchMode::Keyword, Some("minimal")));
+        assert_eq!(
+            compact["results"],
+            json!([{"file_path": "src/a.rs", "start_line": 10}])
+        );
+    }
+
+    #[test]
+    fn a_graph_signal_keeps_its_line() {
+        let mut complete = complete_answer();
+        complete["graph_signals"] = json!([{"file_path": "src/a.rs", "line": 42, "kind": "hotspot",
+            "severity": "high", "summary": "risk 52/100", "risk_score": 51.9, "in_degree": 2}]);
+        let compact = strict_search_structured(complete, &answer(SearchMode::Hybrid, None));
+        assert_eq!(
+            compact["graph_signals"],
+            json!([{"file_path": "src/a.rs", "line": 42, "kind": "hotspot", "severity": "high",
+                    "summary": "risk 52/100"}])
+        );
     }
 
     #[test]
@@ -11153,7 +11286,7 @@ mod strict_answer_tests {
             json!([
                 {"file_path": "src/a.rs", "start_line": 10, "end_line": 14,
                  "breadcrumb": "impl Upload > handle_upload", "content": "pub fn handle_upload(",
-                 "metadata": {"literal_match": "exact"}, "score": 0.97},
+                 "metadata": {"literal_match": "exact"}, "score": 0.974},
                 {"file_path": "src/b.rs", "start_line": 20, "content": "fn other()",
                  "origin": "local_overlay_filesystem", "project_id": "p-2",
                  "metadata": {"literal_match": "none"}, "score": 0.09},
@@ -11243,14 +11376,34 @@ mod strict_answer_tests {
             "incomplete_reason": "3 files over 5 MiB are not indexed, so they were not searched",
             "statement": "The scan is incomplete: 3 files over 5 MiB are not indexed, so they were not searched. at least 15 line(s) in at least 9 file(s) contain the text exactly (case-sensitive); one row per matching line, with its true line number.",
         });
+        // The sentence keeps what the long caveat said about the match: only
+        // a fragment of the query was searched.
         assert_eq!(
             strict_literal_match(&incomplete, SearchMode::Keyword).unwrap(),
             json!({
                 "found": true, "complete": false, "lines": 15, "files": 9,
                 "whole_query": false, "text": "longest fragment",
-                "statement": "At least 15 line(s) in at least 9 file(s) contain the text. Not searched: 3 files over 5 MiB are not indexed, so they were not searched.",
+                "incomplete_reason": "3 files over 5 MiB are not indexed, so they were not searched",
+                "statement": "At least 15 line(s) in at least 9 file(s) contain the fragment \"longest fragment\" (the whole query was not found). Not searched: 3 files over 5 MiB are not indexed, so they were not searched.",
             })
         );
+        let mut ignoring_case = incomplete.clone();
+        ignoring_case["whole_query"] = json!(true);
+        ignoring_case["case_sensitive"] = json!(false);
+        let said = strict_literal_match(&ignoring_case, SearchMode::Keyword).unwrap();
+        assert_eq!(
+            said["statement"],
+            "At least 15 line(s) in at least 9 file(s) contain the text, ignoring case. Not searched: 3 files over 5 MiB are not indexed, so they were not searched."
+        );
+        assert_eq!(said["case_sensitive"], false);
+        // What changes how far the rows can be trusted is a caveat, said
+        // before them; a complete scan that found the whole text is not.
+        assert!(literal_account_is_a_caveat(&incomplete));
+        assert!(literal_account_is_a_caveat(&ignoring_case));
+        assert!(literal_account_is_a_caveat(&complete));
+        assert!(!literal_account_is_a_caveat(&json!({
+            "found": true, "complete": true, "whole_query": true, "case_sensitive": true,
+        })));
         // A search by meaning that found no literal match says nothing.
         let absent = json!({"found": false, "complete": false, "statement": "No file read so far contains this text."});
         assert!(strict_literal_match(&absent, SearchMode::Hybrid).is_none());

@@ -11675,7 +11675,9 @@ async fn search_recall_project_sources(
 }
 
 /// A recalled row's text under its title line, and the line that says how
-/// much of it is shown when it is cut or left out.
+/// much of it is shown when it is cut or left out. That line names no call
+/// for any recalled row: none has a reader that is shown to return the
+/// row's whole text from where a recall is answered.
 fn push_recall_text(text: &mut String, shown: Shown) {
     if let Some(body) = shown.text {
         text.push_str(&format!("   {body}\n"));
@@ -11715,13 +11717,10 @@ fn format_recall_doc_matches(docs: &[Value], answer: &mut AnswerText) -> String 
             .or_else(|| doc.get("summary"))
             .and_then(|value| value.as_str())
         {
-            // `get_doc` continues a doc's content, so it is named only when
-            // the content is what this row shows.
-            let text_is_content = doc.get("content_preview").is_none();
             let shown = answer.show(
                 preview,
                 OneLine::LineFeedsAsSpaces,
-                ReadCall::for_doc_row(doc, text_is_content && doc.get("content").is_some()),
+                ReadCall::None,
                 recall_row_id(doc),
             );
             push_recall_text(&mut text, shown);
@@ -11761,7 +11760,7 @@ fn format_recall_decision_matches(decisions: &[Value], answer: &mut AnswerText) 
             let shown = answer.show(
                 preview,
                 OneLine::LineFeedsAsSpaces,
-                ReadCall::for_decision_row(decision),
+                ReadCall::None,
                 recall_row_id(decision),
             );
             push_recall_text(&mut text, shown);
@@ -11858,7 +11857,7 @@ fn format_recall_memory_items(items: &[Value], limit: usize, answer: &mut Answer
             let shown = answer.show(
                 preview,
                 OneLine::LineFeedsAsSpaces,
-                ReadCall::for_recall_row(item),
+                ReadCall::None,
                 recall_row_id(item),
             );
             push_recall_text(&mut text, shown);

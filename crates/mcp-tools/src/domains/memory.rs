@@ -3173,6 +3173,10 @@ pub(crate) fn render_decisions_envelope(
         // One allowance of row text for the whole answer, spent in the
         // order the decisions are listed.
         let mut answer = AnswerText::new();
+        // The workspace the API read the list in, which a named call carries.
+        let list_workspace = envelope
+            .get("scope")
+            .and_then(|scope| scope.get("workspace_id"));
         for (index, node) in items.iter().enumerate() {
             let title = extract_display_title(node);
             let status = one_line(decision_str(node, &["status"]).unwrap_or("unknown"));
@@ -3192,10 +3196,14 @@ pub(crate) fn render_decisions_envelope(
                 .or_else(|| node.get("description"))
                 .and_then(Value::as_str)
             {
+                // `get_node` prints a node's `details`: its call is named
+                // only when that is the field shown here.
+                let text_is_details =
+                    node.get("content").is_none() && node.get("details").is_some();
                 let shown = answer.show(
                     content,
                     OneLine::Collapsed,
-                    ReadCall::for_decision_row(node),
+                    ReadCall::for_decision_row(node, list_workspace, text_is_details),
                     None,
                 );
                 if let Some(body) = shown.text {

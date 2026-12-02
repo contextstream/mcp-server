@@ -6,6 +6,7 @@ pub mod atlas_jobs;
 pub mod atlas_warm_cache;
 pub mod caller_access;
 pub mod capsule;
+pub mod change_map;
 pub mod charts;
 pub mod coach;
 pub mod coordination;

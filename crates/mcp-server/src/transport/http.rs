@@ -135,6 +135,9 @@ pub struct ListParams {
 #[derive(Debug, Default, Clone, Deserialize)]
 pub struct McpQueryParams {
     pub default_context_mode: Option<String>,
+    /// `change_map=on` turns the change map on for this connection's
+    /// `context` calls (`mcp_tools::domains::change_map`); `off` turns it off.
+    pub change_map: Option<String>,
 }
 
 const DEFAULT_PUBLIC_MCP_ORIGIN: &str = "https://mcp.contextstream.io";
@@ -1218,6 +1221,7 @@ async fn serve_mcp_streamable(
     }
 
     apply_default_context_mode(&mut request, query.default_context_mode.as_deref());
+    apply_change_map_setting(&mut request, query.change_map.as_deref());
     apply_cloud_client_init_defaults(&mut request, &headers);
     let stateless_request = uses_stateless_http_contract(&headers, &request);
     if stateless_request {
@@ -1791,6 +1795,38 @@ fn surface_profile_from_initialize_params(params: &Value) -> Option<ToolSurfaceP
         Some(ToolSurfaceProfile::OpenaiAgentic)
     } else {
         None
+    }
+}
+
+/// Set the connection's change map setting on a `context` call. The URL's
+/// value replaces whatever the call carried: the setting is the person's, in
+/// their MCP configuration, not the agent's.
+fn apply_change_map_setting(request: &mut JsonRpcRequest, change_map: Option<&str>) {
+    let Some(on) = change_map.and_then(|value| match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }) else {
+        return;
+    };
+    if request.method != "tools/call" {
+        return;
+    }
+    let Some(params) = request.params.as_object_mut() else {
+        return;
+    };
+    if params.get("name").and_then(|value| value.as_str()) != Some("context") {
+        return;
+    }
+    if !params
+        .get("arguments")
+        .map(Value::is_object)
+        .unwrap_or(false)
+    {
+        params.insert("arguments".to_string(), json!({}));
+    }
+    if let Some(arguments) = params.get_mut("arguments").and_then(Value::as_object_mut) {
+        arguments.insert("change_map".to_string(), json!(on));
     }
 }
 
@@ -6182,6 +6218,35 @@ mod tests {
 
             assert!(params.category.is_none());
             assert!(params.format.is_none());
+        }
+
+        #[test]
+        fn change_map_url_setting_reaches_context_calls_only() {
+            let call = |name: &str, arguments: Value| JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(1)),
+                method: "tools/call".to_string(),
+                params: json!({"name": name, "arguments": arguments}),
+            };
+
+            let mut context = call("context", json!({"user_message": "hello"}));
+            apply_change_map_setting(&mut context, Some("on"));
+            assert_eq!(context.params["arguments"]["change_map"], json!(true));
+
+            // The URL's value replaces the call's own.
+            let mut overridden = call("context", json!({"change_map": true}));
+            apply_change_map_setting(&mut overridden, Some("off"));
+            assert_eq!(overridden.params["arguments"]["change_map"], json!(false));
+
+            // No setting, or one that is not a switch: the call is as it came.
+            let mut untouched = call("context", json!({"user_message": "hello"}));
+            apply_change_map_setting(&mut untouched, None);
+            apply_change_map_setting(&mut untouched, Some("maybe"));
+            assert!(untouched.params["arguments"].get("change_map").is_none());
+
+            let mut search = call("search", json!({"query": "x"}));
+            apply_change_map_setting(&mut search, Some("on"));
+            assert!(search.params["arguments"].get("change_map").is_none());
         }
 
         #[test]

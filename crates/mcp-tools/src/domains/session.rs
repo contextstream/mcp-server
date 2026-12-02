@@ -4071,6 +4071,11 @@ pub struct ContextInput {
     pub assistant_message: Option<String>,
     /// Override execution mode for this turn: `team`, `personal`, or `auto`.
     pub account_mode: Option<String>,
+    /// The change map setting for this call (`domains::change_map`). The HTTP
+    /// transport sets it from the `change_map` URL parameter; it is not in
+    /// the tool's schema. Absent: the environment switch decides.
+    #[serde(default)]
+    pub change_map: Option<bool>,
 }
 
 // ===========================================================================
@@ -8576,9 +8581,64 @@ impl ContextTool {
     }
 }
 
-#[async_trait]
-impl ToolHandler for ContextTool {
-    async fn execute(&self, input: Value) -> Result<ToolResult> {
+impl ContextTool {
+    /// The change map for this call's message, when the setting is on and the
+    /// message asks for a change (`domains::change_map`). It reads the scope
+    /// the way `execute_context` does: the call's ids, then the session's,
+    /// the caller's and the configured defaults.
+    async fn change_map_text(&self, input: &Value) -> Option<String> {
+        let explicit = input.get("change_map").and_then(Value::as_bool);
+        if !super::change_map::enabled(explicit) {
+            return None;
+        }
+        let message = input.get("user_message").and_then(Value::as_str)?;
+        if !super::change_map::looks_like_change_request(message) {
+            return None;
+        }
+        let id = |key: &str| {
+            input
+                .get(key)
+                .and_then(Value::as_str)
+                .and_then(|value| Uuid::parse_str(value).ok())
+        };
+        let state = self.session.state().await;
+        let (task_workspace_id, task_project_id) = task_auth_scope();
+        let config = self.client.config().await;
+        let workspace_id = id("workspace_id")
+            .or(state.workspace_id)
+            .or(task_workspace_id)
+            .or(config.default_workspace_id);
+        let project_id = id("project_id")
+            .or(state.project_id)
+            .or(task_project_id)
+            .or(config.default_project_id);
+        super::change_map::for_context(&self.client, Some(true), message, workspace_id, project_id)
+            .await
+    }
+}
+
+/// Put the change map after the context answer: at the end of its text and as
+/// `change_map` in its structured content. The map has its own size limit
+/// (`change_map::MAX_RENDERED_CHARS`), outside the context token budget.
+fn attach_change_map(result: &mut ToolResult, map: String) {
+    if result.is_error {
+        return;
+    }
+    if let Some(mcp_types::tool::ContentItem::Text { text }) = result.content.first_mut() {
+        text.push_str("\n\n");
+        text.push_str(&map);
+    }
+    if let Some(structured) = result
+        .structured_content
+        .as_mut()
+        .and_then(Value::as_object_mut)
+    {
+        structured.insert("change_map".to_string(), Value::String(map));
+    }
+}
+
+impl ContextTool {
+    async fn execute_context(&self, input: Value) -> Result<ToolResult> {
         let mut input: ContextInput =
             serde_json::from_value(input).map_err(|e| Error::Validation(e.to_string()))?;
         // A mode outside the three is refused, not read as adaptive (#350).
@@ -10819,6 +10879,23 @@ impl ToolHandler for ContextTool {
             wire_budget_tokens,
             &wire_tokenizer_policy,
         ))
+    }
+}
+
+#[async_trait]
+impl ToolHandler for ContextTool {
+    async fn execute(&self, input: Value) -> Result<ToolResult> {
+        // The map is built while the context answer is, in this same task (the
+        // caller's credentials are task-locals), and never fails the call.
+        let (result, map) = futures::join!(
+            self.execute_context(input.clone()),
+            self.change_map_text(&input)
+        );
+        let mut result = result?;
+        if let Some(map) = map {
+            attach_change_map(&mut result, map);
+        }
+        Ok(result)
     }
 
     fn metadata(&self) -> &ToolMetadata {

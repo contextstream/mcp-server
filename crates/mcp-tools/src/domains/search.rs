@@ -9858,6 +9858,12 @@ fn search_answer_is_strict(input: &SearchInput) -> bool {
         && !is_debug_enabled()
 }
 
+/// One rendered row of the text answer, if it is added: the row is added
+/// while the text is within its budget.
+fn fit_text_row(text_len: usize, line: String, budget: usize, _first: bool) -> Option<String> {
+    (text_len < budget).then_some(line)
+}
+
 /// The number a count answer is: the API's count, else its total, else the
 /// number of rows it sent. Never negative.
 fn strict_count_answer(count: Option<&Value>, total: Option<&Value>, rows: usize) -> i64 {
@@ -16042,12 +16048,7 @@ impl SearchTool {
                     .collect();
                 let show_scores = scores_follow_order(&api_scored);
                 for item in &code_results {
-                    if text.len() >= output_budget {
-                        omitted_rows = code_results.len().saturating_sub(idx);
-                        break;
-                    }
-                    idx += 1;
-                    let position = page_offset as usize + idx;
+                    let position = page_offset as usize + idx + 1;
                     let line = if show_scores && row_local_source(item.metadata.as_ref()).is_none()
                     {
                         format_result_line(position, item, show_content)
@@ -16066,10 +16067,16 @@ impl SearchTool {
                             .then(|| format!("[project {}]", truncate_json_string(row_project, 64)))
                     });
                     let line = label_widened_scope_row(line, project_label.as_deref());
-                    text.push_str(&label_widened_scope_row(
+                    let line = label_widened_scope_row(
                         line,
                         row_is_regex_unchecked(item).then_some(unchecked_label),
-                    ));
+                    );
+                    let Some(line) = fit_text_row(text.len(), line, output_budget, idx == 0) else {
+                        omitted_rows = code_results.len().saturating_sub(idx);
+                        break;
+                    };
+                    text.push_str(&line);
+                    idx += 1;
                 }
                 if omitted_rows > 0 {
                     let next_offset = resolved_offset.unwrap_or(0).max(0) as usize + idx;

@@ -11493,6 +11493,165 @@ mod scope_widening_tests {
         }
     }
 
+    /// A paths page the server says is the last does not offer a next one;
+    /// a structured page cut for size points its next offset at the first
+    /// row it left out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_page_offers_a_next_one_only_where_the_next_rows_start() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                if body.contains("last_page_fn") {
+                    return (
+                        200,
+                        json!({"paths": ["src/a.rs", "src/b.rs"], "total": 2,
+                               "has_more": false, "next_offset": 5})
+                        .to_string(),
+                    );
+                }
+                let rows: Vec<Value> = (0..100)
+                    .map(|n| {
+                        json!({"id": "", "file_path": format!("src/big_{n}.rs"), "start_line": n + 1,
+                               "content": format!("big_page_fn {}", "x".repeat(2_000)),
+                               "score": 1.0, "metadata": {"literal_match": "exact"}})
+                    })
+                    .collect();
+                return (
+                    200,
+                    json!({"results": rows, "total": 500, "has_more": true, "next_offset": 100})
+                        .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "last_page_fn", "mode": "keyword",
+                                "output_format": "paths"}))
+        })
+        .await
+        .expect("the search answers");
+        let text = text_of(&result);
+        assert!(!text.contains("offset=5"), "{text}");
+
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "big_page_fn", "mode": "keyword", "limit": 100}))
+        })
+        .await
+        .expect("the search answers");
+        let structured = result.structured_content.clone().expect("structured");
+        let kept = structured["results"].as_array().map(Vec::len).unwrap_or(0);
+        assert!(kept < 100, "the page is cut for size: {kept} rows");
+        assert_eq!(
+            structured["next_offset"], kept,
+            "{}",
+            structured["structured_budget"]
+        );
+        assert_eq!(
+            structured["has_more"], true,
+            "{}",
+            structured["structured_budget"]
+        );
+    }
+
+    /// "Files changed" counts every changed file of the checkout, not the
+    /// sample the answer names.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_changed_files_are_counted_in_full() {
+        let git = |folder: &std::path::Path, arguments: &[&str]| {
+            std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(folder)
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+        };
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let temp = tempfile::tempdir().unwrap();
+        assert!(git(temp.path(), &["init", "-q"]), "git init");
+        for n in 1..=40 {
+            std::fs::write(temp.path().join(format!("changed_{n}.rs")), "fn f() {}\n").unwrap();
+        }
+        let folder = temp.path().to_string_lossy().into_owned();
+        for _ in 0..100 {
+            if read_git_dirty_file_hints(&folder).len() >= 40 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({"results": [{"id": "", "file_path": "changed_1.rs", "start_line": 1,
+                                        "content": "fn f() {}", "score": 1.0,
+                                        "metadata": {"literal_match": "exact"}}],
+                           "total": 1, "project_index_state": "ready"})
+                    .to_string(),
+                );
+            }
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let mut config = TestFixtures::test_config();
+        config.api_url = server.base_url.clone();
+        config.default_workspace_id = Some(workspace);
+        config.default_project_id = Some(project);
+        let client = ContextStreamClient::new(config.clone());
+        let session = Arc::new(SessionManager::new(client.clone(), config));
+        session
+            .update_scope(Some(workspace), Some(project), Some(folder.clone()))
+            .await;
+        let keeper = create_mock_index_keeper(&client, &session);
+        let tool = SearchTool::new(
+            client,
+            session,
+            keeper,
+            mcp_types::atlas_layer::noop_layer(),
+        );
+        let result = tool
+            .execute(json!({
+                "query": "fn f", "mode": "keyword", "output_format": "minimal",
+                "limit": 5, "project_id": project, "workspace_id": workspace,
+            }))
+            .await
+            .expect("the search answers");
+        let text = text_of(&result);
+        let structured = result.structured_content.clone().expect("structured");
+        assert_eq!(structured["local_changes"]["count"], 40, "{structured}");
+        assert!(text.contains("40 file(s) changed"), "{text}");
+    }
+
+    /// A text row is added only when it fits in what is left of the text
+    /// budget; the first row of a page is always shown, cut to the room
+    /// left, so a retry at the next offset always makes progress.
+    #[test]
+    fn a_text_row_never_overruns_the_budget() {
+        let row = format!("2. {}\n", "x".repeat(500));
+        assert_eq!(fit_text_row(3_900, row, 4_000, false), None);
+        let long = format!("1. {}\n", "p".repeat(5_000));
+        let first = fit_text_row(3_000, long.clone(), 4_000, true).expect("first row");
+        assert!(3_000 + first.len() <= 4_000, "{}", first.len());
+        assert!(first.ends_with('\n'), "{first}");
+        // Notices took the whole budget: the first row is still shown.
+        let squeezed = fit_text_row(4_500, long, 4_000, true).expect("first row");
+        assert!(squeezed.starts_with("1. p"), "{squeezed}");
+        assert!(squeezed.len() <= 400, "{}", squeezed.len());
+        // A row that fits is as it is.
+        assert_eq!(
+            fit_text_row(10, "3. a.rs:1\n".to_string(), 4_000, false).as_deref(),
+            Some("3. a.rs:1\n")
+        );
+    }
+
     /// An exhaustive search of an identifier that names no format resolves
     /// to `minimal`: the compact answer follows the format the search
     /// resolved to, so its rows carry no text.

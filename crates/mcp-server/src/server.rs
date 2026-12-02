@@ -637,6 +637,21 @@ fn contextstream_tool_extension(
     })
 }
 
+/// The tools every session calls: `init` and `context` to start, `search`
+/// for the first look at the code, and the small tool that records a decision
+/// or note. Claude Code defers an MCP server's tools behind its ToolSearch
+/// tool and loads a schema only when asked; a tool that carries
+/// `"anthropic/alwaysLoad": true` in its `_meta` is loaded from the start
+/// instead (Claude Code's MCP documentation, "Mark a tool to load upfront").
+/// Without it every session spent its first model call on a ToolSearch for
+/// the first three, and one near its end, at its largest context, to load the
+/// 8,000-token `session` schema for a single capture. Other clients ignore
+/// the key.
+pub(crate) const ALWAYS_LOADED_TOOLS: [&str; 4] = ["init", "context", "search", "session_capture"];
+
+/// The `_meta` key Claude Code reads to load a tool's schema from the start.
+pub(crate) const ALWAYS_LOAD_META_KEY: &str = "anthropic/alwaysLoad";
+
 pub(crate) fn contextstream_tool_list_entry(tool: &mcp_tools::RegisteredTool) -> serde_json::Value {
     let meta = &tool.metadata;
     let mut entry = serde_json::json!({
@@ -654,6 +669,9 @@ pub(crate) fn contextstream_tool_list_entry(tool: &mcp_tools::RegisteredTool) ->
             )
         }
     });
+    if ALWAYS_LOADED_TOOLS.contains(&meta.name.as_str()) {
+        entry["_meta"][ALWAYS_LOAD_META_KEY] = serde_json::Value::Bool(true);
+    }
     // Coach tools also declare their OAuth scopes and, for ChatGPT, the
     // component that renders them and the file input they take.
     if let Some((schemes, extra)) = domains::coach::descriptor_extras(&meta.name) {
@@ -5016,6 +5034,52 @@ mod tests {
             serde_json::to_vec_pretty(&surfaces).expect("serialize surfaces"),
         )
         .expect("write tool surfaces");
+    }
+
+    #[test]
+    fn the_tools_every_session_starts_with_are_loaded_without_a_tool_search() {
+        let registry = test_registry(Config::default());
+        let tools = contextstream_tools_list(&registry, None);
+        let always: Vec<&str> = tools
+            .iter()
+            .filter(|tool| tool["_meta"][ALWAYS_LOAD_META_KEY] == serde_json::json!(true))
+            .map(|tool| tool["name"].as_str().expect("tool name"))
+            .collect();
+        // Exactly these: each one's schema is paid by every model call of
+        // every session, so the list does not grow by accident.
+        assert_eq!(always, vec!["context", "init", "search", "session_capture"]);
+        assert_eq!(ALWAYS_LOAD_META_KEY, "anthropic/alwaysLoad");
+        for tool in &tools {
+            let name = tool["name"].as_str().unwrap();
+            if always.contains(&name) {
+                // Claude Code cuts the description of a tool it loads upfront at 4,096 characters.
+                let description = tool["description"].as_str().unwrap();
+                assert!(
+                    description.chars().count() <= 4096,
+                    "{name}: {} characters",
+                    description.chars().count()
+                );
+                // The key sits beside ContextStream's own metadata, which stays.
+                assert!(tool["_meta"]["contextstream"]["metadataVersion"].is_number());
+            } else {
+                assert!(tool["_meta"].get(ALWAYS_LOAD_META_KEY).is_none(), "{name}");
+            }
+        }
+        // The capture tool stays small: it is there so a decision can be
+        // recorded without loading the `session` tool's schema.
+        let size = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .map(|tool| tool.to_string().len())
+                .unwrap_or_else(|| panic!("{name} is not listed"))
+        };
+        assert!(
+            size("session_capture") * 4 < size("session"),
+            "session_capture {} bytes, session {} bytes",
+            size("session_capture"),
+            size("session")
+        );
     }
 
     #[test]

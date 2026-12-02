@@ -299,7 +299,7 @@ async fn setup_respects_umask_for_project_rules_and_keeps_secret_configs_private
 
     for rel in [
         "AGENTS.md",
-        "CLAUDE.md",
+        ".claude/rules/contextstream.md",
         "GEMINI.md",
         "QWEN.md",
         ".clinerules",
@@ -594,7 +594,7 @@ async fn setup_keeps_machine_local_project_files_out_of_git_without_the_git_prog
     let first = String::from_utf8_lossy(&outputs[0].stdout);
     assert!(
         first.contains(
-            "Kept out of Git (.git/info/exclude) · .mcp.json, .contextstream/config.json · safe to commit: CLAUDE.md"
+            "Kept out of Git (.git/info/exclude) · .mcp.json, .contextstream/config.json · safe to commit: .claude/rules/contextstream.md"
         ),
         "expected the Git summary line:\n{first}"
     );
@@ -607,7 +607,7 @@ async fn setup_keeps_machine_local_project_files_out_of_git_without_the_git_prog
             "{entry} must be listed once:\n{exclude}"
         );
     }
-    assert!(!exclude.contains("CLAUDE.md"), "{exclude}");
+    assert!(!exclude.contains("contextstream.md"), "{exclude}");
     assert_eq!(
         std::fs::read_to_string(project.path().join(".gitignore")).unwrap(),
         gitignore,
@@ -620,7 +620,10 @@ async fn setup_keeps_machine_local_project_files_out_of_git_without_the_git_prog
         .output()
         .unwrap();
     let status = String::from_utf8_lossy(&status.stdout);
-    assert!(status.contains("CLAUDE.md"), "{status}");
+    assert!(
+        status.contains(".claude/rules/contextstream.md"),
+        "{status}"
+    );
     for hidden in [".mcp.json", ".contextstream/config.json"] {
         assert!(
             !status.contains(hidden),

@@ -505,7 +505,7 @@ async fn setup_yes_rerun_on_healthy_indexed_project_is_quiet_and_mutates_nothing
         indexed_projects_path.clone(),
         project.join(".contextstream/config.json"),
         project.join(".mcp.json"),
-        project.join("CLAUDE.md"),
+        project.join(".claude/rules/contextstream.md"),
     ];
     let before = snapshot_files(&watched_paths);
     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -711,9 +711,9 @@ async fn setup_yes_rerun_on_healthy_indexed_project_is_quiet_and_mutates_nothing
         String::from_utf8_lossy(&after_repair.stdout)
     );
 
-    // 3. Introducing drift (deleting CLAUDE.md) disables the short-circuit and self-heals.
+    // 3. Introducing drift (deleting the project rules file) disables the short-circuit and self-heals.
     std::fs::remove_file(project.join("README.md")).unwrap();
-    std::fs::remove_file(project.join("CLAUDE.md")).unwrap();
+    std::fs::remove_file(project.join(".claude/rules/contextstream.md")).unwrap();
     let heal_home = home.clone();
     let heal_proj = project.clone();
     let heal_out = tokio::task::spawn_blocking(move || {
@@ -794,7 +794,7 @@ async fn setup_yes_rerun_on_healthy_indexed_project_is_quiet_and_mutates_nothing
         String::from_utf8_lossy(&heal_out.stderr)
     );
     assert!(
-        project.join("CLAUDE.md").is_file(),
-        "drifted project must run full setup and recreate CLAUDE.md"
+        project.join(".claude/rules/contextstream.md").is_file(),
+        "drifted project must run full setup and recreate the project rules file"
     );
 }

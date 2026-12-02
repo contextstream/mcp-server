@@ -967,8 +967,9 @@ fn preview_editor_rules(request: &mcp_types::rules_hash::EditorRulesPreviewReque
                 } else {
                     ProjectRulesForm::Full
                 };
-                let content = project_rules_content_as(
+                let content = project_rules_content_in(
                     editor,
+                    project,
                     workspace_id.as_deref(),
                     workspace_name.as_deref(),
                     project_name.as_deref(),
@@ -1716,10 +1717,18 @@ pub fn write_project_rules_as(
         let _ =
             write_shared_project_rules(project_path, workspace_id, workspace_name, project_name)?;
     }
-    let rules = project_rules_content_as(editor, workspace_id, workspace_name, project_name, form);
+    let rules = project_rules_content_in(
+        editor,
+        project_path,
+        workspace_id,
+        workspace_name,
+        project_name,
+        form,
+    );
 
     // A project file is never also a global one: for a project at HOME,
-    // Claude Code's `.claude/CLAUDE.md` is the global rules file itself.
+    // Claude Code's `.claude/CLAUDE.md` is the global rules file itself, and
+    // `.claude/rules/` there holds the rules of every session.
     let global_files = global_rules_files();
     let is_global = |path: &Path| {
         global_files
@@ -1727,7 +1736,7 @@ pub fn write_project_rules_as(
             .any(|global| same_file_path(global, path))
     };
     let primary = &paths[0];
-    if is_global(primary) {
+    if is_global(primary) || is_user_level_rules_file(editor, primary) {
         return Err(anyhow::anyhow!(
             "{} is {}'s global rules file, not a project rules file",
             primary.display(),
@@ -1746,10 +1755,11 @@ pub fn write_project_rules_as(
         write_copilot_skill_file(project_path)?;
     }
 
-    // Cleanup legacy-only paths (e.g. Windsurf `.windsurfrules`) after writing
-    // the authoritative project rules file.
+    // Cleanup legacy-only paths (e.g. Windsurf `.windsurfrules`, a project
+    // `CLAUDE.md` an earlier release wrote) after writing the authoritative
+    // project rules file. A global rules file is never one of them.
     for cleanup_path in editor.legacy_cleanup_only_rules_paths(Some(project_path)) {
-        if !cleanup_path.exists() {
+        if !cleanup_path.exists() || is_global(&cleanup_path) {
             continue;
         }
         let _ = remove_contextstream_from_path(&cleanup_path)?;
@@ -1757,6 +1767,137 @@ pub fn write_project_rules_as(
 
     record_taught_evidence(editor);
     Ok(())
+}
+
+/// What an `AGENTS.md` that setup creates says about a `CLAUDE.md` the
+/// repository's people wrote.
+///
+/// Several editors that read `AGENTS.md` read a repository's `CLAUDE.md` only
+/// while there is no `AGENTS.md` beside it (OpenCode, Amp and Kilo Code say so
+/// in their documentation; Zed takes the first file of a list in which
+/// `AGENTS.md` comes before `CLAUDE.md`). They have no folder of extra rules
+/// files the block could live in instead, so an `AGENTS.md` that holds only
+/// the ContextStream block would hide the repository's instructions from
+/// them. The block then names the file. A repository with text of its own in
+/// `AGENTS.md` has chosen what these editors read, and gets no such line.
+const REPOSITORY_INSTRUCTIONS_POINTER: &str = "This repository's own instructions for agents are in `CLAUDE.md` (@CLAUDE.md), beside this file, which holds only ContextStream's block: read `CLAUDE.md` before you start and follow it.";
+
+/// The project rules content in `form` as it is written into `project_path`:
+/// [`project_rules_content_as`], and what that project's own files call for
+/// ([`repository_instructions_pointer`]).
+fn project_rules_content_in(
+    editor: &Editor,
+    project_path: &Path,
+    workspace_id: Option<&str>,
+    workspace_name: Option<&str>,
+    project_name: Option<&str>,
+    form: ProjectRulesForm,
+) -> String {
+    let rules = project_rules_content_as(editor, workspace_id, workspace_name, project_name, form);
+    match repository_instructions_pointer(editor, project_path) {
+        Some(pointer) => rules.replace(
+            CONTEXTSTREAM_END,
+            &format!("{pointer}\n{CONTEXTSTREAM_END}"),
+        ),
+        None => rules,
+    }
+}
+
+fn repository_instructions_pointer(editor: &Editor, project_path: &Path) -> Option<&'static str> {
+    if !uses_project_agents_md(editor) {
+        return None;
+    }
+    let own_text = |name: &str| {
+        let content = std::fs::read_to_string(project_path.join(name)).ok()?;
+        let rest = without_managed_block(&content).unwrap_or(content);
+        (!is_effectively_empty(&rest)).then_some(())
+    };
+    if own_text("AGENTS.md").is_some() {
+        return None;
+    }
+    own_text("CLAUDE.md").map(|()| REPOSITORY_INSTRUCTIONS_POINTER)
+}
+
+/// Whether `path` is inside the folder Claude Code keeps its own rules in
+/// (`~/.claude`, or `$CLAUDE_CONFIG_DIR`): a rules file there is loaded in
+/// every session, whatever the project.
+fn is_user_level_rules_file(editor: &Editor, path: &Path) -> bool {
+    if *editor != Editor::ClaudeCode {
+        return false;
+    }
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let nearest_existing = |path: &Path| {
+        path.ancestors()
+            .find(|ancestor| ancestor.exists())
+            .map(canonical)
+    };
+    editor
+        .rules_path(None)
+        .into_iter()
+        .chain(global_rules_file_read_by(editor))
+        .filter_map(|global| global.parent().map(Path::to_path_buf))
+        .any(|folder| {
+            path.starts_with(&folder)
+                || nearest_existing(path).is_some_and(|existing| {
+                    folder.exists() && existing.starts_with(canonical(&folder))
+                })
+        })
+}
+
+/// The project files of `editor` that hold a ContextStream block an earlier
+/// release wrote where the editor no longer gets it from (a project
+/// `CLAUDE.md`): the next rules write takes the block out of each, and removes
+/// a file that held nothing else. Named in what setup and update-rules print.
+pub fn retired_project_rules_files(editor: &Editor, project_path: &Path) -> Vec<PathBuf> {
+    let global_files = global_rules_files();
+    editor
+        .legacy_cleanup_only_rules_paths(Some(project_path))
+        .into_iter()
+        .filter(|path| {
+            !global_files
+                .iter()
+                .any(|global| same_file_path(global, path))
+        })
+        .filter(|path| {
+            std::fs::read_to_string(resolve_rules_file_path(path))
+                .is_ok_and(|content| content_has_owned_contextstream_rules(&content))
+        })
+        .collect()
+}
+
+/// What setup and update-rules say when a rules write moved the project block
+/// out of `retired` (see [`retired_project_rules_files`]).
+pub fn retired_project_rules_line(
+    editor: &Editor,
+    project_path: &Path,
+    retired: &[PathBuf],
+) -> Option<String> {
+    if retired.is_empty() {
+        return None;
+    }
+    let name = |path: &Path| {
+        format!(
+            "`{}`",
+            path.strip_prefix(project_path).unwrap_or(path).display()
+        )
+    };
+    let to = editor
+        .rules_path(Some(Path::new("")))
+        .map(|path| format!("`{}`", path.display()))
+        .unwrap_or_else(|| "the project rules file".to_string());
+    let from = retired
+        .iter()
+        .map(|path| name(path.as_path()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let why = if *editor == Editor::ClaudeCode {
+        ": Claude Code reads a repository's own `AGENTS.md` only while the project has no `CLAUDE.md`"
+    } else {
+        ""
+    };
+    Some(format!(
+        "moved the ContextStream block from {from} to {to}{why}"
+    ))
 }
 
 /// Every editor's global rules files, the ones setup writes and the ones it
@@ -1882,9 +2023,9 @@ const LEAN_WORKING_RULES: &str = r#"## Working Rules
 - **Scope:** pass the `workspace_id` (and `project_id` once known) that `init`/`context` returned on every memory, session, entity, plan and task call; never a placeholder id. Resolve `[PROJECT_ROUTING]` or `[SCOPE_MISMATCH]` before any project-scoped write.
 - **Search code with ContextStream first:** `search(mode="auto", query="...")` before Grep, Glob, find or Explore subagents; results are real paths, line numbers and code. `mode="exhaustive"` finds every line containing a literal, `"refactor"` every usage of a symbol, `"pattern"` a regex or file glob. Use local tools after a zero-result retry, or for files you just changed.
 - **Check what is already known** before guessing about prior work, a decision or a convention, or asking the user: `memory(action="decisions", query="...")`, `session(action="get_lessons", query="...")`, `memory(action="search", query="...")`, and `session(action="recall", query="...")` for past sessions. Treat what you find as current unless something newer contradicts it.
-- **Save durable work in ContextStream, not local files:** plans with `session(action="capture_plan", title="...", steps=[...], create_tasks=true)` (not TodoWrite, a plan.md or `event_type="plan"`); decisions with `session(action="capture", event_type="decision", title="...", content="...")`; lessons with `session(action="capture_lesson", title="...", trigger="...", impact="...", prevention="...")`; docs with `memory(action="create_doc", ...)`. Keep them short.
+- **Save durable work in ContextStream, not local files:** plans with `session(action="capture_plan", title="...", steps=[...], create_tasks=true)` (not TodoWrite, a plan.md or `event_type="plan"`); decisions with `session(action="capture", event_type="decision", title="...", content="...")`; lessons with `session(action="capture_lesson", title="...", trigger="...", impact="...", prevention="...")`; docs with `memory(action="create_doc", ...)`. Keep them short, and record a decision when you make it, in one call: a closing turn that restates finished work is not needed, because the session's transcript and your final answer are saved without one.
 - **Handoffs and tickets:** a handoff is `entity(kind="handoff", action="create", body={"title":"...","summary":"...","scope":"...","next_steps":[...]})`, plus `capsule(action="create", scope="session", purpose="handoff")` only when a share link or bundle is asked for; never HANDOFF.md alone, never an invented `to_user_id`. Tickets, incidents, releases, reviews and risks are `entity(kind="...")` too.
-- **Notices:** `<system-reminder>` text from ContextStream hooks is instruction: follow it. `[COORDINATION]`: read it, then `coordination(action="ack", notice_id="...")`. `[RULES_NOTICE]`: run `contextstream-mcp update`. `[VERSION_NOTICE]`: tell the user.
+- **Notices:** `<system-reminder>` text from ContextStream hooks is instruction: follow it. `[COORDINATION]`: read it and act on it when it concerns what you are doing now; acknowledge a `(blocking)` or `(important)` one with `coordination(action="ack", notice_id="...")`. An `(info)` one needs no call. `[RULES_NOTICE]`: run `contextstream-mcp update`. `[VERSION_NOTICE]`: tell the user.
 - **Reference on demand:** `help(action="reference", topic="rules")` returns the full guide (direct reads, past-session ladder, entity kinds and doc types, live progress, code-health graph, freshness, indexing); `topic="search"`, `"init"` or `"context"` returns that tool's manual."#;
 
 /// Generate bootstrap rules: the lean block for hook-enabled editors.
@@ -2359,7 +2500,8 @@ const GEMINI_MD_SUPPLEMENT: &str = r#"
 const CLAUDE_SUPPLEMENT: &str = r#"
 ---
 ## Claude Code
-- These tools are named `mcp__contextstream__<tool>`. Load the first ones in one ToolSearch call: `select:mcp__contextstream__init,mcp__contextstream__context,mcp__contextstream__search`.
+- These tools are named `mcp__contextstream__<tool>`. `init`, `context`, `search` and `session_capture` are loaded from the start: call them directly. Only if they are listed as deferred, load them in one ToolSearch call: `select:mcp__contextstream__init,mcp__contextstream__context,mcp__contextstream__search,mcp__contextstream__session_capture`.
+- To record a decision or a note, call `mcp__contextstream__session_capture(event_type="decision", title="...", content="...")`: it does what `session(action="capture", ...)` does with a schema a twentieth the size.
 - Code discovery goes through `search(...)` before Grep, Glob or an Explore subagent (see Working Rules). Plans, decisions and lessons go to ContextStream, never to TodoWrite or `~/.claude/.../memory/` files."#;
 
 /// Supplement for editors without hooks.
@@ -4661,7 +4803,7 @@ mod tests {
         );
         checked.sort();
         assert!(
-            checked.iter().any(|name| name == "CLAUDE.md")
+            checked.iter().any(|name| name == "GEMINI.md")
                 && checked.iter().any(|name| name == "AGENTS.md"),
             "the walk must reach the root rules files, saw {checked:?}"
         );
@@ -5751,6 +5893,65 @@ mod lean_rules_budget_tests {
         }
     }
 
+    /// Film 3, 2026-12-01: sessions with these rules made 92 tool calls where
+    /// sessions without them made 48. The rules sent each one through a
+    /// ToolSearch before its first call, told it to "Read the returned paths"
+    /// (one Read per file, then one Edit per file), and to record its work in
+    /// a closing call that loaded an 8,000-token schema at the session's
+    /// largest context.
+    #[test]
+    fn the_rules_ask_for_no_call_a_session_can_do_without() {
+        let block =
+            stamp_block_with_canonical_rules_hash(&global_rules_content(&Editor::ClaudeCode));
+
+        // Search results are worked from in batches, not one Read per path.
+        assert!(!block.contains("Read the returned paths"), "{block}");
+        assert!(
+            block.contains("Work from the lines it returns, several files a step"),
+            "{block}"
+        );
+
+        // The first tools need no ToolSearch; the fallback is one call for all four.
+        assert!(
+            block.contains("`init`, `context`, `search` and `session_capture` are loaded from the start: call them directly"),
+            "{block}"
+        );
+        assert!(
+            block.contains("select:mcp__contextstream__init,mcp__contextstream__context,mcp__contextstream__search,mcp__contextstream__session_capture"),
+            "{block}"
+        );
+        for tool in crate::server::ALWAYS_LOADED_TOOLS {
+            assert!(
+                block.contains(&format!("mcp__contextstream__{tool}")),
+                "the rules do not name the always-loaded tool {tool}"
+            );
+        }
+
+        // A decision is recorded with the small tool, when it is made; no closing call.
+        assert!(
+            block.contains("mcp__contextstream__session_capture(event_type=\"decision\", title=\"...\", content=\"...\")"),
+            "{block}"
+        );
+        assert!(
+            block.contains("record a decision when you make it, in one call: a closing turn that restates finished work is not needed"),
+            "{block}"
+        );
+
+        // An informational coordination notice costs no call (one recorded
+        // session spent six calls and 21 s on a note about an ended session).
+        assert!(block.contains("An `(info)` one needs no call."), "{block}");
+
+        // Every editor's rules carry the same search step.
+        for editor in Editor::selectable() {
+            let rules = generate_rule_content(&editor, None, None, mode_for_editor(&editor));
+            assert!(
+                !rules.contains("Read the returned paths"),
+                "{}",
+                editor.display_name()
+            );
+        }
+    }
+
     /// Everything the lean block dropped is still served on demand.
     #[test]
     fn dropped_sections_are_in_the_help_reference() {
@@ -6079,7 +6280,8 @@ mod project_rules_form_tests {
         assert_eq!(
             ProjectRulesReason::AskedForFull.describe(&claude, Full),
             Some(
-                "`CLAUDE.md` keeps the whole block (CONTEXTSTREAM_PROJECT_RULES=full)".to_string()
+                "`.claude/rules/contextstream.md` keeps the whole block (CONTEXTSTREAM_PROJECT_RULES=full)"
+                    .to_string()
             )
         );
         // An editor whose project file always held the whole block says nothing new.
@@ -6265,5 +6467,267 @@ mod project_rules_form_machine_tests {
         assert!(AGENTS_MD_SUPPLEMENT.contains("contextstream-mcp run -- <command>"));
         assert!(GRAPH_QUALITY_GUIDANCE.contains("action=\"cross_project\""));
         assert!(GRAPH_QUALITY_GUIDANCE.contains("action=\"health_digest\""));
+    }
+}
+
+/// A repository's own instructions (`AGENTS.md`, or a `CLAUDE.md` its people
+/// wrote) are never hidden by a file ContextStream creates.
+#[cfg(test)]
+mod repository_instructions_stay_loaded_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    /// The project files whose presence stops Claude Code from reading a
+    /// repository's `AGENTS.md` (its memory documentation; the names its
+    /// 2.1.334 bundle checks).
+    const HIDES_AGENTS_MD_FROM_CLAUDE_CODE: [&str; 3] =
+        ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"];
+    const TEAM_AGENTS_MD: &str = "# Contributing\n- Run `make fmt` before a commit.\n";
+
+    fn header(editor: &Editor) -> String {
+        project_rules_header_content(editor, Some("ws-1"), Some("Acme"), Some("gitea"))
+    }
+
+    fn write(editor: &Editor, project: &Path, form: ProjectRulesForm) {
+        write_project_rules_as(
+            editor,
+            project,
+            Some("ws-1"),
+            Some("Acme"),
+            Some("gitea"),
+            form,
+        )
+        .unwrap_or_else(|error| panic!("{editor:?} project rules: {error:#}"));
+    }
+
+    #[test]
+    fn claude_code_gets_its_project_block_without_a_claude_md_being_created() {
+        for form in [ProjectRulesForm::Header, ProjectRulesForm::Full] {
+            let temp = tempdir().expect("tempdir");
+            let project = temp.path();
+            std::fs::write(project.join("AGENTS.md"), TEAM_AGENTS_MD).expect("agents");
+
+            write(&Editor::ClaudeCode, project, form);
+
+            for name in HIDES_AGENTS_MD_FROM_CLAUDE_CODE {
+                assert!(
+                    !project.join(name).exists(),
+                    "{form:?}: {name} would stop Claude Code reading the repository's AGENTS.md"
+                );
+            }
+            let rules = std::fs::read_to_string(project.join(".claude/rules/contextstream.md"))
+                .expect("the project block in .claude/rules");
+            assert!(content_has_owned_contextstream_rules(&rules), "{rules}");
+            assert!(rules.contains("# Project: gitea"), "{rules}");
+            // A rules file with front matter is loaded only for the paths it
+            // names; this one is for every session in the project.
+            assert!(rules.starts_with(CONTEXTSTREAM_START), "{rules}");
+            assert_eq!(
+                std::fs::read_to_string(project.join("AGENTS.md")).expect("agents"),
+                TEAM_AGENTS_MD
+            );
+        }
+    }
+
+    #[test]
+    fn no_editors_project_rules_create_a_file_that_hides_agents_md_from_claude_code() {
+        let temp = tempdir().expect("tempdir");
+        let project = temp.path();
+        std::fs::write(project.join("AGENTS.md"), TEAM_AGENTS_MD).expect("agents");
+        for editor in Editor::selectable() {
+            if editor.rules_path(Some(project)).is_some() {
+                write(&editor, project, ProjectRulesForm::Full);
+            }
+        }
+        for name in HIDES_AGENTS_MD_FROM_CLAUDE_CODE {
+            assert!(!project.join(name).exists(), "{name} was created");
+        }
+        // The editors that read AGENTS.md add their block to it and keep the
+        // repository's own text.
+        let agents = std::fs::read_to_string(project.join("AGENTS.md")).expect("agents");
+        assert!(agents.starts_with(TEAM_AGENTS_MD), "{agents}");
+    }
+
+    #[test]
+    fn a_claude_md_an_earlier_release_created_is_removed_and_its_block_moved() {
+        for legacy in ["CLAUDE.md", ".claude/CLAUDE.md"] {
+            let temp = tempdir().expect("tempdir");
+            let project = temp.path();
+            std::fs::write(project.join("AGENTS.md"), TEAM_AGENTS_MD).expect("agents");
+            let old = project.join(legacy);
+            write_contextstream_block_to_path(&old, &header(&Editor::ClaudeCode), true)
+                .expect("what the earlier release wrote");
+            assert!(existing_rules_file_is_wholly_owned(
+                &std::fs::read_to_string(&old).expect("old")
+            ));
+
+            let retired = retired_project_rules_files(&Editor::ClaudeCode, project);
+            assert_eq!(retired, vec![old.clone()], "{legacy}");
+            let line = retired_project_rules_line(&Editor::ClaudeCode, project, &retired)
+                .expect("a line for what moved");
+            assert!(
+                line.contains(&format!("`{legacy}`"))
+                    && line.contains("`.claude/rules/contextstream.md`")
+                    && line.contains("AGENTS.md"),
+                "{line}"
+            );
+
+            write(&Editor::ClaudeCode, project, ProjectRulesForm::Header);
+
+            assert!(!old.exists(), "{legacy} still hides AGENTS.md");
+            let rules = std::fs::read_to_string(project.join(".claude/rules/contextstream.md"))
+                .expect("moved block");
+            assert!(content_is_project_header(&rules), "{rules}");
+            assert!(retired_project_rules_files(&Editor::ClaudeCode, project).is_empty());
+            assert_eq!(
+                retired_project_rules_line(&Editor::ClaudeCode, project, &[]),
+                None
+            );
+            // A second run changes nothing.
+            write(&Editor::ClaudeCode, project, ProjectRulesForm::Header);
+            assert_eq!(
+                std::fs::read_to_string(project.join(".claude/rules/contextstream.md"))
+                    .expect("rules"),
+                rules
+            );
+            assert!(!old.exists());
+        }
+    }
+
+    #[test]
+    fn a_claude_md_with_the_teams_own_text_keeps_it_and_loses_only_the_block() {
+        let temp = tempdir().expect("tempdir");
+        let project = temp.path();
+        let team = "# Team notes\n\nDeploys go out on Tuesdays.\n";
+        let claude_md = project.join("CLAUDE.md");
+        std::fs::write(&claude_md, team).expect("team file");
+        write_contextstream_block_to_path(&claude_md, &header(&Editor::ClaudeCode), true)
+            .expect("what the earlier release added");
+        assert!(std::fs::read_to_string(&claude_md)
+            .expect("claude")
+            .contains(PROJECT_HEADER_MARKER));
+
+        write(&Editor::ClaudeCode, project, ProjectRulesForm::Header);
+
+        assert_eq!(
+            std::fs::read_to_string(&claude_md).expect("the team's file stays"),
+            team
+        );
+        assert!(content_is_project_header(
+            &std::fs::read_to_string(project.join(".claude/rules/contextstream.md"))
+                .expect("moved block")
+        ));
+    }
+
+    /// The other direction: OpenCode, Amp, Kilo Code and Zed read a
+    /// repository's `CLAUDE.md` only while it has no `AGENTS.md`.
+    #[test]
+    fn an_agents_md_setup_creates_names_the_claude_md_the_repository_wrote() {
+        let team = "# Team notes\n\nDeploys go out on Tuesdays.\n";
+        for editor in [Editor::OpenCode, Editor::Codex, Editor::Amp] {
+            for form in [ProjectRulesForm::Header, ProjectRulesForm::Full] {
+                let temp = tempdir().expect("tempdir");
+                let project = temp.path();
+                std::fs::write(project.join("CLAUDE.md"), team).expect("team file");
+
+                write(&editor, project, form);
+                let agents = std::fs::read_to_string(project.join("AGENTS.md")).expect("agents");
+                assert!(
+                    agents.contains(REPOSITORY_INSTRUCTIONS_POINTER),
+                    "{editor:?} {form:?}: {agents}"
+                );
+                assert!(existing_rules_file_is_wholly_owned(&agents), "{agents}");
+                assert_eq!(
+                    std::fs::read_to_string(project.join("CLAUDE.md")).expect("claude"),
+                    team
+                );
+                // A second run writes the same.
+                write(&editor, project, form);
+                assert_eq!(
+                    std::fs::read_to_string(project.join("AGENTS.md")).expect("agents"),
+                    agents
+                );
+            }
+        }
+
+        // A repository that wrote its own AGENTS.md chose what these editors read.
+        let temp = tempdir().expect("tempdir");
+        let project = temp.path();
+        std::fs::write(project.join("CLAUDE.md"), team).expect("team file");
+        std::fs::write(project.join("AGENTS.md"), TEAM_AGENTS_MD).expect("agents");
+        write(&Editor::OpenCode, project, ProjectRulesForm::Full);
+        let agents = std::fs::read_to_string(project.join("AGENTS.md")).expect("agents");
+        assert!(agents.starts_with(TEAM_AGENTS_MD), "{agents}");
+        assert!(
+            !agents.contains(REPOSITORY_INSTRUCTIONS_POINTER),
+            "{agents}"
+        );
+
+        // No CLAUDE.md, or one that holds only what an earlier release wrote: nothing to name.
+        let temp = tempdir().expect("tempdir");
+        let project = temp.path();
+        write(&Editor::OpenCode, project, ProjectRulesForm::Full);
+        write_contextstream_block_to_path(
+            &project.join("CLAUDE.md"),
+            &header(&Editor::ClaudeCode),
+            true,
+        )
+        .expect("an earlier release's project file");
+        write(&Editor::OpenCode, project, ProjectRulesForm::Full);
+        let agents = std::fs::read_to_string(project.join("AGENTS.md")).expect("agents");
+        assert!(
+            !agents.contains(REPOSITORY_INSTRUCTIONS_POINTER),
+            "{agents}"
+        );
+
+        // An editor with a rules file of its own is told nothing of the kind.
+        let temp = tempdir().expect("tempdir");
+        let project = temp.path();
+        std::fs::write(project.join("CLAUDE.md"), team).expect("team file");
+        write(&Editor::Cursor, project, ProjectRulesForm::Full);
+        let cursor = std::fs::read_to_string(project.join(".cursor/rules/contextstream.mdc"))
+            .expect("cursor rules");
+        assert!(
+            !cursor.contains(REPOSITORY_INSTRUCTIONS_POINTER),
+            "{cursor}"
+        );
+    }
+
+    #[test]
+    fn a_project_at_home_never_writes_claude_codes_own_rules_folder() {
+        let _env_guard = crate::env_test_mutex()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let temp = tempdir().expect("tempdir");
+        let saved: Vec<_> = ["HOME", "CLAUDE_CONFIG_DIR"]
+            .into_iter()
+            .map(|name| (name, std::env::var_os(name)))
+            .collect();
+        std::env::set_var("HOME", temp.path());
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+        write_editor_rules(&Editor::ClaudeCode).expect("global rules");
+        let global = temp.path().join(".claude/CLAUDE.md");
+        let before = std::fs::read_to_string(&global).expect("global rules file");
+
+        let result = write_project_rules_as(
+            &Editor::ClaudeCode,
+            temp.path(),
+            Some("ws-1"),
+            Some("Acme"),
+            Some("home"),
+            ProjectRulesForm::Header,
+        );
+        let after = std::fs::read_to_string(&global).ok();
+        let user_rule = temp.path().join(".claude/rules/contextstream.md").exists();
+
+        for (name, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+        assert!(result.is_err(), "a project header for every session");
+        assert!(!user_rule);
+        assert_eq!(after.as_deref(), Some(before.as_str()));
     }
 }

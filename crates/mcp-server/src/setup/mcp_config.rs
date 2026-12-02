@@ -6955,7 +6955,7 @@ mod tests {
             Some("Workspace"),
             Some("demo"),
         )
-        .expect("write CLAUDE.md");
+        .expect("write .claude/rules/contextstream.md");
         write_workspace_config(project, "ws", "Workspace", Some("demo"), None)
             .expect("write .contextstream/config.json");
     }
@@ -7004,7 +7004,8 @@ mod tests {
             exclude.contains("# ContextStream: this MCP config holds an API key\n/.mcp.json\n"),
             "{exclude}"
         );
-        assert!(!exclude.contains("CLAUDE.md"), "{exclude}");
+        assert!(!exclude.contains("contextstream.md"), "{exclude}");
+        assert!(!repo.join("CLAUDE.md").exists());
         assert_eq!(
             std::fs::read_to_string(repo.join(".gitignore")).unwrap(),
             gitignore,
@@ -7013,7 +7014,10 @@ mod tests {
         if let Ok(status) = git(&["status", "--porcelain", "--untracked-files=all"]) {
             let status = String::from_utf8_lossy(&status.stdout);
             if !status.is_empty() {
-                assert!(status.contains("CLAUDE.md"), "{status}");
+                assert!(
+                    status.contains(".claude/rules/contextstream.md"),
+                    "{status}"
+                );
                 for hidden in [".mcp.json", ".contextstream/config.json"] {
                     assert!(!status.contains(hidden), "{hidden} visible:\n{status}");
                 }
@@ -7033,7 +7037,10 @@ mod tests {
                 ".contextstream/config.json".to_string()
             ]
         );
-        assert_eq!(report.safe_to_commit, vec!["CLAUDE.md".to_string()]);
+        assert_eq!(
+            report.safe_to_commit,
+            vec![".claude/rules/contextstream.md".to_string()]
+        );
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         let exclude_after = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
         assert_eq!(exclude_after, exclude, "the report adds nothing new");

@@ -1984,6 +1984,12 @@ fn compact_search_result_value(value: &Value) -> Value {
         "content",
         "snippet",
         "text",
+        // Whose project the row is from, that the server did not check it,
+        // and that the tool found it itself: a row is dropped before these
+        // are.
+        "project_id",
+        "unverified",
+        "source",
     ];
     const METADATA_FIELDS: &[&str] = &[
         "start_line",
@@ -1993,6 +1999,11 @@ fn compact_search_result_value(value: &Value) -> Value {
         "content_hash",
         "path",
         "duplicate_count",
+        // What the server checked of the row.
+        "literal_match",
+        "literal_verified",
+        "content_start_line",
+        "exact_search_only",
     ];
 
     let mut compact = serde_json::Map::new();
@@ -2060,8 +2071,10 @@ fn hard_search_result_value(value: &Value) -> Value {
         ("breadcrumb", 240),
         ("origin", 64),
         ("source_type", 64),
+        ("project_id", 64),
+        ("source", 64),
     ];
-    const SCALAR_FIELDS: &[&str] = &["start_line", "end_line", "score"];
+    const SCALAR_FIELDS: &[&str] = &["start_line", "end_line", "score", "unverified"];
     let mut compact = serde_json::Map::new();
     for (field, max_chars) in STRING_FIELDS {
         if let Some(Value::String(text)) = source.get(*field) {
@@ -2079,7 +2092,73 @@ fn hard_search_result_value(value: &Value) -> Value {
             compact.insert((*field).to_string(), value);
         }
     }
+    // What the server checked of the row stays with it at every level.
+    let checked: serde_json::Map<String, Value> = ["literal_match", "literal_verified"]
+        .iter()
+        .filter_map(|field| {
+            let value = source.get("metadata")?.get(*field)?;
+            Some(((*field).to_string(), bounded_scalar(value, 32)?))
+        })
+        .collect();
+    if !checked.is_empty() {
+        compact.insert("metadata".to_string(), Value::Object(checked));
+    }
     Value::Object(compact)
+}
+
+/// The caveats of a compact answer, bounded: what says how far the rows can
+/// be trusted is kept at every level of the size budget, with each string
+/// cut to `max_chars` (the cut is marked). A row is dropped before a caveat
+/// is.
+fn bounded_caveats(source: &Value, max_chars: usize) -> serde_json::Map<String, Value> {
+    const CAVEATS: &[&str] = &[
+        "literal_match",
+        "searched_also",
+        "linked_workspaces",
+        "related_projects_skipped",
+        "checkout_note",
+        "mode_note",
+        "query_note",
+        "confidence",
+        "local_changes",
+        "path_notes",
+        "project_index_state",
+        "scope_reason",
+        "scope_widened",
+    ];
+    fn bounded(value: &Value, max_chars: usize, depth: usize) -> Value {
+        match value {
+            Value::String(text) => Value::String(truncate_json_string(text, max_chars)),
+            Value::Array(items) if depth < 3 => Value::Array(
+                items
+                    .iter()
+                    .take(10)
+                    .map(|item| bounded(item, max_chars, depth + 1))
+                    .collect(),
+            ),
+            Value::Object(object) if depth < 3 => Value::Object(
+                object
+                    .iter()
+                    .take(12)
+                    .map(|(key, item)| {
+                        (
+                            truncate_json_string(key, 64),
+                            bounded(item, max_chars, depth + 1),
+                        )
+                    })
+                    .collect(),
+            ),
+            Value::Array(_) | Value::Object(_) => Value::Null,
+            scalar => scalar.clone(),
+        }
+    }
+    CAVEATS
+        .iter()
+        .filter_map(|key| {
+            let value = source.get(*key).filter(|value| !value.is_null())?;
+            Some(((*key).to_string(), bounded(value, max_chars, 0)))
+        })
+        .collect()
 }
 
 fn insert_structured_budget_report(
@@ -2419,6 +2498,8 @@ fn budget_search_structured_value_impl(
             );
         }
     }
+    // The caveats are kept while a row is: bounded, never dropped.
+    minimal.extend(bounded_caveats(&compact, 240));
     let mut minimal = Value::Object(minimal);
     insert_structured_budget_report(&mut minimal, max_bytes, bytes_before, original_results);
     if refresh_structured_budget_report(&mut minimal, stats) <= max_bytes {
@@ -2472,6 +2553,7 @@ fn budget_search_structured_value_impl(
             hard_object.insert(field.to_string(), compact_essential_control(field, value));
         }
     }
+    hard_object.extend(bounded_caveats(&minimal, 160));
     hard_object.insert(
         "paths".to_string(),
         Value::Array(first_path.into_iter().collect()),
@@ -3927,6 +4009,10 @@ fn regex_unchecked_rows(results: &[mcp_types::api::SearchResult]) -> usize {
 
 /// The mark on a row the server did not check against the regex.
 const REGEX_UNCHECKED_ROW_LABEL: &str = "[related, not checked against the regex]";
+
+/// The mark of a row the server did not check, in a search that is not a
+/// pattern.
+const UNCHECKED_ROW_LABEL: &str = "[not checked against the query]";
 
 /// The header of a page with rows the server did not check against the regex:
 /// those are related rows, not results, and a pattern without the regex
@@ -7863,8 +7949,11 @@ fn format_result_line(
 }
 
 fn normalize_paths_output(result: &mut SearchResponse) {
+    // One entry per file of each project: two projects can hold a file of
+    // the same name. Whose project a path is from and whether the server
+    // checked it are captured here, before the rows become paths.
     let mut seen = HashSet::new();
-    let mut normalized_paths = Vec::new();
+    let mut entries: Vec<(String, Option<String>, bool)> = Vec::new();
 
     for item in &result.results {
         if let Some(path) = item.file_path.as_deref() {
@@ -7872,9 +7961,27 @@ fn normalize_paths_output(result: &mut SearchResponse) {
             if trimmed.is_empty() {
                 continue;
             }
-            let key = normalize_paths_output_key(trimmed);
-            if seen.insert(key) {
-                normalized_paths.push(trimmed.to_string());
+            let project = result_row_project_id(item).map(str::to_string);
+            let key = (
+                project.clone().unwrap_or_default().to_ascii_lowercase(),
+                normalize_paths_output_key(trimmed),
+            );
+            let unchecked = row_is_regex_unchecked(item);
+            if seen.insert(key.clone()) {
+                entries.push((trimmed.to_string(), project, unchecked));
+            } else if unchecked {
+                // A file is unchecked when one of its rows is.
+                if let Some(entry) = entries.iter_mut().find(|(path, entry_project, _)| {
+                    (
+                        entry_project
+                            .clone()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase(),
+                        normalize_paths_output_key(path),
+                    ) == key
+                }) {
+                    entry.2 = true;
+                }
             }
         }
     }
@@ -7884,28 +7991,66 @@ fn normalize_paths_output(result: &mut SearchResponse) {
         if trimmed.is_empty() {
             continue;
         }
-        let key = normalize_paths_output_key(trimmed);
-        if seen.insert(key) {
-            normalized_paths.push(trimmed.to_string());
+        let key = (String::new(), normalize_paths_output_key(trimmed));
+        let known = entries
+            .iter()
+            .any(|(entry, _, _)| normalize_paths_output_key(entry) == key.1);
+        if !known && seen.insert(key) {
+            entries.push((trimmed.to_string(), None, false));
         }
     }
 
-    if normalized_paths.is_empty() {
+    if entries.is_empty() {
         return;
     }
 
-    result.paths = normalized_paths.clone();
-    result.results = normalized_paths
+    result.paths = entries.iter().map(|(path, _, _)| path.clone()).collect();
+    result.results = entries
         .into_iter()
-        .map(|path| SearchResult {
+        .map(|(path, project_id, unchecked)| SearchResult {
             id: path.clone(),
             file_path: Some(path.clone()),
             location: Some(path),
+            project_id,
+            metadata: unchecked.then(|| serde_json::json!({"literal_verified": false})),
             ..SearchResult::default()
         })
         .collect();
     result.total = Some(result.paths.len() as i64);
     result.count = Some(result.paths.len() as i64);
+}
+
+/// What a path of a `paths` answer carries beyond its name: the project it
+/// is from when that is not the searched one, and that the server did not
+/// check it. `rows` are the answer's rows, one per path in order.
+fn strict_path_notes(rows: &[Value], searched_project: Option<&str>) -> Vec<Value> {
+    rows.iter()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            let path = row.get("file_path").and_then(Value::as_str)?;
+            let project = row
+                .get("project_id")
+                .and_then(Value::as_str)
+                .filter(|project| searched_project != Some(*project));
+            let unverified = row
+                .pointer("/metadata/literal_verified")
+                .and_then(Value::as_bool)
+                == Some(false);
+            if project.is_none() && !unverified {
+                return None;
+            }
+            let mut note = serde_json::Map::new();
+            note.insert("path".to_string(), Value::from(path));
+            note.insert("index".to_string(), Value::from(index as u64));
+            if let Some(project) = project {
+                note.insert("project_id".to_string(), Value::from(project));
+            }
+            if unverified {
+                note.insert("unverified".to_string(), Value::Bool(true));
+            }
+            Some(Value::Object(note))
+        })
+        .collect()
 }
 
 fn is_memory_result(item: &mcp_types::api::SearchResult) -> bool {
@@ -9857,14 +10002,28 @@ fn strict_literal_match(literal: &Value, mode: SearchMode) -> Option<Value> {
             compact.insert("text".to_string(), text.clone());
         }
     }
+    // One long caveat does not push the others out: it is cut, with a mark.
     if let Some(reason) = reason.filter(|_| !complete) {
-        compact.insert("incomplete_reason".to_string(), Value::from(reason));
+        compact.insert(
+            "incomplete_reason".to_string(),
+            Value::from(truncate_json_string(reason, STRICT_CAVEAT_MAX_CHARS - 1)),
+        );
     }
     if !statement.is_empty() {
-        compact.insert("statement".to_string(), Value::String(statement));
+        compact.insert(
+            "statement".to_string(),
+            Value::String(truncate_json_string(
+                &statement,
+                STRICT_CAVEAT_MAX_CHARS - 1,
+            )),
+        );
     }
     Some(Value::Object(compact))
 }
+
+/// The most characters of one caveat in a compact answer. A longer one is
+/// cut and ends in an ellipsis.
+const STRICT_CAVEAT_MAX_CHARS: usize = 700;
 
 /// Decides whether a row from a linked workspace or a related project is a
 /// match of the query, from the row's own text. Those rows are ranked inside
@@ -10370,7 +10529,14 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
         .and_then(Value::as_array)
         .is_some_and(|rows| !rows.is_empty());
     if paths_answer {
-        object.remove("results");
+        let rows = match object.remove("results") {
+            Some(Value::Array(rows)) => rows,
+            _ => Vec::new(),
+        };
+        let notes = strict_path_notes(&rows, answer.project_id.as_deref());
+        if !notes.is_empty() {
+            object.insert("path_notes".to_string(), Value::Array(notes));
+        }
         if !object.contains_key("paths") {
             object.insert("paths".to_string(), Value::Array(Vec::new()));
         }
@@ -10441,6 +10607,21 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
     }
     if let Some(note) = answer.checkout_note {
         object.insert("checkout_note".to_string(), Value::from(note));
+    }
+    // One long caveat does not push the others out: it is cut, with a mark.
+    for key in [
+        "searched_also",
+        "checkout_note",
+        "mode_note",
+        "fallback_reason",
+        "scope_reason",
+        "scope_widened",
+    ] {
+        if let Some(Value::String(text)) = object.get_mut(key) {
+            if text.chars().count() > STRICT_CAVEAT_MAX_CHARS {
+                *text = truncate_json_string(text, STRICT_CAVEAT_MAX_CHARS - 1);
+            }
+        }
     }
     complete
 }
@@ -15469,7 +15650,14 @@ impl SearchTool {
                 .map(|ms| format!(" in {}ms", ms))
                 .unwrap_or_default();
             let unchecked = regex_unchecked_rows(&result.results);
-            if unchecked > 0 {
+            // A row the server did not check is marked in every mode; that
+            // the server cannot run a regex is said of a pattern only.
+            let unchecked_label = if executed_mode == SearchMode::Pattern {
+                REGEX_UNCHECKED_ROW_LABEL
+            } else {
+                UNCHECKED_ROW_LABEL
+            };
+            if unchecked > 0 && executed_mode == SearchMode::Pattern {
                 text.push_str(&regex_unchecked_header(
                     result.results.len() - unchecked,
                     unchecked,
@@ -15493,6 +15681,12 @@ impl SearchTool {
                     input.query,
                     executed_mode.as_str(),
                     timing
+                ));
+            }
+            if unchecked > 0 && executed_mode != SearchMode::Pattern {
+                text.push_str(&format!(
+                    "{unchecked} of the rows below {} not checked against the query by the server (marked).\n",
+                    if unchecked == 1 { "was" } else { "were" }
                 ));
             }
 
@@ -15527,7 +15721,31 @@ impl SearchTool {
             let past_end_note = search_page_past_end_note(page_offset, total, resolved_limit);
             if requested_paths_output {
                 for (idx, path) in result.paths.iter().enumerate() {
-                    text.push_str(&format!("{}. {}\n", idx + 1, path));
+                    // The row a path was made from says whose project it
+                    // is from and whether the server checked it.
+                    let row = result
+                        .results
+                        .get(idx)
+                        .filter(|row| row.file_path.as_deref() == Some(path.as_str()));
+                    let mut line = format!("{}. {}", idx + 1, path);
+                    if let Some(row) = row {
+                        if let (Some(row_project), Some(searched)) =
+                            (result_row_project_id(row), resolved_project_id)
+                        {
+                            if !row_project.eq_ignore_ascii_case(&searched.to_string()) {
+                                line.push_str(&format!(
+                                    " [project {}]",
+                                    truncate_json_string(row_project, 64)
+                                ));
+                            }
+                        }
+                        if row_is_regex_unchecked(row) {
+                            line.push(' ');
+                            line.push_str(unchecked_label);
+                        }
+                    }
+                    line.push('\n');
+                    text.push_str(&line);
                 }
                 if result.paths.is_empty() {
                     if let Some(note) = &past_end_note {
@@ -15603,10 +15821,19 @@ impl SearchTool {
                         unscored.score = None;
                         format_result_line(position, &unscored, show_content)
                     };
-                    let line = label_widened_scope_row(line, widened_row_label(item).as_deref());
+                    // Whose project the row is from, when it is not the
+                    // searched one: the text says it as the structured
+                    // answer does.
+                    let project_label = widened_row_label(item).or_else(|| {
+                        let row_project = result_row_project_id(item)?;
+                        let searched = resolved_project_id?.to_string();
+                        (strict_answer && !row_project.eq_ignore_ascii_case(&searched))
+                            .then(|| format!("[project {}]", truncate_json_string(row_project, 64)))
+                    });
+                    let line = label_widened_scope_row(line, project_label.as_deref());
                     text.push_str(&label_widened_scope_row(
                         line,
-                        row_is_regex_unchecked(item).then_some(REGEX_UNCHECKED_ROW_LABEL),
+                        row_is_regex_unchecked(item).then_some(unchecked_label),
                     ));
                 }
                 if omitted_rows > 0 {
@@ -16324,11 +16551,11 @@ impl SearchTool {
             late_notices.extend(strict_trust_notices(&structured));
             let mut block = String::new();
             for notice in &late_notices {
-                let notice = notice.trim();
-                if notice.is_empty() || text.contains(notice) || block.contains(notice) {
+                let notice = truncate_json_string(notice.trim(), STRICT_CAVEAT_MAX_CHARS - 1);
+                if notice.is_empty() || text.contains(&notice) || block.contains(&notice) {
                     continue;
                 }
-                block.push_str(notice);
+                block.push_str(&notice);
                 block.push('\n');
             }
             text.insert_str(strict_notice_at, &block);

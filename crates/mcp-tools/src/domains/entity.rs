@@ -1300,6 +1300,106 @@ fn add_list_page_params(
     }
 }
 
+/// What a ticket list `query` key takes, where the API's answer to a wrong
+/// value does not say which key it was.
+#[derive(Clone, Copy)]
+enum FilterValue {
+    Uuid,
+    Boolean,
+    Time,
+    Count,
+}
+
+/// The ticket list's typed `query` keys, as the API reads them (its
+/// `ListTicketsQuery`). A value of the wrong type is answered with a bare 400
+/// ("Failed to deserialize query string: UUID parsing failed …") that names no
+/// key, so these are checked before the list is asked for.
+const TICKET_TYPED_FILTERS: &[(&str, FilterValue)] = &[
+    ("assignee_id", FilterValue::Uuid),
+    ("reporter_id", FilterValue::Uuid),
+    ("parent_ticket_id", FilterValue::Uuid),
+    ("sprint_id", FilterValue::Uuid),
+    ("include_closed", FilterValue::Boolean),
+    ("include_loop", FilterValue::Boolean),
+    ("created_after", FilterValue::Time),
+    ("created_before", FilterValue::Time),
+    ("updated_after", FilterValue::Time),
+    ("updated_before", FilterValue::Time),
+    ("due_after", FilterValue::Time),
+    ("due_before", FilterValue::Time),
+    ("page", FilterValue::Count),
+    ("per_page", FilterValue::Count),
+    ("page_size", FilterValue::Count),
+];
+
+/// Every `query` key the ticket list reads; others are not filters.
+const TICKET_FILTERS_TEXT: &str = "The ticket list takes these `query` keys: kind, status, priority, sort (updated or priority), label, external_ref, query (text in the title or description), assignee_id, reporter_id, parent_ticket_id, sprint_id (whole UUIDs), include_closed, include_loop (true or false), created_after, created_before, updated_after, updated_before, due_after, due_before (RFC 3339 times such as 2026-01-31T00:00:00Z), page, per_page (whole numbers from 1).";
+
+/// A ticket list `query` value the API would refuse without naming its key.
+fn ticket_filter_refusal(query: &Option<Value>) -> Option<Error> {
+    let filters = query.as_ref()?.as_object()?;
+    for (key, value) in filters {
+        let Some(&(_, expected)) = TICKET_TYPED_FILTERS.iter().find(|(name, _)| name == key) else {
+            continue;
+        };
+        let text = match value {
+            Value::String(text) => text.trim().to_string(),
+            Value::Number(number) => number.to_string(),
+            Value::Bool(flag) => flag.to_string(),
+            // Not sent (see `build_list_params`).
+            _ => continue,
+        };
+        let (fits, wanted) = match expected {
+            FilterValue::Uuid => (Uuid::parse_str(&text).is_ok(), "a whole UUID"),
+            FilterValue::Boolean => (matches!(text.as_str(), "true" | "false"), "true or false"),
+            FilterValue::Time => (
+                text.parse::<chrono::DateTime<chrono::Utc>>().is_ok(),
+                "an RFC 3339 time such as 2026-01-31T00:00:00Z",
+            ),
+            FilterValue::Count => (
+                text.parse::<i32>().is_ok_and(|count| count >= 1),
+                "a whole number from 1",
+            ),
+        };
+        if !fits {
+            return Some(Error::refused(
+                ValidationReason::InvalidValue,
+                format!(
+                    "`query` key `{key}` takes {wanted} (got \"{text}\"); nothing was listed. {TICKET_FILTERS_TEXT}"
+                ),
+            ));
+        }
+    }
+    None
+}
+
+/// The API's 400 to a list, as the refusal of the `query` that caused it: the
+/// API's reason (for a kind, status, priority or sort it names the values it
+/// takes) and, for tickets, the keys the list reads. It read as a bare
+/// `http:400` that named neither.
+fn list_refusal(kind: &str, error: Error) -> Error {
+    let reason = match error {
+        Error::Http {
+            status: 400,
+            ref message,
+            ..
+        } => message.trim().trim_end_matches('.').to_string(),
+        other => return other,
+    };
+    let keys = if kind == "ticket" {
+        format!(" {TICKET_FILTERS_TEXT}")
+    } else {
+        String::new()
+    };
+    Error::refused(
+        ValidationReason::InvalidValue,
+        format!(
+            "The API refused this {} list's `query`: {reason}. Nothing was listed.{keys}",
+            kind.replace('_', " ")
+        ),
+    )
+}
+
 /// Where a page of entities sits, from the response's total/page/per_page
 /// (#459): None when the response does not say.
 fn entity_page_position(result: &Value, shown: usize) -> Option<(usize, usize, usize)> {
@@ -1675,9 +1775,14 @@ impl ToolHandler for EntityTool {
                 let (ws, proj) = self
                     .read_scope(&input.workspace_id, &project_id, &default_project_note)
                     .await;
+                if kind == "ticket" {
+                    if let Some(refusal) = ticket_filter_refusal(&input.query) {
+                        return Err(refusal);
+                    }
+                }
                 let mut params = Self::build_list_params(&input.query, &ws, &proj);
                 add_list_page_params(&mut params, list_limit, list_offset);
-                let result = if let (Some(cache_kind), Some(ws_id)) = (
+                let listed = if let (Some(cache_kind), Some(ws_id)) = (
                     Self::warm_cache_kind(&kind),
                     ws.as_ref().and_then(|s| uuid::Uuid::parse_str(s).ok()),
                 ) {
@@ -1703,10 +1808,11 @@ impl ToolHandler for EntityTool {
                         150,
                         || async move { client.entity_list(&kind_owned, params).await },
                     )
-                    .await?
+                    .await
                 } else {
-                    self.client.entity_list(&kind, params).await?
+                    self.client.entity_list(&kind, params).await
                 };
+                let result = listed.map_err(|error| list_refusal(&kind, error))?;
                 let text = format_entity_list(&kind, &result);
                 let output = ToolResult::with_structured(text, result);
                 Ok(match scope_note.or_else(|| default_project_note.clone()) {
@@ -4245,6 +4351,78 @@ mod tests {
             "{}",
             requests[0]
         );
+    }
+
+    /// A ticket list the API refuses read as a bare `http:400`: the caller
+    /// was not told which `query` key or value was wrong, nor which it takes.
+    #[tokio::test]
+    async fn a_refused_list_filter_names_the_key_and_the_keys_the_list_takes() {
+        let (tool, server) = entity_tool_with_http_sequence(vec![(
+            "400 Bad Request",
+            serde_json::json!({"success": false, "error": {"code": "BAD_REQUEST", "message": "Invalid status 'active'. Use one of: open, in_progress, blocked, in_review, resolved, closed, cancelled."}}),
+        )])
+        .await;
+        let schema = tool.input_schema();
+
+        // A typed value the API would refuse without naming its key is
+        // refused here, before anything is sent.
+        for (key, value) in [
+            ("assignee_id", serde_json::json!("me")),
+            ("updated_after", serde_json::json!("yesterday")),
+            ("include_closed", serde_json::json!("yes")),
+            ("per_page", serde_json::json!(0)),
+        ] {
+            let mut query = serde_json::Map::new();
+            query.insert(key.to_string(), value);
+            let error = tool
+                .execute(serde_json::json!({"kind": "ticket", "action": "list", "workspace_id": WORKSPACE_ID, "query": query}))
+                .await
+                .expect_err("a value of the wrong type is refused");
+            assert_eq!(
+                error.validation_reason(),
+                Some(ValidationReason::InvalidValue),
+                "{error}"
+            );
+            let text = error.to_string();
+            assert!(
+                text.contains(&format!("`query` key `{key}` takes")),
+                "{text}"
+            );
+            assert!(
+                text.contains("The ticket list takes these `query` keys"),
+                "{text}"
+            );
+            assert_eq!(
+                crate::registry::refused_argument(&schema, &text).as_deref(),
+                Some("query"),
+                "{text}"
+            );
+        }
+
+        // The API's own refusal is passed on as a validation error that names
+        // `query` and keeps the values the API says it takes.
+        let error = tool
+            .execute(serde_json::json!({"kind": "ticket", "action": "list", "workspace_id": WORKSPACE_ID, "query": {"status": "active", "assignee_id": WORKSPACE_ID}}))
+            .await
+            .expect_err("the API refused the status");
+        assert_eq!(
+            error.validation_reason(),
+            Some(ValidationReason::InvalidValue),
+            "{error}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains("The API refused this ticket list's `query`: Invalid status 'active'. Use one of: open, in_progress"),
+            "{text}"
+        );
+        assert!(text.contains("Nothing was listed."), "{text}");
+        assert_eq!(
+            crate::registry::refused_argument(&schema, &text).as_deref(),
+            Some("query"),
+            "{text}"
+        );
+        let requests = server.await.expect("entity request server");
+        assert_eq!(requests.len(), 1, "only the valid filter was sent");
     }
 }
 

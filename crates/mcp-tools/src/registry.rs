@@ -126,23 +126,60 @@ fn note_undeclared_arguments(
 }
 
 /// A handler's argument-parsing error, made actionable: the tool, the fields
-/// whose type still differs from the schema, and what to send instead.
+/// whose type still differs from the schema, what each takes (its type and
+/// description), and what to send instead. A missing required argument is
+/// refused as missing, naming what it takes.
 fn explain_input_error(
     tool: &str,
+    schema: &Value,
     mismatches: &[String],
+    absent: &[String],
     outcome: Result<ToolResult>,
 ) -> Result<ToolResult> {
     match outcome {
+        Err(Error::Validation(message)) if message.starts_with("missing field") => {
+            // serde: "missing field `title`". It names no path, so it is taken
+            // to be about an argument only when the call left that one out.
+            let field = message.split('`').nth(1).unwrap_or_default();
+            let shape = absent
+                .iter()
+                .any(|name| name == field)
+                .then(|| crate::input_shape::property_shape(schema, field))
+                .flatten();
+            match shape {
+                Some(shape) => Err(Error::refused(
+                    mcp_types::ValidationReason::MissingArgument,
+                    format!("{tool}: `{field}` is required: {shape}. Nothing was run."),
+                )),
+                None => Err(Error::Validation(format!(
+                    "{tool}: the arguments do not match the tool's input schema ({message}). Send each argument with the type tools/list advertises for {tool}."
+                ))),
+            }
+        }
         Err(Error::Validation(message))
             if message.starts_with("invalid type")
                 || message.starts_with("invalid value")
-                || message.starts_with("missing field")
                 || message.starts_with("unknown variant") =>
         {
-            let detail = if mismatches.is_empty() {
+            // Each mismatch with what the argument takes: "must be a string"
+            // said the type, not what the string holds.
+            let explained: Vec<String> = mismatches
+                .iter()
+                .map(|mismatch| {
+                    let shape = mismatch
+                        .split('`')
+                        .nth(1)
+                        .and_then(|field| crate::input_shape::property_shape(schema, field));
+                    match shape {
+                        Some(shape) => format!("{mismatch}; it takes {shape}"),
+                        None => mismatch.clone(),
+                    }
+                })
+                .collect();
+            let detail = if explained.is_empty() {
                 String::new()
             } else {
-                format!(" {}.", mismatches.join("; "))
+                format!(" {}.", explained.join(". "))
             };
             Err(Error::Validation(format!(
                 "{tool}: the arguments do not match the tool's input schema ({message}).{detail} Send each argument with the type tools/list advertises for {tool}."
@@ -1221,6 +1258,7 @@ impl ToolRegistry {
             }
         }
         let mismatches = normalize_input_shape(name, &tool.input_schema, &mut input);
+        let absent = crate::input_shape::absent_required(&tool.input_schema, &input);
         refuse_negative_counts(name, &input)?;
         refuse_mistyped_arguments(name, &tool.input_schema, &input)?;
         ignore_placeholder_scope_ids(name, &mut input);
@@ -1261,7 +1299,7 @@ impl ToolRegistry {
             Some(listed) => LISTED_TOOLS.scope(listed, call).await,
             None => call.await,
         };
-        let outcome = explain_input_error(name, &mismatches, outcome);
+        let outcome = explain_input_error(name, &tool.input_schema, &mismatches, &absent, outcome);
         let outcome = note_undeclared_arguments(name, &undeclared, outcome);
 
         if let Some((request, started)) = observation {
@@ -1633,6 +1671,7 @@ impl ToolRegistry {
             return Ok(result);
         }
         let mismatches = normalize_input_shape(name, &operation.input_schema, &mut input);
+        let absent = crate::input_shape::absent_required(&operation.input_schema, &input);
         refuse_negative_counts(name, &input)?;
         refuse_mistyped_arguments(name, &operation.input_schema, &input)?;
         ignore_placeholder_scope_ids(name, &mut input);
@@ -1642,7 +1681,8 @@ impl ToolRegistry {
             acceleration_observation_request(name, &input).map(|request| (request, Instant::now()));
         let write_timing = write_timing_start(name, &input, observation.is_some());
         let outcome = operation.handler.execute(input).await;
-        let outcome = explain_input_error(name, &mismatches, outcome);
+        let outcome =
+            explain_input_error(name, &operation.input_schema, &mismatches, &absent, outcome);
         let outcome = note_undeclared_arguments(name, &undeclared, outcome);
         if let Some((request, started)) = observation {
             self.report_acceleration_observation(request, started.elapsed(), outcome.as_ref());

@@ -209,10 +209,8 @@ async fn a_short_text_is_shown_even_when_the_page_is_full() {
             )
         })
         .collect();
-    rows.push(with(
-        decision_row(&"y".repeat(201)),
-        json!({"id": "00000000-0000-4000-8000-000000000015"}),
-    ));
+    let sixteenth = format!("00000000-0000-4000-8000-{:012}", 15);
+    rows.push(with(decision_row(&"y".repeat(201)), json!({"id": &sixteenth})));
     rows.push(with(
         decision_row("Rollback now"),
         json!({"structured": {"rationale": "The migration lost rows."}}),
@@ -227,7 +225,7 @@ async fn a_short_text_is_shown_even_when_the_page_is_full() {
         marker_lines(&text),
         [format!(
             "[none of the 201 characters in this row are shown: this answer shows at most 18,000 characters of longer texts; read the record with {}]",
-            node_call("00000000-0000-4000-8000-000000000015")
+            node_call(&sixteenth)
         )]
     );
 }

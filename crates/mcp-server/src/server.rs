@@ -4010,11 +4010,12 @@ mod tests {
         (
             // New row for saved questions: the `questions` tool; `action` is
             // required. Advanced for `export`, write-back's `attribute`,
-            // `templates`, a trial's `model`, a run's `document` and the
-            // nightly watch (`watch`, `checks`, `take_check` with `check_id`);
-            // additive only (later_inputs_only_add_to_the_questions_schema).
+            // `templates`, a trial's `model`, a run's `document`, the
+            // nightly watch (`watch`, `checks`, `take_check` with `check_id`)
+            // and the decision tables (`tables`); additive only
+            // (later_inputs_only_add_to_the_questions_schema).
             "questions",
-            "add77908c899136a94180de8bccbfc7f5261bb48caf0fb0f392dbb3455742069",
+            "eeccc2818061d1d8d4673959446b61a9cd3feee8e249051ca13391e71e43d059",
         ),
         (
             "reminder",
@@ -4725,17 +4726,24 @@ mod tests {
     fn later_inputs_only_add_to_the_questions_schema() {
         // A run as a CSV (`export`), the contact property an audience's
         // answers go under (`attribute`), the starter templates (`templates`),
-        // who answers a trial (`model`), a requirement check's `document` and
+        // who answers a trial (`model`), a requirement check's `document`,
         // the nightly watch (`watch`, `checks`, `take_check` and its
-        // `check_id`) came after the tool's first contract. Without them the
-        // schema is exactly that contract, so every other action and
-        // parameter is unchanged.
+        // `check_id`) and the decision tables (`tables`) came after the tool's
+        // first contract. Without them the schema is exactly that contract, so
+        // every other action and parameter is unchanged.
         let tools = tools_with_questions(&test_registry(Config::default()));
         assert_eq!(
             schema_contract_without(
                 &tools,
                 "questions",
-                &["export", "templates", "watch", "checks", "take_check"],
+                &[
+                    "export",
+                    "templates",
+                    "tables",
+                    "watch",
+                    "checks",
+                    "take_check"
+                ],
                 &["attribute", "model", "document", "check_id"]
             ),
             "ce91789331c82c91d5f63f43295062ed24121d308c7b19a68f3f1ad72feaa2b5"
@@ -4764,6 +4772,7 @@ mod tests {
             serde_json::json!([
                 "list",
                 "templates",
+                "tables",
                 "get",
                 "create",
                 "version",

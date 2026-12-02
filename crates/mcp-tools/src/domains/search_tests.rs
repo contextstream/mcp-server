@@ -13467,16 +13467,24 @@ mod strict_answer_tests {
     #[test]
     fn the_first_and_last_lines_of_a_compact_answer() {
         assert_eq!(
-            strict_results_header(32, 5, false, "handle_upload", "keyword", Some(199)),
+            strict_results_header(32, 5, false, false, "handle_upload", "keyword", Some(199)),
             "5 of 32 results for \"handle_upload\" (keyword, 199 ms)\n"
         );
         assert_eq!(
-            strict_results_header(3, 3, false, "x", "hybrid", None),
+            strict_results_header(3, 3, false, false, "x", "hybrid", None),
             "3 results for \"x\" (hybrid)\n"
         );
         assert_eq!(
-            strict_results_header(15, 0, true, "x", "exhaustive", Some(40)),
+            strict_results_header(15, 0, true, false, "x", "exhaustive", Some(40)),
             "15 matches for \"x\" (exhaustive, 40 ms)\n"
+        );
+        assert_eq!(
+            strict_results_header(1, 0, true, false, "x", "keyword", None),
+            "1 match for \"x\" (keyword)\n"
+        );
+        assert_eq!(
+            strict_results_header(5, 0, true, true, "x", "refactor", None),
+            "At least 5 matches for \"x\" (refactor)\n"
         );
         assert_eq!(
             strict_no_results_text("x", SearchMode::Exhaustive, Some(40)),

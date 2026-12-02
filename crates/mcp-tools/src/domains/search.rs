@@ -453,7 +453,7 @@ fn search_cache_key_at(
     }
 
     let mut canonical = Vec::new();
-    append_cache_text(&mut canonical, "version", Some("search-cache-v5"));
+    append_cache_text(&mut canonical, "version", Some("search-cache-v6"));
     // What linked workspaces add to an answer follows the links: a change of a link
     // changes the key (#487).
     append_cache_text(
@@ -505,6 +505,27 @@ fn search_cache_key_at(
         &mut canonical,
         "output_format",
         shapers.output_format.as_deref(),
+    );
+    // The format the answer is presented in, which can differ from the one
+    // the API was asked for (`minimal` with content asks the API for `full`).
+    let presentation_format = input
+        .output_format
+        .as_deref()
+        .map(|format| format.trim().to_ascii_lowercase());
+    append_cache_text(
+        &mut canonical,
+        "presentation_format",
+        presentation_format.as_deref(),
+    );
+    // Only an answer whose mode the tool chose says which mode it chose.
+    let mode_left_to_tool = match input.mode.as_deref().map(str::trim) {
+        Some(mode) => mode.is_empty() || mode.eq_ignore_ascii_case("auto"),
+        None => true,
+    };
+    append_cache_text(
+        &mut canonical,
+        "mode_selection",
+        Some(if mode_left_to_tool { "tool" } else { "caller" }),
     );
     // The compact and the complete answer of one search are two answers.
     append_cache_text(
@@ -9846,11 +9867,36 @@ fn search_answer_is_strict(input: &SearchInput) -> bool {
         && !is_debug_enabled()
 }
 
+/// The number a count answer is: the API's count, else its total, else the
+/// number of rows it sent. Never negative.
+fn strict_count_answer(count: Option<&Value>, total: Option<&Value>, rows: usize) -> i64 {
+    count
+        .and_then(Value::as_i64)
+        .or_else(|| total.and_then(Value::as_i64))
+        .unwrap_or(rows as i64)
+        .max(0)
+}
+
+/// A compact count answer is its count: one number, in `count` and in
+/// `total` (so every reader of the total agrees), and no rows or paths.
+fn strict_count_response(result: &mut SearchResponse) {
+    let count = result
+        .count
+        .or(result.total)
+        .unwrap_or(result.results.len().max(result.paths.len()) as i64)
+        .max(0);
+    result.count = Some(count);
+    result.total = Some(count);
+    result.results.clear();
+    result.paths.clear();
+}
+
 /// The first line of a compact answer that has rows.
 fn strict_results_header(
     total: i64,
     shown: usize,
     count_only: bool,
+    lower_bound: bool,
     query: &str,
     mode: &str,
     query_time_ms: Option<i64>,
@@ -9859,7 +9905,9 @@ fn strict_results_header(
         .map(|ms| format!(", {ms} ms"))
         .unwrap_or_default();
     let counted = if count_only {
-        format!("{total} matches")
+        let at_least = if lower_bound { "At least " } else { "" };
+        let noun = if total == 1 { "match" } else { "matches" };
+        format!("{at_least}{total} {noun}")
     } else if shown > 0 && (shown as i64) < total {
         format!("{shown} of {total} results")
     } else {
@@ -10540,19 +10588,17 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
         if !object.contains_key("paths") {
             object.insert("paths".to_string(), Value::Array(Vec::new()));
         }
-    } else if count_answer && !has_rows {
-        object.remove("results");
-        // The count is the answer: the API's count, or its total when it
-        // sent no count. `total` then repeats it, and there is no next page
-        // of a count.
-        if !object.contains_key("count") {
-            if let Some(total) = object.get("total").cloned() {
-                object.insert("count".to_string(), total);
-            }
-        }
-        if object.get("total") == object.get("count") {
-            object.remove("total");
-        }
+    } else if count_answer {
+        // The count is the answer, whatever else the API sent with it: the
+        // API's count, else its total, else the rows it sent. A row is not
+        // a count, and a second number beside the count is not said.
+        let rows = match object.remove("results") {
+            Some(Value::Array(rows)) => rows.len(),
+            _ => 0,
+        };
+        let count = strict_count_answer(object.get("count"), object.get("total"), rows);
+        object.insert("count".to_string(), Value::from(count));
+        object.remove("total");
         if !json_is(object.get("has_more"), true) {
             object.remove("next_offset");
         }
@@ -13254,7 +13300,7 @@ impl SearchTool {
 impl SearchTool {
     async fn execute_inner(
         &self,
-        input: SearchInput,
+        mut input: SearchInput,
         handler_started: tokio::time::Instant,
         guided_budget: Option<GuidedExecutionBudget>,
     ) -> Result<ToolResult> {
@@ -13648,9 +13694,19 @@ impl SearchTool {
         let config = self.client.config().await;
         let (resolved_output_format, resolved_include_content) =
             resolve_output_preferences(&input, requested_mode);
-        let count_only_output = resolved_output_format
+        // One format for the request, the text, the structured answer and the
+        // kept answer: the one the caller named, else the compact one the
+        // search resolved to. Every later reader takes it from `input`.
+        if input.output_format.is_none() && requested_mode != SearchMode::Guided {
+            input.output_format = resolved_output_format
+                .clone()
+                .filter(|format| !format.eq_ignore_ascii_case("full"));
+        }
+        let count_only_output = input
+            .output_format
             .as_deref()
-            .is_some_and(|format| format.eq_ignore_ascii_case("count"));
+            .or(resolved_output_format.as_deref())
+            .is_some_and(|format| format.trim().eq_ignore_ascii_case("count"));
         let resolved_limit = if requested_mode == SearchMode::Guided {
             Some(guided_search_limit(&input) as i64)
         } else {
@@ -14747,6 +14803,9 @@ impl SearchTool {
         }
 
         drop_zero_score_rows(&mut result, executed_mode);
+        if count_only_output && search_answer_is_strict(&input) {
+            strict_count_response(&mut result);
+        }
         let no_hits = result.total.unwrap_or(result.results.len() as i64) == 0;
         let stale_reingest_note = if !no_hits {
             if let Some(ref health) = index_health {
@@ -15670,6 +15729,7 @@ impl SearchTool {
                     total,
                     result.results.len().max(result.paths.len()),
                     count_only_output,
+                    count_only_output && result.count_is_lower_bound == Some(true),
                     &input.query,
                     executed_mode.as_str(),
                     result.query_time_ms,

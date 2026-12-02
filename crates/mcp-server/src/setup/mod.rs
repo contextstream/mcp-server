@@ -2280,6 +2280,13 @@ pub async fn update_rules(
     update_rules_scoped(scope, workspace_id, workspace_name, None, false).await
 }
 
+/// Whether the global rules file Claude Code reads holds the ContextStream
+/// block: its sessions then carry the workflow already, and the hooks do not
+/// say it again.
+pub(crate) fn claude_code_rules_are_loaded() -> bool {
+    !rules::project_header_lacks_global_rules(&editors::Editor::ClaudeCode)
+}
+
 /// Non-interactive rules update, scoped to the editors the user chose.
 ///
 /// Rules files (`CLAUDE.md`, `.cursorrules`, ...) are injected into every

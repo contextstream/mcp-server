@@ -931,6 +931,17 @@ fn parse_project_binding_from_config(
     Some((project_id, workspace_id))
 }
 
+/// Whether an `init` call carried the person's message (`context_hint`): it
+/// then returned the lessons, decisions and context for that message, and the
+/// first message of a session needs no `context` call after it.
+fn init_grounded_the_message(normalized_tool_name: &str, tool_input: &Value) -> bool {
+    normalized_tool_name == "init"
+        && tool_input
+            .get("context_hint")
+            .and_then(Value::as_str)
+            .is_some_and(|hint| !hint.trim().is_empty())
+}
+
 /// What a finished tool call means for this session's live runs (no
 /// network): who the server says the session is, a run the model reported, a
 /// ticket taken up, or only that the call is over. This is all the
@@ -1037,7 +1048,8 @@ pub async fn handle() -> Result<()> {
         if tool_call_succeeded(&tool_response)
             && (normalized_tool_name == "context"
                 || (normalized_tool_name == "session"
-                    && contextstream_action(&tool_input) == "ground"))
+                    && contextstream_action(&tool_input) == "ground")
+                || init_grounded_the_message(&normalized_tool_name, &tool_input))
         {
             super::prompt_state::clear_context_required(&cwd);
         }
@@ -1537,6 +1549,16 @@ pub(crate) fn spawn_session_start_drain(cwd: &str) -> bool {
 /// The job that asks the detached process for a session start's drain.
 const SESSION_START_DRAIN: &str = "session-start";
 
+/// Start the detached process that sends what is queued for the checkouts
+/// under `root`: what a shell command changed, or what a turn left. False
+/// when it could not be started.
+pub(crate) fn spawn_queued_flush(root: &str) -> bool {
+    spawn_live_index_push(&serde_json::json!({"cwd": root, "drain": QUEUED_FLUSH}))
+}
+
+/// The job that asks the detached process to send what is queued.
+const QUEUED_FLUSH: &str = "queued";
+
 /// The edits a job names: each path with the version the hook recorded.
 fn live_index_push_edits(job: &Value) -> Vec<(String, String)> {
     job.get("edits")
@@ -1566,9 +1588,16 @@ pub(crate) async fn run_live_index_push() -> Result<()> {
     else {
         return Ok(());
     };
-    if job.get("drain").and_then(Value::as_str) == Some(SESSION_START_DRAIN) {
-        super::dirty_drain::drain_at_session_start(std::time::Duration::from_secs(60)).await;
-        return Ok(());
+    match job.get("drain").and_then(Value::as_str) {
+        Some(SESSION_START_DRAIN) => {
+            super::dirty_drain::drain_at_session_start(std::time::Duration::from_secs(60)).await;
+            return Ok(());
+        }
+        Some(QUEUED_FLUSH) => {
+            super::dirty_drain::flush_after_uploads_in_flight(&cwd, LIVE_INDEX_PUSH_TAIL).await;
+            return Ok(());
+        }
+        _ => {}
     }
     let edits = live_index_push_edits(&job);
     if edits.is_empty() {
@@ -2172,6 +2201,22 @@ mod tests {
             matches!(api.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
             "an edit with nothing to send called the API"
         );
+    }
+
+    #[test]
+    fn an_init_that_carries_the_message_grounds_it() {
+        let with_hint = serde_json::json!({"folder_path": "/work/app", "context_hint": "Why is the build red?"});
+        assert!(init_grounded_the_message("init", &with_hint));
+        // No message, a blank one, or another tool: the turn is not grounded by it.
+        assert!(!init_grounded_the_message(
+            "init",
+            &serde_json::json!({"folder_path": "/work/app"})
+        ));
+        assert!(!init_grounded_the_message(
+            "init",
+            &serde_json::json!({"context_hint": "  "})
+        ));
+        assert!(!init_grounded_the_message("search", &with_hint));
     }
 
     #[test]

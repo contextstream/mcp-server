@@ -2019,7 +2019,7 @@ pub fn generate_rule_content(
 /// `help(action="reference", topic="...")` call away
 /// (`mcp_types::rules_reference`).
 const LEAN_WORKING_RULES: &str = r#"## Working Rules
-- **Ground each turn:** call `context(user_message="...")` first (`mode="fast"` for quick turns) and act on what it returns before searching: `[GROUNDING]` prior work, `[LESSONS_WARNING]` (apply now), `[MATCHED_SKILLS]` (run with `skill(action="run", name="...")`), `[PREFERENCE]`, `[DECISIONS]`. A turn that only lists or reads ContextStream items, with nothing changed since the last grounding, may skip it.
+- **Ground each turn:** on a session's first message, `init(...)` with `context_hint` set to the message is the grounding: do not also call `context` for it. On later messages call `context(user_message="...")` first (`mode="fast"` for quick turns). Act on what either returns before searching: `[GROUNDING]` prior work, `[LESSONS_WARNING]` (apply now), `[MATCHED_SKILLS]` (run with `skill(action="run", name="...")`), `[PREFERENCE]`, `[DECISIONS]`. A turn that only lists or reads ContextStream items, with nothing changed since the last grounding, may skip it.
 - **Scope:** pass the `workspace_id` (and `project_id` once known) that `init`/`context` returned on every memory, session, entity, plan and task call; never a placeholder id. Resolve `[PROJECT_ROUTING]` or `[SCOPE_MISMATCH]` before any project-scoped write.
 - **Search code with ContextStream first:** `search(mode="auto", query="...")` before Grep, Glob, find or Explore subagents; results are real paths, line numbers and code. `mode="exhaustive"` finds every line containing a literal, `"refactor"` every usage of a symbol, `"pattern"` a regex or file glob. Use local tools after a zero-result retry, or for files you just changed.
 - **Check what is already known** before guessing about prior work, a decision or a convention, or asking the user: `memory(action="decisions", query="...")`, `session(action="get_lessons", query="...")`, `memory(action="search", query="...")`, and `session(action="recall", query="...")` for past sessions. Treat what you find as current unless something newer contradicts it.
@@ -5934,6 +5934,12 @@ mod lean_rules_budget_tests {
         );
         assert!(
             block.contains("record a decision when you make it, in one call: a closing turn that restates finished work is not needed"),
+            "{block}"
+        );
+
+        // The first message costs one call: init carries the message.
+        assert!(
+            block.contains("`mcp__contextstream__init(...)` with `context_hint` set to the message is the grounding: do not also call `context` for it"),
             "{block}"
         );
 

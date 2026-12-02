@@ -282,7 +282,7 @@ fn linked_init_line(cwd: &str, config: &ApiConfig) -> Option<String> {
 const CURSOR_REMOTE_CHECKS_HINT: &str = "\n\n⚡ Remote checks (MachineStream) are enabled for this account: wrap supported test, lint, type-check, and build shell commands with `contextstream-mcp run -- <command>` (e.g. `contextstream-mcp run -- npm test`).";
 /// The rule for where a check runs (`mcp_client::check_routing`), in one sentence, and what it asks of the agent:
 /// nothing but to write commands as it would anyway.
-const CLAUDE_REMOTE_CHECKS_HINT: &str = "\n\n⚡ Remote checks (MachineStream) are on for this account: a build, type check, lint or test goes to the hosted runner only when this machine cannot run it, has shown it is slow here, or has no warm build cache for it; everything else runs here as typed. Write commands as you normally would (chains with `&&` or `;` and pipes are fine), and do not skip a check because its toolchain is not installed here. When a check ran there, the result's last line says `[ran remotely: N s]`: that result stands, so do not run it again to confirm. `CONTEXTSTREAM_HOSTED_TOOLS=off` before a command keeps it here; `=always` sends every supported check.";
+const CLAUDE_REMOTE_CHECKS_HINT: &str = "\n\n⚡ Remote checks (MachineStream) are on for this account: a build, type check, lint or test goes to the hosted runner only when this machine cannot run it, has shown it is slow here, or has no warm build cache for it; everything else runs here as typed. Write commands as you normally would (chains with `&&` or `;` and pipes are fine), and do not skip a check because its toolchain is not installed here. When a check ran there, the result's last line says `[ran remotely: N s]`: that result stands, so do not run it again to confirm. `CONTEXTSTREAM_HOSTED_TOOLS=off` before a command keeps it here.";
 
 const SESSION_HINTS_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
 
@@ -1202,10 +1202,8 @@ mod tests {
             claude_hint.contains("CONTEXTSTREAM_HOSTED_TOOLS=off"),
             "{claude_hint}"
         );
-        assert!(
-            claude_hint.contains("`=always` sends every supported check"),
-            "{claude_hint}"
-        );
+        // The switch that sends everything is the person's to set, not the agent's to type.
+        assert!(!claude_hint.contains("always"), "{claude_hint}");
         for gone in ["cargo build", "prefer", "one plain command", "no `;`"] {
             assert!(!claude_hint.contains(gone), "{gone:?} in: {claude_hint}");
         }

@@ -2996,7 +2996,13 @@ pub async fn observe_shell_changes(cwd: &str, budget: Duration, always_flush: bo
     // The end of a turn flushes every checkout under `cwd`, as it did before.
     let flush_root = if always_flush { cwd } else { root.as_str() };
     if observation.queued() > 0 || always_flush {
-        flush_best_effort(flush_root, budget.saturating_sub(started.elapsed())).await;
+        // What was queued is sent by a process of its own: the upload held
+        // the hook after a shell command that changed files for 1.7 to 3.5 s
+        // (13.9 s of one recorded session), and the end of a turn for 1.2 s.
+        // A search that follows waits for it (`drain_now_sync`).
+        if !super::post_tool_use::spawn_queued_flush(flush_root) {
+            flush_best_effort(flush_root, budget.saturating_sub(started.elapsed())).await;
+        }
     }
 }
 

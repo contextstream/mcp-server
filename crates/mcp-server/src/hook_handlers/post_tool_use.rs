@@ -1537,6 +1537,16 @@ pub(crate) fn spawn_session_start_drain(cwd: &str) -> bool {
 /// The job that asks the detached process for a session start's drain.
 const SESSION_START_DRAIN: &str = "session-start";
 
+/// Start the detached process that sends what is queued for the checkouts
+/// under `root`: what a shell command changed, or what a turn left. False
+/// when it could not be started.
+pub(crate) fn spawn_queued_flush(root: &str) -> bool {
+    spawn_live_index_push(&serde_json::json!({"cwd": root, "drain": QUEUED_FLUSH}))
+}
+
+/// The job that asks the detached process to send what is queued.
+const QUEUED_FLUSH: &str = "queued";
+
 /// The edits a job names: each path with the version the hook recorded.
 fn live_index_push_edits(job: &Value) -> Vec<(String, String)> {
     job.get("edits")
@@ -1566,9 +1576,16 @@ pub(crate) async fn run_live_index_push() -> Result<()> {
     else {
         return Ok(());
     };
-    if job.get("drain").and_then(Value::as_str) == Some(SESSION_START_DRAIN) {
-        super::dirty_drain::drain_at_session_start(std::time::Duration::from_secs(60)).await;
-        return Ok(());
+    match job.get("drain").and_then(Value::as_str) {
+        Some(SESSION_START_DRAIN) => {
+            super::dirty_drain::drain_at_session_start(std::time::Duration::from_secs(60)).await;
+            return Ok(());
+        }
+        Some(QUEUED_FLUSH) => {
+            super::dirty_drain::flush_after_uploads_in_flight(&cwd, LIVE_INDEX_PUSH_TAIL).await;
+            return Ok(());
+        }
+        _ => {}
     }
     let edits = live_index_push_edits(&job);
     if edits.is_empty() {

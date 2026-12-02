@@ -162,6 +162,11 @@ If the worker declines the check, `run` runs the command on your machine for fre
   start as usual. Remote checks can report up to 32 local tool versions.
   They use `go version` for Go and try `java --version` followed by
   `java -version` for Java.
+- **Only when it helps.** A check goes to the hosted runner only when your
+  machine cannot run it, has shown it is slow there, or has no warm build
+  cache for it; everything else runs locally as typed. Set
+  `CONTEXTSTREAM_HOSTED_TOOLS=always` to send every supported check, or
+  `CONTEXTSTREAM_HOSTED_TOOLS=off` to send none.
 - **Check saves in the background.** Speculative checks are off until you
   opt in. With remote checks enabled, set `CONTEXTSTREAM_SPECULATIVE_CHECKS=on`
   for the editor hooks, or set `speculative_checks` with `enabled` in

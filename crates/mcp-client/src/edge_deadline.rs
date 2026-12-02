@@ -123,8 +123,9 @@ pub fn verified_edge_deadline(
 
 tokio::task_local! {
     /// When the edge router gives up on the request being served, set by the
-    /// HTTP transport from the router's verified header. Not carried into
-    /// detached work: a task that outlives the request is not cut with it.
+    /// HTTP transport from the router's verified header. Carried into work
+    /// spawned with `spawn_with_task_context`, which may be cut with the
+    /// request; a bare `tokio::spawn` is outside it and states its own timeout.
     static TASK_CALLER_DEADLINE: SystemTime;
 }
 
@@ -137,7 +138,8 @@ where
     TASK_CALLER_DEADLINE.scope(deadline, f()).await
 }
 
-fn task_caller_deadline() -> Option<SystemTime> {
+/// The deadline the edge router gave the request this task serves, if any.
+pub fn task_caller_deadline() -> Option<SystemTime> {
     TASK_CALLER_DEADLINE.try_with(|deadline| *deadline).ok()
 }
 
@@ -345,7 +347,7 @@ mod tests {
             .expect("not later than the caller's");
         assert!(difference < Duration::from_millis(1));
 
-        // Detached work is outside the scope: its own timeout again.
+        // A bare spawn is outside the scope: its own timeout again.
         let detached = run_with_caller_deadline(caller, || async {
             tokio::spawn(async move { attempt_header(KEY, thirty, false, "POST", PATH).unwrap() })
                 .await

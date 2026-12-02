@@ -1533,6 +1533,12 @@ pub struct TaskContextSnapshot {
     model_id: Option<String>,
     installation_id: Option<Uuid>,
     tool_surface_profile: Option<ToolSurfaceProfile>,
+    /// When the edge router gives up on the request (`crate::edge_deadline`).
+    /// Work spawned for a request may be cut with it, so its API calls state
+    /// this deadline too. For work that outlives the request it only ever
+    /// makes a drop count as this gateway's own, which it then is: nothing
+    /// but this gateway can drop such a call.
+    caller_deadline: Option<std::time::SystemTime>,
 }
 
 pub fn capture_task_context() -> TaskContextSnapshot {
@@ -1545,6 +1551,7 @@ pub fn capture_task_context() -> TaskContextSnapshot {
         model_id: get_task_model_id(),
         installation_id: get_task_installation_id(),
         tool_surface_profile: get_task_tool_surface_profile(),
+        caller_deadline: crate::edge_deadline::task_caller_deadline(),
     }
 }
 
@@ -1561,6 +1568,12 @@ where
         let mut scoped: std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'static>> =
             Box::pin(future);
 
+        if let Some(deadline) = context.caller_deadline {
+            let inner = scoped;
+            scoped = Box::pin(async move {
+                crate::edge_deadline::run_with_caller_deadline(deadline, || inner).await
+            });
+        }
         if let Some(model_id) = context.model_id {
             let inner = scoped;
             scoped = Box::pin(async move { run_with_model_id(model_id, || inner).await });

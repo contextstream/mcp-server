@@ -4253,23 +4253,65 @@ fn publish_tenant_home(headers: &mut HeaderMap, captured: Option<mcp_client::Cap
     }
 }
 
+/// What a request carried of the edge router's deadline, for the fixed-class
+/// counter `mcp_edge_caller_deadline_total` (the API counts its own the same
+/// way). No value and no path: the class only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallerDeadlineClass {
+    Verified,
+    Absent,
+    Invalid,
+}
+
+impl CallerDeadlineClass {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::Absent => "absent",
+            Self::Invalid => "invalid",
+        }
+    }
+}
+
 /// When the edge router in front of this gateway gives up on the request, as
 /// it states in its deadline header, verified with the forwarder secret (a
-/// gateway without that secret reads none). One value only: a request that
-/// carries two is not the router's.
+/// gateway without that secret verifies none). One value only: a request that
+/// carries two is not the router's. A header that is there and does not
+/// verify is `Invalid`: the secrets differ, or something between the router
+/// and this gateway changes the header or the path.
+fn read_edge_caller_deadline(
+    headers: &HeaderMap,
+    method: &str,
+    path: &str,
+) -> (Option<std::time::SystemTime>, CallerDeadlineClass) {
+    let mut values = headers
+        .get_all(mcp_client::edge_deadline::EDGE_DEADLINE_HEADER)
+        .iter();
+    let Some(first) = values.next() else {
+        return (None, CallerDeadlineClass::Absent);
+    };
+    let deadline = values
+        .next()
+        .is_none()
+        .then(|| first.to_str().ok())
+        .flatten()
+        .and_then(|stated| mcp_client::client::verified_caller_deadline(stated, method, path));
+    match deadline {
+        Some(deadline) => (Some(deadline), CallerDeadlineClass::Verified),
+        None => (None, CallerDeadlineClass::Invalid),
+    }
+}
+
+/// [`read_edge_caller_deadline`], counted by class, so that a release can see
+/// the edge router's deadlines arrive and verify on this gateway.
 fn edge_caller_deadline(
     headers: &HeaderMap,
     method: &str,
     path: &str,
 ) -> Option<std::time::SystemTime> {
-    let mut values = headers
-        .get_all(mcp_client::edge_deadline::EDGE_DEADLINE_HEADER)
-        .iter();
-    let stated = values.next()?.to_str().ok()?;
-    if values.next().is_some() {
-        return None;
-    }
-    mcp_client::client::verified_caller_deadline(stated, method, path)
+    let (deadline, class) = read_edge_caller_deadline(headers, method, path);
+    metrics::counter!("mcp_edge_caller_deadline_total", "class" => class.as_str()).increment(1);
+    deadline
 }
 
 /// What the Cloudflare router said about the caller's location. Both values
@@ -4672,6 +4714,72 @@ mod tests {
             .collect();
         assert!(!stated.is_empty(), "the tool call reached the API");
         stated
+    }
+
+    #[tokio::test]
+    async fn the_edge_routers_deadline_is_classed_verified_absent_or_invalid() {
+        let (method, path) = ("POST", "/mcp");
+        let edge = std::time::SystemTime::now() + Duration::from_secs(5);
+        let signed = |key: &str, path: &str| -> axum::http::HeaderValue {
+            mcp_client::edge_deadline::edge_deadline_header(
+                key.as_bytes(),
+                unix_ms(edge),
+                false,
+                method,
+                path,
+            )
+            .parse()
+            .unwrap()
+        };
+        let carrying = |values: Vec<axum::http::HeaderValue>| {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(mcp_client::edge_deadline::EDGE_DEADLINE_HEADER, value);
+            }
+            headers
+        };
+        let class = |headers: HeaderMap| async move {
+            mcp_client::client::run_with_api_forwarder_secret_for_test(EDGE_SECRET, || async {
+                read_edge_caller_deadline(&headers, method, path)
+            })
+            .await
+        };
+        let (deadline, verified) = class(carrying(vec![signed(EDGE_SECRET, path)])).await;
+        assert_eq!(verified, CallerDeadlineClass::Verified);
+        assert_eq!(deadline.map(unix_ms), Some(unix_ms(edge)));
+        assert_eq!(
+            class(carrying(vec![])).await,
+            (None, CallerDeadlineClass::Absent)
+        );
+        for (name, headers) in [
+            (
+                "another key",
+                carrying(vec![signed("another-forwarder-secret-32-chars", path)]),
+            ),
+            (
+                "another path",
+                carrying(vec![signed(EDGE_SECRET, "/client")]),
+            ),
+            (
+                "two copies",
+                carrying(vec![signed(EDGE_SECRET, path), signed(EDGE_SECRET, path)]),
+            ),
+            (
+                "not a deadline",
+                carrying(vec![axum::http::HeaderValue::from_static("soon")]),
+            ),
+        ] {
+            assert_eq!(
+                class(headers).await,
+                (None, CallerDeadlineClass::Invalid),
+                "{name}"
+            );
+        }
+        // A gateway without the forwarder secret can verify nothing.
+        assert_eq!(
+            read_edge_caller_deadline(&carrying(vec![signed(EDGE_SECRET, path)]), method, path),
+            (None, CallerDeadlineClass::Invalid)
+        );
     }
 
     fn unix_ms(at: std::time::SystemTime) -> u64 {

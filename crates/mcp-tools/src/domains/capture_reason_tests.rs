@@ -1,0 +1,547 @@
+//! `session_capture` and `session(action="capture")` take a decision's reason
+//! (`rationale`, `alternatives`) and send it with the event, under
+//! `metadata.decision`, where the API reads a decision's rationale from.
+//!
+//! Nothing else about a capture changes. The requests named `RECORDED_*` are
+//! the bytes these tools sent before they took the two fields; a capture
+//! without the fields must still send exactly those bytes.
+
+use crate::domains::session::{SessionCaptureTool, SessionTool};
+use crate::registry::ToolHandler;
+use crate::testing::TestFixtures;
+use mcp_client::ContextStreamClient;
+use mcp_session::SessionManager;
+use mcp_types::tool::{ContentItem, ToolResult};
+use mcp_types::ExecutionMode;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const WORKSPACE: &str = "22222222-2222-4222-8222-222222222222";
+const PROJECT: &str = "44444444-4444-4444-8444-444444444444";
+const CREATED: &str = "33333333-3333-4333-8333-333333333333";
+
+/// A decision captured with no optional field, as sent before this change.
+const RECORDED_PLAIN_DECISION: &str = r#"{"content":"One store for the ledger.","event_type":"decision","metadata":{"importance":"medium","original_type":"decision","source":"mcp_auto_capture"},"project_id":"44444444-4444-4444-8444-444444444444","title":"Keep the ledger in Postgres","workspace_id":"22222222-2222-4222-8222-222222222222"}"#;
+
+/// A decision captured with every optional field the tool had.
+const RECORDED_FULL_DECISION: &str = r#"{"code_refs":[{"file_path":"src/ledger.rs"}],"content":"One store for the ledger.","event_type":"decision","is_personal":false,"metadata":{"importance":"high","original_type":"decision","source":"mcp_auto_capture"},"project_id":"44444444-4444-4444-8444-444444444444","provenance":{"repo":"example/ledger"},"session_id":"session-1","tags":["storage"],"title":"Keep the ledger in Postgres","workspace_id":"22222222-2222-4222-8222-222222222222"}"#;
+
+/// A note with blank content.
+const RECORDED_BLANK_NOTE: &str = r#"{"content":"   ","event_type":"uncategorized","metadata":{"importance":"medium","original_type":"uncategorized","source":"mcp_auto_capture"},"project_id":"44444444-4444-4444-8444-444444444444","title":"Ledger note","workspace_id":"22222222-2222-4222-8222-222222222222"}"#;
+
+/// `session(action="capture")` of a decision with a rationale: the typed
+/// decision create, as before.
+const RECORDED_TYPED_DECISION: &str = r#"{"alternatives":[{"option":"MySQL"}],"content":"One store for the ledger.","project_id":"44444444-4444-4444-8444-444444444444","rationale":"The team already runs it.","title":"Keep the ledger in Postgres","workspace_id":"22222222-2222-4222-8222-222222222222"}"#;
+
+const EVENTS: &str = "POST /api/v1/memory/events ";
+const DECISIONS: &str = "POST /api/v1/memory/decisions ";
+
+/// One request the mock API received: its request line and its body, byte
+/// for byte.
+type Request = (String, String);
+
+/// Answers every request with a created item until the client goes quiet.
+fn serve(listener: tokio::net::TcpListener) -> tokio::task::JoinHandle<Vec<Request>> {
+    mcp_client::spawn_with_task_context(async move {
+        let mut requests = Vec::new();
+        while let Ok(Ok((mut socket, _))) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()).await
+        {
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 8192];
+            let (head_end, length) = loop {
+                let read = socket.read(&mut buffer).await.expect("read request");
+                request.extend_from_slice(&buffer[..read]);
+                let text = String::from_utf8_lossy(&request).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + length || read == 0 {
+                        break (end, length);
+                    }
+                } else if read == 0 {
+                    break (request.len(), 0);
+                }
+            };
+            let line = String::from_utf8_lossy(&request)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            let body_start = (head_end + 4).min(request.len());
+            let body_end = (body_start + length).min(request.len());
+            let body = String::from_utf8_lossy(&request[body_start..body_end]).to_string();
+            requests.push((line, body));
+            // One answer serves every request: the fields the API returns
+            // for a created event, and those a scope lookup reads (values
+            // are placeholders).
+            let reply = json!({"success": true, "data": {
+                "id": CREATED, "workspace_id": WORKSPACE, "project_id": PROJECT,
+                "name": "created", "items": [],
+                "event_type": "decision", "source_type": "mcp",
+                "title": "Keep the ledger in Postgres", "summary": "Keep the ledger in Postgres",
+                "content": "One store for the ledger.", "content_preview": null,
+                "occurred_at": "2026-01-01T00:00:00Z", "metadata": {}, "tags": [],
+                "status": "pending", "is_personal": true,
+                "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
+            }})
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response");
+        }
+        requests
+    })
+}
+
+/// A client and a session on WORKSPACE against a mock API, in personal mode
+/// (the default for an individual account).
+async fn session() -> (
+    ContextStreamClient,
+    Arc<SessionManager>,
+    tokio::net::TcpListener,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let mut config = TestFixtures::test_config();
+    config.api_url = format!("http://{}", listener.local_addr().expect("listener addr"));
+    config.api_key = Some("test-key".to_string());
+    config.default_project_id = None;
+    let client = ContextStreamClient::new(config.clone());
+    let session = Arc::new(SessionManager::new(client.clone(), config));
+    session
+        .initialize(Some(WORKSPACE.parse().unwrap()), None, None, None)
+        .await;
+    assert_eq!(
+        session.active_execution_mode().await,
+        ExecutionMode::Personal
+    );
+    (client, session, listener)
+}
+
+/// Which tool a capture goes through.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Through {
+    /// The standalone `session_capture` tool.
+    CaptureTool,
+    /// `session(action="capture")`.
+    SessionAction,
+}
+
+/// The tool's whole answer and every write it sent.
+struct Captured {
+    result: ToolResult,
+    writes: Vec<Request>,
+}
+
+impl Captured {
+    fn text(&self) -> String {
+        match &self.result.content[0] {
+            ContentItem::Text { text } => text.clone(),
+            other => panic!("expected text, got {other:?}"),
+        }
+    }
+
+    /// The body of the one write this capture sent, which went to `route`.
+    fn body(&self, route: &str) -> &str {
+        assert_eq!(self.writes.len(), 1, "one write: {:?}", self.writes);
+        assert!(self.writes[0].0.starts_with(route), "{:?}", self.writes);
+        &self.writes[0].1
+    }
+}
+
+async fn capture(through: Through, mut call: Value) -> Captured {
+    let (client, session, listener) = session().await;
+    let server = serve(listener);
+    call["workspace_id"] = json!(WORKSPACE);
+    call["project_id"] = json!(PROJECT);
+    let result = match through {
+        Through::CaptureTool => SessionCaptureTool::new(client, session).execute(call).await,
+        Through::SessionAction => {
+            call["action"] = json!("capture");
+            SessionTool::new(client, session, mcp_types::atlas_layer::noop_layer())
+                .execute(call)
+                .await
+        }
+    }
+    .expect("the capture succeeds");
+    let requests = server.await.expect("server");
+    Captured {
+        result,
+        writes: requests
+            .into_iter()
+            .filter(|(line, _)| !line.starts_with("GET "))
+            .collect(),
+    }
+}
+
+fn plain_decision() -> Value {
+    json!({"event_type": "decision", "title": "Keep the ledger in Postgres",
+           "content": "One store for the ledger."})
+}
+
+fn full_decision() -> Value {
+    json!({"event_type": "decision", "title": "Keep the ledger in Postgres",
+           "content": "One store for the ledger.", "importance": "high",
+           "tags": ["storage"], "session_id": "session-1",
+           "provenance": {"repo": "example/ledger"},
+           "code_refs": [{"file_path": "src/ledger.rs"}], "is_personal": false})
+}
+
+fn with(mut call: Value, fields: Value) -> Value {
+    for (key, value) in fields.as_object().expect("fields") {
+        call[key] = value.clone();
+    }
+    call
+}
+
+/// `body` as JSON, without the decision block of its metadata.
+fn without_decision_block(body: &str) -> (Value, Value) {
+    let mut body: Value = serde_json::from_str(body).expect("a JSON body");
+    let block = body["metadata"]
+        .as_object_mut()
+        .expect("metadata")
+        .remove("decision")
+        .unwrap_or(Value::Null);
+    (body, block)
+}
+
+#[tokio::test]
+async fn a_capture_without_the_new_fields_sends_the_bytes_it_sent_before() {
+    for through in [Through::CaptureTool, Through::SessionAction] {
+        for (call, recorded) in [
+            (plain_decision(), RECORDED_PLAIN_DECISION),
+            (full_decision(), RECORDED_FULL_DECISION),
+            (
+                json!({"event_type": "note", "title": "Ledger note", "content": "   "}),
+                RECORDED_BLANK_NOTE,
+            ),
+        ] {
+            let captured = capture(through, call).await;
+            assert_eq!(captured.body(EVENTS), recorded, "{through:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_blank_rationale_and_an_empty_list_are_not_fields() {
+    // Neither is a reason: the request is the one sent with no field at all.
+    for through in [Through::CaptureTool, Through::SessionAction] {
+        for fields in [
+            json!({"rationale": "   "}),
+            json!({"rationale": ""}),
+            json!({"alternatives": []}),
+            json!({"rationale": null, "alternatives": null}),
+            json!({"rationale": " \n", "alternatives": []}),
+        ] {
+            let captured = capture(through, with(plain_decision(), fields.clone())).await;
+            assert_eq!(
+                captured.body(EVENTS),
+                RECORDED_PLAIN_DECISION,
+                "{through:?} {fields}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn session_capture_sends_the_rationale_and_alternatives_with_the_event() {
+    let fields = json!({"rationale": "The team already runs it.",
+                        "alternatives": ["MySQL", "SQLite"]});
+    for (call, recorded) in [
+        (plain_decision(), RECORDED_PLAIN_DECISION),
+        (full_decision(), RECORDED_FULL_DECISION),
+    ] {
+        let captured = capture(Through::CaptureTool, with(call, fields.clone())).await;
+        let (rest, block) = without_decision_block(captured.body(EVENTS));
+        assert_eq!(block, fields, "stored under metadata.decision");
+        // Every other field of the request is the one sent without them.
+        assert_eq!(
+            rest,
+            serde_json::from_str::<Value>(recorded).expect("recorded")
+        );
+        assert_eq!(serde_json::to_string(&rest).expect("json"), recorded);
+    }
+}
+
+#[tokio::test]
+async fn either_field_is_sent_alone() {
+    let captured = capture(
+        Through::CaptureTool,
+        with(
+            plain_decision(),
+            json!({"rationale": "The team already runs it."}),
+        ),
+    )
+    .await;
+    let (_, block) = without_decision_block(captured.body(EVENTS));
+    assert_eq!(block, json!({"rationale": "The team already runs it."}));
+
+    let captured = capture(
+        Through::CaptureTool,
+        with(plain_decision(), json!({"alternatives": ["MySQL"]})),
+    )
+    .await;
+    let (_, block) = without_decision_block(captured.body(EVENTS));
+    assert_eq!(block, json!({"alternatives": ["MySQL"]}));
+}
+
+#[tokio::test]
+async fn a_rationale_is_sent_as_it_was_given() {
+    // Not trimmed, not shortened, not rewritten: an indented block stays one.
+    let rationale = "    let ledger = postgres();\n\nBecause the team already runs it.  ";
+    let captured = capture(
+        Through::CaptureTool,
+        with(plain_decision(), json!({"rationale": rationale})),
+    )
+    .await;
+    let (_, block) = without_decision_block(captured.body(EVENTS));
+    assert_eq!(block["rationale"], json!(rationale));
+}
+
+#[tokio::test]
+async fn alternatives_are_taken_as_a_stringified_array() {
+    // As `tags` and the other capture tools take a list an agent stringified.
+    let captured = capture(
+        Through::CaptureTool,
+        with(
+            plain_decision(),
+            json!({"alternatives": "[\"MySQL\", \"SQLite\"]"}),
+        ),
+    )
+    .await;
+    let (rest, block) = without_decision_block(captured.body(EVENTS));
+    assert_eq!(block, json!({"alternatives": ["MySQL", "SQLite"]}));
+    assert_eq!(
+        serde_json::to_string(&rest).expect("json"),
+        RECORDED_PLAIN_DECISION
+    );
+}
+
+#[tokio::test]
+async fn the_text_of_a_capture_is_never_read_for_a_reason() {
+    // "because", "Why:" and "Alternatives:" in the title or the content are
+    // text. The request is the one a capture of that text sent before.
+    let call = json!({"event_type": "decision",
+        "title": "Keep the ledger in Postgres because the team runs it",
+        "content": "Why: one engine.\nAlternatives: MySQL; SQLite.\nRejected Mongo because of joins."});
+    for through in [Through::CaptureTool, Through::SessionAction] {
+        let captured = capture(through, call.clone()).await;
+        let body: Value = serde_json::from_str(captured.body(EVENTS)).expect("json");
+        assert_eq!(
+            body["metadata"],
+            json!({"importance": "medium", "original_type": "decision",
+                   "source": "mcp_auto_capture"}),
+            "{through:?}"
+        );
+        assert_eq!(body["content"], call["content"], "{through:?}");
+        assert_eq!(body["title"], call["title"], "{through:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_argument_the_tool_does_not_take_changes_nothing() {
+    // `scope` and `confidence` are not arguments of session_capture. As
+    // before, they are not read and not sent, whatever their type.
+    for fields in [
+        json!({"scope": "repository", "confidence": 0.5}),
+        json!({"scope": "repository", "confidence": "0.5"}),
+        json!({"category": "storage", "supersedes": CREATED}),
+    ] {
+        let captured = capture(Through::CaptureTool, with(plain_decision(), fields.clone())).await;
+        assert_eq!(captured.body(EVENTS), RECORDED_PLAIN_DECISION, "{fields}");
+        // With a rationale beside them, only the rationale is added.
+        let captured = capture(
+            Through::CaptureTool,
+            with(
+                with(plain_decision(), fields.clone()),
+                json!({"rationale": "The team already runs it."}),
+            ),
+        )
+        .await;
+        let (rest, block) = without_decision_block(captured.body(EVENTS));
+        assert_eq!(block, json!({"rationale": "The team already runs it."}));
+        assert_eq!(
+            serde_json::to_string(&rest).expect("json"),
+            RECORDED_PLAIN_DECISION,
+            "{fields}"
+        );
+    }
+}
+
+#[test]
+fn the_schema_declares_the_two_fields_and_nothing_else_new() {
+    let client = ContextStreamClient::new(mcp_types::Config::default());
+    let session = Arc::new(SessionManager::new(
+        client.clone(),
+        mcp_types::Config::default(),
+    ));
+    let schema = SessionCaptureTool::new(client, session).input_schema();
+    assert_eq!(schema["properties"]["rationale"]["type"], "string");
+    assert_eq!(schema["properties"]["alternatives"]["type"], "array");
+    assert_eq!(
+        schema["properties"]["alternatives"]["items"],
+        json!({"type": "string"})
+    );
+    assert_eq!(schema["required"], json!(["title", "content"]));
+    let mut names: Vec<&str> = schema["properties"]
+        .as_object()
+        .expect("properties")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "alternatives",
+            "code_refs",
+            "content",
+            "event_type",
+            "importance",
+            "is_personal",
+            "project_id",
+            "provenance",
+            "rationale",
+            "session_id",
+            "tags",
+            "title",
+            "workspace_id"
+        ]
+    );
+
+    // So a call that gives them is no longer told they were not read, and a
+    // call that gives `scope` or `confidence` still is.
+    let call = with(
+        plain_decision(),
+        json!({"rationale": "The team already runs it.", "alternatives": ["MySQL"],
+               "scope": "repository", "confidence": 0.5}),
+    );
+    assert_eq!(
+        crate::input_shape::undeclared_arguments(&schema, &call),
+        ["confidence", "scope"]
+    );
+    // And the server's own argument shaping reads a stringified list.
+    let mut call = with(plain_decision(), json!({"alternatives": "[\"MySQL\"]"}));
+    crate::input_shape::normalize_arguments(&schema, &mut call);
+    assert_eq!(call["alternatives"], json!(["MySQL"]));
+}
+
+#[tokio::test]
+async fn the_answer_of_a_capture_is_the_one_it_gave_before() {
+    // No new line, receipt, tag or structured field: a capture with a
+    // rationale answers exactly as the same capture without one.
+    let plain = capture(Through::CaptureTool, plain_decision()).await;
+    assert_eq!(
+        plain.text(),
+        format!("Captured: Keep the ledger in Postgres (ID: {CREATED}).\nProgress: completed.")
+    );
+    let with_reason = capture(
+        Through::CaptureTool,
+        with(
+            plain_decision(),
+            json!({"rationale": "The team already runs it.", "alternatives": ["MySQL"]}),
+        ),
+    )
+    .await;
+    assert_eq!(with_reason.text(), plain.text());
+    assert_eq!(
+        with_reason.result.structured_content,
+        plain.result.structured_content
+    );
+}
+
+#[tokio::test]
+async fn the_session_action_keeps_its_typed_route_for_a_decision_with_a_reason() {
+    // `session(action="capture")` already sent a decision that has a
+    // rationale to the typed decision create. That route and its request
+    // are unchanged.
+    let captured = capture(
+        Through::SessionAction,
+        with(
+            plain_decision(),
+            json!({"rationale": "The team already runs it.", "alternatives": ["MySQL"]}),
+        ),
+    )
+    .await;
+    assert_eq!(captured.body(DECISIONS), RECORDED_TYPED_DECISION);
+}
+
+#[tokio::test]
+async fn the_session_action_sends_the_fields_with_any_capture_it_stores_as_an_event() {
+    // A capture that is not a decision goes to the events route, as before.
+    // It used to lose the two fields there.
+    let fields = json!({"rationale": "Asked for in review.", "alternatives": ["Leave it"]});
+    let call = json!({"event_type": "note", "title": "Ledger note", "content": "   "});
+    for through in [Through::SessionAction, Through::CaptureTool] {
+        let captured = capture(through, with(call.clone(), fields.clone())).await;
+        let (rest, block) = without_decision_block(captured.body(EVENTS));
+        assert_eq!(block, fields, "{through:?}");
+        assert_eq!(
+            serde_json::to_string(&rest).expect("json"),
+            RECORDED_BLANK_NOTE,
+            "{through:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn validation_is_what_it_was() {
+    // A rationale does not stand in for a title or for content, and does not
+    // make an unknown event type or a plan acceptable.
+    for (call, expected) in [
+        (
+            json!({"event_type": "decision", "title": "  ", "content": "Body",
+                   "rationale": "Reason"}),
+            "title is required",
+        ),
+        (
+            json!({"event_type": "plan", "title": "Plan", "content": "Body",
+                   "rationale": "Reason"}),
+            "reserved for the plan API",
+        ),
+        (
+            json!({"event_type": "verdict", "title": "T", "content": "Body",
+                   "rationale": "Reason"}),
+            "event_type",
+        ),
+    ] {
+        let (client, session, listener) = session().await;
+        let server = serve(listener);
+        let error = SessionCaptureTool::new(client, session)
+            .execute(with(
+                call.clone(),
+                json!({"workspace_id": WORKSPACE, "project_id": PROJECT}),
+            ))
+            .await
+            .expect_err("refused");
+        assert!(error.to_string().contains(expected), "{error}");
+        let writes: Vec<Request> = server
+            .await
+            .expect("server")
+            .into_iter()
+            .filter(|(line, _)| !line.starts_with("GET "))
+            .collect();
+        assert!(writes.is_empty(), "nothing is written: {writes:?}");
+    }
+    // Content is still required by the standalone tool's input.
+    let (client, session, _listener) = session().await;
+    let error = SessionCaptureTool::new(client, session)
+        .execute(json!({"event_type": "decision", "title": "T", "rationale": "Reason"}))
+        .await
+        .expect_err("refused");
+    assert!(error.to_string().contains("content"), "{error}");
+}

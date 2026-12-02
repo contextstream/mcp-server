@@ -9556,10 +9556,16 @@ mod scope_widening_tests {
             ),
             "{text}"
         );
+        // The three linked rows were returned for the query and their text
+        // does not show a match: they are counted, not called "no match".
         assert!(
-            text.contains("\nAlso searched linked workspace Product: no match.\n"),
+            text.contains(
+                "\nAlso searched: linked workspace Product (3 row(s) not shown). Rows not shown"
+            ),
             "{text}"
         );
+        assert!(text.contains("explain: true lists them"), "{text}");
+        assert!(!text.contains("no match"), "{text}");
         assert!(!text.contains("notes/plan_"), "{text}");
 
         let structured = result
@@ -9600,9 +9606,12 @@ mod scope_widening_tests {
         assert_eq!(structured["next_offset"], 5);
         assert_eq!(structured["literal_match"]["found"], true);
         assert_eq!(structured["literal_match"]["complete"], false);
-        assert_eq!(
-            structured["searched_also"],
-            "Also searched linked workspace Product: no match."
+        assert!(
+            structured["searched_also"]
+                .as_str()
+                .unwrap()
+                .starts_with("Also searched: linked workspace Product (3 row(s) not shown)."),
+            "{structured}"
         );
         let bytes = serde_json::to_vec(&structured).unwrap().len();
         assert!(bytes <= 1_500, "{bytes} bytes: {structured}");
@@ -9689,7 +9698,7 @@ mod scope_widening_tests {
             "{text}"
         );
         assert!(
-            text.contains("Also searched linked workspace Product: no match."),
+            text.contains("Also searched: linked workspace Product (no match)."),
             "{text}"
         );
         let structured = result
@@ -11330,12 +11339,66 @@ mod strict_answer_tests {
             Some("#!/usr/bin/env bash\nset -euo pipefail"),
         );
         assert!(verifier.verified(&far).is_none());
-        // The same words are not enough for an exact-text search.
+        // An exact-text search of several words wants every word in the
+        // row, on whatever lines; some of them are not enough.
         let literal = RowVerifier::new(
             "where does the upload handler check the file size limit",
             SearchMode::Keyword,
         );
-        assert!(literal.verified(&close).is_none());
+        assert!(literal.verified(&close).is_some());
+        let partial = row(
+            "src/upload/handler.rs",
+            10,
+            Some("fn check(file: &File) {}"),
+        );
+        assert!(literal.verified(&partial).is_none());
+    }
+
+    /// Rows a review found dropped and then called "no match": each is a
+    /// match the row's own data shows.
+    #[test]
+    fn a_row_whose_data_shows_a_match_is_kept() {
+        let keyword = RowVerifier::new("handle_upload", SearchMode::Keyword);
+        // An empty content does not hide the snippet.
+        let mut empty_content = row("src/a.rs", 40, Some("  "));
+        empty_content.snippet = Some("pub fn handle_upload(".to_string());
+        assert_eq!(
+            keyword.verified(&empty_content),
+            Some((Some(40), "pub fn handle_upload(".to_string()))
+        );
+        // The server's own labels: a fragment of the text, or the path.
+        for label in ["fragment", "path", "ignoring_case", "exact"] {
+            let mut labelled = row("src/a.rs", 40, Some("fn other()"));
+            labelled.metadata = Some(json!({"literal_match": label}));
+            assert!(keyword.verified(&labelled).is_some(), "{label}");
+        }
+        // A query that is a path matches the row of that file, whatever it holds.
+        let path = RowVerifier::new("routers/web/repo/pull.go", SearchMode::Keyword);
+        let file = row("routers/web/repo/pull.go", 1, Some("package repo"));
+        assert_eq!(
+            path.verified(&file),
+            Some((Some(1), "package repo".to_string()))
+        );
+        // Several words of an exact-text search on separate lines.
+        let two = RowVerifier::new("handle_upload retry", SearchMode::Keyword);
+        let spread = row(
+            "src/a.rs",
+            40,
+            Some("fn handle_upload() {\n    let n = 3;\n    retry(n);\n}"),
+        );
+        assert!(two.verified(&spread).is_some());
+        // Words held by the path only: the line shown is one with text,
+        // never the blank first line.
+        let by_meaning = RowVerifier::new("upload limit", SearchMode::Hybrid);
+        let path_only = row("src/upload/limit.rs", 1, Some("\nfn check() {}"));
+        assert_eq!(
+            by_meaning.verified(&path_only),
+            Some((Some(2), "fn check() {}".to_string()))
+        );
+        // A short word counts as a word: "S3", "API".
+        let short = RowVerifier::new("what is the S3 API", SearchMode::Hybrid);
+        let s3 = row("src/storage/s3.rs", 1, Some("/// The S3 API client."));
+        assert!(short.verified(&s3).is_some());
     }
 
     #[test]
@@ -11355,13 +11418,19 @@ mod strict_answer_tests {
         let verifier = RowVerifier::new("handle_upload", SearchMode::Keyword);
         let mut text = String::new();
         let mut structured = json!({});
-        let shown =
+        let notes =
             append_related_project_results(&mut text, &mut structured, &sections, Some(&verifier));
-        assert_eq!(shown, 1);
+        // The row that was returned and is not listed is counted, not
+        // called "no match".
+        assert_eq!(
+            notes,
+            vec!["related project ops: 1 row(s) not shown".to_string()]
+        );
         assert!(
             text.contains("    src/lib.rs:6  fn handle_upload() {}\n"),
             "{text}"
         );
+        assert!(text.contains("): 7 hit(s), 1 shown here\n"), "{text}");
         assert!(!text.contains("ops"), "{text}");
         let listed = structured["related_project_results"].as_array().unwrap();
         assert_eq!(listed.len(), 1);
@@ -11371,22 +11440,44 @@ mod strict_answer_tests {
         // The complete answer lists every section, as before.
         let mut text = String::new();
         let mut structured = json!({});
-        assert_eq!(
-            append_related_project_results(&mut text, &mut structured, &sections, None),
-            2
+        assert!(
+            append_related_project_results(&mut text, &mut structured, &sections, None).is_empty()
         );
         assert!(text.contains("ops"));
 
-        // No row holds the query: no section at all.
+        // No row shows a match: no section, and both are counted.
         let verifier = RowVerifier::new("delete_account", SearchMode::Keyword);
         let mut text = String::new();
         let mut structured = json!({});
         assert_eq!(
-            append_related_project_results(&mut text, &mut structured, &sections, Some(&verifier)),
-            0
+            append_related_project_results(&mut text, &mut structured, &sections, Some(&verifier))
+                .len(),
+            2
         );
         assert!(text.is_empty());
         assert!(structured.get("related_project_results").is_none());
+
+        // A count or paths answer holds matches without rows: the project
+        // is listed with its count.
+        let counted = vec![RelatedProjectHits {
+            project: crate::domains::working_set::RelatedProject {
+                id: Uuid::new_v4(),
+                name: "billing".to_string(),
+            },
+            total: 5,
+            hits: Vec::new(),
+        }];
+        let mut text = String::new();
+        let mut structured = json!({});
+        assert!(append_related_project_results(
+            &mut text,
+            &mut structured,
+            &counted,
+            Some(&verifier)
+        )
+        .is_empty());
+        assert!(text.contains("  billing ("), "{text}");
+        assert!(text.contains("): 5 hit(s)\n"), "{text}");
     }
 
     #[test]
@@ -11411,13 +11502,25 @@ mod strict_answer_tests {
             .ends_with("Try mode=\"semantic\" if you do not know the exact text.\n"));
         assert_eq!(searched_also_line(0, &[]), None);
         assert_eq!(
-            searched_also_line(2, &["Product".to_string()]).unwrap(),
-            "Also searched 2 related projects and linked workspace Product: no match."
+            searched_also_line(2, &["linked workspace Product (no match)".to_string()]).unwrap(),
+            "Also searched: 2 related projects (no match); linked workspace Product (no match)."
         );
         assert_eq!(
             searched_also_line(1, &[]).unwrap(),
-            "Also searched 1 related project: no match."
+            "Also searched: 1 related project (no match)."
         );
+        let not_shown = searched_also_line(
+            0,
+            &[
+                "related project api: 3 row(s) not shown".to_string(),
+                "linked workspace Design (not read in time)".to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(not_shown.starts_with(
+            "Also searched: related project api: 3 row(s) not shown; linked workspace Design (not read in time)."
+        ));
+        assert!(not_shown.contains("explain: true lists them"));
     }
 
     #[test]

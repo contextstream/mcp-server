@@ -192,13 +192,12 @@ pub(crate) fn append_linked_code(
     else {
         return Vec::new();
     };
-    // With a `verifier` (the compact answer) a row is shown only when its
-    // own text holds the query, with that line and its number. The API ranks
-    // linked rows among themselves, so a row's score says nothing about the
-    // query. The workspaces that were searched and hold no such row are
-    // returned, for one line that says so.
+    // With a `verifier` (the compact answer) a row is listed only when its
+    // own text shows it is a match, with that line and its number: the API
+    // ranks linked rows among themselves, so a row's score says nothing
+    // about the query. What is returned is, per workspace, what there is to
+    // say of it in one line.
     let mut listed = String::new();
-    let mut with_match: Vec<String> = Vec::new();
     let mut hits = Vec::new();
     for hit in linked_results {
         let item = serde_json::json!({ "metadata": hit.metadata.clone().unwrap_or(Value::Null) });
@@ -239,9 +238,6 @@ pub(crate) fn append_linked_code(
         } else {
             listed.push_str(&format!("  {location}  {snippet}  · {source}\n"));
         }
-        if !with_match.contains(&workspace) {
-            with_match.push(workspace.clone());
-        }
         hits.push(serde_json::json!({
             "workspace_id": linked_workspace_id(&item),
             "workspace_name": workspace,
@@ -251,16 +247,58 @@ pub(crate) fn append_linked_code(
             "snippet": snippet,
         }));
     }
-    let without_match: Vec<String> = match verifier {
-        Some(_) => linked_workspaces
-            .iter()
-            .filter(|workspace| workspace.get("status").and_then(Value::as_str) == Some("ok"))
-            .filter_map(|workspace| workspace.get("name").and_then(Value::as_str))
-            .map(one_line)
-            .filter(|name| !name.is_empty() && !with_match.contains(name))
-            .collect(),
-        None => Vec::new(),
-    };
+    // What there is to say of each linked workspace in the compact answer.
+    // "No match" only when the API returned no row for it; a workspace that
+    // was not read, or shares no code, is named as such; rows that were
+    // returned and are not listed are counted.
+    let mut notes: Vec<String> = Vec::new();
+    if verifier.is_some() {
+        for report in linked_workspaces {
+            let Some(name) = report.get("name").and_then(Value::as_str).map(one_line) else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            let returned = linked_results
+                .iter()
+                .filter(|hit| {
+                    let item =
+                        serde_json::json!({ "metadata": hit.metadata.clone().unwrap_or(Value::Null) });
+                    linked_workspace_name(&item).map(one_line).as_deref() == Some(name.as_str())
+                })
+                .count();
+            let listed_rows = hits
+                .iter()
+                .filter(|hit| hit["workspace_name"].as_str() == Some(name.as_str()))
+                .count();
+            let reported = report.get("hits").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let status = report.get("status").and_then(Value::as_str).unwrap_or("ok");
+            let unread = match status {
+                "ok" => None,
+                "timed_out" => Some("not read in time"),
+                "unavailable" => Some("not readable from this region"),
+                _ => Some("not read"),
+            };
+            let said = if let Some(why) = unread {
+                Some(why.to_string())
+            } else if report.get("include_code").and_then(Value::as_bool) == Some(false) {
+                Some("shares no code".to_string())
+            } else if returned > listed_rows {
+                Some(format!("{} row(s) not shown", returned - listed_rows))
+            } else if returned == 0 && reported > 0 {
+                // A count or paths answer: matches without rows.
+                Some(format!("{reported} match(es), not listed in this format"))
+            } else if returned == 0 {
+                Some("no match".to_string())
+            } else {
+                None
+            };
+            if let Some(said) = said {
+                notes.push(format!("linked workspace {name} ({said})"));
+            }
+        }
+    }
     if verifier.is_none() || !hits.is_empty() {
         text.push('\n');
         if verifier.is_some() {
@@ -278,7 +316,7 @@ pub(crate) fn append_linked_code(
             Value::Array(linked_workspaces.to_vec()),
         );
     }
-    without_match
+    notes
 }
 
 fn one_line(text: &str) -> String {
@@ -418,8 +456,44 @@ mod tests {
         let mut structured = json!({"results": []});
         let without_match =
             append_linked_code(&mut text, &mut structured, &hits, &reports, Some(&verifier));
-        assert_eq!(without_match, vec!["Product".to_string()]);
+        // It was returned for the query, so it is not "no match".
+        assert_eq!(
+            without_match,
+            vec!["linked workspace Product (1 row(s) not shown)".to_string()]
+        );
         assert_eq!(text, "results\n");
         assert_eq!(structured["linked_results"], json!([]));
+    }
+
+    /// What the compact answer says of a linked workspace: "no match" only
+    /// when the API returned no row for it; one that was not read, or shares
+    /// no code, is named as such; matches counted without rows are counted.
+    #[test]
+    fn a_linked_workspace_is_never_called_no_match_for_another_reason() {
+        let verifier = crate::domains::search::RowVerifier::new(
+            "handle_upload",
+            crate::domains::search::SearchMode::Keyword,
+        );
+        let reports = vec![
+            json!({"workspace_id": "w-1", "name": "Product", "include_code": true, "status": "ok", "hits": 0}),
+            json!({"workspace_id": "w-2", "name": "Design", "include_code": true, "status": "timed_out", "hits": 0}),
+            json!({"workspace_id": "w-3", "name": "Legal", "include_code": false, "status": "ok", "hits": 0}),
+            json!({"workspace_id": "w-4", "name": "Ops", "include_code": true, "status": "unavailable", "hits": 0}),
+            json!({"workspace_id": "w-5", "name": "Data", "include_code": true, "status": "ok", "hits": 5}),
+        ];
+        let mut text = String::from("results\n");
+        let mut structured = json!({"results": []});
+        let notes = append_linked_code(&mut text, &mut structured, &[], &reports, Some(&verifier));
+        assert_eq!(
+            notes,
+            vec![
+                "linked workspace Product (no match)".to_string(),
+                "linked workspace Design (not read in time)".to_string(),
+                "linked workspace Legal (shares no code)".to_string(),
+                "linked workspace Ops (not readable from this region)".to_string(),
+                "linked workspace Data (5 match(es), not listed in this format)".to_string(),
+            ]
+        );
+        assert_eq!(text, "results\n");
     }
 }

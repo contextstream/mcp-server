@@ -9282,14 +9282,18 @@ async fn search_one_related_project(
     .await;
     match outcome {
         Ok(Ok((response, _, _))) if response.scope_is_valid() => {
-            if response.results.is_empty() {
-                return RelatedSearchOutcome::Answered(None);
-            }
             let total = response
                 .total
-                .map(|total| total as usize)
+                .or(response.count)
+                .map(|total| total.max(0) as usize)
                 .unwrap_or(response.results.len())
-                .max(response.results.len());
+                .max(response.results.len())
+                .max(response.paths.len());
+            // A count or paths answer holds matches without rows: it is
+            // still an answer with matches.
+            if total == 0 {
+                return RelatedSearchOutcome::Answered(None);
+            }
             RelatedSearchOutcome::Answered(Some(RelatedProjectHits {
                 project,
                 total,
@@ -9762,7 +9766,8 @@ pub(crate) struct RowVerifier {
 const ROW_VERIFIER_STOPWORDS: &[&str] = &[
     "the", "and", "for", "with", "that", "this", "from", "into", "does", "how", "what", "where",
     "when", "which", "who", "why", "are", "was", "were", "has", "have", "each", "all", "any",
-    "its", "can", "not", "use", "used", "using",
+    "its", "can", "not", "use", "used", "using", "is", "in", "of", "to", "on", "at", "by", "it",
+    "do", "we", "or", "as", "an", "be", "if", "no", "so", "up", "my", "me",
 ];
 
 impl RowVerifier {
@@ -9773,7 +9778,7 @@ impl RowVerifier {
             .to_lowercase();
         let mut words: Vec<String> = needle
             .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
-            .filter(|word| word.len() >= 3 && !ROW_VERIFIER_STOPWORDS.contains(word))
+            .filter(|word| word.chars().count() >= 2 && !ROW_VERIFIER_STOPWORDS.contains(word))
             .map(str::to_string)
             .collect();
         words.sort();
@@ -9789,17 +9794,27 @@ impl RowVerifier {
     }
 
     /// The row's true line and the line of text that makes it a match, or
-    /// `None` when its text does not hold the query (or it has no text).
+    /// `None` when nothing shows that it is one. `None` does not say the
+    /// row is not a match: a row can have no text here, or match by meaning
+    /// in words the query does not use. The answer counts such rows as not
+    /// shown; it never calls them "no match".
     pub(crate) fn verified(
         &self,
         hit: &mcp_types::api::SearchResult,
     ) -> Option<(Option<i64>, String)> {
-        let text = hit
-            .content
-            .as_deref()
-            .or(hit.snippet.as_deref())
-            .or(hit.title.as_deref())
-            .filter(|text| !text.trim().is_empty())?;
+        // The row's text: its content, else its snippet, else its title. An
+        // empty content does not hide a snippet.
+        let (text, is_content) = [
+            (hit.content.as_deref(), true),
+            (hit.snippet.as_deref(), false),
+            (hit.title.as_deref(), false),
+        ]
+        .into_iter()
+        .find_map(|(text, is_content)| {
+            text.filter(|text| !text.trim().is_empty())
+                .map(|text| (text, is_content))
+        })
+        .unwrap_or(("", false));
         // Content starts at its own first line, which the API states when it
         // differs from the row's.
         let first_line = hit
@@ -9809,62 +9824,80 @@ impl RowVerifier {
             .and_then(Value::as_i64)
             .or(hit.start_line);
         let lines: Vec<&str> = text.lines().collect();
-        let shown = |index: usize| {
-            let line = lines[index].trim().chars().take(140).collect::<String>();
-            // A line is counted from the first only when the text is content.
-            let number = if hit.content.is_some() {
-                first_line.map(|first| first + index as i64)
-            } else {
-                hit.start_line
-            };
-            (number, line)
+        let lowered: Vec<String> = lines.iter().map(|line| line.to_lowercase()).collect();
+        let shown = |index: Option<usize>| match index {
+            Some(index) => {
+                let line = lines[index].trim().chars().take(140).collect::<String>();
+                // A line is counted from the first only when the text is content.
+                let number = if is_content {
+                    first_line.map(|first| first + index as i64)
+                } else {
+                    hit.start_line
+                };
+                (number, line)
+            }
+            None => (hit.start_line, String::new()),
         };
+        let first_with_text = lines.iter().position(|line| !line.trim().is_empty());
         if !self.needle.is_empty() {
-            if let Some(index) = lines
-                .iter()
-                .position(|line| line.to_lowercase().contains(&self.needle))
-            {
-                return Some(shown(index));
+            if let Some(index) = lowered.iter().position(|line| line.contains(&self.needle)) {
+                return Some(shown(Some(index)));
             }
         }
+        // The server checked the row: the whole text, in another case, a
+        // fragment of it, or its path.
         let checked_by_server = hit
             .metadata
             .as_ref()
             .and_then(|metadata| metadata.get("literal_match"))
             .and_then(Value::as_str)
-            .is_some_and(|label| matches!(label, "exact" | "ignoring_case"));
+            .is_some_and(|label| matches!(label, "exact" | "ignoring_case" | "fragment" | "path"));
         // A pattern is matched by the server, not by containing its text.
         if checked_by_server || (self.pattern && !row_is_regex_unchecked(hit)) {
-            let index = lines.iter().position(|line| !line.trim().is_empty())?;
-            return Some(shown(index));
-        }
-        if !self.by_meaning || self.words.len() < 2 {
-            return None;
+            return Some(shown(first_with_text));
         }
         let path = hit.file_path.as_deref().unwrap_or_default().to_lowercase();
-        let whole = text.to_lowercase();
+        // A query that is a path, or names one.
+        if self.needle.chars().count() >= 3 && path.contains(&self.needle) {
+            return Some(shown(first_with_text));
+        }
+        if self.words.len() < 2 {
+            return None;
+        }
         let held = self
             .words
             .iter()
-            .filter(|word| whole.contains(word.as_str()) || path.contains(word.as_str()))
+            .filter(|word| {
+                path.contains(word.as_str())
+                    || lowered.iter().any(|line| line.contains(word.as_str()))
+            })
             .count();
-        // Most of the question's words: at least two, and three in five.
-        if held < 2 || held * 5 < self.words.len() * 3 {
+        // Exact text of several words: every word, somewhere in the row.
+        // Asked by meaning: most of the question's words (at least two, and
+        // three in five).
+        let enough = if self.by_meaning {
+            held >= 2 && held * 5 >= self.words.len() * 3
+        } else {
+            held == self.words.len()
+        };
+        if !enough {
             return None;
         }
-        let best = lines
+        // The line that holds most of the words; of equals, the first that
+        // has text.
+        let best = lowered
             .iter()
             .enumerate()
+            .filter(|(index, _)| !lines[*index].trim().is_empty())
             .max_by_key(|(index, line)| {
-                let lower = line.to_lowercase();
                 let hits = self
                     .words
                     .iter()
-                    .filter(|word| lower.contains(word.as_str()))
+                    .filter(|word| line.contains(word.as_str()))
                     .count();
                 (hits, std::cmp::Reverse(*index))
             })
-            .map(|(index, _)| index)?;
+            .map(|(index, _)| index);
         Some(shown(best))
     }
 }
@@ -10143,24 +10176,29 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
     complete
 }
 
-/// The one line of a compact answer about what else was searched and held
-/// no match of the query.
-fn searched_also_line(
-    related_without_match: usize,
-    linked_without_match: &[String],
-) -> Option<String> {
+/// The one line of a compact answer about what else was searched: how many
+/// related projects held no match (the API returned no row for them), and
+/// what there is to say of each other source: a linked workspace with no
+/// match, one that was not read, rows that are not shown. "No match" is
+/// said only of a source the API returned nothing for.
+fn searched_also_line(related_without_match: usize, notes: &[String]) -> Option<String> {
     let mut parts = Vec::new();
     match related_without_match {
         0 => {}
-        1 => parts.push("1 related project".to_string()),
-        count => parts.push(format!("{count} related projects")),
+        1 => parts.push("1 related project (no match)".to_string()),
+        count => parts.push(format!("{count} related projects (no match)")),
     }
-    match linked_without_match {
-        [] => {}
-        [name] => parts.push(format!("linked workspace {name}")),
-        names => parts.push(format!("linked workspaces {}", names.join(", "))),
+    parts.extend(notes.iter().cloned());
+    if parts.is_empty() {
+        return None;
     }
-    (!parts.is_empty()).then(|| format!("Also searched {}: no match.", parts.join(" and ")))
+    let mut line = format!("Also searched: {}.", parts.join("; "));
+    if notes.iter().any(|note| note.contains("not shown")) {
+        line.push_str(
+            " Rows not shown were returned for the query but their text here does not show a match; explain: true lists them.",
+        );
+    }
+    Some(line)
 }
 
 fn append_related_skip(text: &mut String, structured: &mut Value, skipped: Option<&RelatedSkip>) {
@@ -10194,18 +10232,21 @@ fn related_hit_snippet(hit: &mcp_types::api::SearchResult) -> String {
         .unwrap_or_default()
 }
 
-/// Append the related-project section to the readable and structured output,
-/// and say how many projects it shows. With a `verifier` (the compact
-/// answer) a row is shown only when its own text holds the query, with that
-/// line and its number, and a project none of whose rows do is left out.
+/// Append the related-project section to the readable and structured output.
+/// With a `verifier` (the compact answer) a row is listed only when its own
+/// text shows it is a match, with that line and its number. Rows that are
+/// not listed are never called "no match": the returned notes say, per
+/// project, how many rows are not shown. A project that counted matches
+/// without rows (a count or paths answer) is listed with its count.
 fn append_related_project_results(
     text: &mut String,
     structured: &mut Value,
     sections: &[RelatedProjectHits],
     verifier: Option<&RowVerifier>,
-) -> usize {
+) -> Vec<String> {
     let mut listed = String::new();
     let mut payload = Vec::new();
+    let mut notes = Vec::new();
     for section in sections {
         let mut rows = String::new();
         let mut hits = Vec::new();
@@ -10233,11 +10274,24 @@ fn append_related_project_results(
                 "snippet": snippet,
             }));
         }
-        if verifier.is_some() && hits.is_empty() {
+        let not_shown = section.hits.len() - hits.len();
+        if not_shown > 0 {
+            notes.push(format!(
+                "related project {}: {not_shown} row(s) not shown",
+                section.project.name
+            ));
+        }
+        // Rows were returned and none is listed: the note above says so.
+        if verifier.is_some() && hits.is_empty() && !section.hits.is_empty() {
             continue;
         }
+        let shown_here = if hits.len() < section.total && !hits.is_empty() {
+            format!(", {} shown here", hits.len())
+        } else {
+            String::new()
+        };
         listed.push_str(&format!(
-            "  {} ({}): {} hit(s)\n",
+            "  {} ({}): {} hit(s){shown_here}\n",
             section.project.name, section.project.id, section.total
         ));
         listed.push_str(&rows);
@@ -10248,19 +10302,17 @@ fn append_related_project_results(
             "results": hits,
         }));
     }
-    if payload.is_empty() {
-        return 0;
+    if !payload.is_empty() {
+        text.push_str(
+            "\n[RELATED_PROJECTS] Also found in related projects of this session (the primary project's results come first):\n",
+        );
+        text.push_str(&listed);
+        text.push_str("Search one related project fully with project_id=<its id>.\n");
+        if let Some(object) = structured.as_object_mut() {
+            object.insert("related_project_results".to_string(), Value::Array(payload));
+        }
     }
-    let shown = payload.len();
-    text.push_str(
-        "\n[RELATED_PROJECTS] Also found in related projects of this session (the primary project's results come first):\n",
-    );
-    text.push_str(&listed);
-    text.push_str("Search one related project fully with project_id=<its id>.\n");
-    if let Some(object) = structured.as_object_mut() {
-        object.insert("related_project_results".to_string(), Value::Array(payload));
-    }
-    shown
+    notes
 }
 
 async fn run_search_for_mode(
@@ -15634,6 +15686,7 @@ impl SearchTool {
         }
         let row_verifier = strict_answer.then(|| RowVerifier::new(&input.query, executed_mode));
         let mut related_without_match = 0usize;
+        let mut searched_notes: Vec<String> = Vec::new();
         if let Some(primary_id) = resolved_project_id.filter(|_| related_pass_allowed) {
             let _related_stage = StageTimer::new("related_wait_ms");
             let pass = match related_pass.take() {
@@ -15651,14 +15704,16 @@ impl SearchTool {
                 "related_with_hits",
                 Value::from(outcome.sections.len() as u64),
             );
-            let shown = append_related_project_results(
+            let notes = append_related_project_results(
                 &mut text,
                 &mut structured,
                 &outcome.sections,
                 row_verifier.as_ref(),
             );
             if strict_answer {
-                related_without_match = outcome.searched.saturating_sub(shown);
+                // The projects that answered with no row and no count.
+                related_without_match = outcome.searched.saturating_sub(outcome.sections.len());
+                searched_notes.extend(notes);
             }
             append_related_skip(&mut text, &mut structured, outcome.skipped.as_ref());
         }
@@ -15666,16 +15721,17 @@ impl SearchTool {
 
         // Shared knowledge: the code the API found in the workspaces linked to this one,
         // after this workspace's own results.
-        let linked_without_match = crate::domains::linked_workspaces::append_linked_code(
+        searched_notes.extend(crate::domains::linked_workspaces::append_linked_code(
             &mut text,
             &mut structured,
             &result.linked_results,
             &result.linked_workspaces,
             row_verifier.as_ref(),
-        );
-        // What else was searched and held no match of the query, in a line.
+        ));
+        // What else was searched, in a line: what held no match, what was
+        // not read, and how many returned rows are not shown.
         let searched_also = strict_answer
-            .then(|| searched_also_line(related_without_match, &linked_without_match))
+            .then(|| searched_also_line(related_without_match, &searched_notes))
             .flatten();
         if let Some(line) = searched_also.as_deref() {
             if !text.is_empty() && !text.ends_with('\n') {

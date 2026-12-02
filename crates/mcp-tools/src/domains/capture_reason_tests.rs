@@ -41,8 +41,22 @@ const DECISIONS: &str = "POST /api/v1/memory/decisions ";
 /// for byte.
 type Request = (String, String);
 
+/// How the mock API answers.
+#[derive(Clone, Copy, Default)]
+struct Api {
+    /// A route answered with 404, as an older API without it would.
+    missing: Option<&'static str>,
+    /// Return the request's `metadata` in the created event, as an API that
+    /// echoes what it stored does.
+    echoes_metadata: bool,
+}
+
 /// Answers every request with a created item until the client goes quiet.
 fn serve(listener: tokio::net::TcpListener) -> tokio::task::JoinHandle<Vec<Request>> {
+    serve_as(listener, Api::default())
+}
+
+fn serve_as(listener: tokio::net::TcpListener, api: Api) -> tokio::task::JoinHandle<Vec<Request>> {
     mcp_client::spawn_with_task_context(async move {
         let mut requests = Vec::new();
         while let Ok(Ok((mut socket, _))) =
@@ -78,6 +92,12 @@ fn serve(listener: tokio::net::TcpListener) -> tokio::task::JoinHandle<Vec<Reque
             let body_start = (head_end + 4).min(request.len());
             let body_end = (body_start + length).min(request.len());
             let body = String::from_utf8_lossy(&request[body_start..body_end]).to_string();
+            let not_found = api.missing.is_some_and(|route| line.contains(route));
+            let stored_metadata = serde_json::from_str::<Value>(&body)
+                .ok()
+                .filter(|_| api.echoes_metadata)
+                .map(|body| body["metadata"].clone())
+                .unwrap_or_else(|| json!({}));
             requests.push((line, body));
             // One answer serves every request: the fields the API returns
             // for a created event, and those a scope lookup reads (values
@@ -88,13 +108,18 @@ fn serve(listener: tokio::net::TcpListener) -> tokio::task::JoinHandle<Vec<Reque
                 "event_type": "decision", "source_type": "mcp",
                 "title": "Keep the ledger in Postgres", "summary": "Keep the ledger in Postgres",
                 "content": "One store for the ledger.", "content_preview": null,
-                "occurred_at": "2026-01-01T00:00:00Z", "metadata": {}, "tags": [],
+                "occurred_at": "2026-01-01T00:00:00Z", "metadata": stored_metadata, "tags": [],
                 "status": "pending", "is_personal": true,
                 "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
             }})
             .to_string();
+            let (status, reply) = if not_found {
+                ("404 Not Found", json!({"error": "not found"}).to_string())
+            } else {
+                ("200 OK", reply)
+            };
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                 reply.len()
             );
             socket
@@ -163,9 +188,13 @@ impl Captured {
     }
 }
 
-async fn capture(through: Through, mut call: Value) -> Captured {
+async fn capture(through: Through, call: Value) -> Captured {
+    capture_from(through, call, Api::default()).await
+}
+
+async fn capture_from(through: Through, mut call: Value, api: Api) -> Captured {
     let (client, session, listener) = session().await;
-    let server = serve(listener);
+    let server = serve_as(listener, api);
     call["workspace_id"] = json!(WORKSPACE);
     call["project_id"] = json!(PROJECT);
     let result = match through {
@@ -544,4 +573,313 @@ async fn validation_is_what_it_was() {
         .await
         .expect_err("refused");
     assert!(error.to_string().contains("content"), "{error}");
+}
+
+// ---------------------------------------------------------------------------
+// Second review of this change
+// ---------------------------------------------------------------------------
+
+/// Text that must never leave the request it was sent in.
+const SECRET_RATIONALE: &str = "sentinel-rationale-7f3a";
+const SECRET_ALTERNATIVE: &str = "sentinel-alternative-9c1e";
+const SECRET_CONTENT: &str = "sentinel-content-2b8d";
+
+/// Everything logged on this thread while it lives, at every level.
+#[derive(Clone, Default)]
+struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("logs").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logs {
+    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let logs = Self::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().expect("logs")).to_string()
+    }
+}
+
+fn secret_decision() -> Value {
+    json!({"event_type": "decision", "title": "Keep the ledger in Postgres",
+           "content": SECRET_CONTENT, "is_personal": true,
+           "rationale": SECRET_RATIONALE, "alternatives": [SECRET_ALTERNATIVE]})
+}
+
+#[tokio::test]
+async fn a_capture_is_logged_by_its_route_and_size_never_by_its_text() {
+    // With debug logging on, the whole request body was logged: a personal
+    // decision's rationale and alternatives went to stderr.
+    for (through, route, api) in [
+        (
+            Through::CaptureTool,
+            "/api/v1/memory/events",
+            Api::default(),
+        ),
+        (
+            Through::SessionAction,
+            "/api/v1/memory/decisions",
+            Api::default(),
+        ),
+        // The typed route's fallback writes an event too.
+        (
+            Through::SessionAction,
+            "/api/v1/memory/events",
+            Api {
+                missing: Some("/memory/decisions"),
+                ..Api::default()
+            },
+        ),
+    ] {
+        let (logs, guard) = Logs::capture();
+        let captured = capture_from(through, secret_decision(), api).await;
+        drop(guard);
+        // The text was sent.
+        assert!(
+            captured
+                .writes
+                .iter()
+                .any(|(_, body)| body.contains(SECRET_RATIONALE)),
+            "{through:?}"
+        );
+        let logged = logs.text();
+        // The request is still logged, by where it went and how large it was.
+        let line = logged
+            .lines()
+            .find(|line| line.contains(&format!("{route} body: ")))
+            .unwrap_or_else(|| panic!("{through:?}: the request is logged: {logged}"));
+        assert!(line.contains(" bytes"), "{line}");
+        for secret in [SECRET_RATIONALE, SECRET_ALTERNATIVE, SECRET_CONTENT] {
+            assert!(!logged.contains(secret), "{through:?}: {secret} was logged");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refused_alternatives_value_is_named_by_its_type_and_not_repeated() {
+    // An object, or a JSON string that is not a list, was repeated whole in
+    // the refusal.
+    for alternatives in [
+        json!({"option": "MySQL", "rejected_reason": SECRET_ALTERNATIVE}),
+        json!(format!("\"{SECRET_ALTERNATIVE}\"")),
+        json!(format!("{{\"option\": \"{SECRET_ALTERNATIVE}\"}}")),
+    ] {
+        for through in [Through::CaptureTool, Through::SessionAction] {
+            let (client, session, listener) = session().await;
+            let server = serve(listener);
+            let mut call = with(plain_decision(), json!({"alternatives": alternatives}));
+            call["workspace_id"] = json!(WORKSPACE);
+            call["project_id"] = json!(PROJECT);
+            let error = match through {
+                Through::CaptureTool => {
+                    SessionCaptureTool::new(client, session).execute(call).await
+                }
+                Through::SessionAction => {
+                    call["action"] = json!("capture");
+                    SessionTool::new(client, session, mcp_types::atlas_layer::noop_layer())
+                        .execute(call)
+                        .await
+                }
+            }
+            .expect_err("refused")
+            .to_string();
+            assert!(!error.contains(SECRET_ALTERNATIVE), "{through:?}: {error}");
+            assert!(error.contains("`alternatives`"), "{through:?}: {error}");
+            let writes: Vec<Request> = server
+                .await
+                .expect("server")
+                .into_iter()
+                .filter(|(line, _)| !line.starts_with("GET "))
+                .collect();
+            assert!(writes.is_empty(), "nothing is written: {writes:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_typed_routes_fallback_also_stores_the_reason_under_metadata_decision() {
+    // An API without the typed decision route: the decision is stored as an
+    // event. The typed request goes first, as before, and the event keeps
+    // the structured fields in its provenance, as before; it now carries the
+    // reason under metadata.decision too, where every other event has it.
+    let captured = capture_from(
+        Through::SessionAction,
+        with(
+            plain_decision(),
+            json!({"rationale": "The team already runs it.", "alternatives": ["MySQL"]}),
+        ),
+        Api {
+            missing: Some("/memory/decisions"),
+            ..Api::default()
+        },
+    )
+    .await;
+    assert_eq!(captured.writes.len(), 2, "{:?}", captured.writes);
+    assert!(captured.writes[0].0.starts_with(DECISIONS));
+    assert_eq!(captured.writes[0].1, RECORDED_TYPED_DECISION);
+    assert!(captured.writes[1].0.starts_with(EVENTS));
+    let (rest, block) = without_decision_block(&captured.writes[1].1);
+    assert_eq!(
+        block,
+        json!({"rationale": "The team already runs it.",
+               "alternatives": [{"option": "MySQL"}]})
+    );
+    assert_eq!(
+        rest["metadata"],
+        json!({"importance": "medium", "original_type": "decision",
+               "source": "mcp_auto_capture"})
+    );
+    assert_eq!(
+        rest["provenance"]["structured"]["rationale"],
+        "The team already runs it."
+    );
+    assert_eq!(rest["provenance"]["source"], "create_decision_fallback");
+    assert!(captured.text().contains("[PARTIAL]"), "{}", captured.text());
+}
+
+#[tokio::test]
+async fn an_alternative_that_is_not_text_is_refused_before_anything_is_written() {
+    // 7, null and a nested list were stored as alternatives.
+    for (alternatives, named) in [
+        (json!([7, null, ["X"]]), "alternatives[0]"),
+        (json!(["MySQL", null]), "alternatives[1]"),
+        (
+            json!(["MySQL", {"rejected_reason": SECRET_ALTERNATIVE}]),
+            "alternatives[1]",
+        ),
+        (
+            json!([{"option": 7, "rejected_reason": SECRET_ALTERNATIVE}]),
+            "alternatives[0]",
+        ),
+    ] {
+        for (through, call) in [
+            (Through::CaptureTool, plain_decision()),
+            (
+                Through::SessionAction,
+                json!({"event_type": "note", "title": "Ledger note", "content": "Body"}),
+            ),
+        ] {
+            let (client, session, listener) = session().await;
+            let server = serve(listener);
+            let mut call = with(call, json!({"alternatives": alternatives}));
+            call["workspace_id"] = json!(WORKSPACE);
+            call["project_id"] = json!(PROJECT);
+            let error = match through {
+                Through::CaptureTool => {
+                    SessionCaptureTool::new(client, session).execute(call).await
+                }
+                Through::SessionAction => {
+                    call["action"] = json!("capture");
+                    SessionTool::new(client, session, mcp_types::atlas_layer::noop_layer())
+                        .execute(call)
+                        .await
+                }
+            }
+            .expect_err("refused")
+            .to_string();
+            assert!(error.contains(named), "{through:?}: {error}");
+            assert!(!error.contains(SECRET_ALTERNATIVE), "{through:?}: {error}");
+            let writes: Vec<Request> = server
+                .await
+                .expect("server")
+                .into_iter()
+                .filter(|(line, _)| !line.starts_with("GET "))
+                .collect();
+            assert!(writes.is_empty(), "nothing is written: {writes:?}");
+        }
+    }
+    // A string, and an object that names its option as the API reads it,
+    // are sent as given.
+    let given = json!(["MySQL", {"option": "SQLite", "rejected_reason": "One writer."}]);
+    let captured = capture(
+        Through::CaptureTool,
+        with(plain_decision(), json!({"alternatives": given})),
+    )
+    .await;
+    let (_, block) = without_decision_block(captured.body(EVENTS));
+    assert_eq!(block, json!({"alternatives": given}));
+}
+
+#[tokio::test]
+async fn the_answers_text_is_unchanged_and_its_structured_content_is_the_apis_event() {
+    // The answer's text says nothing about a reason. Its structured content
+    // is the event as the API returned it, as it always was: an API that
+    // returns the event's metadata returns the reason in it.
+    let api = Api {
+        echoes_metadata: true,
+        ..Api::default()
+    };
+    let plain = capture_from(Through::CaptureTool, plain_decision(), api).await;
+    let with_reason = capture_from(
+        Through::CaptureTool,
+        with(
+            plain_decision(),
+            json!({"rationale": "The team already runs it."}),
+        ),
+        api,
+    )
+    .await;
+    assert_eq!(with_reason.text(), plain.text());
+    let structured = |captured: &Captured| {
+        captured
+            .result
+            .structured_content
+            .clone()
+            .expect("structured")
+    };
+    assert_eq!(
+        structured(&with_reason)["metadata"]["decision"],
+        json!({"rationale": "The team already runs it."})
+    );
+    let mut same = structured(&with_reason);
+    same["metadata"]
+        .as_object_mut()
+        .expect("metadata")
+        .remove("decision");
+    assert_eq!(same, structured(&plain));
+}
+
+#[test]
+fn argument_shaping_treats_the_new_arguments_as_it_treats_the_others() {
+    // What the server does to every declared argument before a tool reads
+    // it, shown on an old argument beside a new one.
+    let client = ContextStreamClient::new(mcp_types::Config::default());
+    let session = Arc::new(SessionManager::new(
+        client.clone(),
+        mcp_types::Config::default(),
+    ));
+    let schema = SessionCaptureTool::new(client, session).input_schema();
+    // An object given for a text argument is read for its id.
+    let mut call = json!({"title": {"id": "A", "why": "B"}, "content": "Body",
+                          "rationale": {"id": "A", "why": "B"}});
+    crate::input_shape::normalize_arguments(&schema, &mut call);
+    assert_eq!(call["title"], call["rationale"]);
+    // A string that is not a list is one item, for tags and alternatives.
+    let mut call = json!({"title": "T", "content": "Body", "tags": "[bad]",
+                          "alternatives": "[bad]"});
+    crate::input_shape::normalize_arguments(&schema, &mut call);
+    assert_eq!(call["tags"], json!(["[bad]"]));
+    assert_eq!(call["alternatives"], json!(["[bad]"]));
+    // A misspelling of a new name is refused with the name meant, as a
+    // misspelling of an old name is.
+    let near = crate::input_shape::mistyped_arguments(
+        &schema,
+        &json!({"title": "T", "content": "Body", "rationle": "R", "titel": "T"}),
+    );
+    assert_eq!(near.len(), 2, "{near:?}");
 }

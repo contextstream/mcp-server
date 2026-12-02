@@ -67,6 +67,7 @@ pub const ROLLUP_RULES: &[&str] = &["all", "any", "at_least"];
 /// Where a list comes from: `kind` of a [`ListSource`].
 pub const SOURCE_KINDS: &[&str] = &[
     "rows", "csv", "audience", "sheet", "excel", "notion", "linear", "issues", "jira", "mail",
+    "table",
 ];
 /// Where a requirement check's document comes from: `kind` of a
 /// [`RunDocument`].
@@ -278,6 +279,11 @@ pub enum ListSource {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
+    /// A decision table of the workspace that the caller may see: a list
+    /// ContextStream keeps whole (every row and column), made in the Decision
+    /// Tables tab, keyed as the table keys its rows. A run over one becomes
+    /// that question's column of the table.
+    Table { table_id: Uuid },
 }
 
 /// The document a requirement check reads each requirement of a list
@@ -553,6 +559,27 @@ impl ContextStreamClient {
             "model": model,
         }));
         self.post(&question_path(question_id, "/trial"), body).await
+    }
+
+    /// The decision tables the caller can see: lists the workspace keeps whole,
+    /// most recently changed first, each with its columns, row count and how
+    /// many questions are asked about it (`{tables: [...]}`). Endpoint:
+    /// `GET /decision-tables?workspace_id&archived&limit`.
+    pub async fn list_decision_tables(
+        &self,
+        workspace_id: Option<Uuid>,
+        archived: bool,
+        limit: Option<i64>,
+    ) -> Result<Value> {
+        let workspace_id = self.question_workspace(workspace_id).await?;
+        let mut path = format!("/decision-tables?workspace_id={workspace_id}");
+        if archived {
+            path.push_str("&archived=true");
+        }
+        if let Some(limit) = limit.filter(|limit| *limit > 0) {
+            path.push_str(&format!("&limit={limit}"));
+        }
+        self.get(&path).await
     }
 
     /// The starter templates a workspace copies: `{templates: [{key, name,
@@ -925,6 +952,7 @@ mod tests {
                 "mail",
             ),
             (json!({"kind": "mail", "address": "ada@acme.dev"}), "mail"),
+            (json!({"kind": "table", "table_id": Uuid::nil()}), "table"),
         ] {
             let source: ListSource = serde_json::from_value(sent.clone()).unwrap();
             assert_eq!(serde_json::to_value(&source).unwrap(), sent, "{kind}");

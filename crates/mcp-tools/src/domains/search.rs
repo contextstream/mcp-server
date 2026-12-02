@@ -9744,6 +9744,30 @@ fn strict_no_results_text(query: &str, mode: SearchMode, query_time_ms: Option<i
     )
 }
 
+/// The headline of a compact answer whose own project has no row while
+/// other sources returned some: the miss is said of this project, with the
+/// sources that returned rows and how many, and no advice to try another
+/// mode above rows that answer the query.
+fn strict_no_results_here_text(
+    query: &str,
+    mode: SearchMode,
+    query_time_ms: Option<i64>,
+    other_sources: &[(String, usize)],
+) -> String {
+    let timing = query_time_ms
+        .map(|ms| format!(", {ms} ms"))
+        .unwrap_or_default();
+    let sources = other_sources
+        .iter()
+        .map(|(source, rows)| format!("{source} ({rows})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "No results in this project for \"{query}\" ({}{timing}). Rows came back from: {sources}.\n",
+        mode.as_str()
+    )
+}
+
 /// Whether a mode's rows are matches of the text itself rather than ranked
 /// by meaning.
 fn mode_matches_text(mode: SearchMode) -> bool {
@@ -14189,6 +14213,7 @@ impl SearchTool {
             resolved_limit,
             resolved_offset,
         );
+        crate::domains::scope::reconcile_total_with_rows(&mut result, resolved_offset);
         let dedup_count = crate::domains::scope::deduplicate_results(&mut result);
         let file_level_folds = crate::domains::scope::fold_file_level_twins(&mut result);
         if file_level_folds > 0 {
@@ -14709,6 +14734,10 @@ impl SearchTool {
             }
         }
 
+        // The headline counts the rows it shows: a total its own page
+        // contradicts is corrected to the rows.
+        crate::domains::scope::reconcile_total_with_rows(&mut result, resolved_offset);
+
         // Recalculate no_hits after local enrichment
         let mut no_hits = result.total.unwrap_or(result.results.len() as i64) == 0;
 
@@ -15153,6 +15182,8 @@ impl SearchTool {
         // said here in the compact answer: before the rows, so that a cut
         // for size takes rows and not the notice.
         let mut strict_notice_at = text.len();
+        // Where a compact answer says "No results", if it does.
+        let mut strict_miss_headline: Option<(usize, usize)> = None;
 
         let health_footer = if let Some(health) = index_health.as_ref() {
             if should_surface_index_health_before_results(health, no_hits, scope_invalid) {
@@ -15278,11 +15309,12 @@ impl SearchTool {
                     .unwrap_or_default();
 
                 if strict_answer {
-                    text.push_str(&strict_no_results_text(
-                        &input.query,
-                        executed_mode,
-                        result.query_time_ms,
-                    ));
+                    let headline =
+                        strict_no_results_text(&input.query, executed_mode, result.query_time_ms);
+                    // Where the miss is said: another source may still
+                    // return rows, and then it is said of this project only.
+                    strict_miss_headline = Some((text.len(), text.len() + headline.len()));
+                    text.push_str(&headline);
                 } else if literal_check_found_nothing(&result) {
                     // The [LITERAL] line above says every file was read.
                     text.push_str(&format!(
@@ -15986,6 +16018,8 @@ impl SearchTool {
         let row_verifier = strict_answer.then(|| RowVerifier::new(&input.query, executed_mode));
         let mut related_without_match = 0usize;
         let mut searched_notes: Vec<String> = Vec::new();
+        // The other sources that returned rows, and how many each.
+        let mut other_sources: Vec<(String, usize)> = Vec::new();
         if let Some(primary_id) = resolved_project_id.filter(|_| related_pass_allowed) {
             let _related_stage = StageTimer::new("related_wait_ms");
             let pass = match related_pass.take() {
@@ -16014,6 +16048,12 @@ impl SearchTool {
                 related_without_match = outcome.searched.saturating_sub(outcome.sections.len());
                 searched_notes.extend(notes);
             }
+            other_sources.extend(outcome.sections.iter().map(|section| {
+                (
+                    format!("related project {}", section.project.name),
+                    section.total.max(section.hits.len()),
+                )
+            }));
             match outcome.skipped.as_ref().filter(|_| strict_answer) {
                 // Related projects that were not searched: the absence of
                 // their rows is not an answer.
@@ -16023,6 +16063,10 @@ impl SearchTool {
                     let line = line.trim_start_matches('\n');
                     text.insert_str(strict_notice_at, line);
                     strict_notice_at += line.len();
+                    if let Some((start, end)) = strict_miss_headline.as_mut() {
+                        *start += line.len();
+                        *end += line.len();
+                    }
                 }
                 None => append_related_skip(&mut text, &mut structured, outcome.skipped.as_ref()),
             }
@@ -16038,6 +16082,32 @@ impl SearchTool {
             &result.linked_workspaces,
             row_verifier.as_ref(),
         ));
+        for hit in &result.linked_results {
+            let name = hit
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("workspace_name"))
+                .and_then(Value::as_str)
+                .map(|name| format!("linked workspace {name}"))
+                .unwrap_or_else(|| "a linked workspace".to_string());
+            match other_sources.iter_mut().find(|(source, _)| *source == name) {
+                Some((_, rows)) => *rows += 1,
+                None => other_sources.push((name, 1)),
+            }
+        }
+        // A miss is said of this project only when another source returned
+        // rows: the answer never opens with a plain "No results" above them.
+        if let Some((start, end)) = strict_miss_headline.filter(|_| !other_sources.is_empty()) {
+            text.replace_range(
+                start..end,
+                &strict_no_results_here_text(
+                    &input.query,
+                    executed_mode,
+                    result.query_time_ms,
+                    &other_sources,
+                ),
+            );
+        }
         // What else was searched, in a line: what held no match, what was
         // not read, and how many returned rows are not shown.
         let searched_also = strict_answer

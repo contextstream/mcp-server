@@ -1434,6 +1434,27 @@ pub fn clamp_total_to_final_page(
     false
 }
 
+/// Make the total agree with the page it came with. The rows are evidence:
+/// a total of zero beside a row, a total smaller than the rows from the
+/// page's offset, or a negative total is the server contradicting its own
+/// page, and the answer would print "No results" above rows, or a count
+/// smaller than what it lists. Returns whether the total changed.
+pub fn reconcile_total_with_rows(response: &mut SearchResponse, offset: Option<i64>) -> bool {
+    let shown = response.results.len().max(response.paths.len()) as i64;
+    let floor = if shown > 0 {
+        offset.unwrap_or(0).max(0) + shown
+    } else {
+        0
+    };
+    match response.total {
+        Some(total) if total < floor => {
+            response.total = Some(floor);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Deduplicate the paths list by canonical form.
 pub fn deduplicate_paths(response: &mut SearchResponse) -> usize {
     use std::collections::HashSet;

@@ -10247,17 +10247,23 @@ mod scope_widening_tests {
         .expect("the search answers");
         let text = text_of(&result);
         assert!(!text.contains("No results for \"handle_upload\""), "{text}");
-        assert!(
-            text.starts_with("No results in this project for \"handle_upload\""),
-            "{text}"
+        // The line that says the miss says it of this project, and names
+        // the source that returned a row. (A note about the lookup may
+        // stand above it.)
+        let headline = text
+            .lines()
+            .find(|line| line.starts_with("No results"))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(
+            headline,
+            "No results in this project for \"handle_upload\" (keyword, 12 ms). Rows came back from: linked workspace Product (1)."
         );
         assert!(!text.contains("Try mode="), "{text}");
-        let headline_end = text.find('\n').unwrap_or(text.len());
-        assert!(text[..headline_end].contains("Product"), "{text}");
+        let headline_at = text.find(headline).unwrap();
         let row_at = text
             .find("lib/upload.rs:41")
             .unwrap_or_else(|| panic!("{text}"));
-        assert!(row_at > headline_end, "{text}");
+        assert!(row_at > headline_at, "{text}");
         let structured = result.structured_content.as_ref().unwrap();
         assert_eq!(structured["results"], json!([]), "{structured}");
         assert_eq!(
@@ -10312,7 +10318,8 @@ mod scope_widening_tests {
             let structured = result.structured_content.as_ref().unwrap();
             assert!(!text.contains("No results"), "{query}: {text}");
             assert!(
-                text.starts_with(&format!("{rows} result")),
+                text.lines()
+                    .any(|line| line.starts_with(&format!("{rows} result"))),
                 "{query}: {text}"
             );
             assert!(text.contains("src/a.rs:8"), "{query}: {text}");

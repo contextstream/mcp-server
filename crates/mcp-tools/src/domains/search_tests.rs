@@ -12063,6 +12063,233 @@ mod scope_widening_tests {
         );
     }
 
+    /// Following `next_offset` over a stable result returns every row
+    /// exactly once and ends, at every cut for size: rows re-ranked before
+    /// the cut (exact rows first), the last page with no offset of the
+    /// API's, and a paths answer whose page counts files. A text page cut for
+    /// its budget says how many paths it lists and where the next start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn following_next_offset_returns_every_row_once_and_ends() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        const ROWS: usize = 300;
+        const PATHS: usize = 150;
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if !line.contains("/search/") {
+                return (404, json!({"error": "not found"}).to_string());
+            }
+            let request: Value = serde_json::from_str(body).unwrap_or_default();
+            let offset = request["offset"].as_u64().unwrap_or(0) as usize;
+            let limit = request["limit"].as_u64().unwrap_or(10) as usize;
+            if request["output_format"] == "paths" {
+                let end = (offset + limit).min(PATHS);
+                let paths: Vec<String> = (offset..end)
+                    .map(|n| format!("src/{n:03}/{}.rs", "q".repeat(228)))
+                    .collect();
+                let mut answer = json!({"paths": paths, "total": PATHS, "results": []});
+                if end < PATHS {
+                    answer["next_offset"] = json!(end);
+                    answer["has_more"] = json!(true);
+                }
+                return (200, answer.to_string());
+            }
+            let end = (offset + limit).min(ROWS);
+            let rows: Vec<Value> = (offset..end)
+                .map(|n| {
+                    let exact = n % 2 == 1;
+                    json!({
+                        "id": format!("r{n}"), "file_path": format!("src/row_{n:03}.rs"),
+                        "start_line": 1, "score": 1.0 - n as f64 / 1_000.0,
+                        "content": if exact {
+                            format!("connection reset by peer {}", "x".repeat(1_500))
+                        } else {
+                            format!("socket closed {}", "y".repeat(1_500))
+                        },
+                        "metadata": if exact {
+                            json!({"literal_match": "exact", "literal_verified": true})
+                        } else {
+                            json!({"literal_match": "none", "literal_verified": false})
+                        },
+                    })
+                })
+                .collect();
+            let mut answer = json!({
+                "results": rows, "total": ROWS,
+                "literal_match": {"found": true, "complete": true, "whole_query": true,
+                    "lines": ROWS / 2, "files": ROWS / 2,
+                    "statement": "Every committed indexed file was checked."},
+            });
+            if end < ROWS {
+                answer["next_offset"] = json!(end);
+                answer["has_more"] = json!(true);
+            }
+            (200, answer.to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let page = |arguments: Value| {
+            let tool = &tool;
+            async move {
+                let result =
+                    mcp_client::run_with_auth_override(key_only_auth(), || tool.execute(arguments))
+                        .await
+                        .expect("the search answers");
+                (
+                    text_of(&result),
+                    result.structured_content.clone().expect("structured"),
+                )
+            }
+        };
+
+        // Rows, re-ranked before the cut, over the API's last page too.
+        let mut seen: Vec<String> = Vec::new();
+        let mut offset = 0u64;
+        let mut cut = false;
+        for _ in 0..200 {
+            let (_, structured) = page(json!({"query": "connection reset by peer",
+                "mode": "hybrid", "limit": 100, "offset": offset}))
+            .await;
+            cut |= structured.get("structured_budget").is_some();
+            for row in structured["results"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+            {
+                seen.push(row["file_path"].as_str().unwrap_or_default().to_string());
+            }
+            if structured["has_more"] != true {
+                break;
+            }
+            let next = structured["next_offset"].as_u64().unwrap_or_else(|| {
+                panic!(
+                    "more rows and no next offset: {}",
+                    structured["structured_budget"]
+                )
+            });
+            assert!(
+                next > offset,
+                "no progress at {offset}: {}",
+                structured["structured_budget"]
+            );
+            offset = next;
+        }
+        assert!(cut, "the pages are cut for size");
+        let mut unique = seen.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), seen.len(), "a row came twice");
+        assert_eq!(seen.len(), ROWS, "every row once");
+
+        // Paths of an exhaustive search: the page counts files.
+        let mut seen: Vec<String> = Vec::new();
+        let mut offset = 0u64;
+        let mut first_text = None;
+        for _ in 0..200 {
+            let (text, structured) = page(json!({"query": "reset_peer_fn", "mode": "exhaustive",
+                "output_format": "paths", "limit": 100, "offset": offset}))
+            .await;
+            first_text.get_or_insert(text);
+            for path in structured["paths"].as_array().cloned().unwrap_or_default() {
+                seen.push(path.as_str().unwrap_or_default().to_string());
+            }
+            if structured["has_more"] != true {
+                break;
+            }
+            let next = structured["next_offset"].as_u64().expect("next offset");
+            assert!(next > offset, "no progress at {offset}");
+            offset = next;
+        }
+        let mut unique = seen.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), seen.len(), "a path came twice");
+        assert_eq!(seen.len(), PATHS, "every path once");
+
+        // The text of the first paths page: cut for its budget, it counts
+        // the paths it lists and says where the next start, for a client
+        // that has no structured half.
+        let text = first_text.unwrap();
+        let listed = text
+            .lines()
+            .filter(|line| line.split_once(". src/").is_some())
+            .count();
+        assert!(listed < 100, "the text is cut: {listed}");
+        assert!(
+            text.starts_with(&format!("{listed} of ")),
+            "{}",
+            &text[..200]
+        );
+        assert!(
+            text.contains(&format!("offset={listed}")),
+            "{}",
+            &text[text.len() - 400..]
+        );
+        assert!(
+            !text.contains("structured `paths`"),
+            "{}",
+            &text[text.len() - 400..]
+        );
+    }
+
+    /// Minimal is where a row is: a code row's `title` that holds a line of
+    /// source is text too, and is not carried, in either half.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_minimal_row_carries_no_title_text() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({"results": [{"id": "x", "file_path": "src/a.rs", "start_line": 7,
+                        "title": "let secret = compute_token_body();",
+                        "metadata": {"literal_match": "exact", "literal_verified": true}}],
+                        "total": 1})
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "compute_token", "mode": "keyword",
+                                "output_format": "minimal"}))
+        })
+        .await
+        .expect("the search answers");
+        let text = text_of(&result);
+        let structured = result.structured_content.clone().expect("structured");
+        assert_eq!(
+            structured["results"][0]["file_path"], "src/a.rs",
+            "{structured}"
+        );
+        assert!(
+            structured["results"][0].get("title").is_none(),
+            "{structured}"
+        );
+        assert!(!text.contains("compute_token_body"), "{text}");
+    }
+
+    /// A word that starts with the letters of a question word is not a
+    /// question: `island` is not routed as one.
+    #[test]
+    fn a_word_is_not_a_question_for_its_first_letters() {
+        let (island, _) = recommend_search_mode("island", None);
+        let (word, _) = recommend_search_mode("upload", None);
+        assert_eq!(island, word, "island");
+        let (question, _) = recommend_search_mode("is the upload size limit checked", None);
+        assert_ne!(question, SearchMode::Keyword);
+    }
+
     /// An exhaustive search of an identifier that names no format resolves
     /// to `minimal`: the compact answer follows the format the search
     /// resolved to, so its rows carry no text.

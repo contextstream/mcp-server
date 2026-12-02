@@ -641,6 +641,8 @@ mod tests {
         (
             QueryKind::Glob,
             &[
+                "file?.rs",
+                "[ab].rs",
                 "**/merge_*.go",
                 "routers/api/v1/repo/*_test.go",
                 "web_src/js/**/*.vue",
@@ -664,6 +666,9 @@ mod tests {
         (
             QueryKind::Regex,
             &[
+                "foo{2,4}",
+                "foo|bar",
+                "^https://example\\.com/\\d+$",
                 "func IsErr\\w+NotExist\\(",
                 "globallock\\.(Lock|TryLock)AndDo\\(",
                 "setting\\.Service\\.Disable\\w+",
@@ -715,12 +720,17 @@ mod tests {
                 "`cargo build --release`",
                 "\"TODO: remove\"",
                 "'*.rs'",
+                // An escaped quote inside is part of the literal.
+                "\"log \\\"file\\\" missing\"",
+                "'it\\'s not mergeable'",
             ],
         ),
         // One word to find as it is written. A Windows path, a URL and a code expression are not patterns, whatever marks they hold.
         (
             QueryKind::Symbol,
             &[
+                "\\\\server\\share\\src.rs",
+                "目录配置.rs",
                 "IsMergeStyleAllowed",
                 "CheckPullMergeable",
                 "GetUserByName",
@@ -789,6 +799,8 @@ mod tests {
         (
             QueryKind::Word,
             &[
+                "café",
+                "island",
                 "rate-limiting",
                 "end-to-end",
                 "real-time",
@@ -817,6 +829,8 @@ mod tests {
         (
             QueryKind::Sentence,
             &[
+                "ระบบจัดเก็บข้อมูล",
+                "上传API限制在哪里检查",
                 "where is the retry budget enforced in **/*.rs",
                 "how does the router match /api/* paths?",
                 "what calls handle_(upload|download) in the worker",
@@ -874,6 +888,7 @@ mod tests {
         (
             QueryKind::CodePhrase,
             &[
+                "\"foo\" or \"bar\"",
                 "who calls CheckPullMergeable",
                 "who calls IsMergeStyleAllowed",
                 "who calls getPullWorkingLockKey",
@@ -981,6 +996,36 @@ mod tests {
             }
         }
         assert!(total >= 250, "{total} labelled queries");
+        // Every query once, and every kind with enough examples that removing
+        // one group of them fails this test.
+        let mut all: Vec<&str> = CORPUS
+            .iter()
+            .flat_map(|(_, queries)| queries.iter().copied())
+            .collect();
+        all.sort_unstable();
+        let before = all.len();
+        all.dedup();
+        assert_eq!(all.len(), before, "a query is labelled twice");
+        for (kind, least) in [
+            (QueryKind::Symbol, 60),
+            (QueryKind::Sentence, 50),
+            (QueryKind::CodePhrase, 45),
+            (QueryKind::Regex, 38),
+            (QueryKind::ProsePhrase, 35),
+            (QueryKind::Word, 22),
+            (QueryKind::Glob, 17),
+            (QueryKind::Quoted, 9),
+        ] {
+            let count = CORPUS
+                .iter()
+                .filter(|(labelled, _)| *labelled == kind)
+                .map(|(_, queries)| queries.len())
+                .sum::<usize>();
+            assert!(
+                count >= least,
+                "{kind:?}: {count} examples, at least {least}"
+            );
+        }
         assert!(
             wrong.is_empty(),
             "{} of {total} wrong:\n{}",

@@ -769,8 +769,14 @@ enum CaptureSession {
     ChosenPersonal,
     /// Personal by the startup setting; the session resolved nothing yet.
     StartupPersonal,
-    /// Personal because the loaded account context says so.
+    /// Personal because the person's selected context is personal, on an
+    /// account that has a team.
     ContextPersonal,
+    /// An account with no team, nothing chosen: personal, with nobody to
+    /// keep anything from.
+    SoloAuto,
+    /// Team mode asked for on an account with no team membership.
+    TeamRequestedNoMembership,
     /// Personal only because no account context was loaded.
     FallbackPersonal,
     Team,
@@ -778,10 +784,12 @@ enum CaptureSession {
     Degraded,
 }
 
-const CAPTURE_SESSIONS: [CaptureSession; 6] = [
+const CAPTURE_SESSIONS: [CaptureSession; 8] = [
     CaptureSession::ChosenPersonal,
     CaptureSession::StartupPersonal,
     CaptureSession::ContextPersonal,
+    CaptureSession::SoloAuto,
+    CaptureSession::TeamRequestedNoMembership,
     CaptureSession::FallbackPersonal,
     CaptureSession::Team,
     CaptureSession::Degraded,
@@ -794,7 +802,12 @@ fn capture_sends_when_unstated(session: CaptureSession) -> Option<bool> {
         | CaptureSession::StartupPersonal
         | CaptureSession::ContextPersonal
         | CaptureSession::Degraded => Some(true),
-        CaptureSession::FallbackPersonal | CaptureSession::Team => None,
+        // A solo account's decisions and lessons stay unstated, so the team
+        // it later invites can read them.
+        CaptureSession::SoloAuto
+        | CaptureSession::TeamRequestedNoMembership
+        | CaptureSession::FallbackPersonal
+        | CaptureSession::Team => None,
     }
 }
 
@@ -846,18 +859,34 @@ async fn capture_session(
                 .await;
         }
         CaptureSession::ContextPersonal => {
-            let individual = mcp_types::AccountContextSnapshot {
-                account_type: "individual".to_string(),
+            let chose_personal = mcp_types::AccountContextSnapshot {
                 selected_context: "personal".to_string(),
-                ..Default::default()
+                ..team_context()
             };
+            assert!(chose_personal.team_features_available());
             session
                 .set_account_execution_state(
                     Preference::Auto,
                     ExecutionMode::Personal,
-                    Some(individual),
+                    Some(chose_personal),
                     false,
                 )
+                .await;
+        }
+        CaptureSession::SoloAuto | CaptureSession::TeamRequestedNoMembership => {
+            let solo = mcp_types::AccountContextSnapshot {
+                account_type: "individual".to_string(),
+                selected_context: "personal".to_string(),
+                ..Default::default()
+            };
+            assert!(!solo.team_features_available());
+            let preference = if kind == CaptureSession::SoloAuto {
+                Preference::Auto
+            } else {
+                Preference::Team
+            };
+            session
+                .set_account_execution_state(preference, ExecutionMode::Personal, Some(solo), false)
                 .await;
         }
         CaptureSession::Team | CaptureSession::Degraded => {

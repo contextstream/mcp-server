@@ -12928,6 +12928,748 @@ mod scope_widening_tests {
         assert!(bytes <= 1_800, "{bytes} bytes: {structured}");
     }
 
+    /// Structure questions with verified answers, from a public Go
+    /// repository: the question, its symbol, where the symbol is defined, and
+    /// every call of it as (file, line of the call, calling function, line
+    /// of that function).
+    #[allow(clippy::type_complexity)]
+    const STRUCTURE_CASES: &[(&str, &str, (&str, i64), &[(&str, i64, &str, i64)])] = &[
+        (
+            "who calls IsMergeStyleAllowed",
+            "IsMergeStyleAllowed",
+            ("models/repo/repo_unit.go", 191),
+            &[
+                ("models/git/protected_branch.go", 123, "SetMergeQueue", 120),
+                (
+                    "routers/web/repo/setting/protected_branch.go",
+                    116,
+                    "SettingsProtectedBranch",
+                    63,
+                ),
+                ("services/pull/merge.go", 312, "Merge", 280),
+                ("services/pull/merge.go", 762, "MergedManually", 750),
+            ],
+        ),
+        (
+            "who calls CheckPullMergeable",
+            "CheckPullMergeable",
+            ("services/pull/check.go", 140),
+            &[
+                (
+                    "routers/api/v1/repo/pull.go",
+                    833,
+                    "checkPullMergeable",
+                    832,
+                ),
+                ("routers/web/repo/pull.go", 1023, "MergePullRequest", 1001),
+                (
+                    "services/automerge/automerge.go",
+                    228,
+                    "handlePullRequestAutoMerge",
+                    139,
+                ),
+            ],
+        ),
+        (
+            "who calls getPullWorkingLockKey",
+            "getPullWorkingLockKey",
+            ("services/pull/pull.go", 43),
+            &[
+                (
+                    "services/pull/check.go",
+                    117,
+                    "StartPullRequestCheckOnView",
+                    105,
+                ),
+                (
+                    "services/pull/check.go",
+                    467,
+                    "checkPullRequestMergeable",
+                    461,
+                ),
+                ("services/pull/merge.go", 296, "Merge", 280),
+                ("services/pull/merge.go", 751, "MergedManually", 750),
+                (
+                    "services/pull/merge_queue.go",
+                    44,
+                    "RestoreInterruptedMerge",
+                    39,
+                ),
+                (
+                    "services/pull/merge_queue.go",
+                    158,
+                    "MergeQueuePullRequests",
+                    154,
+                ),
+                ("services/pull/pull.go", 237, "ChangeTargetBranch", 236),
+                ("services/pull/update.go", 34, "Update", 24),
+            ],
+        ),
+        (
+            "who calls IsUserMergeWhitelisted",
+            "IsUserMergeWhitelisted",
+            ("models/git/protected_branch.go", 280),
+            &[
+                (
+                    "routers/web/repo/pull_merge_queue.go",
+                    105,
+                    "MergeQueue",
+                    75,
+                ),
+                ("services/convert/convert.go", 108, "ToBranch", 58),
+                (
+                    "services/pull/merge.go",
+                    685,
+                    "isUserAllowedToMergeInRepoBranch",
+                    675,
+                ),
+                ("services/pull/merge_queue.go", 68, "IsBlocked", 59),
+            ],
+        ),
+        (
+            "who calls MergeRequiredContextsCommitStatus",
+            "MergeRequiredContextsCommitStatus",
+            ("services/pull/commit_status.go", 28),
+            &[
+                (
+                    "routers/web/repo/pull.go",
+                    418,
+                    "prepareMergeBoxStatusCheckData",
+                    388,
+                ),
+                ("services/mergequeue/mergequeue.go", 223, "readyGroup", 201),
+                (
+                    "services/pull/commit_status.go",
+                    158,
+                    "GetPullRequestCommitStatusState",
+                    106,
+                ),
+                (
+                    "services/pull/commit_status_test.go",
+                    95,
+                    "TestMergeRequiredContextsCommitStatus",
+                    21,
+                ),
+            ],
+        ),
+        (
+            "who calls SanitizeRefPattern",
+            "SanitizeRefPattern",
+            ("modules/git/ref.go", 31),
+            &[
+                ("services/migrations/dump.go", 532, "handlePullRequest", 418),
+                ("services/migrations/dump.go", 544, "handlePullRequest", 418),
+                (
+                    "services/migrations/gitea_uploader.go",
+                    715,
+                    "updateGitForPullRequest",
+                    641,
+                ),
+                (
+                    "services/migrations/gitea_uploader.go",
+                    727,
+                    "updateGitForPullRequest",
+                    641,
+                ),
+            ],
+        ),
+        (
+            "who calls AddDeletePRBranchComment",
+            "AddDeletePRBranchComment",
+            ("models/issues/issue_update.go", 250),
+            &[
+                (
+                    "services/pull/pull.go",
+                    700,
+                    "AdjustPullsCausedByBranchDeleted",
+                    679,
+                ),
+                (
+                    "services/pull/pull.go",
+                    731,
+                    "AdjustPullsCausedByBranchDeleted",
+                    679,
+                ),
+                (
+                    "services/repository/branch.go",
+                    989,
+                    "DeleteBranchAfterMerge",
+                    901,
+                ),
+            ],
+        ),
+        (
+            "who calls DeleteRepositoryDirectly",
+            "DeleteRepositoryDirectly",
+            ("services/repository/delete.go", 56),
+            &[
+                ("routers/api/v1/repo/migrate.go", 187, "Migrate", 36),
+                (
+                    "services/doctor/repository.go",
+                    61,
+                    "deleteOrphanedRepos",
+                    33,
+                ),
+                (
+                    "services/org/team_test.go",
+                    280,
+                    "TestIncludesAllRepositoriesTeams",
+                    165,
+                ),
+                (
+                    "services/org/team_test.go",
+                    292,
+                    "TestIncludesAllRepositoriesTeams",
+                    165,
+                ),
+                (
+                    "services/repository/branch_test.go",
+                    95,
+                    "TestSyncBranchesToDBDefaultBranch",
+                    74,
+                ),
+                (
+                    "services/repository/check.go",
+                    166,
+                    "DeleteMissingRepositories",
+                    149,
+                ),
+                (
+                    "services/repository/create.go",
+                    430,
+                    "cleanupRepository",
+                    428,
+                ),
+                (
+                    "services/repository/create_test.go",
+                    52,
+                    "TestCreateRepositoryDirectly",
+                    20,
+                ),
+                (
+                    "services/repository/delete.go",
+                    418,
+                    "DeleteOwnerRepositoriesDirectly",
+                    401,
+                ),
+                (
+                    "services/repository/delete_test.go",
+                    54,
+                    "TestDeleteOwnerRepositoriesDirectly",
+                    49,
+                ),
+                (
+                    "services/repository/delete_test.go",
+                    79,
+                    "TestDeleteRepositoryDirectlyPurgesRepoScopedRows",
+                    64,
+                ),
+                (
+                    "services/repository/fork_test.go",
+                    73,
+                    "TestForkRepositoryCleanup",
+                    53,
+                ),
+                (
+                    "services/repository/repository.go",
+                    79,
+                    "DeleteRepository",
+                    69,
+                ),
+                (
+                    "tests/integration/api_repo_test.go",
+                    637,
+                    "TestAPIRepoTransfer",
+                    581,
+                ),
+                (
+                    "tests/integration/ephemeral_actions_runner_deletion_test.go",
+                    53,
+                    "testEphemeralActionsRunnerDeletionByRepository",
+                    44,
+                ),
+                (
+                    "tests/integration/git_push_test.go",
+                    274,
+                    "runTestGitPush",
+                    218,
+                ),
+                (
+                    "tests/integration/pull_compare_test.go",
+                    111,
+                    "TestPullCompare",
+                    54,
+                ),
+                (
+                    "tests/integration/repo_test.go",
+                    663,
+                    "TestGenerateRepository",
+                    622,
+                ),
+            ],
+        ),
+        (
+            "what breaks if I change CheckPullMergeable",
+            "CheckPullMergeable",
+            ("services/pull/check.go", 140),
+            &[
+                (
+                    "routers/api/v1/repo/pull.go",
+                    833,
+                    "checkPullMergeable",
+                    832,
+                ),
+                ("routers/web/repo/pull.go", 1023, "MergePullRequest", 1001),
+                (
+                    "services/automerge/automerge.go",
+                    228,
+                    "handlePullRequestAutoMerge",
+                    139,
+                ),
+            ],
+        ),
+        (
+            "what breaks if I change IsUserMergeWhitelisted",
+            "IsUserMergeWhitelisted",
+            ("models/git/protected_branch.go", 280),
+            &[
+                (
+                    "routers/web/repo/pull_merge_queue.go",
+                    105,
+                    "MergeQueue",
+                    75,
+                ),
+                ("services/convert/convert.go", 108, "ToBranch", 58),
+                (
+                    "services/pull/merge.go",
+                    685,
+                    "isUserAllowedToMergeInRepoBranch",
+                    675,
+                ),
+                ("services/pull/merge_queue.go", 68, "IsBlocked", 59),
+            ],
+        ),
+        (
+            "what breaks if I change ComputeBlobHash",
+            "ComputeBlobHash",
+            ("modules/git/object_id.go", 102),
+            &[
+                (
+                    "modules/git/object_id_test.go",
+                    14,
+                    "TestIsValidSHAPattern",
+                    13,
+                ),
+                (
+                    "modules/git/object_id_test.go",
+                    15,
+                    "TestIsValidSHAPattern",
+                    13,
+                ),
+                (
+                    "modules/git/object_id_test.go",
+                    16,
+                    "TestIsValidSHAPattern",
+                    13,
+                ),
+                (
+                    "modules/git/object_id_test.go",
+                    17,
+                    "TestIsValidSHAPattern",
+                    13,
+                ),
+                ("routers/web/repo/setting/lfs.go", 363, "LFSFileFind", 345),
+                (
+                    "services/repository/lfs.go",
+                    92,
+                    "GarbageCollectLFSMetaObjectsForRepo",
+                    63,
+                ),
+            ],
+        ),
+        (
+            "what breaks if I change GenerateRandomAvatar",
+            "GenerateRandomAvatar",
+            ("models/user/avatar.go", 28),
+            &[
+                ("models/organization/org.go", 342, "CreateOrganization", 305),
+                ("models/user/avatar.go", 69, "AvatarLinkWithSize", 49),
+                (
+                    "models/user/avatar_test.go",
+                    45,
+                    "TestUserAvatarGenerate",
+                    34,
+                ),
+                (
+                    "models/user/avatar_test.go",
+                    58,
+                    "TestUserAvatarGenerate",
+                    34,
+                ),
+                (
+                    "routers/web/user/setting/profile.go",
+                    140,
+                    "UpdateAvatarSetting",
+                    107,
+                ),
+            ],
+        ),
+        (
+            "what breaks if I change SetRepoDefaultBranch",
+            "SetRepoDefaultBranch",
+            ("services/repository/branch.go", 789),
+            &[(
+                "routers/web/repo/setting/default_branch.go",
+                37,
+                "SetDefaultBranchPost",
+                18,
+            )],
+        ),
+        (
+            "what breaks if I change processAvatarImage",
+            "processAvatarImage",
+            ("modules/avatar/avatar.go", 46),
+            &[
+                ("modules/avatar/avatar.go", 102, "ProcessAvatarImage", 101),
+                (
+                    "modules/avatar/avatar_test.go",
+                    28,
+                    "Test_ProcessAvatarFormats",
+                    19,
+                ),
+                (
+                    "modules/avatar/avatar_test.go",
+                    38,
+                    "Test_ProcessAvatarInvalidData",
+                    34,
+                ),
+                (
+                    "modules/avatar/avatar_test.go",
+                    49,
+                    "Test_ProcessAvatarInvalidImageSize",
+                    42,
+                ),
+                (
+                    "modules/avatar/avatar_test.go",
+                    73,
+                    "Test_ProcessAvatarImage",
+                    53,
+                ),
+                (
+                    "modules/avatar/avatar_test.go",
+                    83,
+                    "Test_ProcessAvatarImage",
+                    53,
+                ),
+                (
+                    "modules/avatar/avatar_test.go",
+                    89,
+                    "Test_ProcessAvatarImage",
+                    53,
+                ),
+                (
+                    "modules/avatar/avatar_test.go",
+                    95,
+                    "Test_ProcessAvatarImage",
+                    53,
+                ),
+                (
+                    "modules/avatar/avatar_test.go",
+                    102,
+                    "Test_ProcessAvatarImage",
+                    53,
+                ),
+                (
+                    "modules/avatar/avatar_test.go",
+                    108,
+                    "Test_ProcessAvatarImage",
+                    53,
+                ),
+                (
+                    "modules/avatar/avatar_test.go",
+                    115,
+                    "Test_ProcessAvatarImage",
+                    53,
+                ),
+            ],
+        ),
+    ];
+
+    /// The API as it answers a structure question: the graph names each
+    /// calling function once, at a line one above its own (as it does for
+    /// some functions), and the literal scan gives every line that holds the
+    /// symbol: its calls, its definition and a comment about it.
+    fn structure_api(line: &str, body: &str) -> Option<(u16, String)> {
+        let body: Value = serde_json::from_str(body).unwrap_or_default();
+        let case_of = |symbol: &str| STRUCTURE_CASES.iter().find(|case| case.1 == symbol);
+        if line.contains("/graph/usages") {
+            let Some(case) = case_of(body["target_id"].as_str().unwrap_or_default()) else {
+                return Some((200, json!({"usages": [], "total_count": 0}).to_string()));
+            };
+            let mut usages: Vec<Value> = Vec::new();
+            for (path, _, function, function_line) in case.3 {
+                let id = format!("{path}::{function}");
+                if usages.iter().all(|known| known["id"] != json!(id)) {
+                    usages.push(json!({
+                        "id": id, "name": function, "file_path": path,
+                        "line_number": function_line - 1,
+                        "node_type": "function", "usage_type": "CALLS",
+                    }));
+                }
+            }
+            return Some((
+                200,
+                json!({"total_count": usages.len(), "usages": usages}).to_string(),
+            ));
+        }
+        if line.contains("/search/exhaustive") {
+            let symbol = body["query"].as_str().unwrap_or_default();
+            if let Some(case) = case_of(symbol) {
+                let (defined_in, defined_at) = case.2;
+                let mut rows = vec![
+                    json!({"id": "", "file_path": defined_in, "start_line": defined_at - 1,
+                           "content": format!("// {symbol} is documented here.")}),
+                    json!({"id": "", "file_path": defined_in, "start_line": defined_at,
+                           "content": format!("func {symbol}(ctx context.Context) error {{")}),
+                ];
+                for (path, call_line, _, _) in case.3 {
+                    rows.push(json!({"id": "", "file_path": path, "start_line": call_line,
+                                     "content": format!("\tif err := {symbol}(ctx); err != nil {{")}));
+                }
+                return Some((
+                    200,
+                    json!({"total": rows.len(), "results": rows}).to_string(),
+                ));
+            }
+        }
+        None
+    }
+
+    /// "Who calls X" and "what breaks if I change X" are answered from the
+    /// code graph first: every call of the symbol, in the function that
+    /// makes it, at the call's own line, before the ranked rows. Checked
+    /// against the verified answers of eight callers questions and six
+    /// impact questions.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_structure_question_is_answered_from_the_code_graph_first() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if let Some(answer) = structure_api(line, body) {
+                return answer;
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({
+                        "results": [
+                            {"id": "a", "file_path": "docs/ranked_one.md", "start_line": 3,
+                             "content": "a ranked row", "score": 0.9},
+                            {"id": "b", "file_path": "docs/ranked_two.md", "start_line": 8,
+                             "content": "another ranked row", "score": 0.6},
+                        ],
+                        "total": 2,
+                    })
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+
+        assert_eq!(STRUCTURE_CASES.len(), 14);
+        for (question, symbol, _, call_sites) in STRUCTURE_CASES {
+            let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(json!({"query": question, "limit": 5, "output_format": "full"}))
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{question}: {error:?}"));
+            let text = text_of(&result);
+            let structured = result.structured_content.as_ref().unwrap();
+
+            // The verified answer: each calling function in the order the
+            // graph names it, with every line where it calls the symbol.
+            let mut expected: Vec<(String, i64, String)> = Vec::new();
+            let mut callers: Vec<(&str, &str)> = Vec::new();
+            for (path, _, function, _) in *call_sites {
+                if !callers.contains(&(*path, *function)) {
+                    callers.push((*path, *function));
+                }
+            }
+            for (path, function) in &callers {
+                let mut lines: Vec<i64> = call_sites
+                    .iter()
+                    .filter(|site| site.0 == *path && site.2 == *function)
+                    .map(|site| site.1)
+                    .collect();
+                lines.sort_unstable();
+                lines.dedup();
+                for line in lines {
+                    expected.push((path.to_string(), line, function.to_string()));
+                }
+            }
+            let graph = &structured["graph_results"];
+            let rows: Vec<(String, i64, String)> = graph["rows"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{question}: no graph rows in {structured}"))
+                .iter()
+                .map(|row| {
+                    assert_eq!(row["line_from"], "index", "{question}: {row}");
+                    (
+                        row["file_path"].as_str().unwrap().to_string(),
+                        row["start_line"].as_i64().unwrap(),
+                        row["function"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect();
+            assert_eq!(rows, expected, "{question}");
+            assert_eq!(graph["symbol"], *symbol);
+            assert_eq!(graph["source"], "code_graph");
+            assert_eq!(graph["callers"], callers.len());
+            let kind = if question.starts_with("who calls") {
+                "callers"
+            } else {
+                "impact"
+            };
+            assert_eq!(graph["kind"], kind, "{question}");
+
+            // The graph's rows come first, and the ranked rows are all there.
+            let graph_at = text.find("[GRAPH]").unwrap_or_else(|| panic!("{text}"));
+            let ranked_at = text
+                .find("docs/ranked_one.md")
+                .unwrap_or_else(|| panic!("{text}"));
+            assert!(graph_at < ranked_at, "{text}");
+            let first = &expected[0];
+            assert!(
+                text.contains(&format!("  {}:{}  in {}", first.0, first.1, first.2)),
+                "{text}"
+            );
+            assert_eq!(structured["results"].as_array().unwrap().len(), 2);
+        }
+    }
+
+    /// A symbol the graph does not know, a question that is not about a
+    /// symbol, and a search that names its mode are answered as before, with
+    /// no word about the graph.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_the_graph_cannot_answer_is_answered_as_before() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if let Some(answer) = structure_api(line, body) {
+                return answer;
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({
+                        "results": [{"id": "a", "file_path": "docs/ranked_one.md", "start_line": 3,
+                                     "content": "a ranked row", "score": 0.9}],
+                        "total": 1,
+                    })
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+
+        for input in [
+            // The graph has no such function.
+            json!({"query": "who calls NoSuchFunctionAnywhere", "output_format": "full"}),
+            // Not a symbol.
+            json!({"query": "who calls the billing team", "output_format": "full"}),
+            // The caller chose the mode.
+            json!({"query": "who calls CheckPullMergeable", "mode": "hybrid", "output_format": "full"}),
+        ] {
+            let result =
+                mcp_client::run_with_auth_override(key_only_auth(), || tool.execute(input.clone()))
+                    .await
+                    .unwrap_or_else(|error| panic!("{input}: {error:?}"));
+            let text = text_of(&result);
+            assert!(!text.contains("[GRAPH]"), "{input}: {text}");
+            assert!(text.contains("docs/ranked_one.md"), "{input}: {text}");
+            let structured = result.structured_content.as_ref().unwrap();
+            assert!(structured.get("graph_results").is_none(), "{input}");
+        }
+        // Only the first question was put to the graph.
+        let graph_requests = server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(line, _)| line.contains("/graph/usages"))
+            .count();
+        assert_eq!(graph_requests, 1);
+    }
+
+    /// The graph is read in a task of its own. On the hosted gateway the
+    /// caller's credentials and cache identity live in task locals, which a
+    /// bare `tokio::spawn` does not carry; the task's API requests are
+    /// stages of the call that started it, under `graph_`.
+    #[tokio::test]
+    async fn the_graph_read_runs_as_the_caller_and_reports_into_the_calls_stages() {
+        use crate::domains::search::StructurePass;
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let record = seen.clone();
+        let auth = mcp_types::AuthOverride {
+            api_key: Some("caller-key".to_string()),
+            ..Default::default()
+        };
+        let (answer, stages) = mcp_client::stage_timings::run_collecting_stages(
+            mcp_client::run_with_caller_cache_identity("graph-caller".to_string(), || {
+                mcp_client::run_with_auth_override(auth, || async move {
+                    let pass = StructurePass::spawn(Uuid::new_v4(), async move {
+                        *record.lock().unwrap() = Some((
+                            mcp_client::get_task_auth_override().and_then(|auth| auth.api_key),
+                            mcp_client::get_task_caller_cache_identity(),
+                        ));
+                        mcp_client::stage_timings::api_stage("/graph/usages").answered();
+                        None
+                    });
+                    pass.finish_within(std::time::Duration::from_secs(5)).await
+                })
+            }),
+        )
+        .await;
+        assert!(answer.is_none());
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            Some((
+                Some("caller-key".to_string()),
+                Some("graph-caller".to_string())
+            ))
+        );
+        assert_eq!(stages["graph_api_graph_usages_n"], json!(1), "{stages:?}");
+    }
+
+    /// A graph read that has not answered by the grace is left behind: the
+    /// search does not wait for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_graph_read_does_not_hold_the_answer() {
+        use crate::domains::search::{StructurePass, STRUCTURE_GRACE_AFTER_PRIMARY};
+        let pass = StructurePass::spawn(Uuid::new_v4(), async {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            None
+        });
+        let waited = tokio::time::Instant::now();
+        assert!(pass
+            .finish_within(STRUCTURE_GRACE_AFTER_PRIMARY)
+            .await
+            .is_none());
+        assert!(waited.elapsed() <= STRUCTURE_GRACE_AFTER_PRIMARY);
+    }
+
     /// An exhaustive search of an identifier that names no format resolves
     /// to `minimal`: the compact answer follows the format the search
     /// resolved to, so its rows carry no text.

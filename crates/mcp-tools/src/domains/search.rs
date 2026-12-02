@@ -9588,6 +9588,75 @@ const RELATED_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_mi
 /// slowest related project, so one slow related project held the whole answer.
 const RELATED_GRACE_AFTER_PRIMARY: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// How long the answer waits, once the primary result is ready, for the code
+/// graph's answer to a structure question. The graph read starts beside the
+/// primary search and takes about a tenth of a second, so it has usually
+/// finished by then.
+const STRUCTURE_GRACE_AFTER_PRIMARY: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// The code graph's answer to a structure question about a named symbol
+/// ("who calls X"), read in a task of its own beside the primary search.
+struct StructurePass {
+    /// The project the graph is asked about.
+    project: Uuid,
+    answer:
+        tokio::sync::oneshot::Receiver<Option<crate::domains::search_structure::StructureAnswer>>,
+    _task: AbortOnDrop,
+}
+
+impl StructurePass {
+    fn start(
+        client: &ContextStreamClient,
+        workspace_id: Option<Uuid>,
+        project: Uuid,
+        question: crate::domains::search_structure::StructureQuestion,
+    ) -> Self {
+        let client = client.clone();
+        Self::spawn(project, async move {
+            crate::domains::search_structure::answer_structure_question(
+                &client,
+                workspace_id,
+                project,
+                question,
+            )
+            .await
+        })
+    }
+
+    /// Run `work` in a task of its own. The task runs as the caller: on the
+    /// hosted gateway the caller's credentials and cache identity live in
+    /// task locals, which a bare `tokio::spawn` drops. Its API requests are
+    /// recorded in the call's stages under `graph_`.
+    fn spawn<W>(project: Uuid, work: W) -> Self
+    where
+        W: std::future::Future<Output = Option<crate::domains::search_structure::StructureAnswer>>
+            + Send
+            + 'static,
+    {
+        let (sender, answer) = tokio::sync::oneshot::channel();
+        let task = mcp_client::spawn_with_task_context(mcp_client::stage_timings::carry_stages(
+            "graph",
+            async move {
+                let _ = sender.send(work.await);
+            },
+        ));
+        Self {
+            project,
+            answer,
+            _task: AbortOnDrop(task),
+        }
+    }
+
+    /// The graph's answer, if it is there within `grace` of now. A read
+    /// still running then is cancelled, and the search answers without it.
+    async fn finish_within(
+        self,
+        grace: Duration,
+    ) -> Option<crate::domains::search_structure::StructureAnswer> {
+        tokio::time::timeout(grace, self.answer).await.ok()?.ok()?
+    }
+}
+
 struct RelatedProjectHits {
     project: crate::domains::working_set::RelatedProject,
     total: usize,
@@ -14656,6 +14725,17 @@ impl SearchTool {
                     primary,
                 )
             });
+        // A structure question about a named symbol ("who calls X", "what
+        // breaks if I change X") is also asked of the code graph, which
+        // knows the callers exactly, beside the primary search.
+        let mut structure_pass = mode_auto_selected
+            .then(|| crate::domains::search_structure::structure_question(&input.query))
+            .flatten()
+            .filter(|_| input.cursor.is_none() && input.offset.unwrap_or(0) == 0)
+            .zip(candidate_project_ids.iter().flatten().next().copied())
+            .map(|(question, project)| {
+                StructurePass::start(&self.client, workspace_id, project, question)
+            });
         let mut fallback_stages: Vec<String> = Vec::new();
         push_fallback_stage(
             &mut fallback_stages,
@@ -16142,6 +16222,27 @@ impl SearchTool {
         // API's refactor cursor, which starts after the API's whole page, is
         // not offered in the text either.
         let mut text_was_cut = false;
+        // The code graph's answer to a structure question is the first group
+        // of the answer; the ranked rows follow. When the graph does not know
+        // the symbol, did not answer in time, or the search resolved to
+        // another project than the one it was asked about, nothing is said.
+        let structure_answer = match structure_pass.take() {
+            Some(pass) if Some(pass.project) == resolved_project_id => {
+                let _graph_stage = StageTimer::new("graph_wait_ms");
+                let answer = pass.finish_within(STRUCTURE_GRACE_AFTER_PRIMARY).await;
+                record_stage(
+                    "graph_rows",
+                    Value::from(answer.as_ref().map_or(0, |answer| answer.rows.len()) as u64),
+                );
+                answer
+            }
+            _ => None,
+        };
+        if let Some(answer) = structure_answer.as_ref() {
+            record_stage("graph_answer", Value::from(answer.question.ask.as_str()));
+            text.push_str(&answer.text());
+            text.push('\n');
+        }
         if no_hits && !scope_invalid {
             if let Some(local_probe) = local_path_probe.as_ref() {
                 text.push_str(&format!(
@@ -16736,6 +16837,11 @@ impl SearchTool {
         let mut structured = search_response_structured_value(&result);
         if let (Some(hint), Some(object)) = (searched_as_text, structured.as_object_mut()) {
             object.insert("query_note".to_string(), Value::from(hint));
+        }
+        if let (Some(answer), Some(object)) =
+            (structure_answer.as_ref(), structured.as_object_mut())
+        {
+            object.insert("graph_results".to_string(), answer.structured());
         }
         // Index freshness diagnostics (`index_trust`, `index_health`) are for
         // CONTEXTSTREAM_DEBUG and `project(action="index_status")`, not the

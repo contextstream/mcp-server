@@ -442,3 +442,365 @@ async fn entity_upsert_in_personal_mode_is_personal_when_the_caller_says_nothing
     let body = graph_write(entity(), "/api/v1/graph/entities").await;
     assert_eq!(body["is_personal"], json!(true), "{body}");
 }
+
+// One visibility rule for every write (ticket c77f955c): a tool sends
+// `is_personal` only when the caller states it, and the API decides the rest.
+// While team context is degraded an unstated write is sent personal. A kind
+// the API would store shared when nothing is said still goes personal from a
+// personal-mode session, so no write reaches more readers than it did.
+
+/// The session a write is made from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mode {
+    Personal,
+    Team,
+    /// Team context disabled by an account mismatch.
+    Degraded,
+}
+
+const MODES: [Mode; 3] = [Mode::Personal, Mode::Team, Mode::Degraded];
+
+/// What the API stores for a kind when the write states no visibility.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Unstated {
+    /// Its author's (an event, a plan, a task, a doc, a todo, a diagram, a handoff).
+    Personal,
+    /// The workspace's (a node, a ticket, a goal, a backlog view, a graph entity).
+    Shared,
+}
+
+/// The tool a write goes through.
+#[derive(Clone, Copy, Debug)]
+enum Through {
+    Memory,
+    Plan,
+    Entity,
+    Graph,
+}
+
+struct Write {
+    name: &'static str,
+    through: Through,
+    call: Value,
+    /// Part of the request line of the write.
+    route: &'static str,
+    /// Where the request body carries the visibility (a JSON pointer).
+    at: &'static str,
+    unstated: Unstated,
+}
+
+fn scoped(mut call: Value) -> Value {
+    call["workspace_id"] = json!(WORKSPACE);
+    call["project_id"] = json!(PROJECT);
+    call
+}
+
+fn entity_create(kind: &str, body: Value) -> Value {
+    scoped(json!({"kind": kind, "action": "create", "body": body}))
+}
+
+fn every_write() -> Vec<Write> {
+    let memory = |name, call: Value, route, unstated| Write {
+        name,
+        through: Through::Memory,
+        call: scoped(call),
+        route,
+        at: "/is_personal",
+        unstated,
+    };
+    let record = |name, kind: &str, body: Value, route, unstated| Write {
+        name,
+        through: Through::Entity,
+        call: entity_create(kind, body),
+        route,
+        at: "/is_personal",
+        unstated,
+    };
+    let mut writes = vec![
+        memory(
+            "memory create_event (note)",
+            json!({"action": "create_event", "event_type": "note", "title": "Note",
+                   "content": "Body"}),
+            "POST /api/v1/memory/events ",
+            Unstated::Personal,
+        ),
+        memory(
+            "memory create_event (decision)",
+            json!({"action": "create_event", "event_type": "decision", "title": "Decision",
+                   "content": "Body"}),
+            "POST /api/v1/memory/events ",
+            Unstated::Personal,
+        ),
+        memory(
+            "memory create_decision",
+            decision(),
+            "POST /api/v1/memory/decisions ",
+            Unstated::Personal,
+        ),
+        memory(
+            "memory create_task",
+            json!({"action": "create_task", "title": "Task", "content": "Body"}),
+            "POST /api/v1/tasks ",
+            Unstated::Personal,
+        ),
+        memory(
+            "memory create_todo",
+            json!({"action": "create_todo", "title": "Todo"}),
+            "POST /api/v1/todos ",
+            Unstated::Personal,
+        ),
+        memory(
+            "memory create_diagram",
+            json!({"action": "create_diagram", "title": "Diagram", "diagram_type": "flowchart",
+                   "content": "flowchart TD; A-->B"}),
+            "POST /api/v1/diagrams ",
+            Unstated::Personal,
+        ),
+        memory(
+            "memory create_doc",
+            json!({"action": "create_doc", "title": "Doc", "content": "Body"}),
+            "POST /api/v1/docs ",
+            Unstated::Personal,
+        ),
+        memory(
+            "memory create_roadmap",
+            json!({"action": "create_roadmap", "title": "Roadmap"}),
+            "POST /api/v1/docs/roadmap ",
+            Unstated::Personal,
+        ),
+        record(
+            "entity create handoff",
+            "handoff",
+            json!({"title": "Hand over", "summary": "Where it stands", "scope": "ledger",
+                   "next_steps": ["Run the migration"]}),
+            "POST /api/v1/handoffs ",
+            Unstated::Personal,
+        ),
+        record(
+            "entity create ticket",
+            "ticket",
+            json!({"title": "Fix the hook", "kind": "bug"}),
+            "POST /api/v1/tickets ",
+            Unstated::Shared,
+        ),
+        record(
+            "entity create goal",
+            "goal",
+            json!({"objective": "Ship the ledger", "period": "2026-Q4"}),
+            "POST /api/v1/goals ",
+            Unstated::Shared,
+        ),
+        record(
+            "entity create backlog_view",
+            "backlog_view",
+            json!({"name": "Now", "bucket": "now"}),
+            "POST /api/v1/backlog-views ",
+            Unstated::Shared,
+        ),
+        record(
+            "entity create risk",
+            "risk",
+            json!({"title": "Vendor lock-in", "likelihood": "possible", "impact": "major"}),
+            "POST /api/v1/risks ",
+            Unstated::Shared,
+        ),
+    ];
+    writes.push(Write {
+        name: "memory create_node",
+        through: Through::Memory,
+        call: node(),
+        route: "POST /api/v1/memory/nodes ",
+        at: "/context/is_personal",
+        unstated: Unstated::Shared,
+    });
+    writes.push(Write {
+        name: "capture_plan",
+        through: Through::Plan,
+        call: scoped(
+            json!({"title": "Move the ledger", "description": "Move the ledger to \
+            Postgres in one release, with a rollback path.",
+            "steps": [{"id": "plan-step-1", "title": "Write the migration", "order": 1,
+                       "description": "Add the ledger tables in a new migration and verify \
+                        it applies to an empty database."}],
+            "create_tasks": false}),
+        ),
+        route: "POST /api/v1/plans ",
+        at: "/is_personal",
+        unstated: Unstated::Personal,
+    });
+    writes.push(Write {
+        name: "graph entity_upsert",
+        through: Through::Graph,
+        call: entity(),
+        route: "POST /api/v1/graph/entities ",
+        at: "/is_personal",
+        unstated: Unstated::Shared,
+    });
+    writes
+}
+
+/// What an unstated write must carry: nothing, unless team context is
+/// degraded, or the session is in personal mode and the API would store the
+/// kind shared.
+fn sent_when_unstated(mode: Mode, unstated: Unstated) -> Option<bool> {
+    match (mode, unstated) {
+        (Mode::Degraded, _) | (Mode::Personal, Unstated::Shared) => Some(true),
+        (Mode::Personal, Unstated::Personal) | (Mode::Team, _) => None,
+    }
+}
+
+async fn session_in(
+    mode: Mode,
+) -> (
+    ContextStreamClient,
+    Arc<SessionManager>,
+    tokio::net::TcpListener,
+) {
+    let (client, session, listener) = personal_mode_session().await;
+    match mode {
+        Mode::Personal => {}
+        Mode::Team => {
+            session
+                .set_account_execution_state(
+                    mcp_types::AccountModePreference::Team,
+                    ExecutionMode::Team,
+                    None,
+                    false,
+                )
+                .await;
+        }
+        Mode::Degraded => {
+            session
+                .set_account_execution_state(
+                    mcp_types::AccountModePreference::Team,
+                    ExecutionMode::Team,
+                    None,
+                    false,
+                )
+                .await;
+            session.degrade_team_context("account mismatch").await;
+        }
+    }
+    (client, session, listener)
+}
+
+/// The visibility one write carried, from a session in `mode`.
+async fn visibility_sent(
+    through: Through,
+    call: Value,
+    route: &'static str,
+    at: &'static str,
+    mode: Mode,
+) -> Option<Value> {
+    let (client, session, listener) = session_in(mode).await;
+    let server = serve(listener, Api::default());
+    let result = match through {
+        Through::Memory => {
+            MemoryTool::new(client, session, mcp_types::atlas_layer::noop_layer())
+                .execute(call.clone())
+                .await
+        }
+        Through::Plan => {
+            crate::domains::session::CapturePlanTool::new(client, session)
+                .execute(call.clone())
+                .await
+        }
+        Through::Entity => {
+            crate::domains::entity::EntityTool::new(client, session)
+                .execute(call.clone())
+                .await
+        }
+        Through::Graph => {
+            GraphTool::with_session(client, session)
+                .execute(call.clone())
+                .await
+        }
+    };
+    result.unwrap_or_else(|error| panic!("{call}: {error}"));
+    let body = one_write(&server.await.expect("server"), route);
+    body.pointer(at).filter(|value| !value.is_null()).cloned()
+}
+
+/// Every case of the table, run together: (write, mode, stated, sent).
+async fn visibility_table() -> Vec<(&'static str, Mode, Option<bool>, Unstated, Option<Value>)> {
+    let mut cases = Vec::new();
+    for write in every_write() {
+        for mode in MODES {
+            for stated in [None, Some(true), Some(false)] {
+                let call = match (write.through, stated) {
+                    (Through::Entity, Some(stated)) => {
+                        let mut call = write.call.clone();
+                        call["body"]["is_personal"] = json!(stated);
+                        call
+                    }
+                    _ => with_is_personal(write.call.clone(), stated),
+                };
+                let (name, through, route, at, unstated) = (
+                    write.name,
+                    write.through,
+                    write.route,
+                    write.at,
+                    write.unstated,
+                );
+                cases.push(async move {
+                    let sent = visibility_sent(through, call, route, at, mode).await;
+                    (name, mode, stated, unstated, sent)
+                });
+            }
+        }
+    }
+    futures::future::join_all(cases).await
+}
+
+#[tokio::test]
+async fn a_write_sends_is_personal_only_when_stated_or_to_keep_it_from_widening() {
+    let mut wrong = Vec::new();
+    for (name, mode, stated, unstated, sent) in visibility_table().await {
+        let expected = stated
+            .or(sent_when_unstated(mode, unstated))
+            .map(Value::Bool);
+        if sent != expected {
+            wrong.push(format!(
+                "{name}, {mode:?} mode, stated {stated:?}: sent {sent:?}, expected {expected:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn import_batch_states_only_the_batchs_own_is_personal_on_its_events() {
+    let batch = |stated: Option<bool>| {
+        with_is_personal(
+            json!({"action": "import_batch", "workspace_id": WORKSPACE, "project_id": PROJECT,
+            "events": [
+                {"event_type": "note", "title": "One", "content": "Body"},
+                {"event_type": "note", "title": "Two", "content": "Body",
+                 "is_personal": false}
+            ]}),
+            stated,
+        )
+    };
+    for mode in MODES {
+        for stated in [None, Some(true), Some(false)] {
+            let (client, session, listener) = session_in(mode).await;
+            let server = serve(listener, Api::default());
+            MemoryTool::new(client, session, mcp_types::atlas_layer::noop_layer())
+                .execute(batch(stated))
+                .await
+                .expect("the import succeeds");
+            let body = one_write(
+                &server.await.expect("server"),
+                "/api/v1/memory/events/ingest",
+            );
+            let expected = stated.or(sent_when_unstated(mode, Unstated::Personal));
+            assert_eq!(
+                body["events"][0].get("is_personal").cloned(),
+                expected.map(Value::Bool),
+                "{mode:?}, stated {stated:?}: {body}"
+            );
+            // An event that states its own keeps it.
+            assert_eq!(body["events"][1]["is_personal"], json!(false), "{body}");
+        }
+    }
+}

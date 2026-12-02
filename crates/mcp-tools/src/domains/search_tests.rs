@@ -6690,9 +6690,10 @@ mod scope_path_resolution_tests {
             .iter()
             .map(|r| (r.id.as_str(), r.start_line, r.score))
             .collect();
+        // The chunk row takes the file's place and keeps its own score.
         assert_eq!(
             rows,
-            [("r1", Some(1), Some(1.0)), ("x1", Some(4), Some(0.8))]
+            [("r1", Some(1), Some(0.59)), ("x1", Some(4), Some(0.8))]
         );
         assert_eq!(response.total, Some(2));
     }

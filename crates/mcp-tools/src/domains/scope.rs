@@ -1337,7 +1337,7 @@ pub fn deduplicate_results(response: &mut SearchResponse) -> usize {
 /// record, not a chunk. When the same file (same project, when rows name one)
 /// also has a chunk row, the summary is a second copy of the same hit: it
 /// would double the count and spend half the `limit` on twins. The chunk row
-/// keeps the better rank and score of the pair. A file-level row with no
+/// keeps the better rank of the pair and its own score. A file-level row with no
 /// chunk row is kept. Returns the number of rows folded and lowers `total` by
 /// the same amount.
 pub fn fold_file_level_twins(response: &mut SearchResponse) -> usize {
@@ -1349,14 +1349,19 @@ pub fn fold_file_level_twins(response: &mut SearchResponse) -> usize {
             .as_deref()
             .map(canonicalize_repo_path)
             .filter(|path| !path.is_empty())?;
+        // The project wherever the row names it.
         let project = item
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("project_id"))
-            .and_then(serde_json::Value::as_str)
+            .project_id
+            .as_deref()
+            .or_else(|| {
+                item.metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.get("project_id"))
+                    .and_then(serde_json::Value::as_str)
+            })
             .unwrap_or_default()
             .trim()
-            .to_string();
+            .to_ascii_lowercase();
         Some((project, path))
     }
 
@@ -1398,23 +1403,16 @@ pub fn fold_file_level_twins(response: &mut SearchResponse) -> usize {
         else {
             continue;
         };
-        let Some(file_row) = slots[index].take() else {
+        if slots[index].take().is_none() {
             continue;
-        };
+        }
         folded += 1;
         if twin_index > index {
             // The summary outranked its chunk: move the chunk row up into the
-            // summary's place so the file keeps its rank.
-            if let Some(mut chunk_row) = slots[twin_index].take() {
-                chunk_row.score = match (chunk_row.score, file_row.score) {
-                    (Some(chunk), Some(file)) => Some(chunk.max(file)),
-                    (chunk, file) => chunk.or(file),
-                };
+            // summary's place so the file keeps its rank. The chunk row keeps
+            // its own score: a score is the API's for that row, or absent.
+            if let Some(chunk_row) = slots[twin_index].take() {
                 slots[index] = Some(chunk_row);
-            }
-        } else if let Some(chunk_row) = slots[twin_index].as_mut() {
-            if let (Some(chunk), Some(file)) = (chunk_row.score, file_row.score) {
-                chunk_row.score = Some(chunk.max(file));
             }
         }
     }

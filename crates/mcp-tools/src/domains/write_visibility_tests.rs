@@ -889,7 +889,7 @@ enum Capture {
     /// The `session` tool.
     Session,
     /// The standalone `session_capture` tool.
-    CaptureTool,
+    NoteTool,
     /// The standalone `session_capture_lesson` tool.
     LessonTool,
 }
@@ -959,7 +959,7 @@ fn every_capture() -> Vec<CaptureCase> {
         },
         CaptureCase {
             name: "session_capture tool",
-            through: Capture::CaptureTool,
+            through: Capture::NoteTool,
             call: scoped(note),
             route: "POST /api/v1/memory/events ",
             missing: None,
@@ -1025,7 +1025,7 @@ async fn capture_sent(
             .execute(call.clone())
             .await
         }
-        Capture::CaptureTool => {
+        Capture::NoteTool => {
             crate::domains::session::SessionCaptureTool::new(client, session)
                 .execute(call.clone())
                 .await

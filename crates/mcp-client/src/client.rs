@@ -16009,8 +16009,11 @@ impl ContextStreamClient {
             obj.insert("auto_mode".to_string(), serde_json::Value::Bool(true));
         }
 
-        match self.post("/search/explore", body).await {
-            Ok(response) => Ok(response),
+        match self
+            .post::<serde_json::Value, _>("/search/explore", body)
+            .await
+        {
+            Ok(reply) => search_answer_from_reply(reply),
             Err(err) if should_fallback_from_explore_error(&err) => {
                 self.search_hybrid(fallback_params).await
             }
@@ -16055,7 +16058,8 @@ impl ContextStreamClient {
         let config = self.config.read().await;
         let body = params.with_defaults(&config, "team");
         drop(config);
-        self.post("/search/team", body).await
+        let reply: serde_json::Value = self.post("/search/team", body).await?;
+        search_answer_from_reply(reply)
     }
 
     /// Crawl deep search (multi-modal fusion of vector, keyword, and graph data).
@@ -25903,8 +25907,6 @@ fn failed_success_envelope(body: &serde_json::Value, status: u16) -> Option<Erro
         .then(|| Error::http(status, extract_error_message(body, status)))
 }
 
-/// A success status with a body ContextStream's API never sends (an HTML
-/// login page, plain text): something else answered at the API URL (#420).
 /// A successful search reply is a search answer only when it holds one of
 /// the fields a search answers with. An error object, or an empty body, sent
 /// with a success status is not an empty page: read as one it became a
@@ -25939,6 +25941,8 @@ fn search_answer_from_reply(reply: serde_json::Value) -> Result<SearchResponse> 
     serde_json::from_value(reply).map_err(Error::Serialization)
 }
 
+/// A success status with a body ContextStream's API never sends (an HTML
+/// login page, plain text): something else answered at the API URL (#420).
 fn not_an_api_reply(status: u16, host: &str, kind: &str) -> Error {
     Error::http(
         status,

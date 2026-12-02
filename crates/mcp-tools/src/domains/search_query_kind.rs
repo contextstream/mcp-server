@@ -492,7 +492,6 @@ fn single_word_kind(word: &str) -> QueryKind {
     QueryKind::Symbol
 }
 
-/// What `query` is. The module's documentation gives the precedence.
 /// The text of a query that is one quoted literal: one pair of double or
 /// single quotes, or backticks, around the whole query, with no quote of
 /// the same kind inside except an escaped one (`\"`), which is part of the
@@ -529,6 +528,7 @@ pub(crate) fn quoted_literal(query: &str) -> Option<String> {
     None
 }
 
+/// What `query` is. The module's documentation gives the precedence.
 pub(crate) fn classify_query(query: &str) -> QueryKind {
     let mut text = query.trim();
     if text.is_empty() {

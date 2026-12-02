@@ -187,6 +187,30 @@ pub(crate) fn append_linked_code(
     linked_workspaces: &[Value],
     verifier: Option<&crate::domains::search::RowVerifier>,
 ) -> Vec<String> {
+    append_linked_code_in_format(
+        text,
+        structured,
+        linked_results,
+        linked_workspaces,
+        verifier,
+        None,
+    )
+}
+
+/// [`append_linked_code`] in the answer's format: a `count` answer lists no
+/// row and counts them per workspace; `paths` and `minimal` list where a row
+/// is, with no code.
+pub(crate) fn append_linked_code_in_format(
+    text: &mut String,
+    structured: &mut Value,
+    linked_results: &[mcp_types::api::SearchResult],
+    linked_workspaces: &[Value],
+    verifier: Option<&crate::domains::search::RowVerifier>,
+    format: Option<&str>,
+) -> Vec<String> {
+    let format = format.map(|format| format.trim().to_ascii_lowercase());
+    let list_rows = format.as_deref() != Some("count");
+    let row_text = !matches!(format.as_deref(), Some("count" | "paths" | "minimal"));
     let footer = linked_footer(&serde_json::json!({ "linked_workspaces": linked_workspaces }));
     // The compact answer lists verified rows even when no report names
     // their workspace; the complete answer needs a report to say anything.
@@ -269,6 +293,7 @@ pub(crate) fn append_linked_code(
             crate::domains::search::RowCheck::Lacks => " [does not hold the query text]",
             _ => "",
         };
+        let snippet = if row_text { snippet } else { String::new() };
         if snippet.is_empty() {
             listed.push_str(&format!("  {location}  · {source}{mark}\n"));
         } else {
@@ -280,8 +305,10 @@ pub(crate) fn append_linked_code(
             "project_name": project,
             "file_path": hit.file_path,
             "start_line": line,
-            "snippet": snippet,
         });
+        if row_text {
+            entry["snippet"] = Value::from(snippet);
+        }
         if unverified {
             entry["unverified"] = Value::Bool(true);
         }
@@ -316,7 +343,13 @@ pub(crate) fn append_linked_code(
                 .count();
             let listed_rows = hits
                 .iter()
-                .filter(|hit| report_holds(report, hit["workspace_id"].as_str(), None))
+                .filter(|hit| {
+                    report_holds(
+                        report,
+                        hit["workspace_id"].as_str(),
+                        hit["workspace_name"].as_str(),
+                    )
+                })
                 .count();
             let reported = report.get("hits").and_then(Value::as_u64).unwrap_or(0) as usize;
             let status = report.get("status").and_then(Value::as_str);
@@ -331,6 +364,12 @@ pub(crate) fn append_linked_code(
                 Some(why.to_string())
             } else if report.get("include_code").and_then(Value::as_bool) == Some(false) {
                 Some("shares no code".to_string())
+            } else if !list_rows && listed_rows > 0 {
+                // A count answer: the matches are counted, not listed.
+                Some(format!(
+                    "{} match(es), not listed in this format",
+                    listed_rows.max(reported)
+                ))
             } else if returned == 0 && reported > 0 {
                 // A count or paths answer: matches without rows.
                 Some(format!("{reported} match(es), not listed in this format"))
@@ -349,7 +388,10 @@ pub(crate) fn append_linked_code(
             }
         }
     }
-    if verifier.is_none() || !hits.is_empty() {
+    if !list_rows {
+        hits.clear();
+    }
+    if list_rows && (verifier.is_none() || !hits.is_empty()) {
         text.push('\n');
         match (verifier, footer.as_deref()) {
             (None, Some(footer)) => text.push_str(footer),

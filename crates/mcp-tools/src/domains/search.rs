@@ -10018,7 +10018,7 @@ fn strict_no_results_here_text(
     query: &str,
     mode: SearchMode,
     query_time_ms: Option<i64>,
-    other_sources: &[(String, usize)],
+    other_sources: &[(String, String)],
 ) -> String {
     let timing = query_time_ms
         .map(|ms| format!(", {ms} ms"))
@@ -11103,6 +11103,22 @@ fn append_related_project_results(
     sections: &[RelatedProjectHits],
     verifier: Option<&RowVerifier>,
 ) -> Vec<String> {
+    append_related_project_results_in_format(text, structured, sections, verifier, None)
+}
+
+/// [`append_related_project_results`] in the answer's format: a `count`
+/// answer gives each project's count and no row; `paths` and `minimal` list
+/// where a row is, with no code.
+fn append_related_project_results_in_format(
+    text: &mut String,
+    structured: &mut Value,
+    sections: &[RelatedProjectHits],
+    verifier: Option<&RowVerifier>,
+    format: Option<&str>,
+) -> Vec<String> {
+    let format = format.map(|format| format.trim().to_ascii_lowercase());
+    let list_rows = format.as_deref() != Some("count");
+    let row_text = !matches!(format.as_deref(), Some("count" | "paths" | "minimal"));
     let mut listed = String::new();
     let mut payload = Vec::new();
     let mut notes = Vec::new();
@@ -11133,6 +11149,7 @@ fn append_related_project_results(
             } else {
                 String::new()
             };
+            let snippet = if row_text { snippet } else { String::new() };
             if snippet.is_empty() {
                 rows.push_str(&format!("    {location}{mark}\n"));
             } else {
@@ -11141,22 +11158,29 @@ fn append_related_project_results(
             let mut entry = serde_json::json!({
                 "file_path": hit.file_path,
                 "start_line": line,
-                "snippet": snippet,
             });
+            if row_text {
+                entry["snippet"] = Value::from(snippet);
+            }
             if unverified {
                 entry["unverified"] = Value::Bool(true);
             }
             hits.push(entry);
         }
+        // A count answer: the project's count, and no row.
+        if !list_rows {
+            hits.clear();
+            rows.clear();
+        }
         let not_shown = section.hits.len() - hits.len();
-        if not_shown > 0 {
+        if not_shown > 0 && list_rows {
             notes.push(format!(
                 "related project {}: {not_shown} row(s) not shown",
                 section.project.name
             ));
         }
         // Rows were returned and none is listed: the note above says so.
-        if verifier.is_some() && hits.is_empty() && !section.hits.is_empty() {
+        if list_rows && verifier.is_some() && hits.is_empty() && !section.hits.is_empty() {
             continue;
         }
         let shown_here = if hits.len() < section.total && !hits.is_empty() {
@@ -16731,7 +16755,7 @@ impl SearchTool {
         let mut related_without_match = 0usize;
         let mut searched_notes: Vec<String> = Vec::new();
         // The other sources that returned rows, and how many each.
-        let mut other_sources: Vec<(String, usize)> = Vec::new();
+        let mut other_sources: Vec<(String, String)> = Vec::new();
         if let Some(primary_id) = resolved_project_id.filter(|_| related_pass_allowed) {
             let _related_stage = StageTimer::new("related_wait_ms");
             let pass = match related_pass.take() {
@@ -16749,23 +16773,18 @@ impl SearchTool {
                 "related_with_hits",
                 Value::from(outcome.sections.len() as u64),
             );
-            let notes = append_related_project_results(
+            let notes = append_related_project_results_in_format(
                 &mut text,
                 &mut structured,
                 &outcome.sections,
                 row_verifier.as_ref(),
+                input.output_format.as_deref().filter(|_| strict_answer),
             );
             if strict_answer {
                 // The projects that answered with no row and no count.
                 related_without_match = outcome.searched.saturating_sub(outcome.sections.len());
                 searched_notes.extend(notes);
             }
-            other_sources.extend(outcome.sections.iter().map(|section| {
-                (
-                    format!("related project {}", section.project.name),
-                    section.total.max(section.hits.len()),
-                )
-            }));
             match outcome.skipped.as_ref().filter(|_| strict_answer) {
                 // Related projects that were not searched: the absence of
                 // their rows is not an answer.
@@ -16781,25 +16800,54 @@ impl SearchTool {
 
         // Shared knowledge: the code the API found in the workspaces linked to this one,
         // after this workspace's own results.
-        searched_notes.extend(crate::domains::linked_workspaces::append_linked_code(
-            &mut text,
-            &mut structured,
-            &result.linked_results,
-            &result.linked_workspaces,
-            row_verifier.as_ref(),
-        ));
-        for hit in &result.linked_results {
-            let name = hit
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("workspace_name"))
-                .and_then(Value::as_str)
-                .map(|name| format!("linked workspace {name}"))
-                .unwrap_or_else(|| "a linked workspace".to_string());
-            match other_sources.iter_mut().find(|(source, _)| *source == name) {
-                Some((_, rows)) => *rows += 1,
-                None => other_sources.push((name, 1)),
+        searched_notes.extend(
+            crate::domains::linked_workspaces::append_linked_code_in_format(
+                &mut text,
+                &mut structured,
+                &result.linked_results,
+                &result.linked_workspaces,
+                row_verifier.as_ref(),
+                input.output_format.as_deref().filter(|_| strict_answer),
+            ),
+        );
+        // The other sources, as the answer shows them: rows it lists, and a
+        // related project's matches it counts without listing them. A row a
+        // source returned that the answer does not show is not counted.
+        if let Some(sections) = structured
+            .get("related_project_results")
+            .and_then(Value::as_array)
+        {
+            for section in sections {
+                let name = section["project_name"].as_str().unwrap_or("?");
+                let listed = section["results"].as_array().map_or(0, Vec::len);
+                let total = section["total"].as_u64().unwrap_or(0) as usize;
+                if listed > 0 {
+                    other_sources.push((format!("related project {name}"), listed.to_string()));
+                } else if total > 0 {
+                    other_sources.push((
+                        format!("related project {name}"),
+                        format!("{total} matches, not listed"),
+                    ));
+                }
             }
+        }
+        if let Some(hits) = structured.get("linked_results").and_then(Value::as_array) {
+            let mut counted: Vec<(String, usize)> = Vec::new();
+            for hit in hits {
+                let name = format!(
+                    "linked workspace {}",
+                    hit["workspace_name"].as_str().unwrap_or("?")
+                );
+                match counted.iter_mut().find(|(source, _)| *source == name) {
+                    Some((_, rows)) => *rows += 1,
+                    None => counted.push((name, 1)),
+                }
+            }
+            other_sources.extend(
+                counted
+                    .into_iter()
+                    .map(|(source, rows)| (source, rows.to_string())),
+            );
         }
         // A miss is said of this project only when another source returned
         // rows: the answer never opens with a plain "No results" above them.

@@ -124,7 +124,12 @@ case "$kind" in
     triple=${target%%-*}-apple-macos$MACOSX_DEPLOYMENT_TARGET
     triple=${triple/aarch64-/arm64-}
     # One driver for compiling and linking (configure scripts link test programs with CC): clang, with ld64.lld.
-    printf '#!/bin/sh\nexec clang --target=%s -isysroot %s -fuse-ld=lld -Wno-unused-command-line-argument "$@"\n' \
+    # -Wl,-S: no debug map (N_OSO stabs) in the linked file. With LTO, rustc hands the linker the C objects of ring and
+    # jemalloc from copies of their rlibs in a temporary directory, target/<target>/release/deps/rustcXXXXXX, named anew
+    # each build. ld64.lld writes each object's path into the debug map and makes LC_UUID a hash of the whole file;
+    # rustc's strip then drops the map but keeps the UUID, and the code signature covers it. Without -S every build of
+    # one commit (MCP 1.0.131 included) had another UUID, so other bytes; the stripped binary is otherwise the same.
+    printf '#!/bin/sh\nexec clang --target=%s -isysroot %s -fuse-ld=lld -Wl,-S -Wno-unused-command-line-argument "$@"\n' \
       "$triple" "$sdk" > "$tools/darwin-cc"
     chmod 0755 "$tools/darwin-cc"
     underscored=${target//-/_}

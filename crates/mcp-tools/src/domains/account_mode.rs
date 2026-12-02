@@ -127,6 +127,18 @@ pub fn resolve_is_personal(
     Some(execution_mode.default_is_personal())
 }
 
+/// The `is_personal` a write sends when only personal mode's default is to be
+/// stated: what the caller passed, else personal in personal mode or while
+/// team context is degraded, else nothing, which leaves an unstated team write
+/// to the API's own rule.
+pub fn stated_or_personal_default(
+    execution_mode: ExecutionMode,
+    explicit: Option<bool>,
+    team_context_degraded: bool,
+) -> Option<bool> {
+    explicit.or((team_context_degraded || execution_mode.default_is_personal()).then_some(true))
+}
+
 /// A stored item's visibility, said the same way for every kind of item.
 pub(crate) fn visibility_line(is_personal: bool) -> &'static str {
     if is_personal {
@@ -400,6 +412,31 @@ mod tests {
         // Degraded team context still keeps a lookup to personal items, unless the caller says.
         assert_eq!(lookup_is_personal(None, true), Some(true));
         assert_eq!(lookup_is_personal(Some(false), true), Some(false));
+    }
+
+    #[test]
+    fn stated_or_personal_default_sends_nothing_for_an_unstated_team_write() {
+        // A stated value always wins.
+        for mode in [ExecutionMode::Team, ExecutionMode::Personal] {
+            for stated in [true, false] {
+                assert_eq!(
+                    stated_or_personal_default(mode, Some(stated), false),
+                    Some(stated)
+                );
+            }
+        }
+        assert_eq!(
+            stated_or_personal_default(ExecutionMode::Personal, None, false),
+            Some(true)
+        );
+        assert_eq!(
+            stated_or_personal_default(ExecutionMode::Team, None, true),
+            Some(true)
+        );
+        assert_eq!(
+            stated_or_personal_default(ExecutionMode::Team, None, false),
+            None
+        );
     }
 
     #[test]

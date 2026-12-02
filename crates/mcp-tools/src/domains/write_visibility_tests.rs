@@ -3,6 +3,7 @@
 //! item whose visibility nobody stated, so an item meant to stay personal could
 //! be saved for the whole team.
 
+use crate::domains::graph::GraphTool;
 use crate::domains::memory::{CreateMemoryNodeTool, MemoryTool};
 use crate::registry::ToolHandler;
 use crate::testing::TestFixtures;
@@ -407,4 +408,37 @@ async fn import_batch_states_is_personal_on_each_event_that_has_none() {
     let (_, body) = memory_write(call(None), "/api/v1/memory/events/ingest", Api::default()).await;
     assert_eq!(body["events"][0]["is_personal"], json!(true), "{body}");
     assert_eq!(body["events"][1]["is_personal"], json!(false), "{body}");
+}
+
+fn entity() -> Value {
+    json!({"action": "entity_upsert", "kind": "feature", "canonical_name": "Ledger export",
+           "workspace_id": WORKSPACE, "project_id": PROJECT})
+}
+
+/// Runs one graph call against the mock API in a personal-mode session;
+/// returns the body of the one write whose request line contains `route`.
+async fn graph_write(call: Value, route: &str) -> Value {
+    let (client, session, listener) = personal_mode_session().await;
+    let tool = GraphTool::with_session(client, session);
+    let server = serve(listener, Api::default());
+    tool.execute(call).await.expect("the call succeeds");
+    one_write(&server.await.expect("server"), route)
+}
+
+#[tokio::test]
+async fn entity_upsert_sends_the_callers_is_personal() {
+    for is_personal in [true, false] {
+        let body = graph_write(
+            with_is_personal(entity(), Some(is_personal)),
+            "/api/v1/graph/entities",
+        )
+        .await;
+        assert_eq!(body["is_personal"], json!(is_personal), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn entity_upsert_in_personal_mode_is_personal_when_the_caller_says_nothing() {
+    let body = graph_write(entity(), "/api/v1/graph/entities").await;
+    assert_eq!(body["is_personal"], json!(true), "{body}");
 }

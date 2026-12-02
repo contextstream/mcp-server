@@ -5323,7 +5323,9 @@ impl ContextStreamClient {
                 return Err(unbuildable_request_error(&config.api_url, req));
             };
             let attempt_started = std::time::Instant::now();
+            let attempt_stage = crate::stage_timings::api_stage(&api_path);
             let sent = attempt_request.send().await;
+            attempt_stage.answered();
             record_api_attempt(attempt_started.elapsed());
             let response = match sent {
                 Ok(resp) => {

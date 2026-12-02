@@ -9871,10 +9871,10 @@ mod related_pass_tests {
     fn after(
         delay: Duration,
         result: Option<RelatedProjectHits>,
-    ) -> futures::future::BoxFuture<'static, Option<RelatedProjectHits>> {
+    ) -> futures::future::BoxFuture<'static, RelatedSearchOutcome> {
         async move {
             tokio::time::sleep(delay).await;
-            result
+            RelatedSearchOutcome::Answered(result)
         }
         .boxed()
     }
@@ -9952,6 +9952,41 @@ mod related_pass_tests {
         assert!(waited.elapsed() <= RELATED_GRACE_AFTER_PRIMARY);
     }
 
+    /// How every related search ended goes into the call's stages:
+    /// finished, failed and cut off, with the longest each kind ran.
+    #[tokio::test(start_paused = true)]
+    async fn the_pass_records_how_each_related_search_ended() {
+        let (_, stages) = mcp_client::stage_timings::run_collecting_stages(async {
+            let pass = RelatedSearchPass::spawn(Uuid::new_v4(), async {
+                vec![
+                    after(Duration::from_millis(40), Some(hits("hits"))),
+                    after(Duration::from_millis(60), None),
+                    async {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        RelatedSearchOutcome::Failed
+                    }
+                    .boxed(),
+                    after(Duration::from_secs(60), Some(hits("hanging"))),
+                ]
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let found = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
+            assert_eq!(names(&found), vec!["hits"]);
+        })
+        .await;
+        assert_eq!(stages["related_started"], json!(4));
+        assert_eq!(stages["related_finished"], json!(2));
+        assert_eq!(stages["related_finished_ms_max"], json!(60));
+        assert_eq!(stages["related_failed"], json!(1));
+        assert_eq!(stages["related_failed_ms_max"], json!(30));
+        assert_eq!(stages["related_cut_off"], json!(1));
+        // Cut off at the deadline: 100 ms of primary plus the grace.
+        assert_eq!(
+            stages["related_cut_off_ms_max"],
+            json!(100 + RELATED_GRACE_AFTER_PRIMARY.as_millis() as u64)
+        );
+    }
+
     #[tokio::test]
     async fn an_unfinished_pass_cancels_its_searches() {
         struct Flag(Arc<std::sync::atomic::AtomicBool>);
@@ -9966,7 +10001,7 @@ mod related_pass_tests {
             vec![async move {
                 let _flag = flag;
                 futures::future::pending::<()>().await;
-                None::<RelatedProjectHits>
+                RelatedSearchOutcome::Failed
             }
             .boxed()]
         });
@@ -10001,6 +10036,153 @@ mod related_pass_tests {
             "related searches start before the primary"
         );
         assert!(first_search < collected);
+    }
+}
+
+/// Stage timings for the call's telemetry (`mcp_client::stage_timings`): the
+/// API attempts a search makes are timed one by one, and one a caller's
+/// timeout cuts off is counted as cancelled, the time no API log shows.
+mod stage_timing_tests {
+    use super::*;
+
+    fn keyword_body() -> String {
+        serde_json::to_string(&SearchResponse {
+            results: vec![mcp_types::api::SearchResult {
+                id: "r0".to_string(),
+                score: Some(0.9),
+                ..Default::default()
+            }],
+            total: Some(1),
+            ..SearchResponse::default()
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_search_request_is_timed_as_its_own_stage() {
+        let (base_url, _requests, server) =
+            spawn_search_recording_server(vec![RecordingHttpResponse {
+                expected_path: "/search/keyword",
+                status: 200,
+                body: keyword_body(),
+                delay: std::time::Duration::from_millis(30),
+            }]);
+        let mut config = TestFixtures::test_config();
+        config.api_url = base_url;
+        let client = ContextStreamClient::new(config);
+        // A query of its own, so no earlier answer is reused from a cache.
+        let query = format!("stage timing phrase {}", uuid::Uuid::new_v4().simple());
+        let params = SearchParams {
+            query: query.clone(),
+            ..Default::default()
+        };
+        let (outcome, stages) =
+            mcp_client::stage_timings::run_collecting_stages(run_search_for_mode(
+                &client,
+                SearchMode::Keyword,
+                params,
+                "unique_stage_literal",
+                false,
+            ))
+            .await;
+        outcome.expect("keyword search answers");
+        server.join().unwrap();
+
+        assert_eq!(stages["api_keyword_n"], json!(1));
+        assert!(
+            stages["api_keyword_ms"].as_u64().unwrap() >= 30,
+            "{stages:?}"
+        );
+        assert!(!stages.contains_key("api_keyword_cancelled"));
+    }
+
+    #[tokio::test]
+    async fn a_search_request_cut_off_by_a_timeout_is_counted_as_cancelled() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (base_url, _requests, server) = spawn_search_recording_server_holding(
+            vec![RecordingHttpResponse {
+                expected_path: "/search/keyword",
+                status: 200,
+                body: keyword_body(),
+                delay: std::time::Duration::ZERO,
+            }],
+            vec![Some(held)],
+        );
+        let mut config = TestFixtures::test_config();
+        config.api_url = base_url;
+        let client = ContextStreamClient::new(config);
+        // A query of its own, so no earlier answer is reused from a cache.
+        let query = format!("stage timing phrase {}", uuid::Uuid::new_v4().simple());
+        let params = SearchParams {
+            query: query.clone(),
+            ..Default::default()
+        };
+        let (outcome, stages) = mcp_client::stage_timings::run_collecting_stages(async {
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                run_search_for_mode(
+                    &client,
+                    SearchMode::Keyword,
+                    params,
+                    "unique_stage_literal",
+                    false,
+                ),
+            )
+            .await
+        })
+        .await;
+        assert!(outcome.is_err(), "the timeout cuts the search off");
+        drop(release);
+        let _ = server.join();
+
+        assert_eq!(stages["api_keyword_cancelled"], json!(1));
+        assert!(stages["api_keyword_cancelled_ms"].as_u64().unwrap() >= 100);
+        assert!(!stages.contains_key("api_keyword_n"));
+    }
+
+    #[test]
+    fn a_bypassed_cache_names_its_first_reason() {
+        let stages = |use_cache, caller, ignore, unroutable, drift| {
+            futures::executor::block_on(mcp_client::stage_timings::run_collecting_stages(
+                async move {
+                    record_search_cache_decision(use_cache, caller, ignore, unroutable, drift);
+                },
+            ))
+            .1
+        };
+        assert_eq!(
+            stages(true, true, true, false, false)["cache"],
+            json!("miss")
+        );
+        let bypass = stages(false, false, true, false, false);
+        assert_eq!(bypass["cache"], json!("bypass"));
+        assert_eq!(bypass["cache_bypass"], json!("no_caller_identity"));
+        assert_eq!(
+            stages(false, true, true, false, true)["cache_bypass"],
+            json!("local_drift")
+        );
+    }
+
+    #[test]
+    fn execute_inner_records_every_search_stage() {
+        let source = include_str!("search.rs");
+        let body = &source[source.find("    async fn execute_inner(").unwrap()..];
+        for stage in [
+            "\"scope_ms\"",
+            "\"index_preflight_ms\"",
+            "\"pre_search_ms\"",
+            "\"primary_ms\"",
+            "\"primary_mode\"",
+            "\"enrichment_ms\"",
+            "\"vcs_ms\"",
+            "\"related_wait_ms\"",
+            "\"related_with_hits\"",
+            "\"executed_mode\"",
+            "\"fallback_stages\"",
+            "\"handler_ms\"",
+        ] {
+            assert!(body.contains(stage), "execute_inner records {stage}");
+        }
     }
 }
 
@@ -10057,7 +10239,10 @@ mod related_search_linked_tests {
         let body: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body["linked"], json!(false));
         assert_eq!(body["limit"], json!(RELATED_RESULTS_PER_PROJECT));
-        let section = outcome.expect("the related search answered with its hit");
+        let section = match outcome {
+            RelatedSearchOutcome::Answered(Some(section)) => section,
+            _ => panic!("the related search answered with its hit"),
+        };
         assert_eq!(section.hits.len(), 1);
         assert_eq!(section.hits[0].file_path.as_deref(), Some("src/lib.rs"));
     }

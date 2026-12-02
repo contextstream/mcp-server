@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.132
+
+- Claude Code reads your repository's AGENTS.md again: ContextStream's project block now lives in `.claude/rules/contextstream.md`, and `contextstream-mcp update` moves it there. The rules text changed, so installs show a rules notice until `update` runs.
+- The first ContextStream tools (`init`, `context`, `search`, `session_capture`) load without a ToolSearch call.
+- Edits no longer wait for the index upload: the edit is recorded at once and uploaded in the background.
+- Remote checks run on the hosted runner only when your machine cannot run the check, was slow at it, or has no warm build cache. Set `CONTEXTSTREAM_HOSTED_TOOLS=always` to send every supported check to the hosted runner, as before.
+- In a personal mode you chose, a capture you do not mark is yours. Say `is_personal: false` to share it.
+
 ## 1.0.131
 
 - Search answers no longer wait up to 2.5 s for related projects. The searches of the related projects in your working set now start beside the main search, and the answer waits at most a quarter of a second more for them once its own results are ready. Results and ranking for your own project are unchanged.

@@ -97,6 +97,18 @@ additional names. These values come from the process environment when set.
 The environment description also derives the time zone from `TZ` or the
 system's zoneinfo link when available.
 
+For an explicit `check` or `run`, the stream's first message also carries a
+run key: `r-` and 32 hex digits, 128 random bits made for that one run. It
+names nothing. It is not derived from your account, machine, repository,
+command or files, and the client does not store it. The hosted service uses
+it to keep the run going for up to a minute if the stream breaks before the
+result. The client then makes the call again: the same tool arguments and
+repository identity go to the API for a new call token, and the new stream
+sends the same key, the number of bytes of the run's output frames the client
+already holds, and the same snapshot data as the first stream. If the service
+still has the run, it sends the rest of the output and the result. Background
+`:prepare` and speculative checks send no run key.
+
 The client probes a tool found on `PATH` outside the repository, running it
 directly in the command's folder for up to two seconds with install-suppression
 settings. It uses `go version` for Go, `zig version` for Zig and tries
@@ -115,7 +127,10 @@ digest and API address for up to 12 hours and leaves shell permissions to the
 client. The hook shows the rewritten command. The runner prints remote
 output as it arrives and returns the command's exit status. If the remote
 check declines or is unavailable, `run` runs the command locally with Bash
-on macOS and Linux or `cmd` on Windows.
+on macOS and Linux or `cmd` on Windows. If you stop `run` (Ctrl-C, or a
+caller's timeout that sends a hang-up or termination signal) while the
+command runs remotely, it closes the stream with a normal WebSocket close
+first, which tells the service to stop the run at once.
 For a supported failing check with structured failure details, the client
 can send a follow-up to `/api/v1/mcp/hosted-tools/calls/<call_id>/diagnose`
 with those details, the base comparison if available, the time budget and

@@ -107,6 +107,18 @@ You can also run a supported command with `contextstream-mcp run -- <command>`
 from the checkout, including when your editor uses the hosted MCP connection.
 Claude Code's managed Bash hook can route matching shell commands this way.
 
+If the connection breaks while a check runs remotely, `run` prints
+`contextstream: the connection to the remote run broke; joining the run again`
+and continues the output where it stopped. The MCP `check` tool does the
+same and reports that line as progress. If the run can't be joined, `run`
+ends with exit status 1 and
+`contextstream: the remote run ended without a result (...)`. The
+parentheses say how the stream ended (cut with no closing exchange, or closed
+by the service with its close code and reason), how many seconds into the
+call, and why the run was not joined again. If no output had been shown yet,
+`run` runs the command locally instead, as it does for any check the
+service did not run. Ctrl-C stops the remote run at once.
+
 The managed session-start hooks in Claude Code and Cursor can send
 `:prepare` in the background. With speculative checks on, a managed
 post-tool hook can also schedule checks after it sees a successful supported

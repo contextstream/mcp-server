@@ -8,6 +8,14 @@
 //! A frame is one type byte, a four-byte big-endian length and the payload:
 //! `J` is JSON, `D` binary data (a git pack, or a zlib-compressed listing),
 //! `O` output text. Frames travel as binary messages of at most 1 MiB each.
+//!
+//! A run a person waits on has a key ([`Run`]): a random word in its hello.
+//! A service that knows of keys keeps such a run going for a short time when
+//! its stream breaks, and says so in an `info` frame with `"kept": true`. A
+//! call that comes back with the same key and the bytes this client holds of
+//! the run's frames (`have`) is answered `{"joined": true}` and then gets the
+//! rest, so no output is lost or repeated. A service that knows nothing of
+//! keys ignores both fields and never says `kept`, and nothing changes.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,12 +23,14 @@ use std::time::{Duration, Instant};
 use futures::stream::SplitSink;
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc::UnboundedSender, Mutex};
+use tokio::sync::{mpsc::UnboundedSender, watch, Mutex};
 use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
-use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::WebSocketStream;
 
@@ -46,6 +56,10 @@ pub const DEADLINE_SLACK: Duration = Duration::from_secs(45);
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How long closing a socket may take: the closing frame, and the service's
+/// answer to it.
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
+
 /// Why a call on a stream did not end in a result.
 #[derive(Debug, thiserror::Error)]
 pub enum ExchangeError {
@@ -61,6 +75,13 @@ pub enum ExchangeError {
     Wire(String),
     #[error("the checkout could not be offered ({0})")]
     Snapshot(String),
+    /// The caller's [`Stop`] was set: the socket was closed with a closing
+    /// frame, so the service stops the run at once.
+    #[error("it was stopped here")]
+    Stopped,
+    /// A call came back for a run whose stream broke and was not given it.
+    #[error("the run could not be joined again ({0})")]
+    NotJoined(String),
 }
 
 /// What a running call tells its caller.
@@ -77,6 +98,9 @@ pub enum Event {
         total: u64,
         message: Option<String>,
     },
+    /// A line of this client's own for the person, in order with the output:
+    /// the stream broke and the run is being joined again.
+    Notice(String),
 }
 
 fn stage_progress_from_info(frame: &Value) -> Option<Event> {
@@ -477,6 +501,169 @@ pub async fn connect(
     Ok(WebSocketStream::from_raw_socket(upgraded, Role::Client, Some(config)).await)
 }
 
+/// A new key for one run: `r-` and 32 hex digits, 128 random bits (drawn from
+/// two random UUIDs). It names nothing: not the account, the machine, the
+/// repository or the command.
+pub fn run_key() -> String {
+    let mut seed = Sha256::new();
+    seed.update(uuid::Uuid::new_v4().as_bytes());
+    seed.update(uuid::Uuid::new_v4().as_bytes());
+    format!("r-{}", hex::encode(&seed.finalize()[..16]))
+}
+
+/// `hello` with the run's key as `run_key` and, for a call that comes back
+/// for a run whose stream broke, the bytes this client holds of the run's
+/// frames as `have`. A service that knows neither field ignores both.
+pub fn with_run_key(mut hello: Value, key: &str, have: Option<u64>) -> Value {
+    if let Some(fields) = hello.as_object_mut() {
+        fields.insert("run_key".into(), json!(key));
+        if let Some(have) = have {
+            fields.insert("have".into(), json!(have));
+        }
+    }
+    hello
+}
+
+/// How a call's stream ended when it ended before a result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamEnd {
+    /// How far into the call it was.
+    pub after: Duration,
+    /// The code of the service's closing frame; `None` when the connection
+    /// ended with no closing exchange.
+    pub close_code: Option<u16>,
+    /// The service's closing word, when it gave one.
+    pub close_reason: Option<String>,
+    /// What failed, when the connection failed rather than ended.
+    pub error: Option<String>,
+}
+
+impl StreamEnd {
+    /// One clause for the person: which way the stream ended, and when.
+    pub fn words(&self) -> String {
+        let seconds = self.after.as_secs();
+        match (self.close_code, &self.close_reason, &self.error) {
+            (Some(code), Some(reason), _) => format!(
+                "the service closed the stream {seconds} s into the call with close code {code}, \"{reason}\""
+            ),
+            (Some(code), None, _) => {
+                format!("the service closed the stream {seconds} s into the call with close code {code}")
+            }
+            (None, _, Some(error)) => {
+                format!("the stream failed {seconds} s into the call: {error}")
+            }
+            (None, _, None) => {
+                format!("the stream was cut {seconds} s into the call, with no closing exchange")
+            }
+        }
+    }
+}
+
+/// The word that a run is to stop, from whoever waits on it (the person's
+/// Ctrl-C, a caller that gives up). It stays set once given.
+#[derive(Debug, Clone)]
+pub struct Stop(watch::Receiver<bool>);
+
+/// The giving end of a [`Stop`].
+#[derive(Debug)]
+pub struct Stopper(watch::Sender<bool>);
+
+/// A [`Stop`] and the [`Stopper`] that sets it.
+pub fn stop_switch() -> (Stopper, Stop) {
+    let (sender, receiver) = watch::channel(false);
+    (Stopper(sender), Stop(receiver))
+}
+
+impl Stopper {
+    /// Say that the run is to stop.
+    pub fn stop(&self) {
+        self.0.send_replace(true);
+    }
+}
+
+impl Stop {
+    /// A stop that is never given.
+    pub fn never() -> Self {
+        stop_switch().1
+    }
+
+    /// Whether the stop was given.
+    pub fn is_set(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Returns once the stop is given; never when it cannot be any more.
+    pub async fn given(&mut self) {
+        if self.0.wait_for(|set| *set).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// One run, across the calls that carry it: its key, how many bytes of the
+/// service's frames this client holds, how the last call's stream ended, and
+/// the word that stops it.
+#[derive(Debug)]
+pub struct Run {
+    key: String,
+    have: u64,
+    kept: bool,
+    joining: bool,
+    joined: bool,
+    end: Option<StreamEnd>,
+    stop: Stop,
+}
+
+impl Run {
+    /// A run with a new key ([`run_key`]), stopped when `stop` is given.
+    pub fn new(stop: Stop) -> Self {
+        Self {
+            key: run_key(),
+            have: 0,
+            kept: false,
+            joining: false,
+            joined: false,
+            end: None,
+            stop,
+        }
+    }
+
+    /// The key every hello of this run carries.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// The bytes of the run's frames this client holds: five and the payload
+    /// for every frame it took whole. The `joined` frame is not one of the
+    /// run's, and bytes of a frame the break cut short are not held.
+    pub fn have(&self) -> u64 {
+        self.have
+    }
+
+    /// Whether the service said it keeps this run when its stream breaks.
+    pub fn kept(&self) -> bool {
+        self.kept
+    }
+
+    /// Whether the last call was given the run it came back for.
+    pub fn joined(&self) -> bool {
+        self.joined
+    }
+
+    /// How the last call's stream ended, when it was open and ended before a
+    /// result.
+    pub fn end(&self) -> Option<&StreamEnd> {
+        self.end.as_ref()
+    }
+
+    /// The next call comes back for this run: its hello says what is held.
+    pub fn join_next(&mut self) {
+        self.joining = true;
+        self.joined = false;
+        self.end = None;
+    }
+}
+
 type Sink<S> = SplitSink<WebSocketStream<S>, Message>;
 
 /// Send one frame, as messages of at most [`MESSAGE_MAX`]. The sink stays
@@ -538,6 +725,125 @@ pub async fn exchange_with_pack<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    exchange_frames(ws, hello, first_pack, snapshot, deadline, events, None).await
+}
+
+/// [`exchange_with_pack`] for a run with a key. The hello carries the run's
+/// key, and what is held of the run when the call comes back for it
+/// ([`Run::join_next`]). `run` then holds what this call took of the run's
+/// frames and how its stream ended. When the run's [`Stop`] is given the
+/// socket is closed with a closing frame, as it is when the call ends here
+/// for any reason but the stream's own end, so the service never keeps a run
+/// nobody will come back for.
+///
+/// A call that comes back is answered `{"joined": true}` before anything of
+/// the run. If it is answered anything else the service no longer has the
+/// run: the socket is closed and the error is [`ExchangeError::NotJoined`].
+pub async fn exchange_run<S>(
+    ws: WebSocketStream<S>,
+    hello: &Value,
+    first_pack: Vec<u8>,
+    snapshot: &CheckoutSnapshot,
+    deadline: Duration,
+    events: UnboundedSender<Event>,
+    run: &mut Run,
+) -> Result<Value, ExchangeError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let hello = with_run_key(hello.clone(), &run.key, run.joining.then_some(run.have));
+    run.joined = false;
+    run.end = None;
+    exchange_frames(
+        ws,
+        &hello,
+        first_pack,
+        snapshot,
+        deadline,
+        events,
+        Some(run),
+    )
+    .await
+}
+
+/// Closes the socket with a closing frame if the call is dropped while its
+/// stream is open (a caller that gave up on it), so the service is not left
+/// keeping the run.
+struct CloseOnDrop<S>(Option<Arc<Mutex<Sink<S>>>>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+
+impl<S> Drop for CloseOnDrop<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    fn drop(&mut self) {
+        let Some(sink) = self.0.take() else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { send_close(&sink).await });
+        }
+    }
+}
+
+/// Send the closing frame of a call that ends here: a normal close, which
+/// the service reads as "stopped", never as a stream that broke.
+async fn send_close<S>(sink: &Mutex<Sink<S>>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let _ = tokio::time::timeout(CLOSE_WAIT, async {
+        let mut sink = sink.lock().await;
+        let frame = CloseFrame {
+            code: CloseCode::Normal,
+            reason: "stopped".into(),
+        };
+        let _ = sink.send(Message::Close(Some(frame))).await;
+        let _ = sink.close().await;
+    })
+    .await;
+}
+
+/// Whether an `info` frame is the gateway's own and not one of the run's: it
+/// is sent before the run's first frame and is not among the bytes the
+/// service counts.
+fn gateways_own(frame: &Value) -> bool {
+    frame.get("gateway_timings_ms").is_some()
+}
+
+/// Why a call that came back for its run was answered with something else.
+fn not_joined_reason(kind: u8, payload: &[u8]) -> String {
+    let frame = (kind == b'J')
+        .then(|| serde_json::from_slice::<Value>(payload).ok())
+        .flatten()
+        .filter(|frame| frame.get("type").and_then(Value::as_str) == Some("result"));
+    frame
+        .and_then(|frame| {
+            ["refused", "reason", "detail", "refused_code"]
+                .into_iter()
+                .find_map(|key| {
+                    frame
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .and_then(display_text)
+                })
+        })
+        .unwrap_or_else(|| "the service no longer had it".to_string())
+}
+
+async fn exchange_frames<S>(
+    ws: WebSocketStream<S>,
+    hello: &Value,
+    first_pack: Vec<u8>,
+    snapshot: &CheckoutSnapshot,
+    deadline: Duration,
+    events: UnboundedSender<Event>,
+    mut run: Option<&mut Run>,
+) -> Result<Value, ExchangeError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let hello_bytes =
         serde_json::to_vec(hello).map_err(|e| ExchangeError::Protocol(e.to_string()))?;
     let (sink, mut stream) = ws.split();
@@ -549,7 +855,68 @@ where
             send_frame(&sink, b'D', &first_pack).await
         }
     }));
+    let mut open = CloseOnDrop(run.is_some().then(|| sink.clone()));
 
+    let started = Instant::now();
+    let outcome = read_frames(&sink, &mut stream, snapshot, deadline, &events, &mut run).await;
+    // From here the socket is closed below, or its stream is over: the guard has nothing to do.
+    open.0 = None;
+    let Some(run) = run else {
+        return outcome.map_err(|(error, _)| error);
+    };
+    match outcome {
+        Ok(frame) => Ok(frame),
+        Err((error, ended)) => {
+            match ended {
+                // The stream ended by itself: this is what the next call comes back from.
+                Some(mut end) => {
+                    end.after = started.elapsed();
+                    run.end = Some(end);
+                }
+                // The call ends here with its stream open (stopped, past its limits, a frame
+                // this client cannot use, a run that was not there to join): the service is
+                // told with a closing frame, and given a moment to answer it.
+                None => {
+                    send_close(&sink).await;
+                    let _ = tokio::time::timeout(CLOSE_WAIT, async {
+                        while let Some(Ok(_)) = stream.next().await {}
+                    })
+                    .await;
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Read a call's frames to its result. The error carries how the stream
+/// ended when it ended by itself; `None` there means it is still open.
+async fn read_frames<S>(
+    sink: &Arc<Mutex<Sink<S>>>,
+    stream: &mut futures::stream::SplitStream<WebSocketStream<S>>,
+    snapshot: &CheckoutSnapshot,
+    deadline: Duration,
+    events: &UnboundedSender<Event>,
+    run: &mut Option<&mut Run>,
+) -> Result<Value, (ExchangeError, Option<StreamEnd>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let open = |error: ExchangeError| -> (ExchangeError, Option<StreamEnd>) { (error, None) };
+    // `closing` is the service's closing frame, when the stream ended with one. A closing
+    // frame that names no code is 1005, as everywhere.
+    let ended = |closing: Option<Option<CloseFrame>>| StreamEnd {
+        after: Duration::ZERO,
+        close_code: closing
+            .as_ref()
+            .map(|frame| frame.as_ref().map_or(1005, |frame| u16::from(frame.code))),
+        close_reason: closing.as_ref().and_then(Option::as_ref).and_then(|frame| {
+            display_text(frame.reason.as_str()).map(|text| text.chars().take(60).collect())
+        }),
+        error: None,
+    };
+    // A call that comes back for its run is answered `joined` before anything of the run.
+    let mut awaiting_join = run.as_ref().is_some_and(|run| run.joining);
     let started = Instant::now();
     let mut heard = false;
     let mut buffer = FrameBuffer::default();
@@ -557,15 +924,24 @@ where
         let left = deadline
             .checked_sub(started.elapsed())
             .filter(|left| !left.is_zero())
-            .ok_or(ExchangeError::Deadline)?;
+            .ok_or(open(ExchangeError::Deadline))?;
         let wait = if heard {
             left
         } else {
             left.min(FIRST_FRAME_WAIT)
         };
-        let message = match tokio::time::timeout(wait, stream.next()).await {
-            Err(_) if heard => return Err(ExchangeError::Deadline),
-            Err(_) => return Err(ExchangeError::Silent(FIRST_FRAME_WAIT)),
+        let next = tokio::time::timeout(wait, stream.next());
+        let next = match run.as_mut() {
+            Some(run) => tokio::select! {
+                biased;
+                () = run.stop.given() => return Err(open(ExchangeError::Stopped)),
+                next = next => next,
+            },
+            None => next.await,
+        };
+        let message = match next {
+            Err(_) if heard => return Err(open(ExchangeError::Deadline)),
+            Err(_) => return Err(open(ExchangeError::Silent(FIRST_FRAME_WAIT))),
             // A connection that is closed, or dropped without the closing exchange, is over.
             Ok(None)
             | Ok(Some(Err(
@@ -573,32 +949,78 @@ where
                 | WsError::AlreadyClosed
                 | WsError::Io(_)
                 | WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake),
-            ))) => return Err(ExchangeError::Ended),
-            Ok(Some(Err(error))) => return Err(ExchangeError::Wire(error.to_string())),
+            ))) => return Err((ExchangeError::Ended, Some(ended(None)))),
+            Ok(Some(Err(error))) => {
+                let text = error.to_string();
+                let end = StreamEnd {
+                    error: display_text(&text),
+                    ..ended(None)
+                };
+                return Err((ExchangeError::Wire(text), Some(end)));
+            }
             Ok(Some(Ok(message))) => message,
         };
         match message {
             Message::Binary(bytes) => buffer.push(&bytes),
-            Message::Close(_) => return Err(ExchangeError::Ended),
+            Message::Close(close) => return Err((ExchangeError::Ended, Some(ended(Some(close))))),
             _ => continue,
         }
-        while let Some((kind, payload)) = buffer.next_frame()? {
+        while let Some((kind, payload)) = buffer.next_frame().map_err(open)? {
             heard = true;
+            let message: Option<Value> = match kind {
+                b'J' => Some(serde_json::from_slice(&payload).map_err(|_| {
+                    open(ExchangeError::Protocol(
+                        "a frame that is not JSON".to_string(),
+                    ))
+                })?),
+                _ => None,
+            };
+            let info = message
+                .as_ref()
+                .filter(|frame| frame.get("type").and_then(Value::as_str) == Some("info"));
+            if let Some(run) = run.as_mut() {
+                let own = info.is_some_and(gateways_own);
+                let joined = info.is_some_and(|frame| frame.get("joined") == Some(&json!(true)));
+                if awaiting_join && !own {
+                    if !joined {
+                        return Err(open(ExchangeError::NotJoined(not_joined_reason(
+                            kind, &payload,
+                        ))));
+                    }
+                    let from = info
+                        .and_then(|frame| frame.get("have"))
+                        .and_then(Value::as_u64);
+                    if from.is_some_and(|from| from != run.have) {
+                        return Err(open(ExchangeError::Protocol(
+                            "the run was joined at another place than this client holds"
+                                .to_string(),
+                        )));
+                    }
+                    awaiting_join = false;
+                    run.joined = true;
+                }
+                if !own && !joined {
+                    run.have += 5 + payload.len() as u64;
+                }
+                if info.is_some_and(|frame| frame.get("kept") == Some(&json!(true))) {
+                    run.kept = true;
+                }
+            }
             match kind {
                 b'O' => {
                     let _ = events.send(Event::Output(payload));
                 }
                 b'J' => {
-                    let message: Value = serde_json::from_slice(&payload).map_err(|_| {
-                        ExchangeError::Protocol("a frame that is not JSON".to_string())
-                    })?;
+                    let Some(message) = message else {
+                        continue;
+                    };
                     match message.get("type").and_then(Value::as_str) {
                         Some("need") => {
                             let data = snapshot
                                 .answer_need(&message)
                                 .await
-                                .map_err(|e| ExchangeError::Snapshot(e.to_string()))?;
-                            send_frame(&sink, b'D', &data).await?;
+                                .map_err(|e| open(ExchangeError::Snapshot(e.to_string())))?;
+                            send_frame(sink, b'D', &data).await.map_err(open)?;
                         }
                         Some("info") => {
                             let event =
@@ -607,7 +1029,7 @@ where
                         }
                         Some("result") => {
                             // Closing is a courtesy; the call is done either way.
-                            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                            let _ = tokio::time::timeout(CLOSE_WAIT, async {
                                 sink.lock().await.close().await
                             })
                             .await;

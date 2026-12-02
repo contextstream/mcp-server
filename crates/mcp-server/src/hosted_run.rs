@@ -10,11 +10,19 @@
 //! line on stderr, and the process ends with the command's own exit status.
 //! When the host declines or says a failure was its own, the command runs
 //! here after a line that says why.
+//!
+//! A run whose stream breaks before its result is joined again when the
+//! service kept it (`mcp_tools::domains::hosted_tools::drive_run`): one line
+//! says so, and the output goes on where it stopped. A signal that ends this
+//! process while the command runs remotely (Ctrl-C, a caller's timeout) first
+//! closes the stream with a closing frame, so the service stops the run at
+//! once instead of keeping it for a caller that will not come back.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mcp_client::check_routing::{self, Outcome};
@@ -23,8 +31,9 @@ use mcp_client::frames::{self, Delivery, Event};
 use mcp_client::ContextStreamClient;
 use mcp_session::SessionManager;
 use mcp_tools::domains::hosted_tools::{
-    begin_snapshot, call_api, command_hints_for_run, drive_stream, format_diagnostic_report,
-    stream_call, Attachment, CallRefusal, HostedTool, Transport, ADD_CREDITS, CREDIT_MESSAGE,
+    begin_snapshot, call_api, command_hints_for_run, drive_run, format_diagnostic_report,
+    stream_call, Attachment, CallRefusal, Driven, HostedTool, NoResult, Transport, ADD_CREDITS,
+    CREDIT_MESSAGE,
 };
 use mcp_types::tool::ContentItem;
 use serde_json::Value;
@@ -67,8 +76,11 @@ enum Remote {
     Ran(i32, String, Option<RemoteRunReceipt>),
     /// It was not run there, so it is run here; the reason when a call was tried.
     Here(Option<String>),
-    /// It started on the service and then the stream broke: its output was already written.
-    Broken,
+    /// It started on the service and ended there without a result, its output already written:
+    /// how it ended, and why it was not joined again when that was tried.
+    Broken(String),
+    /// A signal asked this process to stop while the command ran on the service: its stream was closed.
+    Stopped,
     OutOfCredits,
 }
 
@@ -115,10 +127,11 @@ pub async fn run_with_verbosity(tool: Option<String>, command: String, verbose: 
             write_stderr_line(&out_of_credits_line());
             run_here_timed(&command, &cwd)
         }
-        Remote::Broken => {
-            write_stderr_line("contextstream: the remote run ended without a result");
+        Remote::Broken(how) => {
+            write_stderr_line(&broken_line(&how));
             1
         }
+        Remote::Stopped => end_stopped(),
         // No hosted tool was asked (the switch is off, no account, no tool
         // takes it): the command runs as it would without ContextStream.
         Remote::Here(None) => run_here(&command, &cwd),
@@ -175,6 +188,143 @@ fn ran_here_receipt(
         ),
         ran_here_because: Some(reason.to_string()),
         hosted_output_shown,
+    }
+}
+
+/// The line for a run that started on the service and came to no result: it says why.
+fn broken_line(how: &str) -> String {
+    format!("contextstream: the remote run ended without a result ({how})")
+}
+
+/// The signal that asked this process to stop; 0 while there was none.
+static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
+/// Whether a command is running on the service: its stream is closed before the process ends.
+static REMOTE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+/// How long a remote run is given to close its stream once a signal came.
+const STOP_GRACE: Duration = Duration::from_secs(3);
+
+/// From here to the end of the process, a signal that would end it (Ctrl-C, a hang-up, a
+/// caller's timeout) first gives the returned stop, so a remote run in flight closes its stream
+/// with a closing frame: the service then stops the run at once, where a stream that just
+/// breaks leaves a kept run going for a caller that will not come back. The process then ends
+/// as that signal ends it. With no remote run in flight it ends at once, as it always did.
+///
+/// The signals are watched on a thread of their own: the command may later run here, and that
+/// blocks the thread everything else is on.
+fn stop_on_signal() -> frames::Stop {
+    let (stopper, stop) = frames::stop_switch();
+    REMOTE_IN_FLIGHT.store(true, Ordering::SeqCst);
+    let (watching, watched) = std::sync::mpsc::channel();
+    let watch = move || {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+        runtime.block_on(async move {
+            let mut signals = StopSignals::watch();
+            let _ = watching.send(());
+            let signal = signals.first().await;
+            STOP_SIGNAL.store(signal, Ordering::SeqCst);
+            stopper.stop();
+            let asked = Instant::now();
+            while REMOTE_IN_FLIGHT.load(Ordering::SeqCst) && asked.elapsed() < STOP_GRACE {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            end_by_signal(signal)
+        });
+    };
+    // Without the thread nothing is watched and a signal ends the process as before.
+    if std::thread::Builder::new()
+        .name("contextstream-stop".to_string())
+        .spawn(watch)
+        .is_ok()
+    {
+        // The stream is opened once the signals are watched: a moment, and never a long wait.
+        let _ = watched.recv_timeout(Duration::from_millis(500));
+    }
+    stop
+}
+
+/// The signals that ask this process to stop.
+#[cfg(unix)]
+struct StopSignals {
+    interrupt: Option<tokio::signal::unix::Signal>,
+    terminate: Option<tokio::signal::unix::Signal>,
+    hangup: Option<tokio::signal::unix::Signal>,
+}
+
+#[cfg(unix)]
+impl StopSignals {
+    /// Watch them from now on. A signal that cannot be watched keeps its own action.
+    fn watch() -> Self {
+        use tokio::signal::unix::{signal, SignalKind};
+        Self {
+            interrupt: signal(SignalKind::interrupt()).ok(),
+            terminate: signal(SignalKind::terminate()).ok(),
+            hangup: signal(SignalKind::hangup()).ok(),
+        }
+    }
+
+    /// The first one that comes.
+    async fn first(&mut self) -> i32 {
+        async fn came(signal: &mut Option<tokio::signal::unix::Signal>) {
+            match signal {
+                Some(signal) => {
+                    signal.recv().await;
+                }
+                None => std::future::pending().await,
+            }
+        }
+        tokio::select! {
+            () = came(&mut self.interrupt) => libc::SIGINT,
+            () = came(&mut self.terminate) => libc::SIGTERM,
+            () = came(&mut self.hangup) => libc::SIGHUP,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct StopSignals;
+
+#[cfg(not(unix))]
+impl StopSignals {
+    fn watch() -> Self {
+        Self
+    }
+
+    async fn first(&mut self) -> i32 {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        2
+    }
+}
+
+/// End the process the way `signal` ends one that does not handle it.
+#[cfg(unix)]
+fn end_by_signal(signal: i32) -> ! {
+    // SAFETY: both calls take a valid signal number and no pointer of ours; the default action is
+    // restored first, so raising the signal ends the process as it would have without a handler.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+    std::process::exit(128 + signal)
+}
+
+#[cfg(not(unix))]
+fn end_by_signal(_signal: i32) -> ! {
+    // The status of a console process ended by Ctrl-C.
+    std::process::exit(0xC000_013A_u32 as i32)
+}
+
+/// The end of a run a signal stopped: the process ends as that signal ends it.
+fn end_stopped() -> i32 {
+    match STOP_SIGNAL.load(Ordering::SeqCst) {
+        0 => 130,
+        signal => end_by_signal(signal),
     }
 }
 
@@ -260,15 +410,9 @@ async fn try_remote_inner(
     {
         arguments.insert(name.clone(), Value::String(pending.folder.clone()));
     }
-    let data = match call_api(
-        &client,
-        &session,
-        &tool,
-        &Value::Object(arguments),
-        Some(pending.identity.clone()),
-    )
-    .await
-    {
+    let arguments = Value::Object(arguments);
+    let checkout = pending.identity.clone();
+    let data = match call_api(&client, &session, &tool, &arguments, Some(checkout.clone())).await {
         Ok(data) => data,
         Err(CallRefusal::OutOfCredits) => return Remote::OutOfCredits,
         Err(CallRefusal::Other(result)) => {
@@ -307,34 +451,58 @@ async fn try_remote_inner(
         let mut wrote = false;
         let stdout = std::io::stdout();
         while let Some(event) = inbox.recv().await {
-            if let Event::Output(bytes) = event {
-                if !wrote {
-                    if let Some(mark) = output_mark(DELIVERY) {
-                        write_stderr_line(mark);
+            match event {
+                Event::Output(bytes) => {
+                    if !wrote {
+                        if let Some(mark) = output_mark(DELIVERY) {
+                            write_stderr_line(mark);
+                        }
                     }
+                    let mut out = stdout.lock();
+                    // A reader that went away is no reason to stop the run.
+                    let _ = out.write_all(&bytes).and_then(|_| out.flush());
+                    wrote = true;
                 }
-                let mut out = stdout.lock();
-                // A reader that went away is no reason to stop the run.
-                let _ = out.write_all(&bytes).and_then(|_| out.flush());
-                wrote = true;
+                // The stream broke and the run is being joined again: one line, where the output stopped.
+                Event::Notice(text) => write_stderr_line(&format!("contextstream: {text}")),
+                _ => {}
             }
         }
         wrote
     };
-    let (mut result, wrote) =
-        tokio::join!(drive_stream(&call, &snapshot, DELIVERY, events), writer);
+    // A call that comes back for the run is a new call of the same tool with the same arguments.
+    let call_again = || async {
+        call_api(&client, &session, &tool, &arguments, Some(checkout.clone()))
+            .await
+            .map_err(|refusal| refusal.reason())
+    };
+    let stop = stop_on_signal();
+    let (result, wrote) = tokio::join!(
+        drive_run(&call, &snapshot, DELIVERY, events, stop, call_again),
+        writer
+    );
+    REMOTE_IN_FLIGHT.store(false, Ordering::SeqCst);
     *wrote_output = wrote;
-    if let Ok(ref mut frame) = result {
-        mcp_tools::domains::hosted_tools::enrich_frame_diagnostics(
-            &client,
-            mcp_tools::domains::hosted_tools::call_id_of(&data),
-            config.workspace_id.as_deref(),
-            config.project_id.as_deref(),
-            mcp_tools::domains::hosted_tools::repo_key_of(&data),
-            frame,
-        )
-        .await;
-    }
+    let result = match result {
+        Ok(Driven {
+            mut frame,
+            joined_call,
+        }) => {
+            // A run that was joined again is recorded under the call that got its result.
+            let answered = joined_call.as_ref().unwrap_or(&data);
+            mcp_tools::domains::hosted_tools::enrich_frame_diagnostics(
+                &client,
+                mcp_tools::domains::hosted_tools::call_id_of(answered),
+                config.workspace_id.as_deref(),
+                config.project_id.as_deref(),
+                mcp_tools::domains::hosted_tools::repo_key_of(answered),
+                &mut frame,
+            )
+            .await;
+            Ok(frame)
+        }
+        Err(failure) => Err(failure),
+    };
     outcome(result, wrote)
 }
 
@@ -381,7 +549,7 @@ fn host_fault(frame: &Value) -> Option<String> {
 }
 
 /// What the service's `result` frame (or the reason there is none) comes to, and whether output was already written.
-fn outcome(result: Result<Value, String>, wrote: bool) -> Remote {
+fn outcome(result: Result<Value, NoResult>, wrote: bool) -> Remote {
     match result {
         Ok(frame) if frame.get("ran").and_then(Value::as_bool) == Some(true) => {
             match host_fault(&frame) {
@@ -422,8 +590,9 @@ fn outcome(result: Result<Value, String>, wrote: bool) -> Remote {
                 .map(|reason| frames::decline_explanation(&reason).to_string())
                 .unwrap_or_else(|| "the service declined to run it".to_string()),
         )),
-        Err(_) if wrote => Remote::Broken,
-        Err(reason) => Remote::Here(Some(reason)),
+        Err(failure) if failure.stopped => Remote::Stopped,
+        Err(failure) if wrote => Remote::Broken(failure.how()),
+        Err(failure) => Remote::Here(Some(failure.words())),
     }
 }
 
@@ -961,11 +1130,69 @@ mod tests {
             outcome(Ok(json!({"ran": false})), false),
             Remote::Here(Some("the service declined to run it".to_string()))
         );
-        assert_eq!(outcome(Err("gone".to_string()), true), Remote::Broken);
+        let gone = NoResult {
+            reason: "gone".to_string(),
+            ended: None,
+            not_joined: None,
+            stopped: false,
+        };
         assert_eq!(
-            outcome(Err("gone".to_string()), false),
+            outcome(Err(gone.clone()), true),
+            Remote::Broken("gone".to_string())
+        );
+        assert_eq!(
+            outcome(Err(gone), false),
             Remote::Here(Some("gone".to_string()))
         );
+    }
+
+    /// Two runs of over ten minutes ended "the remote run ended without a result" with nothing more. The line now
+    /// says how the stream ended and, when a call came back for the run, why it was not joined again.
+    #[test]
+    fn a_run_that_ended_without_a_result_says_why() {
+        let cut = NoResult {
+            reason: "the connection ended before a result".to_string(),
+            ended: Some(
+                "the stream was cut 624 s into the call, with no closing exchange".to_string(),
+            ),
+            not_joined: None,
+            stopped: false,
+        };
+        let Remote::Broken(how) = outcome(Err(cut.clone()), true) else {
+            panic!("its output was shown, so it does not run here");
+        };
+        assert_eq!(
+            broken_line(&how),
+            "contextstream: the remote run ended without a result (the stream was cut 624 s into the call, with no closing exchange)"
+        );
+        // With no output shown it runs here, as before, and the reason carries the same words.
+        assert_eq!(
+            outcome(Err(cut.clone()), false),
+            Remote::Here(Some(
+                "the connection ended before a result: the stream was cut 624 s into the call, with no closing exchange"
+                    .to_string()
+            ))
+        );
+        let gone = NoResult {
+            not_joined: Some("the service no longer had it".to_string()),
+            ..cut.clone()
+        };
+        let Remote::Broken(how) = outcome(Err(gone), true) else {
+            panic!("its output was shown, so it does not run here");
+        };
+        assert_eq!(
+            broken_line(&how),
+            "contextstream: the remote run ended without a result (the stream was cut 624 s into the call, with no closing exchange; the run could not be joined again: the service no longer had it)"
+        );
+        // A run this process was asked to stop is neither: nothing runs here after it.
+        let stopped = NoResult {
+            reason: "it was stopped here".to_string(),
+            ended: None,
+            not_joined: None,
+            stopped: true,
+        };
+        assert_eq!(outcome(Err(stopped.clone()), true), Remote::Stopped);
+        assert_eq!(outcome(Err(stopped), false), Remote::Stopped);
     }
 
     /// Film 3, 2026-12-01: an integration test went to the hosted runner, failed there for the host's own reasons and

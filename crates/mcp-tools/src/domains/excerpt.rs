@@ -7,12 +7,15 @@
 //!   No cut falls inside a character or a grapheme cluster.
 //! - One line under a cut text says how many characters are shown of how many
 //!   the row carries. It names a call only for a decision node whose shown
-//!   text is the field that call returns ([`ReadCall`]).
-//! - One answer shows at most [`ANSWER_CHARS`] characters of the texts longer
-//!   than [`ALWAYS_SHOWN_CHARS`] ([`AnswerText`]). The first such text that
-//!   does not fit and every such text after it are not shown; each gets the
-//!   same line, with its count. A text of at most [`ALWAYS_SHOWN_CHARS`]
-//!   characters is always shown: it was shown whole before there was a limit.
+//!   text is the field that call returns ([`ReadCall`]); a row with no call
+//!   and no id in its title line gives its id there.
+//! - One answer shows up to [`ANSWER_CHARS`] characters of the texts longer
+//!   than [`ALWAYS_SHOWN_CHARS`] ([`AnswerText`]). From the first such text
+//!   that does not fit, each such text shows at most its first
+//!   [`ALWAYS_SHOWN_CHARS`], cut the same way: what these answers showed
+//!   before there was a limit. Its line says so, and where a list goes on.
+//!   A text of at most [`ALWAYS_SHOWN_CHARS`] characters is always shown
+//!   whole.
 //!
 //! All counts are of Unicode scalar values of one field of the row, as the
 //! client receives it: on one line, without the control characters the
@@ -409,14 +412,28 @@ impl AnswerText {
     /// What the answer shows of `text`, displayed as `line`.
     ///
     /// `listed_id` is the row's own id for a row whose title line does not
-    /// show one: it is printed only when the text is not shown and no call
-    /// is named, so the row is still listed by title and id.
+    /// show one: the line under a cut text gives it when no call is named,
+    /// so the record can be found again.
     pub fn show(
         &mut self,
         text: &str,
         line: OneLine,
         call: ReadCall<'_>,
         listed_id: Option<&str>,
+    ) -> Shown {
+        self.show_row(text, line, call, listed_id, None)
+    }
+
+    /// As [`AnswerText::show`], for a row of a list that can be read on
+    /// from a position: `list_offset` is the `offset` at which the list
+    /// starts with this row. A row past the answer's limit says it.
+    pub fn show_row(
+        &mut self,
+        text: &str,
+        line: OneLine,
+        call: ReadCall<'_>,
+        listed_id: Option<&str>,
+        list_offset: Option<usize>,
     ) -> Shown {
         let cut = excerpt(text, line, ITEM_CHARS);
         if cut.total_chars <= ALWAYS_SHOWN_CHARS {
@@ -426,26 +443,35 @@ impl AnswerText {
                 marker: None,
             };
         }
-        let fits = cut.shown_chars <= self.remaining;
-        if self.full || !fits || cut.shown_chars == 0 {
-            // Once a text does not fit, no later long one is shown either:
-            // the answer keeps the order of its rows. (A text with nothing
-            // to show, one cluster longer than the item limit, fits: it
-            // does not end the answer.)
-            self.full = self.full || !fits;
-            let why = if self.full {
+        // Once a text does not fit, every later long one shows only its
+        // start, as much as these answers showed before there was a limit:
+        // the answer keeps the order of its rows. (A text with nothing to
+        // show, one cluster longer than the item limit, fits: it does not
+        // end the answer.)
+        self.full = self.full || cut.shown_chars > self.remaining;
+        let (cut, why) = if self.full {
+            (
+                excerpt(text, line, ALWAYS_SHOWN_CHARS),
                 format!(
                     ": this answer shows at most {} characters of longer texts",
                     group_digits(ANSWER_CHARS)
-                )
-            } else {
-                String::new()
-            };
-            let tail = match (call.written(), listed_id) {
-                (Some(call), _) => format!("; {call}"),
-                (None, Some(id)) => format!("; id: {}", super::display_title::one_line(id)),
-                (None, None) => String::new(),
-            };
+                ),
+            )
+        } else {
+            self.remaining -= cut.shown_chars;
+            (cut, String::new())
+        };
+        let mut tail = match (call.written(), listed_id) {
+            (Some(call), _) => format!("; {call}"),
+            (None, Some(id)) => format!("; id: {}", super::display_title::one_line(id)),
+            (None, None) => String::new(),
+        };
+        if let (true, Some(offset)) = (self.full, list_offset) {
+            tail.push_str(&format!(
+                "; the list goes on from here with offset={offset}"
+            ));
+        }
+        if cut.shown_chars == 0 {
             return Shown {
                 text: None,
                 marker: Some(format!(
@@ -454,21 +480,15 @@ impl AnswerText {
                 )),
             };
         }
-        self.remaining -= cut.shown_chars;
-        let marker = (!cut.is_whole()).then(|| {
-            let tail = call
-                .written()
-                .map(|call| format!("; {call}"))
-                .unwrap_or_default();
-            format!(
-                "[{} of the {} characters in this row are shown{tail}]",
-                group_digits(cut.shown_chars),
-                group_digits(cut.total_chars)
-            )
-        });
         Shown {
+            marker: (!cut.is_whole()).then(|| {
+                format!(
+                    "[{} of the {} characters in this row are shown{why}{tail}]",
+                    group_digits(cut.shown_chars),
+                    group_digits(cut.total_chars)
+                )
+            }),
             text: Some(cut.text),
-            marker,
         }
     }
 }
@@ -895,8 +915,13 @@ mod tests {
             shown.marker.as_deref(),
             Some("[1,188 of the 1,639 characters in this row are shown; read the record with memory(action=\"get_node\", node_id=\"11111111-1111-4111-8111-111111111111\", workspace_id=\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\")]")
         );
-        // A row with no call: only the counts, and no id.
+        // A row with no call gives its id when it has one, else the counts.
         let shown = answer.show(&text, OneLine::Collapsed, ReadCall::None, Some(EVENT));
+        assert_eq!(
+            shown.marker.as_deref(),
+            Some("[1,188 of the 1,639 characters in this row are shown; id: 22222222-2222-4222-8222-222222222222]")
+        );
+        let shown = answer.show(&text, OneLine::Collapsed, ReadCall::None, None);
         assert_eq!(
             shown.marker.as_deref(),
             Some("[1,188 of the 1,639 characters in this row are shown]")
@@ -922,35 +947,41 @@ mod tests {
             shown_chars += shown.text.unwrap().chars().count();
         }
         assert_eq!(shown_chars, ANSWER_CHARS);
-        // The sixteenth does not fit: it is listed with its call.
-        let shown = answer.show(&text, OneLine::Collapsed, node_call(), None);
-        assert_eq!(shown.text, None);
+        // The sixteenth does not fit: it shows its first 200 characters, as
+        // much as before there was a limit, with its call; a row of a list
+        // says where the list goes on.
+        let shown = answer.show_row(&text, OneLine::Collapsed, node_call(), None, Some(15));
+        assert_eq!(shown.text, Some("x".repeat(ALWAYS_SHOWN_CHARS)));
         assert_eq!(
             shown.marker.as_deref(),
-            Some("[none of the 1,200 characters in this row are shown: this answer shows at most 18,000 characters of longer texts; read the record with memory(action=\"get_node\", node_id=\"11111111-1111-4111-8111-111111111111\", workspace_id=\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\")]")
+            Some("[200 of the 1,200 characters in this row are shown: this answer shows at most 18,000 characters of longer texts; read the record with memory(action=\"get_node\", node_id=\"11111111-1111-4111-8111-111111111111\", workspace_id=\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"); the list goes on from here with offset=15]")
         );
-        // A row with no call is listed by the id it has, when it has one.
+        // A row with no call gives the id it has, when it has one.
         let shown = answer.show(&text, OneLine::Collapsed, ReadCall::None, Some(EVENT));
         assert_eq!(
             shown.marker.as_deref(),
-            Some("[none of the 1,200 characters in this row are shown: this answer shows at most 18,000 characters of longer texts; id: 22222222-2222-4222-8222-222222222222]")
+            Some("[200 of the 1,200 characters in this row are shown: this answer shows at most 18,000 characters of longer texts; id: 22222222-2222-4222-8222-222222222222]")
         );
-        let shown = answer.show(&text, OneLine::Collapsed, ReadCall::None, None);
+        // At a word end when there is one.
+        let words = "word ".repeat(300);
+        let shown = answer.show(&words, OneLine::Collapsed, ReadCall::None, None);
+        assert_eq!(shown.text, Some("word ".repeat(40).trim_end().to_string()));
         assert_eq!(
             shown.marker.as_deref(),
-            Some("[none of the 1,200 characters in this row are shown: this answer shows at most 18,000 characters of longer texts]")
+            Some("[199 of the 1,499 characters in this row are shown: this answer shows at most 18,000 characters of longer texts]")
         );
     }
 
     #[test]
     fn a_text_that_was_always_shown_whole_still_is() {
-        // After the answer is full, a text of up to 200 characters is shown,
-        // and so is every later one; a longer text is not.
+        // After the answer is full, a text of up to 200 characters is shown
+        // whole, and so is every later one; a longer text shows its first
+        // 200.
         let mut answer = AnswerText::with_limit(400);
         let first = answer.show(&"a".repeat(300), OneLine::Collapsed, ReadCall::None, None);
         assert!(first.text.is_some());
         let second = answer.show(&"b".repeat(300), OneLine::Collapsed, ReadCall::None, None);
-        assert_eq!(second.text, None);
+        assert_eq!(second.text, Some("b".repeat(200)));
         let short = answer.show("Rollback now", OneLine::Collapsed, ReadCall::None, None);
         assert_eq!(
             (short.text.as_deref(), short.marker),
@@ -959,7 +990,7 @@ mod tests {
         let edge = answer.show(&"c".repeat(200), OneLine::Collapsed, ReadCall::None, None);
         assert_eq!(edge.text, Some("c".repeat(200)));
         let long = answer.show(&"d".repeat(201), OneLine::Collapsed, node_call(), None);
-        assert_eq!(long.text, None);
+        assert_eq!(long.text, Some("d".repeat(200)));
         assert!(long.marker.unwrap().contains("get_node"));
         // Short texts do not use the allowance up.
         let mut answer = AnswerText::with_limit(400);

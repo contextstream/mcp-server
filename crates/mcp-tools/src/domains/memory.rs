@@ -3178,6 +3178,8 @@ pub(crate) fn render_decisions_envelope(
             .get("scope")
             .and_then(|scope| scope.get("workspace_id"));
         for (index, node) in items.iter().enumerate() {
+            // The `offset` at which the list starts with this row.
+            let row_offset = usize::try_from(offset.unwrap_or(0).max(0)).unwrap_or(0) + index;
             let title = extract_display_title(node);
             let status = one_line(decision_str(node, &["status"]).unwrap_or("unknown"));
             let freshness = one_line(decision_str(node, &["freshness"]).unwrap_or("unknown"));
@@ -3200,11 +3202,12 @@ pub(crate) fn render_decisions_envelope(
                 // only when that is the field shown here.
                 let text_is_details =
                     node.get("content").is_none() && node.get("details").is_some();
-                let shown = answer.show(
+                let shown = answer.show_row(
                     content,
                     OneLine::Collapsed,
                     ReadCall::for_decision_row(node, list_workspace, text_is_details),
                     None,
+                    Some(row_offset),
                 );
                 if let Some(body) = shown.text {
                     text.push_str(&format!("   {body}\n"));
@@ -3220,8 +3223,13 @@ pub(crate) fn render_decisions_envelope(
                 .filter(|value| !value.trim().is_empty())
             {
                 // No call returns a rationale, so its line names none.
-                let shown =
-                    answer.show(rationale, OneLine::LineFeedsAsSpaces, ReadCall::None, None);
+                let shown = answer.show_row(
+                    rationale,
+                    OneLine::LineFeedsAsSpaces,
+                    ReadCall::None,
+                    None,
+                    Some(row_offset),
+                );
                 match (shown.text, shown.marker) {
                     (Some(body), marker) => {
                         text.push_str(&format!("   rationale: {body}\n"));

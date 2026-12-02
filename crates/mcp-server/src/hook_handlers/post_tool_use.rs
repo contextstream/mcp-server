@@ -14,35 +14,42 @@ use uuid::Uuid;
 
 use super::{read_stdin_json, write_stdout_json, HookOutput};
 
-/// Supported file extensions for indexing.
-const INDEXABLE_EXTENSIONS: &[&str] = &[
-    "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "pyi", "pyw", "rs", "go", "java", "kt", "kts",
-    "scala", "rb", "cs", "fs", "vb", "cpp", "cc", "cxx", "c", "h", "hpp", "hxx", "swift", "m",
-    "mm", "vue", "svelte", "astro", "php", "lua", "r", "jl", "zig", "ex", "exs", "clj", "cljs",
-    "cljc", "hs", "ml", "mli", "tf", "hcl", "yaml", "yml", "toml", "json", "md", "mdx", "txt",
-    "rst", "sql", "graphql", "gql", "proto", "prisma", "sh", "bash", "zsh", "fish", "html", "htm",
-    "css", "scss", "sass", "less", "xml", "ini", "cfg",
-];
-
-/// Special filenames without extensions that should be indexed.
-const SPECIAL_FILENAMES: &[&str] = &["dockerfile", "makefile", "rakefile", "gemfile", "procfile"];
-
 /// Stale local index threshold used by hosted-remote init bridging.
 const STALE_THRESHOLD_HOURS: i64 = 24 * 7;
 
-/// Check if a file should be indexed based on extension and size.
-pub(crate) fn should_index(path: &str) -> bool {
-    let ext = path.rsplit('.').next().unwrap_or("");
-    if INDEXABLE_EXTENSIONS.contains(&ext) {
-        return true;
+/// Cheap path-only pre-check matching the full scan's filename and
+/// directory-pruning exclusions (no disk I/O, safe under ledger locks and for
+/// deleted paths). Exact selection (ignore files, size cap, binary and
+/// secret-content filters) is enforced by
+/// `ContextStreamClient::targeted_text_file_decision`.
+pub(crate) fn path_may_be_indexed(root: Option<&str>, path: &str) -> bool {
+    let candidate = Path::new(path);
+    let Some(name) = candidate.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if ContextStreamClient::should_skip_file(name, false) {
+        return false;
     }
-    // Check special filenames without extensions
-    if let Some(basename) = Path::new(path).file_name().and_then(|f| f.to_str()) {
-        if SPECIAL_FILENAMES.contains(&basename.to_lowercase().as_str()) {
-            return true;
+    if let Some(root) = root.filter(|root| !root.trim().is_empty()) {
+        if let Ok(relative) = candidate.strip_prefix(root) {
+            if relative.as_os_str().is_empty() {
+                return false;
+            }
+            let pruned = relative.components().any(|component| {
+                matches!(
+                    component,
+                    std::path::Component::Normal(part)
+                        if part
+                            .to_str()
+                            .is_some_and(ContextStreamClient::should_skip_ingest_directory)
+                )
+            });
+            if pruned {
+                return false;
+            }
         }
     }
-    false
+    true
 }
 
 /// Extract tool name from any editor format.
@@ -1438,10 +1445,15 @@ impl RecordedEdits {
         self.targets
             .iter()
             .filter(|(path, _, config)| {
-                should_index(path)
-                    && config
-                        .as_ref()
-                        .is_some_and(|config| config.project_root.is_some())
+                config
+                    .as_ref()
+                    .and_then(|config| config.project_root.as_deref())
+                    .is_some_and(|tracked_root| {
+                        matches!(
+                            ContextStreamClient::targeted_text_file_decision(tracked_root, path),
+                            TargetedFileDecision::Upload(_)
+                        )
+                    })
             })
             .filter_map(|(path, _, _)| {
                 self.versions
@@ -1721,10 +1733,6 @@ async fn index_written_file(
     project_config: Option<ProjectConfig>,
     version: Option<&String>,
 ) -> EditPush {
-    if !should_index(absolute_path) {
-        return EditPush::Skipped;
-    }
-
     if let Some(config) = project_config {
         // Only push file CONTENT when a project root was resolved from an ancestor
         // .contextstream/config.json. Without a root, the relative path below falls
@@ -2789,6 +2797,104 @@ mod tests {
             workspace_id,
             Some(project_id)
         ));
+    }
+
+    #[test]
+    fn live_selection_matches_full_scan_for_post_tool_use_edits() {
+        let _guard = crate::env_test_mutex()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let prev_pid = std::env::var_os("CONTEXTSTREAM_PROJECT_ID");
+        let prev_ws = std::env::var_os("CONTEXTSTREAM_WORKSPACE_ID");
+        std::env::remove_var("CONTEXTSTREAM_PROJECT_ID");
+        std::env::remove_var("CONTEXTSTREAM_WORKSPACE_ID");
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_COMMON_DIR")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "hook@example.invalid"]);
+        git(&["config", "user.name", "Hook"]);
+        std::fs::write(root.join(".gitignore"), "/custom/*\n").unwrap();
+        std::fs::write(root.join(".ignore"), "/options/\n").unwrap();
+        std::fs::create_dir_all(root.join("custom/conf")).unwrap();
+        std::fs::create_dir_all(root.join("options")).unwrap();
+        let selected_rels = [
+            "home.tmpl",
+            "index.gohtml",
+            "go.mod",
+            "app.conf",
+            "custom/conf/app.example.conf",
+        ];
+        let rejected_rels = [
+            "blob.tmpl",
+            "options/excluded.tmpl",
+            "oversized.tmpl",
+            "secret.key",
+        ];
+        for rel in selected_rels {
+            std::fs::write(root.join(rel), format!("content for {rel}\n")).unwrap();
+        }
+        std::fs::write(root.join("options/excluded.tmpl"), "ignored\n").unwrap();
+        std::fs::write(root.join("blob.tmpl"), [0x00, 0xff, 0xfe]).unwrap();
+        std::fs::write(root.join("oversized.tmpl"), vec![b'a'; 5 * 1024 * 1024 + 1]).unwrap();
+        std::fs::write(root.join("secret.key"), "placeholder\n").unwrap();
+        let mut add = vec!["add", "-f", ".gitignore", ".ignore"];
+        add.extend(selected_rels);
+        add.extend(rejected_rels);
+        git(&add);
+        git(&["commit", "-qm", "init"]);
+        write_repo_config(root, Uuid::new_v4());
+
+        let cwd = root.to_str().unwrap();
+        let paths: Vec<String> = selected_rels
+            .iter()
+            .chain(&rejected_rels)
+            .map(|rel| root.join(rel).to_string_lossy().into_owned())
+            .collect();
+        let recorded = RecordedEdits {
+            targets: checkout_targets(cwd, &paths).0,
+            versions: paths
+                .iter()
+                .map(|p| (p.clone(), "v1".to_string()))
+                .collect(),
+        };
+        let mut to_send: Vec<String> = recorded
+            .to_send()
+            .into_iter()
+            .map(|(path, _)| {
+                Path::new(path)
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        to_send.sort();
+        let mut expected: Vec<String> = selected_rels.iter().map(|s| s.to_string()).collect();
+        expected.sort();
+
+        if let Some(value) = prev_pid {
+            std::env::set_var("CONTEXTSTREAM_PROJECT_ID", value);
+        }
+        if let Some(value) = prev_ws {
+            std::env::set_var("CONTEXTSTREAM_WORKSPACE_ID", value);
+        }
+        assert_eq!(to_send, expected);
     }
 }
 

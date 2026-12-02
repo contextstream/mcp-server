@@ -623,3 +623,51 @@ fn tracked_but_ignored_glob_metacharacters_and_deleted_or_symlink_entries_behave
 
     Ok(())
 }
+
+#[test]
+fn full_scan_and_targeted_ingest_agree_on_unlisted_extensions_and_rejections(
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    init_git_repo(root);
+
+    write_file(root, "templates/home.tmpl", "<h1>{{.Title}}</h1>\n");
+    write_file(root, "views/index.gohtml", "<p>{{.Body}}</p>\n");
+    write_file(root, "go.mod", "module example.invalid/app\n\ngo 1.23\n");
+    write_file(root, "config/app.conf", "port = 8080\n");
+    std::fs::write(root.join("blob.tmpl"), [0x00, 0xff, 0xfe])?;
+    std::fs::write(root.join("oversized.tmpl"), vec![b'a'; 5 * 1024 * 1024 + 1])?;
+    write_file(root, "secret.key", "not a real key\n");
+    write_file(root, ".env.local", "TOKEN=placeholder\n");
+    git_in(root, &["add", "-A"]);
+    git_in(root, &["commit", "-qm", "initial"]);
+
+    let indexed = full_scan_paths(root)?;
+    for selected in [
+        "templates/home.tmpl",
+        "views/index.gohtml",
+        "go.mod",
+        "config/app.conf",
+    ] {
+        assert!(
+            indexed.iter().any(|path| path == selected),
+            "{selected}: {indexed:?}"
+        );
+        assert!(matches!(
+            targeted_decision(root, selected),
+            TargetedFileDecision::Upload(_)
+        ));
+    }
+    for rejected in ["blob.tmpl", "oversized.tmpl", "secret.key", ".env.local"] {
+        assert!(
+            !indexed.iter().any(|path| path == rejected),
+            "{rejected}: {indexed:?}"
+        );
+        assert!(matches!(
+            targeted_decision(root, rejected),
+            TargetedFileDecision::Delete(path) if path == rejected
+        ));
+    }
+
+    Ok(())
+}

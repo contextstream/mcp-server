@@ -421,10 +421,10 @@ fn spool_hook_retries(
             };
             let empty_size = serde_json::to_vec(&retry)?.len() as u64;
             let mut size = empty_size;
-            for path in paths
-                .iter()
-                .filter(|path| (bound && super::post_tool_use::should_index(path)) == eligible)
-            {
+            for path in paths.iter().filter(|path| {
+                (bound && super::post_tool_use::path_may_be_indexed(Some(root.as_str()), path))
+                    == eligible
+            }) {
                 let path_size = serde_json::to_vec(path)?.len() as u64;
                 if empty_size + path_size > MAX_HOOK_RETRY_BYTES {
                     continue;
@@ -614,7 +614,7 @@ fn record_dirty_versions_in_ledger<'a>(
         if ordinary.len() > MAX_DIRTY_FILES_PER_WORKSPACE {
             ordinary.sort_by_key(|(path, timestamp)| {
                 (
-                    !super::post_tool_use::should_index(path),
+                    !super::post_tool_use::path_may_be_indexed(Some(root), path),
                     std::cmp::Reverse(*timestamp),
                 )
             });
@@ -761,7 +761,7 @@ fn disk_fingerprint(path: &Path) -> (String, Option<u128>) {
 fn observable(root: &str, path: &str) -> bool {
     !root.trim().is_empty()
         && Path::new(path).starts_with(root)
-        && super::post_tool_use::should_index(path)
+        && super::post_tool_use::path_may_be_indexed(Some(root), path)
 }
 
 /// Whether `path` belongs to the checkout `root` itself and not to another
@@ -3233,7 +3233,7 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
         let selected = select_files_to_ingest(
             &entries,
             None,
-            |path| !protected_paths.contains(path) && super::post_tool_use::should_index(path),
+            |path| !protected_paths.contains(path),
             usize::MAX,
         );
         if selected.is_empty() {
@@ -5196,5 +5196,66 @@ mod tests {
     /// The whole ledger, as it is on disk.
     fn live_entry_ledger(ledger: &Path) -> Value {
         with_locked_dirty_ledger_at_path(ledger, |data| (data.clone(), false)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn live_selection_matches_full_scan_for_shell_and_drain() {
+        let (_dir, root, ledger) = live_checkout(&[
+            (".ignore", "excluded.tmpl\n"),
+            ("home.tmpl", "<h1>v1</h1>\n"),
+            ("go.mod", "module example.invalid/app\n"),
+            ("app.conf", "port = 8080\n"),
+            ("excluded.tmpl", "ignored\n"),
+            ("blob.tmpl", "text before\n"),
+            ("oversized.tmpl", "small before\n"),
+            ("secret.key", "placeholder\n"),
+        ]);
+        std::fs::write(live_path(&root, "home.tmpl"), "<h1>v2</h1>\n").unwrap();
+        std::fs::write(live_path(&root, "go.mod"), "module example.invalid/v2\n").unwrap();
+        std::fs::write(live_path(&root, "app.conf"), "port = 9090\n").unwrap();
+        std::fs::write(live_path(&root, "excluded.tmpl"), "ignored v2\n").unwrap();
+        std::fs::write(live_path(&root, "blob.tmpl"), [0x00, 0xff, 0xfe]).unwrap();
+        std::fs::write(
+            live_path(&root, "oversized.tmpl"),
+            vec![b'a'; 5 * 1024 * 1024 + 1],
+        )
+        .unwrap();
+        std::fs::write(live_path(&root, "secret.key"), "placeholder v2\n").unwrap();
+
+        let look = live_look(&ledger, &root).await;
+        for expected in ["home.tmpl", "go.mod", "app.conf"] {
+            assert!(
+                look.recorded.contains(&live_path(&root, expected)),
+                "{expected} must be observed on live shell edits: {look:?}"
+            );
+        }
+        assert!(!observable(&root, &live_path(&root, "secret.key")));
+
+        let all_paths: Vec<String> = [
+            "home.tmpl",
+            "go.mod",
+            "app.conf",
+            "excluded.tmpl",
+            "blob.tmpl",
+            "oversized.tmpl",
+            "secret.key",
+        ]
+        .into_iter()
+        .map(|rel| live_path(&root, rel))
+        .collect();
+        let batch = build_ingest_batch(&all_paths, &root, None, MAX_DRAIN_FILES_PER_TURN);
+        let mut uploaded: Vec<String> = batch
+            .files
+            .iter()
+            .filter_map(|file| file["path"].as_str().map(str::to_string))
+            .collect();
+        uploaded.sort();
+        assert_eq!(uploaded, vec!["app.conf", "go.mod", "home.tmpl"]);
+        let mut deleted = batch.deleted_paths.clone();
+        deleted.sort();
+        assert_eq!(
+            deleted,
+            vec!["blob.tmpl", "excluded.tmpl", "oversized.tmpl", "secret.key"]
+        );
     }
 }

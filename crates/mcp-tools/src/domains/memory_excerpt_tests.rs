@@ -210,7 +210,10 @@ async fn a_short_text_is_shown_even_when_the_page_is_full() {
         })
         .collect();
     let sixteenth = format!("00000000-0000-4000-8000-{:012}", 15);
-    rows.push(with(decision_row(&"y".repeat(201)), json!({"id": &sixteenth})));
+    rows.push(with(
+        decision_row(&"y".repeat(201)),
+        json!({"id": &sixteenth}),
+    ));
     rows.push(with(
         decision_row("Rollback now"),
         json!({"structured": {"rationale": "The migration lost rows."}}),

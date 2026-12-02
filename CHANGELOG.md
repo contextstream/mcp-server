@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.134
+
+- On the hosted server, each search also records the API's own stage timings for every request it makes, how long each answer body took, and the requests of the related-project searches (stage names and numbers only, never your query or paths).
+
 ## 1.0.133
 
 - A shell command that changed files, and the end of a turn, no longer wait for the index upload (each used to take 1.7 to 3.5 s); the upload goes out in the background.

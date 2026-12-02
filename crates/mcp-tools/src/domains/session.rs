@@ -10927,10 +10927,68 @@ pub struct SessionCaptureInput {
     /// list is not empty.
     #[serde(
         default,
-        deserialize_with = "deserialize_string_or_vec",
+        deserialize_with = "deserialize_alternatives",
         skip_serializing_if = "Option::is_none"
     )]
     pub alternatives: Option<Vec<Value>>,
+}
+
+/// What kind of JSON value `value` is, for a refusal that must not repeat it.
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// `alternatives` as a list, or as a JSON-encoded string of one. An
+/// alternative is the caller's own text, so a refusal names the kind of
+/// value it got and never the value.
+pub(crate) fn deserialize_alternatives<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<Value>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as DeError;
+
+    let wrong = |got: &str| -> D::Error {
+        DeError::custom(format!(
+            "`alternatives` must be a list of strings (got {got})"
+        ))
+    };
+    match Option::<Value>::deserialize(deserializer)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => Ok(Some(items)),
+        Some(Value::String(text)) => match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Array(items)) => Ok(Some(items)),
+            _ => Err(wrong("a string that is not a JSON list")),
+        },
+        Some(other) => Err(wrong(json_kind(&other))),
+    }
+}
+
+/// Refuses an alternative that is neither a string nor an object with a
+/// string `option` (the two forms the API reads), by its place and kind.
+fn check_alternatives(alternatives: Option<&[Value]>) -> Result<()> {
+    for (at, entry) in alternatives.unwrap_or_default().iter().enumerate() {
+        let reads = match entry {
+            Value::String(_) => true,
+            Value::Object(fields) => fields.get("option").is_some_and(Value::is_string),
+            _ => false,
+        };
+        if !reads {
+            return Err(Error::Validation(format!(
+                "alternatives[{at}] must be a string, or an object with a string `option` (got {})",
+                json_kind(entry)
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// `event_type` as one of the event types memory advertises, `default` when
@@ -10994,6 +11052,7 @@ impl ToolHandler for SessionCaptureTool {
             input.event_type.take(),
             "uncategorized",
         )?);
+        check_alternatives(input.alternatives.as_deref())?;
 
         let mut scope = resolve_write_scope(
             &self.client,
@@ -17788,7 +17847,7 @@ pub struct SessionInput {
     // create when any of these is present.
     #[serde(default)]
     pub rationale: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    #[serde(default, deserialize_with = "deserialize_alternatives")]
     pub alternatives: Option<Vec<Value>>,
     #[serde(default)]
     pub scope: Option<String>,

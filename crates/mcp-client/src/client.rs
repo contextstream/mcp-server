@@ -5629,6 +5629,14 @@ impl ContextStreamClient {
         if let Some(ref b) = body {
             if review_cred_only {
                 debug!("{} (review-credential mode)", api_path);
+            } else if is_capture_write(&url) {
+                // A captured event or decision is the caller's own text,
+                // personal ones included: its size is logged, not its body.
+                debug!(
+                    "{} body: {} bytes",
+                    url,
+                    serde_json::to_vec(b).map_or(0, |bytes| bytes.len())
+                );
             } else if let Ok(body_json) = serde_json::to_value(b) {
                 debug!("{} body: {}", url, body_json);
             }
@@ -23513,6 +23521,12 @@ pub struct SessionCaptureParams {
     /// Sent only when the caller set it; the API's default stands otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_personal: Option<bool>,
+}
+
+/// True for a request that writes a memory event or a decision.
+fn is_capture_write(url: &str) -> bool {
+    let path = url.split('?').next().unwrap_or(url);
+    path.contains("/memory/events") || path.contains("/memory/decisions")
 }
 
 /// The reason a captured decision carries: why it was made and what was

@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-- `session_capture` takes two optional arguments, `rationale` (a string) and `alternatives` (a list of strings), and sends them with the event in `metadata.decision`, where the API reads a decision's rationale and alternatives. `session(action="capture")` sends them too when it stores the capture as an event; a decision with a rationale still goes to the typed decision create, as before. A capture without them sends the same request as before, and the answer of a capture is unchanged.
+- `session_capture` takes two optional arguments, `rationale` (a string) and `alternatives` (a list of strings; an `{option, rejected_reason}` object is taken too), and sends them with the event in `metadata.decision`, where the API reads a decision's rationale and alternatives. `session(action="capture")` sends them too when it stores the capture as an event, whatever the event's type; a decision with a rationale still goes to the typed decision create, as before, and when the API has no typed route the event it falls back to now carries `metadata.decision` as well as the provenance it had. A capture without the two arguments sends the same request as before.
+- The answer's text is unchanged. Its structured content is the event the API returned, as before, so it holds the reason when the API returns the event's metadata.
+- New refusals, each before anything is written: `alternatives` that is not a list (the refusal names the kind of value, never the value), and an alternative that is neither a string nor an object with a string `option`. A misspelling of either new name (`rationle`) is refused with the name meant, as other misspelled arguments are; it used to be reported as not read.
+- With debug logging, a request that writes a memory event or a decision is logged by its URL and size, not its body.
+- Not covered: when the API folds a captured decision into a decision node that already exists, the reason stays on the event and the node does not get it.
 - Rust: `SessionCaptureInput` (mcp-tools) has two new optional fields, `rationale` and `alternatives`; code that builds it with a struct literal must name them. `mcp-client` gains `ContextStreamClient::session_capture_with_reason` and `CaptureReason`; `session_capture` and `SessionCaptureParams` are unchanged.
 
 ## 1.0.137

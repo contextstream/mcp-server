@@ -3592,22 +3592,28 @@ pub async fn execute_create_decision(
                 "supersedes": supersedes,
                 "category": input.category,
             });
+            // The event keeps the structured fields in its provenance, as
+            // before, and carries the reason where every captured event
+            // does: metadata.decision.
             let capture = client
-                .session_capture(SessionCaptureParams {
-                    workspace_id: scope.workspace_id,
-                    project_id: scope.project_id,
-                    event_type: Some("decision".to_string()),
-                    title: title.clone(),
-                    content: composed,
-                    tags: input.tags.clone(),
-                    session_id: input.session_id.clone(),
-                    provenance: Some(serde_json::json!({
-                        "source": "create_decision_fallback",
-                        "structured": structured,
-                    })),
-                    is_personal: input.is_personal,
-                    ..Default::default()
-                })
+                .session_capture_with_reason(
+                    SessionCaptureParams {
+                        workspace_id: scope.workspace_id,
+                        project_id: scope.project_id,
+                        event_type: Some("decision".to_string()),
+                        title: title.clone(),
+                        content: composed,
+                        tags: input.tags.clone(),
+                        session_id: input.session_id.clone(),
+                        provenance: Some(serde_json::json!({
+                            "source": "create_decision_fallback",
+                            "structured": structured,
+                        })),
+                        is_personal: input.is_personal,
+                        ..Default::default()
+                    },
+                    mcp_client::CaptureReason::new(input.rationale.clone(), alternatives.clone()),
+                )
                 .await?;
             ensure_write_answered(&capture, "decision")?;
             let event_id = capture

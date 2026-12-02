@@ -9879,6 +9879,14 @@ mod related_pass_tests {
         .boxed()
     }
 
+    fn failing_after(delay: Duration) -> futures::future::BoxFuture<'static, RelatedSearchOutcome> {
+        async move {
+            tokio::time::sleep(delay).await;
+            RelatedSearchOutcome::Failed
+        }
+        .boxed()
+    }
+
     fn names(found: &[RelatedProjectHits]) -> Vec<&str> {
         found.iter().map(|hit| hit.project.name.as_str()).collect()
     }
@@ -9886,54 +9894,134 @@ mod related_pass_tests {
     #[tokio::test(start_paused = true)]
     async fn a_hanging_related_project_holds_the_answer_only_for_the_grace() {
         let pass = RelatedSearchPass::spawn(Uuid::new_v4(), async {
-            vec![
+            Some(vec![
                 after(Duration::from_millis(40), Some(hits("fast"))),
                 after(Duration::from_secs(60), Some(hits("hanging"))),
-            ]
+            ])
         });
         // The primary search takes 100 ms.
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         let waited = tokio::time::Instant::now();
-        let found = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
+        let outcome = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
 
-        assert_eq!(names(&found), vec!["fast"]);
+        assert_eq!(names(&outcome.sections), vec!["fast"]);
         assert!(waited.elapsed() <= RELATED_GRACE_AFTER_PRIMARY);
         assert!(RELATED_GRACE_AFTER_PRIMARY < RELATED_SEARCH_TIMEOUT / 5);
+        let skipped = outcome.skipped.expect("the hanging project is named");
+        assert_eq!(
+            (skipped.reason, skipped.projects, skipped.of),
+            ("not_in_time", Some(1), Some(2))
+        );
+        assert_eq!(
+            skipped.line,
+            "[RELATED_PROJECTS] 1 of 2 related projects left out: no answer within 250 ms of the primary results."
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn related_searches_run_while_the_primary_does() {
         let pass = RelatedSearchPass::spawn(Uuid::new_v4(), async {
-            vec![
+            Some(vec![
                 after(Duration::from_millis(300), Some(hits("a"))),
                 after(Duration::from_millis(350), Some(hits("b"))),
-            ]
+            ])
         });
         // A 400 ms primary: both related searches finished meanwhile, so the
         // answer waits for nothing.
         tokio::time::sleep(Duration::from_millis(400)).await;
 
         let waited = tokio::time::Instant::now();
-        let found = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
+        let outcome = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
 
-        assert_eq!(names(&found), vec!["a", "b"]);
+        assert_eq!(names(&outcome.sections), vec!["a", "b"]);
         assert_eq!(waited.elapsed(), Duration::ZERO);
+        assert_eq!(outcome.skipped, None);
     }
 
     #[tokio::test(start_paused = true)]
     async fn sections_keep_the_working_set_order_and_drop_empty_projects() {
         let pass = RelatedSearchPass::spawn(Uuid::new_v4(), async {
-            vec![
+            Some(vec![
                 after(Duration::from_millis(90), Some(hits("first"))),
                 after(Duration::from_millis(10), None),
                 after(Duration::from_millis(20), Some(hits("third"))),
-            ]
+            ])
         });
 
-        let found = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
+        let outcome = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
 
-        assert_eq!(names(&found), vec!["first", "third"]);
+        assert_eq!(names(&outcome.sections), vec!["first", "third"]);
+        // A project with nothing to show was searched: nothing left out.
+        assert_eq!(outcome.skipped, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_related_search_is_named() {
+        let pass = RelatedSearchPass::spawn(Uuid::new_v4(), async {
+            Some(vec![
+                after(Duration::from_millis(10), Some(hits("ok"))),
+                failing_after(Duration::from_millis(20)),
+                after(Duration::from_millis(30), None),
+            ])
+        });
+
+        let outcome = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
+
+        assert_eq!(names(&outcome.sections), vec!["ok"]);
+        let skipped = outcome.skipped.expect("the failure is named");
+        assert_eq!(
+            (skipped.reason, skipped.projects, skipped.of),
+            ("failed", Some(1), Some(3))
+        );
+        assert_eq!(
+            skipped.line,
+            "[RELATED_PROJECTS] 1 of 3 related projects left out: 1 failed."
+        );
+    }
+
+    /// The working set could not be read (an error, a timeout): the answer
+    /// says the related projects were not searched, instead of showing no
+    /// related section as if there were none.
+    #[tokio::test(start_paused = true)]
+    async fn an_unreadable_working_set_is_named() {
+        let pass = RelatedSearchPass::spawn(Uuid::new_v4(), async { None });
+
+        let outcome = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
+
+        assert!(outcome.sections.is_empty());
+        let skipped = outcome.skipped.expect("the skip is named");
+        assert_eq!(
+            (skipped.reason, skipped.projects, skipped.of),
+            ("working_set_unavailable", None, None)
+        );
+
+        let mut text = "results\n".to_string();
+        let mut structured = json!({});
+        append_related_skip(&mut text, &mut structured, Some(&skipped));
+        assert_eq!(
+            text,
+            "results\n[RELATED_PROJECTS] Related projects were not searched: this session's working set could not be read.\n"
+        );
+        assert_eq!(
+            structured["related_projects_skipped"],
+            json!({"reason": "working_set_unavailable", "projects": null, "of": null})
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_single_project_session_says_nothing() {
+        let pass = RelatedSearchPass::spawn(Uuid::new_v4(), async { Some(Vec::new()) });
+
+        let outcome = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
+
+        assert!(outcome.sections.is_empty());
+        assert_eq!(outcome.skipped, None);
+        let mut text = "results\n".to_string();
+        let mut structured = json!({});
+        append_related_skip(&mut text, &mut structured, outcome.skipped.as_ref());
+        assert_eq!(text, "results\n");
+        assert!(structured.get("related_projects_skipped").is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -9942,14 +10030,18 @@ mod related_pass_tests {
         // still waits only the grace.
         let pass = RelatedSearchPass::spawn(Uuid::new_v4(), async {
             tokio::time::sleep(Duration::from_secs(5)).await;
-            vec![after(Duration::ZERO, Some(hits("late")))]
+            Some(vec![after(Duration::ZERO, Some(hits("late")))])
         });
 
         let waited = tokio::time::Instant::now();
-        let found = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
+        let outcome = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
 
-        assert!(found.is_empty());
+        assert!(outcome.sections.is_empty());
         assert!(waited.elapsed() <= RELATED_GRACE_AFTER_PRIMARY);
+        assert_eq!(
+            outcome.skipped.map(|skipped| skipped.reason),
+            Some("working_set_not_in_time")
+        );
     }
 
     /// How every related search ended goes into the call's stages:
@@ -9958,7 +10050,7 @@ mod related_pass_tests {
     async fn the_pass_records_how_each_related_search_ended() {
         let (_, stages) = mcp_client::stage_timings::run_collecting_stages(async {
             let pass = RelatedSearchPass::spawn(Uuid::new_v4(), async {
-                vec![
+                Some(vec![
                     after(Duration::from_millis(40), Some(hits("hits"))),
                     after(Duration::from_millis(60), None),
                     async {
@@ -9967,11 +10059,11 @@ mod related_pass_tests {
                     }
                     .boxed(),
                     after(Duration::from_secs(60), Some(hits("hanging"))),
-                ]
+                ])
             });
             tokio::time::sleep(Duration::from_millis(100)).await;
-            let found = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
-            assert_eq!(names(&found), vec!["hits"]);
+            let outcome = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
+            assert_eq!(names(&outcome.sections), vec!["hits"]);
         })
         .await;
         assert_eq!(stages["related_started"], json!(4));
@@ -9998,12 +10090,12 @@ mod related_pass_tests {
         let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = Flag(dropped.clone());
         let pass = RelatedSearchPass::spawn(Uuid::new_v4(), async move {
-            vec![async move {
+            Some(vec![async move {
                 let _flag = flag;
                 futures::future::pending::<()>().await;
                 RelatedSearchOutcome::Failed
             }
-            .boxed()]
+            .boxed()])
         });
         tokio::task::yield_now().await;
 
@@ -10017,6 +10109,43 @@ mod related_pass_tests {
         }
 
         assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// The related searches run in a task of their own. On the hosted
+    /// gateway the caller's credentials and cache identity live in task
+    /// locals, which a bare `tokio::spawn` does not carry: the working-set
+    /// read and the related searches went out without the caller's
+    /// credentials and failed, so no related section was shown.
+    #[tokio::test]
+    async fn related_searches_run_with_the_callers_credentials() {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let record = seen.clone();
+        let auth = mcp_types::AuthOverride {
+            api_key: Some("caller-key".to_string()),
+            ..Default::default()
+        };
+        mcp_client::run_with_caller_cache_identity("related-caller".to_string(), || {
+            mcp_client::run_with_auth_override(auth, || async move {
+                let pass = RelatedSearchPass::spawn(Uuid::new_v4(), async move {
+                    *record.lock().unwrap() = Some((
+                        mcp_client::get_task_auth_override().and_then(|auth| auth.api_key),
+                        mcp_client::get_task_caller_cache_identity(),
+                    ));
+                    Some(Vec::new())
+                });
+                pass.finish_within(Duration::from_secs(5)).await;
+            })
+        })
+        .await;
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            Some((
+                Some("caller-key".to_string()),
+                Some("related-caller".to_string())
+            ))
+        );
     }
 
     #[test]

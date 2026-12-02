@@ -3546,10 +3546,7 @@ impl ToolHandler for InitTool {
             let routing = parse_project_routing_from_value(&result);
             let working_set = crate::domains::working_set::parse_working_set(&result);
             if let Some(primary_id) = resolved_project_id {
-                crate::domains::working_set::remember_related_projects(
-                    primary_id,
-                    crate::domains::working_set::related_from_view(working_set.as_ref()),
-                );
+                crate::domains::working_set::remember_working_set(primary_id, working_set.as_ref());
             }
             crate::domains::working_set::apply_scope_alerts(
                 &mut text,
@@ -10787,9 +10784,9 @@ impl ToolHandler for ContextTool {
         }
 
         if let Some(primary_id) = project_id {
-            crate::domains::working_set::remember_related_projects(
+            crate::domains::working_set::remember_working_set(
                 primary_id,
-                crate::domains::working_set::related_from_view(result.working_set.as_ref()),
+                result.working_set.as_ref(),
             );
         }
         let mut structured = serde_json::to_value(&result).unwrap_or_default();

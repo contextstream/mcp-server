@@ -5338,7 +5338,17 @@ impl ContextStreamClient {
             let attempt_started = std::time::Instant::now();
             let attempt_stage = crate::stage_timings::api_stage(&api_path);
             let sent = send_attempt(attempt_request, attempt > 0).await;
-            attempt_stage.answered();
+            match &sent {
+                // What the API says about its own work goes with the attempt.
+                Ok(response) => attempt_stage.answered_with_server_timing(
+                    response
+                        .headers()
+                        .get_all("server-timing")
+                        .iter()
+                        .filter_map(|line| line.to_str().ok()),
+                ),
+                Err(_) => attempt_stage.answered(),
+            }
             record_api_attempt(attempt_started.elapsed());
             let response = match sent {
                 Ok(resp) => {
@@ -5418,7 +5428,9 @@ impl ContextStreamClient {
             }
 
             if status.is_success() {
+                let body_stage = crate::stage_timings::api_body_stage(&api_path);
                 let parsed = self.parse_response(response).await;
+                body_stage.read();
                 // A write answered 2xx was applied; only its answer was cut
                 // off. A keyed write asks again with the same key and gets
                 // the stored answer back; otherwise it says it may have been

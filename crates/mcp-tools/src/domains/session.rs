@@ -11137,7 +11137,7 @@ impl ToolHandler for SessionCaptureTool {
             .string("session_id", "Session identifier", false)
             .boolean(
                 "is_personal",
-                "true: only you see it; false: the workspace's team does. Omitted: in personal mode it is yours; otherwise a decision or a lesson is the team's and anything else stays yours.",
+                "true: only you see it; false: the workspace's team does. Omitted: in a personal mode you chose it is yours; otherwise a decision or a lesson is the team's and anything else stays yours.",
                 false,
             )
             .object(
@@ -19149,7 +19149,7 @@ impl ToolHandler for SessionTool {
             )
             .boolean(
                 "is_personal",
-                "For capture, capture_lesson and capture_plan: true keeps it to you, false shares it with the workspace's team. Omitted: in personal mode it is yours; in team mode a plan is the team's, a decision or a lesson captured is the team's, and any other capture stays yours.",
+                "For capture, capture_lesson and capture_plan: true keeps it to you, false shares it with the workspace's team. Omitted: a plan follows the session's mode; a capture is yours in a personal mode you chose, otherwise a decision or a lesson is the team's and anything else stays yours.",
                 false,
             )
             .string_enum(

@@ -140,20 +140,27 @@ pub fn stated_or_personal_default(
 }
 
 /// Whether the session is known to be personal: the execution mode is
-/// personal because the person chose it (a tool override or a kept preference,
-/// both held as the session's preference, or the startup setting), or because
-/// a loaded account context says so. A session that is personal only because
-/// no account context could be loaded is not known to be.
+/// personal because the person chose it. That is a tool override or a kept
+/// preference (both held as the session's preference), the startup setting,
+/// or, on an account that has a team, a selected context of personal
+/// (`team_available`: an account context is loaded and its team features are
+/// available, so personal mode was not the only one there was).
+///
+/// Not known: a session that is personal because no account context could be
+/// loaded, because the account has no team, or because team mode was asked
+/// for on an account with no team membership. A solo account has nobody to
+/// keep anything from, and the team it later invites must still read the
+/// decisions and lessons it captured.
 pub fn known_personal(
     execution_mode: ExecutionMode,
     session_preference: AccountModePreference,
     startup_preference: AccountModePreference,
-    account_context_loaded: bool,
+    team_available: bool,
 ) -> bool {
     execution_mode == ExecutionMode::Personal
         && (session_preference == AccountModePreference::Personal
             || startup_preference == AccountModePreference::Personal
-            || account_context_loaded)
+            || team_available)
 }
 
 /// The `is_personal` a capture sends: what the caller passed, else personal
@@ -163,8 +170,9 @@ pub fn known_personal(
 /// Nothing in team mode: the API stores an unstated capture as its author's
 /// and still treats a decision or a lesson as the team's, and a stated
 /// `false` would share every note. Nothing either when the session is
-/// personal only for want of an account context: a failed load must not hide
-/// a team's decisions and lessons.
+/// personal only for want of an account context or of a team: a failed load
+/// must not hide a team's decisions and lessons, and a solo account's stay
+/// readable by the team it later invites.
 pub async fn capture_is_personal(
     client: &mcp_client::ContextStreamClient,
     session: &SessionManager,
@@ -179,7 +187,10 @@ pub async fn capture_is_personal(
             state.active_execution_mode,
             state.account_mode_preference,
             client.config().await.account_mode_preference,
-            state.account_context.is_some(),
+            state
+                .account_context
+                .as_ref()
+                .is_some_and(|context| context.team_features_available()),
         );
     personal.then_some(true)
 }
@@ -505,16 +516,17 @@ mod tests {
     }
 
     #[test]
-    fn a_session_is_known_personal_by_choice_or_by_a_loaded_account_context() {
+    fn a_session_is_known_personal_only_when_the_person_chose_it() {
         use AccountModePreference::{Auto, Personal, Team};
         let personal = ExecutionMode::Personal;
         // The person chose it: in the session, or at startup.
         assert!(known_personal(personal, Personal, Auto, false));
         assert!(known_personal(personal, Auto, Personal, false));
-        // A loaded account context says so, whatever was asked for.
+        // The account has a team and its selected context is personal.
         assert!(known_personal(personal, Auto, Auto, true));
-        assert!(known_personal(personal, Team, Auto, true));
-        // No account context and no choice: the fallback is not known.
+        // No team to choose against (no account context loaded, or a solo
+        // account) and no stated choice: not known. Neither is team mode
+        // asked for without a team membership.
         assert!(!known_personal(personal, Auto, Auto, false));
         assert!(!known_personal(personal, Team, Auto, false));
         // Team mode never is.

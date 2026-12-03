@@ -421,14 +421,11 @@ pub(crate) fn compact_structured_asked(
         }
     }
     if let Some(view) = source.get("working_set") {
-        match working_set_ids(view) {
-            Some(ids) => {
-                if ids != *view {
-                    cut.push("working_set");
-                }
-                kept.insert("working_set".to_string(), ids);
+        if let Some(ids) = working_set_ids(view) {
+            if ids != *view {
+                cut.push("working_set");
             }
-            None => {}
+            kept.insert("working_set".to_string(), ids);
         }
     }
     if let Some(count) = source
@@ -1085,18 +1082,12 @@ mod tests {
         let mut full = full_answer();
         full["lesson_warnings"] = json!([]);
         full["recent_decisions"] = json!([
-            {"id": "d0000001-1111-4222-8333-44444444444a", "title": "Retry three times"},
-            {"id": "d0000001-1111-4222-8333-44444444444b", "title": "Park the job"},
+            {"id": "decision-0000001-a", "title": "Retry three times"},
+            {"id": "decision-0000001-b", "title": "Park the job"},
         ]);
         let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, o200k);
-        assert_eq!(
-            compact["recent_decisions"][0]["id"],
-            "d0000001-1111-4222-8333-44444444444a"
-        );
-        assert_eq!(
-            compact["recent_decisions"][1]["id"],
-            "d0000001-1111-4222-8333-44444444444b"
-        );
+        assert_eq!(compact["recent_decisions"][0]["id"], "decision-0000001-a");
+        assert_eq!(compact["recent_decisions"][1]["id"], "decision-0000001-b");
     }
 
     /// A decision the API flags as conflicting with another keeps the flag.
@@ -1105,7 +1096,7 @@ mod tests {
         let mut full = full_answer();
         let conflict = json!([{"summary": "Never retry a payment job", "relation": "contradicts"}]);
         full["recent_decisions"] = json!([
-            {"id": "d0000001-1111-4222-8333-444444444444", "title": "Retry three times", "possible_conflicts": conflict},
+            {"id": "decision-1", "title": "Retry three times", "possible_conflicts": conflict},
         ]);
         let compact = compact_structured_with(&full, 150, o200k);
         assert_eq!(

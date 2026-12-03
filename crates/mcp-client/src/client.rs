@@ -28276,6 +28276,29 @@ mod tests {
     }
 
     #[test]
+    fn an_event_update_carries_captured_text_and_a_read_or_delete_does_not() {
+        // update_memory_event sends title, content and metadata with PUT: its
+        // body and the API's answer to it are kept out of the log as a
+        // capture's are.
+        for (method, path) in [
+            ("POST", "/memory/events"),
+            ("POST", "/memory/decisions"),
+            ("PATCH", "/memory/decisions/5c1e"),
+            ("PUT", "/memory/events/5c1e"),
+        ] {
+            assert!(carries_capture(method, path, true), "{method} {path}");
+        }
+        for (method, path, has_body) in [
+            ("GET", "/memory/decisions?workspace_id=5c1e", false),
+            ("DELETE", "/memory/events/5c1e?hard=false", false),
+            ("PUT", "/memory/events/5c1e", false),
+            ("PUT", "/docs/5c1e", true),
+        ] {
+            assert!(!carries_capture(method, path, has_body), "{method} {path}");
+        }
+    }
+
+    #[test]
     fn agent_write_routes_are_classified_by_method_and_route_family() {
         for (method, path) in [
             ("POST", "/api/v1/plans"),

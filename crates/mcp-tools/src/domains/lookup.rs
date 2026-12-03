@@ -402,6 +402,33 @@ pub(crate) fn id_prefix(reference: &str) -> Option<String> {
         .then_some(reference)
 }
 
+/// Whether `id` starts with `prefix`, letter case and dashes aside: the start
+/// of an id is quoted with its dashes (`550e8400-e29b`) and without them
+/// (`550e8400e29b`).
+pub(crate) fn id_starts_with(id: &str, prefix: &str) -> bool {
+    let mut id = id
+        .chars()
+        .filter(|c| *c != '-')
+        .map(|c| c.to_ascii_lowercase());
+    prefix
+        .chars()
+        .filter(|c| *c != '-')
+        .all(|wanted| id.next() == Some(wanted.to_ascii_lowercase()))
+}
+
+/// The start of an id as an id is written: lowercase, with a dash after its
+/// 8th, 12th, 16th and 20th digits. This is the form sent to the API.
+pub(crate) fn canonical_id_prefix(prefix: &str) -> String {
+    let mut canonical = String::with_capacity(36);
+    for (index, digit) in prefix.chars().filter(|c| *c != '-').enumerate() {
+        if matches!(index, 8 | 12 | 16 | 20) {
+            canonical.push('-');
+        }
+        canonical.push(digit.to_ascii_lowercase());
+    }
+    canonical
+}
+
 /// The text to filter a listing's titles by, for a reference to look up in
 /// it: the reference itself, or `None` for the start of an id, which no title
 /// holds. The listing then returns the caller's records unfiltered, and the
@@ -417,7 +444,7 @@ fn id_prefix_matches(prefix: &str, candidates: &[LookupCandidate]) -> Vec<Ranked
     let mut seen = std::collections::HashSet::new();
     let mut matching: Vec<RankedCandidate> = candidates
         .iter()
-        .filter(|candidate| candidate.id.to_string().starts_with(prefix))
+        .filter(|candidate| id_starts_with(&candidate.id.to_string(), prefix))
         .filter(|candidate| seen.insert(candidate.id))
         .map(|candidate| RankedCandidate {
             candidate: candidate.clone(),

@@ -936,3 +936,50 @@ fn an_argument_that_takes_only_ids_never_compares_titles() {
     };
     assert!(err.to_string().contains("`ticket_id` \"Deploy\""), "{err}");
 }
+
+/// The start of an id is quoted with its dashes and without them, in either
+/// letter case; both name the record, and the API is sent the written form.
+#[test]
+fn the_start_of_an_id_matches_with_or_without_its_dashes() {
+    let whole = "85dfc136-30a9-418d-8d5f-4782a78549cb";
+    for prefix in [
+        "85dfc136",
+        "85DFC136",
+        "85dfc136-30a9",
+        "85dfc13630a9",
+        "85dfc136-30a9-418d-8d5f-4782a78549c",
+        "85dfc13630a9418d8d5f4782a78549c",
+    ] {
+        assert!(id_starts_with(whole, prefix), "{prefix}");
+        assert!(id_prefix(prefix).is_some(), "{prefix}");
+        let record = Uuid::parse_str(whole).unwrap();
+        let outcome = resolve(
+            prefix,
+            &[
+                LookupCandidate::new(record, "A long run ends without a result"),
+                candidate(7, "Another ticket"),
+            ],
+            RecordKind::new("ticket", "tickets"),
+            false,
+        );
+        assert_eq!(
+            outcome,
+            Outcome::Found {
+                id: record,
+                title: None,
+                grade: None
+            },
+            "{prefix}"
+        );
+    }
+    for prefix in ["85dfc137", "85dfc136-30aa", "85dfc13630a95"] {
+        assert!(!id_starts_with(whole, prefix), "{prefix}");
+    }
+    assert_eq!(canonical_id_prefix("85DFC136"), "85dfc136");
+    assert_eq!(canonical_id_prefix("85dfc13630a9"), "85dfc136-30a9");
+    assert_eq!(canonical_id_prefix("85dfc136-30a9-4"), "85dfc136-30a9-4");
+    assert_eq!(
+        canonical_id_prefix("85dfc13630a9418d8d5f4782a78549c"),
+        "85dfc136-30a9-418d-8d5f-4782a78549c"
+    );
+}

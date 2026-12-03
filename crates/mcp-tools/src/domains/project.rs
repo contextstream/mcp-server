@@ -2580,11 +2580,57 @@ impl ProjectTool {
         Ok(ToolResult::with_structured(message, structured))
     }
 
+    /// Answer `index`, or `ingest_local` on a hosted gateway, for a folder
+    /// this process does not read: ask the hosted service to refresh the
+    /// project (the sync bridge of the caller's machine uploads the checkout)
+    /// and report the committed server-side index state.
+    async fn index_without_reading_folder(
+        &self,
+        action: &str,
+        input_project_id: Option<&str>,
+        scope_project_id: Option<Uuid>,
+        folder: Option<&str>,
+        workspace_id: Option<Uuid>,
+        force: bool,
+    ) -> Result<ToolResult> {
+        let config = self.client.config().await;
+        // A hosted gateway does not look at its own disk for a caller's path,
+        // not even to see whether it exists (incident 0cc8b87e): the folder
+        // is on the caller's machine.
+        if let (Some(path), true) = (folder, config.local_files_allowed()) {
+            // Folder present but not readable here. stdio keeps its
+            // Path-not-found / not-a-directory errors (typo protection);
+            // HTTP transport passes validation and is answered from
+            // server-side state below.
+            validate_ingest_directory(path, config.is_http_transport)?;
+        }
+        drop(config);
+
+        let id = if let Some(project_id_str) = input_project_id {
+            Uuid::parse_str(project_id_str).map_err(|_| {
+                Error::Validation("Invalid project_id format. Provide a valid UUID.".to_string())
+            })?
+        } else {
+            scope_project_id
+                .ok_or_else(|| missing_project_scope_error(action, workspace_id, folder))?
+        };
+
+        let result = self
+            .trigger_remote_index(action, id, folder, workspace_id, force)
+            .await?;
+        Ok(if action == "ingest_local" {
+            handled_as_index(result)
+        } else {
+            result
+        })
+    }
+
     /// Trigger a server-side index job for `id`. Folder-synced projects cannot
     /// be re-walked by the server, so those answer with the committed
     /// server-side index state / local-ingest guidance instead of an error.
     async fn trigger_remote_index(
         &self,
+        action: &str,
         id: Uuid,
         path: Option<&str>,
         workspace_id: Option<Uuid>,
@@ -2592,12 +2638,12 @@ impl ProjectTool {
     ) -> Result<ToolResult> {
         if path.is_some() && workspace_id.is_some() {
             return self
-                .remote_index_state_result("index", id, path, workspace_id, force)
+                .remote_index_state_result(action, id, path, workspace_id, force)
                 .await;
         }
         match self.client.index_project(id).await {
             Ok(result) if api_index_result_is_skipped(&result) => {
-                self.remote_index_state_result("index", id, path, workspace_id, force)
+                self.remote_index_state_result(action, id, path, workspace_id, force)
                     .await
             }
             Ok(result) => {
@@ -2609,7 +2655,7 @@ impl ProjectTool {
                 Ok(ToolResult::with_structured(text, result))
             }
             Err(err) if requires_ingest_endpoint(&err) => {
-                self.remote_index_state_result("index", id, path, workspace_id, force)
+                self.remote_index_state_result(action, id, path, workspace_id, force)
                     .await
             }
             Err(err) => Err(err),
@@ -2617,12 +2663,36 @@ impl ProjectTool {
     }
 }
 
+/// Said first when a hosted gateway answers `ingest_local`: what was done in
+/// its place, and why no folder was read.
+const INGEST_LOCAL_HANDLED_AS_INDEX: &str = "Handled as project(action=\"index\"): hosted MCP does not read folders, the ContextStream sync bridge on your machine uploads this checkout.";
+
+/// `result` of the hosted index route, marked as the answer to an
+/// `ingest_local` request. The text and the structured result both say so,
+/// because a client may show only one of them.
+fn handled_as_index(mut result: ToolResult) -> ToolResult {
+    if let Some(mcp_types::tool::ContentItem::Text { text }) = result.content.first_mut() {
+        *text = format!("{INGEST_LOCAL_HANDLED_AS_INDEX} {text}");
+    }
+    if let Some(structured) = result
+        .structured_content
+        .as_mut()
+        .and_then(Value::as_object_mut)
+    {
+        structured.insert("handled_as".to_string(), Value::String("index".to_string()));
+        if let Some(Value::String(message)) = structured.get_mut("message") {
+            *message = format!("{INGEST_LOCAL_HANDLED_AS_INDEX} {message}");
+        }
+    }
+    result
+}
+
 /// Routing summary advertised as the tool description (<= 1024 chars).
-const PROJECT_TOOL_DESCRIPTION: &str = "Project management. Actions: list, get, create, update, index (preferred hosted workflow via the managed sync bridge; requires_sync_bridge means repair the bridge while keeping hosted MCP), ingest_local (direct indexing only when this process can read the folder), index_status, index_history, overview, statistics, files, recent_changes, brief / brief_update / brief_refresh (the project brief every session starts with), working_set (related projects for cross-project work), team_projects. forget_local (stop this machine re-indexing a folder; server data untouched). To delete or purge a project, merge or combine two, or de-index paths, use the `delete` tool (action=\"project.delete\", \"project.purge\", \"project.merge\", \"project.combine\" or \"project.remove_paths\"). Full action reference: the `action` parameter.";
+const PROJECT_TOOL_DESCRIPTION: &str = "Project management. Actions: list, get, create, update, index (preferred hosted workflow via the managed sync bridge; requires_sync_bridge means repair the bridge while keeping hosted MCP), ingest_local (direct indexing only when this process can read the folder; on hosted MCP it is handled as index), index_status, index_history, overview, statistics, files, recent_changes, brief / brief_update / brief_refresh (the project brief every session starts with), working_set (related projects for cross-project work), team_projects. forget_local (stop this machine re-indexing a folder; server data untouched). To delete or purge a project, merge or combine two, or de-index paths, use the `delete` tool (action=\"project.delete\", \"project.purge\", \"project.merge\", \"project.combine\" or \"project.remove_paths\"). Full action reference: the `action` parameter.";
 
 /// Complete tool reference, advertised on the main parameter; see
 /// [`crate::schema::with_full_reference`].
-const PROJECT_TOOL_REFERENCE: &str = "Project management. Actions: list, get, create, update, index (preferred hosted workflow: requests the registered managed sync bridge for the exact checkout, or ingests directly only when this process already has disk access; requires_sync_bridge means repair bridge/hooks/Desktop while keeping hosted MCP), forget_local (stop this machine from re-indexing a folder: removes its local mapping/registry entry and drops the active session's project scope; server data untouched), overview, statistics, files, index_status, index_history (audit trail of indexed files), ingest_local (optional direct indexing only when this process can read the folder; reuses a unique credential-free Git repository match across machines/worktrees, otherwise creates a project and records that identity — pass skip_project_creation=true to disable creation), team_projects (list all team projects - team plans only), recent_changes (git log/diff for recent file changes), brief (the project brief every session starts with), brief_update (store brief sections; pass expected_version from the brief header), brief_refresh (rebuild the brief from the index), working_set (the primary project's related projects: other projects the same work also changes; search covers them, labelled; pass add=[...] / remove=[...] by name or id, or clear=true; with no changes it lists them). To delete or purge a project, merge or combine two, or de-index paths, use the `delete` tool (action=\"project.delete\", \"project.purge\", \"project.merge\", \"project.combine\" or \"project.remove_paths\").";
+const PROJECT_TOOL_REFERENCE: &str = "Project management. Actions: list, get, create, update, index (preferred hosted workflow: requests the registered managed sync bridge for the exact checkout, or ingests directly only when this process already has disk access; requires_sync_bridge means repair bridge/hooks/Desktop while keeping hosted MCP), forget_local (stop this machine from re-indexing a folder: removes its local mapping/registry entry and drops the active session's project scope; server data untouched), overview, statistics, files, index_status, index_history (audit trail of indexed files), ingest_local (optional direct indexing only when this process can read the folder; on hosted MCP it never reads a folder and is handled as index, through the sync bridge; reuses a unique credential-free Git repository match across machines/worktrees, otherwise creates a project and records that identity — pass skip_project_creation=true to disable creation), team_projects (list all team projects - team plans only), recent_changes (git log/diff for recent file changes), brief (the project brief every session starts with), brief_update (store brief sections; pass expected_version from the brief header), brief_refresh (rebuild the brief from the index), working_set (the primary project's related projects: other projects the same work also changes; search covers them, labelled; pass add=[...] / remove=[...] by name or id, or clear=true; with no changes it lists them). To delete or purge a project, merge or combine two, or de-index paths, use the `delete` tool (action=\"project.delete\", \"project.purge\", \"project.merge\", \"project.combine\" or \"project.remove_paths\").";
 
 #[async_trait]
 impl ToolHandler for ProjectTool {
@@ -2739,10 +2809,14 @@ impl ToolHandler for ProjectTool {
                 // requests are answered from committed server-side index
                 // state instead of attempting a doomed local walk or
                 // delegating the walk to the API.
-                let folder_is_readable_dir = folder_path
-                    .as_deref()
-                    .map(|p| std::path::Path::new(p).is_dir())
-                    .unwrap_or(false);
+                // A hosted gateway never reads a caller's path, even one
+                // that happens to exist on its own disk: that request is
+                // the sync bridge's too.
+                let folder_is_readable_dir = self.client.config().await.local_files_allowed()
+                    && folder_path
+                        .as_deref()
+                        .map(|p| std::path::Path::new(p).is_dir())
+                        .unwrap_or(false);
 
                 if folder_is_readable_dir {
                     let context = self
@@ -2764,33 +2838,15 @@ impl ToolHandler for ProjectTool {
                     ).await;
                 }
 
-                if let Some(path) = folder_path.as_deref() {
-                    // Folder present but not readable here. stdio keeps its
-                    // Path-not-found / not-a-directory errors (typo
-                    // protection); HTTP transport passes validation and is
-                    // answered from server-side state below.
-                    validate_ingest_directory(path, self.client.config().await.is_http_transport)?;
-                }
-
-                let id = if let Some(project_id_str) = input.project_id.as_deref() {
-                    Uuid::parse_str(project_id_str).map_err(|_| {
-                        Error::Validation(
-                            "Invalid project_id format. Provide a valid UUID.".to_string(),
-                        )
-                    })?
-                } else {
-                    project_id.ok_or_else(|| {
-                        missing_project_scope_error("index", workspace_id, folder)
-                    })?
-                };
-
-                self.trigger_remote_index(
-                    id,
-                    folder_path.as_deref(),
+                self.index_without_reading_folder(
+                    "index",
+                    input.project_id.as_deref(),
+                    project_id,
+                    folder,
                     workspace_id,
                     input.force.unwrap_or(false),
                 )
-                    .await
+                .await
             }
             "delete" => {
                 let id = project_id.ok_or_else(|| {
@@ -3491,6 +3547,24 @@ impl ToolHandler for ProjectTool {
                 Ok(ToolResult::with_structured(text, result))
             }
             "ingest_local" => {
+                if !self.client.config().await.local_files_allowed() {
+                    // The folder is on the caller's machine and this is a
+                    // hosted gateway. An agent that asks for ingest_local
+                    // wants the folder indexed, and on hosted MCP the sync
+                    // bridge does that: the request goes to it, as
+                    // project(action="index") does, instead of being
+                    // refused (a Codex session got a validation error here).
+                    return self
+                        .index_without_reading_folder(
+                            "ingest_local",
+                            input.project_id.as_deref(),
+                            project_id,
+                            folder,
+                            workspace_id,
+                            input.force.unwrap_or(false),
+                        )
+                        .await;
+                }
                 let context = self
                     .resolve_ingest_context(
                         "ingest_local",

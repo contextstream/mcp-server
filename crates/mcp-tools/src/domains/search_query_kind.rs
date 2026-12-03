@@ -276,8 +276,18 @@ fn has_weak_regex_marks(word: &str, last: bool, several_words: bool) -> bool {
     }
     [")?", ")+", ")*"].iter().any(|mark| {
         word.match_indices(mark)
-            .any(|(at, _)| !(*mark == ")?" && closes_a_call(word, at)))
+            .any(|(at, _)| !(*mark == ")?" && ends_a_try(word, at) && closes_a_call(word, at)))
     })
+}
+
+/// Whether the `?` after the `)` at `at` ends an expression, as Rust's `?`
+/// does (`foo()?`, `foo()?;`, `foo()?.bar`), rather than making the group
+/// before it optional (`err(or)?_code`).
+fn ends_a_try(word: &str, at: usize) -> bool {
+    matches!(
+        word[at + 2..].chars().next(),
+        None | Some(';' | '.' | ')' | ',')
+    )
 }
 
 /// Whether the `)` at `at` closes a call (`parse_config()?`, `foo(x)?`):

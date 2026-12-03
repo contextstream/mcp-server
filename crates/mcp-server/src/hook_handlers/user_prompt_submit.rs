@@ -256,25 +256,31 @@ fn build_context_message_with(
     input: &Value,
     standing_filter: impl FnOnce(String) -> String,
 ) -> String {
-    build_context_message_for(editor, base_context, input, false, standing_filter)
+    build_context_message_for(
+        editor,
+        editor.harness_id(),
+        base_context,
+        input,
+        false,
+        standing_filter,
+    )
 }
 
-/// [`build_context_message_with`], told whether the session already carries
-/// the workflow (`rules_loaded`: Claude Code with the rules block in its
-/// global rules file). It is then not said again: the standing text is the
-/// hook context alone.
+/// [`build_context_message_with`], told which client it is for
+/// (`harness_id`: Codex sends the same event as Claude Code) and whether the
+/// session already carries the workflow (`rules_loaded`: Claude Code or Codex
+/// with the rules block in its global rules file). It is then not said
+/// again: the standing text is the hook context alone.
 fn build_context_message_for(
     editor: EditorFormat,
+    harness_id: HarnessId,
     base_context: String,
     input: &Value,
     rules_loaded: bool,
     standing_filter: impl FnOnce(String) -> String,
 ) -> String {
-    let core = build_harness_teaching(
-        Some(editor.harness_id()),
-        HarnessTeachingDelivery::HookReminder,
-    )
-    .rendered_guidance;
+    let core = build_harness_teaching(Some(harness_id), HarnessTeachingDelivery::HookReminder)
+        .rendered_guidance;
     let mut standing_parts = if rules_loaded && matches!(editor, EditorFormat::Claude) {
         vec![base_context]
     } else {
@@ -444,6 +450,10 @@ struct ApiConfig {
 pub async fn handle() -> Result<()> {
     let input: Value =
         serde_json::from_reader(std::io::stdin().lock()).unwrap_or_else(|_| serde_json::json!({}));
+    // Codex takes Claude Code's answer for this event, with its own limit on
+    // the text's size and its own names for the tools.
+    super::note_hook_input(&input);
+    let codex = super::input_is_codex(&input);
     let editor = detect_editor(&input);
     // The person spoke: this session's waiting runs are at work again.
     super::run_progress::prompt_submitted(&input, &extract_cwd(&input));
@@ -459,8 +469,10 @@ pub async fn handle() -> Result<()> {
     let cwd = extract_cwd(&input);
 
     // Mark this prompt as requiring a first `context(...)` tool call so
-    // PreToolUse can enforce it before non-simple MCP operations.
-    if supports_hard_first_call_enforcement(editor) {
+    // PreToolUse can enforce it before non-simple MCP operations. The mark
+    // is kept by folder, and Codex has no hook that enforces it: a Codex
+    // prompt must not set it for a Claude Code session in the same folder.
+    if supports_hard_first_call_enforcement(editor) && !codex {
         prompt_state::cleanup_stale(180);
         prompt_state::mark_context_required(&cwd);
     }
@@ -596,11 +608,14 @@ pub async fn handle() -> Result<()> {
             }
         }
     }
-    let save_transcript = input
-        .get("transcripts_enabled")
-        .and_then(Value::as_bool)
-        .or_else(|| input.get("save_transcript").and_then(Value::as_bool))
-        .unwrap_or(transcript_config.save_transcript_default);
+    // Not for Codex: no hook of ours hears its replies, so the transcript
+    // would hold a session's prompts alone.
+    let save_transcript = !codex
+        && input
+            .get("transcripts_enabled")
+            .and_then(Value::as_bool)
+            .or_else(|| input.get("save_transcript").and_then(Value::as_bool))
+            .unwrap_or(transcript_config.save_transcript_default);
 
     let transcript_fut = async {
         if !save_transcript || transcript_config.api_key.is_empty() {
@@ -626,18 +641,33 @@ pub async fn handle() -> Result<()> {
     // Only for the Claude Code and Codex format: both run the session-start
     // hook that makes the next prompt full again after a compaction. Editors
     // without that hook keep getting everything with every prompt.
-    // The workflow is in Claude Code's session already when its global rules
-    // file holds the block (see `session_start`).
-    let rules_loaded =
-        matches!(editor, EditorFormat::Claude) && crate::setup::claude_code_rules_are_loaded();
-    let mut combined =
-        build_context_message_for(editor, context, &input, rules_loaded, |standing| {
+    // The workflow is in Claude Code's or Codex's session already when its
+    // global rules file holds the block (see `session_start`).
+    let rules_loaded = matches!(editor, EditorFormat::Claude)
+        && if codex {
+            crate::setup::codex_rules_are_loaded()
+        } else {
+            crate::setup::claude_code_rules_are_loaded()
+        };
+    let harness_id = if codex {
+        HarnessId::Codex
+    } else {
+        editor.harness_id()
+    };
+    let mut combined = build_context_message_for(
+        editor,
+        harness_id,
+        context,
+        &input,
+        rules_loaded,
+        |standing| {
             if matches!(editor, EditorFormat::Claude) {
                 super::mid_run_notices::throttle_prompt_standing_text(&input, &cwd, standing)
             } else {
                 standing
             }
-        });
+        },
+    );
     // Indexing paused because the account is out of credits: told once.
     let credit_notice = super::credit_notice::take(&cwd);
     if let Some(hold) = credit_notice.as_ref() {
@@ -649,6 +679,9 @@ pub async fn handle() -> Result<()> {
     // The ContextAgents call goes first: it is the one thing to do before the work starts.
     if let Some(hint) = contextagents {
         combined = format!("{hint}\n\n{combined}");
+    }
+    if codex {
+        combined = super::session_start::without_claude_tool_prefix(&combined);
     }
     write_editor_output(
         editor,
@@ -1141,6 +1174,7 @@ mod tests {
         // an editor that does not load the global rules file still is.
         let lean = build_context_message_for(
             EditorFormat::Claude,
+            HarnessId::ClaudeCode,
             "base".to_string(),
             &input,
             true,
@@ -1149,8 +1183,19 @@ mod tests {
         assert!(lean.starts_with("base"), "{lean}");
         assert!(!lean.contains("[CONTEXTSTREAM WORKFLOW "), "{lean}");
         assert!(lean.contains("CONTEXTSTREAM DOCUMENT STORAGE"));
+        // Codex sends Claude Code's event: the same holds for it.
+        let codex = build_context_message_for(
+            EditorFormat::Claude,
+            HarnessId::Codex,
+            "base".to_string(),
+            &input,
+            true,
+            |text| text,
+        );
+        assert_eq!(codex, lean);
         let cursor = build_context_message_for(
             EditorFormat::Cursor,
+            HarnessId::Cursor,
             "base".to_string(),
             &input,
             true,

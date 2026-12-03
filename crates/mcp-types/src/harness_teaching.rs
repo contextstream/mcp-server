@@ -668,8 +668,9 @@ mod tests {
                     rules_format: RulesFormat::Markdown,
                     mcp_tools: true,
                     mcp_transport: McpTransportSupport::LocalAndRemote,
-                    lifecycle_hooks: false,
-                    hooks: HookCapabilities::none(),
+                    // The session-start and prompt hooks, once approved.
+                    lifecycle_hooks: true,
+                    hooks: HookCapabilities::new(true, true, false, false, false),
                     hard_first_call_enforcement: false,
                     dynamic_guidance: false,
                     teaching_load_evidence: TeachingLoadEvidence::BehavioralInference,

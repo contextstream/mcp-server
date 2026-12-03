@@ -19,7 +19,7 @@ contextstream-mcp setup --editors=kimi,qwen,zed
 | Cline (VS Code) | `cline` | `<VS Code user dir>/settings.json` | — | `.clinerules` | yes |
 | Kilo Code | `kilo` | `~/.config/kilo/kilo.jsonc` | `kilo.jsonc` | `.kilo/rules/contextstream.md` | — |
 | Roo Code (VS Code) — discontinued; use Cline (VS Code) | `roo` | `<VS Code user dir>/settings.json` | `.roo/mcp.json` | `.roo/rules/contextstream.md` | yes |
-| OpenAI Codex CLI | `codex` | `~/.codex/config.toml` | — | `AGENTS.md` | — |
+| OpenAI Codex CLI | `codex` | `~/.codex/config.toml` | — | `AGENTS.md` | yes |
 | Aider | `aider` | rules only | — | `.aider.conf.yml` | — |
 | Antigravity | `antigravity` | `~/.gemini/config/mcp_config.json` | `.agents/mcp_config.json` | `GEMINI.md` | — |
 | OpenCode CLI | `opencode` | `~/.config/opencode/opencode.json` | `opencode.json` | `AGENTS.md` | — |
@@ -119,12 +119,15 @@ call, and why the run was not joined again. If no output had been shown yet,
 `run` runs the command locally instead, as it does for any check the
 service did not run. Ctrl-C stops the remote run at once.
 
-The managed session-start hooks in Claude Code and Cursor can send
+The managed session-start hooks in Claude Code, Cursor and Codex can send
 `:prepare` in the background. With speculative checks on, a managed
 post-tool hook can also schedule checks after it sees a successful supported
 edit. A save that the hook doesn't observe won't schedule a check. Codex's
-managed editor hooks handle notices and optional live progress. Use the local
-MCP tool or the shell command for explicit checks in Codex.
+managed hooks give a session its context at its start and with each message,
+show notices and, when turned on, report live progress; Codex runs each only
+after you approve it (`/hooks`). None of them sends a command to the hosted
+runner: use the local MCP tool or the shell command for explicit checks in
+Codex.
 
 When a verification gate is enabled, the managed pre-tool hooks can check
 `git push`, `gh pr create`, `progress` reports marked `completed`, and

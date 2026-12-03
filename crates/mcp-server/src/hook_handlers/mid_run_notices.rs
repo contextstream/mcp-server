@@ -1524,7 +1524,7 @@ fn initial_task_summary(input: &Value, cwd: &str) -> Option<String> {
 }
 
 /// `hook mid-run-notices`: the `PreToolUse` hook setup installs for Codex,
-/// which keeps no ContextStream enforcement hooks. Shows waiting notices as
+/// where no ContextStream hook refuses a tool call. Shows waiting notices as
 /// `additionalContext` (Codex accepts the Claude Code shape) and otherwise
 /// prints an empty result.
 ///

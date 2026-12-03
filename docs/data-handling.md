@@ -300,8 +300,14 @@ uses. Workspace members who can read the run's project see it live, on the ticke
   2 s for the session's own process and leaves within 30 s of that process ending, after ending the session's runs. It
   also leaves when the session ends, a minute after the last run closed, when the API refuses, or when the API cannot
   be reached five times in a row.
-- **Codex:** Codex runs a hook only after you approve it, and as shipped setup writes one hook for it, the mid-run
-  notices before a tool call. Where `CONTEXTSTREAM_RUN_PROGRESS_AUTO=on` (or `CONTEXTSTREAM_RUN_PROGRESS_SIGNS=on`) is
+- **Codex:** Codex runs a hook only after you approve it, and as shipped setup writes three hooks for it: one at a
+  session's start and one with each message, which hand the session its ContextStream context, and the mid-run
+  notices before a tool call. The first two are not part of live progress and what this section says is never sent
+  does not describe them: they ask the API for what applies to the session (your lessons, preferences and decisions)
+  with the workspace, project and session ids and the folder path, and the one that runs with a message also sends
+  the first 500 characters of the message as the session's task summary, which is how sessions hear of each other's
+  work (`CONTEXTSTREAM_COORDINATION_CHECKIN=false` in Codex's environment keeps the message out of that request).
+  The same two hooks do the same in Claude Code and Cursor. Where `CONTEXTSTREAM_RUN_PROGRESS_AUTO=on` (or `CONTEXTSTREAM_RUN_PROGRESS_SIGNS=on`) is
   set in the environment `contextstream-mcp setup` or `update-hooks` runs in, setup also writes
   `contextstream-mcp hook run-progress` under `PostToolUse` and `Stop` in `~/.codex/hooks.json`. Approve both with
   `/hooks` in Codex CLI and reload the session: Codex skips an unapproved hook without a word, so setup says which

@@ -336,6 +336,9 @@ static CODEX_EVENT: Mutex<Option<String>> = Mutex::new(None);
 /// Every Codex hook event that can carry a model answer sends `turn_id` and
 /// `model` together. Claude Code sends `turn_id` only to its display hook and
 /// `model` only to `SessionStart`, so the pair does not occur there.
+///
+/// Codex's `SessionStart` runs before a turn exists and has no `turn_id`: see
+/// [`is_codex_session_start`].
 pub fn input_is_codex(input: &Value) -> bool {
     let present = |field: &str| {
         input
@@ -343,12 +346,46 @@ pub fn input_is_codex(input: &Value) -> bool {
             .and_then(Value::as_str)
             .is_some_and(|value| !value.trim().is_empty())
     };
-    present("turn_id") && present("model")
+    (present("turn_id") && present("model")) || is_codex_session_start(input)
+}
+
+/// Whether `input` is what Codex sends a `SessionStart` hook. Recorded from
+/// both clients (2026-12-03): Codex 0.173.0 sends `session_id`,
+/// `transcript_path`, `cwd`, `hook_event_name`, `model`, `permission_mode`
+/// and `source`; Claude Code 2.1.335 sends `session_id`, `transcript_path`,
+/// `cwd`, `hook_event_name` and `source`.
+///
+/// The session's file decides where there is one: Codex names it
+/// `rollout-<time>-<id>.jsonl`, Claude Code `<id>.jsonl`. A Codex session
+/// that keeps no file is told by `permission_mode`, which Claude Code does
+/// not send to this event.
+fn is_codex_session_start(input: &Value) -> bool {
+    if input.get("hook_event_name").and_then(Value::as_str) != Some("SessionStart") {
+        return false;
+    }
+    let text = |field: &str| {
+        input
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    if text("model").is_none() {
+        return false;
+    }
+    match text("transcript_path") {
+        Some(path) => std::path::Path::new(path)
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|name| name.starts_with("rollout-")),
+        None => text("permission_mode").is_some(),
+    }
 }
 
 /// Remember which client sent this hook's input; [`write_stdout_json`] shapes
-/// its output for that client.
-fn note_hook_input(input: &Value) {
+/// its output for that client. [`read_stdin_json`] calls it; a handler that
+/// reads its input another way calls it itself.
+pub(crate) fn note_hook_input(input: &Value) {
     let event = input_is_codex(input).then(|| {
         input
             .get("hook_event_name")
@@ -406,10 +443,60 @@ impl CodexContract {
     }
 }
 
+/// Bytes kept free under Codex's limit for a hook's text, so that a count
+/// that is a little off never makes Codex cut it.
+const CODEX_CONTEXT_MARGIN_BYTES: usize = 400;
+
+/// What ends a hook's text that was too long for Codex.
+const CODEX_CONTEXT_CUT_NOTE: &str = "\n[CONTEXTSTREAM] The rest was left out: Codex takes only so much text from a hook. `context(user_message=\"...\")` returns what matters for this message.";
+
+/// The bytes of `additionalContext` this hook may send Codex for `event`.
+/// Codex passes a hook's text whole up to the handler's limit and cuts the
+/// middle out of anything longer, with a file path in its place. Setup
+/// installs the session-start and prompt hooks with a limit of their own
+/// (`CODEX_CONTEXT_LIMIT_TOKENS`); every other hook has Codex's default.
+fn codex_context_budget_bytes(event: &str) -> usize {
+    use crate::setup::codex_hooks::{
+        codex_context_limit_bytes, CODEX_CONTEXT_HOOKS, CODEX_CONTEXT_LIMIT_TOKENS,
+    };
+    /// Codex's default `additionalContextLimit`, in its tokens of four bytes.
+    const CODEX_DEFAULT_LIMIT_TOKENS: u64 = 2500;
+    let tokens = if CODEX_CONTEXT_HOOKS
+        .iter()
+        .any(|(name, _, _)| *name == event)
+    {
+        CODEX_CONTEXT_LIMIT_TOKENS
+    } else {
+        CODEX_DEFAULT_LIMIT_TOKENS
+    };
+    codex_context_limit_bytes(tokens).saturating_sub(CODEX_CONTEXT_MARGIN_BYTES)
+}
+
+/// `text` as Codex passes it whole: unchanged when it fits `max_bytes`, and
+/// otherwise its beginning up to the last whole line that fits, with a line
+/// that says the rest was left out. The beginning is what a handler puts
+/// first because it matters most; Codex's own cut takes the middle.
+fn fit_codex_context(text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes.saturating_sub(CODEX_CONTEXT_CUT_NOTE.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let kept = &text[..end];
+    // A whole line, unless the text is one long line.
+    let kept = match kept.rfind('\n') {
+        Some(line_end) if line_end > 0 => &kept[..line_end],
+        _ => kept,
+    };
+    format!("{}{CODEX_CONTEXT_CUT_NOTE}", kept.trim_end())
+}
+
 /// What Codex can take from `output` for `event`: the fields it lists for that
-/// event and nothing else. Text only the model could use goes where Codex has a
-/// place for it (`hookSpecificOutput.additionalContext`) and is dropped where
-/// it has none. A PreToolUse `ask` or `allow` cannot be expressed, so its
+/// event and nothing else, and no more text than it passes whole. Text only
+/// the model could use goes where Codex has a place for it
+/// (`hookSpecificOutput.additionalContext`) and is dropped where it has none. A PreToolUse `ask` or `allow` cannot be expressed, so its
 /// message goes to the model as context instead.
 fn conform_for_codex(event: &str, mut output: HookOutput) -> HookOutput {
     let Some(contract) = CodexContract::for_event(event) else {
@@ -446,6 +533,7 @@ fn conform_for_codex(event: &str, mut output: HookOutput) -> HookOutput {
     if !contract.context {
         context = None;
     }
+    let context = context.map(|text| fit_codex_context(text, codex_context_budget_bytes(event)));
     output.hook_specific_output =
         (context.is_some() || decision.is_some()).then(|| HookSpecificOutput {
             hook_event_name: Some(event.to_string()),
@@ -745,8 +833,151 @@ mod tests {
         input_is_cursor, media_aware_guidance, render_hook_output, HookOutput, HookSpecificOutput,
     };
     use mcp_types::config::VERSION;
+    use serde_json::Value;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    /// The inputs both clients send, as recorded on 2026-12-03 (Codex
+    /// 0.173.0, Claude Code 2.1.335; ids and paths changed).
+    #[test]
+    fn codex_is_told_from_claude_code_at_session_start_and_at_a_prompt() {
+        let codex_start = serde_json::json!({
+            "session_id": "01a23c0c-9b85-7f90-9634-7c3625339183",
+            "transcript_path": "/home/dev/.codex/sessions/2026/12/03/rollout-2026-12-03T13-16-28-01a23c0c-9b85-7f90-9634-7c3625339183.jsonl",
+            "cwd": "/repo",
+            "hook_event_name": "SessionStart",
+            "model": "gpt-6.1-sol",
+            "permission_mode": "bypassPermissions",
+            "source": "startup"
+        });
+        assert!(super::input_is_codex(&codex_start));
+        // A session that keeps no file.
+        let mut no_file = codex_start.clone();
+        no_file["transcript_path"] = Value::Null;
+        assert!(super::input_is_codex(&no_file));
+
+        let codex_prompt = serde_json::json!({
+            "session_id": "01a23c0c-9b85-7f90-9634-7c3625339183",
+            "turn_id": "01a23c0c-9bb2-7eb2-8f60-9c80aad2fb90",
+            "transcript_path": "/home/dev/.codex/sessions/2026/12/03/rollout-2026-12-03T13-16-28-01a23c0c-9b85-7f90-9634-7c3625339183.jsonl",
+            "cwd": "/repo",
+            "hook_event_name": "UserPromptSubmit",
+            "model": "gpt-6.1-sol",
+            "permission_mode": "default",
+            "prompt": "say hi"
+        });
+        assert!(super::input_is_codex(&codex_prompt));
+
+        let claude_start = serde_json::json!({
+            "session_id": "11111111-2222-4333-8444-555555555555",
+            "transcript_path": "/home/dev/.claude/projects/-repo/11111111-2222-4333-8444-555555555555.jsonl",
+            "cwd": "/repo",
+            "hook_event_name": "SessionStart",
+            "source": "startup"
+        });
+        assert!(!super::input_is_codex(&claude_start));
+        // Claude Code names its model at session start in some versions, and
+        // may come to send its permission mode there: its session file still
+        // says it is not Codex.
+        let mut claude_with_more = claude_start.clone();
+        claude_with_more["model"] = serde_json::json!("claude-sonnet-5-5");
+        claude_with_more["permission_mode"] = serde_json::json!("default");
+        assert!(!super::input_is_codex(&claude_with_more));
+
+        let claude_prompt = serde_json::json!({
+            "session_id": "11111111-2222-4333-8444-555555555555",
+            "transcript_path": "/home/dev/.claude/projects/-repo/11111111-2222-4333-8444-555555555555.jsonl",
+            "cwd": "/repo",
+            "prompt_id": "22222222-2222-4222-8222-222222222222",
+            "permission_mode": "default",
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": "say hi"
+        });
+        assert!(!super::input_is_codex(&claude_prompt));
+    }
+
+    #[test]
+    fn a_hooks_text_for_codex_stays_under_what_codex_passes_whole() {
+        use crate::setup::codex_hooks::{codex_context_limit_bytes, CODEX_CONTEXT_LIMIT_TOKENS};
+
+        // Codex 0.173.0 passed 10,000 bytes whole and cut 10,100 with its
+        // default limit, and passed 23,000 whole with a limit of 6,000.
+        assert_eq!(super::codex_context_budget_bytes("PreToolUse"), 9_600);
+        assert_eq!(super::codex_context_budget_bytes("PostToolUse"), 9_600);
+        for event in ["SessionStart", "UserPromptSubmit"] {
+            let budget = super::codex_context_budget_bytes(event);
+            assert_eq!(budget, 23_600, "{event}");
+            assert!(budget < codex_context_limit_bytes(CODEX_CONTEXT_LIMIT_TOKENS));
+        }
+
+        // Text that fits is not touched.
+        let short = "first line\nsecond line".to_string();
+        assert_eq!(super::fit_codex_context(short.clone(), 9_600), short);
+
+        // Text that does not is cut at the end of a line, and says so. Lines
+        // of two- and three-byte characters: Codex counts bytes.
+        let line = "[LESSONS_WARNING] é✓ keep plans in ContextStream, not in a local file\n";
+        let long = line.repeat(400);
+        assert!(long.len() > 24_000);
+        for budget in [9_600, 23_600] {
+            let fitted = super::fit_codex_context(long.clone(), budget);
+            assert!(fitted.len() <= budget, "{} > {budget}", fitted.len());
+            assert!(fitted.len() > budget - 2 * line.len(), "{}", fitted.len());
+            let (kept, note) = fitted.split_at(fitted.len() - super::CODEX_CONTEXT_CUT_NOTE.len());
+            assert_eq!(note, super::CODEX_CONTEXT_CUT_NOTE);
+            assert!(note.contains("context(user_message="), "{note}");
+            assert!(kept.ends_with("not in a local file"), "{kept}");
+            assert!(long.starts_with(kept));
+        }
+
+        // One long line has no line end to cut at: it is cut at a character.
+        let one_line = "é".repeat(20_000);
+        let fitted = super::fit_codex_context(one_line, 9_600);
+        assert!(fitted.len() <= 9_600);
+        assert!(fitted.ends_with(super::CODEX_CONTEXT_CUT_NOTE));
+    }
+
+    #[test]
+    fn codex_gets_no_more_text_from_a_hook_than_it_passes_whole() {
+        let long = "[COACHING] run the tests first\n".repeat(2_000);
+        for (event, budget) in [
+            ("SessionStart", 23_600),
+            ("UserPromptSubmit", 23_600),
+            ("PreToolUse", 9_600),
+        ] {
+            let output = super::HookOutput {
+                hook_specific_output: Some(super::HookSpecificOutput {
+                    hook_event_name: Some(event.to_string()),
+                    additional_context: Some(long.clone()),
+                    ..Default::default()
+                }),
+                ..super::HookOutput::empty()
+            };
+            let rendered: Value =
+                serde_json::from_str(&super::render_hook_output(&output, Some(event)).unwrap())
+                    .unwrap();
+            let text = rendered["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            assert!(text.len() <= budget, "{event}: {}", text.len());
+            assert!(text.ends_with(super::CODEX_CONTEXT_CUT_NOTE), "{event}");
+        }
+        // Claude Code's answer is not cut.
+        let output = super::HookOutput {
+            hook_specific_output: Some(super::HookSpecificOutput {
+                hook_event_name: Some("SessionStart".to_string()),
+                additional_context: Some(long.clone()),
+                ..Default::default()
+            }),
+            ..super::HookOutput::empty()
+        };
+        let rendered: Value =
+            serde_json::from_str(&super::render_hook_output(&output, None).unwrap()).unwrap();
+        assert_eq!(
+            rendered["hookSpecificOutput"]["additionalContext"],
+            Value::String(long)
+        );
+    }
 
     #[test]
     fn input_is_cursor_detects_cursor_and_rejects_others() {

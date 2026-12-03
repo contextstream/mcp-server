@@ -1108,7 +1108,15 @@ fn check_codex_hooks_at(
         &parsed,
         managed_binary,
         cfg!(windows),
-    );
+    )
+    .and_then(|notices| {
+        super::codex_hooks::validate_codex_context_hooks_for_platform(
+            &parsed,
+            managed_binary,
+            cfg!(windows),
+        )
+        .map(|context| notices + context)
+    });
     let probe_result =
         super::codex_hooks::probe_installed_codex_hook_for_doctor(path, &parsed, managed_binary);
 
@@ -1139,8 +1147,31 @@ fn check_codex_hooks_at(
                 cfg!(windows),
             ) {
                 Ok(super::codex_hooks::CodexHookTrustState::Trusted { .. }) => {
-                    // Codex skips an unapproved hook without a word: the
-                    // live-progress hooks would be written and never run.
+                    // Codex skips an unapproved hook without a word: a hook
+                    // would be written and never run.
+                    let context_waiting =
+                        super::codex_hooks::codex_context_hooks_awaiting_approval(
+                            path,
+                            &parsed,
+                            config_toml_path,
+                            managed_binary,
+                            cfg!(windows),
+                        );
+                    if !context_waiting.is_empty() {
+                        return SurfaceCheck::warning(
+                            SURFACE,
+                            format!(
+                                "hook execution verified, but ContextStream's {} under {} {} not approved in Codex, so Codex does not run {} and a Codex session gets no ContextStream context at its start or with a message; approve {} when Codex asks at its next start, or run /hooks in Codex CLI",
+                                if context_waiting.len() == 1 { "hook" } else { "hooks" },
+                                context_waiting.join(" and "),
+                                if context_waiting.len() == 1 { "is" } else { "are" },
+                                if context_waiting.len() == 1 { "it" } else { "them" },
+                                if context_waiting.len() == 1 { "it" } else { "them" },
+                            ),
+                            Some(path),
+                            None,
+                        );
+                    }
                     let waiting = super::codex_hooks::codex_live_progress_hooks_awaiting_approval(
                         path,
                         &parsed,
@@ -5766,14 +5797,49 @@ mod tests {
             disabled_flag.detail
         );
 
-        // 7. Matching trusted_hash + enabled -> Pass.
-        std::fs::write(
-            &config_path,
-            format!(
-                "[features]\ncodex_hooks = true\n\n[hooks.state.{state_key:?}]\nenabled = true\ntrusted_hash = {current_hash:?}\n"
-            ),
-        )
-        .unwrap();
+        // 7. The notice hook approved, the two that give a session its
+        //    context not yet -> Warn that names them.
+        let notice_approved = format!(
+            "[features]\ncodex_hooks = true\n\n[hooks.state.{state_key:?}]\nenabled = true\ntrusted_hash = {current_hash:?}\n"
+        );
+        std::fs::write(&config_path, &notice_approved).unwrap();
+        let context_waits = check_codex_hooks_at(
+            &hooks_path,
+            Some(&config_path),
+            &helper,
+            None,
+            "contextstream-mcp update-hooks --scope global --editors codex",
+        );
+        assert_eq!(context_waits.status, CheckStatus::Warn, "{context_waits:?}");
+        assert!(context_waits.fix.is_none(), "approval is a step in Codex");
+        assert!(
+            context_waits
+                .detail
+                .contains("under SessionStart and UserPromptSubmit are not approved"),
+            "{}",
+            context_waits.detail
+        );
+
+        // 8. Every hook approved as written -> Pass.
+        let mut all_approved = notice_approved;
+        for (event, label) in [
+            ("SessionStart", "session_start"),
+            ("UserPromptSubmit", "user_prompt_submit"),
+        ] {
+            let group = &doc["hooks"][event][0];
+            let hash = super::super::codex_hooks::codex_hook_identity_hash_for_event(
+                group,
+                &group["hooks"][0],
+                cfg!(windows),
+                event,
+            )
+            .expect("codex hook identity hash");
+            let key = format!("{}:{label}:0:0", hooks_path.display());
+            all_approved.push_str(&format!(
+                "\n[hooks.state.{key:?}]\nenabled = true\ntrusted_hash = {hash:?}\n"
+            ));
+        }
+        std::fs::write(&config_path, all_approved).unwrap();
         let trusted = check_codex_hooks_at(
             &hooks_path,
             Some(&config_path),

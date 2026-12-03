@@ -1,6 +1,7 @@
 //! SessionStart hook handler.
 //!
-//! Injects initial context when a Claude Code session begins.
+//! Injects initial context when a Claude Code, Cursor or Codex session
+//! begins (for Codex also when it resumes, clears or compacts).
 //! Fetches lessons, decisions, plans, and preferences from ContextStream.
 
 use anyhow::Result;
@@ -51,8 +52,12 @@ pub async fn handle() -> Result<()> {
 
     // Keep the gate specific to the host session. Replayed startup/resume
     // events and parallel sessions in this checkout must not reset it.
+    // Codex has no hook that reads the gate.
+    let codex = super::input_is_codex(&input);
     prompt_state::cleanup_stale(360);
-    prompt_state::mark_session_init_required(&cwd, &input);
+    if !codex {
+        prompt_state::mark_session_init_required(&cwd, &input);
+    }
 
     // Load config from env + .mcp.json + .contextstream/config.json
     let config = load_config(&cwd);
@@ -114,14 +119,21 @@ pub async fn handle() -> Result<()> {
     let mut output_text = String::from("\u{2b21} ContextStream \u{2014} Smart Context & Memory\n");
     let harness_id = if super::input_is_cursor(&input) {
         HarnessId::Cursor
+    } else if codex {
+        HarnessId::Codex
     } else {
         HarnessId::ClaudeCode
     };
-    // Claude Code loads `~/.claude/CLAUDE.md` in every session. When that
-    // file holds the rules block, repeating its workflow and reminders here
-    // would consume context on each model call.
-    let rules_loaded =
-        !super::input_is_cursor(&input) && crate::setup::claude_code_rules_are_loaded();
+    // Claude Code loads `~/.claude/CLAUDE.md` in every session, and Codex its
+    // global `AGENTS.md`. When that file holds the rules block, repeating its
+    // workflow and reminders here would consume context on each model call.
+    let rules_loaded = if super::input_is_cursor(&input) {
+        false
+    } else if codex {
+        crate::setup::codex_rules_are_loaded()
+    } else {
+        crate::setup::claude_code_rules_are_loaded()
+    };
     if !rules_loaded {
         let teaching =
             build_harness_teaching(Some(harness_id), HarnessTeachingDelivery::HookReminder);
@@ -239,15 +251,26 @@ pub async fn handle() -> Result<()> {
     // Cursor loads `sessionStart` output via a top-level snake_case
     // `additional_context` field and uses raw (unprefixed) tool names. Strip the
     // Claude `mcp__contextstream__` prefix so the primer is callable there;
-    // Claude/other editors keep the prefixed HookOutput schema.
-    let mut output_text = if super::input_is_cursor(&input) {
-        output_text.replace("mcp__contextstream__", "")
+    // Claude/other editors keep the prefixed HookOutput schema. Codex takes
+    // Claude Code's schema and lists the tools by their own names (`init`,
+    // `context`) in one namespace, as its rules file writes them.
+    let mut output_text = if super::input_is_cursor(&input) || codex {
+        without_claude_tool_prefix(&output_text)
     } else {
         output_text
     };
     if super::input_is_cursor(&input) {
         if let Some(hint) = remote_checks_hint(&config, refreshed_hints.as_ref(), true) {
             output_text.push_str(hint);
+        }
+    } else if codex {
+        // Codex has no hook that sends a command to the hosted runner, so it
+        // wraps the command itself, as Cursor does. Its rules file says so
+        // already when it holds the block.
+        if !rules_loaded {
+            if let Some(hint) = remote_checks_hint(&config, refreshed_hints.as_ref(), true) {
+                output_text.push_str(hint);
+            }
         }
     } else if let Some(hint) = remote_checks_hint(&config, refreshed_hints.as_ref(), false) {
         output_text.push_str(hint);
@@ -262,6 +285,12 @@ pub async fn handle() -> Result<()> {
     )?;
 
     Ok(())
+}
+
+/// `text` with ContextStream's tools named as a client that lists them
+/// without Claude Code's `mcp__contextstream__` prefix names them.
+pub(super) fn without_claude_tool_prefix(text: &str) -> String {
+    text.replace("mcp__contextstream__", "")
 }
 
 /// Include the linked project in the suggested `init` call so the agent can

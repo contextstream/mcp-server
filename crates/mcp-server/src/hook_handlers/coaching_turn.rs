@@ -5,10 +5,11 @@
 //! corrected the agent, and it records whether the reply repeated a mistake
 //! that was already coached. A hook sees the two halves at different times,
 //! so the Stop hook keeps each reply here and the next prompt hook sends it
-//! together with the new prompt. ContextStream's setup installs no Codex
-//! hooks; Codex's `notify` program instead receives a whole turn at once, so
-//! `codex-notify` pairs this turn's messages with the reply kept from the turn
-//! before, then keeps this turn's reply.
+//! together with the new prompt. ContextStream's setup installs no Stop hook
+//! for Codex; Codex's `notify` program instead receives a whole turn at once,
+//! so `codex-notify` pairs this turn's messages with the reply kept from the
+//! turn before, then keeps this turn's reply. A reply is taken when it is
+//! sent, so Codex's prompt hook and `codex-notify` never send one twice.
 //!
 //! The Stop and prompt hooks send turns only when
 //! `CONTEXTSTREAM_COACHING_TURNS=1`, so a prompt and reply leave the machine

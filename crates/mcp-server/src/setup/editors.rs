@@ -325,17 +325,25 @@ impl Editor {
         self.profile().hooks.any()
     }
 
+    /// Whether this editor runs ContextStream's hooks only after a person
+    /// approved them, and skips an unapproved one without a word. Its rules
+    /// must then hold for a session where no hook runs as well (Codex).
+    pub fn hooks_wait_for_approval(&self) -> bool {
+        matches!(self, Editor::Codex)
+    }
+
     /// Whether setup writes hooks for this editor: its full ContextStream hook
-    /// set, or for Codex and Antigravity only the hooks that show coordination
-    /// notices to a long-running session between prompts. Those two keep no
-    /// enforcement hooks, so [`Self::has_hooks`] stays false for them.
+    /// set, for Codex the hooks that give a session its context and show
+    /// coordination notices, or for Antigravity only the hooks that show
+    /// those notices to a long-running session between prompts.
     pub fn installs_hooks(&self) -> bool {
         self.has_hooks() || self.installs_notice_hooks_only()
     }
 
-    /// Codex and Antigravity: only the mid-run notice hooks are installed.
+    /// Antigravity: only the mid-run notice hooks are installed, so
+    /// [`Self::has_hooks`] stays false for it.
     pub fn installs_notice_hooks_only(&self) -> bool {
-        matches!(self, Editor::Codex | Editor::Antigravity)
+        matches!(self, Editor::Antigravity)
     }
 
     /// Whether this harness has an MCP transport that can produce a runtime
@@ -802,7 +810,7 @@ mod tests {
         assert_eq!(Editor::Copilot.enforcement_tier(), EnforcementTier::TierC);
         assert_eq!(Editor::KiloCode.enforcement_tier(), EnforcementTier::TierB);
         assert_eq!(Editor::RooCode.enforcement_tier(), EnforcementTier::TierB);
-        assert_eq!(Editor::Codex.enforcement_tier(), EnforcementTier::TierC);
+        assert_eq!(Editor::Codex.enforcement_tier(), EnforcementTier::TierB);
         assert_eq!(Editor::Aider.enforcement_tier(), EnforcementTier::TierC);
         assert_eq!(
             Editor::Antigravity.enforcement_tier(),
@@ -847,16 +855,30 @@ mod tests {
         assert!(!Editor::KiloCode.has_hooks());
         assert!(!Editor::Antigravity.has_hooks());
         assert!(!Editor::Copilot.has_hooks());
-        assert!(!Editor::Codex.has_hooks());
+        // Its session-start and prompt hooks (2026-12-03).
+        assert!(Editor::Codex.has_hooks());
     }
 
     #[test]
-    fn codex_and_antigravity_install_only_notice_hooks() {
-        for editor in [Editor::Codex, Editor::Antigravity] {
-            assert!(editor.installs_hooks());
-            assert!(editor.installs_notice_hooks_only());
-            assert!(!editor.has_hooks());
+    fn codex_runs_its_hooks_only_after_approval_and_antigravity_gets_notice_hooks_alone() {
+        assert!(Editor::Codex.installs_hooks());
+        assert!(Editor::Codex.has_hooks());
+        assert!(!Editor::Codex.installs_notice_hooks_only());
+        // Codex skips an unapproved hook without a word, so its rules must
+        // hold for a session where none runs. No other editor asks.
+        for editor in Editor::all() {
+            assert_eq!(
+                editor.hooks_wait_for_approval(),
+                *editor == Editor::Codex,
+                "{editor:?}"
+            );
         }
+        // Nothing of ours refuses a Codex tool call.
+        assert!(!Editor::Codex.supports_hard_enforcement());
+
+        assert!(Editor::Antigravity.installs_hooks());
+        assert!(Editor::Antigravity.installs_notice_hooks_only());
+        assert!(!Editor::Antigravity.has_hooks());
         assert!(Editor::ClaudeCode.installs_hooks());
         assert!(!Editor::ClaudeCode.installs_notice_hooks_only());
         assert!(!Editor::KiloCode.installs_hooks());

@@ -42,12 +42,73 @@ pub const CODEX_LIVE_PROGRESS_HOOK: &str = crate::hook_handlers::run_progress::E
 /// the turn's end. Codex runs each only after a person approved it.
 pub const CODEX_LIVE_PROGRESS_EVENTS: [&str; 2] = ["PostToolUse", "Stop"];
 
+/// The hooks that give a Codex session its ContextStream context without a
+/// call from the model, as `(event, hook, timeout in seconds)`: what holds
+/// for the whole session at its start (and again after a resume or a
+/// compaction), and what is new with each message. Codex adds a hook's
+/// `additionalContext` to the conversation as a developer message, and runs
+/// each hook only after a person approved it.
+pub const CODEX_CONTEXT_HOOKS: [(&str, &str, u64); 2] = [
+    ("SessionStart", "session-start", 15),
+    ("UserPromptSubmit", "user-prompt-submit", 10),
+];
+
+/// `additionalContextLimit` on those two handlers, in Codex's tokens of four
+/// bytes. Codex passes a hook's text whole up to its limit and cuts the
+/// middle out of anything longer, leaving a file path in its place (Codex
+/// 0.173.0: 10,000 bytes pass with the 2,500-token default, 10,100 do not;
+/// 23,000 pass with 6,000). One account's standing lessons and corrections
+/// alone came to 9 KB, so the default would cut them in most sessions.
+///
+/// The limit is part of the fingerprint Codex keeps a person's approval by:
+/// changing it asks every Codex user to approve both hooks again.
+pub const CODEX_CONTEXT_LIMIT_TOKENS: u64 = 6000;
+
+/// The bytes of a hook's text Codex passes whole under a limit of `tokens`.
+pub const fn codex_context_limit_bytes(tokens: u64) -> usize {
+    (tokens * 4) as usize
+}
+
+/// What differs between ContextStream's Codex handlers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CodexHandlerSpec {
+    hook_name: &'static str,
+    timeout_secs: u64,
+    /// `additionalContextLimit`; `None` leaves Codex's default.
+    context_limit_tokens: Option<u64>,
+}
+
+impl CodexHandlerSpec {
+    const fn quick(hook_name: &'static str) -> Self {
+        Self {
+            hook_name,
+            timeout_secs: CODEX_HOOK_TIMEOUT_SECS,
+            context_limit_tokens: None,
+        }
+    }
+
+    /// The spec of the context hook under `event`.
+    fn context(event: &str) -> Option<Self> {
+        CODEX_CONTEXT_HOOKS
+            .iter()
+            .find(|(name, _, _)| *name == event)
+            .map(|(_, hook_name, timeout_secs)| Self {
+                hook_name,
+                timeout_secs: *timeout_secs,
+                context_limit_tokens: Some(CODEX_CONTEXT_LIMIT_TOKENS),
+            })
+    }
+}
+
 /// The name Codex keys an event by in `[hooks.state]` and in a hook's
-/// fingerprint (`hook_event_key_label`).
+/// fingerprint (`hook_event_key_label`). The two context events' names are
+/// as Codex 0.173.0 recorded them when their hooks were approved.
 fn codex_event_key_label(event: &str) -> &'static str {
     match event {
         "PostToolUse" => "post_tool_use",
         "Stop" => "stop",
+        "SessionStart" => "session_start",
+        "UserPromptSubmit" => "user_prompt_submit",
         _ => "pre_tool_use",
     }
 }
@@ -467,7 +528,7 @@ pub fn codex_notice_hook_handler_for_platform(
 ) -> Value {
     codex_hook_handler_for_platform(
         binary,
-        CODEX_NOTICE_HOOK,
+        CodexHandlerSpec::quick(CODEX_NOTICE_HOOK),
         windows,
         preserved_posix_windows_override,
     )
@@ -477,10 +538,11 @@ pub fn codex_notice_hook_handler_for_platform(
 /// for each, so each runs the same way in every shell Codex may pick.
 fn codex_hook_handler_for_platform(
     binary: &str,
-    hook_name: &str,
+    spec: CodexHandlerSpec,
     windows: bool,
     preserved_posix_windows_override: Option<&str>,
 ) -> Value {
+    let hook_name = spec.hook_name;
     let emit_windows = windows || looks_like_windows_path(binary);
     let command_binary = if emit_windows {
         normalize_windows_executable_path(binary)
@@ -510,8 +572,14 @@ fn codex_hook_handler_for_platform(
     }
     handler.insert(
         "timeout".to_string(),
-        Value::Number(CODEX_HOOK_TIMEOUT_SECS.into()),
+        Value::Number(spec.timeout_secs.into()),
     );
+    if let Some(limit) = spec.context_limit_tokens {
+        handler.insert(
+            "additionalContextLimit".to_string(),
+            Value::Number(limit.into()),
+        );
+    }
     Value::Object(handler)
 }
 
@@ -662,69 +730,31 @@ pub fn update_codex_hooks_document_with_live_progress(
 
     if let Some(wanted) = live_progress {
         for event in CODEX_LIVE_PROGRESS_EVENTS {
-            let groups = match hooks.get(event) {
-                Some(Value::Array(groups)) => groups.clone(),
-                Some(Value::Null) | None => Vec::new(),
-                Some(_) => anyhow::bail!(
-                    "Refusing to modify {}: \"{event}\" is not an array.",
-                    path.display()
-                ),
-            };
-            let preserved = (!windows && !looks_like_windows_path(binary))
-                .then(|| {
-                    existing_canonical_windows_override_named(
-                        &groups,
-                        managed_binary,
-                        windows,
-                        CODEX_LIVE_PROGRESS_HOOK,
-                    )
-                })
-                .flatten();
-            let group = json!({
-                "hooks": [codex_hook_handler_for_platform(
-                    binary,
-                    CODEX_LIVE_PROGRESS_HOOK,
-                    windows,
-                    preserved.as_deref(),
-                )]
-            });
-            let ours = groups
-                .iter()
-                .filter(|group| {
-                    group
-                        .get("hooks")
-                        .and_then(Value::as_array)
-                        .is_some_and(|handlers| {
-                            handlers.iter().any(|handler| {
-                                is_owned_codex_handler_named(
-                                    handler,
-                                    managed_binary,
-                                    windows,
-                                    CODEX_LIVE_PROGRESS_HOOK,
-                                )
-                            })
-                        })
-                })
-                .count();
-            // Already as it would be written: it stays where it is.
-            if wanted && ours == 1 && groups.contains(&group) {
-                continue;
-            }
-            let mut next = strip_owned_codex_handlers(
-                &groups,
+            set_owned_codex_handler(
+                &mut hooks,
+                path,
+                event,
+                CodexHandlerSpec::quick(CODEX_LIVE_PROGRESS_HOOK),
+                binary,
                 managed_binary,
                 windows,
-                CODEX_LIVE_PROGRESS_HOOK,
-            );
-            if wanted {
-                next.push(group);
-            }
-            if next.is_empty() {
-                hooks.remove(event);
-            } else {
-                hooks.insert(event.to_string(), Value::Array(next));
-            }
+                wanted,
+            )?;
         }
+    }
+
+    for (event, _, _) in CODEX_CONTEXT_HOOKS {
+        let spec = CodexHandlerSpec::context(event).expect("a context hook event");
+        set_owned_codex_handler(
+            &mut hooks,
+            path,
+            event,
+            spec,
+            binary,
+            managed_binary,
+            windows,
+            true,
+        )?;
     }
 
     root.insert("hooks".to_string(), Value::Object(hooks));
@@ -737,6 +767,82 @@ pub fn update_codex_hooks_document_with_live_progress(
         CodexHookUpdateKind::InstalledNew
     };
     Ok((updated, kind))
+}
+
+/// Put ContextStream's handler for `spec` under `event` (`wanted`), or take
+/// it out. A handler that is already as it would be written stays where it
+/// is: Codex keys a person's approval by a handler's place in its event, so
+/// moving it would ask for approval again. Other people's handlers under the
+/// event are never touched, and ours goes after them.
+#[allow(clippy::too_many_arguments)]
+fn set_owned_codex_handler(
+    hooks: &mut serde_json::Map<String, Value>,
+    path: &Path,
+    event: &str,
+    spec: CodexHandlerSpec,
+    binary: &str,
+    managed_binary: &Path,
+    windows: bool,
+    wanted: bool,
+) -> Result<()> {
+    let groups = match hooks.get(event) {
+        Some(Value::Array(groups)) => groups.clone(),
+        Some(Value::Null) | None => Vec::new(),
+        Some(_) => anyhow::bail!(
+            "Refusing to modify {}: \"{event}\" is not an array.",
+            path.display()
+        ),
+    };
+    let preserved = (!windows && !looks_like_windows_path(binary))
+        .then(|| {
+            existing_canonical_windows_override_named(
+                &groups,
+                managed_binary,
+                windows,
+                spec.hook_name,
+            )
+        })
+        .flatten();
+    let group = json!({
+        "hooks": [codex_hook_handler_for_platform(
+            binary,
+            spec,
+            windows,
+            preserved.as_deref(),
+        )]
+    });
+    let ours = groups
+        .iter()
+        .filter(|group| {
+            group
+                .get("hooks")
+                .and_then(Value::as_array)
+                .is_some_and(|handlers| {
+                    handlers.iter().any(|handler| {
+                        is_owned_codex_handler_named(
+                            handler,
+                            managed_binary,
+                            windows,
+                            spec.hook_name,
+                        )
+                    })
+                })
+        })
+        .count();
+    // Already as it would be written: it stays where it is.
+    if wanted && ours == 1 && groups.contains(&group) {
+        return Ok(());
+    }
+    let mut next = strip_owned_codex_handlers(&groups, managed_binary, windows, spec.hook_name);
+    if wanted {
+        next.push(group);
+    }
+    if next.is_empty() {
+        hooks.remove(event);
+    } else {
+        hooks.insert(event.to_string(), Value::Array(next));
+    }
+    Ok(())
 }
 
 fn strip_owned_codex_notice_handlers(
@@ -783,8 +889,8 @@ fn strip_owned_codex_handlers(
 }
 
 /// Remove only ContextStream's own hooks from a Codex `hooks.json` document
-/// (`mid-run-notices`, and the live-progress hook under whatever event it
-/// stands), leaving unrelated user hooks intact.
+/// (`mid-run-notices`, and the live-progress and context hooks under
+/// whatever event they stand), leaving unrelated user hooks intact.
 pub fn remove_codex_notice_hooks_from_document_for_platform(
     existing: &Value,
     path: &Path,
@@ -823,8 +929,14 @@ pub fn remove_codex_notice_hooks_from_document_for_platform(
         let Some(Value::Array(groups)) = hooks.get(&event).cloned() else {
             continue;
         };
-        let stripped =
-            strip_owned_codex_handlers(&groups, managed_binary, windows, CODEX_LIVE_PROGRESS_HOOK);
+        let mut stripped = groups.clone();
+        for hook_name in std::iter::once(CODEX_LIVE_PROGRESS_HOOK).chain(
+            CODEX_CONTEXT_HOOKS
+                .iter()
+                .map(|(_, hook_name, _)| *hook_name),
+        ) {
+            stripped = strip_owned_codex_handlers(&stripped, managed_binary, windows, hook_name);
+        }
         if stripped == groups {
             continue;
         }
@@ -944,6 +1056,106 @@ pub fn validate_codex_notice_hooks_for_platform(
     }
 
     Ok(1)
+}
+
+/// Validate the two context hooks ([`CODEX_CONTEXT_HOOKS`]): each written
+/// once under its event, for every start and every prompt, as setup writes
+/// it now. Returns how many there are.
+pub fn validate_codex_context_hooks_for_platform(
+    value: &Value,
+    managed_binary: &Path,
+    windows: bool,
+) -> std::result::Result<usize, String> {
+    for (event, hook_name, _) in CODEX_CONTEXT_HOOKS {
+        let spec = CodexHandlerSpec::context(event).expect("a context hook event");
+        let groups = value
+            .get("hooks")
+            .and_then(|hooks| hooks.get(event))
+            .and_then(Value::as_array);
+        let mut found = Vec::new();
+        for group in groups.into_iter().flatten() {
+            let handlers = group.get("hooks").and_then(Value::as_array);
+            for handler in handlers.into_iter().flatten() {
+                if is_owned_codex_handler_named(handler, managed_binary, windows, hook_name) {
+                    found.push((group, handler));
+                }
+            }
+        }
+        let (group, handler) = match found.as_slice() {
+            [] => {
+                return Err(format!(
+                    "the {hook_name} hook is not installed under {event}"
+                ))
+            }
+            [single] => *single,
+            _ => {
+                return Err(format!(
+                    "found {} ContextStream {hook_name} hooks in {event}; expected 1",
+                    found.len()
+                ))
+            }
+        };
+        if group
+            .get("matcher")
+            .is_some_and(|matcher| !matcher.is_null())
+        {
+            return Err(format!(
+                "the {hook_name} {event} group must not restrict matcher"
+            ));
+        }
+        let Some(obj) = handler.as_object() else {
+            return Err(format!("the {hook_name} hook entry is not a JSON object"));
+        };
+        if obj.get("type").and_then(Value::as_str) != Some("command") {
+            return Err(format!(
+                "the {hook_name} hook entry must have type \"command\""
+            ));
+        }
+        if obj.get("timeout").and_then(Value::as_u64) != Some(spec.timeout_secs) {
+            return Err(format!(
+                "the {hook_name} hook entry must have timeout {}",
+                spec.timeout_secs
+            ));
+        }
+        if obj.get("additionalContextLimit").and_then(Value::as_u64) != spec.context_limit_tokens {
+            return Err(format!(
+                "the {hook_name} hook entry must have additionalContextLimit {CODEX_CONTEXT_LIMIT_TOKENS}"
+            ));
+        }
+        if obj.get("async").and_then(Value::as_bool) == Some(true) {
+            return Err(format!("the {hook_name} hook entry must run synchronously"));
+        }
+        let command = obj.get("command").and_then(Value::as_str).unwrap_or("");
+        if current_managed_hook_name(command) != Some(hook_name) {
+            return Err(format!(
+                "the {hook_name} \"command\" is outdated or missing the managed marker"
+            ));
+        }
+        match obj.get("commandWindows") {
+            Some(Value::String(cmd_win)) => {
+                match parse_canonical_codex_windows_hook_command(cmd_win) {
+                    Some((_, ref name)) if name == hook_name => {}
+                    _ => {
+                        return Err(format!(
+                            "the {hook_name} \"commandWindows\" is outdated or not properly escaped for Windows shells"
+                        ));
+                    }
+                }
+            }
+            Some(_) => {
+                return Err(format!(
+                    "the {hook_name} \"commandWindows\" must be a string"
+                ));
+            }
+            None if windows => {
+                return Err(format!(
+                    "the {hook_name} hook is missing \"commandWindows\" (bare quoted paths fail in Windows PowerShell)"
+                ));
+            }
+            None => {}
+        }
+    }
+    Ok(CODEX_CONTEXT_HOOKS.len())
 }
 
 /// Return the command string Codex will actually execute on `windows`.
@@ -1104,8 +1316,51 @@ pub fn codex_live_progress_hooks_awaiting_approval(
     managed_binary: &Path,
     windows: bool,
 ) -> Vec<&'static str> {
+    codex_hooks_awaiting_approval(
+        hooks_path,
+        hooks_doc,
+        config_toml_path,
+        managed_binary,
+        windows,
+        CODEX_LIVE_PROGRESS_EVENTS
+            .iter()
+            .map(|event| (*event, CODEX_LIVE_PROGRESS_HOOK)),
+    )
+}
+
+/// The same for the two context hooks ([`CODEX_CONTEXT_HOOKS`]): the events
+/// whose hook is written and Codex does not run yet.
+pub fn codex_context_hooks_awaiting_approval(
+    hooks_path: &Path,
+    hooks_doc: &Value,
+    config_toml_path: Option<&Path>,
+    managed_binary: &Path,
+    windows: bool,
+) -> Vec<&'static str> {
+    codex_hooks_awaiting_approval(
+        hooks_path,
+        hooks_doc,
+        config_toml_path,
+        managed_binary,
+        windows,
+        CODEX_CONTEXT_HOOKS
+            .iter()
+            .map(|(event, hook_name, _)| (*event, *hook_name)),
+    )
+}
+
+/// Of `wanted` (`(event, hook)`), the events whose ContextStream handler is
+/// written and has no approval in Codex's config.
+fn codex_hooks_awaiting_approval(
+    hooks_path: &Path,
+    hooks_doc: &Value,
+    config_toml_path: Option<&Path>,
+    managed_binary: &Path,
+    windows: bool,
+    wanted: impl Iterator<Item = (&'static str, &'static str)>,
+) -> Vec<&'static str> {
     let mut waiting = Vec::new();
-    for event in CODEX_LIVE_PROGRESS_EVENTS {
+    for (event, hook_name) in wanted {
         let groups = hooks_doc
             .get("hooks")
             .and_then(|hooks| hooks.get(event))
@@ -1113,12 +1368,7 @@ pub fn codex_live_progress_hooks_awaiting_approval(
         for (group_idx, group) in groups.into_iter().flatten().enumerate() {
             let handlers = group.get("hooks").and_then(Value::as_array);
             for (handler_idx, handler) in handlers.into_iter().flatten().enumerate() {
-                if !is_owned_codex_handler_named(
-                    handler,
-                    managed_binary,
-                    windows,
-                    CODEX_LIVE_PROGRESS_HOOK,
-                ) {
+                if !is_owned_codex_handler_named(handler, managed_binary, windows, hook_name) {
                     continue;
                 }
                 let trusted = codex_hook_identity_hash_for_event(group, handler, windows, event)
@@ -1610,11 +1860,21 @@ pub fn codex_post_update_guidance(
         dry_run,
     );
     // Said on every update while they wait: Codex skips an unapproved hook
-    // without a word, so live progress would stay off and nobody would know.
+    // without a word, so its sessions would go without and nobody would know.
+    let config_toml = codex_config_toml_path();
+    let waiting = codex_context_hooks_awaiting_approval(
+        hooks_path,
+        updated_doc,
+        config_toml.as_deref(),
+        managed_binary,
+        cfg!(windows),
+    );
+    let context =
+        (!waiting.is_empty()).then(|| codex_context_hooks_waiting_note(hooks_path, &waiting));
     let waiting = codex_live_progress_hooks_awaiting_approval(
         hooks_path,
         updated_doc,
-        codex_config_toml_path().as_deref(),
+        config_toml.as_deref(),
         managed_binary,
         cfg!(windows),
     );
@@ -1626,10 +1886,24 @@ pub fn codex_post_update_guidance(
             if waiting.len() == 1 { "it" } else { "them" },
         )
     });
-    match (notice, live_progress) {
-        (Some(notice), Some(live_progress)) => Some(format!("{notice} {live_progress}")),
-        (notice, live_progress) => notice.or(live_progress),
-    }
+    let said: Vec<String> = [notice, context, live_progress]
+        .into_iter()
+        .flatten()
+        .collect();
+    (!said.is_empty()).then(|| said.join(" "))
+}
+
+/// What a person is told while the context hooks under `waiting` have no
+/// approval in Codex. Codex 0.173.0 asks about new or changed hooks when it
+/// next starts ("Hooks need review"), and `/hooks` shows them at any time.
+pub fn codex_context_hooks_waiting_note(hooks_path: &Path, waiting: &[&str]) -> String {
+    format!(
+        "Codex gets its ContextStream context (your lessons, preferences and decisions at the start of a session and with each message) from ContextStream's {} under {} in {}, and Codex runs a hook only after you approve it: approve {} when Codex asks at its next start, or run /hooks in Codex CLI. Until then a Codex session has only its rules file to go by.",
+        if waiting.len() == 1 { "hook" } else { "hooks" },
+        waiting.join(" and "),
+        hooks_path.display(),
+        if waiting.len() == 1 { "it" } else { "them" },
+    )
 }
 
 /// The note about the mid-run notices hook after an update.
@@ -1743,6 +2017,82 @@ mod tests {
         }
     }
 
+    /// The fingerprints Codex 0.173.0 itself wrote to `[hooks.state]` when
+    /// these three handlers were approved in its interface (2026-12-03,
+    /// "Hooks need review" > "Trust all and continue"), with the keys it
+    /// wrote them under. A fingerprint that differs from Codex's reads as a
+    /// hook that still waits for approval, for ever.
+    #[test]
+    fn fingerprints_and_state_keys_match_what_codex_0_173_recorded() {
+        let hooks_path = Path::new("/dev/shm/codex-lab/home/hooks.json");
+        let recorded = [
+            (
+                "PreToolUse",
+                json!({"type": "command", "command": "\"/dev/shm/codex-lab/dump-hook.sh\" hook mid-run-notices --contextstream-managed-hook=v1", "timeout": 5}),
+                "/dev/shm/codex-lab/home/hooks.json:pre_tool_use:0:0",
+                "sha256:f2f1ca967cacd83b88eb0c8f5479bc0fd9c5f5be66e333a4740ae89c84f3d688",
+            ),
+            (
+                "SessionStart",
+                json!({"type": "command", "command": "\"/dev/shm/codex-lab/dump-hook.sh\" hook session-start --contextstream-managed-hook=v1", "timeout": 15, "additionalContextLimit": 6000}),
+                "/dev/shm/codex-lab/home/hooks.json:session_start:0:0",
+                "sha256:214c512c2a29f44325fafde10bc4a9cfad7e8c6e817c7298b259d2f3659cb69b",
+            ),
+            (
+                "UserPromptSubmit",
+                json!({"type": "command", "command": "\"/dev/shm/codex-lab/dump-hook.sh\" hook user-prompt-submit --contextstream-managed-hook=v1", "timeout": 10, "additionalContextLimit": 6000}),
+                "/dev/shm/codex-lab/home/hooks.json:user_prompt_submit:0:0",
+                "sha256:5fdea3ac4a27a9fb1a04f229d873e13d7c3af0d7afaa1f37d2ae5ca43967324e",
+            ),
+        ];
+        for (event, handler, key, hash) in recorded {
+            let group = json!({"hooks": [handler.clone()]});
+            assert_eq!(
+                codex_hook_identity_hash_for_event(&group, &handler, false, event).as_deref(),
+                Some(hash),
+                "{event}"
+            );
+            assert_eq!(
+                candidate_state_keys_for_event(hooks_path, event, 0, 0)[0],
+                key,
+                "{event}"
+            );
+        }
+
+        // The handlers setup writes have the shape the recorded ones had.
+        let binary = "/home/dev/.contextstream/bin/contextstream-mcp";
+        let (doc, _) = update_codex_hooks_document_for_platform(
+            &Value::Null,
+            hooks_path,
+            binary,
+            Path::new(binary),
+            false,
+        )
+        .unwrap();
+        for (event, hook_name, timeout) in CODEX_CONTEXT_HOOKS {
+            assert_eq!(
+                doc["hooks"][event],
+                json!([{"hooks": [{
+                    "type": "command",
+                    "command": format!("\"{binary}\" hook {hook_name} --contextstream-managed-hook=v1"),
+                    "timeout": timeout,
+                    "additionalContextLimit": CODEX_CONTEXT_LIMIT_TOKENS,
+                }]}]),
+                "{event}"
+            );
+        }
+        assert_eq!(
+            validate_codex_context_hooks_for_platform(&doc, Path::new(binary), false),
+            Ok(2)
+        );
+        // The limit Codex is given is the one the handlers keep their text
+        // under: 6,000 tokens of four bytes.
+        assert_eq!(
+            codex_context_limit_bytes(CODEX_CONTEXT_LIMIT_TOKENS),
+            24_000
+        );
+    }
+
     #[test]
     fn migration_replaces_broken_1_0_71_and_local_workarounds_while_keeping_user_hooks() {
         let managed = Path::new(r"C:\Users\O'Brien\.contextstream\bin\contextstream-mcp.exe");
@@ -1791,10 +2141,15 @@ mod tests {
         let groups = migrated["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0]["matcher"], "Bash");
-        assert_eq!(
-            migrated["hooks"]["SessionStart"],
-            legacy_1_0_71["hooks"]["SessionStart"]
-        );
+        // The person's own SessionStart hook stays first and as written;
+        // ContextStream's follows it.
+        let session_start = migrated["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(session_start.len(), 2);
+        assert_eq!(session_start[0], legacy_1_0_71["hooks"]["SessionStart"][0]);
+        assert!(session_start[1]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains(" hook session-start "));
 
         // Re-running update is a strict no-op and preserves commandWindows.
         let (rerun, rerun_kind) = update_codex_hooks_document_for_platform(

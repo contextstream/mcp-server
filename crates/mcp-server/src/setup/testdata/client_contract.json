@@ -1196,8 +1196,8 @@
       "flags": {
         "deprecation_successor": null,
         "display_name": "OpenAI Codex CLI",
-        "enforcement_tier": "TierC",
-        "has_hooks": false,
+        "enforcement_tier": "TierB",
+        "has_hooks": true,
         "has_mcp_transport": true,
         "id": "codex",
         "installs_hooks": true,

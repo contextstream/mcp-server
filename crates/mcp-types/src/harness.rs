@@ -355,11 +355,14 @@ impl HarnessId {
                 true,
                 TeachingLoadEvidence::BehavioralInference,
             ),
+            // Codex runs ContextStream's session-start and prompt hooks once
+            // a person approved them (it asks at its next start). Nothing of
+            // ours refuses one of its tool calls.
             Self::Codex => HarnessProfile::installable(
                 self,
                 McpConfigFormat::Toml,
                 RulesFormat::Markdown,
-                HookCapabilities::none(),
+                HookCapabilities::new(true, true, false, false, false),
                 false,
                 false,
                 TeachingLoadEvidence::BehavioralInference,

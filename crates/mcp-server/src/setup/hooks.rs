@@ -1209,8 +1209,10 @@ fn install_vscode_extension_hooks(editor: &Editor, _api_key: Option<&str>) -> Re
 // Codex and Antigravity hooks
 // ============================================================================
 //
-// Codex keeps no ContextStream enforcement hooks; its hook only shows
-// coordination notices to a long-running session between prompts.
+// Codex keeps no ContextStream enforcement hooks: nothing of ours refuses
+// one of its tool calls. Its hooks give a session its ContextStream context
+// at its start and with each message (`codex_hooks::CODEX_CONTEXT_HOOKS`) and
+// show coordination notices to a long-running session between prompts.
 // Antigravity's hooks, in the ContextStream plugin, show those notices too and
 // remind the agent to ground each request and to search ContextStream before
 // its own grep and find (see `hook_handlers::antigravity`).
@@ -1491,11 +1493,20 @@ fn remove_antigravity_hooks(loaded: &safe_edit::LoadedConfig, path: &Path) -> Re
 }
 
 fn validate_codex_notice_hooks(value: &Value) -> std::result::Result<usize, String> {
-    super::codex_hooks::validate_codex_notice_hooks_for_platform(
+    let managed = managed_binary_path();
+    let notices = super::codex_hooks::validate_codex_notice_hooks_for_platform(
         value,
-        &managed_binary_path(),
+        &managed,
         cfg!(windows),
-    )
+    )?;
+    // A hooks file from before the session-start and prompt hooks lacks
+    // them: that reads as outdated, so the next refresh writes them.
+    let context = super::codex_hooks::validate_codex_context_hooks_for_platform(
+        value,
+        &managed,
+        cfg!(windows),
+    )?;
+    Ok(notices + context)
 }
 
 /// Whether setup and doctor see the published plugin's `hooks.json` as
@@ -5063,7 +5074,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_and_antigravity_get_only_notice_hooks_and_keep_other_entries() {
+    fn codex_and_antigravity_get_their_own_hooks_and_keep_other_entries() {
         let _env_guard = crate::env_test_mutex()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -5101,17 +5112,37 @@ mod tests {
                 .count(),
             1
         );
+        // The notice hook, and the two that give a session its context.
+        for (event, hook_name) in [
+            ("SessionStart", "session-start"),
+            ("UserPromptSubmit", "user-prompt-submit"),
+        ] {
+            let groups = written["hooks"][event].as_array().unwrap();
+            assert_eq!(groups.len(), 1, "{written}");
+            assert!(
+                groups[0]["hooks"][0]["command"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("hook {hook_name} --contextstream-managed-hook=v1")),
+                "{written}"
+            );
+        }
         assert_eq!(
             validate_managed_hook_config(&Editor::Codex, &written),
-            Ok(1)
+            Ok(3)
         );
 
-        uninstall_hooks(&Editor::Codex).expect("uninstall Codex notice hooks");
+        uninstall_hooks(&Editor::Codex).expect("uninstall Codex hooks");
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&codex).unwrap()).unwrap();
         assert_eq!(
             written["hooks"]["PreToolUse"],
             json!([user_hook, other_managed])
+        );
+        assert!(written["hooks"].get("SessionStart").is_none(), "{written}");
+        assert!(
+            written["hooks"].get("UserPromptSubmit").is_none(),
+            "{written}"
         );
         assert!(validate_managed_hook_config(&Editor::Codex, &written).is_err());
 

@@ -431,12 +431,17 @@ fn global_rules_content(editor: &Editor) -> String {
     if *editor == Editor::Antigravity {
         return antigravity_plugin_rules();
     }
-    without_workspace_identity_header(&generate_rule_content(
+    let rules = without_workspace_identity_header(&generate_rule_content(
         editor,
         None,
         None,
         mode_for_editor(editor),
-    ))
+    ));
+    if editor.hooks_wait_for_approval() {
+        // This file is the editor's alone, so it can say what holds there.
+        return rules.replacen(WITHOUT_HOOKS_OPENING, HOOKS_AFTER_APPROVAL_OPENING, 1);
+    }
+    rules
 }
 
 fn project_rules_content(
@@ -1966,8 +1971,13 @@ pub fn generate_rule_content(
     let lean = mode == RulesMode::Bootstrap;
     let pick = |short: &'static str, long: &'static str| if lean { short } else { long };
 
-    // What hooks would otherwise do, for editors without them.
-    let no_hooks = !editor.has_hooks();
+    // What hooks would otherwise do, for editors without them, and for an
+    // editor that runs them only after a person approved them (Codex): a
+    // session there may have none. The text is one for all of them, because
+    // Codex's project file is the `AGENTS.md` eight other clients read, and
+    // this text is the shared rules file's too; Codex's own global file says
+    // it for Codex (see `global_rules_content`).
+    let no_hooks = !editor.has_hooks() || editor.hooks_wait_for_approval();
     if no_hooks {
         append_section(
             &mut content,
@@ -2508,6 +2518,17 @@ This client runs no ContextStream hooks, so nothing calls ContextStream for you 
 - **Finding code:** ContextStream search is the first lookup, also while the index is still building. Use grep, find or a directory listing only after it returns nothing on a retry, or for files you just changed.
 - **After creating or editing many files:** `project(action="index")`, so search sees them; `project(action="index_status")` shows how fresh the index is.
 - **Long conversations:** before the conversation is compacted, or when `context` reports high context pressure, save `session(action="capture", event_type="session_snapshot", title="...", content="<what was done, files in play, next steps>")`. After a compaction, `init(folder_path="<project path>", is_post_compact=true)` brings that state back."#;
+
+/// How [`WITHOUT_HOOKS_SECTION`] opens.
+const WITHOUT_HOOKS_OPENING: &str = "## Without Hooks\nThis client runs no ContextStream hooks, so nothing calls ContextStream for you and nothing reminds you. Two calls are yours to make every time, also for a one-line or read-only question: they are the only way you learn here what the user already decided, prefers and did before.";
+
+/// How the same section opens in the global rules file of a client that runs
+/// ContextStream's hooks only after a person approved them, and skips an
+/// unapproved hook without a word (Codex 0.173.0). The rules file cannot know
+/// which session it is read in, so it says how to tell, and asks for the two
+/// calls in both: with the hooks a session is handed what holds for all of
+/// it, and what matches one message still comes from the call.
+const HOOKS_AFTER_APPROVAL_OPENING: &str = "## Hooks\nContextStream's hooks run here only once the user has approved them (`/hooks`). When they run, a ContextStream note opens the conversation and another comes with each message: follow them. When no such note is in the conversation, nothing calls ContextStream for you and nothing reminds you. Either way two calls are yours to make every time, also for a one-line or read-only question: they are how you learn what the user already decided, prefers and did before that bears on this message.";
 
 /// The short form of [`WINDSURF_SUPPLEMENT`]: Windsurf's own tool names, once.
 const WINDSURF_SECTION: &str = r#"
@@ -3450,8 +3471,9 @@ mod tests {
         assert!(rules.contains("if `context` is unavailable"));
         assert!(rules.contains("`capsule(action=\"create\""));
         assert!(rules.contains("NEVER substitute a handoff entity"));
-        // Codex has no hooks, so even bootstrap should get NO_HOOKS_SUPPLEMENT
-        // (but only through write_project_rules which uses Full mode)
+        // Codex's hooks may not run (they wait for a person's approval), so
+        // even bootstrap should get NO_HOOKS_SUPPLEMENT (but only through
+        // write_project_rules which uses Full mode)
     }
 
     #[test]
@@ -6933,12 +6955,31 @@ mod per_client_rules_tests {
                 ] {
                     assert!(!block.contains(gone), "{name} still carries {gone}");
                 }
-                if editor.has_hooks() {
+                if editor.has_hooks() && !editor.hooks_wait_for_approval() {
                     assert!(!block.contains("## Without Hooks"), "{name}");
+                    assert!(!block.contains("\n## Hooks\n"), "{name}");
                     continue;
                 }
                 without_hooks += 1;
-                assert_eq!(block.matches("## Without Hooks").count(), 1, "{name}");
+                // Codex's project file is the `AGENTS.md` other clients read
+                // too, so only its own global file speaks for Codex.
+                if editor.hooks_wait_for_approval() && place == "global" {
+                    // Codex skips a hook nobody approved without a word, so
+                    // its rules cannot say that hooks run, or that none do.
+                    assert_eq!(block.matches("\n## Hooks\n").count(), 1, "{name}");
+                    assert!(!block.contains("## Without Hooks"), "{name}");
+                    assert!(!block.contains("runs no ContextStream hooks"), "{name}");
+                    for needle in [
+                        "only once the user has approved them (`/hooks`)",
+                        "When no such note is in the conversation, nothing calls ContextStream for you",
+                        "Either way two calls are yours to make every time",
+                    ] {
+                        assert!(block.contains(needle), "{name} lost {needle}");
+                    }
+                } else {
+                    assert_eq!(block.matches("## Without Hooks").count(), 1, "{name}");
+                    assert!(block.contains(WITHOUT_HOOKS_OPENING), "{name}");
+                }
                 // Explain why callers must initialize before search and save decisions for later turns.
                 for needle in [
                     "context_hint=",

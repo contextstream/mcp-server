@@ -2287,6 +2287,13 @@ pub(crate) fn claude_code_rules_are_loaded() -> bool {
     !rules::project_header_lacks_global_rules(&editors::Editor::ClaudeCode)
 }
 
+/// The same for Codex: whether the global rules file Codex reads in every
+/// session (`AGENTS.md`, or a non-empty `AGENTS.override.md`, in
+/// `$CODEX_HOME` or `~/.codex`) holds the block.
+pub(crate) fn codex_rules_are_loaded() -> bool {
+    !rules::project_header_lacks_global_rules(&editors::Editor::Codex)
+}
+
 /// Non-interactive rules update, scoped to the editors the user chose.
 ///
 /// Rules files (`CLAUDE.md`, `.cursorrules`, ...) are injected into every

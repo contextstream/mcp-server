@@ -95,12 +95,15 @@ impl Sandbox {
             .unwrap_or(Value::Null)
     }
 
-    /// The workspace and project the hook recorded for the session.
+    /// The workspace and project the hook recorded for the session; empty
+    /// strings when it records none.
     fn scope(&self) -> (String, String) {
         let state = self.state("session-scopes.json");
         let sessions = state["sessions"].as_object().cloned().unwrap_or_default();
-        assert_eq!(sessions.len(), 1, "one host session: {state}");
-        let scope = sessions.values().next().unwrap();
+        assert!(sessions.len() <= 1, "one host session: {state}");
+        let Some(scope) = sessions.values().next() else {
+            return (String::new(), String::new());
+        };
         (
             scope["workspace_id"]
                 .as_str()
@@ -110,14 +113,16 @@ impl Sandbox {
         )
     }
 
-    /// The ContextStream session id the hook recorded for the session.
+    /// The ContextStream session id the hook recorded for the session, with
+    /// its scope or, once the scope was cleared, without.
     fn api_session_id(&self) -> Option<String> {
         let state = self.state("session-scopes.json");
-        let sessions = state["sessions"].as_object().cloned().unwrap_or_default();
-        sessions
-            .values()
-            .next()
-            .and_then(|scope| scope["api_session_id"].as_str().map(str::to_string))
+        ["sessions", "cleared_sessions"].iter().find_map(|key| {
+            state[*key]
+                .as_object()
+                .and_then(|entries| entries.values().next())
+                .and_then(|entry| entry["api_session_id"].as_str().map(str::to_string))
+        })
     }
 
     /// The related projects the hook keeps for the session.

@@ -268,14 +268,12 @@ fn response_scope_json(normalized_tool_name: &str, tool_response: &Value) -> Opt
     })
 }
 
-/// Whether a text-only `init` result says, by the line its own text ends
-/// with, that the server's session has no scope now:
-/// `contextstream-scope: none`, or a scope line that names neither a
-/// workspace nor a project. A result with JSON is read as before.
+/// Whether an `init` result says, by the line its own text ends with, that
+/// the server's session has no scope now: `contextstream-scope: none`, or a
+/// scope line that names neither a workspace nor a project. `init` writes
+/// that line itself, last, on every transport, so it is read whether or not
+/// the result also carries structured content.
 fn init_names_no_scope(tool_response: &Value) -> bool {
-    if response_json(tool_response).is_some() {
-        return false;
-    }
     let Some(text) = response_text(tool_response_payload(tool_response))
         .or_else(|| response_text(tool_response))
     else {

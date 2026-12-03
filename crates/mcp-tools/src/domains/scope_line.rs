@@ -178,6 +178,10 @@ impl ScopeLine {
                     scope.session_id = Some(value.to_string());
                 }
                 "progress" => {
+                    // Refused by its length as written, before it is read.
+                    if value.len() > MAX_PROGRESS_BYTES {
+                        return None;
+                    }
                     let progress: Value = serde_json::from_str(value).ok()?;
                     if !well_formed_progress(&progress) {
                         return None;

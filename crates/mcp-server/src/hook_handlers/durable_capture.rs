@@ -402,10 +402,9 @@ impl CaptureScope {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SessionScope {
     cwd: String,
-    /// `None` once an `init` said the session has no scope now (its scope
-    /// line was `contextstream-scope: none`); the session id stays.
-    #[serde(default)]
-    workspace_id: Option<Uuid>,
+    /// Required, as every released version reads it: a session without a
+    /// scope has no entry here (see [`ClearedSession`]).
+    workspace_id: Uuid,
     project_id: Option<Uuid>,
     /// The ContextStream session id `init` returned for this host session
     /// (not the host's own id). The hosted server keeps no state between
@@ -415,10 +414,60 @@ struct SessionScope {
     updated_at: String,
 }
 
+/// A host session whose scope an `init` cleared (its scope line said the
+/// server's session has no scope now): only its ContextStream session id.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ClearedSession {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    api_session_id: Option<String>,
+    updated_at: String,
+}
+
+/// The scope file. Every released version reads `sessions` and requires a
+/// whole [`SessionScope`] in each entry, refusing the whole file otherwise,
+/// so this version never writes another shape there. A cleared session goes
+/// under `cleared_sessions`, a key released versions ignore. This version
+/// reads each entry on its own and skips one it cannot read.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SessionScopes {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "readable_entries")]
     sessions: BTreeMap<String, SessionScope>,
+    #[serde(
+        default,
+        deserialize_with = "readable_entries",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    cleared_sessions: BTreeMap<String, ClearedSession>,
+}
+
+/// The entries of a map that read as `T`; the others are left out.
+fn readable_entries<'de, D, T>(deserializer: D) -> Result<BTreeMap<String, T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let raw = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(raw
+        .as_object()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|(key, value)| {
+                    serde_json::from_value(value.clone())
+                        .ok()
+                        .map(|entry| (key.clone(), entry))
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Whether a record stamped `updated_at` is within the last day.
+fn scope_record_is_fresh(updated_at: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(updated_at).is_ok_and(|updated| {
+        chrono::Utc::now().signed_duration_since(updated)
+            <= chrono::Duration::hours(SESSION_SCOPE_MAX_AGE_HOURS)
+    })
 }
 
 const SESSION_SCOPE_MAX_AGE_HOURS: i64 = 24;
@@ -485,15 +534,19 @@ pub(crate) fn session_api_session_id(host_session_id: &str) -> Option<String> {
 fn session_api_session_id_at(path: &Path, host_session_id: &str) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     let state: SessionScopes = serde_json::from_slice(&bytes).ok()?;
-    let entry = state
-        .sessions
-        .get(&sha256_hex(host_session_id.as_bytes()))?;
-    let fresh = chrono::DateTime::parse_from_rfc3339(&entry.updated_at).is_ok_and(|updated| {
-        chrono::Utc::now().signed_duration_since(updated)
-            <= chrono::Duration::hours(SESSION_SCOPE_MAX_AGE_HOURS)
-    });
-    fresh
-        .then(|| entry.api_session_id.as_deref().and_then(plain_session_id))
+    let key = sha256_hex(host_session_id.as_bytes());
+    let (id, updated_at) = match state.sessions.get(&key) {
+        Some(entry) => (entry.api_session_id.as_deref(), entry.updated_at.as_str()),
+        None => {
+            let cleared = state.cleared_sessions.get(&key)?;
+            (
+                cleared.api_session_id.as_deref(),
+                cleared.updated_at.as_str(),
+            )
+        }
+    };
+    scope_record_is_fresh(updated_at)
+        .then(|| id.and_then(plain_session_id))
         .flatten()
 }
 
@@ -526,26 +579,57 @@ fn write_session_scope_at(
     api_session_id: Option<&str>,
 ) {
     let key = sha256_hex(host_session_id.as_bytes());
-    let mut scope = SessionScope {
-        cwd: cwd.trim_end_matches('/').to_string(),
-        workspace_id,
-        project_id,
-        api_session_id: api_session_id.and_then(plain_session_id),
-        updated_at: chrono::Utc::now().to_rfc3339(),
-    };
+    let now = chrono::Utc::now().to_rfc3339();
+    let given = api_session_id.and_then(plain_session_id);
     let _ = with_locked_json(path, |state: &mut SessionScopes| {
-        if scope.api_session_id.is_none() {
-            scope.api_session_id = state
+        // The id `init` named, else the one already recorded, wherever.
+        let api_session_id = given.or_else(|| {
+            state
                 .sessions
                 .get(&key)
-                .and_then(|previous| previous.api_session_id.clone());
-        }
-        state.sessions.insert(key, scope);
-        let cutoff = chrono::Utc::now() - chrono::Duration::hours(SESSION_SCOPE_MAX_AGE_HOURS);
-        state.sessions.retain(|_, entry| {
-            chrono::DateTime::parse_from_rfc3339(&entry.updated_at)
-                .is_ok_and(|updated| updated >= cutoff)
+                .and_then(|previous| previous.api_session_id.clone())
+                .or_else(|| {
+                    state
+                        .cleared_sessions
+                        .get(&key)
+                        .and_then(|cleared| cleared.api_session_id.clone())
+                })
         });
+        match workspace_id {
+            Some(workspace_id) => {
+                state.cleared_sessions.remove(&key);
+                state.sessions.insert(
+                    key,
+                    SessionScope {
+                        cwd: cwd.trim_end_matches('/').to_string(),
+                        workspace_id,
+                        project_id,
+                        api_session_id,
+                        updated_at: now,
+                    },
+                );
+            }
+            // No scope: no entry a released version would have to read,
+            // and the session id kept where it ignores it.
+            None => {
+                state.sessions.remove(&key);
+                state.cleared_sessions.insert(
+                    key,
+                    ClearedSession {
+                        api_session_id,
+                        updated_at: now,
+                    },
+                );
+            }
+        }
+        let cutoff = chrono::Utc::now() - chrono::Duration::hours(SESSION_SCOPE_MAX_AGE_HOURS);
+        let recent = |updated_at: &str| {
+            chrono::DateTime::parse_from_rfc3339(updated_at).is_ok_and(|updated| updated >= cutoff)
+        };
+        state.sessions.retain(|_, entry| recent(&entry.updated_at));
+        state
+            .cleared_sessions
+            .retain(|_, entry| recent(&entry.updated_at));
         while state.sessions.len() > MAX_SESSION_SCOPES {
             let Some(oldest) = state
                 .sessions
@@ -556,6 +640,17 @@ fn write_session_scope_at(
                 break;
             };
             state.sessions.remove(&oldest);
+        }
+        while state.cleared_sessions.len() > MAX_SESSION_SCOPES {
+            let Some(oldest) = state
+                .cleared_sessions
+                .iter()
+                .min_by(|a, b| a.1.updated_at.cmp(&b.1.updated_at))
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            state.cleared_sessions.remove(&oldest);
         }
     });
 }
@@ -589,8 +684,7 @@ fn session_primary_scope_at(path: &Path, host_session_id: &str) -> Option<(Uuid,
     fresh
         .then_some(entry.project_id)
         .flatten()
-        .zip(entry.workspace_id)
-        .map(|(project_id, workspace_id)| (workspace_id, project_id))
+        .map(|project_id| (entry.workspace_id, project_id))
 }
 
 fn session_scope_at(
@@ -607,10 +701,7 @@ fn session_scope_at(
         chrono::Utc::now().signed_duration_since(updated)
             <= chrono::Duration::hours(SESSION_SCOPE_MAX_AGE_HOURS)
     });
-    (fresh && folders_related(&entry.cwd, folder))
-        .then_some(entry.workspace_id)
-        .flatten()
-        .map(|workspace_id| (workspace_id, entry.project_id))
+    (fresh && folders_related(&entry.cwd, folder)).then_some((entry.workspace_id, entry.project_id))
 }
 
 /// Repository docs written before the session had a resolved scope (the

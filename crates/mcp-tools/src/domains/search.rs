@@ -14725,7 +14725,11 @@ impl SearchTool {
             .output_format
             .as_deref()
             .is_none_or(|format| matches!(format, "minimal" | "full"));
-        let structure_question = mode_auto_selected
+        let asks_the_graph = matches!(
+            crate::domains::search_query_kind::query_kind(&input.query),
+            QueryKind::Callers | QueryKind::Impact
+        );
+        let structure_question = (mode_auto_selected && asks_the_graph)
             .then(|| crate::domains::search_structure::structure_question(&input.query))
             .flatten()
             .filter(|_| graph_format && input.cursor.is_none() && input.offset.unwrap_or(0) == 0);

@@ -285,6 +285,134 @@ async fn legacy_hosted_api_falls_back_without_recommending_local_mcp() {
     assert_eq!(server.await.expect("legacy request server").len(), 2);
 }
 
+/// A Codex session on hosted MCP called
+/// `project(action="ingest_local", path="/home/ubuntu/dev/maker/cs-wt-...")`
+/// and was refused: "is disabled on the hosted MCP gateway because it would
+/// read the gateway host's own disk". The agent wants the folder indexed, and
+/// on hosted MCP the sync bridge does that.
+#[tokio::test]
+async fn ingest_local_on_a_hosted_gateway_asks_the_sync_bridge_instead_of_refusing() {
+    let project_id = uuid::Uuid::new_v4();
+    let workspace_id = uuid::Uuid::new_v4();
+    let installation_id = uuid::Uuid::new_v4();
+    // One folder that exists on this host and one that does not: neither is
+    // read, and both are the sync bridge's.
+    let here = tempfile::tempdir().expect("tempdir");
+    let here_path = here.path().join("checkout");
+    std::fs::create_dir_all(&here_path).expect("mkdir");
+    std::fs::write(here_path.join("main.rs"), "fn main() {}").expect("write");
+    for path in [
+        "/home/alice/dev/maker/example-worktree".to_string(),
+        here_path.to_string_lossy().to_string(),
+    ] {
+        for action in ["ingest_local", "index"] {
+            let (tool, server) = project_tool_with_http_sequence(vec![
+                (
+                    "202 Accepted",
+                    json!({"status": "requested", "request_id": uuid::Uuid::new_v4()}).to_string(),
+                ),
+                (
+                    "200 OK",
+                    json!({"indexed": true, "indexed_files": 3688}).to_string(),
+                ),
+            ])
+            .await;
+
+            let result = mcp_client::run_with_installation_id(installation_id, || async {
+                tool.execute(json!({
+                    "action": action,
+                    "path": path,
+                    "workspace_id": workspace_id.to_string(),
+                    "project_id": project_id.to_string(),
+                }))
+                .await
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{action} {path}: {error}"));
+            let text = tool_result_text(&result);
+            assert!(!result.is_error, "{action} {path}: {text}");
+            assert!(!text.contains("is disabled"), "{action} {path}: {text}");
+            assert!(
+                text.contains("Hosted refresh requested"),
+                "{action}: {text}"
+            );
+            let structured = result.structured_content.as_ref().expect("structured");
+            assert_eq!(structured["invoked_action"], action, "{structured}");
+            assert_eq!(structured["ingest_performed"], false, "{structured}");
+            assert_eq!(structured["refresh_requested"], true, "{structured}");
+            // ingest_local says what was done in its place, in both bodies.
+            let handled = "Handled as project(action=\"index\"): hosted MCP does not read folders";
+            assert_eq!(
+                text.starts_with(handled),
+                action == "ingest_local",
+                "{text}"
+            );
+            assert_eq!(
+                structured["message"]
+                    .as_str()
+                    .is_some_and(|message| message.starts_with(handled)),
+                action == "ingest_local",
+                "{structured}"
+            );
+            assert_eq!(
+                structured.get("handled_as").and_then(|v| v.as_str()),
+                (action == "ingest_local").then_some("index"),
+                "{structured}"
+            );
+
+            let requests = server.await.expect("project request server");
+            assert_eq!(requests.len(), 2, "{action} {path}: {requests:?}");
+            assert!(
+                requests[0].contains(&format!(
+                    "POST /api/v1/projects/{project_id}/refresh-requests "
+                )),
+                "{}",
+                requests[0]
+            );
+            let body: serde_json::Value = serde_json::from_str(
+                requests[0]
+                    .split_once("\r\n\r\n")
+                    .map(|(_, body)| body)
+                    .expect("refresh body"),
+            )
+            .expect("refresh JSON");
+            assert_eq!(body["reason"], format!("project.{action}"));
+            assert_eq!(
+                body["expected_scope"]["workspace_id"],
+                workspace_id.to_string()
+            );
+            // The path never leaves as a path.
+            assert!(!requests[0].contains(&path), "{}", requests[0]);
+            assert!(!requests[1].contains(&path), "{}", requests[1]);
+        }
+    }
+}
+
+/// With no project in scope there is nothing to refresh: the answer names the
+/// calls that set one, and none of them is ingest_local.
+#[tokio::test]
+async fn ingest_local_on_a_hosted_gateway_without_a_project_names_init_and_index() {
+    let (tool, _server) = project_tool_with_http_sequence(vec![]).await;
+    let workspace_id = uuid::Uuid::new_v4();
+    let error = tool
+        .execute(json!({
+            "action": "ingest_local",
+            "path": "/home/alice/dev/maker/example-worktree",
+            "workspace_id": workspace_id.to_string(),
+        }))
+        .await
+        .expect_err("no project to refresh");
+    let text = error.to_string();
+    assert!(
+        text.contains("project_id is required for ingest_local."),
+        "{text}"
+    );
+    assert!(text.contains("init(folder_path="), "{text}");
+    assert!(text.contains("project(action=\"index\""), "{text}");
+    assert!(!text.contains("is disabled"), "{text}");
+    assert!(!text.contains("project(action=\"ingest_local\""), "{text}");
+}
+
 #[tokio::test]
 async fn index_status_of_an_index_being_built_gives_its_counts_and_is_not_ready() {
     // #326: "in progress" and "Index is ready ... API confirms index

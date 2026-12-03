@@ -1731,6 +1731,223 @@ async fn entity_answers_the_start_of_several_ids_or_a_removal_with_candidates() 
     assert_eq!(api.writes(), no_writes());
 }
 
+/// One full page of tickets none of which starts with a prefix a test asks for.
+fn page_of_other_tickets(page: u128, total_pages: usize) -> Value {
+    let tickets: Vec<Value> = (0..100u128)
+        .map(|n| {
+            let id = Uuid::from_u128(
+                0x1000_0000_0000_4000_8000_0000_0000_0000 + (page << 16) + n,
+            );
+            json!({"id": id, "title": format!("Ticket {page}-{n}"), "kind": "task", "status": "open"})
+        })
+        .collect();
+    json!({"items": tickets, "total": total_pages * 100, "page": page, "per_page": 100, "total_pages": total_pages})
+}
+
+fn listings(api: &Api) -> Vec<String> {
+    api.mock
+        .requests()
+        .into_iter()
+        .filter(|line| line.starts_with("GET /api/v1/tickets?"))
+        .collect()
+}
+
+/// The reported case: a workspace of 2,640 tickets was read to its 500th, so
+/// `85dfc136` (the 1,753rd) and `9e8f8883` (the 1,967th) were answered "none
+/// of the tickets listed for you starts with it". An API that does not filter
+/// by `id_prefix` returns every ticket, and all of its pages are read.
+#[tokio::test]
+async fn entity_finds_a_ticket_on_a_late_page_by_the_start_of_its_id() {
+    let late =
+        json!({"id": TICKET_C, "title": "Rotate the keys", "kind": "chore", "status": "resolved"});
+    let mut last_page = page_of_other_tickets(9, 9);
+    last_page["items"] = json!([late.clone()]);
+    let mut routes = vec![route("GET", "&page=9 ", 200, last_page)];
+    routes.extend([
+        // Every other page, the first included: full, and none matches.
+        route("GET", "/api/v1/tickets?", 200, page_of_other_tickets(1, 9)),
+        route("GET", "/api/v1/tickets/", 200, late.clone()),
+        route("PATCH", "/api/v1/tickets/", 200, late),
+    ]);
+    let api = Api::start(routes).await;
+
+    let result = api
+        .entity()
+        .execute(json!({"kind": "ticket", "action": "get", "id": "5555abcd"}))
+        .await
+        .expect("get by the start of an id on the ninth page");
+    assert!(!result.is_error, "{}", text_of(&result));
+    assert!(api.saw(&format!("GET /api/v1/tickets/{TICKET_C} ")));
+
+    let listings = listings(&api);
+    // The API is asked for the id first; the pages after it are read as they
+    // are, closed tickets included, each once.
+    assert!(listings[0].contains("id_prefix=5555abcd"), "{listings:?}");
+    assert_eq!(listings.len(), 9, "{listings:?}");
+    for page in 2..=9 {
+        let wanted = format!("&page={page} ");
+        let asked: Vec<&String> = listings
+            .iter()
+            .filter(|line| line.contains(&wanted))
+            .collect();
+        assert_eq!(asked.len(), 1, "page {page}: {listings:?}");
+        assert!(asked[0].contains("include_closed=true"), "{}", asked[0]);
+        assert!(asked[0].contains("per_page=100"), "{}", asked[0]);
+        assert!(!asked[0].contains("id_prefix="), "{}", asked[0]);
+    }
+
+    api.entity()
+        .execute(json!({"kind": "ticket", "action": "update", "id": "5555abcd", "body": {"description": "x"}}))
+        .await
+        .expect("update by the start of an id on the ninth page");
+    assert_eq!(
+        api.writes(),
+        vec![format!("PATCH /api/v1/tickets/{TICKET_C} HTTP/1.1")]
+    );
+}
+
+/// An API that filters by `id_prefix` answers with the matching tickets alone:
+/// one request, however many tickets the workspace has.
+#[tokio::test]
+async fn entity_reads_one_listing_when_the_api_filters_by_the_start_of_an_id() {
+    let found =
+        json!({"id": TICKET_C, "title": "Rotate the keys", "kind": "chore", "status": "resolved"});
+    let api = Api::start(vec![
+        route(
+            "GET",
+            "id_prefix=5555abcd",
+            200,
+            json!({"items": [found.clone()], "total": 1, "page": 1, "per_page": 100, "total_pages": 1}),
+        ),
+        route(
+            "GET",
+            "id_prefix=4444abcd",
+            200,
+            json!({"items": [
+                {"id": TICKET_A, "title": "Fix replication lag", "kind": "bug", "status": "open"},
+                {"id": TICKET_B, "title": "Retry the export", "kind": "task", "status": "open"},
+            ], "total": 2, "page": 1, "per_page": 100, "total_pages": 1}),
+        ),
+        route("GET", "/api/v1/tickets?", 200, page_of_other_tickets(1, 27)),
+        route("GET", "/api/v1/tickets/", 200, found),
+    ])
+    .await;
+
+    let result = api
+        .entity()
+        .execute(json!({"kind": "ticket", "action": "get", "id": "5555ABCD"}))
+        .await
+        .expect("get by the start of an id");
+    assert!(!result.is_error, "{}", text_of(&result));
+    assert!(api.saw(&format!("GET /api/v1/tickets/{TICKET_C} ")));
+    let asked = listings(&api);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains("id_prefix=5555abcd"), "{}", asked[0]);
+    assert!(asked[0].contains("include_closed=true"), "{}", asked[0]);
+
+    // Two tickets the API returns for one prefix are still a choice.
+    let result = api
+        .entity()
+        .execute(json!({"kind": "ticket", "action": "get", "id": "4444abcd"}))
+        .await
+        .expect("a candidate answer");
+    assert_refused(&result, "id_prefix", &[TICKET_A, TICKET_B]);
+}
+
+/// A workspace whose tickets were all read and none starts with the reference
+/// is told so; one with more tickets than this server reads is told how many
+/// were read, not that none exists.
+#[tokio::test]
+async fn entity_says_how_far_it_read_when_no_ticket_starts_with_an_id() {
+    let api = Api::start(vec![route(
+        "GET",
+        "/api/v1/tickets?",
+        200,
+        page_of_other_tickets(1, 3),
+    )])
+    .await;
+    let error = api
+        .entity()
+        .execute(json!({"kind": "ticket", "action": "get", "id": "abcdef12"}))
+        .await
+        .expect_err("no ticket starts with abcdef12");
+    let text = error.to_string();
+    assert!(
+        text.contains("none of the tickets listed for you starts with it"),
+        "{text}"
+    );
+    // Three pages by id, then the reference as a title.
+    let asked = listings(&api);
+    assert_eq!(
+        asked.iter().filter(|line| !line.contains("query=")).count(),
+        3,
+        "{asked:?}"
+    );
+
+    let api = Api::start(vec![route(
+        "GET",
+        "/api/v1/tickets?",
+        200,
+        page_of_other_tickets(1, 250),
+    )])
+    .await;
+    let schema = api.entity().input_schema();
+    let error = api
+        .entity()
+        .execute(json!({"kind": "ticket", "action": "get", "id": "abcdef12"}))
+        .await
+        .expect_err("not among the tickets read");
+    assert_eq!(
+        error.validation_reason(),
+        Some(mcp_types::ValidationReason::ReferenceNotFound),
+        "{error}"
+    );
+    let text = error.to_string();
+    assert!(
+        text.contains("No tickets found matching `id` \"abcdef12\" among the first 10000 tickets listed for you; there are more"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "Pass the whole 36-character id, as entity(kind=\"ticket\", action=\"list\") shows it."
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("none of the tickets"), "{text}");
+    assert_eq!(
+        crate::registry::refused_argument(&schema, &text).as_deref(),
+        Some("id"),
+        "{text}"
+    );
+    assert_eq!(listings(&api).len(), 100);
+}
+
+/// A title made of hex digits (a release named for its date) has the shape of
+/// the start of an id. No id starts with it, so it is looked up as a title.
+#[tokio::test]
+async fn entity_reads_a_release_whose_version_looks_like_the_start_of_an_id() {
+    let release = Uuid::from_u128(0x8888abcd_0000_4000_8000_000000000001);
+    let body = json!({"id": release, "version": "20261203", "status": "released"});
+    let api = Api::start(vec![
+        route(
+            "GET",
+            "/api/v1/releases?",
+            200,
+            items(json!([body.clone()])),
+        ),
+        route("GET", "/api/v1/releases/", 200, body),
+    ])
+    .await;
+    let result = api
+        .entity()
+        .execute(json!({"kind": "release", "action": "get", "id": "20261203"}))
+        .await
+        .expect("get a release by its version");
+    assert!(!result.is_error, "{}", text_of(&result));
+    assert!(api.saw(&format!("GET /api/v1/releases/{release} ")));
+    assert!(api.saw("query=20261203"));
+}
+
 /// Telemetry recorded these refusals against `kind`: the message named
 /// `kind=` in its listing call before it named the argument that was wrong.
 #[tokio::test]

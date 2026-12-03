@@ -446,20 +446,51 @@ async fn http_gateway_client_media_index_refusal_names_upload_path() {
     );
 }
 
+/// `ingest_local` and `index` on the gateway are answered without a refusal
+/// and without looking at the gateway's disk: the request goes to the sync
+/// bridge of the caller's machine. A folder that exists here, a file that
+/// exists here and a path that does not get the same answer, so the answer
+/// says nothing about this host's disk.
 #[tokio::test]
-async fn http_gateway_refuses_project_ingest_local() {
-    let (_, _, project) = build_tools(gateway_config(true, false));
-    let text = result_text(
-        project
-            .execute(json!({
-                "action": "ingest_local",
-                "path": "/etc",
-                "workspace_id": TEST_WS,
-                "project_id": TEST_PROJECT
-            }))
-            .await,
-    );
-    assert!(text.contains(DISABLED_MARKER), "got: {text}");
+async fn http_gateway_answers_project_ingest_local_without_looking_at_its_disk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("checkout");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("secret.txt");
+    std::fs::write(&file, "gateway-secret-marker").unwrap();
+    let missing = tmp.path().join("not-here");
+
+    for action in ["ingest_local", "index"] {
+        let mut answers = Vec::new();
+        for path in [&folder, &file, &missing] {
+            let (_, _, project) = build_tools(gateway_config(true, false));
+            let path = path.to_string_lossy().to_string();
+            let result = project
+                .execute(json!({
+                    "action": action,
+                    "path": path,
+                    "workspace_id": TEST_WS,
+                    "project_id": TEST_PROJECT
+                }))
+                .await
+                .unwrap_or_else(|error| panic!("{action} {path}: {error}"));
+            let text = format!("{result:?}");
+            assert!(!result.is_error, "{action} {path}: {text}");
+            assert!(!text.contains("is disabled"), "{action} {path}: {text}");
+            assert!(!text.contains("gateway-secret-marker"), "{text}");
+            let structured = result.structured_content.expect("structured");
+            assert_eq!(structured["ingest_performed"], false, "{structured}");
+            assert_eq!(structured["invoked_action"], action, "{structured}");
+            // The answer names the path the caller gave; the rest is compared.
+            let message = structured["message"]
+                .as_str()
+                .expect("message")
+                .replace(&path, "<path>");
+            answers.push((structured["status"].clone(), message));
+        }
+        assert_eq!(answers[0], answers[1], "{action}");
+        assert_eq!(answers[0], answers[2], "{action}");
+    }
 }
 
 #[tokio::test]

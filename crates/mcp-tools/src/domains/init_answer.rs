@@ -1609,6 +1609,42 @@ mod tests {
         }
     }
 
+    /// A record of `high_priority_lessons` that names no severity is a high
+    /// lesson: it is kept whole and ranked before the medium ones, not cut or
+    /// left out for them.
+    #[test]
+    fn a_high_priority_lesson_without_a_severity_is_kept_whole() {
+        let whole = "Read the replica check's whole output before the migration starts. ".repeat(5);
+        let mut full = full_answer();
+        full["lesson_warnings"] = json!((1..=3)
+            .map(|number| json!({"lesson": {"id": format!("other-{number}"), "title": format!("Other lesson {number}"), "prevention": "Keep the change small.", "severity": "medium"}}))
+            .collect::<Vec<_>>());
+        full["high_priority_lessons"] =
+            json!([{"id": "lesson-1", "title": "Check the replica", "prevention": whole}]);
+        for (name, estimate) in [
+            ("proxy", proxy_tokens as fn(&str) -> usize),
+            ("exact", o200k as fn(&str) -> usize),
+        ] {
+            let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, estimate);
+            let lessons = compact["lessons"].as_array().expect("lessons");
+            assert_eq!(
+                lessons[0]["title"], "Check the replica",
+                "{name}: {compact}"
+            );
+            assert_eq!(lessons[0]["prevention"], whole.trim(), "{name}: {compact}");
+        }
+    }
+
+    /// The `more` line says what a follow-up passes on a connection that
+    /// keeps no session: the folder or the ids, besides the hint.
+    #[test]
+    fn the_more_line_says_a_follow_up_without_a_session_passes_the_folder_or_ids() {
+        let compact = compact_structured_with(&full_answer(), INIT_DEFAULT_TOKEN_BUDGET, o200k);
+        let more = compact["more"].as_str().expect("more");
+        assert!(more.contains("folder_path"), "{more}");
+        assert!(more.contains("without a session"), "{more}");
+    }
+
     /// A record that is kept without its other fields is named in `more`,
     /// and the names and the grounding handle the API can send in other
     /// places are kept.

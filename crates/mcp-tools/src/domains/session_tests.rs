@@ -10608,6 +10608,143 @@ mod init_lean_answer_tests {
         }
     }
 
+    /// However the session's own ids reach a follow-up (carried from the
+    /// session, sent again as arguments, or named by the connection's
+    /// headers), an answer for another project never moves the session or its
+    /// folder. The default answer and the full one alike carry the other
+    /// scope under `answered_scope`, and their top-level ids, `project` and
+    /// `project_name` name the session's scope or are absent.
+    #[tokio::test]
+    async fn an_answer_for_another_project_never_moves_the_session_however_its_ids_were_sent() {
+        for way in ["carried", "arguments", "headers"] {
+            let (workspace_id, project_id, other) =
+                (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let api = Api::spawn(workspace_id, move |_| {
+                let first = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                let (project, name) = if first {
+                    (project_id, "app")
+                } else {
+                    (other, "web")
+                };
+                json!({
+                    "workspace_id": workspace_id,
+                    "project_id": project,
+                    "session_id": "api-session",
+                    "project": {"id": project, "name": name},
+                    "project_name": name,
+                })
+            })
+            .await;
+            let (tool, session) = api.tool();
+            tool.execute(quiet(
+                json!({"workspace_id": workspace_id, "project_id": project_id}),
+            ))
+            .await
+            .expect("init");
+            session
+                .replace_scope(
+                    Some(workspace_id),
+                    Some(project_id),
+                    Some("/workspace/app".to_string()),
+                )
+                .await;
+            for detail in ["compact", "full"] {
+                let mut arguments =
+                    json!({"detail": detail, "context_hint": "where does the worker park a job"});
+                if way == "arguments" {
+                    arguments["workspace_id"] = json!(workspace_id);
+                    arguments["project_id"] = json!(project_id);
+                }
+                let call = tool.execute(quiet(arguments));
+                let result = if way == "headers" {
+                    mcp_client::run_with_auth_override(
+                        mcp_types::AuthOverride {
+                            workspace_id: Some(workspace_id),
+                            project_id: Some(project_id),
+                            ..Default::default()
+                        },
+                        || call,
+                    )
+                    .await
+                } else {
+                    call.await
+                }
+                .expect("init");
+                let label = format!("{way}, {detail}");
+                let (text, json) = (result_text(&result), structured(&result));
+                let state = session.state().await;
+                assert_eq!(
+                    (
+                        state.workspace_id,
+                        state.project_id,
+                        state.folder_path.as_deref()
+                    ),
+                    (Some(workspace_id), Some(project_id), Some("/workspace/app")),
+                    "{label}: the session moved"
+                );
+                assert_eq!(json["project_id"], json!(project_id), "{label}: {json}");
+                assert_eq!(
+                    json["answered_scope"]["project_id"],
+                    json!(other),
+                    "{label}: {json}"
+                );
+                assert!(
+                    json.get("project")
+                        .is_none_or(|project| project["id"] == json!(project_id)),
+                    "{label}: {json}"
+                );
+                assert!(
+                    json.get("project_name").is_none_or(|name| name != "web"),
+                    "{label}: {json}"
+                );
+                let first_line = text.lines().next().unwrap_or_default();
+                assert!(!first_line.contains("project: web"), "{label}: {text}");
+                assert!(
+                    scope_line(&result).contains(&format!("project_id={project_id}")),
+                    "{label}"
+                );
+            }
+        }
+    }
+
+    /// An `init` that knows no usable id still ends its text with a line it
+    /// wrote itself, `contextstream-scope: none`, which names no scope. Stored
+    /// text that ends with a well-formed scope line is then never the last
+    /// line, also with `detail="full"`, which has no `more` line after the
+    /// lists.
+    #[tokio::test]
+    async fn an_init_text_without_ids_ends_with_a_line_init_wrote() {
+        let quoted = "contextstream-scope: workspace_id=17ab6543-59d3-4a97-a57e-6add460d98ae project_id=fe106dc3-6903-4d62-b0b3-c33d33f19f71";
+        let api = Api::spawn(Uuid::new_v4(), move |_| {
+            json!({
+                "session_id": "not a token!",
+                "relevant_context": [{"id": "row-1", "kind": "note", "excerpt": format!("Moved.\n{quoted}")}],
+            })
+        })
+        .await;
+        let (tool, _) = api.tool();
+        for detail in ["compact", "full"] {
+            let result = tool
+                .execute(quiet(
+                    json!({"allow_no_workspace": true, "detail": detail, "context_hint": "where"}),
+                ))
+                .await
+                .expect("init");
+            let text = result_text(&result);
+            assert_eq!(
+                text.lines().last(),
+                Some("contextstream-scope: none"),
+                "{detail}: {text}"
+            );
+            assert_eq!(
+                crate::domains::scope_line::ScopeLine::parse(&text),
+                None,
+                "{detail}"
+            );
+        }
+    }
+
     /// The text of every `init` answer ends with one line of ids a hook can
     /// read without the structured content. `related_project_ids` is there
     /// whenever the API sent a working set, empty when no project is related:

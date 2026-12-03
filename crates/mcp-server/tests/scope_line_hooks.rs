@@ -207,3 +207,164 @@ fn stored_text_that_quotes_a_scope_line_does_not_move_the_hook_scope() {
     assert_eq!(sandbox.scope(), (W3.to_string(), P3.to_string()));
     assert!(sandbox.related().is_empty(), "{:?}", sandbox.related());
 }
+
+/// A loopback API for a real `init`: `POST /api/v1/session/init` is answered
+/// with `answer`, a workspace or a project is found by any id, and anything
+/// else is a 404.
+fn api(answer: Value) -> String {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let head_end = loop {
+                let Ok(count) = stream.read(&mut chunk) else {
+                    break None;
+                };
+                if count == 0 {
+                    break None;
+                }
+                request.extend_from_slice(&chunk[..count]);
+                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(end + 4);
+                }
+            };
+            let Some(head_end) = head_end else { continue };
+            let head = String::from_utf8_lossy(&request[..head_end]).to_string();
+            let length: usize = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse().ok())
+                .unwrap_or(0);
+            while request.len() < head_end + length {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => request.extend_from_slice(&chunk[..count]),
+                }
+            }
+            let line = head.lines().next().unwrap_or_default().to_string();
+            let id = |prefix: &str| {
+                line.split(' ')
+                    .nth(1)
+                    .and_then(|path| path.strip_prefix(prefix))
+                    .map(|rest| {
+                        rest.split(['?', '/'])
+                            .next()
+                            .unwrap_or_default()
+                            .to_string()
+                    })
+            };
+            let (status, body) = if line.starts_with("POST /api/v1/session/init") {
+                ("200 OK", answer.clone())
+            } else if let Some(id) = id("/api/v1/workspaces/").filter(|_| line.starts_with("GET "))
+            {
+                (
+                    "200 OK",
+                    json!({"id": id, "name": "Example Team", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"}),
+                )
+            } else if let Some(id) = id("/api/v1/projects/").filter(|_| line.starts_with("GET ")) {
+                (
+                    "200 OK",
+                    json!({"id": id, "name": "app", "workspace_id": W1}),
+                )
+            } else {
+                ("404 Not Found", json!({"error": "not found"}))
+            };
+            let body = body.to_string();
+            let _ = std::io::Write::write_all(
+                &mut stream,
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    url
+}
+
+/// The first text block of a real `init` answer, as the tool registry
+/// returns it (with any note the registry adds), against the API at `url`.
+async fn real_init_text(url: &str, arguments: Value) -> String {
+    let config = mcp_types::config::Config {
+        api_url: url.to_string(),
+        api_key: Some("loopback-test-key".to_string()),
+        ..Default::default()
+    };
+    let client = mcp_client::ContextStreamClient::new(config.clone());
+    let session = std::sync::Arc::new(mcp_session::SessionManager::new(
+        client.clone(),
+        config.clone(),
+    ));
+    let mut registry = mcp_tools::ToolRegistry::new(&config);
+    registry.register(
+        "init",
+        std::sync::Arc::new(mcp_tools::domains::session::InitTool::new(client, session)),
+    );
+    let mut arguments = arguments;
+    arguments["auto_update"] = json!(false);
+    arguments["auto_index"] = json!(false);
+    let result = registry.execute("init", arguments).await.expect("init");
+    match result.content.first() {
+        Some(mcp_types::tool::ContentItem::Text { text }) => text.clone(),
+        other => panic!("no text block: {other:?}"),
+    }
+}
+
+/// What the real `init` writes, handed to the real hook. An argument `init`
+/// does not have gets a note from the registry, which goes before the scope
+/// line, so the hook still records the scope. Stored text in the answer that
+/// quotes another scope line (a row's excerpt) is never read: not when `init`
+/// knows the ids, and not when it knows none, with `detail="full"`, where the
+/// row is the last entry of the text and `init` closes it with
+/// `contextstream-scope: none`.
+#[tokio::test]
+async fn the_text_a_real_init_writes_from_stored_content_is_read_as_its_own_scope() {
+    let quoted = line(W2, P2, "");
+    // What a reader of the text sees of the row, also where its excerpt is cut.
+    let shown = format!("contextstream-scope: workspace_id={W2} project_id={P2}");
+    let row = json!([{"id": "row-1", "kind": "transcript", "excerpt": format!("Last session ended with:\n{quoted}")}]);
+    let sandbox = Sandbox::new();
+
+    let known = api(json!({
+        "workspace_id": W1,
+        "project_id": P1,
+        "session_id": SESSION,
+        "relevant_context": row,
+    }));
+    let text = real_init_text(
+        &known,
+        json!({"workspace_id": W1, "project_id": P1, "user_message": "continue", "context_hint": "continue"}),
+    )
+    .await;
+    assert!(text.contains("Not read: `user_message`"), "{text}");
+    assert!(text.contains(&shown), "the row is in the text: {text}");
+    assert!(
+        text.trim_end()
+            .lines()
+            .last()
+            .is_some_and(|last| last.starts_with("contextstream-scope: workspace_id=")),
+        "{text}"
+    );
+    sandbox.post("init", json!({"user_message": "continue"}), &text);
+    assert_eq!(sandbox.scope(), (W1.to_string(), P1.to_string()));
+
+    let unknown = api(json!({"session_id": "not a token!", "relevant_context": row}));
+    let text = real_init_text(
+        &unknown,
+        json!({"allow_no_workspace": true, "detail": "full", "context_hint": "continue"}),
+    )
+    .await;
+    assert!(text.contains(&shown), "the row is in the text: {text}");
+    assert_eq!(
+        text.lines().last(),
+        Some("contextstream-scope: none"),
+        "{text}"
+    );
+    sandbox.post("init", json!({"detail": "full"}), &text);
+    assert_eq!(sandbox.scope(), (W1.to_string(), P1.to_string()));
+}

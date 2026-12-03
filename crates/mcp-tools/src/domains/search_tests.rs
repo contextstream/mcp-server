@@ -16919,6 +16919,9 @@ mod scope_widening_tests {
                 "lockKeyMany" => 137,
                 "lockKeyLong" => 3,
                 "lockKeyForms" => 2,
+                "lockKeyCut" => 2,
+                "save" | "x" => 24,
+                "123" => 9,
                 _ => 0,
             }
         }
@@ -16934,6 +16937,10 @@ mod scope_widening_tests {
         /// The line as it is in the file: indented with tabs. The second
         /// line of `lockKeyLong` holds the text past its 100th character.
         fn hit_text(query: &str, n: usize) -> String {
+            // A usage in another written form, on a line the API cuts.
+            if query == "lockKeyCut" && n == 1 {
+                return format!("\tlock key {}", "q".repeat(110));
+            }
             // A usage refactor matched in another written form.
             if query == "lockKeyForms" && n == 1 {
                 return "\t// lock key forms stay for old callers".to_string();
@@ -17477,6 +17484,198 @@ mod scope_widening_tests {
                 )),
                 "{text}"
             );
+        }
+
+        /// The hosted override setup's header becomes.
+        fn setup_limit_override() -> mcp_types::config::ConfigOverride {
+            mcp_types::config::ConfigOverride {
+                search_limit: Some(
+                    mcp_types::config::SETUP_SEARCH_LIMIT
+                        .parse()
+                        .expect("setup writes a number"),
+                ),
+                ..Default::default()
+            }
+        }
+
+        /// A hosted search with setup's header: the text and the bodies sent.
+        async fn ask_with_setup_limit(arguments: Value) -> (String, Value, Vec<Value>) {
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let server = RoutedServer::spawn(exact_route(project, workspace));
+            let (tool, session) = gateway_tool(&server.base_url);
+            session
+                .update_scope(Some(workspace), Some(project), None)
+                .await;
+            let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                mcp_client::run_with_config_override(setup_limit_override(), || {
+                    tool.execute(arguments)
+                })
+            })
+            .await
+            .expect("the search answers");
+            (
+                text_of(&result),
+                result
+                    .structured_content
+                    .clone()
+                    .expect("structured answer"),
+                server.search_bodies(),
+            )
+        }
+
+        /// The API takes a bare identifier for a refactor search (a letter or
+        /// `_`, then letters, digits or `_`); anything else, such as `123`, it
+        /// sends to a ranked search. Such a request keeps the configured page.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn numeric_refactor_preserves_the_ranked_request_limit() {
+            let (_, _, bodies) =
+                ask_with_setup_limit(json!({"query": "123", "mode": "refactor"})).await;
+            assert_eq!(bodies[0]["limit"], 15, "{}", bodies[0]);
+            assert_ne!(bodies[0]["output_format"], "minimal", "{}", bodies[0]);
+        }
+
+        /// A bare lowercase or one-letter name is an identifier to the API's
+        /// refactor lane: it gets line rows and the first page of 50.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn lowercase_refactor_gets_the_whole_small_set() {
+            for name in ["save", "x"] {
+                let (text, _, bodies) =
+                    ask_with_setup_limit(json!({"query": name, "mode": "refactor"})).await;
+                assert_eq!(bodies[0]["limit"], 50, "{name}: {}", bodies[0]);
+                assert_eq!(
+                    bodies[0]["output_format"], "minimal",
+                    "{name}: {}",
+                    bodies[0]
+                );
+                assert!(
+                    text.starts_with(&format!("24 results for \"{name}\" (refactor")),
+                    "{text}"
+                );
+                for n in 0..24 {
+                    assert!(text.contains(&grep_row(name, n)), "{name}: {text}");
+                }
+            }
+        }
+
+        /// A refactor line the API cut can already show the usage in another
+        /// written form in full: it is kept, in both halves.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn refactor_keeps_a_visible_variant_before_the_cut() {
+            let (text, structured, _) =
+                ask(json!({"query": "lockKeyCut", "mode": "refactor"})).await;
+            let row = text
+                .lines()
+                .find(|line| line.starts_with(&format!("2. {}:{}", hit_path(1), hit_line(1))))
+                .unwrap_or_else(|| panic!("{text}"));
+            assert!(row.contains("  lock key qqq"), "{text}");
+            assert!(
+                !text
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .contains("place only"),
+                "{text}"
+            );
+            assert!(
+                structured["results"][1]["snippet"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with("lock key qqq"),
+                "{structured}"
+            );
+        }
+
+        /// A local project whose file changed on disk: the API's refactor row
+        /// at line 2, and the file read from disk. Returns the answer.
+        async fn ask_local_refactor(query: &str, api_line: &str, file: &str) -> (String, Value) {
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let temp = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(temp.path().join("src")).unwrap();
+            std::fs::write(temp.path().join("src/a.js"), file).unwrap();
+            let snippet = api_snippet(api_line);
+            let server = RoutedServer::spawn(Box::new(move |line, _| {
+                if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                    return (200, project_body(project, workspace));
+                }
+                if line.contains("/search/refactor") {
+                    let answer = json!({
+                        "results": [{"location": "src/a.js:2", "file_path": "src/a.js",
+                                     "start_line": 2, "snippet": snippet, "score": 1.0}],
+                        "total": 1, "query_time_ms": 8, "has_more": false,
+                        "project_index_state": "ready", "index_generation": 7,
+                        "scope_valid": true, "fallback_used": false,
+                    });
+                    return (200, json!({"success": true, "data": answer}).to_string());
+                }
+                if line.contains("/search/") {
+                    return (
+                        200,
+                        json!({"success": true, "data": {"results": [], "total": 0}}).to_string(),
+                    );
+                }
+                (404, json!({"error": "not found"}).to_string())
+            }));
+            let mut config = TestFixtures::test_config();
+            config.api_url = server.base_url.clone();
+            config.default_workspace_id = Some(workspace);
+            config.default_project_id = Some(project);
+            let client = ContextStreamClient::new(config.clone());
+            let session = Arc::new(SessionManager::new(client.clone(), config));
+            session
+                .update_scope(
+                    Some(workspace),
+                    Some(project),
+                    Some(temp.path().to_string_lossy().into_owned()),
+                )
+                .await;
+            let keeper = create_mock_index_keeper(&client, &session);
+            let tool = SearchTool::new(
+                client,
+                session,
+                keeper,
+                mcp_types::atlas_layer::noop_layer(),
+            );
+            let result = tool
+                .execute(json!({"query": query, "mode": "refactor",
+                                "project_id": project, "workspace_id": workspace}))
+                .await
+                .expect("the search answers");
+            (
+                text_of(&result),
+                result
+                    .structured_content
+                    .clone()
+                    .expect("structured answer"),
+            )
+        }
+
+        /// The usage at line 2 was replaced on disk and the name is gone from
+        /// the file: the line that stands there now is not a usage.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn local_refactor_does_not_print_a_replaced_usage() {
+            let (text, structured) = ask_local_refactor(
+                "lockKey",
+                "  lockKey()",
+                "function f() {\n  return false;\n}\n",
+            )
+            .await;
+            assert!(!text.contains("return false"), "{text}");
+            assert!(
+                !structured.to_string().contains("return false"),
+                "{structured}"
+            );
+        }
+
+        /// A complete local line that ends in real dots is not a line the API
+        /// cut: a usage in another written form on it is shown whole.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn whole_local_variant_ending_in_dots_is_kept() {
+            let line = format!("lock key {}...", "d".repeat(89));
+            assert_eq!(line.chars().count(), 101);
+            let (text, _) =
+                ask_local_refactor("lockKey", &line, &format!("function f() {{\n{line}\n}}\n"))
+                    .await;
+            assert!(text.contains(&format!("src/a.js:2  {line}\n")), "{text}");
         }
 
         /// The description says what is exactly true of the two modes: every

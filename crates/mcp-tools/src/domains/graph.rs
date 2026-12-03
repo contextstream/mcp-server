@@ -653,7 +653,6 @@ impl ToolHandler for GraphImpactTool {
             workspace_id: scope.workspace_id,
             project_id: scope.project_id,
             change_type: input.change_type.clone(),
-            max_depth: None,
         };
 
         // A8b: try the regional warm cache for this exact (workspace,
@@ -3694,7 +3693,7 @@ pub(crate) fn graph_not_ready(status: &Value) -> Option<String> {
 
 /// The API's answer for a target the project's graph does not hold
 /// (mcp-server#424); before the graph is built every target gets it.
-pub(crate) fn error_says_target_not_in_graph(error: &Error) -> bool {
+fn error_says_target_not_in_graph(error: &Error) -> bool {
     matches!(error, Error::Http { status: 404, message, .. }
         if message.contains("is not in this project's code graph"))
 }

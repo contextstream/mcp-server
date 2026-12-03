@@ -13478,6 +13478,16 @@ mod scope_widening_tests {
                 .call(&file, &name, n as i64 + 1, "pkg/a/many.go::ManyCallersFn")
                 .call(&file, &name, n as i64 + 1, "pkg/b/many.go::ManyCallersFn");
         }
+        // A hundred callers in one page.
+        api = api.def("pkg/hundred.go", "HundredFn", 1);
+        for n in 0..100 {
+            api = api.call(
+                &format!("h/c{n:03}.go"),
+                &format!("call_{n:03}"),
+                7,
+                "pkg/hundred.go::HundredFn",
+            );
+        }
         // Sixty callers, each in a file whose module also imports it.
         for n in 0..60 {
             let file = format!("m/n{n:02}.go");
@@ -13575,7 +13585,7 @@ mod scope_widening_tests {
 
     impl GraphTake {
         /// The graph answered: both halves say so.
-        fn from_graph(&self) -> bool {
+        fn graph_answered(&self) -> bool {
             self.structured["source"] == "code_graph"
                 && self.text.starts_with("From the code graph")
         }
@@ -13647,7 +13657,7 @@ mod scope_widening_tests {
         )
         .await;
         let take = &takes[0];
-        assert!(take.from_graph(), "{}", take.text);
+        assert!(take.graph_answered(), "{}", take.text);
         assert_eq!(take.sent.len(), 1, "{:?}", take.sent);
         assert_eq!(take.sent[0]["target_id"], "handle_request");
         assert_eq!(take.sent[0]["limit"], 100);
@@ -13857,7 +13867,7 @@ mod scope_widening_tests {
         for ((query, target), take) in questions.iter().zip(&takes) {
             assert_eq!(take.sent.len(), 1, "{query}");
             assert_eq!(take.sent[0]["target_id"], *target, "{query}");
-            assert!(take.from_graph(), "{query}: {}", take.text);
+            assert!(take.graph_answered(), "{query}: {}", take.text);
         }
         // A member written without its file is a callers question the graph
         // cannot address: the ordinary search, and no request.
@@ -13889,7 +13899,7 @@ mod scope_widening_tests {
             ],
         )
         .await;
-        assert!(takes[0].from_graph(), "{}", takes[0].text);
+        assert!(takes[0].graph_answered(), "{}", takes[0].text);
         assert!(
             takes[0]
                 .text
@@ -13957,7 +13967,7 @@ mod scope_widening_tests {
             json!({"query": "who calls handle_request", "project_id": project.to_string()}),
         ] {
             let take = take(&tool, &server, input.clone()).await;
-            assert!(take.from_graph(), "{input}: {}", take.text);
+            assert!(take.graph_answered(), "{input}: {}", take.text);
             assert!(
                 take.text.contains("this project's indexed graph only"),
                 "{}",
@@ -13999,6 +14009,44 @@ mod scope_widening_tests {
         let take = take(&tool, &server, json!({"query": "who calls handle_request"})).await;
         assert!(!take.text.contains("From the code graph"), "{}", take.text);
         assert_eq!(graph_requests(&server), Vec::new());
+    }
+
+    /// N3 and N4: the project a graph answer is given for is the
+    /// session's own and no other: not when another project was asked for,
+    /// when the search goes elsewhere first, or when the session's checkout
+    /// is another project's.
+    #[test]
+    fn a_graph_answer_is_for_no_project_but_the_sessions_own() {
+        let (own, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let none = [None, None];
+        assert_eq!(
+            graph_answer_project(Some(own), None, Some(own), none),
+            Some(own)
+        );
+        assert_eq!(
+            graph_answer_project(Some(own), Some(own), Some(own), [Some(own), None]),
+            Some(own)
+        );
+        assert_eq!(graph_answer_project(None, None, Some(own), none), None);
+        assert_eq!(
+            graph_answer_project(Some(own), Some(other), Some(other), none),
+            None
+        );
+        assert_eq!(
+            graph_answer_project(Some(own), None, Some(other), none),
+            None
+        );
+        assert_eq!(graph_answer_project(Some(own), None, None, none), None);
+        for of_checkout in [
+            [Some(other), None],
+            [None, Some(other)],
+            [Some(own), Some(other)],
+        ] {
+            assert_eq!(
+                graph_answer_project(Some(own), None, Some(own), of_checkout),
+                None
+            );
+        }
     }
 
     /// A search tool on a local checkout of the project: `files` exist,
@@ -14052,7 +14100,7 @@ mod scope_widening_tests {
         ];
         let (_temp, server, tool) = local_graph_tool(&files).await;
         let take_kept = take(&tool, &server, json!({"query": "who calls kept_fn"})).await;
-        assert!(take_kept.from_graph(), "{}", take_kept.text);
+        assert!(take_kept.graph_answered(), "{}", take_kept.text);
         assert!(
             take_kept.text.contains("pkg/kept.go:2  keeps"),
             "{}",
@@ -14193,7 +14241,7 @@ mod scope_widening_tests {
         )
         .await;
         let shared = &takes[0];
-        assert!(shared.from_graph(), "{}", shared.text);
+        assert!(shared.graph_answered(), "{}", shared.text);
         assert!(
             shared
                 .text
@@ -14301,7 +14349,7 @@ mod scope_widening_tests {
                     input["offset"] = json!(offset);
                 }
                 let take = take(&tool, &server, input).await;
-                assert!(take.from_graph(), "limit {limit}: {}", take.text);
+                assert!(take.graph_answered(), "limit {limit}: {}", take.text);
                 assert!(take.wire.len() <= 32_000, "{} bytes", take.wire.len());
                 assert!(!take.wire.contains("WIRE_BUDGET"), "{}", take.text);
                 assert!(take.structured.get("structured_budget").is_none());
@@ -14432,7 +14480,7 @@ mod scope_widening_tests {
         let mut api = graph_fixture();
         api.lower_bound = true;
         let takes = ask_the_graph(api, &[json!({"query": "who calls handle_request"})]).await;
-        assert!(takes[0].from_graph(), "{}", takes[0].text);
+        assert!(takes[0].graph_answered(), "{}", takes[0].text);
         assert!(
             !takes[0].text.contains("all 3 callers"),
             "{}",
@@ -14491,7 +14539,7 @@ mod scope_widening_tests {
                      "output_format": "minimal"})],
         )
         .await;
-        assert!(takes[0].from_graph(), "{}", takes[0].text);
+        assert!(takes[0].graph_answered(), "{}", takes[0].text);
         // In `minimal` a row leaves out an id that is its file and name.
         assert_eq!(
             takes[0].structured["results"][0],
@@ -14644,9 +14692,14 @@ mod scope_widening_tests {
                 }
                 input
             };
-            let takes = ask_the_graph(graph_fixture(), &[ask(5), ask(100)]).await;
+            let mut hundred = ask(100);
+            hundred["query"] = json!("who calls HundredFn");
+            let mut long_rows = ask(100);
+            long_rows["query"] = json!("who calls ManyCallersFn");
+            let takes =
+                ask_the_graph(graph_fixture(), &[ask(5), ask(100), hundred, long_rows]).await;
             for take in &takes {
-                assert!(take.from_graph(), "{}", take.text);
+                assert!(take.graph_answered(), "{}", take.text);
                 eprintln!(
                     "graph answer, format {format:?}: {} rows, text {} bytes, structured {} bytes, whole result {} bytes",
                     take.rows().len(),
@@ -14663,6 +14716,17 @@ mod scope_widening_tests {
                 takes[0].wire
             );
             assert_eq!(takes[1].rows().len(), 50);
+            // A hundred short rows fit whole and are all there are.
+            assert_eq!(takes[2].rows().len(), 100);
+            assert_eq!(takes[2].structured["complete"], true);
+            // A hundred long rows do not: as many as fit, and where to go on.
+            assert!(takes[3].rows().len() < 100, "{}", takes[3].rows().len());
+            assert_eq!(
+                takes[3].structured["next_offset"],
+                takes[3].rows().len(),
+                "{}",
+                takes[3].text
+            );
         }
     }
 

@@ -18795,25 +18795,13 @@ impl ContextStreamClient {
 
     /// Get graph impact analysis.
     pub async fn graph_impact(&self, params: GraphImpactParams) -> Result<serde_json::Value> {
-        let body = self.graph_impact_body(params).await;
-        self.post("/graph/impact-analysis", body).await
-    }
-
-    /// As [`Self::graph_impact`], sent once: no retry and no replay (the
-    /// route charges before it answers, so a replay can charge twice).
-    pub async fn graph_impact_once(&self, params: GraphImpactParams) -> Result<serde_json::Value> {
-        let body = self.graph_impact_body(params).await;
-        self.post_once("/graph/impact-analysis", body).await
-    }
-
-    async fn graph_impact_body(&self, params: GraphImpactParams) -> serde_json::Value {
         let config = self.config.read().await;
         let ws_id = params.workspace_id.or(config.default_workspace_id);
         let proj_id = params.project_id.or(config.default_project_id);
         drop(config);
 
         let target_id = params.target_id.clone();
-        let mut body = serde_json::json!({
+        let body = serde_json::json!({
             "change_type": params.change_type.unwrap_or_else(|| "modify_signature".to_string()),
             "target_id": target_id.clone(),
             "element_name": params.element_name,
@@ -18824,10 +18812,8 @@ impl ContextStreamClient {
                 "type": params.target_type,
             },
         });
-        if let Some(depth) = params.max_depth {
-            body["max_depth"] = serde_json::json!(depth.clamp(1, 10));
-        }
-        body
+
+        self.post("/graph/impact-analysis", body).await
     }
 
     /// Get related graph nodes.
@@ -19246,50 +19232,6 @@ impl ContextStreamClient {
         project_id: Option<Uuid>,
         limit: Option<i64>,
     ) -> Result<serde_json::Value> {
-        self.graph_usages_page(target_id, target_type, project_id, limit, None)
-            .await
-    }
-
-    /// One page of a target's usages: `offset` is the first row asked for,
-    /// sent only when given (an API that does not page ignores it).
-    pub async fn graph_usages_page(
-        &self,
-        target_id: &str,
-        target_type: &str,
-        project_id: Option<Uuid>,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> Result<serde_json::Value> {
-        let body = self
-            .graph_usages_body(target_id, target_type, project_id, limit, offset)
-            .await?;
-        self.post("/graph/usages", body).await
-    }
-
-    /// As [`Self::graph_usages_page`], sent once: no retry and no replay
-    /// (the route charges before it answers, so a replay can charge twice).
-    pub async fn graph_usages_page_once(
-        &self,
-        target_id: &str,
-        target_type: &str,
-        project_id: Option<Uuid>,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> Result<serde_json::Value> {
-        let body = self
-            .graph_usages_body(target_id, target_type, project_id, limit, offset)
-            .await?;
-        self.post_once("/graph/usages", body).await
-    }
-
-    async fn graph_usages_body(
-        &self,
-        target_id: &str,
-        target_type: &str,
-        project_id: Option<Uuid>,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> Result<serde_json::Value> {
         let config = self.config.read().await;
         let proj_id = project_id.or(config.default_project_id).ok_or_else(|| {
             Error::Validation("project_id is required for usages query".to_string())
@@ -19305,10 +19247,30 @@ impl ContextStreamClient {
         if let Some(limit) = limit {
             body["limit"] = serde_json::json!(limit.clamp(1, GRAPH_USAGES_MAX_LIMIT));
         }
-        if let Some(offset) = offset.filter(|offset| *offset > 0) {
+        self.post("/graph/usages", body).await
+    }
+
+    /// One page of a target's usages, the most rows the API returns, sent
+    /// once: no retry and no replay (the route charges before it answers,
+    /// so a replay could charge twice). `offset` is the first row asked
+    /// for; it is sent only past the first page.
+    pub async fn graph_usages_page_once(
+        &self,
+        target_id: &str,
+        target_type: &str,
+        project_id: Uuid,
+        offset: usize,
+    ) -> Result<serde_json::Value> {
+        let mut body = serde_json::json!({
+            "target_id": target_id,
+            "target_type": target_type,
+            "project_id": project_id.to_string(),
+            "limit": GRAPH_USAGES_MAX_LIMIT,
+        });
+        if offset > 0 {
             body["offset"] = serde_json::json!(offset);
         }
-        Ok(body)
+        self.post_once("/graph/usages", body).await
     }
 
     /// Find contradictions in decisions.
@@ -25734,10 +25696,6 @@ pub struct GraphImpactParams {
     pub project_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change_type: Option<String>,
-    /// How many levels of callers a `modify` walk follows (the API clamps
-    /// it to 1..=10 and walks 10 when none is sent).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_depth: Option<i64>,
 }
 
 /// Graph related nodes parameters.

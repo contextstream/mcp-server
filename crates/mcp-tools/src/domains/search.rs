@@ -9048,18 +9048,6 @@ fn mark_local_overlay(item: &mut mcp_types::api::SearchResult) {
 /// can't be resolved locally, e.g. remote/hosted searches) are always kept so
 /// this never prunes legitimately-remote hits. Returns the number removed and
 /// refreshes `response.total`/`paths` to match.
-/// Whether a row's path is one this checkout still has and does not
-/// ignore. A path that does not resolve under the folder is kept: no
-/// trustworthy judgement can be made of it.
-fn local_result_path_kept(folder_path: &Path, file_path: &str) -> bool {
-    let Some(local_path) = local_result_path(folder_path, file_path) else {
-        return true;
-    };
-    let relative = local_path.strip_prefix(folder_path).unwrap_or(&local_path);
-    !ContextStreamClient::ingest_ignores_relative_path(folder_path, &relative.to_string_lossy())
-        && (local_path.exists() || is_artifact_like_path(&relative.to_string_lossy()))
-}
-
 fn prune_deleted_file_results(response: &mut SearchResponse, folder_path: &Path) -> usize {
     let before = response.results.len();
     let mut removed_paths: HashSet<String> = HashSet::new();
@@ -9071,7 +9059,17 @@ fn prune_deleted_file_results(response: &mut SearchResponse, folder_path: &Path)
         let Some(file_path) = item.file_path.as_deref() else {
             return true;
         };
-        if local_result_path_kept(folder_path, file_path) {
+        // Only prune when the path resolves under the local folder; otherwise
+        // we can't make a trustworthy existence judgement (keep it).
+        let Some(local_path) = local_result_path(folder_path, file_path) else {
+            return true;
+        };
+        let relative = local_path.strip_prefix(folder_path).unwrap_or(&local_path);
+        if !ContextStreamClient::ingest_ignores_relative_path(
+            folder_path,
+            &relative.to_string_lossy(),
+        ) && (local_path.exists() || is_artifact_like_path(&relative.to_string_lossy()))
+        {
             return true;
         }
         removed_paths.insert(file_path.to_string());
@@ -9615,9 +9613,83 @@ const RELATED_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_mi
 /// slowest related project, so one slow related project held the whole answer.
 const RELATED_GRACE_AFTER_PRIMARY: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// How long a structure question waits for the code graph's answer before
+/// How long a callers question waits for the code graph's answer before
 /// the ordinary search answers it.
 const STRUCTURE_WAIT: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+/// Whether this checkout has the file and does not ignore it. A path that
+/// does not resolve under the folder is not one it has.
+fn local_path_visible(folder_path: &Path, file_path: &str) -> bool {
+    local_result_path(folder_path, file_path).is_some_and(|local_path| {
+        let relative = local_path.strip_prefix(folder_path).unwrap_or(&local_path);
+        local_path.exists()
+            && !ContextStreamClient::ingest_ignores_relative_path(
+                folder_path,
+                &relative.to_string_lossy(),
+            )
+    })
+}
+
+/// The project a graph answer may be given for: the session's own (`own`,
+/// when the scope step neither replaced nor corrected it), when the request
+/// named no other project, the search goes to it first, and the session's
+/// checkout, where its project is known, is that project's.
+fn graph_answer_project(
+    own: Option<Uuid>,
+    asked: Option<Uuid>,
+    searched_first: Option<Uuid>,
+    of_checkout: [Option<Uuid>; 2],
+) -> Option<Uuid> {
+    own.filter(|own| {
+        asked.is_none_or(|asked| asked == *own)
+            && searched_first == Some(*own)
+            && of_checkout.iter().flatten().all(|project| project == own)
+    })
+}
+
+/// A graph answer that fits the answer's size limit whole: at most `limit`
+/// callers, as many as fit with every field, and as many of the matched
+/// definitions as leave room for one. The size cut is asked before the
+/// answer is built, so it finds nothing to cut afterwards and the
+/// continuation is the row after the last row shown. `None` when not even
+/// one caller fits.
+fn fit_graph_answer(
+    page: &crate::domains::search_structure::CallersPage,
+    limit: usize,
+    minimal: bool,
+) -> Option<(String, Value)> {
+    let fits = |shown: usize, listed: usize| {
+        let (text, structured) = page.render(shown, listed, minimal);
+        let (kept_text, kept) = budget_search_tool_payload(text.clone(), structured.clone());
+        (kept_text == text && kept == structured).then_some((text, structured))
+    };
+    let most = page.callers.len().min(limit.max(1));
+    let mut listed = page
+        .matched
+        .len()
+        .min(crate::domains::search_structure::MATCHED_LISTED_MAX);
+    loop {
+        if let Some(mut best) = fits(1, listed) {
+            // The most callers that fit: fewer callers are never larger.
+            let (mut low, mut high) = (1, most);
+            while low < high {
+                let middle = low + (high - low).div_ceil(2);
+                match fits(middle, listed) {
+                    Some(answer) => {
+                        best = answer;
+                        low = middle;
+                    }
+                    None => high = middle - 1,
+                }
+            }
+            return Some(best);
+        }
+        if listed == 0 {
+            return None;
+        }
+        listed /= 2;
+    }
+}
 
 struct RelatedProjectHits {
     project: crate::domains::working_set::RelatedProject,
@@ -14692,140 +14764,118 @@ impl SearchTool {
                 requested_mode,
                 SearchMode::Team | SearchMode::Refactor | SearchMode::Crawl
             );
-        // A question that asks by its form who calls a named symbol, or what
-        // changing it breaks, is answered from the code graph when the caller
-        // left the mode to the tool: one API request (the graph's usages or
-        // its impact analysis), no ranked search. When the graph cannot
-        // answer for sure, the ordinary search answers; it says so in a line
-        // only when the graph holds the symbol and lists no caller of it.
-        // The graph answer holds names and locations: a request for more
-        // (the full or explained answer, content, context lines, memory or
-        // VCS rows) takes the ordinary path.
-        let graph_format = input
+        // "Who calls X", X one function written as code, is answered from
+        // the code graph when the caller left the mode to the tool and asked
+        // for nothing a graph answer does not hold (content, context lines,
+        // memory or VCS rows, a file type filter, a cursor), and the checkout
+        // has no edits the graph has not seen. Whatever the graph cannot say
+        // for sure is the ordinary search below, unchanged.
+        let graph_can_serve = input
             .output_format
             .as_deref()
-            .is_none_or(|format| format == "minimal");
-        let graph_can_serve = graph_format
+            .is_none_or(|format| format == "minimal")
+            && match input.mode.as_deref().map(str::trim) {
+                None | Some("") => state.default_search_mode.is_none(),
+                Some(mode) => mode.eq_ignore_ascii_case("auto"),
+            }
             && input.explain != Some(true)
             && input.include_content != Some(true)
             && input.include_memory != Some(true)
             && input.include_vcs != Some(true)
             && input.context_lines.is_none_or(|lines| lines <= 0)
             && input.content_max_chars.is_none()
-            && input.query_vector.is_none();
-        // The graph is asked about the search's own project only: never a
-        // related project in its place.
-        let graph_project = candidate_project_ids.first().copied().flatten();
-        // Only a call that leaves the mode to the tool: no mode (and no mode
-        // configured for the workspace), or `auto`.
-        let caller_left_mode = match input.mode.as_deref().map(str::trim) {
-            None | Some("") => state.default_search_mode.is_none(),
-            Some(mode) => mode.eq_ignore_ascii_case("auto"),
-        };
-        let asks_the_graph = matches!(
-            crate::domains::search_query_kind::query_kind(&input.query),
-            QueryKind::Callers | QueryKind::Impact
-        );
-        // What the graph cannot honour is left to the ordinary search: a
-        // file type filter, a cursor, local edits the graph does not hold, a
-        // page past the first unless it is of callers and the usages
-        // endpoint has been seen to page.
-        let graph_offset = input.offset.unwrap_or(0).max(0) as usize;
-        let structure_question = (caller_left_mode && asks_the_graph)
+            && input.query_vector.is_none()
+            && input.cursor.is_none()
+            && input.file_types.as_ref().is_none_or(Vec::is_empty)
+            && !folder_has_drift;
+        let structure_question = graph_can_serve
             .then(|| crate::domains::search_structure::structure_question(&input.query))
-            .flatten()
-            .filter(|question| {
-                graph_can_serve
-                    && input.cursor.is_none()
-                    && (graph_offset == 0
-                        || (question.ask
-                            == crate::domains::search_structure::StructureAsk::Callers
-                            && graph_project.is_some_and(
-                                crate::domains::search_structure::usages_endpoint_pages,
-                            )))
-                    && input.file_types.as_ref().is_none_or(Vec::is_empty)
-                    && !folder_has_drift
-            });
+            .flatten();
+        // Only the session's own project, asked without naming another and
+        // neither replaced nor corrected on the way; and only when the
+        // session's checkout, if it has one, is that project's.
+        let graph_project = graph_answer_project(
+            state.project_id.filter(|_| {
+                !names_other_workspace
+                    && shared_scope.note.is_none()
+                    && local_twin_redirect.is_none()
+            }),
+            requested_explicit_project_id,
+            candidate_project_ids.first().copied().flatten(),
+            [resolved_folder_project_id, local_index_project_id],
+        );
         let mut graph_note: Option<String> = None;
         if let (Some(question), Some(project)) = (structure_question, graph_project) {
-            let outcome = {
+            use crate::domains::search_structure::{GraphFallback, GraphMiss};
+            let graph_offset = input.offset.unwrap_or(0).max(0) as usize;
+            let asked = {
                 let _graph_stage = StageTimer::new("graph_wait_ms");
                 tokio::time::timeout(
                     STRUCTURE_WAIT,
                     crate::domains::search_structure::answer_structure_question(
                         &self.client,
-                        workspace_id,
                         project,
-                        question,
+                        &question,
                         graph_offset,
                     ),
                 )
                 .await
             };
-            // Rows in paths this checkout ignores or no longer has are left
-            // out, as the ordinary search leaves them out.
             let local_folder = session_folder_path
                 .as_deref()
                 .map(Path::new)
                 .filter(|folder| local_files_allowed && folder.is_dir());
-            let outcome = match outcome {
-                Ok(Ok(mut answer)) => {
-                    if let Some(folder) = local_folder {
-                        answer.keep_rows(|file_path| local_result_path_kept(folder, file_path));
-                    }
-                    if answer.rows.is_empty() {
-                        Ok(Err(crate::domains::search_structure::GraphMiss::from(
-                            crate::domains::search_structure::GraphFallback::LocallyExcluded,
-                        )))
-                    } else {
-                        // The working set's related projects are not in a
-                        // graph answer.
-                        let related = candidate_project_ids
-                            .iter()
-                            .skip(1)
-                            .flatten()
-                            .filter(|id| shared_scope.related_project_ids.contains(id))
-                            .count();
-                        if related > 0 {
-                            answer.scope_note = Some(format!(
-                                "This answer covers this project only: {related} related project{} of the working set {} not searched (search with mode=\"hybrid\" to include them).",
-                                if related == 1 { "" } else { "s" },
-                                if related == 1 { "was" } else { "were" },
-                            ));
-                        }
-                        Ok(Ok(answer))
-                    }
-                }
-                other => other,
-            };
-            match outcome {
-                Ok(Ok(answer)) => {
-                    record_stage("graph_outcome", Value::from("answered"));
-                    record_stage("graph_answer", Value::from(answer.question.ask.as_str()));
-                    record_stage("graph_rows", Value::from(answer.rows.len() as u64));
+            let answered = asked
+                .unwrap_or_else(|_| Err(GraphFallback::Timeout.into()))
+                .and_then(|page| {
                     let limit = resolved_limit.unwrap_or(10).clamp(1, 100) as usize;
-                    let minimal = input
-                        .output_format
-                        .as_deref()
-                        .is_some_and(|format| format == "minimal");
-                    let (text, structured) = answer.render(&input.query, limit, minimal);
-                    let (text, structured) = budget_search_tool_payload(text, structured);
-                    record_stage_ms("handler_ms", handler_started.elapsed());
-                    return Ok(apply_search_wire_tokenizer(
+                    let minimal = input.output_format.as_deref() == Some("minimal");
+                    let (text, structured) =
+                        fit_graph_answer(&page, limit, minimal).ok_or(GraphFallback::DoesNotFit)?;
+                    let shown = structured["results"].as_array().map_or(0, Vec::len);
+                    // All of the answer's paths are in the checkout, or the
+                    // answer is not given: nothing is pruned or recounted.
+                    if local_folder.is_some_and(|folder| {
+                        !page
+                            .paths(shown)
+                            .all(|path| local_path_visible(folder, path))
+                    }) {
+                        return Err(GraphMiss::from(GraphFallback::LocalPaths));
+                    }
+                    let result = apply_search_wire_tokenizer(
                         bounded_existing_search_tool_result(ToolResult::with_structured(
-                            text, structured,
+                            text.clone(),
+                            structured.clone(),
                         )),
                         &wire_tokenizer_policy,
-                    ));
+                    );
+                    // Nothing was cut after the answer was built.
+                    let sent = result.structured_content.as_ref();
+                    if search_result_text(&result) != text
+                        || sent.map(|sent| &sent["results"]) != Some(&structured["results"])
+                        || sent.map(|sent| &sent["next_offset"]) != Some(&structured["next_offset"])
+                    {
+                        return Err(GraphMiss::from(GraphFallback::DoesNotFit));
+                    }
+                    Ok((result, shown))
+                });
+            match answered {
+                Ok((result, shown)) => {
+                    record_stage("graph_outcome", Value::from("answered"));
+                    record_stage("graph_rows", Value::from(shown as u64));
+                    record_stage_ms("handler_ms", handler_started.elapsed());
+                    return Ok(result);
                 }
-                Ok(Err(miss)) => {
+                Err(miss) => {
                     record_stage("graph_outcome", Value::from(miss.why.as_str()));
-                    graph_note = miss.note;
+                    // A page that was asked for by its offset and did not
+                    // come is said: the rows below continue nothing.
+                    graph_note = miss.note.or_else(|| {
+                        (graph_offset > 0 && miss.why != GraphFallback::Unaddressable).then(|| {
+                            format!("The code graph gave no page at offset {graph_offset}.")
+                        })
+                    });
                 }
-                Err(_) => record_stage(
-                    "graph_outcome",
-                    Value::from(crate::domains::search_structure::GraphFallback::Timeout.as_str()),
-                ),
             }
         }
         let mut related_pass = related_pass_allowed
@@ -16229,7 +16279,7 @@ impl SearchTool {
         }
         if let Some(note) = graph_note.as_deref() {
             text.push_str(note);
-            text.push('\n');
+            text.push_str(" The rows below are the ordinary search.\n");
         }
         if let Some(banner) = literal_banner.as_deref().filter(|_| !strict_answer) {
             text.push_str(banner);
@@ -17557,6 +17607,9 @@ impl SearchTool {
         }
         let mut structured = structured;
         if let Some(object) = structured.as_object_mut() {
+            if let Some(note) = graph_note.as_deref() {
+                object.insert("code_graph_note".to_string(), Value::from(note));
+            }
             object.insert(
                 PAGE_KEY.to_string(),
                 serde_json::json!({
@@ -17571,7 +17624,11 @@ impl SearchTool {
         // Store in warm cache so the next identical non-local call can
         // short-circuit via the [SEARCH_CACHED] path. Cached value is the
         // rendered (text, structured) pair so the repeat call doesn't re-render.
-        if use_search_cache && checkout_scope_confirmed && search_answer_is_cacheable(&result) {
+        if use_search_cache
+            && checkout_scope_confirmed
+            && graph_note.is_none()
+            && search_answer_is_cacheable(&result)
+        {
             put_search_cache(cache_key.clone(), (text.clone(), structured.clone()));
         }
 

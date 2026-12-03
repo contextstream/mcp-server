@@ -90,6 +90,9 @@ fn line_count(text: &str) -> usize {
 struct Api {
     url: String,
     context: Arc<Mutex<String>>,
+    /// What `GET /api/v1/context` (the session-start hook's startup context)
+    /// is answered with.
+    startup: Arc<Mutex<Value>>,
     requests: Arc<Mutex<Vec<(String, String)>>>,
 }
 
@@ -98,17 +101,25 @@ impl Api {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let context = Arc::new(Mutex::new(text.render()));
+        let startup = Arc::new(Mutex::new(json!({
+            "recent_decisions": [
+                {"title": "Decision number 1"},
+                {"title": "Decision number 2"},
+                {"title": "Decision number 3"},
+            ]
+        })));
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let (serving, seen) = (context.clone(), requests.clone());
+        let (serving, seen, starting) = (context.clone(), requests.clone(), startup.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (serving, seen) = (serving.clone(), seen.clone());
-                std::thread::spawn(move || answer(stream, &serving, &seen));
+                let (serving, seen, starting) = (serving.clone(), seen.clone(), starting.clone());
+                std::thread::spawn(move || answer(stream, &serving, &seen, &starting));
             }
         });
         Self {
             url,
             context,
+            startup,
             requests,
         }
     }
@@ -129,7 +140,12 @@ impl Api {
     }
 }
 
-fn answer(mut stream: TcpStream, context: &Mutex<String>, requests: &Mutex<Vec<(String, String)>>) {
+fn answer(
+    mut stream: TcpStream,
+    context: &Mutex<String>,
+    requests: &Mutex<Vec<(String, String)>>,
+    startup: &Mutex<Value>,
+) {
     let mut request = Vec::new();
     let mut chunk = [0; 4096];
     let header_end = loop {
@@ -165,8 +181,12 @@ fn answer(mut stream: TcpStream, context: &Mutex<String>, requests: &Mutex<Vec<(
         .unwrap_or_default()
         .to_string();
     let sent = String::from_utf8_lossy(&request[header_end..]).to_string();
-    requests.lock().unwrap().push((path, sent));
-    let body = json!({ "data": { "context": *context.lock().unwrap() } }).to_string();
+    requests.lock().unwrap().push((path.clone(), sent));
+    let body = if path.starts_with("/api/v1/context?") {
+        startup.lock().unwrap().to_string()
+    } else {
+        json!({ "data": { "context": *context.lock().unwrap() } }).to_string()
+    };
     let _ = write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -946,4 +966,254 @@ fn codex_is_throttled_like_claude_code_and_other_formats_are_not() {
     assert!(first.contains(&text.render()));
     assert_eq!(cline(), first);
     assert_eq!(cline(), first);
+}
+
+const WORKSPACE: &str = "17ab6543-59d3-4a97-a57e-6add460d98ae";
+const PROJECT: &str = "fe106dc3-6903-4d62-b0b3-c33d33f19f71";
+
+impl Sandbox {
+    /// A machine as setup leaves it for Claude Code: the rules block in the
+    /// global rules file, the folder linked to a project, its index built.
+    fn set_up_for_claude_code(&self) {
+        let home = self.home.path();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(
+            home.join(".claude/CLAUDE.md"),
+            "<contextstream>\n<!-- contextstream-rules-hash: 0123456789abcdef -->\n# ContextStream Rules\n</contextstream>\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.join(".contextstream")).unwrap();
+        std::fs::write(
+            home.join(".contextstream/config.json"),
+            json!({"workspace_id": WORKSPACE, "project_id": PROJECT}).to_string(),
+        )
+        .unwrap();
+        let mut projects = serde_json::Map::new();
+        projects.insert(
+            home.to_string_lossy().to_string(),
+            json!({"indexed_at": "2099-01-01T00:00:00Z"}),
+        );
+        std::fs::write(
+            home.join(".contextstream/indexed-projects.json"),
+            json!({ "projects": projects }).to_string(),
+        )
+        .unwrap();
+    }
+
+    /// The session-start hook's context for `session`.
+    fn session_start(&self, api: &Api, session: &str) -> String {
+        let input = json!({
+            "hook_event_name": "SessionStart",
+            "session_id": session,
+            "source": "startup",
+            "cwd": self.home.path(),
+        });
+        let stdout = self.hook("session-start", input, Some(api), &[]);
+        let output: Value = serde_json::from_str(stdout.trim()).expect("session-start JSON");
+        output["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no session-start context: {output}"))
+            .to_string()
+    }
+
+    /// A prompt hook's context, which may be none at all.
+    fn prompt_context(&self, api: &Api, session: &str) -> String {
+        let input = json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": session,
+            "cwd": self.home.path(),
+            "prompt": "Explain this module.",
+        });
+        let stdout = self.hook("user-prompt-submit", input, Some(api), &[]);
+        if stdout.trim().is_empty() {
+            return String::new();
+        }
+        let output: Value = serde_json::from_str(stdout.trim()).expect("prompt hook JSON");
+        output["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+}
+
+/// The session-start text is read again by every model call of the session.
+/// For a linked folder with its index built and three recent decisions, in a
+/// Claude Code that loads the rules block, 1.0.140 wrote 881 bytes: a
+/// title, the `init` call with a sentence before and after it, a sentence on
+/// the index, the decisions (which the prompt hook delivers too) and the
+/// start-of-session paragraph the rules already carry. It now writes at most
+/// half of that. Printed with `--nocapture`.
+#[test]
+fn the_session_start_text_is_at_most_half_of_what_1_0_140_wrote() {
+    const BYTES_1_0_140: usize = 881;
+    let api = Api::start(&HookText::new());
+    // A workspace with no preferences, lessons or coached rules yet.
+    *api.context.lock().unwrap() =
+        "[CONTEXTSTREAM] Default: call context(user_message=\"...\") first. For quick read-only turns, direct read-only calls are allowed.\n[DECISION] (today old) Decision number 1\n[DECISION] (today old) Decision number 2\n[DECISION] (today old) Decision number 3".to_string();
+    let sandbox = Sandbox::new();
+    sandbox.set_up_for_claude_code();
+    let started = sandbox.session_start(&api, "budget-session");
+    println!("session-start text: {} bytes\n{started}", started.len());
+    // What an agent starts from is there: the call, with this folder's ids.
+    assert!(
+        started.contains(&format!(
+            "workspace_id=\"{WORKSPACE}\", project_id=\"{PROJECT}\", context_hint=\"<the user's message>\")"
+        )),
+        "{started}"
+    );
+    assert!(
+        started.contains("mcp__contextstream__init(folder_path=\""),
+        "{started}"
+    );
+    assert!(
+        started.len() * 2 <= BYTES_1_0_140,
+        "the session-start text is {} bytes",
+        started.len()
+    );
+}
+
+/// What the session-start hook printed is in the session: the first prompt's
+/// hook text does not print it again, and it announces no "shown earlier"
+/// count for text that is right above it. What session start did not print
+/// (the API's reminder of the default workflow, the decisions, the note about
+/// the session id) is delivered.
+#[test]
+fn the_first_prompt_after_session_start_repeats_nothing_the_session_holds() {
+    let text = HookText::new();
+    let api = Api::start(&text);
+    let sandbox = Sandbox::new();
+    sandbox.set_up_for_claude_code();
+
+    let started = sandbox.session_start(&api, "held-session");
+    let mut standing: Vec<String> = text.preferences.clone();
+    standing.extend(
+        (1..=5).map(|n| format!("[LESSONS_WARNING] Lesson {n} — check it before you ship")),
+    );
+    standing.push(COACHING_HEADER.to_string());
+    standing.extend(text.coaching.iter().cloned());
+    for line in &standing {
+        assert!(
+            started.contains(line.as_str()),
+            "session start lacks {line}\n{started}"
+        );
+    }
+    assert!(!started.contains("Decision number"), "{started}");
+
+    let first = sandbox.prompt_context(&api, "held-session");
+    println!(
+        "first prompt after session start: {} bytes\n{first}",
+        first.len()
+    );
+    for line in &standing {
+        assert!(
+            !first.contains(line.as_str()),
+            "the prompt repeats {line}\n{first}"
+        );
+    }
+    // The API's own reminder was not printed at session start, so it is here.
+    assert_eq!(
+        first.matches("[CONTEXTSTREAM] Default:").count(),
+        1,
+        "{first}"
+    );
+    assert!(!first.contains("Standing guidance"), "{first}");
+    for decision in &text.decisions {
+        assert!(first.contains(decision.as_str()), "{first}");
+    }
+    assert!(
+        first.contains("[HOOK CONTEXT] Reuse the same session_id"),
+        "{first}"
+    );
+
+    // From the second prompt on, the usual one line stands for all of it.
+    let second = sandbox.prompt_context(&api, "held-session");
+    assert!(
+        second.starts_with("[CONTEXTSTREAM] Standing guidance (") && line_count(&second) == 1,
+        "{second}"
+    );
+
+    // A session that never ran the session-start hook still gets everything.
+    let other = sandbox.prompt_context(&api, "other-session");
+    for line in &standing {
+        assert!(other.contains(line.as_str()), "{other}");
+    }
+}
+
+/// Session start marks as delivered only what it printed. A line of the API's
+/// hook context that it does not print reaches the agent with the first
+/// prompt, once, whatever it says.
+#[test]
+fn unrecognized_default_instruction_is_delivered_once() {
+    let api = Api::start(&HookText::new());
+    let line = "[CONTEXTSTREAM] Default: call context(user_message=\"...\") first. Confirm the project with the user before any write.";
+    *api.context.lock().unwrap() =
+        format!("{line}\n[PREFERENCE] style: rule_1: {{\"value\":\"choice 1\"}}");
+    let sandbox = Sandbox::new();
+    sandbox.set_up_for_claude_code();
+    let started = sandbox.session_start(&api, "default-line");
+    let first = sandbox.prompt_context(&api, "default-line");
+    let second = sandbox.prompt_context(&api, "default-line");
+    let shown = [&started, &first, &second]
+        .iter()
+        .map(|text| {
+            text.matches("Confirm the project with the user before any write.")
+                .count()
+        })
+        .sum::<usize>();
+    assert_eq!(
+        shown, 1,
+        "session start:\n{started}\nfirst prompt:\n{first}\nsecond:\n{second}"
+    );
+    assert!(first.contains(line), "{first}");
+    // The preference session start printed is not printed again.
+    assert!(started.contains("[PREFERENCE] style: rule_1"), "{started}");
+    assert!(!first.contains("[PREFERENCE] style: rule_1"), "{first}");
+}
+
+/// A decision the API flags as conflicting with another is named at session
+/// start, with the decision it conflicts with, also when the prompt hook's
+/// own answer carries no decision at all.
+#[test]
+fn startup_conflict_survives_missing_prompt_decision() {
+    let api = Api::start(&HookText::new());
+    *api.context.lock().unwrap() =
+        "[CONTEXTSTREAM] Default: call context(user_message=\"...\") first.".to_string();
+    *api.startup.lock().unwrap() = json!({
+        "recent_decisions": [
+            {"title": "Decision number 1"},
+            {"title": "Retry a failed job three times", "possible_conflicts": [
+                {"summary": "Never retry a payment job", "relation": "contradicts"}
+            ]},
+        ]
+    });
+    let sandbox = Sandbox::new();
+    sandbox.set_up_for_claude_code();
+    let started = sandbox.session_start(&api, "conflict");
+    assert!(
+        started.contains("Retry a failed job three times"),
+        "{started}"
+    );
+    assert!(started.contains("Never retry a payment job"), "{started}");
+    // A decision without a conflict is left to the prompt hook, as before.
+    assert!(!started.contains("Decision number 1"), "{started}");
+    let first = sandbox.prompt_context(&api, "conflict");
+    assert!(!first.contains("Retry a failed job"), "{first}");
+}
+
+/// A session-start hook that cannot record what it printed still prints it,
+/// and the next prompt then delivers everything: a failed record never costs
+/// the session its rules.
+#[test]
+fn startup_delivers_standing_rules_when_the_record_cannot_be_written() {
+    let text = HookText::new();
+    let api = Api::start(&text);
+    let sandbox = Sandbox::new();
+    sandbox.set_up_for_claude_code();
+    // The state folder's place is taken by a file: nothing can be recorded.
+    std::fs::write(sandbox.state_dir(), "not a folder").unwrap();
+    let started = sandbox.session_start(&api, "unrecorded");
+    assert!(started.contains(text.preferences[0].as_str()), "{started}");
+    assert!(started.contains(COACHING_HEADER), "{started}");
+    let first = sandbox.prompt_context(&api, "unrecorded");
+    assert!(first.contains(text.preferences[0].as_str()), "{first}");
 }

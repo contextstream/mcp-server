@@ -2976,9 +2976,14 @@ impl GraphTool {
                 )
                 .await?;
 
+                // Up to the API's maximum unless the caller asks for fewer.
+                let limit = input
+                    .limit
+                    .unwrap_or(mcp_client::GRAPH_USAGES_MAX_LIMIT)
+                    .clamp(1, mcp_client::GRAPH_USAGES_MAX_LIMIT);
                 let result = self
                     .client
-                    .graph_usages(&target_id, &target_type, scope.project_id, input.limit)
+                    .graph_usages(&target_id, &target_type, scope.project_id, Some(limit))
                     .await?;
 
                 let usages_count = result
@@ -2987,14 +2992,26 @@ impl GraphTool {
                     .map(|a| a.len())
                     .unwrap_or(0);
 
-                let mut text = if target_type == "any" {
-                    format!("Found {usages_count} usages of \"{target_id}\".\n\n")
+                // The API's `total_count` is the number of rows it returned:
+                // a full page is no total, the list may be longer.
+                let full_page = usages_count as i64 >= limit;
+                let counted = if full_page {
+                    format!("at least {usages_count}")
                 } else {
-                    format!(
-                        "Found {} usages of {} \"{}\".\n\n",
-                        usages_count, target_type, target_id
-                    )
+                    usages_count.to_string()
                 };
+                let what = if target_type == "any" {
+                    format!("\"{target_id}\"")
+                } else {
+                    format!("{target_type} \"{target_id}\"")
+                };
+                let mut text = format!("Found {counted} usages of {what}.");
+                if full_page {
+                    text.push_str(&format!(
+                        " The graph returns at most {limit} at a time, so the list may be longer."
+                    ));
+                }
+                text.push_str("\n\n");
 
                 if let Some(usages_arr) = result.get("usages").and_then(|v| v.as_array()) {
                     for (i, usage) in usages_arr.iter().take(20).enumerate() {

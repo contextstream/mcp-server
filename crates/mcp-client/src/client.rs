@@ -19230,7 +19230,7 @@ impl ContextStreamClient {
         target_id: &str,
         target_type: &str,
         project_id: Option<Uuid>,
-        _limit: Option<i64>,
+        limit: Option<i64>,
     ) -> Result<serde_json::Value> {
         let config = self.config.read().await;
         let proj_id = project_id.or(config.default_project_id).ok_or_else(|| {
@@ -19238,11 +19238,15 @@ impl ContextStreamClient {
         })?;
         drop(config);
 
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "target_id": target_id,
             "target_type": target_type,
             "project_id": proj_id.to_string(),
         });
+        // The API returns 25 rows unless asked for more, and at most 100.
+        if let Some(limit) = limit {
+            body["limit"] = serde_json::json!(limit.clamp(1, GRAPH_USAGES_MAX_LIMIT));
+        }
         self.post("/graph/usages", body).await
     }
 
@@ -26052,6 +26056,9 @@ fn normalize_degraded_reply(mut reply: serde_json::Value) -> serde_json::Value {
     }
     reply
 }
+
+/// The most rows the graph's usages endpoint returns in one answer.
+pub const GRAPH_USAGES_MAX_LIMIT: i64 = 100;
 
 /// A success status with a body ContextStream's API never sends (an HTML
 /// login page, plain text): something else answered at the API URL (#420).

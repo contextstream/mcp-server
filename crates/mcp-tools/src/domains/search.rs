@@ -14837,7 +14837,12 @@ impl SearchTool {
             .as_deref()
             .is_none_or(|format| format == "minimal")
             && match input.mode.as_deref().map(str::trim) {
-                None | Some("") => state.default_search_mode.is_none(),
+                // No mode named: the workspace's default decides, and a
+                // default of `auto` leaves the mode to the tool as none does.
+                None | Some("") => state
+                    .default_search_mode
+                    .as_deref()
+                    .is_none_or(|mode| mode.trim().eq_ignore_ascii_case("auto")),
                 Some(mode) => mode.eq_ignore_ascii_case("auto"),
             }
             && input.explain != Some(true)

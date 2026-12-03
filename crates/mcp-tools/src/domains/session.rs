@@ -4001,7 +4001,7 @@ impl ToolHandler for InitTool {
             )
             .string_enum(
                 "detail",
-                "full: the whole answer (project brief, reminders, whole lesson records). Default compact: ids, scope, resume hint, short lessons and decisions.",
+                "full: the whole answer. Default compact.",
                 &["compact", "full"],
                 false,
             )
@@ -11232,12 +11232,12 @@ impl ToolHandler for SessionCaptureTool {
             .string("content", "Full content/body", true)
             .string(
                 "rationale",
-                "For a decision: why it was made, as it was stated. Stored with the event. Leave out when no reason was stated.",
+                "For a decision: why it was made, as stated. Leave out when no reason was given.",
                 false,
             )
             .array(
                 "alternatives",
-                "For a decision: the options considered and not taken. Stored with the event.",
+                "For a decision: the options considered and not taken.",
                 "string",
                 false,
             )

@@ -1331,9 +1331,15 @@ mod metadata_tests {
         let metadata = tool.metadata();
         assert_eq!(metadata.title, "Search Codebase");
         assert!(metadata.description.contains("Search"));
-        assert!(metadata.description.contains("auto"));
-        assert!(metadata.description.contains("semantic"));
-        assert!(metadata.description.contains("guided"));
+        // The modes are said once, on the `mode` parameter the description names.
+        assert!(metadata.description.contains("`mode` lists the modes"));
+        let mode = tool.input_schema()["properties"]["mode"]["description"]
+            .as_str()
+            .expect("mode description")
+            .to_string();
+        for named in ["auto", "semantic", "guided", "exhaustive", "refactor", "pattern"] {
+            assert!(mode.contains(named), "the mode description lacks {named}");
+        }
         // Disambiguation: must clarify this is the ONLY tool for codebase/file search
         assert!(
             metadata

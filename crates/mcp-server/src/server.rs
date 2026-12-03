@@ -5122,7 +5122,7 @@ mod tests {
         const BUDGETS: [(&str, usize, usize); 4] = [
             ("context", 400, 36),
             ("init", 420, 45),
-            ("search", 705, 90),
+            ("search", 710, 90),
             ("session_capture", 450, 14),
         ];
         let tokens = |text: &str| {

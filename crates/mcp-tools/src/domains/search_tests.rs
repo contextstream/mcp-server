@@ -8555,6 +8555,17 @@ mod scope_widening_tests {
 
     impl RoutedServer {
         fn spawn(route: Route) -> Self {
+            Self::start(route, false)
+        }
+
+        /// The same, with every request answered on a thread of its own: a
+        /// route that waits holds no other request. A request is recorded
+        /// when it arrives.
+        fn spawn_concurrent(route: Route) -> Self {
+            Self::start(route, true)
+        }
+
+        fn start(route: Route, concurrent: bool) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind routed server");
             listener
                 .set_nonblocking(true)
@@ -8563,49 +8574,19 @@ mod scope_widening_tests {
             let requests = Arc::new(Mutex::new(Vec::new()));
             let stop = Arc::new(AtomicBool::new(false));
             let (recorded, stopped) = (requests.clone(), stop.clone());
+            let route = Arc::new(route);
             std::thread::spawn(move || {
                 while !stopped.load(Ordering::SeqCst) {
-                    let Ok((mut stream, _)) = listener.accept() else {
+                    let Ok((stream, _)) = listener.accept() else {
                         std::thread::sleep(std::time::Duration::from_millis(2));
                         continue;
                     };
-                    stream.set_nonblocking(false).ok();
-                    let mut request = Vec::new();
-                    let (line, body) = loop {
-                        let mut chunk = [0u8; 8_192];
-                        let read = stream.read(&mut chunk).unwrap_or(0);
-                        if read == 0 {
-                            break (String::new(), String::new());
-                        }
-                        request.extend_from_slice(&chunk[..read]);
-                        let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
-                            continue;
-                        };
-                        let headers = String::from_utf8_lossy(&request[..end]).to_string();
-                        let length = headers
-                            .lines()
-                            .find_map(|line| {
-                                let (name, value) = line.split_once(':')?;
-                                name.eq_ignore_ascii_case("content-length")
-                                    .then(|| value.trim().parse::<usize>().ok())
-                                    .flatten()
-                            })
-                            .unwrap_or(0);
-                        if request.len() >= end + 4 + length {
-                            let line = headers.lines().next().unwrap_or_default().to_string();
-                            let body = String::from_utf8_lossy(&request[end + 4..end + 4 + length])
-                                .to_string();
-                            break (line, body);
-                        }
-                    };
-                    let (status, response_body) = route(&line, &body);
-                    recorded.lock().unwrap().push((line, body));
-                    let response = format!(
-                        "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response_body}",
-                        if status == 200 { "OK" } else { "ERROR" },
-                        response_body.len(),
-                    );
-                    let _ = stream.write_all(response.as_bytes());
+                    if concurrent {
+                        let (route, recorded) = (route.clone(), recorded.clone());
+                        std::thread::spawn(move || Self::answer(stream, &route, &recorded, true));
+                    } else {
+                        Self::answer(stream, &route, &recorded, false);
+                    }
                 }
             });
             Self {
@@ -8613,6 +8594,57 @@ mod scope_widening_tests {
                 requests,
                 stop,
             }
+        }
+
+        /// Reads one request from `stream` and answers it with `route`.
+        fn answer(
+            mut stream: std::net::TcpStream,
+            route: &Route,
+            recorded: &Mutex<Vec<(String, String)>>,
+            record_on_arrival: bool,
+        ) {
+            stream.set_nonblocking(false).ok();
+            let mut request = Vec::new();
+            let (line, body) = loop {
+                let mut chunk = [0u8; 8_192];
+                let read = stream.read(&mut chunk).unwrap_or(0);
+                if read == 0 {
+                    break (String::new(), String::new());
+                }
+                request.extend_from_slice(&chunk[..read]);
+                let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&request[..end]).to_string();
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if request.len() >= end + 4 + length {
+                    let line = headers.lines().next().unwrap_or_default().to_string();
+                    let body =
+                        String::from_utf8_lossy(&request[end + 4..end + 4 + length]).to_string();
+                    break (line, body);
+                }
+            };
+            if record_on_arrival {
+                recorded.lock().unwrap().push((line.clone(), body.clone()));
+            }
+            let (status, response_body) = route(&line, &body);
+            if !record_on_arrival {
+                recorded.lock().unwrap().push((line, body));
+            }
+            let response = format!(
+                "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response_body}",
+                if status == 200 { "OK" } else { "ERROR" },
+                response_body.len(),
+            );
+            let _ = stream.write_all(response.as_bytes());
         }
 
         fn search_bodies(&self) -> Vec<Value> {
@@ -13503,6 +13535,29 @@ mod scope_widening_tests {
                 "pkg/hundred.go::HundredFn",
             );
         }
+        // A hundred callers, then five modules that import it: the second
+        // page holds other uses only, and is the last.
+        api = api.def("pkg/ends.go", "EndsInImportsFn", 1);
+        for n in 0..100 {
+            api = api.call(
+                &format!("e/c{n:03}.go"),
+                &format!("ends_{n:03}"),
+                7,
+                "pkg/ends.go::EndsInImportsFn",
+            );
+        }
+        for n in 0..5 {
+            let file = format!("z/i{n}.go");
+            api = api.edge(
+                &file,
+                &file,
+                &format!("i{n}.go"),
+                None,
+                "module",
+                "IMPORTS",
+                "pkg/ends.go::EndsInImportsFn",
+            );
+        }
         // Sixty callers, each in a file whose module also imports it.
         for n in 0..60 {
             let file = format!("m/n{n:02}.go");
@@ -14127,21 +14182,26 @@ mod scope_widening_tests {
         }
     }
 
-    /// A search tool on a local checkout of the project: `files` exist,
-    /// `secret/` is ignored.
-    async fn local_graph_tool(files: &[&str]) -> (tempfile::TempDir, RoutedServer, SearchTool) {
-        let temp = tempfile::tempdir().unwrap();
-        let (server, tool, _) =
-            checkout_graph_tool(temp.path(), files, graph_fixture(), false).await;
-        (temp, server, tool)
+    /// A search tool on a local checkout of the project, bound to it as
+    /// `init` binds it and opened at its root: `files` exist, `secret/` is
+    /// ignored. The checkout is in the home directory, and binding it
+    /// writes there: the test runs `in_a_child_process`.
+    #[cfg(unix)]
+    async fn local_graph_tool(files: &[&str]) -> (RoutedServer, SearchTool) {
+        let root = dirs::home_dir().unwrap().join("checkout");
+        let (server, tool, _) = checkout_graph_tool(&root, "", files, graph_fixture(), true).await;
+        (server, tool)
     }
 
     /// A search tool on a local checkout at `root` (made here) of a new
     /// project whose graph is `api`: `files` exist, `secret/` is ignored.
-    /// `pinned`: the checkout's own config binds it to the project, as
-    /// `init` writes it (this writes the home directory's mappings too).
+    /// The session is opened in the folder `opened_in` of the checkout
+    /// (`""`: its root). `pinned`: the checkout's own config binds its root
+    /// to the project, as `init` writes it (this writes the home
+    /// directory's mappings too).
     async fn checkout_graph_tool(
         root: &std::path::Path,
+        opened_in: &str,
         files: &[&str],
         api: GraphApi,
         pinned: bool,
@@ -14154,7 +14214,9 @@ mod scope_widening_tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, "a ranked row\n").unwrap();
         }
+        std::fs::create_dir_all(root.join(opened_in)).unwrap();
         let folder = root.canonicalize().unwrap().to_string_lossy().into_owned();
+        let opened = root.join(opened_in).canonicalize().unwrap();
         if pinned {
             mcp_session::auto_init::establish_folder_binding(
                 &folder,
@@ -14174,7 +14236,11 @@ mod scope_widening_tests {
         let client = ContextStreamClient::new(config.clone());
         let session = Arc::new(SessionManager::new(client.clone(), config));
         session
-            .update_scope(Some(workspace), Some(project), Some(folder))
+            .update_scope(
+                Some(workspace),
+                Some(project),
+                Some(opened.to_string_lossy().into_owned()),
+            )
             .await;
         let keeper = create_mock_index_keeper(&client, &session);
         let tool = SearchTool::new(
@@ -14191,15 +14257,19 @@ mod scope_widening_tests {
     /// definition's file that is deleted or ignored leaves the whole
     /// question to the ordinary search. Nothing is pruned or recounted, and
     /// no hidden path is shown.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_local_checkout_gets_the_whole_graph_answer_or_none() {
+        if !in_a_child_process("a_local_checkout_gets_the_whole_graph_answer_or_none", &[]) {
+            return;
+        }
         let files = [
             "pkg/local.go",
             "pkg/kept.go",
             "secret/hidden.go",
             "secret/def.go",
         ];
-        let (_temp, server, tool) = local_graph_tool(&files).await;
+        let (server, tool) = local_graph_tool(&files).await;
         let take_kept = take(&tool, &server, json!({"query": "who calls kept_fn"})).await;
         assert!(take_kept.graph_answered(), "{}", take_kept.text);
         assert!(
@@ -14237,10 +14307,14 @@ mod scope_widening_tests {
     /// in a file the checkout no longer has, and a first page of other uses
     /// of a function in an ignored file, take the ordinary search with no
     /// note; the same sentence about a file the checkout has is said.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_graph_sentence_names_no_path_the_checkout_hides() {
+        if !in_a_child_process("a_graph_sentence_names_no_path_the_checkout_hides", &[]) {
+            return;
+        }
         let files = ["pkg/local.go", "secret/vault.go", "secret/imports.go"];
-        let (_temp, server, tool) = local_graph_tool(&files).await;
+        let (server, tool) = local_graph_tool(&files).await;
         let take_kept = take(&tool, &server, json!({"query": "who calls idle_local_fn"})).await;
         assert!(take_kept.ordinary(), "{}", take_kept.text);
         assert!(
@@ -14272,33 +14346,46 @@ mod scope_widening_tests {
         }
     }
 
-    /// N5: "the code graph gave no page" is said only when it gave none. A
-    /// page the graph gave and the tool did not use (a caller's file the
-    /// checkout lacks, definitions not all read, another offset echoed, a
-    /// status that says the graph is behind) is never said to be no page,
-    /// nor anything else that reads as the end of the callers.
+    /// N5: a page the graph gave and the tool did not use (a caller's file
+    /// the checkout lacks, definitions not all read, another offset echoed,
+    /// a status that says the graph is behind) is never said to be no page,
+    /// nor anything else that reads as the end of the callers or asks for
+    /// the same page again. A hidden path says nothing at all.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_refused_page_is_not_called_no_page() {
+        if !in_a_child_process("a_refused_page_is_not_called_no_page", &[]) {
+            return;
+        }
         let mut files: Vec<String> = (0..60)
             .filter(|n| *n != 55)
             .map(|n| format!("m/n{n:02}.go"))
             .collect();
         files.push("pkg/mixed.go".to_string());
         let files: Vec<&str> = files.iter().map(String::as_str).collect();
-        let (_temp, server, tool) = local_graph_tool(&files).await;
+        let (server, tool) = local_graph_tool(&files).await;
         let page_two = json!({"query": "who calls MixedUsesFn", "limit": 100, "offset": 100});
         let take_local = take(&tool, &server, page_two.clone()).await;
         assert!(take_local.ordinary(), "{}", take_local.text);
         assert_eq!(take_local.sent.len(), 1);
         assert_eq!(take_local.stages["graph_outcome"], json!("local_paths"));
         assert!(
-            !take_local.text.contains("The code graph"),
+            !take_local.text.to_lowercase().contains("code graph"),
             "{}",
             take_local.text
         );
+        assert!(take_local.structured.get("code_graph_note").is_none());
         assert!(!take_local.wire.contains("m/n55.go"), "{}", take_local.wire);
 
-        let refused = "The code graph's page at offset 100 could not be used. The rows below are the ordinary search.";
+        let never = |take: &GraphTake, name: &str| {
+            let said = take
+                .text
+                .to_lowercase()
+                .replace("this does not mean there are no more callers", "");
+            for words in ["no page", "ask again", "no more callers", "no callers"] {
+                assert!(!said.contains(words), "{name}: {words}: {}", take.text);
+            }
+        };
         for (name, change) in [
             (
                 "definitions not all read",
@@ -14314,13 +14401,17 @@ mod scope_widening_tests {
             let take = &takes[0];
             assert!(take.ordinary(), "{name}: {}", take.text);
             assert_eq!(take.sent.len(), 1, "{name}");
-            assert!(!take.text.contains("gave no page"), "{name}: {}", take.text);
-            assert!(take.text.contains(refused), "{name}: {}", take.text);
+            assert!(
+                take.text.contains(NO_ANSWER_AT_100),
+                "{name}: {}",
+                take.text
+            );
+            never(take, name);
         }
 
         // A graph that is behind: the first question's page comes with the
-        // status read and is not used; the second sends nothing, and there
-        // the graph gave no page.
+        // status read and is not used; the second sends nothing. Neither is
+        // told of a page.
         let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
         let server = graph_server(project, workspace, Arc::new(graph_fixture()), "running");
         let (tool, session) = gateway_tool(&server.base_url);
@@ -14328,20 +14419,24 @@ mod scope_widening_tests {
             .update_scope(Some(workspace), Some(project), None)
             .await;
         let first = take(&tool, &server, page_two.clone()).await;
-        assert_eq!(first.sent.len(), 1);
-        assert!(first.text.contains(refused), "{}", first.text);
+        assert!(first.text.contains(NOT_CURRENT), "{}", first.text);
+        never(&first, "behind, asked");
         let mut again = page_two.clone();
         again["query"] = json!("who calls ManyCallersFn");
         let second = take(&tool, &server, again).await;
         assert_eq!(second.sent.len(), 0);
-        assert!(
-            second.text.contains(
-                "The code graph gave no page at offset 100. The rows below are the ordinary search."
-            ),
-            "{}",
-            second.text
-        );
+        assert!(second.text.contains(NOT_CURRENT), "{}", second.text);
+        never(&second, "behind, not asked");
     }
+
+    /// What an ordinary answer says when the graph, asked for a page by its
+    /// offset, is not current for the project.
+    const NOT_CURRENT: &str =
+        "The code graph is not current for this project. The rows below are the ordinary search.";
+
+    /// What it says when the graph was asked for the page at offset 100 and
+    /// gave no answer the tool could use.
+    const NO_ANSWER_AT_100: &str = "No code graph answer at offset 100; this does not mean there are no more callers. The rows below are the ordinary search.";
 
     /// Runs the test `test` (of this module) again in a child process with
     /// a home directory of its own and `env` set, and checks that it passed:
@@ -14394,7 +14489,7 @@ mod scope_widening_tests {
         let mut api = graph_fixture();
         api.projects = vec![other];
         let (server, tool, project) =
-            checkout_graph_tool(&root, &["pkg/local.go", "pkg/kept.go"], api, true).await;
+            checkout_graph_tool(&root, "", &["pkg/local.go", "pkg/kept.go"], api, true).await;
         for named in [
             project.to_string(),
             format!("  {project} "),
@@ -14869,12 +14964,11 @@ mod scope_widening_tests {
             takes[0].text
         );
         // Past the last row the graph gives an empty page: the ordinary
-        // search, and one line that says the page was not used (not that
-        // there is no page, nor that there are no more callers).
+        // search, and one line that says the graph lists no more callers.
         assert!(takes[1].ordinary(), "{}", takes[1].text);
         assert!(
             takes[1].text.contains(
-                "The code graph's page at offset 120 could not be used. The rows below are the ordinary search."
+                "The code graph lists no more callers of `pkg/mixed.go::MixedUsesFn` after usage row 120: it has 120 usage rows (calls and other uses) in all (this project's indexed graph only). The rows below are the ordinary search."
             ),
             "{}",
             takes[1].text
@@ -15134,6 +15228,449 @@ mod scope_widening_tests {
                 takes[3].rows().len(),
                 "{}",
                 takes[3].text
+            );
+        }
+    }
+
+    /// A graph server whose two routes take their time, each request
+    /// answered on a thread of its own: the status answers `status` (the
+    /// graph's state, or an HTTP error) after its milliseconds, the usages
+    /// route its answer (`true`) or a 500 after its own.
+    fn slow_graph_server(
+        project: Uuid,
+        workspace: Uuid,
+        status: (u64, std::result::Result<&'static str, u16>),
+        usages: (u64, bool),
+    ) -> RoutedServer {
+        let api = graph_fixture();
+        RoutedServer::spawn_concurrent(Box::new(move |line, body| {
+            let wait = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/graph/") && line.contains("/status") {
+                wait(status.0);
+                return match status.1 {
+                    Ok(state) => (200, api.status(state)),
+                    Err(code) => (code, json!({"error": "unavailable"}).to_string()),
+                };
+            }
+            if line.contains("/graph/usages") {
+                wait(usages.0);
+                if !usages.1 {
+                    return (500, json!({"error": "internal error"}).to_string());
+                }
+                return api.usages(body);
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({"results": [{"id": "a", "file_path": "docs/ranked_one.md", "start_line": 3,
+                                        "content": "a ranked row", "score": 0.9}], "total": 1})
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }))
+    }
+
+    /// A hosted search tool whose session is in `project`.
+    async fn hosted_graph_tool(
+        server: &RoutedServer,
+        workspace: Uuid,
+        project: Uuid,
+    ) -> SearchTool {
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        tool
+    }
+
+    /// The status read and the usages request are not waited for together.
+    /// A status that says the graph is being built, and a usages request
+    /// that fails, each leave the question to the ordinary search at once,
+    /// however long the other request takes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_question_settled_as_ordinary_search_does_not_wait_for_the_other_request() {
+        for (name, status, usages, outcome) in [
+            (
+                "the graph is being built",
+                (20, Ok("running")),
+                (700, true),
+                "stale",
+            ),
+            (
+                "the usages request fails",
+                (700, Ok("completed")),
+                (10, false),
+                "error",
+            ),
+        ] {
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let server = slow_graph_server(project, workspace, status, usages);
+            let tool = hosted_graph_tool(&server, workspace, project).await;
+            let take = take(&tool, &server, json!({"query": "who calls handle_request"})).await;
+            assert!(take.ordinary(), "{name}: {}", take.text);
+            assert_eq!(take.stages["graph_outcome"], json!(outcome), "{name}");
+            let waited = take.stages["graph_wait_ms"].as_u64().unwrap();
+            assert!(waited < 400, "{name}: waited {waited} ms");
+        }
+    }
+
+    /// A status read that takes longer than the question waits, with the
+    /// usages page already there: the ordinary search, and nothing said of
+    /// the graph (a page came, so nothing may say that none did, and what
+    /// it holds was not checked against the status). The status that was
+    /// not read in time is remembered: the next question sends nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_page_that_came_is_not_called_no_page_when_the_status_is_late() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = slow_graph_server(project, workspace, (1_200, Ok("completed")), (0, true));
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        let first = take(
+            &tool,
+            &server,
+            json!({"query": "who calls MixedUsesFn", "limit": 100, "offset": 100}),
+        )
+        .await;
+        assert!(first.ordinary(), "{}", first.text);
+        assert_eq!(first.sent.len(), 1);
+        assert!(
+            !first.text.to_lowercase().contains("code graph"),
+            "{}",
+            first.text
+        );
+        assert!(first.structured.get("code_graph_note").is_none());
+        let waited = first.stages["graph_wait_ms"].as_u64().unwrap();
+        assert!((800..1_000).contains(&waited), "waited {waited} ms");
+        let second = take(
+            &tool,
+            &server,
+            json!({"query": "who calls ManyCallersFn", "limit": 100, "offset": 100}),
+        )
+        .await;
+        assert!(second.ordinary(), "{}", second.text);
+        assert_eq!(second.sent.len(), 0);
+        assert_eq!(second.stages["graph_billed"], json!(0));
+        assert!(
+            !second.text.to_lowercase().contains("code graph"),
+            "{}",
+            second.text
+        );
+    }
+
+    /// A page asked for by its offset and not answered is one of three
+    /// things, and each has its own words. The graph is not current for
+    /// the project: said so, with nothing about a page. The graph was asked
+    /// and gave nothing the tool could use: said so, and that this is not
+    /// the end of the callers. The end (an empty page past the last row, or
+    /// a last page of other uses only): the graph lists no more callers.
+    /// Only a page of other uses with rows after it says to ask again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_page_not_answered_says_which_of_three_things_happened() {
+        let page_two = json!({"query": "who calls MixedUsesFn", "limit": 100, "offset": 100});
+        let note = |take: &GraphTake| {
+            take.structured["code_graph_note"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{}", take.text))
+                .to_string()
+        };
+
+        // Not current: the first question is asked beside the status read,
+        // the second is not asked.
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = graph_server(project, workspace, Arc::new(graph_fixture()), "running");
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        let asked = take(&tool, &server, page_two.clone()).await;
+        let not_asked = take(
+            &tool,
+            &server,
+            json!({"query": "who calls ManyCallersFn", "limit": 100, "offset": 100}),
+        )
+        .await;
+        assert_eq!(not_asked.sent.len(), 0);
+        for take in [&asked, &not_asked] {
+            assert!(take.ordinary(), "{}", take.text);
+            assert!(take.text.contains(NOT_CURRENT), "{}", take.text);
+            assert_eq!(
+                note(take),
+                "The code graph is not current for this project."
+            );
+        }
+        // On a first page nothing is said.
+        let first_page = take(&tool, &server, json!({"query": "who calls route_all"})).await;
+        assert!(first_page.ordinary(), "{}", first_page.text);
+        assert_eq!(first_page.sent.len(), 0);
+        assert!(
+            !first_page.text.to_lowercase().contains("code graph"),
+            "{}",
+            first_page.text
+        );
+
+        // Asked, and nothing the tool could use: a request that failed, a
+        // page whose definitions were not all read, a last page whose total
+        // is a floor.
+        let no_answer =
+            "No code graph answer at offset 100; this does not mean there are no more callers.";
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = slow_graph_server(project, workspace, (0, Ok("completed")), (0, false));
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        let failed = take(&tool, &server, page_two.clone()).await;
+        assert_eq!(failed.sent.len(), 1);
+        let mut not_all_read = graph_fixture();
+        not_all_read.read_truncated = true;
+        let not_all_read = ask_the_graph(not_all_read, std::slice::from_ref(&page_two)).await;
+        for take in [&failed, &not_all_read[0]] {
+            assert!(take.ordinary(), "{}", take.text);
+            assert!(take.text.contains(NO_ANSWER_AT_100), "{}", take.text);
+            assert_eq!(note(take), no_answer);
+        }
+        let mut floor = graph_fixture();
+        floor.lower_bound = true;
+        let floor = ask_the_graph(
+            floor,
+            &[json!({"query": "who calls MixedUsesFn", "limit": 100, "offset": 120})],
+        )
+        .await;
+        assert_eq!(
+            note(&floor[0]),
+            "No code graph answer at offset 120; this does not mean there are no more callers."
+        );
+
+        // The end. A hundred callers fill the first page and five imports
+        // follow: the answer says where to go on, and the page there holds
+        // no call and is the last.
+        let takes = ask_the_graph(
+            graph_fixture(),
+            &[
+                json!({"query": "who calls EndsInImportsFn", "limit": 100}),
+                json!({"query": "who calls EndsInImportsFn", "limit": 100, "offset": 100}),
+                json!({"query": "who calls MixedUsesFn", "limit": 100, "offset": 120}),
+                json!({"query": "who calls ImportedManyFn"}),
+                json!({"query": "who calls ImportedManyFn", "offset": 100}),
+            ],
+        )
+        .await;
+        assert!(takes[0].graph_answered(), "{}", takes[0].text);
+        assert!(
+            takes[0]
+                .text
+                .contains("Ask again with offset=100 for the next rows."),
+            "{}",
+            takes[0].text
+        );
+        let ends = [
+            (
+                &takes[1],
+                "The code graph lists no more callers of `pkg/ends.go::EndsInImportsFn` after usage row 100: usage rows 101 to 105 are other uses, not calls, and are the last (this project's indexed graph only).",
+            ),
+            (
+                &takes[2],
+                "The code graph lists no more callers of `pkg/mixed.go::MixedUsesFn` after usage row 120: it has 120 usage rows (calls and other uses) in all (this project's indexed graph only).",
+            ),
+            (
+                &takes[4],
+                "The code graph lists no more callers of `secret/imports.go::ImportedManyFn` after usage row 100: usage row 101 is another use, not a call, and is the last (this project's indexed graph only).",
+            ),
+        ];
+        for (take, sentence) in ends {
+            assert!(take.ordinary(), "{}", take.text);
+            assert_eq!(take.sent.len(), 1);
+            assert_eq!(note(take), sentence);
+            assert!(
+                take.text.contains(&format!(
+                    "{sentence} The rows below are the ordinary search."
+                )),
+                "{}",
+                take.text
+            );
+            assert_eq!(take.stages["graph_outcome"], json!("end"));
+        }
+        // A page of other uses with rows after it is the one note that
+        // says to ask again.
+        assert_eq!(
+            note(&takes[3]),
+            "The code graph's usage rows 1 to 100 of `secret/imports.go::ImportedManyFn` are other uses, not calls (this project's indexed graph only); ask again with offset=100 for the next rows."
+        );
+        for take in [
+            &asked,
+            &not_asked,
+            &failed,
+            &not_all_read[0],
+            &floor[0],
+            &takes[1],
+            &takes[2],
+            &takes[4],
+        ] {
+            let said = note(take).to_lowercase();
+            assert!(!said.contains("ask again"), "{said}");
+            assert!(!said.contains("no page"), "{said}");
+        }
+        for take in [&asked, &not_asked] {
+            let said = note(take).to_lowercase();
+            assert!(!said.contains("page") && !said.contains("offset"), "{said}");
+        }
+    }
+
+    /// The status is read once, with no retry, and a read that fails is
+    /// remembered for the minute as a status that says "not current" is:
+    /// of ten callers questions at most the first sends a usages request
+    /// (it is sent beside the status read), each is the ordinary search,
+    /// and nothing is said of the graph, on a first page or a later one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failing_status_read_stops_the_usages_requests_for_a_minute() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = slow_graph_server(project, workspace, (0, Err(503)), (0, true));
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        let names = [
+            "handle_request",
+            "parse()",
+            "SharedHelper",
+            "ManyCallersFn",
+            "MixedUsesFn",
+            "IdleFn",
+            "SameIdFn",
+            "kept_fn",
+            "gone_fn",
+            "ignored_fn",
+        ];
+        for (asked, name) in names.iter().enumerate() {
+            let mut input = json!({"query": format!("who calls {name}")});
+            if asked % 2 == 1 {
+                input["offset"] = json!(100);
+            }
+            let take = take(&tool, &server, input).await;
+            assert!(take.ordinary(), "{name}: {}", take.text);
+            assert!(
+                !take.text.to_lowercase().contains("code graph"),
+                "{name}: {}",
+                take.text
+            );
+            assert!(take.structured.get("code_graph_note").is_none(), "{name}");
+            let waited = take.stages["graph_wait_ms"].as_u64().unwrap();
+            assert!(waited < 400, "{name}: waited {waited} ms");
+            if asked > 0 {
+                assert_eq!(take.sent.len(), 0, "{name}");
+                assert_eq!(take.stages["graph_billed"], json!(0), "{name}");
+            }
+        }
+        assert!(graph_posts(&server) <= 1, "{:?}", graph_requests(&server));
+        let status_reads = graph_requests(&server).len() - graph_posts(&server);
+        assert_eq!(status_reads, 1, "{:?}", graph_requests(&server));
+    }
+
+    /// The structured half says by itself what a row's `start_line` is: the
+    /// line where the caller is defined, not the line of the call. (Some
+    /// clients show the model the structured half only.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_structured_half_says_what_a_rows_line_is() {
+        let takes = ask_the_graph(
+            graph_fixture(),
+            &[
+                json!({"query": "who calls handle_request"}),
+                json!({"query": "who calls handle_request()", "output_format": "minimal"}),
+                json!({"query": "who calls SharedHelper"}),
+                json!({"query": "who calls ManyCallersFn", "limit": 5}),
+            ],
+        )
+        .await;
+        for take in &takes {
+            assert_eq!(take.structured["source"], "code_graph", "{}", take.text);
+            assert_eq!(
+                take.structured["start_line_is"],
+                "the line where the caller is defined, not the line of the call",
+                "{}",
+                take.structured
+            );
+        }
+    }
+
+    /// The graph's paths are relative to the folder the project is indexed
+    /// from, not to the folder the session is opened in. A session opened
+    /// in a folder inside a checkout whose own config binds its root to the
+    /// project checks an answer's paths against that root: files the root
+    /// has pass, though the session's folder has none of them; and a file
+    /// the root lacks does not pass because the session's folder holds one
+    /// at the same relative path.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_in_a_subfolder_checks_paths_against_the_indexed_root() {
+        if !in_a_child_process(
+            "a_session_in_a_subfolder_checks_paths_against_the_indexed_root",
+            &[],
+        ) {
+            return;
+        }
+        let root = dirs::home_dir().unwrap().join("checkout");
+        let files = [
+            // `handle_request` and its three callers, at the root only.
+            "svc/server.go",
+            "cmd/main.go",
+            "svc/router.go",
+            "svc/worker.go",
+            // `gone_fn` and one of its two callers at the root; under the
+            // session's folder, files at the paths of all three.
+            "pkg/local.go",
+            "pkg/kept.go",
+            "packages/web/pkg/local.go",
+            "packages/web/pkg/kept.go",
+            "packages/web/pkg/gone.go",
+            "packages/web/docs/ranked_one.md",
+        ];
+        let (server, tool, _) =
+            checkout_graph_tool(&root, "packages/web", &files, graph_fixture(), true).await;
+        let at_root = take(&tool, &server, json!({"query": "who calls handle_request"})).await;
+        assert!(at_root.graph_answered(), "{}", at_root.text);
+        assert!(
+            at_root.text.contains("3. svc/worker.go:31  drain_queue"),
+            "{}",
+            at_root.text
+        );
+        let wrong_file = take(&tool, &server, json!({"query": "who calls gone_fn"})).await;
+        assert_eq!(wrong_file.sent.len(), 1);
+        assert!(
+            !wrong_file.text.contains("From the code graph"),
+            "{}",
+            wrong_file.text
+        );
+        assert!(wrong_file.structured.get("source").is_none());
+        assert_eq!(wrong_file.stages["graph_outcome"], json!("local_paths"));
+        assert!(
+            !wrong_file.wire.contains("pkg/gone.go"),
+            "{}",
+            wrong_file.wire
+        );
+    }
+
+    /// A checkout that no config binds to the session's project has no
+    /// known indexed root, opened at its top or in a folder inside it: the
+    /// graph is not asked (no usages request, no status read), and the
+    /// ordinary search answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_checkout_whose_indexed_root_is_not_known_is_not_asked() {
+        let files = [
+            "svc/server.go",
+            "cmd/main.go",
+            "svc/router.go",
+            "svc/worker.go",
+            "packages/web/svc/server.go",
+            "packages/web/cmd/main.go",
+            "packages/web/svc/router.go",
+            "packages/web/svc/worker.go",
+            "packages/web/docs/ranked_one.md",
+        ];
+        for opened_in in ["packages/web", ""] {
+            let temp = tempfile::tempdir().unwrap();
+            let (server, tool, _) =
+                checkout_graph_tool(temp.path(), opened_in, &files, graph_fixture(), false).await;
+            let take = take(&tool, &server, json!({"query": "who calls handle_request"})).await;
+            assert!(take.ordinary(), "{opened_in:?}: {}", take.text);
+            assert_eq!(graph_requests(&server), Vec::new(), "{opened_in:?}");
+            assert_eq!(
+                take.stages["graph_outcome"],
+                json!("root_unknown"),
+                "{opened_in:?}"
             );
         }
     }

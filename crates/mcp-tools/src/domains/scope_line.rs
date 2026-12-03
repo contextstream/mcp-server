@@ -409,4 +409,22 @@ mod tests {
             assert_eq!(ScopeLine::parse(&text), None, "{bad}");
         }
     }
+
+    /// A `progress` value is refused by its length as written, before it is
+    /// read: white space between its JSON tokens can make it long however
+    /// short its content is.
+    #[test]
+    fn a_progress_value_longer_than_its_bound_is_refused_before_it_is_read() {
+        let padded = format!(
+            "{{\"session\":\"s-1\",{}\"agent\":{{}}}}",
+            "\t".repeat(MAX_PROGRESS_BYTES)
+        );
+        assert!(serde_json::from_str::<Value>(&padded).is_ok());
+        let text = format!("{PREFIX}workspace_id={WORKSPACE} progress={padded}");
+        assert_eq!(ScopeLine::parse(&text), None);
+        // Within the bound the same value is read.
+        let short = "{\"session\":\"s-1\",\t\"agent\":{}}";
+        let text = format!("{PREFIX}workspace_id={WORKSPACE} progress={short}");
+        assert!(ScopeLine::parse(&text).is_some_and(|line| line.progress.is_some()));
+    }
 }

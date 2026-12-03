@@ -1490,4 +1490,117 @@ mod api_session_id_tests {
             Some("api-session-1")
         );
     }
+
+    /// The scope file as 1.0.142 reads it (its structs, copied from that
+    /// release): every released version from 1.0.91 on requires a workspace
+    /// id in each entry and refuses the whole file otherwise.
+    mod released_1_0_142 {
+        use serde::{Deserialize, Serialize};
+        use std::collections::BTreeMap;
+        use uuid::Uuid;
+
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        pub(super) struct SessionScope {
+            pub(super) cwd: String,
+            pub(super) workspace_id: Uuid,
+            pub(super) project_id: Option<Uuid>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub(super) api_session_id: Option<String>,
+            pub(super) updated_at: String,
+        }
+
+        #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+        pub(super) struct SessionScopes {
+            #[serde(default)]
+            pub(super) sessions: BTreeMap<String, SessionScope>,
+        }
+    }
+
+    /// Every file this version writes, a cleared scope included, is one the
+    /// released versions read: the cleared session has no entry for them, and
+    /// every other session's entry is whole. This version still knows the
+    /// cleared session's id.
+    #[test]
+    fn a_cleared_scope_keeps_the_file_readable_by_1_0_142() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("session-scopes.json");
+        let (w1, p1, w2, p2) = (
+            Uuid::from_u128(1),
+            Uuid::from_u128(2),
+            Uuid::from_u128(3),
+            Uuid::from_u128(4),
+        );
+        record_session_scope_at(&path, "host-1", "/repo/app", w1, Some(p1), Some("s-1"));
+        record_session_scope_at(&path, "host-2", "/repo/api", w2, Some(p2), Some("s-2"));
+        let released = |path: &Path| -> released_1_0_142::SessionScopes {
+            serde_json::from_slice(&std::fs::read(path).unwrap()).expect("1.0.142 reads the file")
+        };
+        assert_eq!(released(&path).sessions.len(), 2);
+
+        // The clear, as the PostToolUse hook makes it.
+        write_session_scope_at(&path, "host-1", "/repo/app", None, None, None);
+        let old = released(&path);
+        assert!(
+            !old.sessions.contains_key(&sha256_hex(b"host-1")),
+            "{old:?}"
+        );
+        let other = &old.sessions[&sha256_hex(b"host-2")];
+        assert_eq!((other.workspace_id, other.project_id), (w2, Some(p2)));
+        assert_eq!(other.api_session_id.as_deref(), Some("s-2"));
+        assert_eq!(session_scope_at(&path, "host-1", "/repo/app"), None);
+        assert_eq!(
+            session_api_session_id_at(&path, "host-1").as_deref(),
+            Some("s-1")
+        );
+
+        // A scope recorded again after the clear is an ordinary entry.
+        record_session_scope_at(&path, "host-1", "/repo/app", w1, Some(p1), None);
+        let old = released(&path);
+        assert_eq!(old.sessions[&sha256_hex(b"host-1")].workspace_id, w1);
+        assert_eq!(
+            old.sessions[&sha256_hex(b"host-1")]
+                .api_session_id
+                .as_deref(),
+            Some("s-1")
+        );
+        assert_eq!(old.sessions.len(), 2);
+    }
+
+    /// One entry this version cannot read does not hide the others.
+    #[test]
+    fn one_unreadable_entry_does_not_hide_the_others() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("session-scopes.json");
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut sessions = serde_json::Map::new();
+        sessions.insert(
+            sha256_hex(b"host-1"),
+            serde_json::json!({"cwd": "/repo/app", "workspace_id": 7, "project_id": null, "updated_at": now}),
+        );
+        sessions.insert(
+            sha256_hex(b"host-2"),
+            serde_json::json!({"cwd": "/repo/api", "workspace_id": Uuid::from_u128(3), "project_id": null,
+                "api_session_id": "s-2", "updated_at": now}),
+        );
+        std::fs::write(
+            &path,
+            serde_json::json!({ "sessions": sessions }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            session_scope_at(&path, "host-2", "/repo/api"),
+            Some((Uuid::from_u128(3), None))
+        );
+        assert_eq!(
+            session_api_session_id_at(&path, "host-2").as_deref(),
+            Some("s-2")
+        );
+        assert_eq!(session_scope_at(&path, "host-1", "/repo/app"), None);
+        // A write keeps the readable entry.
+        record_session_scope_at(&path, "host-3", "/repo/web", Uuid::from_u128(5), None, None);
+        assert_eq!(
+            session_api_session_id_at(&path, "host-2").as_deref(),
+            Some("s-2")
+        );
+    }
 }

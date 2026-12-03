@@ -48,13 +48,18 @@ impl Sandbox {
     /// One PostToolUse for a ContextStream tool whose result is `text` alone,
     /// as a stdio server returns it.
     fn post(&self, tool: &str, tool_input: Value, text: &str) {
+        self.post_response(tool, tool_input, json!([{"type": "text", "text": text}]));
+    }
+
+    /// One PostToolUse for a ContextStream tool whose result is `response`.
+    fn post_response(&self, tool: &str, tool_input: Value, response: Value) {
         let input = json!({
             "hook_event_name": "PostToolUse",
             "session_id": "host-session",
             "cwd": self.cwd,
             "tool_name": format!("mcp__contextstream__{tool}"),
             "tool_input": tool_input,
-            "tool_response": [{"type": "text", "text": text}],
+            "tool_response": response,
         });
         let mut child = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"))
             .args(["hook", "post-tool-use", "--contextstream-managed-hook=v1"])
@@ -445,4 +450,31 @@ async fn a_session_without_a_scope_and_its_later_init_are_recorded_by_the_hook()
     assert!(!full.contains("No usable workspace_id"), "{full}");
     sandbox.post("init", json!({"detail": "full"}), &full);
     assert_eq!(sandbox.scope(), (W3.to_string(), P3.to_string()));
+}
+
+/// A hosted server's `init` carries structured content too. When it left the
+/// session with no scope, its text still ends with `contextstream-scope:
+/// none`, and the hook forgets the scope it recorded exactly as for a
+/// text-only answer, keeping the session id.
+#[test]
+fn a_structured_init_with_no_scope_clears_the_recorded_scope() {
+    let sandbox = Sandbox::new();
+    sandbox.post(
+        "init",
+        json!({}),
+        &format!("Session ready\n\n{}", line(W1, P1, R1)),
+    );
+    assert_eq!(sandbox.scope(), (W1.to_string(), P1.to_string()));
+    sandbox.post_response(
+        "init",
+        json!({"allow_no_workspace": true}),
+        json!({
+            "isError": false,
+            "content": [{"type": "text", "text": "Session initialized without a resolved workspace_id.\n\ncontextstream-scope: none"}],
+            "structuredContent": {"session_id": SESSION, "notices": ["No usable workspace_id was returned."]},
+        }),
+    );
+    assert_eq!(sandbox.scope(), (String::new(), String::new()));
+    assert!(sandbox.related().is_empty(), "{:?}", sandbox.related());
+    assert_eq!(sandbox.api_session_id().as_deref(), Some(SESSION));
 }

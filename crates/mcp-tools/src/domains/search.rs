@@ -4722,7 +4722,8 @@ fn resolve_output_preferences(
 }
 
 /// How many rows an exact-text answer asks for when the caller names no
-/// limit and no `search_limit` is set (a set one wins, larger or smaller).
+/// limit and no `search_limit` was chosen (see [`search_limit_chosen`]; a
+/// chosen one wins, larger or smaller).
 /// Sets of a symbol's lines are usually small (tens of lines), and a first
 /// page of the default 10 made the caller page or grep for the rest. It is
 /// also the most the line for the rest asks for: one answer carries 50.
@@ -4813,8 +4814,10 @@ fn exact_line_holds_text(line: &str, needle: &str) -> bool {
 }
 
 /// Keep on each row of an exact-text answer only a text that is its line:
-/// one line, trimmed and cut to the bound, holding the searched text, and
-/// only when the rows are scanned lines. Every other row is its place
+/// one line, trimmed and cut to the bound, and only when the rows are
+/// scanned lines. A line must hold the searched text, with one exception: a
+/// refactor line the API sent whole is a usage it matched in another written
+/// form (`lock key` for `lockKey`) and is kept. Every other row is its place
 /// alone, in the text and in the structured answer. Returns how many rows
 /// lost a line that did not hold the text (the API sends a line's first 100
 /// characters, so on a long line the text can be past them).
@@ -4842,19 +4845,23 @@ fn keep_exact_line_texts(
             .content
             .as_deref()
             .is_some_and(|content| !content.trim().is_empty());
-        let line = if scanned {
-            row.content
-                .as_deref()
-                .filter(|_| from_content)
-                .or(row.snippet.as_deref())
-                .and_then(exact_line_of)
-        } else {
-            None
-        };
+        let raw = row
+            .content
+            .as_deref()
+            .filter(|_| from_content)
+            .or(row.snippet.as_deref());
+        // The API's `minimal` snippet of a longer line: 100 characters, then
+        // `...`.
+        let cut_by_api = raw.is_some_and(|raw| {
+            let raw = raw.trim_end_matches(['\n', '\r']);
+            raw.ends_with("...") && raw.chars().count() > 100
+        });
+        let line = raw.filter(|_| scanned).and_then(exact_line_of);
         row.content = None;
         row.snippet = None;
+        let other_form = executed_mode == SearchMode::Refactor && !cut_by_api;
         match line {
-            Some(line) if exact_line_holds_text(&line, &needle) => {
+            Some(line) if other_form || exact_line_holds_text(&line, &needle) => {
                 if from_content {
                     row.content = Some(line);
                 } else {
@@ -4869,13 +4876,28 @@ fn keep_exact_line_texts(
 }
 
 /// What the first line of an exact-text answer says of rows that show their
-/// place only because their line holds the text past what the index sent.
+/// place only because the part of their line the index sent does not hold
+/// the text.
 fn exact_rows_cut_clause(cut: usize) -> Option<String> {
     match cut {
         0 => None,
-        1 => Some("1 row shows its place only: the text is past the start of its line that the index sends.".to_string()),
-        n => Some(format!("{n} rows show their place only: the text is past the start of their lines that the index sends.")),
+        1 => Some(
+            "1 row shows its place only: the part of its line the index sends does not hold the text."
+                .to_string(),
+        ),
+        n => Some(format!(
+            "{n} rows show their place only: the part of their lines the index sends does not hold the text."
+        )),
     }
+}
+
+/// Whether a search limit was chosen, not left to a default: set (by the
+/// environment or a request-scoped override) to a value other than the one
+/// setup writes into every client it configures. A limit a person set to
+/// exactly setup's value cannot be told from it and counts as the default.
+fn search_limit_chosen(config: &mcp_types::Config) -> bool {
+    config.search_limit_configured
+        && config.search_limit.to_string() != mcp_types::config::SETUP_SEARCH_LIMIT
 }
 
 fn resolve_search_limit(input: &SearchInput, configured_limit: usize) -> Option<i64> {
@@ -14768,7 +14790,7 @@ impl SearchTool {
             .is_some_and(|format| format.trim().eq_ignore_ascii_case("count"));
         let resolved_limit = if requested_mode == SearchMode::Guided {
             Some(guided_search_limit(&input) as i64)
-        } else if exact_line_rows && input.limit.is_none() && !config.search_limit_configured {
+        } else if exact_line_rows && input.limit.is_none() && !search_limit_chosen(&config) {
             Some(EXACT_TEXT_FIRST_PAGE_ROWS)
         } else {
             resolve_search_limit(&input, config.search_limit)
@@ -18201,7 +18223,7 @@ const SEARCH_MODE_DESCRIPTION: &str = "Search mode; omit for auto. exhaustive: e
 
 /// Complete tool reference, served by `help(action="reference", topic="search")`
 /// rather than on every tool listing.
-pub(crate) const SEARCH_TOOL_REFERENCE: &str = "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\nModes and what each guarantees:\n- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Each row is `path:line  <the line>`, the line trimmed and cut at 120 characters; up to 50 rows come in the first answer (search_limit, when set, instead), and one that holds fewer than all says on its first line the offset and limit of the next call. A row whose line holds the text past what the index sends, or that a pattern search answered, is its place only. output_format='minimal' gives the places only, 'paths' lists the files, 'count' gives the line total. `literal_match.statement` says what was checked. Zero results there means no indexed file contains the text: grep on the same commit finds nothing more (only uncommitted local edits differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n- pattern: regex/glob over paths and content.\n- semantic: by meaning; hybrid: meaning plus words.\n- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment. Several plain words that are in the code as written lead the answer; words that describe a concept keep the ranking by meaning. To search text exactly as written, put it in quotes or use mode='exhaustive'.\n- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol, each with its line), team (cross-project), crawl (deep multi-source).\nConfidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; a row the server checked and found without the text carries `metadata.literal_match: 'none'` (marked in the text when another row holds the text); `confidence: 'low'` on an exact-text answer says the server found its top row does not hold the text, or did not check it; a low score alone does not set it. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\nCallers from the code graph: in auto mode, the questions \"who calls X\", \"what calls X\", \"callers of X\", \"find callers of X\", \"where is X called (from)\" and \"where do we call X\", with X written as code (`parse()`, `handle_request`, `CheckPullMergeable`, or a graph id such as `store/repo.go::Repo.Save`), are answered from the code graph of the session's own project when it can say for sure: each caller with its file and the line where the caller is defined (`source: 'code_graph'`), and the `offset` to ask for more. On a local checkout the graph is asked only when the checkout's own config binds its root to that project (linking the folder or indexing it writes that; a git worktree or a submodule inside another checkout is a checkout of its own), and the answer's paths are relative to that root. Everything else is the ordinary search, as is a request that names another project, a format other than 'minimal', `explain: true` or content.\n\nThe answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic.";
+pub(crate) const SEARCH_TOOL_REFERENCE: &str = "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\nModes and what each guarantees:\n- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Each row is `path:line  <the line>`, the line trimmed and cut at 120 characters; up to 50 rows come in the first answer (a search_limit set to other than setup's default of 15 instead), and one that holds fewer than all says on its first line the offset and limit of the next call. A row whose line holds the text past what the index sends, or that a pattern search answered, is its place only. output_format='minimal' gives the places only, 'paths' lists the files, 'count' gives the line total. `literal_match.statement` says what was checked. Zero results there means no indexed file contains the text: grep on the same commit finds nothing more (only uncommitted local edits differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n- pattern: regex/glob over paths and content.\n- semantic: by meaning; hybrid: meaning plus words.\n- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment. Several plain words that are in the code as written lead the answer; words that describe a concept keep the ranking by meaning. To search text exactly as written, put it in quotes or use mode='exhaustive'.\n- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol, each with its line), team (cross-project), crawl (deep multi-source).\nConfidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; a row the server checked and found without the text carries `metadata.literal_match: 'none'` (marked in the text when another row holds the text); `confidence: 'low'` on an exact-text answer says the server found its top row does not hold the text, or did not check it; a low score alone does not set it. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\nCallers from the code graph: in auto mode, the questions \"who calls X\", \"what calls X\", \"callers of X\", \"find callers of X\", \"where is X called (from)\" and \"where do we call X\", with X written as code (`parse()`, `handle_request`, `CheckPullMergeable`, or a graph id such as `store/repo.go::Repo.Save`), are answered from the code graph of the session's own project when it can say for sure: each caller with its file and the line where the caller is defined (`source: 'code_graph'`), and the `offset` to ask for more. On a local checkout the graph is asked only when the checkout's own config binds its root to that project (linking the folder or indexing it writes that; a git worktree or a submodule inside another checkout is a checkout of its own), and the answer's paths are relative to that root. Everything else is the ordinary search, as is a request that names another project, a format other than 'minimal', `explain: true` or content.\n\nThe answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic.";
 
 #[async_trait]
 impl ToolHandler for SearchTool {

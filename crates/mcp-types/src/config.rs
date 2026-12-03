@@ -97,8 +97,9 @@ pub struct Config {
     pub search_limit: usize,
 
     /// Whether `search_limit` was set (by the environment or a request-scoped
-    /// override) rather than left at its default. A set limit bounds every
-    /// search's first page; the default lets exact-text searches ask for more.
+    /// override) rather than left at its default. A limit set to a value
+    /// other than [`SETUP_SEARCH_LIMIT`] bounds every search's first page;
+    /// otherwise exact-text searches ask for more.
     #[serde(default)]
     pub search_limit_configured: bool,
 

@@ -18054,42 +18054,65 @@ mod scope_widening_tests {
             })
         }
 
-        /// One search asked twice in one session against `server`: hosted
-        /// (no checkout) when `checkout` is `None`, else in a local checkout
-        /// rooted there. The second answer is the cache's replay when the
-        /// cache serves it. Both answers, as (text, structured).
+        /// The folder a hosted session in the tests below says it works in:
+        /// the client's checkout, which the server does not hold.
+        const HOSTED_FOLDER: &str = "/srv/checkouts/acme-web";
+
+        /// Where a search runs: the hosted gateway with no folder or with the
+        /// client's folder (`HOSTED_FOLDER`), or a local checkout bound to the
+        /// project, or a local folder bound to no project (a workspace-wide
+        /// search).
+        #[derive(Clone, Copy)]
+        enum Seat<'a> {
+            Hosted,
+            HostedIn(&'a str),
+            Local(&'a std::path::Path),
+            LocalNoProject(&'a std::path::Path),
+        }
+
+        /// One search asked twice in one session against `server`, from
+        /// `seat`. The second answer is the cache's replay when the cache
+        /// serves it. Both answers, as (text, structured).
         async fn ask_twice(
             server: &RoutedServer,
             workspace: Uuid,
             project: Uuid,
             arguments: &Value,
-            checkout: Option<&std::path::Path>,
+            seat: Seat<'_>,
         ) -> Vec<(String, Value)> {
             let mut arguments = arguments.clone();
-            let tool = match checkout {
-                None => {
+            let hosted = matches!(seat, Seat::Hosted | Seat::HostedIn(_));
+            let tool = match seat {
+                Seat::Hosted | Seat::HostedIn(_) => {
                     let (tool, session) = gateway_tool(&server.base_url);
+                    let folder = match seat {
+                        Seat::HostedIn(folder) => Some(folder.to_string()),
+                        _ => None,
+                    };
                     session
-                        .update_scope(Some(workspace), Some(project), None)
+                        .update_scope(Some(workspace), Some(project), folder)
                         .await;
                     tool
                 }
-                Some(root) => {
+                Seat::Local(root) | Seat::LocalNoProject(root) => {
+                    let bound = matches!(seat, Seat::Local(_)).then_some(project);
                     let mut config = TestFixtures::test_config();
                     config.api_url = server.base_url.clone();
                     config.default_workspace_id = Some(workspace);
-                    config.default_project_id = Some(project);
+                    config.default_project_id = bound;
                     let client = ContextStreamClient::new(config.clone());
                     let session = Arc::new(SessionManager::new(client.clone(), config));
                     session
                         .update_scope(
                             Some(workspace),
-                            Some(project),
+                            bound,
                             Some(root.to_string_lossy().into_owned()),
                         )
                         .await;
                     let keeper = create_mock_index_keeper(&client, &session);
-                    arguments["project_id"] = json!(project);
+                    if let Some(project) = bound {
+                        arguments["project_id"] = json!(project);
+                    }
                     arguments["workspace_id"] = json!(workspace);
                     SearchTool::new(
                         client,
@@ -18106,7 +18129,7 @@ mod scope_widening_tests {
                         tool.execute(arguments.clone())
                     })
                 };
-                let result = if checkout.is_none() {
+                let result = if hosted {
                     mcp_client::run_with_auth_override(key_only_auth(), call).await
                 } else {
                     call().await
@@ -18140,10 +18163,12 @@ mod scope_widening_tests {
         /// A line row's path is the index's: no pattern rewrites it (a leading
         /// `contextstream/`, a `/projects/<name>/` segment), no two rows that
         /// such a rewrite would make alike are merged, and the total and next
-        /// page are the API's, in every format, hosted and in a checkout. In a
-        /// checkout a path is shown absolute only when the index's own path,
-        /// joined to the checkout's root, is a file there: the fourth path,
-        /// rewritten, would name the checkout's `src/lib.rs`, another file.
+        /// page are the API's, in every format, hosted with and without the
+        /// client's folder and in a checkout. The formats that root paths
+        /// (none named, `minimal`, `paths`) join the index's own path to the
+        /// folder: on the hosted server always, with no look at its disk; in a
+        /// checkout only when that path is a file there (the fourth path,
+        /// rewritten, would name the checkout's `src/lib.rs`, another file).
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn line_rows_keep_the_paths_and_twins_the_index_gave() {
             let paths = [
@@ -18166,11 +18191,8 @@ mod scope_widening_tests {
             ];
             for mode in ["exhaustive", "refactor"] {
                 for (format, extra) in &formats {
-                    for local in [false, true] {
-                        let cell = format!(
-                            "{mode} / {format} / {}",
-                            if local { "checkout" } else { "hosted" }
-                        );
+                    for seat_name in ["hosted", "hosted folder", "checkout"] {
+                        let cell = format!("{mode} / {format} / {seat_name}");
                         let (workspace, project, related) =
                             (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
                         let server = RoutedServer::spawn(line_rows_route(
@@ -18187,27 +18209,25 @@ mod scope_widening_tests {
                             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
                             std::fs::write(&file, "// a\n// b\nlet k = lockKey(1);\n").unwrap();
                         }
-                        // In a checkout each path may be shown absolute when
-                        // the index's own path is a file there (formats that
-                        // resolve paths do), else exactly as the index gave it.
-                        let shown_as = |shown: &str, path: &str| {
-                            shown == path
-                                || (local
-                                    && root.join(path).is_file()
-                                    && shown == root.join(path).to_string_lossy())
+                        let roots = matches!(*format, "default" | "minimal" | "paths");
+                        let expected = |path: &str| match seat_name {
+                            "hosted folder" if roots => format!("{HOSTED_FOLDER}/{path}"),
+                            "checkout" if roots && root.join(path).is_file() => {
+                                root.join(path).to_string_lossy().into_owned()
+                            }
+                            _ => path.to_string(),
+                        };
+                        let seat = match seat_name {
+                            "hosted" => Seat::Hosted,
+                            "hosted folder" => Seat::HostedIn(HOSTED_FOLDER),
+                            _ => Seat::Local(root),
                         };
                         let mut arguments = json!({"query": "lockKey", "mode": mode});
                         for (key, value) in extra.as_object().unwrap() {
                             arguments[key] = value.clone();
                         }
-                        let answers = ask_twice(
-                            &server,
-                            workspace,
-                            project,
-                            &arguments,
-                            local.then_some(root),
-                        )
-                        .await;
+                        let answers =
+                            ask_twice(&server, workspace, project, &arguments, seat).await;
                         for (text, structured) in &answers {
                             if *format == "count" {
                                 assert_eq!(structured["count"], 137, "{cell}: {structured}");
@@ -18244,7 +18264,7 @@ mod scope_widening_tests {
                             assert_eq!(listed.len(), paths.len(), "{cell}: {structured}");
                             for (shown, path) in listed.iter().zip(paths) {
                                 let shown = shown.strip_suffix(":3").unwrap_or(shown);
-                                assert!(shown_as(shown, path), "{cell}: {shown} for {path}");
+                                assert_eq!(shown, expected(path), "{cell}");
                             }
                             if *format != "paths" {
                                 assert_eq!(structured["next_offset"], 4, "{cell}: {structured}");
@@ -18267,7 +18287,8 @@ mod scope_widening_tests {
                 rows,
             ));
             let arguments = json!({"query": "lockKey", "mode": mode, "include_content": true});
-            let mut answers = ask_twice(&server, workspace, project, &arguments, None).await;
+            let mut answers =
+                ask_twice(&server, workspace, project, &arguments, Seat::Hosted).await;
             answers.remove(0)
         }
 
@@ -18323,6 +18344,376 @@ mod scope_widening_tests {
             assert_eq!(row["content"].as_str(), Some(shown.as_str()), "{row}");
         }
 
+        /// The places both halves list, in order: `path:line` per row (a
+        /// `paths` answer: its paths).
+        fn listed_places(structured: &Value, paths: bool) -> Vec<String> {
+            if paths {
+                return structured["paths"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|path| path.as_str().unwrap_or_default().to_string())
+                    .collect();
+            }
+            structured["results"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|row| {
+                    format!(
+                        "{}:{}",
+                        row["file_path"].as_str().unwrap_or_default(),
+                        row["start_line"]
+                    )
+                })
+                .collect()
+        }
+
+        /// On the hosted server a line row's path is the client's folder
+        /// joined to the index's own path, as the formats that root paths
+        /// (none named, `minimal`, `paths`) have always done there: the server
+        /// does not hold the client's files and never looks for them.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_hosted_line_row_is_rooted_at_the_sessions_folder() {
+            let rows: Vec<IndexRow> = vec![
+                (
+                    "src/a.go".to_string(),
+                    12,
+                    "\t\tkey := lockKey(repoID)".to_string(),
+                ),
+                (
+                    "tests/fixtures/projects/alpha/src/lib.rs".to_string(),
+                    3,
+                    "\tlet k = lockKey(1);".to_string(),
+                ),
+            ];
+            let formats: [(&str, Value); 3] = [
+                ("default", json!({})),
+                ("minimal", json!({"output_format": "minimal"})),
+                ("paths", json!({"output_format": "paths"})),
+            ];
+            for mode in ["exhaustive", "refactor"] {
+                for (format, extra) in &formats {
+                    let cell = format!("{mode} / {format}");
+                    let (workspace, project, related) =
+                        (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+                    let server = RoutedServer::spawn(line_rows_route(
+                        project,
+                        workspace,
+                        related,
+                        rows.clone(),
+                        rows.clone(),
+                    ));
+                    let mut arguments = json!({"query": "lockKey", "mode": mode});
+                    for (key, value) in extra.as_object().unwrap() {
+                        arguments[key] = value.clone();
+                    }
+                    let answers = ask_twice(
+                        &server,
+                        workspace,
+                        project,
+                        &arguments,
+                        Seat::HostedIn(HOSTED_FOLDER),
+                    )
+                    .await;
+                    let paths = *format == "paths";
+                    let expected: Vec<String> = rows
+                        .iter()
+                        .map(|(path, line, _)| {
+                            if paths {
+                                format!("{HOSTED_FOLDER}/{path}")
+                            } else {
+                                format!("{HOSTED_FOLDER}/{path}:{line}")
+                            }
+                        })
+                        .collect();
+                    for (text, structured) in &answers {
+                        let places: Vec<String> =
+                            text_rows(text).into_iter().map(|row| row.1).collect();
+                        assert_eq!(places, expected, "{cell}: {text}");
+                        assert_eq!(listed_places(structured, paths), expected, "{cell}");
+                        assert_eq!(structured["total"], 137, "{cell}: {structured}");
+                        if !paths {
+                            assert_eq!(structured["next_offset"], 2, "{cell}: {structured}");
+                        }
+                    }
+                }
+            }
+        }
+
+        /// The API for the next test: a refactor answer in `minimal` of a row
+        /// of project `other` at `README.md:3` and a row naming no project at
+        /// `src/a.go:12`; every other search misses.
+        fn other_project_route(project: Uuid, workspace: Uuid, other: Uuid) -> Route {
+            Box::new(move |line, _body| {
+                if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                    return (200, project_body(project, workspace));
+                }
+                if line.contains("/search/refactor") {
+                    let rows = json!([
+                        {"location": "README.md:3", "file_path": "README.md", "start_line": 3,
+                         "snippet": "lockKey()", "score": 1.0, "project_id": other},
+                        {"location": "src/a.go:12", "file_path": "src/a.go", "start_line": 12,
+                         "snippet": "key := lockKey(repoID)", "score": 1.0},
+                    ]);
+                    return (
+                        200,
+                        json!({"success": true, "data": {"results": rows, "total": 2,
+                               "has_more": false, "project_index_state": "ready",
+                               "scope_valid": true}})
+                        .to_string(),
+                    );
+                }
+                if line.contains("/search/") {
+                    return (
+                        200,
+                        json!({"success": true, "data": {"results": [], "total": 0}}).to_string(),
+                    );
+                }
+                (404, json!({"error": "not found"}).to_string())
+            })
+        }
+
+        /// In a checkout a path is made absolute only for a row of the
+        /// searched project, in that project's checkout, where the index's
+        /// own path is a file: a row of another project keeps the index's
+        /// path although this checkout holds a file at that relative path,
+        /// and a workspace-wide search from a folder bound to no project
+        /// roots no row there.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_workspace_wide_line_row_is_not_rooted_at_this_checkout() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(root.join("README.md"), "a\nb\nlockKey()\n").unwrap();
+            std::fs::write(root.join("src/a.go"), "key := lockKey(repoID)\n").unwrap();
+            let arguments = json!({"query": "lockKey", "mode": "refactor",
+                                   "output_format": "minimal"});
+            for (seat_name, seat) in [
+                ("workspace-wide", Seat::LocalNoProject(root)),
+                ("project", Seat::Local(root)),
+            ] {
+                let (workspace, project, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+                let server = RoutedServer::spawn(other_project_route(project, workspace, other));
+                let answers = ask_twice(&server, workspace, project, &arguments, seat).await;
+                let own = if seat_name == "project" {
+                    root.join("src/a.go").to_string_lossy().into_owned()
+                } else {
+                    "src/a.go".to_string()
+                };
+                for (text, structured) in &answers {
+                    assert_eq!(
+                        listed_places(structured, false),
+                        vec!["README.md:3".to_string(), format!("{own}:12")],
+                        "{seat_name}: {structured}"
+                    );
+                    let elsewhere = root.join("README.md").to_string_lossy().into_owned();
+                    assert!(!text.contains(&elsewhere), "{seat_name}: {text}");
+                }
+            }
+        }
+
+        /// A `paths` answer counts what it lists in one unit at a time: a
+        /// refactor answer says how many files it lists and, apart, how many
+        /// usage lines the API counted; an exhaustive one counts files.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_complete_refactor_paths_answer_does_not_read_as_partial() {
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let server = RoutedServer::spawn(Box::new(move |line, _body| {
+                if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                    return (200, project_body(project, workspace));
+                }
+                let paths: Vec<String> = (0..5).map(|n| format!("src/f{n}.go")).collect();
+                let data = if line.contains("/search/refactor") {
+                    json!({"paths": paths, "results": [], "total": 40, "has_more": false,
+                           "project_index_state": "ready", "scope_valid": true})
+                } else if line.contains("/search/exhaustive") {
+                    json!({"paths": paths, "results": [], "total": 12, "has_more": true,
+                           "next_offset": 5, "project_index_state": "ready", "scope_valid": true})
+                } else {
+                    return (404, json!({"error": "not found"}).to_string());
+                };
+                (200, json!({"success": true, "data": data}).to_string())
+            }));
+            for (mode, wanted, refused) in [
+                ("refactor", ["5 files", "40 usage lines"], "5 of 40"),
+                ("exhaustive", ["5 of 12 files", "files"], "results"),
+            ] {
+                let arguments = json!({"query": "lockKey", "mode": mode, "output_format": "paths"});
+                let answers =
+                    ask_twice(&server, workspace, project, &arguments, Seat::Hosted).await;
+                for (text, _) in &answers {
+                    let first = text
+                        .lines()
+                        .find(|line| line.contains("for \"lockKey\""))
+                        .unwrap_or_else(|| panic!("{mode}: {text}"));
+                    for wanted in wanted {
+                        assert!(first.contains(wanted), "{mode}: {first}");
+                    }
+                    assert!(!first.contains(refused), "{mode}: {first}");
+                }
+            }
+        }
+
+        /// With `full` or `include_content` a line row shows the API's whole
+        /// line when it verifies and holds at most 600 characters; a longer
+        /// line shows 600 characters around the match. Both halves show the
+        /// same text.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_full_line_row_shows_the_whole_line_up_to_600_characters() {
+            let whole = format!("{} lockKey();", "w".repeat(380));
+            let long = format!("{} lockKey();{}", "v".repeat(500), "u".repeat(500));
+            let rows: Vec<IndexRow> = vec![
+                ("src/whole.go".to_string(), 1, whole.clone()),
+                ("src/long.go".to_string(), 2, long),
+            ];
+            for extra in [
+                json!({"output_format": "full"}),
+                json!({"include_content": true}),
+            ] {
+                let (workspace, project, related) =
+                    (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+                let server = RoutedServer::spawn(line_rows_route(
+                    project,
+                    workspace,
+                    related,
+                    rows.clone(),
+                    rows.clone(),
+                ));
+                let mut arguments = json!({"query": "lockKey", "mode": "refactor"});
+                for (key, value) in extra.as_object().unwrap() {
+                    arguments[key] = value.clone();
+                }
+                let answers =
+                    ask_twice(&server, workspace, project, &arguments, Seat::Hosted).await;
+                for (text, structured) in &answers {
+                    let shown: Vec<Option<String>> =
+                        text_rows(text).into_iter().map(|row| row.2).collect();
+                    let first = structured["results"][0]["content"].as_str();
+                    assert_eq!(first, Some(whole.as_str()), "{extra}: {structured}");
+                    let second = structured["results"][1]["content"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{extra}: {structured}"));
+                    assert!(second.starts_with('…') && second.ends_with('…'), "{second}");
+                    assert_eq!(second.chars().count(), 602, "{second}");
+                    assert!(second.contains(" lockKey();"), "{second}");
+                    for (index, row) in structured["results"].as_array().unwrap().iter().enumerate()
+                    {
+                        assert_eq!(row["snippet"], row["content"], "{extra}: {row}");
+                        assert_eq!(shown[index].as_deref(), row["content"].as_str(), "{extra}");
+                    }
+                }
+            }
+        }
+
+        /// A first row whose line alone does not fit the text's budget shows
+        /// its place, in both halves, and the first line counts it with the
+        /// rows that lost their text to the check.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_first_row_too_long_for_the_text_shows_its_place_in_both_halves() {
+            let long_path = format!("src/{}a.go", "d/".repeat(15_000));
+            let rows: Vec<IndexRow> = vec![
+                (
+                    long_path.clone(),
+                    3,
+                    "\t\tkey := lockKey(repoID)".to_string(),
+                ),
+                ("src/b.go".to_string(), 4, "\tunlock(repoID)".to_string()),
+            ];
+            let (workspace, project, related) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+            let server = RoutedServer::spawn(line_rows_route(
+                project,
+                workspace,
+                related,
+                rows.clone(),
+                rows,
+            ));
+            let arguments = json!({"query": "lockKey", "mode": "exhaustive"});
+            let answers = ask_twice(&server, workspace, project, &arguments, Seat::Hosted).await;
+            for (text, structured) in &answers {
+                let first = text
+                    .lines()
+                    .find(|line| line.contains("for \"lockKey\""))
+                    .unwrap_or_else(|| panic!("{text}"));
+                assert!(first.contains("2 rows show their place only"), "{first}");
+                assert!(first.contains("does not fit"), "{first}");
+                assert!(!text.contains("key := lockKey(repoID)"), "{first}");
+                let row = &structured["results"][0];
+                assert!(row.get("snippet").is_none(), "{row}");
+                assert!(row.get("content").is_none(), "{row}");
+            }
+        }
+
+        /// An auto search whose own mode finds nothing and whose escalation
+        /// ends in exhaustive rows keeps the index's rows, paths and total in
+        /// a checkout, twins of one place included. A quoted text that asks
+        /// for every occurrence reaches it: auto runs exhaustive on the whole
+        /// query first, then escalates to keyword, whose quoted-literal miss
+        /// falls back to exhaustive on the literal.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_escalation_into_line_rows_keeps_the_index_answer() {
+            let literal = "all occurrences of retry later";
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let server = RoutedServer::spawn(Box::new(move |line, body| {
+                if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                    return (200, project_body(project, workspace));
+                }
+                if !line.contains("/search/") {
+                    return (404, json!({"error": "not found"}).to_string());
+                }
+                let request: Value = serde_json::from_str(body).unwrap_or_default();
+                if line.contains("/search/exhaustive") && request["query"] == literal {
+                    let rows: Vec<IndexRow> = ["src/a.txt", "./src/a.txt"]
+                        .iter()
+                        .map(|path| (path.to_string(), 3, format!("say {literal}")))
+                        .collect();
+                    let mut answer = line_rows_data(&request, false, &rows, 137);
+                    answer["literal_match"]["text"] = json!(literal);
+                    return (200, json!({"success": true, "data": answer}).to_string());
+                }
+                (
+                    200,
+                    json!({"success": true, "data": {"results": [], "total": 0,
+                           "project_index_state": "ready"}})
+                    .to_string(),
+                )
+            }));
+            let temp = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(temp.path().join("src")).unwrap();
+            std::fs::write(
+                temp.path().join("src/a.txt"),
+                format!("a\nb\nsay {literal}\n"),
+            )
+            .unwrap();
+            let arguments = json!({"query": format!("\"{literal}\""), "mode": "auto"});
+            let answers = ask_twice(
+                &server,
+                workspace,
+                project,
+                &arguments,
+                Seat::Local(temp.path()),
+            )
+            .await;
+            let asked: Vec<String> = server
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(line, _)| line.clone())
+                .collect();
+            for (text, structured) in &answers {
+                assert_eq!(
+                    listed_places(structured, false),
+                    vec!["src/a.txt:3".to_string(), "./src/a.txt:3".to_string()],
+                    "{asked:?}\n{text}"
+                );
+                assert_eq!(structured["total"], 137, "{structured}");
+                assert_eq!(structured["next_offset"], 2, "{structured}");
+            }
+        }
+
         /// The rows every route answers in the table below, as the index
         /// sends them. Some hold the text or a usage, some only seem to (the
         /// long line whose first 100 characters hold `lockKey` only as the
@@ -18375,8 +18766,9 @@ mod scope_widening_tests {
 
         /// Every route to an exhaustive or refactor answer, in every format,
         /// on a first page, a page by offset and (refactor) a page by cursor,
-        /// hosted and in two checkout states, asked twice (a hosted first page
-        /// is replayed from the cache): both halves list
+        /// hosted with no folder and with the client's folder and in two
+        /// checkout states, asked twice (a hosted first page is replayed from
+        /// the cache): both halves list
         /// the index's rows in its order at its paths, with its total and next
         /// page; a row shows a text only when the text the API sent holds the
         /// match (`table_row_shows`), and then the same text in both halves,
@@ -18427,7 +18819,7 @@ mod scope_widening_tests {
             for (route, base) in &routes {
                 for (format, extra) in &formats {
                     for (page, paging) in &pages {
-                        for checkout in ["none", "clean", "changed"] {
+                        for checkout in ["none", "hosted folder", "clean", "changed"] {
                             // The API pages by cursor only for refactor, and
                             // the tool takes a cursor for refactor alone.
                             if *page == "cursor" && *route != "named refactor" {
@@ -18453,7 +18845,8 @@ mod scope_widening_tests {
                             ));
                             let temp = tempfile::tempdir().unwrap();
                             let root = temp.path();
-                            if checkout != "none" {
+                            let local = matches!(checkout, "clean" | "changed");
+                            if local {
                                 std::fs::create_dir_all(root.join("src/build")).unwrap();
                                 let file = |n: usize, line: &str| {
                                     let mut lines = vec![String::from("// filler"); n];
@@ -18476,14 +18869,13 @@ mod scope_widening_tests {
                                         .unwrap();
                                 }
                             }
-                            let answers = ask_twice(
-                                &server,
-                                workspace,
-                                project,
-                                &arguments,
-                                (checkout != "none").then_some(root),
-                            )
-                            .await;
+                            let seat = match checkout {
+                                "none" => Seat::Hosted,
+                                "hosted folder" => Seat::HostedIn(HOSTED_FOLDER),
+                                _ => Seat::Local(root),
+                            };
+                            let answers =
+                                ask_twice(&server, workspace, project, &arguments, seat).await;
                             // The request that was answered: the last exhaustive
                             // or refactor request of this project.
                             let (refactor, request) = server
@@ -18517,14 +18909,18 @@ mod scope_widening_tests {
                             let snippet = !content_too;
                             let offset = paging["offset"].as_u64().unwrap_or(0) as usize;
                             let rows = table_rows(refactor);
-                            // In a checkout a path may be shown absolute when
-                            // the index's own path is a file there, else it is
-                            // exactly as the index gave it.
-                            let shown_as = |shown: &str, path: &str| {
-                                shown == path
-                                    || (checkout != "none"
-                                        && root.join(path).is_file()
-                                        && shown == root.join(path).to_string_lossy())
+                            // A request for places (`minimal`) roots its paths
+                            // at the session's folder: on the hosted server
+                            // always, in a checkout only where the index's own
+                            // path is a file there; anything else is exactly
+                            // as the index gave it.
+                            let roots = request["output_format"] == "minimal";
+                            let expected = |path: &str| match checkout {
+                                "hosted folder" if roots => format!("{HOSTED_FOLDER}/{path}"),
+                                "clean" | "changed" if roots && root.join(path).is_file() => {
+                                    root.join(path).to_string_lossy().into_owned()
+                                }
+                                _ => path.to_string(),
                             };
                             // The text the API sent for a row, as the row has it.
                             let sent_text = |line: &str| {
@@ -18552,7 +18948,7 @@ mod scope_widening_tests {
                                 for (index, (path, line, sent)) in rows.iter().enumerate() {
                                     let row = &listed[index];
                                     let place = row["file_path"].as_str().unwrap_or_default();
-                                    assert!(shown_as(place, path), "{cell}: {place} for {path}");
+                                    assert_eq!(place, expected(path), "{cell}");
                                     assert_eq!(row["start_line"], json!(line), "{cell}: {row}");
                                     let (number, text_place, text_shown) = &text_listed[index];
                                     assert_eq!(*number, offset + index + 1, "{cell}: {text}");
@@ -18638,7 +19034,7 @@ mod scope_widening_tests {
                             }
                             // An answer with a linked workspace's row is not
                             // cached; a hosted first page is replayed.
-                            if checkout == "none" && *page == "first page" {
+                            if !local && *page == "first page" {
                                 assert!(
                                     answers[1].0.contains("[SEARCH_CACHED]"),
                                     "{route} / {format} / {page}: no replay: {}",
@@ -18650,7 +19046,7 @@ mod scope_widening_tests {
                     }
                 }
             }
-            assert_eq!(cells, 132);
+            assert_eq!(cells, 176);
         }
 
         /// The description says what is exactly true of the two modes: every

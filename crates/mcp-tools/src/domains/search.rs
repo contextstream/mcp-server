@@ -17867,7 +17867,7 @@ impl SearchTool {
 const SEARCH_TOOL_DESCRIPTION: &str = "Search the indexed codebase for code and files. This is the ONLY tool for codebase/file search: use it before Grep, Glob, find or Explore subagents; results carry real paths, line numbers and code. Do NOT use memory(search) or session(smart_search) for code; docs, decisions and lessons are in memory(action=\"search\"). `mode` lists the modes. Manual: help(action=\"reference\", topic=\"search\").";
 
 /// What each search mode does, advertised on the `mode` parameter.
-const SEARCH_MODE_DESCRIPTION: &str = "Search mode; omit for auto. exhaustive: every line containing the literal text (zero results = no indexed file has it). keyword: ranked exact text. pattern: regex or file glob. semantic: by meaning; hybrid: meaning plus words. refactor: every usage of a symbol. guided: evidence plus navigation (pass intent). team: across projects. crawl: deep multi-source.";
+const SEARCH_MODE_DESCRIPTION: &str = "Search mode; omit for auto. exhaustive: every line containing the literal text, like `git grep -F -n` (zero results = no indexed file has it). keyword: ranked exact text. pattern: regex or file glob. semantic: by meaning; hybrid: meaning plus words. refactor: every usage of a symbol. guided: evidence plus navigation (pass intent). team: across projects. crawl: deep multi-source.";
 
 /// Complete tool reference, served by `help(action="reference", topic="search")`
 /// rather than on every tool listing.
@@ -17937,7 +17937,7 @@ impl ToolHandler for SearchTool {
             )
             .array(
                 "file_types",
-                "Filter by file types (e.g., ['ts', 'js'])",
+                "File types, e.g. ['ts', 'js']",
                 "string",
                 false,
             )

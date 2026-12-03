@@ -17203,7 +17203,9 @@ mod literal_contract_tests {
     #[test]
     fn the_tool_text_states_what_exhaustive_guarantees() {
         assert!(SEARCH_TOOL_DESCRIPTION.chars().count() <= 1024);
-        assert!(SEARCH_TOOL_DESCRIPTION.contains("git grep -F -n"));
+        // Said where the modes are listed: on the `mode` argument.
+        assert!(SEARCH_TOOL_DESCRIPTION.contains("`mode` lists the modes"));
+        assert!(SEARCH_MODE_DESCRIPTION.contains("like `git grep -F -n`"));
         assert!(SEARCH_TOOL_REFERENCE.contains("true line number"));
         assert!(SEARCH_TOOL_REFERENCE
             .contains("Zero results there means no indexed file contains the text"));

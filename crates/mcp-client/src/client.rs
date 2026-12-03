@@ -2411,7 +2411,7 @@ struct PreparedRequest {
     is_write: bool,
     resend_unsafe: bool,
     review_cred_only: bool,
-    /// A POST or PATCH to a memory event or decision route: with a body, it
+    /// A POST, PUT or PATCH to a memory event or decision route: with a body, it
     /// carries captured text (see [`carries_capture`]).
     capture_route: bool,
 }
@@ -23564,13 +23564,15 @@ pub struct SessionCaptureParams {
     pub is_personal: Option<bool>,
 }
 
-/// True for a request that carries captured text: a POST or PATCH with a
-/// body to a memory event or decision route. Reads, lists and deletes there
-/// carry none.
+/// True for a request that carries captured text: a POST, PUT or PATCH with
+/// a body to a memory event or decision route (an event update is a PUT).
+/// Reads, lists and deletes there carry none.
 fn carries_capture(method: &str, api_path: &str, has_body: bool) -> bool {
     let path = api_path.split('?').next().unwrap_or(api_path);
     has_body
-        && (method.eq_ignore_ascii_case("POST") || method.eq_ignore_ascii_case("PATCH"))
+        && ["POST", "PUT", "PATCH"]
+            .iter()
+            .any(|write| method.eq_ignore_ascii_case(write))
         && (path.contains("/memory/events") || path.contains("/memory/decisions"))
 }
 

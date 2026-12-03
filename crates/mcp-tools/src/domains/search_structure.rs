@@ -103,12 +103,13 @@ fn ends_in_file_extension(name: &str) -> bool {
     })
 }
 
-/// The function a callers question names, when it is written as code: a
+/// The function a callers question names, when it is written as code: the
+/// graph's id of one function (`path/to/file.go::Name`,
+/// `path/to/file.go::Type.method`, whatever the name's letters), or a bare
 /// name with `()`, an identifier with an underscore or a capital inside
-/// it, `Type.method` or `a::b`, or the graph's id of one function
-/// (`path/to/file.go::Name`, `path/to/file.go::Type.method`). Never a file
-/// name (a last dot and one to five letters or digits, unless `()`
-/// follows), a name in capitals only, a path without `::`, or words.
+/// it, `Type.method` or `a::b`. A bare name is never a file name (a last
+/// dot and one to five letters or digits, unless `()` follows) or a name
+/// in capitals only; never a path without `::`, or words.
 fn written_as_code(written: &str) -> Option<StructureQuestion> {
     let written = written
         .strip_prefix('`')
@@ -118,19 +119,13 @@ fn written_as_code(written: &str) -> Option<StructureQuestion> {
         Some(name) => (name, true),
         None => (written, false),
     };
-    if !called && ends_in_file_extension(name) {
-        return None;
-    }
     let (path, member) = match name.rsplit_once("::") {
         Some((path, member)) => (Some(path), member),
         None => (None, name),
     };
     let segments: Vec<&str> = member.split('.').collect();
     let last = segments.last()?;
-    if segments.len() > 2
-        || !segments.iter().all(|segment| is_identifier(segment))
-        || !last.chars().any(char::is_lowercase)
-    {
+    if segments.len() > 2 || !segments.iter().all(|segment| is_identifier(segment)) {
         return None;
     }
     let question = |by_id: bool, addressable: bool| StructureQuestion {
@@ -138,8 +133,15 @@ fn written_as_code(written: &str) -> Option<StructureQuestion> {
         by_id,
         addressable,
     };
+    // After a file's path, the name is the graph's id of one function:
+    // code, whatever its letters (`repo.go::Repo.Save`, `route.ts::GET`).
+    if path.is_some_and(is_file_path) {
+        return Some(question(true, true));
+    }
+    if (!called && ends_in_file_extension(name)) || !last.chars().any(char::is_lowercase) {
+        return None;
+    }
     match path {
-        Some(path) if is_file_path(path) => Some(question(true, true)),
         Some(path) => path
             .split("::")
             .all(is_identifier)
@@ -206,12 +208,46 @@ impl GraphFallback {
 pub(crate) struct GraphMiss {
     pub(crate) why: GraphFallback,
     pub(crate) note: Option<String>,
+    /// The paths the note rests on: every matched definition's file, and
+    /// the file its id names. The note is said only when each of them is
+    /// in the session's checkout.
+    pub(crate) note_paths: Vec<String>,
+    /// The graph gave a page, and it was not used.
+    pub(crate) paged: bool,
 }
 
 impl From<GraphFallback> for GraphMiss {
     fn from(why: GraphFallback) -> Self {
-        Self { why, note: None }
+        Self {
+            why,
+            note: None,
+            note_paths: Vec::new(),
+            paged: false,
+        }
     }
+}
+
+impl GraphMiss {
+    /// The miss of a page the graph gave.
+    pub(crate) fn of_page(why: GraphFallback) -> Self {
+        Self {
+            paged: true,
+            ..why.into()
+        }
+    }
+}
+
+/// The file an id names: the part before `::`, or the whole id of a file.
+fn id_path(id: &str) -> &str {
+    id.split_once("::").map_or(id, |(path, _)| path)
+}
+
+/// Every path the matched definitions name: their files and their ids'.
+fn definition_paths(matched: &[Definition]) -> Vec<String> {
+    matched
+        .iter()
+        .flat_map(|known| [known.file_path.clone(), id_path(&known.id).to_string()])
+        .collect()
 }
 
 /// A definition the target matched.
@@ -279,6 +315,10 @@ pub(crate) fn callers_page(
 ) -> Result<CallersPage, GraphMiss> {
     read_callers_page(question, payload(answer), offset)
         .unwrap_or_else(|| Err(GraphFallback::NotCertain.into()))
+        .map_err(|miss| GraphMiss {
+            paged: true,
+            ..miss
+        })
 }
 
 fn read_callers_page(
@@ -336,6 +376,8 @@ fn read_callers_page(
                     if it.is_empty() { "" } else { " " },
                     named(&matched, &question.target)
                 )),
+                note_paths: definition_paths(&matched),
+                paged: true,
             }));
         }
         "found_with_usages" => {}
@@ -398,6 +440,8 @@ fn read_callers_page(
         return Some(Err(GraphMiss {
             why: GraphFallback::NotCertain,
             note,
+            note_paths: definition_paths(&matched),
+            paged: true,
         }));
     }
     Some(Ok(CallersPage {
@@ -486,7 +530,10 @@ pub(crate) async fn answer_structure_question(
         None => tokio::join!(graph_current(client, project_id), read),
     };
     if !current {
-        return Err(GraphFallback::Stale.into());
+        return Err(GraphMiss {
+            paged: answer.is_ok(),
+            ..GraphFallback::Stale.into()
+        });
     }
     let answer = answer.map_err(|_| GraphFallback::Error)?;
     callers_page(question, &answer, offset)
@@ -503,14 +550,19 @@ impl CallersPage {
         }
     }
 
-    /// The paths of an answer that shows `shown` callers: theirs, and
-    /// every matched definition's.
+    /// The paths of an answer that shows `shown` callers: the files of
+    /// those callers and of every matched definition, and the files their
+    /// ids name.
     pub(crate) fn paths(&self, shown: usize) -> impl Iterator<Item = &str> {
         self.callers
             .iter()
             .take(shown)
-            .map(|caller| caller.file_path.as_str())
-            .chain(self.matched.iter().map(|known| known.file_path.as_str()))
+            .flat_map(|caller| [caller.file_path.as_str(), id_path(&caller.id)])
+            .chain(
+                self.matched
+                    .iter()
+                    .flat_map(|known| [known.file_path.as_str(), id_path(&known.id)]),
+            )
     }
 
     /// The answer with its first `shown` callers and `listed` of the

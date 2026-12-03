@@ -9613,9 +9613,10 @@ const RELATED_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_mi
 /// slowest related project, so one slow related project held the whole answer.
 const RELATED_GRACE_AFTER_PRIMARY: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// How long a callers question waits for the code graph's answer before
-/// the ordinary search answers it.
-const STRUCTURE_WAIT: std::time::Duration = std::time::Duration::from_millis(1_500);
+/// How long a callers question waits for the code graph's answer (its
+/// status read and its usages request together) before the ordinary search
+/// answers it.
+const STRUCTURE_WAIT: std::time::Duration = std::time::Duration::from_millis(800);
 
 /// Whether this checkout has the file and does not ignore it. A path that
 /// does not resolve under the folder is not one it has.
@@ -9630,9 +9631,16 @@ fn local_path_visible(folder_path: &Path, file_path: &str) -> bool {
     })
 }
 
+/// Whether every path is in the checkout at `folder`, when there is one:
+/// the code graph feature shows a path only when the checkout shows it.
+fn all_in_checkout<'a>(folder: Option<&Path>, mut paths: impl Iterator<Item = &'a str>) -> bool {
+    folder.is_none_or(|folder| paths.all(|path| local_path_visible(folder, path)))
+}
+
 /// The project a graph answer may be given for: the session's own (`own`,
 /// when the scope step neither replaced nor corrected it), when the request
-/// named no other project, the search goes to it first, and the session's
+/// named no project or named that one (`asked`, as the scope step read
+/// it: by id or by name), the search goes to it first, and the session's
 /// checkout, where its project is known, is that project's.
 fn graph_answer_project(
     own: Option<Uuid>,
@@ -14793,14 +14801,19 @@ impl SearchTool {
             .flatten();
         // Only the session's own project, asked without naming another and
         // neither replaced nor corrected on the way; and only when the
-        // session's checkout, if it has one, is that project's.
+        // session's checkout, if it has one, is that project's. What the
+        // request named (a project by its id, with spaces around it or not,
+        // or by its name; a workspace) is what the scope step read.
         let graph_project = graph_answer_project(
             state.project_id.filter(|_| {
                 !names_other_workspace
+                    && shared_scope
+                        .requested_workspace_id
+                        .is_none_or(|named| Some(named) == state.workspace_id)
                     && shared_scope.note.is_none()
                     && local_twin_redirect.is_none()
             }),
-            requested_explicit_project_id,
+            shared_scope.requested_project_id,
             candidate_project_ids.first().copied().flatten(),
             [resolved_folder_project_id, local_index_project_id],
         );
@@ -14808,6 +14821,10 @@ impl SearchTool {
         if let (Some(question), Some(project)) = (structure_question, graph_project) {
             use crate::domains::search_structure::{GraphFallback, GraphMiss};
             let graph_offset = input.offset.unwrap_or(0).max(0) as usize;
+            let local_folder = session_folder_path
+                .as_deref()
+                .map(Path::new)
+                .filter(|folder| local_files_allowed && folder.is_dir());
             let asked = {
                 let _graph_stage = StageTimer::new("graph_wait_ms");
                 tokio::time::timeout(
@@ -14821,26 +14838,18 @@ impl SearchTool {
                 )
                 .await
             };
-            let local_folder = session_folder_path
-                .as_deref()
-                .map(Path::new)
-                .filter(|folder| local_files_allowed && folder.is_dir());
             let answered = asked
                 .unwrap_or_else(|_| Err(GraphFallback::Timeout.into()))
                 .and_then(|page| {
                     let limit = resolved_limit.unwrap_or(10).clamp(1, 100) as usize;
                     let minimal = input.output_format.as_deref() == Some("minimal");
-                    let (text, structured) =
-                        fit_graph_answer(&page, limit, minimal).ok_or(GraphFallback::DoesNotFit)?;
+                    let (text, structured) = fit_graph_answer(&page, limit, minimal)
+                        .ok_or_else(|| GraphMiss::of_page(GraphFallback::DoesNotFit))?;
                     let shown = structured["results"].as_array().map_or(0, Vec::len);
                     // All of the answer's paths are in the checkout, or the
                     // answer is not given: nothing is pruned or recounted.
-                    if local_folder.is_some_and(|folder| {
-                        !page
-                            .paths(shown)
-                            .all(|path| local_path_visible(folder, path))
-                    }) {
-                        return Err(GraphMiss::from(GraphFallback::LocalPaths));
+                    if !all_in_checkout(local_folder, page.paths(shown)) {
+                        return Err(GraphMiss::of_page(GraphFallback::LocalPaths));
                     }
                     let result = apply_search_wire_tokenizer(
                         bounded_existing_search_tool_result(ToolResult::with_structured(
@@ -14849,13 +14858,18 @@ impl SearchTool {
                         )),
                         &wire_tokenizer_policy,
                     );
-                    // Nothing was cut after the answer was built.
+                    // Nothing was cut after the answer was built. A client
+                    // that takes no structured content gets the text, which
+                    // holds the whole answer: every row with its id, file,
+                    // line and the definitions it calls, the count and the
+                    // continuation.
                     let sent = result.structured_content.as_ref();
-                    if search_result_text(&result) != text
-                        || sent.map(|sent| &sent["results"]) != Some(&structured["results"])
-                        || sent.map(|sent| &sent["next_offset"]) != Some(&structured["next_offset"])
-                    {
-                        return Err(GraphMiss::from(GraphFallback::DoesNotFit));
+                    let structured_kept = !mcp_types::tool::structured_content_enabled()
+                        || (sent.map(|sent| &sent["results"]) == Some(&structured["results"])
+                            && sent.map(|sent| &sent["next_offset"])
+                                == Some(&structured["next_offset"]));
+                    if search_result_text(&result) != text || !structured_kept {
+                        return Err(GraphMiss::of_page(GraphFallback::DoesNotFit));
                     }
                     Ok((result, shown))
                 });
@@ -14867,14 +14881,36 @@ impl SearchTool {
                     return Ok(result);
                 }
                 Err(miss) => {
-                    record_stage("graph_outcome", Value::from(miss.why.as_str()));
-                    // A page that was asked for by its offset and did not
-                    // come is said: the rows below continue nothing.
-                    graph_note = miss.note.or_else(|| {
-                        (graph_offset > 0 && miss.why != GraphFallback::Unaddressable).then(|| {
-                            format!("The code graph gave no page at offset {graph_offset}.")
-                        })
-                    });
+                    // A note that rests on a path the checkout does not
+                    // show is not said, and nothing is said in its place.
+                    let why = if all_in_checkout(
+                        local_folder,
+                        miss.note_paths.iter().map(String::as_str),
+                    ) {
+                        miss.why
+                    } else {
+                        GraphFallback::LocalPaths
+                    };
+                    record_stage("graph_outcome", Value::from(why.as_str()));
+                    // A page asked for by its offset and not answered is
+                    // said, so the rows below are not read as its
+                    // continuation: "gave no page" only when no page came,
+                    // and never anything that reads as the end of the
+                    // callers.
+                    graph_note = match why {
+                        GraphFallback::LocalPaths | GraphFallback::Unaddressable => None,
+                        _ => miss.note.or_else(|| {
+                            (graph_offset > 0).then(|| {
+                                if miss.paged {
+                                    format!(
+                                        "The code graph's page at offset {graph_offset} could not be used."
+                                    )
+                                } else {
+                                    format!("The code graph gave no page at offset {graph_offset}.")
+                                }
+                            })
+                        }),
+                    };
                 }
             }
         }
@@ -17755,7 +17791,7 @@ const SEARCH_MODE_DESCRIPTION: &str = "Search mode; omit for auto. exhaustive: e
 
 /// Complete tool reference, served by `help(action="reference", topic="search")`
 /// rather than on every tool listing.
-pub(crate) const SEARCH_TOOL_REFERENCE: &str = "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\nModes and what each guarantees:\n- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Page with offset/next_offset; output_format='paths' lists the files, 'count' gives the line total. `literal_match.statement` says what was checked. Zero results there means no indexed file contains the text: grep on the same commit finds nothing more (only uncommitted local edits differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n- pattern: regex/glob over paths and content.\n- semantic: by meaning; hybrid: meaning plus words.\n- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment. Several plain words that are in the code as written lead the answer; words that describe a concept keep the ranking by meaning. To search text exactly as written, put it in quotes or use mode='exhaustive'.\n- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol), team (cross-project), crawl (deep multi-source).\nConfidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; a row the server checked and found without the text carries `metadata.literal_match: 'none'` (marked in the text when another row holds the text); `confidence: 'low'` on an exact-text answer says the server found its top row does not hold the text, or did not check it; a low score alone does not set it. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\nThe answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic.";
+pub(crate) const SEARCH_TOOL_REFERENCE: &str = "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\nModes and what each guarantees:\n- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Page with offset/next_offset; output_format='paths' lists the files, 'count' gives the line total. `literal_match.statement` says what was checked. Zero results there means no indexed file contains the text: grep on the same commit finds nothing more (only uncommitted local edits differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n- pattern: regex/glob over paths and content.\n- semantic: by meaning; hybrid: meaning plus words.\n- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment. Several plain words that are in the code as written lead the answer; words that describe a concept keep the ranking by meaning. To search text exactly as written, put it in quotes or use mode='exhaustive'.\n- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol), team (cross-project), crawl (deep multi-source).\nConfidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; a row the server checked and found without the text carries `metadata.literal_match: 'none'` (marked in the text when another row holds the text); `confidence: 'low'` on an exact-text answer says the server found its top row does not hold the text, or did not check it; a low score alone does not set it. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\nCallers from the code graph: in auto mode, the questions \"who calls X\", \"what calls X\", \"callers of X\", \"find callers of X\", \"where is X called (from)\" and \"where do we call X\", with X written as code (`parse()`, `handle_request`, `CheckPullMergeable`, or a graph id such as `store/repo.go::Repo.Save`), are answered from the code graph of the session's own project when it can say for sure: each caller with its file and the line where the caller is defined (`source: 'code_graph'`), and the `offset` to ask for more. Everything else is the ordinary search, as is a request that names another project, a format other than 'minimal', `explain: true` or content.\n\nThe answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic.";
 
 #[async_trait]
 impl ToolHandler for SearchTool {

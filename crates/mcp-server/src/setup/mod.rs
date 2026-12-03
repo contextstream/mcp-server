@@ -17,6 +17,7 @@ pub fn export_antigravity_plugin(out: Option<&std::path::Path>, json: bool) -> a
     antigravity_plugin::export(out, json)
 }
 pub mod codex_hooks;
+mod context_hooks;
 mod credentials;
 pub mod doctor;
 pub mod editors;
@@ -2292,6 +2293,12 @@ pub(crate) fn claude_code_rules_are_loaded() -> bool {
 /// `$CODEX_HOME` or `~/.codex`) holds the block.
 pub(crate) fn codex_rules_are_loaded() -> bool {
     !rules::project_header_lacks_global_rules(&editors::Editor::Codex)
+}
+
+/// The same for any editor: whether the global rules file it reads in every
+/// session holds the block.
+pub(crate) fn editor_rules_are_loaded(editor: &editors::Editor) -> bool {
+    !rules::project_header_lacks_global_rules(editor)
 }
 
 /// Non-interactive rules update, scoped to the editors the user chose.

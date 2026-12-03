@@ -23,6 +23,7 @@ pub mod git_post_checkout;
 pub mod git_post_commit;
 pub mod git_post_merge;
 pub mod git_pre_push;
+pub mod host;
 pub mod instructions_loaded;
 pub(crate) mod mcp_headers;
 pub mod mid_run_notices;
@@ -310,6 +311,7 @@ pub fn read_stdin_json() -> Result<Value> {
     }
     match serde_json::from_str::<Value>(&body) {
         Ok(value) => {
+            let value = host::adapt_input(value);
             note_hook_input(&value);
             Ok(value)
         }
@@ -339,7 +341,13 @@ static CODEX_EVENT: Mutex<Option<String>> = Mutex::new(None);
 ///
 /// Codex's `SessionStart` runs before a turn exists and has no `turn_id`: see
 /// [`is_codex_session_start`].
+///
+/// A hook whose name says which client runs it ([`host`]) is never Codex's,
+/// whatever that client sends.
 pub fn input_is_codex(input: &Value) -> bool {
+    if host::named().is_some() {
+        return false;
+    }
     let present = |field: &str| {
         input
             .get(field)
@@ -555,8 +563,9 @@ fn conform_for_codex(event: &str, mut output: HookOutput) -> HookOutput {
     output
 }
 
-/// The JSON a hook writes for `output`: shaped for Codex when `codex_event` names
-/// the Codex event the hook runs for, as built for everyone else otherwise.
+/// The JSON a hook writes for `output`: shaped for Codex when `codex_event`
+/// names the Codex event the hook runs for, and as built for everyone else
+/// otherwise. A client the hook's name names gets its own ([`host::render`]).
 fn render_hook_output(output: &HookOutput, codex_event: Option<&str>) -> Result<String> {
     match codex_event {
         Some(event) => Ok(serde_json::to_string(&conform_for_codex(
@@ -569,6 +578,16 @@ fn render_hook_output(output: &HookOutput, codex_event: Option<&str>) -> Result<
 
 /// Write hook output to stdout.
 pub fn write_stdout_json(output: &HookOutput) -> Result<()> {
+    // A client the hook's name names gets one answer a process, in its own
+    // shape.
+    match host::render(output) {
+        Some(Some(answer)) => {
+            println!("{answer}");
+            return Ok(());
+        }
+        Some(None) => return Ok(()),
+        None => {}
+    }
     let codex_event = CODEX_EVENT
         .lock()
         .unwrap_or_else(|err| err.into_inner())
@@ -699,6 +718,10 @@ pub async fn dispatch_hook(name: &str) -> Result<()> {
     // server (`headersHelper`), whatever the hooks' own switch says.
     if name == mcp_headers::HOOK {
         return mcp_headers::handle();
+    }
+    // A client with hook names of its own (`droid-session-start`).
+    if let Some((client, event)) = host::split_hook_name(name) {
+        return host::run(client, event).await;
     }
     if editor_hooks_disabled() {
         match name {

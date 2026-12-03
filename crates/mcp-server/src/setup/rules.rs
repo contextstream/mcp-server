@@ -431,17 +431,54 @@ fn global_rules_content(editor: &Editor) -> String {
     if *editor == Editor::Antigravity {
         return antigravity_plugin_rules();
     }
-    let rules = without_workspace_identity_header(&generate_rule_content(
+    let rules = without_workspace_identity_header(&generate_rule_content_at(
         editor,
         None,
         None,
         mode_for_editor(editor),
+        RulesPlace::Global,
     ));
-    if editor.hooks_wait_for_approval() {
+    if let Some(condition) = editor.hooks_run_only() {
         // This file is the editor's alone, so it can say what holds there.
-        return rules.replacen(WITHOUT_HOOKS_OPENING, HOOKS_AFTER_APPROVAL_OPENING, 1);
+        return rules.replacen(
+            WITHOUT_HOOKS_OPENING,
+            &conditional_hooks_opening(condition),
+            1,
+        );
     }
     rules
+}
+
+/// Where a rules block is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RulesPlace {
+    /// The client's own global rules file.
+    Global,
+    /// A project's rules file, which other clients may read as well.
+    Project,
+}
+
+/// Whether a session in `editor` may run with none of ContextStream's hooks:
+/// the client has none, or runs them only when something else holds and
+/// skips them without a word otherwise.
+fn session_may_run_without_hooks(editor: &Editor) -> bool {
+    !editor.has_hooks() || editor.hooks_run_only().is_some()
+}
+
+/// Whether the project rules file `editor` reads is also read by a client
+/// whose session may run without hooks. One file holds one text, so it then
+/// says what such a session has to do itself (`AGENTS.md` is Codex's project
+/// file and nine other clients'; `GEMINI.md` is Gemini CLI's and
+/// Antigravity's).
+fn project_rules_reach_a_session_without_hooks(editor: &Editor) -> bool {
+    let project = Path::new("");
+    let Some(path) = editor.rules_path(Some(project)) else {
+        return false;
+    };
+    Editor::all().iter().any(|other| {
+        session_may_run_without_hooks(other)
+            && other.rules_path(Some(project)).as_ref() == Some(&path)
+    })
 }
 
 fn project_rules_content(
@@ -1957,6 +1994,23 @@ pub fn generate_rule_content(
     workspace_name: Option<&str>,
     mode: RulesMode,
 ) -> String {
+    generate_rule_content_at(
+        editor,
+        workspace_id,
+        workspace_name,
+        mode,
+        RulesPlace::Project,
+    )
+}
+
+/// [`generate_rule_content`] for the file the block is written to.
+fn generate_rule_content_at(
+    editor: &Editor,
+    workspace_id: Option<&str>,
+    workspace_name: Option<&str>,
+    mode: RulesMode,
+    place: RulesPlace,
+) -> String {
     let ws_name = workspace_name.unwrap_or(DEFAULT_WORKSPACE_NAME);
     let ws_id = workspace_id.unwrap_or(DEFAULT_WORKSPACE_ID);
 
@@ -1972,12 +2026,15 @@ pub fn generate_rule_content(
     let pick = |short: &'static str, long: &'static str| if lean { short } else { long };
 
     // What hooks would otherwise do, for editors without them, and for an
-    // editor that runs them only after a person approved them (Codex): a
-    // session there may have none. The text is one for all of them, because
-    // Codex's project file is the `AGENTS.md` eight other clients read, and
-    // this text is the shared rules file's too; Codex's own global file says
-    // it for Codex (see `global_rules_content`).
-    let no_hooks = !editor.has_hooks() || editor.hooks_wait_for_approval();
+    // editor that runs them only when something else holds (Codex: once a
+    // person approved them): a session there may have none. A project's file
+    // carries it while any client that reads the file needs it, in one text
+    // for all of them, and this text is the shared rules file's too. A
+    // client's own global file speaks for that client alone: it drops the
+    // section where the hooks always run, and says when they run where they
+    // may not (see `global_rules_content`).
+    let no_hooks = session_may_run_without_hooks(editor)
+        || (place == RulesPlace::Project && project_rules_reach_a_session_without_hooks(editor));
     if no_hooks {
         append_section(
             &mut content,
@@ -2523,12 +2580,20 @@ This client runs no ContextStream hooks, so nothing calls ContextStream for you 
 const WITHOUT_HOOKS_OPENING: &str = "## Without Hooks\nThis client runs no ContextStream hooks, so nothing calls ContextStream for you and nothing reminds you. Two calls are yours to make every time, also for a one-line or read-only question: they are the only way you learn here what the user already decided, prefers and did before.";
 
 /// How the same section opens in the global rules file of a client that runs
-/// ContextStream's hooks only after a person approved them, and skips an
-/// unapproved hook without a word (Codex 0.173.0). The rules file cannot know
-/// which session it is read in, so it says how to tell, and asks for the two
-/// calls in both: with the hooks a session is handed what holds for all of
-/// it, and what matches one message still comes from the call.
-const HOOKS_AFTER_APPROVAL_OPENING: &str = "## Hooks\nContextStream's hooks run here only once the user has approved them (`/hooks`). When they run, a ContextStream note opens the conversation and another comes with each message: follow them. When no such note is in the conversation, nothing calls ContextStream for you and nothing reminds you. Either way two calls are yours to make every time, also for a one-line or read-only question: they are how you learn what the user already decided, prefers and did before that bears on this message.";
+/// ContextStream's hooks only when something else holds, and skips them
+/// without a word otherwise: Codex 0.173.0 runs a hook only after a person
+/// approved it. The rules file cannot know which session it is read in, so
+/// it says how to tell, and asks for the two calls in both: with the hooks a
+/// session is handed what holds for all of it, and what matches one message
+/// still comes from the call. `{condition}` is the client's
+/// [`Editor::hooks_run_only`].
+const HOOKS_AFTER_APPROVAL_OPENING: &str = "## Hooks\nContextStream's hooks run here only {condition}. When they run, a ContextStream note opens the conversation and another comes with each message: follow them. When no such note is in the conversation, nothing calls ContextStream for you and nothing reminds you. Either way two calls are yours to make every time, also for a one-line or read-only question: they are how you learn what the user already decided, prefers and did before that bears on this message.";
+
+/// [`HOOKS_AFTER_APPROVAL_OPENING`] for a client whose hooks run only
+/// `condition` (see [`Editor::hooks_run_only`]).
+fn conditional_hooks_opening(condition: &str) -> String {
+    HOOKS_AFTER_APPROVAL_OPENING.replacen("{condition}", condition, 1)
+}
 
 /// The short form of [`WINDSURF_SUPPLEMENT`]: Windsurf's own tool names, once.
 const WINDSURF_SECTION: &str = r#"
@@ -6955,26 +7020,32 @@ mod per_client_rules_tests {
                 ] {
                     assert!(!block.contains(gone), "{name} still carries {gone}");
                 }
-                if editor.has_hooks() && !editor.hooks_wait_for_approval() {
+                // A project's file is one text for every client that reads
+                // it, so it carries the section while one of them needs it.
+                let needed = session_may_run_without_hooks(&editor)
+                    || (place == "project" && project_rules_reach_a_session_without_hooks(&editor));
+                if !needed {
                     assert!(!block.contains("## Without Hooks"), "{name}");
                     assert!(!block.contains("\n## Hooks\n"), "{name}");
                     continue;
                 }
                 without_hooks += 1;
-                // Codex's project file is the `AGENTS.md` other clients read
-                // too, so only its own global file speaks for Codex.
-                if editor.hooks_wait_for_approval() && place == "global" {
-                    // Codex skips a hook nobody approved without a word, so
-                    // its rules cannot say that hooks run, or that none do.
+                // Only a client's own global file speaks for that client:
+                // Codex's project file is the `AGENTS.md` other clients read.
+                if let (Some(condition), "global") = (editor.hooks_run_only(), place) {
+                    // The client skips its hooks without a word when the
+                    // condition does not hold, so its rules cannot say that
+                    // hooks run, or that none do.
                     assert_eq!(block.matches("\n## Hooks\n").count(), 1, "{name}");
                     assert!(!block.contains("## Without Hooks"), "{name}");
                     assert!(!block.contains("runs no ContextStream hooks"), "{name}");
+                    assert!(!block.contains("{condition}"), "{name}");
                     for needle in [
-                        "only once the user has approved them (`/hooks`)",
-                        "When no such note is in the conversation, nothing calls ContextStream for you",
-                        "Either way two calls are yours to make every time",
+                        format!("ContextStream's hooks run here only {condition}. "),
+                        "When no such note is in the conversation, nothing calls ContextStream for you".to_string(),
+                        "Either way two calls are yours to make every time".to_string(),
                     ] {
-                        assert!(block.contains(needle), "{name} lost {needle}");
+                        assert!(block.contains(&needle), "{name} lost {needle}");
                     }
                 } else {
                     assert_eq!(block.matches("## Without Hooks").count(), 1, "{name}");
@@ -6995,6 +7066,37 @@ mod per_client_rules_tests {
             }
         }
         assert!(without_hooks >= 15, "only {without_hooks} blocks checked");
+    }
+
+    /// A client that always runs ContextStream's hooks is not told that it
+    /// runs none: its own global file drops the section. The project file it
+    /// shares with clients that need the section keeps it.
+    #[test]
+    fn a_client_whose_hooks_always_run_drops_the_section_from_its_own_file() {
+        for editor in [Editor::FactoryDroid, Editor::QwenCode, Editor::CopilotCli] {
+            let global = global_rules_content(&editor);
+            assert!(!global.contains("## Without Hooks"), "{}", editor.id());
+            assert!(!global.contains("\n## Hooks\n"), "{}", editor.id());
+        }
+        // `AGENTS.md` is also Codex's, and a Codex session may have no hooks.
+        for editor in [Editor::FactoryDroid, Editor::CopilotCli, Editor::KimiCode] {
+            let project = project_rules_content(&editor, Some("ws-id"), Some("W"), Some("p"));
+            assert!(project.contains(WITHOUT_HOOKS_OPENING), "{}", editor.id());
+        }
+        // `QWEN.md` is Qwen Code's alone.
+        let project = project_rules_content(&Editor::QwenCode, Some("ws-id"), Some("W"), Some("p"));
+        assert!(!project.contains("## Without Hooks"));
+
+        // Codex's own file reads as it did.
+        assert!(global_rules_content(&Editor::Codex).contains(
+            "## Hooks\nContextStream's hooks run here only once the user has approved them (`/hooks`). When they run, a ContextStream note opens the conversation"
+        ));
+        // Gemini CLI runs no hook in a folder nobody trusted, and Kimi Code
+        // drops a hook's text before 2.9.0: their files say when hooks run.
+        assert!(global_rules_content(&Editor::GeminiCli)
+            .contains("ContextStream's hooks run here only in a folder the user has trusted. "));
+        assert!(global_rules_content(&Editor::KimiCode)
+            .contains("ContextStream's hooks run here only from Kimi Code 2.9.0 on. "));
     }
 
     /// Each line is paid for on every model call, so no block says one twice.

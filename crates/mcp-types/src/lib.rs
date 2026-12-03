@@ -54,7 +54,8 @@ pub use harness::{
     HARNESS_READINESS_SCHEMA_VERSION,
 };
 pub use harness_teaching::{
-    build_harness_teaching, legacy_initialize_instructions, legacy_protocol_supports_instructions,
+    build_harness_teaching, build_harness_teaching_with_tool_prefix,
+    legacy_initialize_instructions, legacy_protocol_supports_instructions,
     stateless_discovery_teaching, HarnessTeachingBudget, HarnessTeachingCapabilities,
     HarnessTeachingContract, HarnessTeachingDelivery, HarnessTeachingStep, HarnessTeachingStepId,
     StatelessMcpConformance, HARNESS_TEACHING_SCHEMA_VERSION, HARNESS_TEACHING_VERSION,

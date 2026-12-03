@@ -751,6 +751,9 @@ fn existing_binary_runs(target: &Path) -> bool {
 /// Install hooks for an editor and return any post-install / migration guidance
 /// note that should be surfaced to the user.
 pub fn install_hooks_with_note(editor: &Editor, api_key: Option<&str>) -> Result<Option<String>> {
+    if let Some(installed) = super::context_hooks::install(editor) {
+        return installed;
+    }
     match editor {
         Editor::ClaudeCode => install_claude_code_hooks(api_key).map(|()| None),
         Editor::Cursor => install_cursor_hooks(api_key).map(|()| None),
@@ -783,7 +786,7 @@ pub fn install_hooks(editor: &Editor, api_key: Option<&str>) -> Result<()> {
 /// Operates on the untyped JSON so that event names we do not model and
 /// entries we cannot parse survive untouched — an entry we cannot read is by
 /// definition not one we wrote, so it is preserved verbatim.
-fn strip_contextstream_hook_entries(hooks: &mut serde_json::Map<String, Value>) {
+pub(super) fn strip_contextstream_hook_entries(hooks: &mut serde_json::Map<String, Value>) {
     strip_contextstream_hook_entries_for_platform(hooks, &managed_binary_path(), cfg!(windows));
 }
 
@@ -881,7 +884,7 @@ fn merge_contextstream_hooks_into_for_platform(
 }
 
 /// Borrow the `hooks` object from a loaded settings document.
-fn hooks_object_of(loaded: &safe_edit::LoadedConfig, path: &Path) -> Result<JsonMap> {
+pub(super) fn hooks_object_of(loaded: &safe_edit::LoadedConfig, path: &Path) -> Result<JsonMap> {
     match loaded.value.get("hooks") {
         Some(Value::Object(existing)) => Ok(existing.clone()),
         Some(Value::Null) | None => Ok(serde_json::Map::new()),
@@ -1094,7 +1097,7 @@ pub fn count_claude_auto_memory_files() -> (usize, usize) {
 }
 
 /// Note a settings file whose syntax the host tool may not accept.
-fn warn_on_nonstandard_syntax(loaded: &safe_edit::LoadedConfig, path: &Path) {
+pub(super) fn warn_on_nonstandard_syntax(loaded: &safe_edit::LoadedConfig, path: &Path) {
     if loaded.nonstandard_syntax {
         warn!(
             "{} contains comments or trailing commas. ContextStream preserves them, \
@@ -1267,6 +1270,9 @@ pub(crate) fn legacy_antigravity_hook_entry_path() -> Option<PathBuf> {
 
 /// The JSON hook file setup writes for `editor`, when it writes one.
 pub(crate) fn hook_config_path(editor: &Editor) -> Option<PathBuf> {
+    if let Some(path) = super::context_hooks::config_path(editor) {
+        return Some(path);
+    }
     match editor {
         Editor::ClaudeCode => claude_code_settings_path(),
         Editor::Cursor => cursor_hooks_path(),
@@ -1374,7 +1380,7 @@ fn antigravity_hook_entry(binary: &str) -> Value {
 /// What the public plugin's hook commands end with: no output on stderr, and
 /// an empty hook result when the command fails or `contextstream-mcp` is not
 /// there. Recognised as part of a ContextStream hook command.
-const QUIET_HOOK_GUARD: &str = "2>/dev/null || echo '{}'";
+pub(super) const QUIET_HOOK_GUARD: &str = "2>/dev/null || echo '{}'";
 
 /// `command` without a trailing [`QUIET_HOOK_GUARD`].
 fn without_quiet_guard(command: &str) -> &str {
@@ -2312,6 +2318,12 @@ fn is_owned_claude_handler_for_platform(handler: &Value, managed: &Path, windows
         })
 }
 
+/// [`is_owned_claude_handler_for_platform`] for this machine's managed binary
+/// and platform.
+pub(super) fn is_owned_handler(handler: &Value) -> bool {
+    is_owned_claude_handler_for_platform(handler, &managed_binary_path(), cfg!(windows))
+}
+
 /// The hook name of a Claude Code handler written in exactly the form this
 /// platform's install writes: exec form on Windows, a shell `command`
 /// (without PowerShell's call operator) elsewhere.
@@ -2584,7 +2596,7 @@ fn generate_contextstream_hooks_for_platform(binary: &str, windows: bool) -> Cla
 }
 
 /// Find the contextstream-mcp binary path.
-fn find_binary_path() -> String {
+pub(super) fn find_binary_path() -> String {
     let managed = managed_binary_path();
     // During a dry run the helper is intentionally not copied, but subsequent
     // planned hook content must still show the path the real run would use.
@@ -3057,7 +3069,7 @@ pub(super) fn validate_managed_wrapper_set(hooks_dir: &Path) -> std::result::Res
 ///
 /// This proves the user made no intervening edit, including whitespace or
 /// comments. Otherwise uninstall falls back to a surgical removal.
-fn try_restore_exact_hook_backup(
+pub(super) fn try_restore_exact_hook_backup(
     path: &Path,
     current: &safe_edit::LoadedConfig,
     build_update: impl FnOnce(&safe_edit::LoadedConfig) -> Result<Value>,
@@ -3132,6 +3144,12 @@ fn hook_config_is_wholly_managed(
     had_hooks && hooks.is_empty()
 }
 
+/// Whether a settings file in Claude Code's layout holds nothing but
+/// ContextStream's hooks: a file setup made, which uninstall may delete.
+pub(super) fn settings_hold_only_hooks(loaded: &safe_edit::LoadedConfig) -> bool {
+    hook_config_is_wholly_managed(loaded, HookConfigFlavor::Claude)
+}
+
 fn commit_or_remove_hook_config(
     path: &Path,
     loaded: &safe_edit::LoadedConfig,
@@ -3163,6 +3181,9 @@ fn commit_or_remove_hook_config(
 /// Remove ContextStream hooks from an editor.
 #[allow(dead_code)]
 pub fn uninstall_hooks(editor: &Editor) -> Result<()> {
+    if let Some(removed) = super::context_hooks::uninstall(editor) {
+        return removed;
+    }
     match editor {
         Editor::ClaudeCode => uninstall_claude_code_hooks(),
         Editor::Cursor => uninstall_cursor_hooks(),

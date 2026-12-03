@@ -1311,6 +1311,26 @@ fn check_hooks_config(editor: &Editor) -> SurfaceCheck {
         }
     };
 
+    // The clients whose hooks only hand a session its context.
+    if let Some(found) = super::context_hooks::check(editor) {
+        return match found.outcome {
+            Ok(count) => SurfaceCheck::pass(
+                SURFACE,
+                format!("{count} current managed hook entries installed"),
+                Some(&found.path),
+            ),
+            // Where running setup again changes nothing (a switch of the
+            // client's that the person set), the problem names its own fix.
+            Err(problem) => SurfaceCheck::problem(
+                SURFACE,
+                CheckStatus::Fail,
+                problem.detail,
+                Some(&found.path),
+                problem.fix.as_deref().unwrap_or(&fix),
+            ),
+        };
+    }
+
     match editor {
         Editor::ClaudeCode => {
             let path = home.join(".claude").join("settings.json");

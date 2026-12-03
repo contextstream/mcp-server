@@ -232,7 +232,11 @@ fn tool_call(prefix: &str, tool: &str, arguments: &str) -> String {
 }
 
 fn canonical_steps(harness_id: Option<HarnessId>) -> Vec<HarnessTeachingStep> {
-    let prefix = tool_prefix(harness_id);
+    canonical_steps_named(tool_prefix(harness_id))
+}
+
+/// The steps, with each tool named `<prefix><tool>`.
+fn canonical_steps_named(prefix: &str) -> Vec<HarnessTeachingStep> {
     let init = tool_call(
         prefix,
         "init",
@@ -378,7 +382,27 @@ pub fn build_harness_teaching(
     harness_id: Option<HarnessId>,
     delivery: HarnessTeachingDelivery,
 ) -> HarnessTeachingContract {
-    let steps = canonical_steps(harness_id);
+    build_harness_teaching_from(harness_id, delivery, canonical_steps(harness_id))
+}
+
+/// [`build_harness_teaching`] with each tool named `<tool_prefix><tool>`, for
+/// a caller that knows what the client calls ContextStream's tools: a hook
+/// that runs inside one client (Factory Droid lists `contextstream___init`,
+/// Gemini CLI `mcp_contextstream_init`). Static rules files keep the names
+/// of [`build_harness_teaching`], which several clients read from one file.
+pub fn build_harness_teaching_with_tool_prefix(
+    harness_id: Option<HarnessId>,
+    delivery: HarnessTeachingDelivery,
+    tool_prefix: &str,
+) -> HarnessTeachingContract {
+    build_harness_teaching_from(harness_id, delivery, canonical_steps_named(tool_prefix))
+}
+
+fn build_harness_teaching_from(
+    harness_id: Option<HarnessId>,
+    delivery: HarnessTeachingDelivery,
+    steps: Vec<HarnessTeachingStep>,
+) -> HarnessTeachingContract {
     let capabilities = HarnessTeachingCapabilities::for_harness(harness_id);
     let delivery_notice = delivery_notice(harness_id, capabilities);
     let rendered_guidance = match delivery {

@@ -332,6 +332,24 @@ impl Editor {
         matches!(self, Editor::Codex)
     }
 
+    /// What has to hold before this editor runs ContextStream's hooks, when
+    /// it skips them without a word otherwise: the words that finish
+    /// "ContextStream's hooks run here only ...". A session there may have
+    /// none, so its rules hold for a session without them as well.
+    ///
+    /// Codex runs a hook once a person approved it. Gemini CLI runs hooks
+    /// only in a trusted folder (0.72.0: after "Don't trust" it runs none
+    /// and lists none). Kimi Code hands a hook's text to the model from
+    /// 2.9.0 on (2.8.1 runs the hook and drops its text).
+    pub fn hooks_run_only(&self) -> Option<&'static str> {
+        match self {
+            Editor::Codex => Some("once the user has approved them (`/hooks`)"),
+            Editor::GeminiCli => Some("in a folder the user has trusted"),
+            Editor::KimiCode => Some("from Kimi Code 2.9.0 on"),
+            _ => None,
+        }
+    }
+
     /// Whether setup writes hooks for this editor: its full ContextStream hook
     /// set, for Codex the hooks that give a session its context and show
     /// coordination notices, or for Antigravity only the hooks that show
@@ -857,6 +875,27 @@ mod tests {
         assert!(!Editor::Copilot.has_hooks());
         // Its session-start and prompt hooks (2026-12-03).
         assert!(Editor::Codex.has_hooks());
+        // The same two hooks in the clients that take a hook's text and ask
+        // nobody to approve one from their own settings (2026-12-03). The
+        // Copilot above is the VS Code extension, which setup writes no
+        // hooks for.
+        for editor in [
+            Editor::FactoryDroid,
+            Editor::CopilotCli,
+            Editor::GeminiCli,
+            Editor::QwenCode,
+            Editor::KimiCode,
+        ] {
+            assert!(editor.has_hooks(), "{editor:?}");
+            assert!(editor.installs_hooks(), "{editor:?}");
+            assert!(!editor.installs_notice_hooks_only(), "{editor:?}");
+            // Nothing of ours refuses one of their tool calls.
+            assert!(!editor.supports_hard_enforcement(), "{editor:?}");
+            assert_eq!(
+                crate::hook_handlers::host::HookHost::for_editor(&editor).map(|host| host.editor()),
+                Some(editor)
+            );
+        }
     }
 
     #[test]
@@ -875,6 +914,17 @@ mod tests {
         }
         // Nothing of ours refuses a Codex tool call.
         assert!(!Editor::Codex.supports_hard_enforcement());
+
+        // Three clients skip their hooks without a word when something does
+        // not hold; each says what in its own rules file.
+        let mut conditional: Vec<&str> = Editor::all()
+            .iter()
+            .filter(|editor| editor.hooks_run_only().is_some())
+            .inspect(|editor| assert!(editor.has_hooks(), "{editor:?}"))
+            .map(Editor::id)
+            .collect();
+        conditional.sort_unstable();
+        assert_eq!(conditional, ["codex", "gemini", "kimi"]);
 
         assert!(Editor::Antigravity.installs_hooks());
         assert!(Editor::Antigravity.installs_notice_hooks_only());

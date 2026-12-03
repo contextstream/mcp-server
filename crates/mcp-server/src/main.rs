@@ -2652,6 +2652,11 @@ fn project_rules_refresh_note(refresh_project_rules: bool) -> Option<&'static st
 /// The `HookOutput::context()` helper reads `HOOK_EVENT_NAME` from the
 /// environment; this mapping ensures the env var is set before dispatch.
 fn hook_event_name(hook_name: &str) -> &str {
+    // A client with hook names of its own runs the shared handlers:
+    // `droid-session-start` is a `SessionStart` hook.
+    if let Some((_, event)) = mcp_server::hook_handlers::host::split_hook_name(hook_name) {
+        return event.claude_event();
+    }
     match hook_name {
         "session-start" => "SessionStart",
         "instructions-loaded" => "InstructionsLoaded",

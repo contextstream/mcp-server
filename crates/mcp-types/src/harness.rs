@@ -408,11 +408,14 @@ impl HarnessId {
                 false,
                 TeachingLoadEvidence::BehavioralInference,
             ),
+            // Kimi Code runs ContextStream's session-start and prompt hooks
+            // from a person's own config, and hands their text to the model
+            // from version 2.9.0 on.
             Self::KimiCode => HarnessProfile::installable(
                 self,
                 McpConfigFormat::Json,
                 RulesFormat::Markdown,
-                HookCapabilities::none(),
+                HookCapabilities::new(true, true, false, false, false),
                 false,
                 false,
                 TeachingLoadEvidence::BehavioralInference,
@@ -426,20 +429,24 @@ impl HarnessId {
                 false,
                 TeachingLoadEvidence::BehavioralInference,
             ),
+            // Qwen Code runs ContextStream's session-start and prompt hooks
+            // from a person's own settings with no question asked.
             Self::QwenCode => HarnessProfile::installable(
                 self,
                 McpConfigFormat::Json,
                 RulesFormat::Markdown,
-                HookCapabilities::none(),
+                HookCapabilities::new(true, true, false, false, false),
                 false,
                 false,
                 TeachingLoadEvidence::BehavioralInference,
             ),
+            // Gemini CLI runs ContextStream's session-start and prompt hooks
+            // in a folder the person has trusted, and none anywhere else.
             Self::GeminiCli => HarnessProfile::installable(
                 self,
                 McpConfigFormat::Json,
                 RulesFormat::Markdown,
-                HookCapabilities::none(),
+                HookCapabilities::new(true, true, false, false, false),
                 false,
                 false,
                 TeachingLoadEvidence::BehavioralInference,
@@ -469,20 +476,24 @@ impl HarnessId {
                 dynamic_guidance: false,
                 teaching_load_evidence: TeachingLoadEvidence::BehavioralInference,
             },
+            // Copilot CLI runs ContextStream's session-start and prompt hooks
+            // from a person's own hooks folder with no question asked.
             Self::CopilotCli => HarnessProfile::installable(
                 self,
                 McpConfigFormat::Json,
                 RulesFormat::Markdown,
-                HookCapabilities::none(),
+                HookCapabilities::new(true, true, false, false, false),
                 false,
                 false,
                 TeachingLoadEvidence::BehavioralInference,
             ),
+            // Droid runs ContextStream's session-start and prompt hooks from
+            // a person's own settings with no question asked.
             Self::FactoryDroid => HarnessProfile::installable(
                 self,
                 McpConfigFormat::Json,
                 RulesFormat::Markdown,
-                HookCapabilities::none(),
+                HookCapabilities::new(true, true, false, false, false),
                 false,
                 false,
                 TeachingLoadEvidence::BehavioralInference,

@@ -24,14 +24,14 @@ contextstream-mcp setup --editors=kimi,qwen,zed
 | Antigravity | `antigravity` | `~/.gemini/config/mcp_config.json` | `.agents/mcp_config.json` | `GEMINI.md` | — |
 | OpenCode CLI | `opencode` | `~/.config/opencode/opencode.json` | `opencode.json` | `AGENTS.md` | — |
 | Muse Code | `muse` | `~/.config/muse/settings.json` | — | `AGENTS.md` | — |
-| Kimi Code CLI | `kimi` | `~/.kimi-code/mcp.json` | `.kimi-code/mcp.json` | `AGENTS.md` | — |
+| Kimi Code CLI | `kimi` | `~/.kimi-code/mcp.json` | `.kimi-code/mcp.json` | `AGENTS.md` | yes |
 | ZCode | `zcode` | `~/.zcode/cli/config.json` | `.zcode/config.json` | `AGENTS.md` | — |
-| Qwen Code | `qwen` | `~/.qwen/settings.json` | `.qwen/settings.json` | `QWEN.md` | — |
-| Gemini CLI | `gemini` | `~/.gemini/settings.json` | `.gemini/settings.json` | `GEMINI.md` | — |
+| Qwen Code | `qwen` | `~/.qwen/settings.json` | `.qwen/settings.json` | `QWEN.md` | yes |
+| Gemini CLI | `gemini` | `~/.gemini/settings.json` | `.gemini/settings.json` | `GEMINI.md` | yes |
 | Zed | `zed` | `~/.config/zed/settings.json` | `.zed/settings.json` | `AGENTS.md` | — |
 | Claude Desktop | `claude-desktop` | `<Claude config dir>/claude_desktop_config.json` | — | — | — |
-| GitHub Copilot CLI | `copilot-cli` | `~/.copilot/mcp-config.json` | — | `AGENTS.md` | — |
-| Factory Droid | `droid` | `~/.factory/mcp.json` | `.factory/mcp.json` | `AGENTS.md` | — |
+| GitHub Copilot CLI | `copilot-cli` | `~/.copilot/mcp-config.json` | — | `AGENTS.md` | yes |
+| Factory Droid | `droid` | `~/.factory/mcp.json` | `.factory/mcp.json` | `AGENTS.md` | yes |
 | Amp | `amp` | `~/.config/amp/settings.json` | — | `AGENTS.md` | — |
 | Crush | `crush` | `~/.config/crush/crush.json` | — | `AGENTS.md` | — |
 <!-- END GENERATED -->

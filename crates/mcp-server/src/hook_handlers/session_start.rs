@@ -48,14 +48,25 @@ pub async fn handle() -> Result<()> {
     // Startup, resume or compact (the installed matcher; /clear starts a new
     // session id, which has no state): what the prompt hook showed earlier
     // is not in the model's view now, so its next prompt is delivered in full.
-    super::mid_run_notices::reset_prompt_standing_window(&input, &cwd);
+    // The clients with hook names of their own (`super::host`) keep a
+    // resumed session's earlier messages with that text in them (seen with
+    // each one's own program: Droid, Copilot CLI and Kimi Code replay them,
+    // Qwen Code keeps the text and drops a second copy itself, Gemini CLI
+    // keeps the part after the person's words where the text goes), so a
+    // resume does not make all of it new again.
+    let named = super::host::named_host();
+    let resumed_with_its_text = trigger == "resume" && named.is_some();
+    if !resumed_with_its_text {
+        super::mid_run_notices::reset_prompt_standing_window(&input, &cwd);
+    }
 
     // Keep the gate specific to the host session. Replayed startup/resume
     // events and parallel sessions in this checkout must not reset it.
-    // Codex has no hook that reads the gate.
+    // Codex has no hook that reads the gate, and neither has a client with
+    // hook names of its own (`super::host`).
     let codex = super::input_is_codex(&input);
     prompt_state::cleanup_stale(360);
-    if !codex {
+    if !codex && named.is_none() {
         prompt_state::mark_session_init_required(&cwd, &input);
     }
 
@@ -124,10 +135,13 @@ pub async fn handle() -> Result<()> {
     } else {
         HarnessId::ClaudeCode
     };
-    // Claude Code loads `~/.claude/CLAUDE.md` in every session, and Codex its
-    // global `AGENTS.md`. When that file holds the rules block, repeating its
-    // workflow and reminders here would consume context on each model call.
-    let rules_loaded = if super::input_is_cursor(&input) {
+    // Claude Code loads `~/.claude/CLAUDE.md` in every session, Codex its
+    // global `AGENTS.md`, and a named client its own global rules file. When
+    // that file holds the rules block, repeating its workflow and reminders
+    // here would consume context on each model call.
+    let rules_loaded = if let Some(client) = named {
+        client.rules_are_loaded()
+    } else if super::input_is_cursor(&input) {
         false
     } else if codex {
         crate::setup::codex_rules_are_loaded()
@@ -135,10 +149,21 @@ pub async fn handle() -> Result<()> {
         crate::setup::claude_code_rules_are_loaded()
     };
     if !rules_loaded {
-        let teaching =
-            build_harness_teaching(Some(harness_id), HarnessTeachingDelivery::HookReminder);
+        let reminder = match named {
+            Some(client) => client.workflow_reminder(),
+            None => {
+                build_harness_teaching(Some(harness_id), HarnessTeachingDelivery::HookReminder)
+                    .rendered_guidance
+            }
+        };
         output_text.push('\n');
-        output_text.push_str(&teaching.rendered_guidance);
+        output_text.push_str(&reminder);
+        output_text.push('\n');
+    }
+    // How this client reaches the tools, where it does not list them itself.
+    if let Some(note) = named.and_then(|client| client.tools_note()) {
+        output_text.push('\n');
+        output_text.push_str(note);
         output_text.push('\n');
     }
     if let Some(line) = linked_init_line(&cwd, &config) {
@@ -263,10 +288,11 @@ pub async fn handle() -> Result<()> {
         if let Some(hint) = remote_checks_hint(&config, refreshed_hints.as_ref(), true) {
             output_text.push_str(hint);
         }
-    } else if codex {
-        // Codex has no hook that sends a command to the hosted runner, so it
-        // wraps the command itself, as Cursor does. Its rules file says so
-        // already when it holds the block.
+    } else if codex || named.is_some() {
+        // Codex has no hook that sends a command to the hosted runner, and
+        // neither has a client with hook names of its own, so it wraps the
+        // command itself, as Cursor does. Its rules file says so already
+        // when it holds the block.
         if !rules_loaded {
             if let Some(hint) = remote_checks_hint(&config, refreshed_hints.as_ref(), true) {
                 output_text.push_str(hint);
@@ -473,7 +499,8 @@ fn load_config(cwd: &str) -> ApiConfig {
         }
     }
 
-    // Also check saved credentials
+    // Also check saved credentials. The key goes to the address saved with
+    // it and to no other: it is that API's key.
     if api_key.is_empty() {
         if let Some(home) = dirs::home_dir() {
             let creds_path = home.join(".contextstream").join("credentials.json");
@@ -481,6 +508,9 @@ fn load_config(cwd: &str) -> ApiConfig {
                 if let Ok(creds) = serde_json::from_str::<Value>(&content) {
                     if let Some(key) = creds.get("api_key").and_then(|k| k.as_str()) {
                         api_key = key.to_string();
+                        if let Some(url) = creds.get("api_url").and_then(|u| u.as_str()) {
+                            api_url = url.to_string();
+                        }
                     }
                 }
             }

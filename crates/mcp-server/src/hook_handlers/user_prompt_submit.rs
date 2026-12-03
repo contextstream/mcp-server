@@ -271,6 +271,7 @@ fn build_context_message_with(
 /// session already carries the workflow (`rules_loaded`: Claude Code or Codex
 /// with the rules block in its global rules file). It is then not said
 /// again: the standing text is the hook context alone.
+#[cfg(test)]
 fn build_context_message_for(
     editor: EditorFormat,
     harness_id: HarnessId,
@@ -279,8 +280,29 @@ fn build_context_message_for(
     rules_loaded: bool,
     standing_filter: impl FnOnce(String) -> String,
 ) -> String {
-    let core = build_harness_teaching(Some(harness_id), HarnessTeachingDelivery::HookReminder)
-        .rendered_guidance;
+    build_context_message_from(
+        editor,
+        build_harness_teaching(Some(harness_id), HarnessTeachingDelivery::HookReminder)
+            .rendered_guidance,
+        base_context,
+        input,
+        rules_loaded,
+        standing_filter,
+    )
+}
+
+/// [`build_context_message_for`], given the workflow reminder itself: a
+/// client with hook names of its own (`super::host`) has its own names for
+/// the tools in it.
+fn build_context_message_from(
+    editor: EditorFormat,
+    workflow: String,
+    base_context: String,
+    input: &Value,
+    rules_loaded: bool,
+    standing_filter: impl FnOnce(String) -> String,
+) -> String {
+    let core = workflow;
     let mut standing_parts = if rules_loaded && matches!(editor, EditorFormat::Claude) {
         vec![base_context]
     } else {
@@ -450,11 +472,19 @@ struct ApiConfig {
 pub async fn handle() -> Result<()> {
     let input: Value =
         serde_json::from_reader(std::io::stdin().lock()).unwrap_or_else(|_| serde_json::json!({}));
+    // A client with hook names of its own (`super::host`) sends its own
+    // fields and takes its own answer; the handler reads Claude Code's.
+    let input = super::host::adapt_input(input);
+    let named = super::host::named_host();
     // Codex takes Claude Code's answer for this event, with its own limit on
     // the text's size and its own names for the tools.
     super::note_hook_input(&input);
     let codex = super::input_is_codex(&input);
-    let editor = detect_editor(&input);
+    let editor = if named.is_some() {
+        EditorFormat::Claude
+    } else {
+        detect_editor(&input)
+    };
     // The person spoke: this session's waiting runs are at work again.
     super::run_progress::prompt_submitted(&input, &extract_cwd(&input));
 
@@ -470,9 +500,10 @@ pub async fn handle() -> Result<()> {
 
     // Mark this prompt as requiring a first `context(...)` tool call so
     // PreToolUse can enforce it before non-simple MCP operations. The mark
-    // is kept by folder, and Codex has no hook that enforces it: a Codex
-    // prompt must not set it for a Claude Code session in the same folder.
-    if supports_hard_first_call_enforcement(editor) && !codex {
+    // is kept by folder, and neither Codex nor a named client has a hook
+    // that enforces it: their prompt must not set it for a Claude Code
+    // session in the same folder.
+    if supports_hard_first_call_enforcement(editor) && !codex && named.is_none() {
         prompt_state::cleanup_stale(180);
         prompt_state::mark_context_required(&cwd);
     }
@@ -608,9 +639,10 @@ pub async fn handle() -> Result<()> {
             }
         }
     }
-    // Not for Codex: no hook of ours hears its replies, so the transcript
-    // would hold a session's prompts alone.
+    // Not for Codex or a named client: no hook of ours hears its replies, so
+    // the transcript would hold a session's prompts alone.
     let save_transcript = !codex
+        && named.is_none()
         && input
             .get("transcripts_enabled")
             .and_then(Value::as_bool)
@@ -644,19 +676,28 @@ pub async fn handle() -> Result<()> {
     // The workflow is in Claude Code's or Codex's session already when its
     // global rules file holds the block (see `session_start`).
     let rules_loaded = matches!(editor, EditorFormat::Claude)
-        && if codex {
+        && if let Some(client) = named {
+            client.rules_are_loaded()
+        } else if codex {
             crate::setup::codex_rules_are_loaded()
         } else {
             crate::setup::claude_code_rules_are_loaded()
         };
-    let harness_id = if codex {
-        HarnessId::Codex
-    } else {
-        editor.harness_id()
+    let workflow = match named {
+        Some(client) => client.workflow_reminder(),
+        None => {
+            let harness_id = if codex {
+                HarnessId::Codex
+            } else {
+                editor.harness_id()
+            };
+            build_harness_teaching(Some(harness_id), HarnessTeachingDelivery::HookReminder)
+                .rendered_guidance
+        }
     };
-    let mut combined = build_context_message_for(
+    let mut combined = build_context_message_from(
         editor,
-        harness_id,
+        workflow,
         context,
         &input,
         rules_loaded,

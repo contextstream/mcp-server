@@ -2682,6 +2682,9 @@ impl ToolHandler for InitTool {
         // "resolve from nothing", and so does a call that asks for nothing.
         let mut carried_folder_path: Option<String> = None;
         let mut carried_project_id: Option<Uuid> = None;
+        // The session's scope, when this call is for it (it named no project):
+        // the session stays on it whatever the API answers (see below).
+        let mut session_scope_sent: Option<(Option<Uuid>, Option<Uuid>)> = None;
         if !force && !folder_path_provided && already_initialized && !answerable_from_session {
             let state = self.session.state().await;
             if requested_workspace_id.is_none_or(|requested| state.workspace_id == Some(requested))
@@ -2692,6 +2695,7 @@ impl ToolHandler for InitTool {
                 if requested_project_id.is_none() && requested_workspace_id.is_some() {
                     carried_project_id = state.project_id;
                     requested_project_id = state.project_id;
+                    session_scope_sent = Some((state.workspace_id, state.project_id));
                 }
                 // The folder is the session's project's: a call that names
                 // another project does not keep it.
@@ -2873,6 +2877,11 @@ impl ToolHandler for InitTool {
             if !valid_for_workspace {
                 if project_arg.valid() == Some(candidate_project_id) {
                     project_repair = Some(ScopeRepair::project_not_found(candidate_project_id));
+                } else if carried_project_id == Some(candidate_project_id) {
+                    scope_repair_note = Some(format!(
+                        "The session's project {} was not found in its workspace; this initialization was sent without it.",
+                        candidate_project_id
+                    ));
                 } else {
                     scope_repair_note = Some(format!(
                         "Local folder mapping project_id {} was stale; resolved current project from workspace data.",
@@ -3137,8 +3146,57 @@ impl ToolHandler for InitTool {
         );
 
         // Promote resolved workspace/project from API response (matches TypeScript markInitialized)
-        let (resolved_workspace_id, resolved_project_id) =
+        let (answered_workspace_id, answered_project_id) =
             effective_scope_ids(&result, workspace_id, project_id);
+        // A call for the session's own scope that the API answered for
+        // another one does not move the session: it keeps its scope (and its
+        // folder), the answer is named for the scope it is for, and the ids a
+        // reader takes the session's scope from (the top-level ids, the
+        // resolved scope, the working set, the scope line) are the session's.
+        let answered_elsewhere = session_scope_sent
+            .filter(|session| *session != (answered_workspace_id, answered_project_id));
+        let (resolved_workspace_id, resolved_project_id) =
+            answered_elsewhere.unwrap_or((answered_workspace_id, answered_project_id));
+        let scope_kept_note = answered_elsewhere.map(|(workspace, project)| {
+            let named = |id: Option<Uuid>| id.map_or("none".to_string(), |id| id.to_string());
+            format!(
+                "This answer is for workspace {}, project {}, which the API resolved; the session stays on workspace {}, project {}. To move it, call init with that project_id or a folder_path.",
+                named(answered_workspace_id),
+                named(answered_project_id),
+                named(workspace),
+                named(project)
+            )
+        });
+        if let (Some(note), Some(object)) = (scope_kept_note.as_deref(), result.as_object_mut()) {
+            let mut answered = serde_json::Map::new();
+            answered.insert(
+                "workspace_id".to_string(),
+                serde_json::json!(answered_workspace_id),
+            );
+            answered.insert(
+                "project_id".to_string(),
+                serde_json::json!(answered_project_id),
+            );
+            for key in [
+                "resolved_scope",
+                crate::domains::working_set::WORKING_SET_FIELD,
+            ] {
+                if let Some(value) = object.remove(key) {
+                    answered.insert(key.to_string(), value);
+                }
+            }
+            answered.insert("note".to_string(), serde_json::json!(note));
+            object.insert("answered_scope".to_string(), Value::Object(answered));
+            for (key, id) in [
+                ("workspace_id", resolved_workspace_id),
+                ("project_id", resolved_project_id),
+            ] {
+                match id {
+                    Some(id) => object.insert(key.to_string(), serde_json::json!(id)),
+                    None => object.remove(key),
+                };
+            }
+        }
 
         let default_search_mode = result
             .get("workspace")
@@ -3476,6 +3534,10 @@ impl ToolHandler for InitTool {
             }
         };
         if let Some(note) = scope_repair_note.as_deref() {
+            text.push_str(&format!("\n\n{}", note));
+            note_from(&mut notices, note);
+        }
+        if let Some(note) = scope_kept_note.as_deref() {
             text.push_str(&format!("\n\n{}", note));
             note_from(&mut notices, note);
         }
@@ -4033,6 +4095,9 @@ impl ToolHandler for InitTool {
             related_project_ids.clone(),
         );
         if detail == super::init_answer::InitDetail::Full {
+            // The lists of the default text, whole: a client that shows only
+            // the text is not given less by the answer `more` points to.
+            text.push_str(&super::init_answer::full_text_sections(&result));
             text.push_str(&scope_line);
             return Ok(ToolResult::with_structured(text, result));
         }

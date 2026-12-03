@@ -20,7 +20,9 @@
 //! (the ready project brief, the account's products, reminders, whole lesson
 //! and decision records, integrations) is in the full answer:
 //! `init(detail="full")` initializes again and returns it as `init` gave it
-//! before this module existed. Nothing of an answer is kept between calls.
+//! before this module existed, its text followed by the same lists the
+//! default text has, whole ([`full_text_sections`]). Nothing of an answer is
+//! kept between calls.
 //!
 //! The default answer is one value with two renderings. The structured
 //! content is the value; the text is the handler's notes followed by
@@ -29,6 +31,7 @@
 //! that no other field carries.
 
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Tokens of a default answer for a settled first turn with nothing to say,
@@ -229,15 +232,42 @@ fn lesson_completeness(lesson: &Value) -> usize {
     text_of(lesson, &["prevention"]).map_or(0, str::len)
 }
 
+/// One lesson made of two records with the same id: the more complete
+/// record (the longer prevention), with the more severe of the two
+/// severities and, when it has no title, the other record's title. The API
+/// can send a short preview with a warning and the whole record among the
+/// high-priority lessons, each with or without a severity.
+fn merged_lesson(kept: &Value, other: &Value) -> Value {
+    let (complete, preview) = if lesson_completeness(other) > lesson_completeness(kept) {
+        (other, kept)
+    } else {
+        (kept, other)
+    };
+    let mut merged = complete.clone();
+    if let Some(fields) = merged.as_object_mut() {
+        if severity_rank(preview) < severity_rank(complete) {
+            if let Some(severity) = preview.get("severity") {
+                fields.insert("severity".to_string(), severity.clone());
+            }
+        }
+        if text_of(complete, &["title"]).is_none() {
+            if let Some(title) = text_of(preview, &["title"]) {
+                fields.insert("title".to_string(), json!(title));
+            }
+        }
+    }
+    merged
+}
+
 /// The lessons of an answer, most severe first, each once. The API sends
 /// them as `lesson_warnings[].lesson` and as `high_priority_lessons[]`.
 ///
 /// They are sorted before duplicates are dropped, and a duplicate is a record
 /// with the same id, never one with the same title: two lessons can share a
-/// title and ask for different things. Of two records with one id the more
-/// complete is shown, in the place of the more severe. A record with a
-/// prevention and no title is a lesson too.
-fn lessons_of(source: &Map<String, Value>) -> Vec<&Value> {
+/// title and ask for different things. Two records with one id are one
+/// lesson ([`merged_lesson`]): the more complete text with the more severe
+/// severity. A record with a prevention and no title is a lesson too.
+fn lessons_of(source: &Map<String, Value>) -> Vec<Cow<'_, Value>> {
     let mut records: Vec<&Value> = ["lesson_warnings", "high_priority_lessons"]
         .iter()
         .filter_map(|key| source.get(*key).and_then(Value::as_array))
@@ -246,23 +276,22 @@ fn lessons_of(source: &Map<String, Value>) -> Vec<&Value> {
         .filter(|lesson| text_of(lesson, &["title", "prevention"]).is_some())
         .collect();
     records.sort_by_key(|lesson| severity_rank(lesson));
-    let mut lessons: Vec<&Value> = Vec::with_capacity(records.len());
+    let mut lessons: Vec<Cow<'_, Value>> = Vec::with_capacity(records.len());
     let mut place_of: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for lesson in records {
         match lesson_id(lesson).map(|id| (id, place_of.get(id).copied())) {
             Some((_, Some(place))) => {
-                if lesson_completeness(lesson) > lesson_completeness(lessons[place]) {
-                    lessons[place] = lesson;
-                }
+                lessons[place] = Cow::Owned(merged_lesson(&lessons[place], lesson));
             }
             Some((id, None)) => {
                 place_of.insert(id, lessons.len());
-                lessons.push(lesson);
+                lessons.push(Cow::Borrowed(lesson));
             }
-            None => lessons.push(lesson),
+            None => lessons.push(Cow::Borrowed(lesson)),
         }
     }
-    // A record that took the place of a more severe one keeps the order true.
+    // A merged record that took the place of a more severe one keeps the
+    // order true.
     lessons.sort_by_key(|lesson| severity_rank(lesson));
     lessons
 }
@@ -271,10 +300,14 @@ fn lessons_of(source: &Map<String, Value>) -> Vec<&Value> {
 /// prevention of a critical or high lesson is whole; another one's is the
 /// sentences that fit [`LESSON_CHARS`].
 fn lesson_entry(lesson: &Value) -> Value {
-    let urgent = severity_rank(lesson) <= 1;
+    lesson_record(lesson, severity_rank(lesson) <= 1)
+}
+
+/// [`lesson_entry`] with its title and prevention `whole`, or shortened.
+fn lesson_record(lesson: &Value, whole: bool) -> Value {
     let mut entry = Map::new();
     if let Some(title) = text_of(lesson, &["title"]) {
-        let title = if urgent {
+        let title = if whole {
             title.to_string()
         } else {
             short(title, TITLE_CHARS)
@@ -282,7 +315,7 @@ fn lesson_entry(lesson: &Value) -> Value {
         entry.insert("title".to_string(), json!(title));
     }
     if let Some(prevention) = text_of(lesson, &["prevention"]) {
-        let prevention = if urgent {
+        let prevention = if whole {
             prevention.to_string()
         } else {
             short_sentences(prevention, LESSON_CHARS)
@@ -838,6 +871,52 @@ pub(crate) fn text_sections(lean: &Value) -> String {
         out.push_str(&format!("\n\n{more}"));
     }
     out
+}
+
+/// The text rendering of a full answer, for `init(detail="full")`: the
+/// lists [`text_sections`] renders for the default answer, each whole. Every
+/// lesson (each once, as [`lessons_of`] merges them) with its whole
+/// prevention, every decision as the API sent it, the recent memory and the
+/// rows that answer the context hint as sent. It holds every entry the
+/// default text holds, and no `more` line, since nothing is left out.
+pub(crate) fn full_text_sections(full: &Value) -> String {
+    let Some(source) = full.as_object() else {
+        return String::new();
+    };
+    let mut view = Map::new();
+    for key in [
+        "user_preferences",
+        "matched_skills",
+        "matched_skills_typed",
+        "instructions",
+        "remember_items",
+        "relevant_context",
+        "rules_notice",
+    ] {
+        if let Some(value) = source.get(key).filter(|value| is_present(value)) {
+            view.insert(key.to_string(), value.clone());
+        }
+    }
+    let lessons: Vec<Value> = lessons_of(source)
+        .iter()
+        .map(|lesson| lesson_record(lesson, true))
+        .collect();
+    if !lessons.is_empty() {
+        view.insert("lessons".to_string(), Value::Array(lessons));
+    }
+    for key in ["recent_decisions", "recent_memory"] {
+        if let Some(list) = source.get(key).filter(|value| value.is_array()) {
+            view.insert(key.to_string(), list.clone());
+        }
+    }
+    if let Some(count) = source
+        .get("overdue_reminders_count")
+        .and_then(Value::as_u64)
+        .filter(|count| *count > 0)
+    {
+        view.insert("overdue_reminders_count".to_string(), json!(count));
+    }
+    text_sections(&Value::Object(view))
 }
 
 #[cfg(test)]

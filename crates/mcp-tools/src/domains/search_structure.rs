@@ -1142,8 +1142,9 @@ mod tests {
     /// What the ordinary answer says of the graph after each miss: what
     /// the page says for sure on any page; past the first page, that the
     /// graph is not current, or that it gave no answer (not the end of the
-    /// callers); and nothing for a hidden path, a question the graph cannot
-    /// be asked, or a status that could not be read.
+    /// callers), which is also all that is said of a hidden path and of a
+    /// status that could not be read; and nothing for a question the graph
+    /// cannot be asked.
     #[test]
     fn each_miss_says_its_own_fact_or_nothing() {
         use GraphFallback::*;
@@ -1151,11 +1152,13 @@ mod tests {
             note: Some("what the page says".to_string()),
             ..why.into()
         };
+        let no_answer =
+            "No code graph answer at offset 100; this does not mean there are no more callers.";
         for why in [Error, Timeout, NotCertain, DoesNotFit] {
             assert_eq!(GraphMiss::from(why).said(0), None, "{why:?}");
             assert_eq!(
                 GraphMiss::from(why).said(100).as_deref(),
-                Some("No code graph answer at offset 100; this does not mean there are no more callers."),
+                Some(no_answer),
                 "{why:?}"
             );
         }
@@ -1166,11 +1169,16 @@ mod tests {
                 Some("The code graph is not current for this project.")
             );
         }
-        for why in [StatusUnread, LocalPaths, Unaddressable] {
-            for offset in [0, 100] {
-                assert_eq!(GraphMiss::from(why).said(offset), None, "{why:?}");
-                assert_eq!(noted(why).said(offset), None, "{why:?}");
+        // A note that rests on a path the checkout hides is never said.
+        for why in [StatusUnread, LocalPaths] {
+            for miss in [GraphMiss::from(why), noted(why)] {
+                assert_eq!(miss.clone().said(0), None, "{why:?}");
+                assert_eq!(miss.said(100).as_deref(), Some(no_answer), "{why:?}");
             }
+        }
+        for offset in [0, 100] {
+            assert_eq!(GraphMiss::from(Unaddressable).said(offset), None);
+            assert_eq!(noted(Unaddressable).said(offset), None);
         }
         for why in [NoCallers, End, NotCertain] {
             for offset in [0, 100] {

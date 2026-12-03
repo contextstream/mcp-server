@@ -8545,6 +8545,10 @@ mod scope_widening_tests {
 
     type Route = Box<dyn Fn(&str, &str) -> (u16, String) + Send + Sync>;
 
+    /// A route that also reads the API key the request carries (`""` for
+    /// none): `route(request_line, api_key, body)`.
+    type KeyedRoute = Box<dyn Fn(&str, &str, &str) -> (u16, String) + Send + Sync>;
+
     /// Path-routed API stub: answers every request with `route(request_line,
     /// body)` until dropped, and records each request line and body.
     struct RoutedServer {
@@ -8555,17 +8559,17 @@ mod scope_widening_tests {
 
     impl RoutedServer {
         fn spawn(route: Route) -> Self {
-            Self::start(route, false)
+            Self::start(Box::new(move |line, _key, body| route(line, body)), false)
         }
 
         /// The same, with every request answered on a thread of its own: a
         /// route that waits holds no other request. A request is recorded
         /// when it arrives.
         fn spawn_concurrent(route: Route) -> Self {
-            Self::start(route, true)
+            Self::start(Box::new(move |line, _key, body| route(line, body)), true)
         }
 
-        fn start(route: Route, concurrent: bool) -> Self {
+        fn start(route: KeyedRoute, concurrent: bool) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind routed server");
             listener
                 .set_nonblocking(true)
@@ -8599,43 +8603,44 @@ mod scope_widening_tests {
         /// Reads one request from `stream` and answers it with `route`.
         fn answer(
             mut stream: std::net::TcpStream,
-            route: &Route,
+            route: &KeyedRoute,
             recorded: &Mutex<Vec<(String, String)>>,
             record_on_arrival: bool,
         ) {
             stream.set_nonblocking(false).ok();
             let mut request = Vec::new();
-            let (line, body) = loop {
+            let (line, key, body) = loop {
                 let mut chunk = [0u8; 8_192];
                 let read = stream.read(&mut chunk).unwrap_or(0);
                 if read == 0 {
-                    break (String::new(), String::new());
+                    break (String::new(), String::new(), String::new());
                 }
                 request.extend_from_slice(&chunk[..read]);
                 let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
                     continue;
                 };
                 let headers = String::from_utf8_lossy(&request[..end]).to_string();
-                let length = headers
-                    .lines()
-                    .find_map(|line| {
+                let header = |wanted: &str| {
+                    headers.lines().find_map(|line| {
                         let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse::<usize>().ok())
-                            .flatten()
+                        name.eq_ignore_ascii_case(wanted)
+                            .then(|| value.trim().to_string())
                     })
+                };
+                let length = header("content-length")
+                    .and_then(|value| value.parse::<usize>().ok())
                     .unwrap_or(0);
                 if request.len() >= end + 4 + length {
                     let line = headers.lines().next().unwrap_or_default().to_string();
                     let body =
                         String::from_utf8_lossy(&request[end + 4..end + 4 + length]).to_string();
-                    break (line, body);
+                    break (line, header("x-api-key").unwrap_or_default(), body);
                 }
             };
             if record_on_arrival {
                 recorded.lock().unwrap().push((line.clone(), body.clone()));
             }
-            let (status, response_body) = route(&line, &body);
+            let (status, response_body) = route(&line, &key, &body);
             if !record_on_arrival {
                 recorded.lock().unwrap().push((line, body));
             }
@@ -13716,9 +13721,23 @@ mod scope_widening_tests {
     }
 
     async fn take(tool: &SearchTool, server: &RoutedServer, input: Value) -> GraphTake {
+        take_as(tool, server, "test-key", input).await
+    }
+
+    /// [`take`], asked by the caller whose API key is `key`.
+    async fn take_as(
+        tool: &SearchTool,
+        server: &RoutedServer,
+        key: &str,
+        input: Value,
+    ) -> GraphTake {
         let before = server.requests.lock().unwrap().len();
+        let auth = mcp_types::config::AuthOverride {
+            api_key: Some(key.to_string()),
+            ..Default::default()
+        };
         let (result, stages) = mcp_client::stage_timings::run_collecting_stages(
-            mcp_client::run_with_auth_override(key_only_auth(), || tool.execute(input.clone())),
+            mcp_client::run_with_auth_override(auth, || tool.execute(input.clone())),
         )
         .await;
         let result = result.unwrap_or_else(|error| panic!("{input}: {error:?}"));
@@ -14346,11 +14365,12 @@ mod scope_widening_tests {
         }
     }
 
-    /// N5: a page the graph gave and the tool did not use (a caller's file
-    /// the checkout lacks, definitions not all read, another offset echoed,
-    /// a status that says the graph is behind) is never said to be no page,
+    /// A page the graph gave and the tool did not use (a caller's file the
+    /// checkout lacks, definitions not all read, another offset echoed, a
+    /// status that says the graph is behind) is never said to be no page,
     /// nor anything else that reads as the end of the callers or asks for
-    /// the same page again. A hidden path says nothing at all.
+    /// the same page again. A hidden path is not named: the answer says
+    /// only that the graph gave no answer at that offset.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_refused_page_is_not_called_no_page() {
@@ -14370,11 +14390,14 @@ mod scope_widening_tests {
         assert_eq!(take_local.sent.len(), 1);
         assert_eq!(take_local.stages["graph_outcome"], json!("local_paths"));
         assert!(
-            !take_local.text.to_lowercase().contains("code graph"),
+            take_local.text.contains(NO_ANSWER_AT_100),
             "{}",
             take_local.text
         );
-        assert!(take_local.structured.get("code_graph_note").is_none());
+        assert_eq!(
+            take_local.structured["code_graph_note"],
+            "No code graph answer at offset 100; this does not mean there are no more callers."
+        );
         assert!(!take_local.wire.contains("m/n55.go"), "{}", take_local.wire);
 
         let never = |take: &GraphTake, name: &str| {
@@ -15269,12 +15292,12 @@ mod scope_widening_tests {
     /// A graph server whose two routes take their time, each request
     /// answered on a thread of its own: the status answers `status` (the
     /// graph's state, or an HTTP error) after its milliseconds, the usages
-    /// route its answer (`true`) or a 500 after its own.
+    /// route its answer (200) or that HTTP error after its own.
     fn slow_graph_server(
         project: Uuid,
         workspace: Uuid,
         status: (u64, std::result::Result<&'static str, u16>),
-        usages: (u64, bool),
+        usages: (u64, u16),
     ) -> RoutedServer {
         let api = graph_fixture();
         RoutedServer::spawn_concurrent(Box::new(move |line, body| {
@@ -15291,8 +15314,13 @@ mod scope_widening_tests {
             }
             if line.contains("/graph/usages") {
                 wait(usages.0);
-                if !usages.1 {
-                    return (500, json!({"error": "internal error"}).to_string());
+                if usages.1 != 200 {
+                    let error = if usages.1 == 404 {
+                        "not found"
+                    } else {
+                        "internal error"
+                    };
+                    return (usages.1, json!({"error": error}).to_string());
                 }
                 return api.usages(body);
             }
@@ -15331,13 +15359,13 @@ mod scope_widening_tests {
             (
                 "the graph is being built",
                 (20, Ok("running")),
-                (700, true),
+                (700, 200),
                 "stale",
             ),
             (
                 "the usages request fails",
                 (700, Ok("completed")),
-                (10, false),
+                (10, 500),
                 "error",
             ),
         ] {
@@ -15353,14 +15381,16 @@ mod scope_widening_tests {
     }
 
     /// A status read that takes longer than the question waits, with the
-    /// usages page already there: the ordinary search, and nothing said of
-    /// the graph (a page came, so nothing may say that none did, and what
-    /// it holds was not checked against the status). The status that was
-    /// not read in time is remembered: the next question sends nothing.
+    /// usages page already there: the ordinary search. Past the first page
+    /// it says only that the graph gave no answer at that offset, which is
+    /// not the end of the callers (a page came, so nothing may say that
+    /// none did, and what it holds was not checked against the status).
+    /// The status that was not read in time is remembered: the next
+    /// question sends nothing and says the same.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_page_that_came_is_not_called_no_page_when_the_status_is_late() {
         let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
-        let server = slow_graph_server(project, workspace, (1_200, Ok("completed")), (0, true));
+        let server = slow_graph_server(project, workspace, (1_200, Ok("completed")), (0, 200));
         let tool = hosted_graph_tool(&server, workspace, project).await;
         let first = take(
             &tool,
@@ -15370,12 +15400,7 @@ mod scope_widening_tests {
         .await;
         assert!(first.ordinary(), "{}", first.text);
         assert_eq!(first.sent.len(), 1);
-        assert!(
-            !first.text.to_lowercase().contains("code graph"),
-            "{}",
-            first.text
-        );
-        assert!(first.structured.get("code_graph_note").is_none());
+        assert_eq!(first.stages["graph_outcome"], json!("status_unread"));
         let waited = first.stages["graph_wait_ms"].as_u64().unwrap();
         assert!((800..1_000).contains(&waited), "waited {waited} ms");
         let second = take(
@@ -15387,11 +15412,13 @@ mod scope_widening_tests {
         assert!(second.ordinary(), "{}", second.text);
         assert_eq!(second.sent.len(), 0);
         assert_eq!(second.stages["graph_billed"], json!(0));
-        assert!(
-            !second.text.to_lowercase().contains("code graph"),
-            "{}",
-            second.text
-        );
+        for take in [&first, &second] {
+            assert!(take.text.contains(NO_ANSWER_AT_100), "{}", take.text);
+            assert_eq!(
+                take.structured["code_graph_note"],
+                "No code graph answer at offset 100; this does not mean there are no more callers."
+            );
+        }
     }
 
     /// A page asked for by its offset and not answered is one of three
@@ -15448,7 +15475,7 @@ mod scope_widening_tests {
         let no_answer =
             "No code graph answer at offset 100; this does not mean there are no more callers.";
         let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
-        let server = slow_graph_server(project, workspace, (0, Ok("completed")), (0, false));
+        let server = slow_graph_server(project, workspace, (0, Ok("completed")), (0, 500));
         let tool = hosted_graph_tool(&server, workspace, project).await;
         let failed = take(&tool, &server, page_two.clone()).await;
         assert_eq!(failed.sent.len(), 1);
@@ -15550,12 +15577,13 @@ mod scope_widening_tests {
     /// The status is read once, with no retry, and a read that fails is
     /// remembered for the minute as a status that says "not current" is:
     /// of ten callers questions at most the first sends a usages request
-    /// (it is sent beside the status read), each is the ordinary search,
-    /// and nothing is said of the graph, on a first page or a later one.
+    /// (it is sent beside the status read), and each is the ordinary
+    /// search. Nothing is said of the graph on a first page; on a later
+    /// one, only that it gave no answer at that offset.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failing_status_read_stops_the_usages_requests_for_a_minute() {
         let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
-        let server = slow_graph_server(project, workspace, (0, Err(503)), (0, true));
+        let server = slow_graph_server(project, workspace, (0, Err(503)), (0, 200));
         let tool = hosted_graph_tool(&server, workspace, project).await;
         let names = [
             "handle_request",
@@ -15576,12 +15604,20 @@ mod scope_widening_tests {
             }
             let take = take(&tool, &server, input).await;
             assert!(take.ordinary(), "{name}: {}", take.text);
-            assert!(
-                !take.text.to_lowercase().contains("code graph"),
-                "{name}: {}",
-                take.text
-            );
-            assert!(take.structured.get("code_graph_note").is_none(), "{name}");
+            if asked % 2 == 1 {
+                assert!(
+                    take.text.contains(NO_ANSWER_AT_100),
+                    "{name}: {}",
+                    take.text
+                );
+            } else {
+                assert!(
+                    !take.text.to_lowercase().contains("code graph"),
+                    "{name}: {}",
+                    take.text
+                );
+                assert!(take.structured.get("code_graph_note").is_none(), "{name}");
+            }
             let waited = take.stages["graph_wait_ms"].as_u64().unwrap();
             assert!(waited < 400, "{name}: waited {waited} ms");
             if asked > 0 {
@@ -15594,12 +15630,60 @@ mod scope_widening_tests {
         assert_eq!(status_reads, 1, "{:?}", graph_requests(&server));
     }
 
-    /// The one usages request sent beside a status read is not sent again
-    /// while the graph stays not current: when the last status read,
-    /// however old, did not say "current", the status is read first, and
-    /// the usages request is sent only once the status says "current".
+    /// While a project's graph is first being built the usages route
+    /// answers 404 at once (and charges it), long before the status read
+    /// answers. The question takes the ordinary search at once, and its
+    /// status read is not dropped: it finishes by its own deadline and is
+    /// remembered. A question asked while it is on its way waits for it
+    /// instead of sending another usages request. Of ten questions in a
+    /// row exactly one usages request is sent, the first question's,
+    /// beside the status read, because nothing was known yet.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_graph_last_seen_not_current_is_asked_only_after_its_status() {
+    async fn a_fast_usages_failure_still_remembers_the_status() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = slow_graph_server(project, workspace, (300, Ok("building")), (20, 404));
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        let names = [
+            "handle_request",
+            "parse()",
+            "SharedHelper",
+            "ManyCallersFn",
+            "MixedUsesFn",
+            "IdleFn",
+            "SameIdFn",
+            "kept_fn",
+            "gone_fn",
+            "ignored_fn",
+        ];
+        for (asked, name) in names.iter().enumerate() {
+            let take = take(
+                &tool,
+                &server,
+                json!({"query": format!("who calls {name}")}),
+            )
+            .await;
+            assert!(take.ordinary(), "{name}: {}", take.text);
+            if asked == 0 {
+                assert_eq!(take.stages["graph_outcome"], json!("error"));
+                let waited = take.stages["graph_wait_ms"].as_u64().unwrap();
+                assert!(waited < 250, "waited {waited} ms for the status");
+            } else {
+                assert_eq!(take.sent.len(), 0, "{name}");
+                assert_eq!(take.stages["graph_outcome"], json!("stale"), "{name}");
+                assert_eq!(take.stages["graph_billed"], json!(0), "{name}");
+            }
+        }
+        assert_eq!(graph_posts(&server), 1, "{:?}", graph_requests(&server));
+        let status_reads = graph_requests(&server).len() - graph_posts(&server);
+        assert_eq!(status_reads, 1, "{:?}", graph_requests(&server));
+    }
+
+    /// What a status read said is kept for a minute and then forgotten. A
+    /// question after the minute is asked as a first question is: the
+    /// status is read again, beside the usages request. Within the minute
+    /// of a status that says "current", only the usages request is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_status_read_is_kept_for_a_minute_and_then_read_again() {
         let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
         let built = Arc::new(AtomicBool::new(false));
         let (api, is_built) = (graph_fixture(), built.clone());
@@ -15638,25 +15722,162 @@ mod scope_widening_tests {
         assert!(first.ordinary(), "{}", first.text);
         assert_eq!(first.stages["graph_outcome"], json!("stale"));
         assert_eq!(requests(&server), (1, 1));
-        // More than a minute later, still being built: the status is read
-        // again, and nothing else is sent.
+        // Within the minute nothing is sent.
+        let again = take(&tool, &server, json!({"query": "who calls drain_queue"})).await;
+        assert_eq!(again.stages["graph_outcome"], json!("stale"));
+        assert_eq!(requests(&server), (1, 1));
+        // More than a minute later, still being built: nothing is known,
+        // and the question is asked as the first one was.
         crate::domains::search_structure::age_graph_status(project);
         let second = take(&tool, &server, json!({"query": "who calls route_all"})).await;
         assert!(second.ordinary(), "{}", second.text);
         assert_eq!(second.stages["graph_outcome"], json!("stale"));
-        assert_eq!(second.stages["graph_billed"], json!(0));
-        assert_eq!(requests(&server), (2, 1));
-        // Built: the status says so, and then the graph is asked.
+        assert_eq!(requests(&server), (2, 2));
+        // Built, a minute later again: the status says so, and the page
+        // that came beside it is the answer.
         built.store(true, Ordering::SeqCst);
         crate::domains::search_structure::age_graph_status(project);
         let third = take(&tool, &server, json!({"query": "who calls parse()"})).await;
         assert!(third.graph_answered(), "{}", third.text);
-        assert_eq!(requests(&server), (3, 2));
+        assert_eq!(requests(&server), (3, 3));
         // Within the minute of a status that says "current", only the
         // usages request is sent.
         let fourth = take(&tool, &server, json!({"query": "who calls SameIdFn"})).await;
         assert!(fourth.graph_answered(), "{}", fourth.text);
-        assert_eq!(requests(&server), (3, 3));
+        assert_eq!(requests(&server), (3, 4));
+    }
+
+    /// A graph server, each request answered on a thread of its own, whose
+    /// status route answers each caller by the API key the read carries:
+    /// the `nth` read (from 0) made with key `key` gets `status(key, nth)`,
+    /// the graph's state or an HTTP error. The key of every status read is
+    /// kept, in order.
+    fn keyed_graph_server(
+        project: Uuid,
+        workspace: Uuid,
+        status: impl Fn(&str, usize) -> std::result::Result<&'static str, u16> + Send + Sync + 'static,
+    ) -> (RoutedServer, Arc<Mutex<Vec<String>>>) {
+        let api = graph_fixture();
+        let keys = Arc::new(Mutex::new(Vec::<String>::new()));
+        let read_with = keys.clone();
+        let server = RoutedServer::start(
+            Box::new(move |line, key, body| {
+                if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                    return (200, project_body(project, workspace));
+                }
+                if line.contains("/graph/") && line.contains("/status") {
+                    let nth = {
+                        let mut read_with = read_with.lock().unwrap();
+                        let nth = read_with.iter().filter(|read| *read == key).count();
+                        read_with.push(key.to_string());
+                        nth
+                    };
+                    return match status(key, nth) {
+                        Ok(state) => (200, api.status(state)),
+                        Err(code) => (code, json!({"error": "refused"}).to_string()),
+                    };
+                }
+                if line.contains("/graph/usages") {
+                    return api.usages(body);
+                }
+                if line.contains("/search/") {
+                    return (
+                        200,
+                        json!({"results": [{"id": "a", "file_path": "docs/ranked_one.md", "start_line": 3,
+                                            "content": "a ranked row", "score": 0.9}], "total": 1})
+                        .to_string(),
+                    );
+                }
+                (404, json!({"error": "not found"}).to_string())
+            }),
+            true,
+        );
+        (server, keys)
+    }
+
+    /// What one caller's status read said is never used for another
+    /// caller's question: reads are kept per caller (a hash of the
+    /// credential the read was sent with) and per project. Whatever caller
+    /// A's read said (refused for A's credential with 401, 403 or 404,
+    /// failed with 503, or that the graph is being built), caller B of the
+    /// same project reads the status itself and is answered from the graph.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_callers_status_read_is_never_used_for_another_caller() {
+        for a_said in [Err(401), Err(403), Err(404), Err(503), Ok("building")] {
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let (server, read_with) = keyed_graph_server(project, workspace, move |key, _| {
+                if key == "caller-a-key" {
+                    a_said
+                } else {
+                    Ok("completed")
+                }
+            });
+            let tool = hosted_graph_tool(&server, workspace, project).await;
+            let a = take_as(
+                &tool,
+                &server,
+                "caller-a-key",
+                json!({"query": "who calls handle_request"}),
+            )
+            .await;
+            assert!(a.ordinary(), "{a_said:?}: {}", a.text);
+            let b = take_as(
+                &tool,
+                &server,
+                "caller-b-key",
+                json!({"query": "who calls parse()"}),
+            )
+            .await;
+            assert!(b.graph_answered(), "{a_said:?}: {}", b.text);
+            assert_eq!(
+                *read_with.lock().unwrap(),
+                ["caller-a-key", "caller-b-key"],
+                "{a_said:?}"
+            );
+        }
+    }
+
+    /// A status read refused for its credential (401) gets the client's own
+    /// session refresh and, when that succeeds, one more read inside the
+    /// same wait; only then is it a failed read. With no refresh, or a
+    /// second refusal, the question takes the ordinary search, and no
+    /// third read is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_credential_gets_a_session_refresh_and_one_more_read() {
+        for (name, refreshed, second, answered, reads) in [
+            ("refreshed, then read", true, Ok("completed"), true, 2),
+            ("not refreshed", false, Ok("completed"), false, 1),
+            ("refreshed, refused again", true, Err(401), false, 2),
+        ] {
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let (server, read_with) =
+                keyed_graph_server(
+                    project,
+                    workspace,
+                    move |_, nth| if nth == 0 { Err(401) } else { second },
+                );
+            let tool = hosted_graph_tool(&server, workspace, project).await;
+            let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = refreshes.clone();
+            tool.client
+                .set_session_refresh_hook(Arc::new(move || {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async move { refreshed })
+                }))
+                .await;
+            let take = take(&tool, &server, json!({"query": "who calls handle_request"})).await;
+            assert_eq!(take.graph_answered(), answered, "{name}: {}", take.text);
+            if !answered {
+                assert!(take.ordinary(), "{name}: {}", take.text);
+                assert_eq!(
+                    take.stages["graph_outcome"],
+                    json!("status_unread"),
+                    "{name}"
+                );
+            }
+            assert_eq!(refreshes.load(Ordering::SeqCst), 1, "{name}");
+            assert_eq!(read_with.lock().unwrap().len(), reads, "{name}");
+        }
     }
 
     /// The structured half says by itself what a row's `start_line` is: the
@@ -15772,6 +15993,74 @@ mod scope_widening_tests {
                 "{opened_in:?}"
             );
         }
+    }
+
+    /// A session opened in a git worktree inside a bound checkout (where an
+    /// agent puts one: `.claude/worktrees/<name>`), or in a submodule of
+    /// it, works in a repository of its own: the folder that holds its own
+    /// `.git` (a file, in both). The walk up to the indexed root stops at
+    /// that folder, which is not bound to the project itself: the indexed
+    /// root is not known, and nothing is sent, though the checkout around
+    /// it is bound and has every file the answer would name. A folder of
+    /// the checkout with no `.git` of its own still walks up to the
+    /// checkout's binding and is answered.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_git_worktree_or_submodule_inside_a_bound_checkout_is_not_asked() {
+        if !in_a_child_process(
+            "a_git_worktree_or_submodule_inside_a_bound_checkout_is_not_asked",
+            &[],
+        ) {
+            return;
+        }
+        let home = dirs::home_dir().unwrap();
+        for (checkout, opened_in, git_file) in [
+            (
+                "worktree-host",
+                ".claude/worktrees/x",
+                "gitdir: ../../../.git/worktrees/x\n",
+            ),
+            (
+                "submodule-host",
+                "vendor/lib",
+                "gitdir: ../../.git/modules/lib\n",
+            ),
+        ] {
+            let root = home.join(checkout);
+            std::fs::create_dir_all(root.join(opened_in)).unwrap();
+            std::fs::write(root.join(opened_in).join(".git"), git_file).unwrap();
+            // The checkout has `kept_fn` and its caller; the session's own
+            // folder has the definition's file only.
+            let own_file = format!("{opened_in}/pkg/local.go");
+            let files = ["pkg/local.go", "pkg/kept.go", own_file.as_str()];
+            let (server, tool, _) =
+                checkout_graph_tool(&root, opened_in, &files, graph_fixture(), true).await;
+            let take = take(&tool, &server, json!({"query": "who calls kept_fn"})).await;
+            assert!(take.ordinary(), "{opened_in}: {}", take.text);
+            assert_eq!(graph_requests(&server), Vec::new(), "{opened_in}");
+            assert_eq!(
+                take.stages["graph_outcome"],
+                json!("root_unknown"),
+                "{opened_in}"
+            );
+            assert_eq!(take.stages["graph_billed"], json!(0), "{opened_in}");
+            assert!(
+                !take.wire.contains("pkg/kept.go"),
+                "{opened_in}: {}",
+                take.wire
+            );
+        }
+        let (server, tool, _) = checkout_graph_tool(
+            &home.join("plain-host"),
+            "packages/web",
+            &["pkg/local.go", "pkg/kept.go"],
+            graph_fixture(),
+            true,
+        )
+        .await;
+        let take = take(&tool, &server, json!({"query": "who calls kept_fn"})).await;
+        assert!(take.graph_answered(), "{}", take.text);
+        assert!(take.text.contains("pkg/kept.go:2  keeps"), "{}", take.text);
     }
 
     /// An exhaustive search of an identifier that names no format resolves

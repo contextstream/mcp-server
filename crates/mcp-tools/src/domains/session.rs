@@ -1456,6 +1456,9 @@ pub struct InitInput {
     pub force: Option<bool>,
     /// Override execution mode for this session: `team`, `personal`, or `auto`.
     pub account_mode: Option<String>,
+    /// `compact` (the default) answers with what the next calls use;
+    /// `full` answers with everything (see `super::init_answer`).
+    pub detail: Option<String>,
 }
 
 /// Init tool handler.
@@ -2466,6 +2469,8 @@ impl ToolHandler for InitTool {
         let input: InitInput =
             serde_json::from_value(input).map_err(|e| Error::Validation(e.to_string()))?;
         let concise_text = concise_tool_text_enabled();
+        let detail = super::init_answer::InitDetail::parse(input.detail.as_deref())
+            .map_err(Error::Validation)?;
 
         let is_post_compact = input.is_post_compact.unwrap_or(false);
         // The session this process was in before this init (before a
@@ -3781,8 +3786,15 @@ impl ToolHandler for InitTool {
 
         // The project brief arrives inside the init response, so showing it
         // adds no round trip; it sits next to the map status it complements.
+        // A brief that is ready is reference data (about 2 KB that every later
+        // model call would carry): it is shown when the whole answer is asked
+        // for, and `project(action="brief")` returns it at any time. A brief
+        // that is missing asks this session to write one, so it is always shown.
         if let Some(block) = super::project_brief::ProjectBriefInit::from_init_response(&result)
             .as_ref()
+            .filter(|brief| {
+                detail == super::init_answer::InitDetail::Full || brief.status != "ready"
+            })
             .and_then(super::project_brief::render_init_block)
         {
             text.push_str("\n\n");
@@ -3890,6 +3902,12 @@ impl ToolHandler for InitTool {
             }
         }
 
+        let result = match detail {
+            super::init_answer::InitDetail::Full => result,
+            super::init_answer::InitDetail::Compact => {
+                super::init_answer::compact_structured(&result)
+            }
+        };
         Ok(ToolResult::with_structured(text, result))
     }
 
@@ -3981,6 +3999,12 @@ impl ToolHandler for InitTool {
                 &["team", "personal", "auto"],
                 false,
             )
+            .string_enum(
+                "detail",
+                "full: the whole answer (project brief, reminders, whole lesson records). Default compact: ids, scope, resume hint, short lessons and decisions.",
+                &["compact", "full"],
+                false,
+            )
             .build()
     }
 }
@@ -4008,7 +4032,8 @@ Parameters:
 - auto_update: Automatically update MCP binary when init detects a newer version (default: true)
 - is_post_compact: Set true immediately after context compaction to restore snapshots/transcripts when hooks are unavailable.
 - force: Force a full API call even if session is already initialized (default: false)
-- account_mode: Execution mode override: team, personal, or auto"#;
+- account_mode: Execution mode override: team, personal, or auto
+- detail: `compact` (default) or `full`. By default the answer is what the next calls use, within about 600 tokens: workspace_id, project_id, session_id, the workspace's and project's names, resume_hint, run_progress, a version notice, a project routing or scope that is not settled, scope alerts and the working set's ids, then up to three lessons (title, prevention, severity) and three recent decisions (the first eight characters of the id, title) while they fit, and `more`, which names the fields left out. `detail="full"` returns everything: the project brief, whole lesson and decision records, reminders, integrations, the account's products, and the brief in the text."#;
 
 /// Tool description for `context`; details are in [`CONTEXT_TOOL_REFERENCE`].
 const CONTEXT_TOOL_DESCRIPTION: &str = "Get relevant context, lessons, decisions and rules for the user's message. Call this at the start of every turn. Manual: help(action=\"reference\", topic=\"context\").";

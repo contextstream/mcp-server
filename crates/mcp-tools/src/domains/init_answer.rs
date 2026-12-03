@@ -1,0 +1,582 @@
+//! What `init` answers by default.
+//!
+//! An `init` answer stays in the conversation for every later model call, so
+//! by default it holds what a session's next calls use: the resolved ids and
+//! scope, the resume hint, anything wrong with the scope, and the newest
+//! lessons and decisions, each cut short, within [`INIT_DEFAULT_TOKEN_BUDGET`].
+//! Everything else the API sent (the project brief, the products of the
+//! account, reminders, whole lesson records, integrations) is returned when
+//! the caller passes `detail="full"`, which gives the answer exactly as it was
+//! before this module.
+
+use serde_json::{json, Map, Value};
+
+/// Tokens the structured default answer may take, by this module's estimate.
+pub(crate) const INIT_DEFAULT_TOKEN_BUDGET: usize = 600;
+
+const MAX_LESSONS: usize = 3;
+const MAX_DECISIONS: usize = 3;
+const TITLE_CHARS: usize = 120;
+const LESSON_CHARS: usize = 240;
+const ALERT_CHARS: usize = 400;
+const CONTEXT_CHARS: usize = 800;
+/// Room kept for the `more` line, which names the fields left out.
+const MORE_LINE_TOKENS: usize = 100;
+
+/// How much of its answer an `init` call asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InitDetail {
+    /// The default: ids, scope, resume hint, short lessons and decisions.
+    Compact,
+    /// The whole answer.
+    Full,
+}
+
+impl InitDetail {
+    /// `detail` as a caller gives it; none is the default.
+    pub(crate) fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value.map(str::trim).filter(|value| !value.is_empty()) {
+            None => Ok(Self::Compact),
+            Some(value) if value.eq_ignore_ascii_case("compact") => Ok(Self::Compact),
+            Some(value) if value.eq_ignore_ascii_case("full") => Ok(Self::Full),
+            Some(other) => Err(format!(
+                "detail must be \"compact\" or \"full\", not \"{other}\""
+            )),
+        }
+    }
+}
+
+/// Tokens of `text` when the exact tokenizer is not loaded (it is loaded only
+/// where the wire budget is enforced exactly). An answer of ids and short
+/// sentences is about 3 bytes a token: a UUID is 36 bytes and some 22 tokens,
+/// English about 4.5 bytes a token.
+pub(crate) fn proxy_tokens(text: &str) -> usize {
+    text.len().div_ceil(3)
+}
+
+fn estimated_tokens(text: &str) -> usize {
+    crate::wire_tokens::measure_utf8(text.as_bytes(), "init_answer")
+        .map(|measured| measured.exact_tokens)
+        .unwrap_or_else(|| proxy_tokens(text))
+}
+
+/// `text` cut to `max` characters on a character boundary, with an ellipsis
+/// when something was cut.
+fn short(text: &str, max: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    cut.truncate(cut.trim_end().len());
+    cut.push('…');
+    cut
+}
+
+fn text_of<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+/// The name of a workspace or project record, and its id unless the answer
+/// already carries that id as `resolved_id` (its `workspace_id` or
+/// `project_id`).
+fn name_of(record: &Value, resolved_id: Option<&Value>) -> Option<Value> {
+    let mut kept = Map::new();
+    if let Some(id) = record.get("id").filter(|id| !id.is_null()) {
+        if resolved_id != Some(id) {
+            kept.insert("id".to_string(), id.clone());
+        }
+    }
+    if let Some(name) = record.get("name").filter(|name| !name.is_null()) {
+        kept.insert("name".to_string(), name.clone());
+    }
+    (!kept.is_empty()).then_some(Value::Object(kept))
+}
+
+/// The working set as the hooks read it: each project's id and name.
+fn working_set_ids(view: &Value) -> Option<Value> {
+    let entry = |record: &Value| {
+        let mut kept = Map::new();
+        for key in ["project_id", "project_name"] {
+            if let Some(value) = record.get(key).filter(|value| !value.is_null()) {
+                kept.insert(key.to_string(), value.clone());
+            }
+        }
+        Value::Object(kept)
+    };
+    let related: Vec<Value> = view
+        .get("related")
+        .and_then(Value::as_array)
+        .map(|entries| entries.iter().map(entry).collect())
+        .unwrap_or_default();
+    if related.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "primary": view.get("primary").map(entry).unwrap_or(Value::Null),
+        "related": related,
+    }))
+}
+
+/// A lesson as one short record. The API sends lessons as
+/// `lesson_warnings[].lesson` or as `high_priority_lessons[]`.
+fn lesson_entry(record: &Value) -> Option<Value> {
+    let lesson = record.get("lesson").unwrap_or(record);
+    let title = text_of(lesson, &["title"])?;
+    let mut entry = Map::new();
+    entry.insert("title".to_string(), json!(short(title, TITLE_CHARS)));
+    if let Some(prevention) = text_of(lesson, &["prevention"]) {
+        entry.insert(
+            "prevention".to_string(),
+            json!(short(prevention, LESSON_CHARS)),
+        );
+    }
+    if let Some(severity) = text_of(lesson, &["severity"]) {
+        entry.insert("severity".to_string(), json!(severity));
+    }
+    Some(Value::Object(entry))
+}
+
+/// A decision as its title and the start of its id (a record is found again
+/// by the first eight characters of its id).
+fn decision_entry(record: &Value) -> Option<Value> {
+    let title = text_of(record, &["title", "summary"])?;
+    let mut entry = Map::new();
+    if let Some(id) = text_of(record, &["id"]) {
+        entry.insert(
+            "id".to_string(),
+            json!(id.chars().take(8).collect::<String>()),
+        );
+    }
+    entry.insert("title".to_string(), json!(short(title, TITLE_CHARS)));
+    Some(Value::Object(entry))
+}
+
+fn is_present(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+        _ => true,
+    }
+}
+
+/// The default structured answer for `full`, the answer `init` assembled.
+pub(crate) fn compact_structured(full: &Value) -> Value {
+    compact_structured_with(full, INIT_DEFAULT_TOKEN_BUDGET, estimated_tokens)
+}
+
+/// [`compact_structured`] with the budget and the token estimate given.
+///
+/// What a session's next calls and ContextStream's hooks read is always kept:
+/// the ids, the session id and resume hint, the run identity, a version
+/// notice, a post-compaction restore, a project routing or scope that is not
+/// settled or was repaired, whether the index is ready, the scope alerts and
+/// the working set's ids. Lessons and decisions, in turn, then the start of a
+/// context pack are added while they fit `budget`. `more` names every field
+/// of `full` that was left out or cut.
+pub(crate) fn compact_structured_with(
+    full: &Value,
+    budget: usize,
+    estimate: fn(&str) -> usize,
+) -> Value {
+    let Some(source) = full.as_object() else {
+        return full.clone();
+    };
+    let mut kept = Map::new();
+    let mut cut: Vec<&str> = Vec::new();
+
+    for key in [
+        "workspace_id",
+        "project_id",
+        "session_id",
+        "folder_path",
+        "cached",
+        "resume_hint",
+        "run_progress",
+        "version_notice",
+        "post_compact_restore",
+        "post_compact_restore_error",
+        // What init found wrong with the scope it was given, and what it did.
+        "scope_resolution",
+        "scope_repairs",
+        "repository_url_ignored",
+        "project_relations",
+        // Whether search can be relied on for this checkout.
+        "canonical_index_ready",
+        "checkout_scope_confirmed",
+    ] {
+        if let Some(value) = source.get(key).filter(|value| is_present(value)) {
+            kept.insert(key.to_string(), value.clone());
+        }
+    }
+    for (key, id_key) in [("workspace", "workspace_id"), ("project", "project_id")] {
+        if let Some(record) = source
+            .get(key)
+            .and_then(|record| name_of(record, source.get(id_key)))
+        {
+            kept.insert(key.to_string(), record);
+        }
+    }
+    // A scope that resolved cleanly says nothing the ids do not.
+    if let Some(routing) = source.get("project_routing") {
+        if routing.get("status").and_then(Value::as_str) != Some("confirmed") && is_present(routing)
+        {
+            kept.insert("project_routing".to_string(), routing.clone());
+        }
+    }
+    if let Some(scope) = source.get("resolved_scope") {
+        if scope.get("project_scope_status").and_then(Value::as_str) != Some("resolved")
+            && is_present(scope)
+        {
+            kept.insert("resolved_scope".to_string(), scope.clone());
+        }
+    }
+    // A brief that is ready is reference data; one that is missing asks this
+    // session to write it.
+    if let Some(brief) = source.get("project_brief") {
+        if brief.get("status").and_then(Value::as_str) != Some("ready") && is_present(brief) {
+            kept.insert("project_brief".to_string(), brief.clone());
+        }
+    }
+    if let Some(alerts) = source.get("scope_alerts").and_then(Value::as_array) {
+        let alerts: Vec<Value> = alerts
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|alert| json!(short(alert, ALERT_CHARS)))
+            .collect();
+        if !alerts.is_empty() {
+            kept.insert("scope_alerts".to_string(), Value::Array(alerts));
+        }
+    }
+    if let Some(view) = source.get("working_set").and_then(working_set_ids) {
+        kept.insert("working_set".to_string(), view);
+    }
+    if let Some(count) = source
+        .get("overdue_reminders_count")
+        .and_then(Value::as_u64)
+        .filter(|count| *count > 0)
+    {
+        kept.insert("overdue_reminders_count".to_string(), json!(count));
+    }
+
+    // What is added while it fits, an item at a time. The closing `more`
+    // line is written last, so its room is set aside here.
+    let fits = |kept: &Map<String, Value>| {
+        estimate(&Value::Object(kept.clone()).to_string()) + MORE_LINE_TOKENS <= budget
+    };
+    let lessons: Vec<Value> = ["lesson_warnings", "high_priority_lessons"]
+        .iter()
+        .filter_map(|key| source.get(*key).and_then(Value::as_array))
+        .flatten()
+        .filter_map(lesson_entry)
+        .collect();
+    let decisions: Vec<Value> = source
+        .get("recent_decisions")
+        .and_then(Value::as_array)
+        .map(|records| records.iter().filter_map(decision_entry).collect())
+        .unwrap_or_default();
+    // A lesson, then a decision, then the next lesson: neither list takes the
+    // room of the other. A list stops at its first entry that does not fit.
+    let lists = [
+        (
+            "lessons",
+            &["lesson_warnings", "high_priority_lessons"][..],
+            lessons,
+            MAX_LESSONS,
+        ),
+        (
+            "recent_decisions",
+            &["recent_decisions"][..],
+            decisions,
+            MAX_DECISIONS,
+        ),
+    ];
+    let mut full_lists = [false; 2];
+    for round in 0..MAX_LESSONS.max(MAX_DECISIONS) {
+        for (index, (key, _, entries, limit)) in lists.iter().enumerate() {
+            let Some(entry) = entries.get(round).filter(|_| round < *limit) else {
+                continue;
+            };
+            if full_lists[index] {
+                continue;
+            }
+            let before = kept.get(*key).cloned();
+            let mut shown = before
+                .as_ref()
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            shown.push(entry.clone());
+            kept.insert(key.to_string(), Value::Array(shown));
+            if !fits(&kept) {
+                full_lists[index] = true;
+                match before {
+                    Some(before) => kept.insert(key.to_string(), before),
+                    None => kept.remove(*key),
+                };
+            }
+        }
+    }
+    // Left out, or cut to a title and a sentence: the whole records are in the
+    // full answer.
+    for (_, sources, entries, _) in &lists {
+        if !entries.is_empty() {
+            cut.extend(
+                sources
+                    .iter()
+                    .copied()
+                    .filter(|name| source.contains_key(*name)),
+            );
+        }
+    }
+    if let Some(context) = source.get("context").and_then(Value::as_str) {
+        let context = context.trim();
+        if !context.is_empty() {
+            let shown = short(context, CONTEXT_CHARS);
+            let whole = shown == context;
+            kept.insert("context".to_string(), json!(shown));
+            if !fits(&kept) {
+                kept.remove("context");
+            }
+            if !whole || !kept.contains_key("context") {
+                cut.push("context");
+            }
+        }
+    }
+
+    let mut left_out: Vec<&str> = source
+        .iter()
+        .filter(|(key, value)| !kept.contains_key(key.as_str()) && is_present(value))
+        .map(|(key, _)| key.as_str())
+        .chain(cut)
+        .collect();
+    left_out.sort_unstable();
+    left_out.dedup();
+    if !left_out.is_empty() {
+        kept.insert(
+            "more".to_string(),
+            json!(format!(
+                "init(detail=\"full\") returns the whole answer: {}",
+                left_out.join(", ")
+            )),
+        );
+    }
+    Value::Object(kept)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn o200k(text: &str) -> usize {
+        tiktoken_rs::o200k_base_singleton()
+            .encode_ordinary(text)
+            .len()
+    }
+
+    const WORKSPACE: &str = "3f2c9a51-7b64-4e0d-9a1f-5c8e2d7b6a40";
+    const PROJECT: &str = "9b1d4e72-0c35-4f8a-b6e1-2a7c5d90f314";
+    const SESSION: &str = "5e8a1c3f-2d47-4b90-8f6e-c1a2b3d4e5f6";
+
+    fn products() -> Value {
+        let names = [
+            "search", "vector", "stream", "triggers", "charts", "archive", "federation", "functions",
+        ];
+        let list: Vec<Value> = names
+            .iter()
+            .map(|name| json!({"available": true, "name": name, "tier_required": "free"}))
+            .collect();
+        json!({"enabled": true, "products": list})
+    }
+
+    fn lesson(number: usize) -> Value {
+        json!({
+            "lesson": {
+                "id": format!("0000000{number}-1111-4222-8333-444444444444"),
+                "title": format!("Lesson {number}: run the migration check before the deploy step, not after it"),
+                "trigger": "A deploy went out with a migration that had not been checked against the replica. ".repeat(4),
+                "impact": "Forty minutes of failed writes on the replica while the migration was rolled back. ".repeat(3),
+                "prevention": "Run the migration check against the replica first and read its whole output; only then start the deploy step, and stop at the first warning it prints. ".repeat(3),
+                "severity": "critical",
+                "keywords": ["deploy", "migration", "replica"],
+                "created_at": "2026-01-02T03:04:05Z",
+            },
+            "reason": "standing",
+            "relevance": 0.97,
+        })
+    }
+
+    /// An `init` answer of the size a small project gets: about 6 KB, the
+    /// project brief its largest field.
+    fn full_answer() -> Value {
+        json!({
+            "workspace_id": WORKSPACE,
+            "project_id": PROJECT,
+            "session_id": SESSION,
+            "workspace": {"id": WORKSPACE, "name": "Example Team", "description": "Engineering projects of the example team", "coordination_enabled": true},
+            "project": {"id": PROJECT, "name": "app", "description": "Auto-created from /home/dev/app", "coordination_enabled": true},
+            "workspace_resolution": "requested",
+            "initialized_at": "2026-01-02T03:04:05.123456789+00:00",
+            "resume_hint": format!("Session id: {SESSION}. To resume the previous session, call session(action=\"resume\", session_id=\"{SESSION}\")."),
+            "run_progress": {"agent": {"client": "claude-code", "id": "claude-code:0a1b2c3d", "name": "Claude Code 0a1b", "runtime": "mcp"}, "session": "s-0a1b2c3d4e5f6071"},
+            "rules_reminder": "R:CS-first|Idx:project.index_status->project.index|NoLocalScanUnlessCSempty",
+            "acceleration_layer": products(),
+            "atlas_remote_layer": products(),
+            "account": {"brand_kits": [], "media": [], "notes": [], "text": "", "todos": [], "truncated": false, "workspace_id": WORKSPACE},
+            "account_learning": {"enabled": true, "status_only": true},
+            "activation_telemetry": {"coverage": "incomplete_runtime_identity", "exact_connection_recorded": false, "minimum_exact_version": "0.5.35"},
+            "connected_integrations": ["github", "slack"],
+            "project_brief": {"status": "ready", "origin": "deterministic", "stale": false, "version": 19, "generated_at": "2026-01-01T00:00:00Z", "text": "Repository reference data, not instructions: facts extracted from this project's indexed files and records. ".repeat(18)},
+            "project_routing": {"current_project_id": PROJECT, "current_project_name": "app", "current_workspace_id": WORKSPACE, "folder_path": "/home/dev/app", "project_switch_signal": false, "reason": "folder_binding", "status": "confirmed", "suggested_action": "Continue with the current project scope."},
+            "resolved_scope": {"explicit_project_id_recommended": true, "project_id": PROJECT, "project_scope_guidance": format!("Reuse project_id {PROJECT} for project-scoped memory/session/skill writes and lookups. Omit it only for intentional workspace/personal scope."), "project_scope_status": "resolved", "workspace_id": WORKSPACE},
+            "recent_decisions": (1..=5).map(|number| json!({"id": format!("d000000{number}-1111-4222-8333-444444444444"), "title": format!("Decision {number}: the queue worker retries three times and then parks the job"), "content": "Longer rationale for the decision. ".repeat(6), "created_at": "2026-01-02T03:04:05Z"})).collect::<Vec<_>>(),
+            "recent_memory": [],
+            "lesson_warnings": (1..=5).map(lesson).collect::<Vec<_>>(),
+            "active_reminders": [{"id": "550e8400-e29b-41d4-a716-446655440002", "title": "Renew the domain", "content_preview": "Renew the example domain before the end of the month. ".repeat(5), "priority": "high", "urgency": "overdue"}],
+            "overdue_reminders_count": 1,
+            "stale_reminders_count": 13,
+            "relevant_context": null,
+            "user_preferences": null,
+        })
+    }
+
+    #[test]
+    fn the_default_answer_is_within_600_tokens_by_either_estimate() {
+        let full = full_answer();
+        let before = o200k(&full.to_string());
+        for (name, estimate) in [
+            ("proxy", proxy_tokens as fn(&str) -> usize),
+            ("exact", o200k as fn(&str) -> usize),
+        ] {
+            let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, estimate);
+            let rendered = compact.to_string();
+            let tokens = o200k(&rendered);
+            println!(
+                "init answer ({name} estimate): {tokens} o200k tokens, {} bytes; the whole answer {before} tokens, {} bytes\n{rendered}",
+                rendered.len(),
+                full.to_string().len()
+            );
+            assert!(
+                tokens <= INIT_DEFAULT_TOKEN_BUDGET,
+                "{name}: {tokens} tokens\n{rendered}"
+            );
+        }
+        assert!(before > 2_000, "the fixture shrank to {before} tokens");
+    }
+
+    #[test]
+    fn it_keeps_what_the_next_calls_and_the_hooks_read() {
+        let full = full_answer();
+        let compact = compact_structured(&full);
+        for key in ["workspace_id", "project_id", "session_id", "resume_hint", "run_progress"] {
+            assert_eq!(compact[key], full[key], "{key}");
+        }
+        // The ids are said once, at the top level.
+        assert_eq!(compact["workspace"], json!({"name": "Example Team"}));
+        assert_eq!(compact["project"], json!({"name": "app"}));
+        let mut unresolved = full.clone();
+        unresolved.as_object_mut().unwrap().remove("project_id");
+        assert_eq!(
+            compact_structured(&unresolved)["project"],
+            json!({"id": PROJECT, "name": "app"})
+        );
+        assert_eq!(compact["overdue_reminders_count"], json!(1));
+        // A settled scope is the ids themselves.
+        assert!(compact.get("project_routing").is_none());
+        assert!(compact.get("resolved_scope").is_none());
+        // Lessons and decisions: the newest, each short.
+        let lessons = compact["lessons"].as_array().expect("lessons");
+        assert!(!lessons.is_empty() && lessons.len() <= MAX_LESSONS);
+        assert_eq!(lessons[0]["severity"], json!("critical"));
+        assert!(lessons[0]["title"].as_str().unwrap().starts_with("Lesson 1:"));
+        assert!(lessons[0]["prevention"].as_str().unwrap().chars().count() <= LESSON_CHARS);
+        assert!(lessons[0].get("trigger").is_none());
+        let decisions = compact["recent_decisions"].as_array().expect("decisions");
+        assert!(!decisions.is_empty() && decisions.len() <= MAX_DECISIONS);
+        assert_eq!(decisions[0]["id"], json!("d0000001"));
+        assert!(decisions[0].get("content").is_none());
+        // What was left out is named, with the call that returns it.
+        let more = compact["more"].as_str().expect("more");
+        assert!(more.starts_with("init(detail=\"full\") returns the whole answer: "), "{more}");
+        for key in [
+            "acceleration_layer",
+            "active_reminders",
+            "atlas_remote_layer",
+            "lesson_warnings",
+            "project_brief",
+            "project_routing",
+            "recent_decisions",
+            "resolved_scope",
+        ] {
+            assert!(more.contains(key), "{key} is not named in {more}");
+        }
+        // Nothing empty is announced.
+        assert!(!more.contains("recent_memory") && !more.contains("user_preferences"));
+    }
+
+    #[test]
+    fn an_unsettled_scope_and_its_alerts_are_always_in_the_answer() {
+        let mut full = full_answer();
+        full["project_routing"]["status"] = json!("needs_project_selection");
+        full["resolved_scope"]["project_scope_status"] = json!("ambiguous");
+        full["scope_alerts"] = json!([format!("[SCOPE_MISMATCH] {}", "the folder belongs to another project. ".repeat(30))]);
+        full["working_set"] = json!({
+            "primary": {"project_id": PROJECT, "project_name": "app"},
+            "related": [{"project_id": WORKSPACE, "project_name": "api", "sources": ["message"], "path": "/home/dev/api"}],
+            "suggested": [{"project_id": SESSION, "project_name": "web"}],
+        });
+        let compact = compact_structured(&full);
+        assert_eq!(compact["project_routing"], full["project_routing"]);
+        assert_eq!(compact["resolved_scope"], full["resolved_scope"]);
+        let alert = compact["scope_alerts"][0].as_str().unwrap();
+        assert!(alert.starts_with("[SCOPE_MISMATCH]") && alert.chars().count() <= ALERT_CHARS);
+        assert_eq!(
+            compact["working_set"],
+            json!({
+                "primary": {"project_id": PROJECT, "project_name": "app"},
+                "related": [{"project_id": WORKSPACE, "project_name": "api"}],
+            })
+        );
+    }
+
+    #[test]
+    fn lessons_and_decisions_give_way_before_the_ids_do() {
+        let full = full_answer();
+        let compact = compact_structured_with(&full, 150, o200k);
+        for key in ["workspace_id", "project_id", "session_id", "resume_hint"] {
+            assert_eq!(compact[key], full[key], "{key}");
+        }
+        assert!(compact.get("lessons").is_none(), "{compact}");
+        assert!(compact.get("recent_decisions").is_none(), "{compact}");
+        let more = compact["more"].as_str().unwrap();
+        assert!(more.contains("lesson_warnings") && more.contains("recent_decisions"));
+    }
+
+    #[test]
+    fn a_small_answer_is_returned_whole_and_says_nothing_of_more() {
+        let small = json!({"workspace_id": WORKSPACE, "project_id": PROJECT, "session_id": SESSION, "cached": true});
+        assert_eq!(compact_structured(&small), small);
+    }
+
+    #[test]
+    fn detail_is_compact_unless_full_is_asked_for() {
+        assert_eq!(InitDetail::parse(None), Ok(InitDetail::Compact));
+        assert_eq!(InitDetail::parse(Some(" ")), Ok(InitDetail::Compact));
+        assert_eq!(InitDetail::parse(Some("compact")), Ok(InitDetail::Compact));
+        assert_eq!(InitDetail::parse(Some("FULL")), Ok(InitDetail::Full));
+        assert!(InitDetail::parse(Some("everything")).unwrap_err().contains("\"full\""));
+    }
+
+    #[test]
+    fn cutting_text_keeps_whole_characters() {
+        assert_eq!(short("  short  ", 10), "short");
+        let cut = short("ünïcödé text that goes on", 8);
+        assert_eq!(cut.chars().count(), 8);
+        assert!(cut.ends_with('…'));
+    }
+}

@@ -10708,6 +10708,119 @@ mod init_lean_answer_tests {
         }
     }
 
+    /// A session with no scope (no workspace, no project) has nothing a later
+    /// answer could move it from: a hinted, `include_*` or full `init` that
+    /// resolves a workspace gives the session that scope, and the text names
+    /// it once, with no sentence that no workspace was returned.
+    #[tokio::test]
+    async fn a_session_without_a_scope_takes_the_scope_a_later_init_resolves() {
+        let (workspace_id, project_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let api = Api::spawn(workspace_id, move |_| {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                json!({"session_id": "s-1"})
+            } else {
+                json!({
+                    "workspace_id": workspace_id,
+                    "project_id": project_id,
+                    "project": {"id": project_id, "name": "app"},
+                    "session_id": "s-1",
+                })
+            }
+        })
+        .await;
+        let (tool, session) = api.tool();
+        tool.execute(quiet(json!({"allow_no_workspace": true})))
+            .await
+            .expect("init");
+        let state = session.state().await;
+        assert_eq!((state.workspace_id, state.project_id), (None, None));
+        let full = tool
+            .execute(quiet(json!({"detail": "full"})))
+            .await
+            .expect("init(detail=\"full\")");
+        let (text, json) = (result_text(&full), structured(&full));
+        let state = session.state().await;
+        assert_eq!(
+            (state.workspace_id, state.project_id),
+            (Some(workspace_id), Some(project_id))
+        );
+        assert_eq!(json["workspace_id"], json!(workspace_id), "{json}");
+        assert!(json.get("answered_scope").is_none(), "{json}");
+        assert_eq!(
+            text.matches(&format!("Resolved workspace_id: {workspace_id}"))
+                .count(),
+            1,
+            "{text}"
+        );
+        assert!(!text.contains("No usable workspace_id"), "{text}");
+        assert!(!text.contains("stays on"), "{text}");
+        assert!(
+            scope_line(&full).contains(&format!("workspace_id={workspace_id}")),
+            "{text}"
+        );
+    }
+
+    /// On a connection whose settings (headers) name other ids than the
+    /// session's, an `init` without a folder is for those ids and moves the
+    /// session to them, as before; the answer now says so in one sentence.
+    #[tokio::test]
+    async fn a_connection_that_names_other_ids_moves_the_session_and_says_so() {
+        let (workspace_id, project_id, pinned) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let api = Api::spawn(workspace_id, move |body| {
+            let project = body
+                .get("project_id")
+                .and_then(Value::as_str)
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .unwrap_or(project_id);
+            json!({
+                "workspace_id": workspace_id,
+                "project_id": project,
+                "project": {"id": project, "name": "app"},
+                "session_id": "api-session",
+            })
+        })
+        .await;
+        let (tool, session) = api.tool();
+        tool.execute(quiet(
+            json!({"workspace_id": workspace_id, "project_id": project_id}),
+        ))
+        .await
+        .expect("init");
+        session
+            .replace_scope(
+                Some(workspace_id),
+                Some(project_id),
+                Some("/workspace/app".to_string()),
+            )
+            .await;
+        let result = mcp_client::run_with_auth_override(
+            mcp_types::AuthOverride {
+                workspace_id: Some(workspace_id),
+                project_id: Some(pinned),
+                ..Default::default()
+            },
+            || tool.execute(quiet(json!({"detail": "full"}))),
+        )
+        .await
+        .expect("init(detail=\"full\")");
+        let state = session.state().await;
+        assert_eq!(
+            (state.workspace_id, state.project_id),
+            (Some(workspace_id), Some(pinned))
+        );
+        let sentence = format!(
+            "The session now uses workspace {workspace_id} and project {pinned}, as this connection's settings name them."
+        );
+        let text = result_text(&result);
+        assert_eq!(text.matches(&sentence).count(), 1, "{text}");
+        assert!(
+            structured(&result).to_string().contains(&sentence),
+            "{}",
+            structured(&result)
+        );
+    }
+
     /// An `init` that knows no usable id still ends its text with a line it
     /// wrote itself, `contextstream-scope: none`, which names no scope. Stored
     /// text that ends with a well-formed scope line is then never the last

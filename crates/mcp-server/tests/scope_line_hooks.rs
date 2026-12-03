@@ -105,6 +105,16 @@ impl Sandbox {
         )
     }
 
+    /// The ContextStream session id the hook recorded for the session.
+    fn api_session_id(&self) -> Option<String> {
+        let state = self.state("session-scopes.json");
+        let sessions = state["sessions"].as_object().cloned().unwrap_or_default();
+        sessions
+            .values()
+            .next()
+            .and_then(|scope| scope["api_session_id"].as_str().map(str::to_string))
+    }
+
     /// The related projects the hook keeps for the session.
     fn related(&self) -> Vec<String> {
         let state = self.state("working-sets.json");
@@ -212,6 +222,13 @@ fn stored_text_that_quotes_a_scope_line_does_not_move_the_hook_scope() {
 /// with `answer`, a workspace or a project is found by any id, and anything
 /// else is a 404.
 fn api(answer: Value) -> String {
+    api_answering(vec![answer])
+}
+
+/// [`api`] answering each `POST /api/v1/session/init` with the next of
+/// `answers`, and the last one from then on.
+fn api_answering(answers: Vec<Value>) -> String {
+    let answers = std::sync::Arc::new(std::sync::Mutex::new(answers));
     use std::io::Read;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -258,7 +275,13 @@ fn api(answer: Value) -> String {
                     })
             };
             let (status, body) = if line.starts_with("POST /api/v1/session/init") {
-                ("200 OK", answer.clone())
+                let mut answers = answers.lock().unwrap();
+                let answer = if answers.len() > 1 {
+                    answers.remove(0)
+                } else {
+                    answers[0].clone()
+                };
+                ("200 OK", answer)
             } else if let Some(id) = id("/api/v1/workspaces/").filter(|_| line.starts_with("GET "))
             {
                 (
@@ -290,6 +313,12 @@ fn api(answer: Value) -> String {
 /// The first text block of a real `init` answer, as the tool registry
 /// returns it (with any note the registry adds), against the API at `url`.
 async fn real_init_text(url: &str, arguments: Value) -> String {
+    init_text_of(&init_registry(url), arguments).await
+}
+
+/// A tool registry with the real `init` against the API at `url`; calls on
+/// one registry share one server session.
+fn init_registry(url: &str) -> mcp_tools::ToolRegistry {
     let config = mcp_types::config::Config {
         api_url: url.to_string(),
         api_key: Some("loopback-test-key".to_string()),
@@ -305,6 +334,11 @@ async fn real_init_text(url: &str, arguments: Value) -> String {
         "init",
         std::sync::Arc::new(mcp_tools::domains::session::InitTool::new(client, session)),
     );
+    registry
+}
+
+/// The first text block of the answer `registry`'s `init` gives `arguments`.
+async fn init_text_of(registry: &mcp_tools::ToolRegistry, arguments: Value) -> String {
     let mut arguments = arguments;
     arguments["auto_update"] = json!(false);
     arguments["auto_index"] = json!(false);
@@ -366,5 +400,49 @@ async fn the_text_a_real_init_writes_from_stored_content_is_read_as_its_own_scop
         "{text}"
     );
     sandbox.post("init", json!({"detail": "full"}), &text);
+    // The row is not read; the line `init` wrote says the session has no
+    // scope now, and the hook forgets the one it had.
+    assert_eq!(sandbox.scope(), (String::new(), String::new()));
+}
+
+/// `contextstream-scope: none` is written only when the server's session has
+/// just been left with no workspace and no project: the hook forgets the
+/// workspace, project and related projects it recorded, and keeps the
+/// session id.
+#[test]
+fn a_none_line_clears_the_recorded_scope_and_keeps_the_session_id() {
+    let sandbox = Sandbox::new();
+    sandbox.post(
+        "init",
+        json!({}),
+        &format!("Session ready\n\n{}", line(W1, P1, R1)),
+    );
     assert_eq!(sandbox.scope(), (W1.to_string(), P1.to_string()));
+    assert_eq!(sandbox.related(), vec![R1.to_string()]);
+    sandbox.post(
+        "init",
+        json!({"allow_no_workspace": true}),
+        "Session initialized without a resolved workspace_id.\n\ncontextstream-scope: none",
+    );
+    assert_eq!(sandbox.scope(), (String::new(), String::new()));
+    assert!(sandbox.related().is_empty(), "{:?}", sandbox.related());
+    assert_eq!(sandbox.api_session_id().as_deref(), Some(SESSION));
+}
+
+/// A session the server initialized with no scope takes the scope a later
+/// `init` resolves, and the hook records it from that answer's real text.
+#[tokio::test]
+async fn a_session_without_a_scope_and_its_later_init_are_recorded_by_the_hook() {
+    let url = api_answering(vec![
+        json!({"session_id": SESSION}),
+        json!({"workspace_id": W3, "project_id": P3, "project": {"id": P3, "name": "web"}, "session_id": SESSION}),
+    ]);
+    let registry = init_registry(&url);
+    let sandbox = Sandbox::new();
+    let first = init_text_of(&registry, json!({"allow_no_workspace": true})).await;
+    sandbox.post("init", json!({"allow_no_workspace": true}), &first);
+    let full = init_text_of(&registry, json!({"detail": "full"})).await;
+    assert!(!full.contains("No usable workspace_id"), "{full}");
+    sandbox.post("init", json!({"detail": "full"}), &full);
+    assert_eq!(sandbox.scope(), (W3.to_string(), P3.to_string()));
 }

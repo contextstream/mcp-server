@@ -3149,6 +3149,11 @@ fn search_exact_fail_honest_result(
     fallback
 }
 
+/// Known limit (open): under exact token enforcement (off by default) this
+/// calls the payload budget again at a smaller limit on an answer whose row
+/// places were already removed, so a row cut there is cut in the answer's
+/// order and `next_offset` is not moved: the rows between are skipped. Fix
+/// that before switching enforcement on.
 fn apply_search_wire_tokenizer_at_limit(
     result: ToolResult,
     policy: &SearchWireTokenizerPolicy,
@@ -10109,6 +10114,7 @@ fn settle_cut_continuation(
             Value::from(offset + first_left_out as i64),
         );
         object.insert("has_more".to_string(), Value::Bool(true));
+        drop_skipping_cursor(object);
         let left = object
             .get("results")
             .and_then(Value::as_array)
@@ -10139,6 +10145,7 @@ fn settle_cut_continuation(
             );
         }
         object.insert("has_more".to_string(), Value::Bool(true));
+        drop_skipping_cursor(object);
         if page["paths_count_files"].as_bool() == Some(true) {
             object.insert(
                 "next_offset".to_string(),
@@ -10154,6 +10161,20 @@ fn settle_cut_continuation(
                 )),
             );
         }
+    }
+}
+
+/// A refactor cursor starts after the API's whole page: once a cut left
+/// rows or paths out it would skip them, so it is not handed on, and the
+/// answer says to continue from `next_offset` (or a smaller page) instead.
+fn drop_skipping_cursor(object: &mut serde_json::Map<String, Value>) {
+    if object.remove("next_cursor").is_some() {
+        object.insert(
+            "continuation_note".to_string(),
+            Value::from(
+                "This page was cut for size: the API's cursor would skip the rows left out, so continue from next_offset, or ask again with a smaller limit.",
+            ),
+        );
     }
 }
 
@@ -16115,6 +16136,10 @@ impl SearchTool {
         } else {
             None
         };
+        // Whether the text cut its own rows or paths for its budget: then the
+        // API's refactor cursor, which starts after the API's whole page, is
+        // not offered in the text either.
+        let mut text_was_cut = false;
         if no_hits && !scope_invalid {
             if let Some(local_probe) = local_path_probe.as_ref() {
                 text.push_str(&format!(
@@ -16626,6 +16651,8 @@ impl SearchTool {
                 text.replace_range(start..end, &header);
             }
 
+            text_was_cut = text_listed.is_some();
+
             // Verbose mode includes full JSON payload in text for debugging.
             // Concise mode keeps this in structured content only. The dump is
             // skipped when it would exceed the output budget — the same data
@@ -16676,7 +16703,7 @@ impl SearchTool {
         if let Some(footer) = health_footer.as_deref() {
             text.push_str(footer);
         }
-        if let Some(note) = refactor_cursor_continuation_note(&result) {
+        if let Some(note) = refactor_cursor_continuation_note(&result).filter(|_| !text_was_cut) {
             text.push('\n');
             text.push_str(note);
             text.push('\n');

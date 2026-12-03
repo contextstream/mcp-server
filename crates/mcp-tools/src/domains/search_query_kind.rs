@@ -246,7 +246,10 @@ fn has_alternation(word: &str, outside: bool) -> bool {
                 let before = if index > 0 { chars[index - 1] } else { ' ' };
                 let after = chars.get(index + 1).copied().unwrap_or(' ');
                 // `(|x| …)`, `, |e| …`: a closure's parameters, not a choice.
-                if matches!(before, '(' | ',') {
+                // `(,|;)` is a choice of punctuation.
+                if matches!(before, '(' | ',')
+                    && (after.is_alphabetic() || matches!(after, '_' | '|'))
+                {
                     continue;
                 }
                 if !matches!(before, ' ' | '|') && !matches!(after, ' ' | '|') {
@@ -578,8 +581,9 @@ fn is_marked_name(word: &str) -> bool {
             .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
             && text.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
     };
+    // `destroy$`, `this.destroy$`: an observable, plain or as a field.
     if let Some(name) = word.strip_suffix('$') {
-        if identifier(name) {
+        if !name.is_empty() && name.split('.').all(identifier) {
             return true;
         }
     }
@@ -605,9 +609,13 @@ fn is_marked_name(word: &str) -> bool {
     if word.contains('\\') && !word.starts_with('\\') {
         let parts: Vec<&str> = word.split('\\').collect();
         if parts.len() >= 2
-            && parts
-                .iter()
-                .all(|part| identifier(part) && part.chars().next().is_some_and(char::is_uppercase))
+            && parts.iter().all(|part| {
+                // `App\Services`, not `Error\S`: a part of one letter after a
+                // backslash is a regex class.
+                part.len() >= 2
+                    && identifier(part)
+                    && part.chars().next().is_some_and(char::is_uppercase)
+            })
         {
             return true;
         }
@@ -618,7 +626,15 @@ fn is_marked_name(word: &str) -> bool {
             .take_while(char::is_ascii_alphabetic)
             .collect();
         let rest = &command[name.len()..];
-        if name.len() >= 2 && (rest.is_empty() || (rest.starts_with('{') && rest.ends_with('}'))) {
+        // `\section{x}`: a command with an argument. A backslash word
+        // alone (`\bTODO`) or with a count (`\bfoo{2}`) is a regex.
+        let argument = rest
+            .strip_prefix('{')
+            .and_then(|rest| rest.strip_suffix('}'))
+            .filter(|inner| {
+                !inner.is_empty() && !inner.chars().all(|ch| ch.is_ascii_digit() || ch == ',')
+            });
+        if name.len() >= 2 && argument.is_some() {
             return true;
         }
     }
@@ -783,7 +799,10 @@ pub(crate) fn classify_query(query: &str) -> QueryKind {
     let weak = text.starts_with('^')
         || words.iter().enumerate().any(|(index, word)| {
             let annotated = index > 0 && words[index - 1].ends_with(':') && is_type_union(word);
-            !annotated && has_weak_regex_marks(word, index + 1 == words.len(), true)
+            // `private destroy$`: the `$` of an observable is no anchor.
+            !annotated
+                && !is_marked_name(word)
+                && has_weak_regex_marks(word, index + 1 == words.len(), true)
         });
     // Marks only a regex has, in a query that is not mostly prose.
     if strong && prose < 4 {
@@ -832,6 +851,11 @@ pub(crate) fn searched_as_text_hint(query: &str) -> Option<&'static str> {
             return false;
         }
         word.contains('*')
+            // Searched as names, readable as patterns: `get(_mut)?`,
+            // `[a-zA-Z]`, `file?.rs`.
+            || word.contains(")?")
+            || (word.contains('?') && word.contains('.'))
+            || (word.contains('[') && word.contains('-') && word.contains(']'))
             || has_strong_regex_marks(word, index == 0)
             || has_weak_regex_marks(word, index + 1 == words.len(), words.len() > 1)
     });

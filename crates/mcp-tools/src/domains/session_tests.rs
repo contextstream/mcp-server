@@ -9736,7 +9736,7 @@ fn init_api_answer_of_a_small_project(workspace_id: Uuid, project_id: Uuid) -> V
         "project_id": project_id,
         "session_id": "01234567-89ab-4cde-8fab-0123456789ab",
         "workspace": {"id": workspace_id, "name": "Example Team", "description": "Engineering projects of the example team", "coordination_enabled": true},
-        "project": {"id": project_id, "name": "app", "description": "Auto-created from /home/dev/app", "coordination_enabled": true},
+        "project": {"id": project_id, "name": "app", "description": "Auto-created from /workspace/app", "coordination_enabled": true},
         "acceleration_layer": products.clone(),
         "atlas_remote_layer": products,
         "account": {"brand_kits": [], "media": [], "notes": [], "text": "", "todos": [], "truncated": false},

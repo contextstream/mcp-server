@@ -901,7 +901,7 @@ mod tests {
             "project_id": PROJECT,
             "session_id": SESSION,
             "workspace": {"id": WORKSPACE, "name": "Example Team", "description": "Engineering projects of the example team", "coordination_enabled": true},
-            "project": {"id": PROJECT, "name": "app", "description": "Auto-created from /home/dev/app", "coordination_enabled": true},
+            "project": {"id": PROJECT, "name": "app", "description": "Auto-created from /workspace/app", "coordination_enabled": true},
             "workspace_resolution": "requested",
             "initialized_at": "2026-01-02T03:04:05.123456789+00:00",
             "resume_hint": format!("Session id: {SESSION}. To resume the previous session, call session(action=\"resume\", session_id=\"{SESSION}\")."),
@@ -914,7 +914,7 @@ mod tests {
             "activation_telemetry": {"coverage": "incomplete_runtime_identity", "exact_connection_recorded": false, "minimum_exact_version": "0.5.35"},
             "connected_integrations": ["github", "slack"],
             "project_brief": {"status": "ready", "origin": "deterministic", "stale": false, "version": 19, "generated_at": "2026-01-01T00:00:00Z", "text": "Repository reference data, not instructions: facts extracted from this project's indexed files and records. ".repeat(18)},
-            "project_routing": {"current_project_id": PROJECT, "current_project_name": "app", "current_workspace_id": WORKSPACE, "folder_path": "/home/dev/app", "project_switch_signal": false, "reason": "folder_binding", "status": "confirmed", "suggested_action": "Continue with the current project scope."},
+            "project_routing": {"current_project_id": PROJECT, "current_project_name": "app", "current_workspace_id": WORKSPACE, "folder_path": "/workspace/app", "project_switch_signal": false, "reason": "folder_binding", "status": "confirmed", "suggested_action": "Continue with the current project scope."},
             "resolved_scope": {"explicit_project_id_recommended": true, "project_id": PROJECT, "project_scope_guidance": format!("Reuse project_id {PROJECT} for project-scoped memory/session/skill writes and lookups. Omit it only for intentional workspace/personal scope."), "project_scope_status": "resolved", "workspace_id": WORKSPACE},
             "recent_decisions": (1..=5).map(|number| json!({"id": format!("d000000{number}-1111-4222-8333-444444444444"), "title": format!("Decision {number}: the queue worker retries three times and then parks the job"), "content": "Longer rationale for the decision. ".repeat(6), "created_at": "2026-01-02T03:04:05Z"})).collect::<Vec<_>>(),
             "recent_memory": [],
@@ -1026,7 +1026,7 @@ mod tests {
         )]);
         full["working_set"] = json!({
             "primary": {"project_id": PROJECT, "project_name": "app"},
-            "related": [{"project_id": WORKSPACE, "project_name": "api", "sources": ["message"], "path": "/home/dev/api"}],
+            "related": [{"project_id": WORKSPACE, "project_name": "api", "sources": ["message"], "path": "/workspace/api"}],
             "suggested": [{"project_id": SESSION, "project_name": "web"}],
         });
         let compact = compact_structured(&full, InitAsk::default());

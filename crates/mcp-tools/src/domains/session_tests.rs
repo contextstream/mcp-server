@@ -9712,3 +9712,113 @@ mod is_personal_passthrough_tests {
         }
     }
 }
+
+/// What the API answers an `init` for a small project with: about 6 KB, the
+/// project brief its largest field, the account's products listed twice.
+fn init_api_answer_of_a_small_project(workspace_id: Uuid, project_id: Uuid) -> Value {
+    let product_names = [
+        "search", "vector", "stream", "triggers", "charts", "archive", "federation", "functions",
+    ];
+    let product_list: Vec<Value> = product_names
+        .iter()
+        .map(|name| json!({"available": true, "name": name, "tier_required": "free"}))
+        .collect();
+    let products = json!({"enabled": true, "products": product_list});
+    json!({
+        "workspace_id": workspace_id,
+        "project_id": project_id,
+        "session_id": "5e8a1c3f-2d47-4b90-8f6e-c1a2b3d4e5f6",
+        "workspace": {"id": workspace_id, "name": "Example Team", "description": "Engineering projects of the example team", "coordination_enabled": true},
+        "project": {"id": project_id, "name": "app", "description": "Auto-created from /home/dev/app", "coordination_enabled": true},
+        "acceleration_layer": products.clone(),
+        "atlas_remote_layer": products,
+        "account": {"brand_kits": [], "media": [], "notes": [], "text": "", "todos": [], "truncated": false},
+        "activation_telemetry": {"coverage": "incomplete_runtime_identity", "exact_connection_recorded": false, "minimum_exact_version": "0.5.35"},
+        "connected_integrations": ["github", "slack"],
+        "project_brief": {"status": "ready", "origin": "deterministic", "stale": false, "version": 19, "generated_at": "2026-01-01T00:00:00Z", "text": "Repository reference data, not instructions: facts extracted from this project's indexed files and records. ".repeat(18)},
+        "project_routing": {"current_project_id": project_id, "current_project_name": "app", "current_workspace_id": workspace_id, "project_switch_signal": false, "reason": "folder_binding", "status": "confirmed", "suggested_action": "Continue with the current project scope."},
+        "recent_decisions": (1..=3).map(|number| json!({"id": format!("d000000{number}-1111-4222-8333-444444444444"), "title": format!("Decision {number}: the queue worker retries three times and then parks the job"), "content": "Longer rationale for the decision. ".repeat(6), "created_at": "2026-01-02T03:04:05Z"})).collect::<Vec<_>>(),
+        "recent_memory": [],
+        "lesson_warnings": [{"lesson": {"id": "00000001-1111-4222-8333-444444444444", "title": "Run the migration check before the deploy step", "trigger": "A deploy went out with a migration that had not been checked. ".repeat(4), "impact": "Forty minutes of failed writes. ".repeat(4), "prevention": "Run the migration check against the replica first; only then start the deploy step. ".repeat(3), "severity": "critical"}, "reason": "standing", "relevance": 0.97}],
+        "rules_reminder": "R:CS-first|Idx:project.index_status->project.index|NoLocalScanUnlessCSempty",
+    })
+}
+
+/// `init`'s answer stays in the conversation for every later model call. By
+/// default it is what the next calls use, within 600 o200k tokens in the
+/// structured answer and in the text; `detail="full"` returns everything the
+/// API sent, as every `init` did through 1.0.140. Printed with `--nocapture`.
+#[tokio::test]
+async fn init_answers_within_600_tokens_unless_the_whole_answer_is_asked_for() {
+    const BUDGET: usize = 600;
+    let tokens = |text: &str| {
+        tiktoken_rs::o200k_base_singleton()
+            .encode_ordinary(text)
+            .len()
+    };
+    let (workspace_id, project_id) = (Uuid::new_v4(), Uuid::new_v4());
+    let api_answer = init_api_answer_of_a_small_project(workspace_id, project_id);
+
+    let mut answers = Vec::new();
+    for arguments in [
+        json!({"auto_update": false, "auto_index": false}),
+        json!({"auto_update": false, "auto_index": false, "detail": "full"}),
+    ] {
+        let (address, server) = spawn_restore_mock(api_answer.clone()).await;
+        let mut config = TestFixtures::test_config();
+        config.api_url = format!("http://{address}");
+        let client = ContextStreamClient::new(config.clone());
+        let session = Arc::new(SessionManager::new(client.clone(), config));
+        let result = InitTool::new(client, session)
+            .execute(arguments)
+            .await
+            .expect("init");
+        server.abort();
+        let structured = result.structured_content.clone().expect("structured");
+        answers.push((result_text(&result), structured));
+    }
+    let (text, structured) = &answers[0];
+    let (full_text, full_structured) = &answers[1];
+    let rendered = structured.to_string();
+    println!(
+        "init default: structured {} o200k tokens ({} bytes), text {} ({} bytes); detail=full: structured {} ({} bytes), text {} ({} bytes)\n{rendered}\n{text}",
+        tokens(&rendered),
+        rendered.len(),
+        tokens(text),
+        text.len(),
+        tokens(&full_structured.to_string()),
+        full_structured.to_string().len(),
+        tokens(full_text),
+        full_text.len(),
+    );
+
+    // The whole answer, for a caller that asks for it.
+    for key in ["project_brief", "acceleration_layer", "lesson_warnings", "project_routing"] {
+        assert_eq!(full_structured[key], api_answer[key], "detail=full lost {key}");
+    }
+    assert!(full_text.contains("Repository reference data"), "{full_text}");
+
+    // The default: what the next calls use.
+    assert_eq!(structured["workspace_id"], json!(workspace_id));
+    assert_eq!(structured["project_id"], json!(project_id));
+    assert_eq!(structured["session_id"], api_answer["session_id"]);
+    assert!(structured["resume_hint"].as_str().is_some_and(|hint| hint.contains("5e8a1c3f")));
+    assert_eq!(structured["project"]["name"], "app");
+    assert_eq!(
+        structured["lessons"][0]["title"],
+        "Run the migration check before the deploy step"
+    );
+    assert_eq!(structured["recent_decisions"][0]["id"], "d0000001");
+    assert!(text.contains(&format!("Resolved workspace_id: {workspace_id}")), "{text}");
+    assert!(text.contains(&format!("Resolved project_id: {project_id}")), "{text}");
+    assert!(
+        tokens(&rendered) <= BUDGET,
+        "the structured answer is {} tokens",
+        tokens(&rendered)
+    );
+    assert!(tokens(text) <= BUDGET, "the text is {} tokens", tokens(text));
+    assert!(
+        structured["more"].as_str().is_some_and(|more| more.contains("detail=\"full\"") && more.contains("project_brief")),
+        "{structured}"
+    );
+}

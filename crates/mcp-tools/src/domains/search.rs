@@ -14842,9 +14842,8 @@ impl SearchTool {
         // "Who calls X", X one function written as code, is answered from
         // the code graph when the caller left the mode to the tool and asked
         // for nothing a graph answer does not hold (content, context lines,
-        // memory or VCS rows, a file type filter, a cursor), and the checkout
-        // has no edits the graph has not seen. Whatever the graph cannot say
-        // for sure is the ordinary search below, unchanged.
+        // memory or VCS rows, a file type filter, a cursor). Whatever the
+        // graph cannot say for sure is the ordinary search below, unchanged.
         let graph_can_serve = input
             .output_format
             .as_deref()
@@ -14866,8 +14865,7 @@ impl SearchTool {
             && input.content_max_chars.is_none()
             && input.query_vector.is_none()
             && input.cursor.is_none()
-            && input.file_types.as_ref().is_none_or(Vec::is_empty)
-            && !folder_has_drift;
+            && input.file_types.as_ref().is_none_or(Vec::is_empty);
         let structure_question = graph_can_serve
             .then(|| crate::domains::search_structure::structure_question(&input.query))
             .flatten();
@@ -14889,13 +14887,26 @@ impl SearchTool {
             candidate_project_ids.first().copied().flatten(),
             [resolved_folder_project_id, local_index_project_id],
         );
+        use crate::domains::search_structure::{GraphFallback, GraphMiss};
         let mut graph_note: Option<String> = None;
-        // On a local checkout the graph's paths are checked against the
-        // folder the project is indexed from. A checkout whose indexed root
-        // is not known is not asked: nothing is sent.
+        let graph_offset = input.offset.unwrap_or(0).max(0) as usize;
+        // A checkout with edits the graph has not seen is not asked, nor, on
+        // a local checkout, one whose indexed root is not known (the graph's
+        // paths are checked against the folder the project is indexed
+        // from): nothing is sent, and past the first page the answer says
+        // the graph gave no answer there.
         let graph_ask = structure_question
             .zip(graph_project)
             .and_then(|(question, project)| {
+                let mut not_asked = |why: GraphFallback| {
+                    record_stage("graph_billed", Value::from(0));
+                    record_stage("graph_outcome", Value::from(why.as_str()));
+                    graph_note = GraphMiss::from(why).said(graph_offset);
+                };
+                if folder_has_drift {
+                    not_asked(GraphFallback::LocalEdits);
+                    return None;
+                }
                 let opened_in = session_folder_path
                     .as_deref()
                     .map(Path::new)
@@ -14904,8 +14915,7 @@ impl SearchTool {
                     Some(folder) => {
                         let root = indexed_checkout_root(folder, state.workspace_id, project);
                         if root.is_none() {
-                            record_stage("graph_billed", Value::from(0));
-                            record_stage("graph_outcome", Value::from("root_unknown"));
+                            not_asked(GraphFallback::RootUnknown);
                         }
                         Some(root?)
                     }
@@ -14914,8 +14924,6 @@ impl SearchTool {
                 Some((question, project, indexed_root))
             });
         if let Some((question, project, indexed_root)) = graph_ask {
-            use crate::domains::search_structure::{GraphFallback, GraphMiss};
-            let graph_offset = input.offset.unwrap_or(0).max(0) as usize;
             let local_folder = indexed_root.as_deref();
             let asked = {
                 let _graph_stage = StageTimer::new("graph_wait_ms");

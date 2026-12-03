@@ -23,8 +23,10 @@
 //! cannot address. The two are sent together and neither waits for the
 //! other: a status that is not current, and a request that fails, each end
 //! the wait at once. A status read the question stops waiting for is not
-//! dropped: it finishes by its own deadline and is kept, and a question
-//! that finds it on its way waits for it before sending anything.
+//! dropped: it finishes by its own deadline and is kept (left alone, it
+//! runs no session refresh), and a question that finds it on its way waits
+//! for it before sending anything, and sends nothing when too little of
+//! its wait is left.
 //! `graph_billed` records `0` when no request was sent and `possible` when
 //! one was (the client cannot see whether the API charged it).
 
@@ -46,6 +48,11 @@ const GRAPH_STATUS_TTL: Duration = Duration::from_secs(60);
 
 /// The most graph status reads kept; past it, the oldest go first.
 const GRAPH_STATUS_KEPT: usize = 10_000;
+
+/// The least of its wait a question that waited for another question's
+/// status read must have left to send its usages request: a request sent
+/// with less could not answer in time, and it would be charged.
+const LEAST_TIME_FOR_USAGES: Duration = Duration::from_millis(200);
 
 /// The order the usages endpoint pages by. The other graph backend answers
 /// in no order, the first page only: its answers are not used.
@@ -205,6 +212,12 @@ pub(crate) enum GraphFallback {
     LocalPaths,
     /// Not even one row fits the answer's size limit whole.
     DoesNotFit,
+    /// The folder the session's checkout is indexed from is not known: the
+    /// graph is not asked.
+    RootUnknown,
+    /// The checkout has edits the index has not seen: the graph is not
+    /// asked.
+    LocalEdits,
 }
 
 impl GraphFallback {
@@ -220,6 +233,8 @@ impl GraphFallback {
             Self::NotCertain => "not_certain",
             Self::LocalPaths => "local_paths",
             Self::DoesNotFit => "does_not_fit",
+            Self::RootUnknown => "root_unknown",
+            Self::LocalEdits => "local_edits",
         }
     }
 }
@@ -264,12 +279,14 @@ impl GraphMiss {
     ///   lists no more callers.
     /// - A graph whose status says it is not current is said to be that,
     ///   whether it was asked or not, with nothing about a page.
-    /// - A graph that was asked and gave nothing the tool could use (a
-    ///   failed or late request, an answer that is not certain or does not
-    ///   fit, a status that could not be read, a path the checkout hides)
-    ///   is said to have given no answer, which is not the end of the
-    ///   callers. The sentence names no path, and what the page says is
-    ///   not said when a path it rests on is hidden.
+    /// - A graph that gave nothing the tool could use (a failed or late
+    ///   request, an answer that is not certain or does not fit, a status
+    ///   that could not be read, a path the checkout hides), or that was
+    ///   not asked because the checkout's indexed root is not known or the
+    ///   checkout has edits the index has not seen, is said to have given
+    ///   no answer, which is not the end of the callers. The sentence names
+    ///   no path, and what the page says is not said when a path it rests
+    ///   on is hidden.
     ///
     /// The last two are said only past the first page, so that the rows
     /// of the ordinary search are not read as the continuation asked for.
@@ -285,7 +302,10 @@ impl GraphMiss {
         match self.why {
             GraphFallback::Unaddressable => None,
             GraphFallback::Stale => (offset > 0).then(|| NOT_CURRENT.to_string()),
-            GraphFallback::StatusUnread | GraphFallback::LocalPaths => no_answer(),
+            GraphFallback::StatusUnread
+            | GraphFallback::LocalPaths
+            | GraphFallback::RootUnknown
+            | GraphFallback::LocalEdits => no_answer(),
             _ => self.note.or_else(no_answer),
         }
     }
@@ -647,8 +667,9 @@ enum StatusNow {
     OnItsWay(watch::Receiver<Option<GraphStatus>>),
     /// A read this question starts. It reads the status by the question's
     /// deadline, keeps what it found for the caller and the project, and
-    /// sends it to the questions waiting for it.
-    Started(BoxFuture<'static, GraphStatus>),
+    /// sends it to the questions waiting for it. The question tells it, on
+    /// the channel, when it stops waiting for it and leaves it alone.
+    Started(BoxFuture<'static, GraphStatus>, watch::Sender<bool>),
 }
 
 /// The status of the graph of `key` for a question to be answered by
@@ -668,9 +689,10 @@ fn status_now(
     let (send, said) = watch::channel(None);
     keep(&mut reads, key, StatusRead::Pending(Instant::now(), said));
     drop(reads);
+    let (left_alone, alone) = watch::channel(false);
     let client = client.clone();
-    StatusNow::Started(Box::pin(async move {
-        let status = read_graph_status(&client, key.1, until).await;
+    let read = Box::pin(async move {
+        let status = read_graph_status(&client, key.1, until, alone).await;
         keep(
             &mut status_reads(),
             key,
@@ -678,7 +700,8 @@ fn status_now(
         );
         let _ = send.send(Some(status));
         status
-    }))
+    });
+    StatusNow::Started(read, left_alone)
 }
 
 /// What the read on its way finds, if it finds it by `until`; `Unread`
@@ -696,20 +719,31 @@ async fn status_by(
 /// One read of the project's graph status, by `until`: built and not
 /// older than the code index, or not. One request, no retry; a credential
 /// the API refuses (401) gets the client's session refresh and, when that
-/// succeeds, one more request. A read that fails, is refused or does not
-/// answer in time is `Unread`, kept for the minute as one that says "not
-/// current" is, so no usages request is sent on the strength of a status
-/// nobody read.
+/// succeeds, one more request, but only while the question that started
+/// the read still waits for it: a read left `alone` (it is set when the
+/// question stops waiting) runs no refresh, and stops one it was running.
+/// A read that fails, is refused or does not answer in time is `Unread`,
+/// kept for the minute as one that says "not current" is, so no usages
+/// request is sent on the strength of a status nobody read.
 async fn read_graph_status(
     client: &ContextStreamClient,
     project_id: Uuid,
     until: tokio::time::Instant,
+    mut alone: watch::Receiver<bool>,
 ) -> GraphStatus {
     let read = async {
         let first = client.graph_status_once(project_id).await;
-        if matches!(first, Err(mcp_types::Error::Http { status: 401, .. }))
-            && client.refresh_session().await
-        {
+        let refused = matches!(first, Err(mcp_types::Error::Http { status: 401, .. }));
+        let left = *alone.borrow();
+        if !refused || left {
+            return first;
+        }
+        let refreshed = tokio::select! {
+            biased;
+            Ok(_) = alone.wait_for(|left| *left) => false,
+            refreshed = client.refresh_session() => refreshed,
+        };
+        if refreshed {
             return client.graph_status_once(project_id).await;
         }
         first
@@ -749,12 +783,13 @@ fn arrived<E>(
 /// A status the caller read within the minute decides alone: nothing is
 /// sent unless it says the graph is current. A read on its way (another
 /// question's) is waited for, and the request is sent only if it says
-/// "current". Otherwise the status is read beside the usages request, so
-/// that a current graph answers in one round trip, and neither waits for
-/// the other: a status that does not say "current" ends the wait at once
-/// and the request is dropped; a request that fails ends it at once and
-/// the status read finishes on its own, by its deadline, and is kept, so
-/// the next question knows.
+/// "current" and at least [`LEAST_TIME_FOR_USAGES`] of the wait is left.
+/// Otherwise the status is read beside the usages request, so that a
+/// current graph answers in one round trip, and neither waits for the
+/// other: a status that does not say "current" ends the wait at once and
+/// the request is dropped; a request that fails ends it at once and the
+/// status read finishes on its own, by its deadline, and is kept, so the
+/// next question knows. Left alone, it runs no session refresh.
 pub(crate) async fn answer_structure_question(
     client: &ContextStreamClient,
     project_id: Uuid,
@@ -789,9 +824,15 @@ pub(crate) async fn answer_structure_question(
             if let Some(why) = status_by(said, until).await.miss() {
                 return Err(why.into());
             }
+            // Sent with less time left, the request could not answer in
+            // time, and it would be charged.
+            if until.saturating_duration_since(tokio::time::Instant::now()) < LEAST_TIME_FOR_USAGES
+            {
+                return Err(GraphFallback::Timeout.into());
+            }
             page.await?
         }
-        StatusNow::Started(mut read) => {
+        StatusNow::Started(mut read, left_alone) => {
             enum First {
                 Status(GraphStatus),
                 Page(Result<Value, GraphMiss>),
@@ -822,6 +863,9 @@ pub(crate) async fn answer_structure_question(
                     // Nothing waits for the status read, and it is not
                     // dropped: it finishes by its own deadline, with the
                     // caller's credentials, and is kept for the caller.
+                    // Left alone, it runs no session refresh: the request
+                    // it belongs to may have ended by then.
+                    left_alone.send_replace(true);
                     drop(mcp_client::spawn_with_task_context(read));
                     return Err(miss);
                 }
@@ -1264,9 +1308,10 @@ mod tests {
     /// What the ordinary answer says of the graph after each miss: what
     /// the page says for sure on any page; past the first page, that the
     /// graph is not current, or that it gave no answer (not the end of the
-    /// callers), which is also all that is said of a hidden path and of a
-    /// status that could not be read; and nothing for a question the graph
-    /// cannot be asked.
+    /// callers), which is also all that is said of a hidden path, of a
+    /// status that could not be read, of a checkout whose indexed root is
+    /// not known and of one with edits the index has not seen; and nothing
+    /// for a question the graph cannot be asked.
     #[test]
     fn each_miss_says_its_own_fact_or_nothing() {
         use GraphFallback::*;
@@ -1292,7 +1337,7 @@ mod tests {
             );
         }
         // A note that rests on a path the checkout hides is never said.
-        for why in [StatusUnread, LocalPaths] {
+        for why in [StatusUnread, LocalPaths, RootUnknown, LocalEdits] {
             for miss in [GraphMiss::from(why), noted(why)] {
                 assert_eq!(miss.clone().said(0), None, "{why:?}");
                 assert_eq!(miss.said(100).as_deref(), Some(no_answer), "{why:?}");

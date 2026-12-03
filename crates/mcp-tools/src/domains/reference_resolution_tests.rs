@@ -2148,6 +2148,196 @@ async fn a_memory_event_the_start_of_no_id_names_the_tools_for_other_kinds() {
     assert!(!text.contains("get_event"), "{text}");
 }
 
+/// The newest hundred records of a listing, none of which starts with the ids
+/// the tests below ask for.
+fn a_hundred_others(title: &str) -> Value {
+    Value::Array(
+        (0..100u128)
+            .map(|n| {
+                json!({
+                    "id": Uuid::from_u128(0x1000_0000_0000_4000_8000_0000_0000_0000 + n),
+                    "title": format!("{title} {n}"),
+                    "node_type": "fact",
+                })
+            })
+            .collect(),
+    )
+}
+
+/// The reported case, for memory: `memory(action="get_event", event_id="ed61c27e")`
+/// was answered "none of the events listed for you starts with it" for an
+/// event the caller can read, because the event was not among the newest
+/// hundred. The API's listings take `id_prefix` and return the records whose
+/// id starts with it, so an older event or node is found by the start of its
+/// id, whichever project it is in.
+#[tokio::test]
+async fn an_event_and_a_node_past_the_newest_hundred_are_found_by_the_start_of_their_ids() {
+    let event = Uuid::from_u128(0xed61c27e_0000_4000_8000_000000000001);
+    let node = Uuid::from_u128(0x6e4c0a9e_0000_4000_8000_000000000001);
+    let api = Api::start_with(|ws| {
+        vec![
+            // An API that filters: only the ids that start with the prefix.
+            route(
+                "GET",
+                "id_prefix=ed61c27e",
+                200,
+                items(json!([{"id": event, "title": "Gateway deadline"}])),
+            ),
+            route(
+                "GET",
+                "id_prefix=6e4c0a9e",
+                200,
+                items(json!([{"id": node, "title": "Ledger database choice", "node_type": "decision"}])),
+            ),
+            route(
+                "GET",
+                &format!("/api/v1/memory/events/workspace/{ws}"),
+                200,
+                items(a_hundred_others("Event")),
+            ),
+            route(
+                "GET",
+                &format!("/api/v1/memory/nodes/workspace/{ws}"),
+                200,
+                items(a_hundred_others("Node")),
+            ),
+            route(
+                "GET",
+                &format!("/api/v1/memory/events/{event}"),
+                200,
+                json!({"id": event, "title": "Gateway deadline", "content": "States its deadline on every attempt.", "event_type": "decision"}),
+            ),
+            route(
+                "GET",
+                &format!("/api/v1/memory/nodes/{node}"),
+                200,
+                json!({"id": node, "title": "Ledger database choice", "node_type": "decision", "content": "Postgres."}),
+            ),
+        ]
+    })
+    .await;
+
+    for (written, action, argument, record, title, listing) in [
+        (
+            "ed61c27e",
+            "get_event",
+            "event_id",
+            event,
+            "Gateway deadline",
+            "events",
+        ),
+        (
+            "ED61C27E-0000",
+            "get_event",
+            "event_id",
+            event,
+            "Gateway deadline",
+            "events",
+        ),
+        (
+            "6e4c0a9e",
+            "get_node",
+            "node_id",
+            node,
+            "Ledger database choice",
+            "nodes",
+        ),
+        (
+            "6e4c0a9e0000",
+            "get_node",
+            "node_id",
+            node,
+            "Ledger database choice",
+            "nodes",
+        ),
+    ] {
+        let result = api
+            .memory()
+            .execute(json!({"action": action, argument: written, "workspace_id": api.ws}))
+            .await
+            .unwrap_or_else(|error| panic!("{action} {written}: {error}"));
+        let text = text_of(&result);
+        assert!(!result.is_error, "{written}: {text}");
+        assert!(text.contains(title), "{written}: {text}");
+        assert!(
+            api.saw(&format!("GET /api/v1/memory/{listing}/{record}")),
+            "{written}: the record is read by its whole id"
+        );
+    }
+    // The prefix goes out as the API reads it: lower case, with an id's dashes.
+    let asked: Vec<String> = api
+        .mock
+        .requests()
+        .into_iter()
+        .filter(|line| line.contains("id_prefix="))
+        .collect();
+    assert_eq!(asked.len(), 4, "{asked:?}");
+    for (line, prefix) in asked.iter().zip([
+        "id_prefix=ed61c27e",
+        "id_prefix=ed61c27e-0000",
+        "id_prefix=6e4c0a9e",
+        "id_prefix=6e4c0a9e-0000",
+    ]) {
+        assert!(
+            line.split(['?', '&', ' ']).any(|part| part == prefix),
+            "{prefix}: {line}"
+        );
+        // The whole workspace: a short id names its record in any project.
+        assert!(!line.contains("project_id="), "{line}");
+    }
+    assert_eq!(api.writes(), no_writes());
+}
+
+/// An API that does not filter by `id_prefix` answers with its newest records.
+/// The server sees that (an id it got does not start with the reference) and
+/// matches against the newest hundred of its usual listing, as before: a
+/// record among them is found, and one that is not gets the answer that says
+/// what to pass.
+#[tokio::test]
+async fn an_api_that_does_not_filter_by_id_prefix_is_matched_among_its_newest_records() {
+    let newest = Uuid::from_u128(0xed61c27e_0000_4000_8000_000000000002);
+    let api = Api::start_with(|ws| {
+        let mut events = a_hundred_others("Event");
+        events.as_array_mut().expect("events")[99] =
+            json!({"id": newest, "title": "Newest hundredth"});
+        vec![
+            route(
+                "GET",
+                &format!("/api/v1/memory/events/workspace/{ws}"),
+                200,
+                items(events),
+            ),
+            route(
+                "GET",
+                &format!("/api/v1/memory/events/{newest}"),
+                200,
+                json!({"id": newest, "title": "Newest hundredth", "content": "c", "event_type": "note"}),
+            ),
+        ]
+    })
+    .await;
+
+    let found = api
+        .memory()
+        .execute(json!({"action": "get_event", "event_id": "ed61c27e", "workspace_id": api.ws}))
+        .await
+        .expect("an event among the newest hundred");
+    assert!(!found.is_error, "{}", text_of(&found));
+    assert!(api.saw(&format!("GET /api/v1/memory/events/{newest}")));
+
+    let error = api
+        .memory()
+        .execute(json!({"action": "get_event", "event_id": "abcdef12", "workspace_id": api.ws}))
+        .await
+        .expect_err("no event of the newest hundred starts with abcdef12");
+    let text = error.to_string();
+    assert!(
+        text.contains("none of the events listed for you starts with it"),
+        "{text}"
+    );
+    assert!(text.contains("Pass the whole 36-character id"), "{text}");
+}
+
 #[tokio::test]
 async fn a_doc_and_a_plan_are_found_by_the_start_of_their_ids() {
     let runbook = Uuid::from_u128(0x7777abcd_0000_4000_8000_000000000001);

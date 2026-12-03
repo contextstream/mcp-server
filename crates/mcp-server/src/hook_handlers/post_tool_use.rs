@@ -247,17 +247,29 @@ fn response_json(tool_response: &Value) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
+/// The scope an `init` or `context` result names, as an object: the JSON it
+/// carries ([`response_json`]), else the scope line its text ends with. A
+/// stdio server answers `init` with text only, and that line is then all a
+/// hook has of the session's ids and related projects.
+fn response_scope_json(tool_response: &Value) -> Option<Value> {
+    response_json(tool_response).or_else(|| {
+        let text = response_text(tool_response_payload(tool_response))
+            .or_else(|| response_text(tool_response))?;
+        mcp_tools::domains::scope_line::ScopeLine::parse(&text).map(|line| line.to_value())
+    })
+}
+
 /// The ContextStream session id an `init` result names (its top-level
 /// `session_id`), if it is a plain token.
 fn session_id_from_init_response(tool_response: &Value) -> Option<String> {
-    response_json(tool_response)?
+    response_scope_json(tool_response)?
         .get("session_id")
         .and_then(Value::as_str)
         .and_then(super::durable_capture::plain_session_id)
 }
 
 fn resolved_scope_from_response(tool_response: &Value) -> Option<(Uuid, Option<Uuid>)> {
-    let object = response_json(tool_response)?;
+    let object = response_scope_json(tool_response)?;
     let pick = |key: &str| {
         object
             .get(key)
@@ -1068,7 +1080,7 @@ pub async fn handle() -> Result<()> {
         if carries_working_set && tool_call_succeeded(&tool_response) {
             if let (Some(host_session), Some(response)) = (
                 super::common::host_session_key(&input),
-                response_json(&tool_response),
+                response_scope_json(&tool_response),
             ) {
                 super::working_set::observe_tool_response(&host_session, &response);
             }
@@ -2995,7 +3007,7 @@ mod init_session_id_tests {
                 Some(ID),
                 "{label}"
             );
-            let view = response_json(&response).expect("the scope as an object");
+            let view = response_scope_json(&response).expect("the scope as an object");
             assert_eq!(
                 view["working_set"]["related"],
                 serde_json::json!([]),
@@ -3010,7 +3022,7 @@ mod init_session_id_tests {
             resolved_scope_from_response(&unknown),
             Some((ws, Some(project)))
         );
-        assert!(response_json(&unknown)
+        assert!(response_scope_json(&unknown)
             .expect("the scope as an object")
             .get("working_set")
             .is_none());
@@ -3025,7 +3037,8 @@ mod init_session_id_tests {
             "content": [{"type": "text", "text": text}],
         });
         assert_eq!(
-            response_json(&both).expect("structured")["working_set"]["related"][0]["project_id"],
+            response_scope_json(&both).expect("structured")["working_set"]["related"][0]
+                ["project_id"],
             related.to_string()
         );
     }

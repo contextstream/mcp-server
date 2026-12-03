@@ -5118,10 +5118,11 @@ mod tests {
     fn each_always_loaded_tool_definition_stays_within_its_token_budget() {
         // (tool, definition budget, description budget). 1.0.140 had
         // search 805 / 127, session_capture 462 / 14, context 396 / 34 and
-        // init 395 / 43; init has since gained `detail`.
+        // init 395 / 43; init has since gained `detail`, and its two include
+        // arguments say what leaving them out does.
         const BUDGETS: [(&str, usize, usize); 4] = [
             ("context", 400, 36),
-            ("init", 420, 45),
+            ("init", 426, 45),
             ("search", 718, 90),
             ("session_capture", 450, 14),
         ];

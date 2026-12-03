@@ -9784,6 +9784,34 @@ async fn init_answers_within_600_tokens_unless_the_whole_answer_is_asked_for() {
         let structured = result.structured_content.clone().expect("structured");
         answers.push((result_text(&result), structured));
     }
+    // The same call with the first message, answered by three matching rows.
+    {
+        let mut with_rows = api_answer.clone();
+        let rows: Vec<Value> = (1..=3)
+            .map(|number| json!({"id": format!("c000000{number}-1111-4222-8333-444444444444"), "kind": "decision", "title": format!("Row {number}: the queue worker retries three times and then parks the job"), "date": "2026-01-02", "personal": false, "excerpt": "The worker retries a failed job three times with a doubling delay and then parks it. ".repeat(4)[..300].to_string()}))
+            .collect();
+        with_rows["relevant_context"] = json!(rows);
+        let result = init_once(
+            with_rows,
+            json!({"auto_update": false, "auto_index": false, "context_hint": "what happens to a job that keeps failing"}),
+        )
+        .await;
+        let (text, rendered) = (
+            result_text(&result),
+            result
+                .structured_content
+                .clone()
+                .expect("structured")
+                .to_string(),
+        );
+        println!(
+            "init default with three relevant rows: structured {} o200k tokens ({} bytes), text {} ({} bytes)",
+            tokens(&rendered),
+            rendered.len(),
+            tokens(&text),
+            text.len(),
+        );
+    }
     let (text, structured) = &answers[0];
     let (full_text, full_structured) = &answers[1];
     let rendered = structured.to_string();
@@ -9901,62 +9929,6 @@ async fn compact_init_records_resolved_ids_without_top_level_echo() {
         structured["session_id"],
         "01234567-89ab-4cde-8fab-0123456789ab"
     );
-}
-
-/// The default answer's `more` line names the call that returns the rest.
-/// Made exactly as written, on the same session, it returns the first
-/// answer whole: the brief and the whole lesson records, not "already
-/// initialized".
-#[tokio::test]
-async fn full_after_compact_returns_the_omitted_records() {
-    let (workspace_id, project_id) = (Uuid::new_v4(), Uuid::new_v4());
-    let api_answer = init_api_answer_of_a_small_project(workspace_id, project_id);
-    let (address, server) = spawn_restore_mock(api_answer.clone()).await;
-    let mut config = TestFixtures::test_config();
-    config.api_url = format!("http://{address}");
-    let client = ContextStreamClient::new(config.clone());
-    let session = Arc::new(SessionManager::new(client.clone(), config));
-    let tool = InitTool::new(client, session);
-
-    let first = tool
-        .execute(json!({"auto_update": false, "auto_index": false}))
-        .await
-        .expect("init");
-    let more = first.structured_content.as_ref().expect("structured")["more"]
-        .as_str()
-        .expect("more")
-        .to_string();
-    assert!(more.starts_with("init(detail=\"full\")"), "{more}");
-
-    // The API is gone: the session answers a repeated init from what it holds.
-    server.abort();
-    let again = tool.execute(json!({})).await.expect("a repeated init");
-    assert_eq!(
-        again.structured_content.as_ref().expect("structured")["cached"],
-        true,
-        "the session is initialized"
-    );
-
-    let second = tool
-        .execute(json!({"detail": "full"}))
-        .await
-        .expect("init(detail=\"full\")");
-    let structured = second.structured_content.as_ref().expect("structured");
-    assert_eq!(
-        structured["project_brief"], api_answer["project_brief"],
-        "{structured}"
-    );
-    assert_eq!(structured["lesson_warnings"], api_answer["lesson_warnings"]);
-    assert_eq!(
-        structured["acceleration_layer"],
-        api_answer["acceleration_layer"]
-    );
-    assert!(
-        result_text(&second).contains("Repository reference data"),
-        "{}",
-        result_text(&second)
-    );
-    assert!(!result_text(&second).contains("already initialized"));
 }
 
 /// The rules say an `init` that carries the first message is its grounding.
@@ -10106,9 +10078,15 @@ mod init_lean_answer_tests {
                     let (status, payload) = if line.starts_with("POST /api/v1/session/init") {
                         (200, init(&body))
                     } else if let Some(id) = id_of("GET /api/v1/workspaces/") {
-                        (200, json!({"id": id, "name": "Example Team", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"}))
+                        (
+                            200,
+                            json!({"id": id, "name": "Example Team", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"}),
+                        )
                     } else if let Some(id) = id_of("GET /api/v1/projects/") {
-                        (200, json!({"id": id, "name": "app", "workspace_id": workspace_id}))
+                        (
+                            200,
+                            json!({"id": id, "name": "app", "workspace_id": workspace_id}),
+                        )
                     } else {
                         (404, json!({"error": "Not found"}))
                     };
@@ -10247,7 +10225,9 @@ mod init_lean_answer_tests {
         .await;
         let (tool, session) = api.tool();
         let first = tool
-            .execute(quiet(json!({"workspace_id": workspace_id, "project_id": project_id})))
+            .execute(quiet(
+                json!({"workspace_id": workspace_id, "project_id": project_id}),
+            ))
             .await
             .expect("init");
         assert_eq!(structured(&first)["project_id"], json!(project_id));
@@ -10311,7 +10291,10 @@ mod init_lean_answer_tests {
             more.contains("initializes again") && more.contains("context_hint"),
             "the follow-up is a second initialization and takes the hint again: {more}"
         );
-        assert_ne!(structured(&first)["relevant_context"][0]["excerpt"], json!(excerpt));
+        assert_ne!(
+            structured(&first)["relevant_context"][0]["excerpt"],
+            json!(excerpt)
+        );
 
         let full = tool
             .execute(quiet(json!({"detail": "full", "context_hint": hint})))
@@ -10321,12 +10304,23 @@ mod init_lean_answer_tests {
             structured(&full)["relevant_context"][0]["title"],
             format!("Answers: {hint}")
         );
-        assert_eq!(structured(&full)["relevant_context"][0]["excerpt"], json!(excerpt));
-        assert_eq!(structured(&full)["project"]["description"], "The storefront");
+        assert_eq!(
+            structured(&full)["relevant_context"][0]["excerpt"],
+            json!(excerpt)
+        );
+        assert_eq!(
+            structured(&full)["project"]["description"],
+            "The storefront"
+        );
         let bodies = api.init_bodies();
         assert_eq!(bodies.len(), 2, "one initialization for each call");
         // The second one is for the scope and the session of the first.
-        assert_eq!(bodies[1]["workspace_id"], json!(workspace_id), "{}", bodies[1]);
+        assert_eq!(
+            bodies[1]["workspace_id"],
+            json!(workspace_id),
+            "{}",
+            bodies[1]
+        );
         assert_eq!(bodies[1]["project_id"], json!(project_id), "{}", bodies[1]);
         assert_eq!(bodies[1]["context_hint"], hint);
         assert_eq!(
@@ -10438,7 +10432,10 @@ mod init_lean_answer_tests {
             "decision-1",
             "Never retry a payment job",
         ] {
-            assert!(text.contains(expected), "the text lacks {expected:?}:\n{text}");
+            assert!(
+                text.contains(expected),
+                "the text lacks {expected:?}:\n{text}"
+            );
             assert!(
                 json.to_string().contains(expected),
                 "the structured answer lacks {expected:?}: {json}"
@@ -10448,10 +10445,16 @@ mod init_lean_answer_tests {
         let more = json["more"].as_str().expect("more");
         assert!(text.contains(more), "{text}");
         let line = scope_line(&result);
-        assert!(line.contains(&format!("workspace_id={workspace_id}")), "{line}");
+        assert!(
+            line.contains(&format!("workspace_id={workspace_id}")),
+            "{line}"
+        );
         assert!(line.contains(&format!("project_id={project_id}")), "{line}");
         assert!(
-            line.contains(&format!("session_id={}", json["session_id"].as_str().unwrap())),
+            line.contains(&format!(
+                "session_id={}",
+                json["session_id"].as_str().unwrap()
+            )),
             "{line}"
         );
     }
@@ -10462,8 +10465,12 @@ mod init_lean_answer_tests {
     /// that is how a project that left the set is forgotten.
     #[tokio::test]
     async fn stdio_text_ends_with_one_scope_line() {
-        let (workspace_id, project_id, related, suggested) =
-            (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (workspace_id, project_id, related, suggested) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
         for (name, working_set, expected) in [
             (
                 "a related project",
@@ -10527,9 +10534,11 @@ mod init_lean_answer_tests {
             }
             // A repeated init answers from the session, with its line.
             let (tool, _) = api.tool();
-            tool.execute(quiet(json!({"workspace_id": workspace_id, "project_id": project_id})))
-                .await
-                .expect("init");
+            tool.execute(quiet(
+                json!({"workspace_id": workspace_id, "project_id": project_id}),
+            ))
+            .await
+            .expect("init");
             let again = tool.execute(json!({})).await.expect("a repeated init");
             assert_eq!(structured(&again)["cached"], true);
             assert!(
@@ -10630,12 +10639,21 @@ mod init_lean_answer_tests {
         let bodies = api.init_bodies();
         assert_eq!(bodies.len(), 1, "one initialization grounds the message");
         assert_eq!(bodies[0]["context_hint"], hint);
-        assert_eq!(bodies[0]["workspace_id"], json!(workspace_id), "{}", bodies[0]);
+        assert_eq!(
+            bodies[0]["workspace_id"],
+            json!(workspace_id),
+            "{}",
+            bodies[0]
+        );
         assert_eq!(bodies[0]["project_id"], json!(project_id), "{}", bodies[0]);
         assert_eq!(bodies[0]["session_id"], json!(started_as), "{}", bodies[0]);
         let state = session.state().await;
         assert_eq!(
-            (state.workspace_id, state.project_id, state.folder_path.as_deref()),
+            (
+                state.workspace_id,
+                state.project_id,
+                state.folder_path.as_deref()
+            ),
             (Some(workspace_id), Some(project_id), Some("/workspace/app")),
             "the session keeps its scope and its folder"
         );
@@ -10649,6 +10667,20 @@ mod init_lean_answer_tests {
             "The staging database moved"
         );
         assert_eq!(api.init_bodies().len(), 2);
+
+        // A call that names another project is not for the session's folder.
+        let other_project = Uuid::new_v4();
+        tool.execute(quiet(
+            json!({"project_id": other_project, "context_hint": hint}),
+        ))
+        .await
+        .expect("init");
+        assert_eq!(
+            api.init_bodies()[2]["project_id"],
+            json!(other_project),
+            "the project the call named is the one sent"
+        );
+        assert_eq!(session.state().await.folder_path, None);
     }
 
     /// What the schema says of `include_recent_memory` and
@@ -10687,6 +10719,8 @@ mod init_lean_answer_tests {
         let json = structured(&result);
         assert_eq!(json["recent_decisions"], json!([]), "{json}");
         assert!(json.get("recent_memory").is_none(), "{json}");
-        assert!(json["more"].as_str().is_some_and(|more| more.contains("recent_memory")));
+        assert!(json["more"]
+            .as_str()
+            .is_some_and(|more| more.contains("recent_memory")));
     }
 }

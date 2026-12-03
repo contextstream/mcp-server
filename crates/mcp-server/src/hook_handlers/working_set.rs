@@ -141,6 +141,13 @@ fn record_at(
 /// Read the working set an `init`/`context` result carries (full or compact
 /// form) and keep the host session's copy in line with it.
 pub(crate) fn observe_tool_response(host_session_id: &str, response: &Value) {
+    if let Some(path) = state_path() {
+        observe_tool_response_at(&path, host_session_id, response);
+    }
+}
+
+/// [`observe_tool_response`] on the state file at `path`.
+fn observe_tool_response_at(path: &Path, host_session_id: &str, response: &Value) {
     // init/context and a working-set update nest it; a working-set read is it.
     let Some(view) = response.get("working_set").or_else(|| {
         (response.get("primary").is_some() && response.get("related").is_some()).then_some(response)
@@ -172,9 +179,7 @@ pub(crate) fn observe_tool_response(host_session_id: &str, response: &Value) {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    if let Some(path) = state_path() {
-        record_at(&path, host_session_id, primary, &related, true, false);
-    }
+    record_at(path, host_session_id, primary, &related, true, false);
 }
 
 /// The session's primary scope `(workspace_id, project_id)`: what the server
@@ -546,6 +551,78 @@ mod tests {
             "notified flag survives a server refresh"
         );
         assert_eq!(entry.related[&RELATED].name.as_deref(), Some("acme-api"));
+    }
+
+    /// An `init` answer whose working set has no related project (a
+    /// suggestion only, or nothing) makes the session forget a project that
+    /// left the set, whether the view came as structured content or was read
+    /// from the scope line of a text-only answer.
+    #[test]
+    fn a_view_with_no_related_project_forgets_the_one_that_left() {
+        let scope_line = mcp_tools::domains::scope_line::ScopeLine {
+            workspace_id: Some(WORKSPACE.to_string()),
+            project_id: Some(PRIMARY.to_string()),
+            session_id: None,
+            related_project_ids: Some(Vec::new()),
+        };
+        let from_text = mcp_tools::domains::scope_line::ScopeLine::parse(&format!(
+            "Session ready\n\n{}",
+            scope_line.render().expect("a line")
+        ))
+        .expect("the line is read back")
+        .to_value();
+        for (label, response) in [
+            (
+                "a suggestion only",
+                serde_json::json!({"working_set": {
+                    "primary": {"project_id": PRIMARY.to_string()},
+                    "related": [],
+                    "suggested": [{"project_id": OTHER.to_string()}],
+                }}),
+            ),
+            (
+                "nothing related",
+                serde_json::json!({"working_set": {"related": []}}),
+            ),
+            ("the scope line of a text-only answer", from_text),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("working-sets.json");
+            record_at(
+                &path,
+                "host",
+                Some(PRIMARY),
+                &[(RELATED, None)],
+                false,
+                true,
+            );
+            assert_eq!(related_ids_at(&path, "host"), vec![RELATED], "{label}");
+            observe_tool_response_at(&path, "host", &response);
+            assert!(related_ids_at(&path, "host").is_empty(), "{label}");
+            let entry = read_session_at(&path, "host").unwrap();
+            assert_eq!(entry.primary_project_id, Some(PRIMARY), "{label}");
+            assert!(
+                !entry.related.contains_key(&OTHER),
+                "{label}: a suggestion is not a member"
+            );
+        }
+        // An answer that says nothing of the working set changes nothing.
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("working-sets.json");
+        record_at(
+            &path,
+            "host",
+            Some(PRIMARY),
+            &[(RELATED, None)],
+            false,
+            true,
+        );
+        observe_tool_response_at(
+            &path,
+            "host",
+            &serde_json::json!({"workspace_id": WORKSPACE.to_string()}),
+        );
+        assert_eq!(related_ids_at(&path, "host"), vec![RELATED]);
     }
 
     #[test]

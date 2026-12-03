@@ -18,8 +18,15 @@
 //! That budget is the size of a settled first turn with nothing to say. It is
 //! not a cap: nothing in 1 to 3 is dropped or cut to meet it. Everything else
 //! (the ready project brief, the account's products, reminders, whole lesson
-//! and decision records, integrations) is in the full answer, which
-//! `detail="full"` returns as `init` gave it before this module existed.
+//! and decision records, integrations) is in the full answer:
+//! `init(detail="full")` initializes again and returns it as `init` gave it
+//! before this module existed. Nothing of an answer is kept between calls.
+//!
+//! The default answer is one value with two renderings. The structured
+//! content is the value; the text is the handler's notes followed by
+//! [`text_sections`] of the same value, so a client that shows only one of
+//! the two is told the same. The value's `notices` are the notes of the text
+//! that no other field carries.
 
 use serde_json::{json, Map, Value};
 use unicode_segmentation::UnicodeSegmentation;
@@ -46,6 +53,9 @@ pub(crate) const RELEVANT_CONTEXT_TOKEN_BUDGET: usize = 400;
 const RELEVANT_EXCERPT_STEPS: [usize; 5] = [160, 120, 80, 60, 40];
 /// Room kept for the `more` line, which names the fields left out.
 const MORE_LINE_TOKENS: usize = 100;
+/// How the `more` line starts: what `init(detail="full")` does. It is a new
+/// initialization, so what the first call was given has to be given again.
+pub(crate) const MORE_LINE_LEAD: &str = "init(detail=\"full\") initializes again and returns everything; pass context_hint and include_* again for the same grounding. Left out or shortened: ";
 
 /// How much of its answer an `init` call asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,7 +165,8 @@ fn id_and_name(record: &Value) -> Option<Value> {
 /// The working set as the hooks and an agent read it: the id and name of the
 /// primary project, of each related one and of each suggested one. A view
 /// with a suggestion and no related project is a view too: the hook replaces
-/// its list with it, and so forgets a project that left the set.
+/// its list with it, and so forgets a project that left the set. A view with
+/// neither is its empty `related` list alone.
 fn working_set_ids(view: &Value) -> Option<Value> {
     let entry = |record: &Value| {
         let mut kept = Map::new();
@@ -174,7 +185,12 @@ fn working_set_ids(view: &Value) -> Option<Value> {
     };
     let (related, suggested) = (list("related"), list("suggested"));
     if related.is_empty() && suggested.is_empty() {
-        return None;
+        // The API sent a working set with no related project: the list is
+        // kept, empty, so a reader forgets a project that left the set.
+        return view
+            .get("related")
+            .is_some_and(Value::is_array)
+            .then(|| json!({"related": []}));
     }
     let mut kept = Map::new();
     kept.insert(
@@ -203,26 +219,50 @@ fn severity_rank(lesson: &Value) -> usize {
     }
 }
 
+/// The id a lesson record carries, if any.
+fn lesson_id(lesson: &Value) -> Option<&str> {
+    text_of(lesson, &["id"])
+}
+
+/// How much of a lesson a record holds: the length of its prevention.
+fn lesson_completeness(lesson: &Value) -> usize {
+    text_of(lesson, &["prevention"]).map_or(0, str::len)
+}
+
 /// The lessons of an answer, most severe first, each once. The API sends
 /// them as `lesson_warnings[].lesson` and as `high_priority_lessons[]`.
+///
+/// They are sorted before duplicates are dropped, and a duplicate is a record
+/// with the same id, never one with the same title: two lessons can share a
+/// title and ask for different things. Of two records with one id the more
+/// complete is shown, in the place of the more severe. A record with a
+/// prevention and no title is a lesson too.
 fn lessons_of(source: &Map<String, Value>) -> Vec<&Value> {
-    let mut seen: Vec<String> = Vec::new();
-    let mut lessons: Vec<&Value> = ["lesson_warnings", "high_priority_lessons"]
+    let mut records: Vec<&Value> = ["lesson_warnings", "high_priority_lessons"]
         .iter()
         .filter_map(|key| source.get(*key).and_then(Value::as_array))
         .flatten()
         .map(|record| record.get("lesson").unwrap_or(record))
-        .filter(|lesson| {
-            let Some(key) = text_of(lesson, &["id", "title"]) else {
-                return false;
-            };
-            let new = !seen.iter().any(|known| known == key);
-            if new {
-                seen.push(key.to_string());
-            }
-            new && text_of(lesson, &["title"]).is_some()
-        })
+        .filter(|lesson| text_of(lesson, &["title", "prevention"]).is_some())
         .collect();
+    records.sort_by_key(|lesson| severity_rank(lesson));
+    let mut lessons: Vec<&Value> = Vec::with_capacity(records.len());
+    let mut place_of: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for lesson in records {
+        match lesson_id(lesson).map(|id| (id, place_of.get(id).copied())) {
+            Some((_, Some(place))) => {
+                if lesson_completeness(lesson) > lesson_completeness(lessons[place]) {
+                    lessons[place] = lesson;
+                }
+            }
+            Some((id, None)) => {
+                place_of.insert(id, lessons.len());
+                lessons.push(lesson);
+            }
+            None => lessons.push(lesson),
+        }
+    }
+    // A record that took the place of a more severe one keeps the order true.
     lessons.sort_by_key(|lesson| severity_rank(lesson));
     lessons
 }
@@ -377,13 +417,32 @@ pub(crate) fn compact_structured_asked(
         "instructions",
         "remember_items",
         "context",
+        // The notes of the text that no other field carries.
+        "notices",
+        // The names, where the API sends them beside the records.
+        "workspace_name",
+        "project_name",
     ] {
         if let Some(value) = source.get(key).filter(|value| is_present(value)) {
             kept.insert(key.to_string(), value.clone());
         }
     }
+    // A grounding handle the API nests under `data` is the same handle.
+    if !kept.contains_key("grounding_handle") {
+        if let Some(handle) = source
+            .get("data")
+            .and_then(|data| data.get("grounding_handle"))
+            .filter(|handle| is_present(handle))
+        {
+            kept.insert("grounding_handle".to_string(), handle.clone());
+        }
+    }
     for key in ["workspace", "project"] {
         if let Some(record) = source.get(key).and_then(id_and_name) {
+            // Its other fields are in the full answer, and `more` says so.
+            if source.get(key) != Some(&record) {
+                cut.push(key);
+            }
             kept.insert(key.to_string(), record);
         }
     }
@@ -462,12 +521,10 @@ pub(crate) fn compact_structured_asked(
             .collect()
     };
 
-    // 3. What the caller asked for.
+    // 3. What the caller asked for, as the API sent it: a list that was
+    // asked for and is empty is in the answer, empty.
     if ask.recent_memory {
-        if let Some(memory) = source
-            .get("recent_memory")
-            .filter(|value| is_present(value))
-        {
+        if let Some(memory) = source.get("recent_memory").filter(|value| !value.is_null()) {
             kept.insert("recent_memory".to_string(), memory.clone());
         }
     }
@@ -501,9 +558,16 @@ pub(crate) fn compact_structured_asked(
     // lesson, then a decision, then the next lesson, so neither list takes
     // the room of the other. A list stops at its first entry that does not
     // fit. The closing `more` line is written last, so its room is set aside.
+    let asked_decisions = ask.decisions
+        && source
+            .get("recent_decisions")
+            .is_some_and(|value| !value.is_null());
     let place = |kept: &mut Map<String, Value>, lessons: &[Value], decisions: &[Value]| {
-        for (key, list) in [("lessons", lessons), ("recent_decisions", decisions)] {
-            if list.is_empty() {
+        for (key, list, asked) in [
+            ("lessons", lessons, false),
+            ("recent_decisions", decisions, asked_decisions),
+        ] {
+            if list.is_empty() && !asked {
                 kept.remove(key);
             } else {
                 kept.insert(key.to_string(), Value::Array(list.to_vec()));
@@ -573,22 +637,18 @@ pub(crate) fn compact_structured_asked(
     if !left_out.is_empty() {
         kept.insert(
             "more".to_string(),
-            json!(format!(
-                "init(detail=\"full\") returns the whole answer: {}",
-                left_out.join(", ")
-            )),
+            json!(format!("{MORE_LINE_LEAD}{}", left_out.join(", "))),
         );
     }
     Value::Object(kept)
 }
 
 /// Put the ids `init` resolved at the top level of `answer`, whatever the API
-/// echoed there: the hooks and the next calls read them from there. An id
-/// not given is taken from `full`: its `resolved_scope`, then the record of
-/// the workspace or project.
+/// echoed there: the hooks and the next calls read them from there. The
+/// handler resolves them once (`effective_scope_ids` in `session`), for the
+/// session, the text and this answer alike.
 pub(crate) fn with_resolved_ids(
     answer: &mut Value,
-    full: &Value,
     workspace_id: Option<String>,
     project_id: Option<String>,
     session_id: Option<String>,
@@ -596,25 +656,9 @@ pub(crate) fn with_resolved_ids(
     let Some(fields) = answer.as_object_mut() else {
         return;
     };
-    for (key, record, id) in [
-        ("workspace_id", "workspace", workspace_id),
-        ("project_id", "project", project_id),
-    ] {
-        let found = id.map(Value::String).or_else(|| {
-            if fields.get(key).is_some_and(is_present) {
-                return None;
-            }
-            [
-                full.get("resolved_scope").and_then(|scope| scope.get(key)),
-                full.get(record).and_then(|record| record.get("id")),
-            ]
-            .into_iter()
-            .flatten()
-            .find(|id| is_present(id))
-            .cloned()
-        });
-        if let Some(id) = found {
-            fields.insert(key.to_string(), id);
+    for (key, id) in [("workspace_id", workspace_id), ("project_id", project_id)] {
+        if let Some(id) = id {
+            fields.insert(key.to_string(), Value::String(id));
         }
     }
     if let Some(id) = session_id {
@@ -622,6 +666,178 @@ pub(crate) fn with_resolved_ids(
             fields.insert("session_id".to_string(), Value::String(id));
         }
     }
+}
+
+/// A value inside a line of text: a string as it is, anything else as JSON.
+fn plain_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.trim().to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// One entry of a list as a line of text. A string is the line. A record is
+/// `<id> [<kind>] <title>: <body>`, each part only when the record has it,
+/// followed by its other fields as `key: value`; nothing of it is left out.
+fn item_text(item: &Value) -> String {
+    let Some(fields) = item.as_object() else {
+        return plain_text(item);
+    };
+    const ID: [&str; 1] = ["id"];
+    const KIND: [&str; 3] = ["kind", "event_type", "type"];
+    const TITLE: [&str; 3] = ["title", "name", "key"];
+    const BODY: [&str; 5] = ["excerpt", "content", "value", "summary", "prevention"];
+    let mut used: Vec<&str> = Vec::new();
+    let mut part = |keys: &[&'static str]| {
+        let key = keys
+            .iter()
+            .find(|key| fields.get(**key).is_some_and(is_present))?;
+        used.push(*key);
+        Some(plain_text(&fields[*key]))
+    };
+    let (id, kind, title, body) = (part(&ID), part(&KIND), part(&TITLE), part(&BODY));
+    let mut line = String::new();
+    if let Some(id) = id {
+        line.push_str(&id);
+    }
+    if let Some(kind) = kind {
+        line.push_str(&format!(" [{kind}]"));
+    }
+    match (title, body) {
+        (Some(title), Some(body)) => line.push_str(&format!(" {title}: {body}")),
+        (Some(only), None) | (None, Some(only)) => line.push_str(&format!(" {only}")),
+        (None, None) => {}
+    }
+    for (key, value) in fields {
+        if !used.contains(&key.as_str()) && is_present(value) {
+            line.push_str(&format!("; {key}: {}", plain_text(value)));
+        }
+    }
+    line.trim_start_matches([' ', ';']).to_string()
+}
+
+/// `value` as a titled list, one entry a line; nothing for nothing.
+fn list_section(out: &mut String, title: &str, value: Option<&Value>) {
+    let Some(value) = value.filter(|value| is_present(value)) else {
+        return;
+    };
+    out.push_str(&format!("\n\n{title}"));
+    match value.as_array() {
+        Some(items) => {
+            for item in items {
+                out.push_str(&format!("\n- {}", item_text(item)));
+            }
+        }
+        None => out.push_str(&format!("\n- {}", item_text(value))),
+    }
+}
+
+/// The text rendering of a default answer: what its structured content says
+/// and the handler's notes do not. The handler's text already holds the ids,
+/// the scope notes and alerts, the context pack, a restore and the `notices`;
+/// this adds the preferences, the skills, the lessons (each prevention as it
+/// is in `lean`), the decisions, the memory that was asked for, the rows that
+/// answer the context hint and the `more` line, so that a client that shows
+/// only the text is told what one that shows only the structured content is.
+pub(crate) fn text_sections(lean: &Value) -> String {
+    let mut out = String::new();
+    list_section(
+        &mut out,
+        "Preferences (follow them):",
+        lean.get("user_preferences"),
+    );
+    list_section(&mut out, "Skills to run now:", lean.get("matched_skills"));
+    list_section(
+        &mut out,
+        "Skills to run now (typed):",
+        lean.get("matched_skills_typed"),
+    );
+    list_section(&mut out, "Instructions:", lean.get("instructions"));
+    list_section(&mut out, "Remember:", lean.get("remember_items"));
+    if let Some(lessons) = lean.get("lessons").and_then(Value::as_array) {
+        if !lessons.is_empty() {
+            out.push_str("\n\nLessons (apply them before acting):");
+        }
+        for lesson in lessons {
+            let severity = text_of(lesson, &["severity"])
+                .map(|severity| format!("[{severity}] "))
+                .unwrap_or_default();
+            let line = match (
+                text_of(lesson, &["title"]),
+                text_of(lesson, &["prevention"]),
+            ) {
+                (Some(title), Some(prevention)) => format!("{title}: {prevention}"),
+                (Some(only), None) | (None, Some(only)) => only.to_string(),
+                (None, None) => continue,
+            };
+            out.push_str(&format!("\n- {severity}{line}"));
+        }
+    }
+    if let Some(decisions) = lean.get("recent_decisions").and_then(Value::as_array) {
+        out.push_str(if decisions.is_empty() {
+            "\n\nRecent decisions: none."
+        } else {
+            "\n\nRecent decisions:"
+        });
+        for decision in decisions {
+            let id = decision
+                .get("id")
+                .filter(|id| is_present(id))
+                .map(|id| format!("{} ", item_text(id)))
+                .unwrap_or_default();
+            let title = text_of(decision, &["title", "summary"]).unwrap_or_default();
+            let mut line = format!("\n- {id}{title}");
+            if let Some(conflicts) = conflicts_of(decision) {
+                let with: Vec<String> = match conflicts.as_array() {
+                    Some(items) => items.iter().map(item_text).collect(),
+                    None => vec![item_text(conflicts)],
+                };
+                line.push_str(&format!(" (possible conflict with: {})", with.join(" | ")));
+            }
+            // A whole record was asked for: its other fields follow.
+            if let Some(fields) = decision.as_object() {
+                let rest: Map<String, Value> = fields
+                    .iter()
+                    .filter(|(key, _)| {
+                        !["id", "title", "summary", "possible_conflicts"].contains(&key.as_str())
+                    })
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                if !rest.is_empty() {
+                    line.push_str(&format!("; {}", item_text(&Value::Object(rest))));
+                }
+            }
+            out.push_str(&line);
+        }
+    }
+    if let Some(memory) = lean.get("recent_memory") {
+        if memory.as_array().is_some_and(Vec::is_empty) {
+            out.push_str("\n\nRecent memory: none.");
+        } else {
+            list_section(&mut out, "Recent memory:", Some(memory));
+        }
+    }
+    if let Some(relevant) = lean.get("relevant_context").filter(|rows| is_present(rows)) {
+        out.push_str("\n\nRelevant to the context hint:");
+        match relevant.as_array() {
+            Some(rows) => {
+                for row in rows {
+                    out.push_str(&format!("\n- {}", item_text(row)));
+                }
+            }
+            None => out.push_str(&format!("\n- {}", item_text(relevant))),
+        }
+    }
+    for (title, key) in [
+        ("Rules notice:", "rules_notice"),
+        ("Overdue reminders:", "overdue_reminders_count"),
+    ] {
+        list_section(&mut out, title, lean.get(key));
+    }
+    if let Some(more) = text_of(lean, &["more"]) {
+        out.push_str(&format!("\n\n{more}"));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -782,10 +998,7 @@ mod tests {
         assert!(decisions[0].get("content").is_none());
         // What was left out is named, with the call that returns it.
         let more = compact["more"].as_str().expect("more");
-        assert!(
-            more.starts_with("init(detail=\"full\") returns the whole answer: "),
-            "{more}"
-        );
+        assert!(more.starts_with(MORE_LINE_LEAD), "{more}");
         for key in [
             "acceleration_layer",
             "active_reminders",
@@ -1157,6 +1370,41 @@ mod tests {
             .contains("recent_decisions"));
     }
 
+    /// The text rendering says what the value says: every entry on a line
+    /// of its own, a record with all of its fields.
+    #[test]
+    fn the_text_sections_say_what_the_value_says() {
+        let lean = json!({
+            "workspace_id": WORKSPACE,
+            "user_preferences": [{"key": "commit_style", "value": "small commits"}, "Plain sentence."],
+            "matched_skills": [{"name": "release-checklist", "priority": 90}],
+            "lessons": [
+                {"title": "Check the replica", "prevention": "Read its whole output.", "severity": "critical"},
+                {"prevention": "No title here.", "severity": "high"},
+            ],
+            "recent_decisions": [
+                {"id": "decision-1", "title": "Retry three times", "possible_conflicts": [{"summary": "Never retry a payment job"}]},
+            ],
+            "recent_memory": [],
+            "relevant_context": [{"id": "row-1", "kind": "decision", "title": "Park the job", "excerpt": "Three retries, then parked.", "date": "2026-01-02", "personal": false}],
+            "more": format!("{MORE_LINE_LEAD}project_brief"),
+        });
+        assert_eq!(
+            text_sections(&lean),
+            format!(
+                "\n\nPreferences (follow them):\n- commit_style: small commits\n- Plain sentence.\
+                 \n\nSkills to run now:\n- release-checklist; priority: 90\
+                 \n\nLessons (apply them before acting):\n- [critical] Check the replica: Read its whole output.\n- [high] No title here.\
+                 \n\nRecent decisions:\n- decision-1 Retry three times (possible conflict with: Never retry a payment job)\
+                 \n\nRecent memory: none.\
+                 \n\nRelevant to the context hint:\n- row-1 [decision] Park the job: Three retries, then parked.; date: 2026-01-02; personal: false\
+                 \n\n{MORE_LINE_LEAD}project_brief"
+            )
+        );
+        // Ids alone need no section: the handler's text has them.
+        assert_eq!(text_sections(&json!({"workspace_id": WORKSPACE})), "");
+    }
+
     /// Two lessons can share a title and ask for different things, and a
     /// lesson can have no title at all: each prevention is kept, the most
     /// severe first.
@@ -1215,7 +1463,11 @@ mod tests {
         ]);
         full["high_priority_lessons"] = json!([]);
         let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, o200k);
-        assert_eq!(compact["lessons"].as_array().map(Vec::len), Some(2), "{compact}");
+        assert_eq!(
+            compact["lessons"].as_array().map(Vec::len),
+            Some(2),
+            "{compact}"
+        );
     }
 
     /// A record that is kept without its other fields is named in `more`,

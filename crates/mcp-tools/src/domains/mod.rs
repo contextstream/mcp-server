@@ -41,6 +41,7 @@ pub(crate) mod result_cache;
 pub mod review_capsule;
 pub mod run_deliveries;
 pub(crate) mod scope;
+pub mod scope_line;
 pub(crate) mod scope_resolution;
 pub mod search;
 pub(crate) mod search_query_kind;

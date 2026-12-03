@@ -12222,7 +12222,12 @@ mod scope_widening_tests {
                 let paths: Vec<String> = (offset..end)
                     .map(|n| format!("src/{n:03}/{}.rs", "q".repeat(228)))
                     .collect();
-                let mut answer = json!({"paths": paths, "total": PATHS, "results": []});
+                // The literal scan pages a `paths` request by file, and its
+                // total counts files; it carries its account of the scan.
+                let mut answer = json!({"paths": paths, "total": PATHS, "results": [],
+                    "fallback_reason": "exact_literal",
+                    "literal_match": {"found": true, "complete": true, "whole_query": true,
+                                      "text": "reset_peer_fn", "case_sensitive": true}});
                 if end < PATHS {
                     answer["next_offset"] = json!(end);
                     answer["has_more"] = json!(true);

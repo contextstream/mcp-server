@@ -1196,10 +1196,11 @@ pub fn resolve_to_absolute_path(relative_path: &str, folder_path: &str) -> Optio
 /// and refactor): the folder joined to the index's own path, as it gave it,
 /// with no rewrite. A row that names a project other than `searched_project`
 /// keeps the index's path: it is another project's file. With
-/// `look_on_disk` (a process that may read the folder, in the searched
-/// project's checkout) a path is joined only when the joined path is a file
-/// there; without it (the hosted server, where the folder is the client's)
-/// the path is joined as it is and the disk is never read. An absolute path,
+/// `look_on_disk` (a process that may read the folder, which is then the
+/// searched project's indexed root) a path is joined only when the joined
+/// path is a file there that stays inside the folder once `..` and symbolic
+/// links are resolved; without it (the hosted server, where the folder is the
+/// client's) the path is joined as it is and the disk is never read. An absolute path,
 /// and any path not joined, stays exactly as the index gave it, with its
 /// location. No row is dropped and the total is untouched.
 pub fn resolve_search_paths_keeping_rows(
@@ -1212,13 +1213,23 @@ pub fn resolve_search_paths_keeping_rows(
         return;
     };
     let root = Path::new(root);
+    let canonical_root = look_on_disk
+        .then(|| std::fs::canonicalize(root).ok())
+        .flatten();
     let joined = |path: &str| -> Option<String> {
         let relative = Path::new(path);
         if path.trim().is_empty() || relative.is_absolute() || is_windows_absolute_path(path) {
             return None;
         }
         let joined = root.join(relative);
-        (!look_on_disk || joined.is_file()).then(|| joined.to_string_lossy().to_string())
+        let inside = || {
+            canonical_root.as_deref().is_some_and(|canonical_root| {
+                std::fs::canonicalize(&joined)
+                    .is_ok_and(|canonical| canonical.starts_with(canonical_root))
+            })
+        };
+        (!look_on_disk || (joined.is_file() && inside()))
+            .then(|| joined.to_string_lossy().to_string())
     };
     for result in &mut response.results {
         let row_project = result.project_id.as_deref().or_else(|| {

@@ -8797,8 +8797,10 @@ fn keep_verified_keyword_line_texts(result: &mut SearchResponse) {
             let Some(content) = row.content.as_deref() else {
                 return true;
             };
+            // No account of a literal check: nothing to check the row
+            // against, so it stays as the API sent it.
             let Some((text, ignoring_case)) = keyword_literal(result, row) else {
-                return false;
+                return true;
             };
             api_line_text(content, false)
                 .is_some_and(|(line, _, _)| exhaustive_line_holds_text(&line, &text, ignoring_case))
@@ -8945,6 +8947,56 @@ fn normalize_paths_output(result: &mut SearchResponse) {
         .collect();
     result.total = Some(result.paths.len() as i64);
     result.count = Some(result.paths.len() as i64);
+}
+
+/// The indexed root of `project` for a local session in `session_folder`:
+/// from that folder upward, the nearest folder whose own
+/// `.contextstream/config.json` binds exactly that folder (its
+/// `checkout_root`) to `project`. The walk stops at the first folder that
+/// holds a `.git` entry (a directory, or the file of a worktree): unless that
+/// folder is itself the bound one, the root is not known, and `None` is
+/// returned. A line row's index path is relative to this root, never to a
+/// subfolder the session happens to be in.
+fn bound_checkout_root(session_folder: &str, project: Uuid) -> Option<PathBuf> {
+    let mut folder = PathBuf::from(session_folder.trim());
+    loop {
+        if folder_binds_project(&folder, project) {
+            return Some(folder);
+        }
+        if std::fs::symlink_metadata(folder.join(".git")).is_ok() || !folder.pop() {
+            return None;
+        }
+    }
+}
+
+/// Whether `folder`'s own `.contextstream/config.json` (a regular file, not
+/// reached through a symbolic link) binds exactly `folder` to `project`.
+fn folder_binds_project(folder: &Path, project: Uuid) -> bool {
+    let directory = folder.join(".contextstream");
+    let config = directory.join("config.json");
+    let regular = |path: &Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.file_type().is_symlink())
+    };
+    if !regular(&directory) || !regular(&config) || !config.is_file() {
+        return false;
+    }
+    let Some(value) = std::fs::read_to_string(&config)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    else {
+        return false;
+    };
+    let bound_project = value
+        .get("project_id")
+        .and_then(Value::as_str)
+        .and_then(|id| Uuid::parse_str(id.trim()).ok());
+    let bound_root = value
+        .get("checkout_root")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let here = std::fs::canonicalize(folder).ok();
+    bound_project == Some(project)
+        && bound_root.is_some_and(|root| here.as_deref() == Some(Path::new(root)))
 }
 
 /// The answer as the verbose text shows it after its rows: the settled
@@ -11280,14 +11332,24 @@ fn strict_results_header(
     format!("{counted} for \"{query}\" ({mode}{timing})\n")
 }
 
+/// What the total of a `paths` answer of line rows counts: the literal
+/// scan pages such a request by file and totals files; refactor totals usage
+/// lines; the API's pattern lane (a one-token regex or glob sent to
+/// exhaustive) totals the matching rows it found.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathsTotal {
+    Files,
+    UsageLines,
+    Matches,
+}
+
 /// The first line of a `paths` answer of exhaustive or refactor rows, one
-/// unit to a count: an exhaustive answer's total counts files, as its paths
-/// do; a refactor answer's total counts usage lines, so it says how many
-/// files it lists and, apart, how many usage lines there are in all.
+/// unit to a count: files against files ("5 of 12 files"), or the files it
+/// lists and, apart and named, what the total counts.
 fn line_rows_paths_header(
     files: usize,
     total: i64,
-    refactor: bool,
+    unit: PathsTotal,
     query: &str,
     mode: &str,
     query_time_ms: Option<i64>,
@@ -11296,10 +11358,18 @@ fn line_rows_paths_header(
         .map(|ms| format!(", {ms} ms"))
         .unwrap_or_default();
     let file_noun = |n: i64| if n == 1 { "file" } else { "files" };
-    if refactor {
-        let line_noun = if total == 1 { "line" } else { "lines" };
+    let apart = match unit {
+        PathsTotal::Files => None,
+        PathsTotal::UsageLines => Some(if total == 1 {
+            "usage line"
+        } else {
+            "usage lines"
+        }),
+        PathsTotal::Matches => Some(if total == 1 { "match" } else { "matches" }),
+    };
+    if let Some(noun) = apart {
         return format!(
-            "{files} {} for \"{query}\" ({mode}{timing}), with {total} usage {line_noun} in all\n",
+            "{files} {} for \"{query}\" ({mode}{timing}), with {total} {noun} in all\n",
             file_noun(files as i64)
         );
     }
@@ -16457,20 +16527,22 @@ impl SearchTool {
                 // root) and only where the joined path is a file.
                 let dropped = if line_rows {
                     let searched = resolved_project_id.map(|id| id.to_string());
-                    let is_root_of_searched = [
-                        normalize_search_root(local_project_root.as_deref()),
-                        normalize_search_root(scoped_session_folder_path),
-                    ]
-                    .iter()
-                    .any(|root| root.as_deref() == Some(fp.as_str()))
-                        || resolved_project_meta_path
-                            .as_deref()
-                            .is_some_and(|indexed| indexed_root_matches_local_folder(indexed, fp));
-                    let project_root = resolved_project_id.is_some() && is_root_of_searched;
-                    if !local_files_allowed || project_root {
+                    // The hosted server joins to the client's folder and reads
+                    // nothing; a local process joins to the searched project's
+                    // indexed root, found from the session's folder, or to
+                    // nothing when that root is not known.
+                    let root = if local_files_allowed {
+                        resolved_project_id
+                            .zip(session_folder_path.as_deref())
+                            .and_then(|(project, folder)| bound_checkout_root(folder, project))
+                            .map(|root| root.to_string_lossy().into_owned())
+                    } else {
+                        Some(fp.clone())
+                    };
+                    if let Some(root) = root {
                         crate::domains::scope::resolve_search_paths_keeping_rows(
                             &mut result,
-                            fp,
+                            &root,
                             searched.as_deref(),
                             local_files_allowed,
                         );
@@ -17315,12 +17387,22 @@ impl SearchTool {
         // `settle_line_rows` before either half is built.
         let exact_line_rows_text =
             matches!(executed_mode, SearchMode::Exhaustive | SearchMode::Refactor);
-        // A `paths` answer of line rows counts files and lines apart.
+        // A `paths` answer of line rows counts files, and what else its
+        // total counts apart.
         let line_rows_paths = exact_line_rows_text && requested_paths_output && !count_only_output;
+        let paths_total = if executed_mode == SearchMode::Refactor {
+            PathsTotal::UsageLines
+        } else if exact_rows_are_scanned_lines(&result, executed_mode, &input.query) {
+            PathsTotal::Files
+        } else {
+            PathsTotal::Matches
+        };
         let line_row_display = match input.output_format.as_deref() {
             Some(format) if format.eq_ignore_ascii_case("full") => LineRowDisplay::Full,
             Some(_) => LineRowDisplay::Places,
-            None if resolved_include_content == Some(true) => LineRowDisplay::Full,
+            // Only the caller's own request for content: a route that asks
+            // the API for whole lines by default (keyword) keeps the window.
+            None if input.include_content == Some(true) => LineRowDisplay::Full,
             None => LineRowDisplay::Bounded,
         };
         let exact_rows_cut = if exact_line_rows_text {
@@ -17702,7 +17784,7 @@ impl SearchTool {
                     line_rows_paths_header(
                         result.paths.len(),
                         total,
-                        executed_mode == SearchMode::Refactor,
+                        paths_total,
                         &input.query,
                         executed_mode.as_str(),
                         result.query_time_ms,
@@ -17720,6 +17802,17 @@ impl SearchTool {
                 };
                 strict_header_at = Some((text.len(), text.len() + header.len()));
                 text.push_str(&header);
+            } else if line_rows_paths {
+                // The complete answer names each count's unit too.
+                let header = line_rows_paths_header(
+                    result.paths.len(),
+                    total,
+                    paths_total,
+                    &input.query,
+                    executed_mode.as_str(),
+                    result.query_time_ms,
+                );
+                text.push_str(&format!("\u{1f50d} {}:\n\n", header.trim_end()));
             } else {
                 text.push_str(&format!(
                     "\u{1f50d} {} results for \"{}\" ({} search{}):\n\n",
@@ -17896,6 +17989,7 @@ impl SearchTool {
                     } else if show_content
                         && executed_mode == SearchMode::Keyword
                         && is_literal_line_row(item)
+                        && keyword_literal(&result, item).is_some()
                     {
                         // A keyword row the API built as one matching line:
                         // its line beside its place when the tool verifies
@@ -18107,7 +18201,7 @@ impl SearchTool {
                         line_rows_paths_header(
                             listed,
                             total,
-                            executed_mode == SearchMode::Refactor,
+                            paths_total,
                             &input.query,
                             executed_mode.as_str(),
                             result.query_time_ms,

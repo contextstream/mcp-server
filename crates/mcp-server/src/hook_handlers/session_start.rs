@@ -48,30 +48,41 @@ pub async fn handle() -> Result<()> {
     // Startup, resume or compact (the installed matcher; /clear starts a new
     // session id, which has no state): what the prompt hook showed earlier
     // is not in the model's view now, so its next prompt is delivered in full.
-    // Claude Code and Cursor are written their text first and the window is
-    // started over after it (the end of this function), so a session state
-    // that another hook holds never keeps the text back. Codex and the
-    // clients with hook names of their own (`super::host`) keep the reset
-    // before the text. Those clients keep a resumed session's earlier
-    // messages with that text in them (seen with each one's own program:
-    // Droid, Copilot CLI and Kimi Code replay them, Qwen Code keeps the text
-    // and drops a second copy itself, Gemini CLI keeps the part after the
-    // person's words where the text goes), so a resume does not make all of
-    // it new again.
+    // Claude Code and Cursor: that is first said with a marker that takes no
+    // lock (so it cannot wait or fail); the text is written next, and the
+    // window is started over after it (the end of this function), which
+    // takes the marker back. A session start stopped at any point before
+    // that end leaves the marker, and the next prompt delivered in full; a
+    // session state that another hook holds never keeps the text back.
+    // Codex and the clients with hook names of their own (`super::host`)
+    // keep the reset before the text. Those clients keep a resumed session's
+    // earlier messages with that text in them (seen with each one's own
+    // program: Droid, Copilot CLI and Kimi Code replay them, Qwen Code keeps
+    // the text and drops a second copy itself, Gemini CLI keeps the part
+    // after the person's words where the text goes), so a resume does not
+    // make all of it new again.
     let named = super::host::named_host();
     let codex = super::input_is_codex(&input);
     let resumed_with_its_text = trigger == "resume" && named.is_some();
     if (codex || named.is_some()) && !resumed_with_its_text {
         super::mid_run_notices::reset_prompt_standing_window(&input, &cwd);
+    } else if !codex && named.is_none() {
+        super::mid_run_notices::invalidate_prompt_standing_window(&input, &cwd);
     }
 
     // Keep the gate specific to the host session. Replayed startup/resume
     // events and parallel sessions in this checkout must not reset it.
     // Codex has no hook that reads the gate, and neither has a client with
-    // hook names of its own (`super::host`).
+    // hook names of its own (`super::host`). The gate's state is waited for
+    // within the hook's budget for its records: a gate another process holds
+    // stays as it was rather than keep the text back.
     prompt_state::cleanup_stale(360);
     if !codex && named.is_none() {
-        prompt_state::mark_session_init_required(&cwd, &input);
+        prompt_state::mark_session_init_required(
+            &cwd,
+            &input,
+            super::mid_run_notices::hook_state_wait(&input),
+        );
     }
 
     // Load config from env + .mcp.json + .contextstream/config.json
@@ -335,6 +346,15 @@ pub async fn handle() -> Result<()> {
     } else if let Some(hint) = remote_checks_hint(&config, refreshed_hints.as_ref(), false) {
         output_text.push_str(hint);
     }
+    // Whether a host shows a long hook text whole is not known: Codex passes
+    // up to 10,000 bytes whole and cuts the middle out above that, and other
+    // hosts may shorten or file away a long text. Only a text within that
+    // size counts as shown, so only then are its standing lines delivered.
+    let printed_standing = if output_text.len() <= SHOWN_WHOLE_BYTES {
+        printed_standing
+    } else {
+        String::new()
+    };
     super::prewarm::maybe_spawn(&cwd);
     super::write_context_and_notice_for_input(
         &input,
@@ -353,6 +373,11 @@ pub async fn handle() -> Result<()> {
 
     Ok(())
 }
+
+/// The longest session-start text whose standing lines count as delivered
+/// (bytes): the size Codex is known to pass to the model whole. Above it the
+/// first prompt repeats them.
+const SHOWN_WHOLE_BYTES: usize = 10_000;
 
 /// `text` with ContextStream's tools named as a client that lists them
 /// without Claude Code's `mcp__contextstream__` prefix names them.

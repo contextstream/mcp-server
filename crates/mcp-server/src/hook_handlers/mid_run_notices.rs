@@ -302,8 +302,9 @@ fn update_session_entry_within<T>(
 /// state: [`STANDING_LOCK_WAIT`] in all for one hook process, however many
 /// records it makes, so a state that another process holds costs the hook
 /// one wait and none of its text. `None` for Codex, whose hooks wait as they
-/// did.
-fn hook_state_wait(input: &Value) -> Option<Duration> {
+/// did. The session-start hook's init gate and the prompt hook's record on a
+/// live run's state take their waits from the same budget.
+pub(crate) fn hook_state_wait(input: &Value) -> Option<Duration> {
     if super::input_is_codex(input) {
         return None;
     }
@@ -1623,6 +1624,26 @@ pub(crate) fn restart_prompt_standing_window(input: &Value, cwd: &str, held: &st
         held,
         hook_state_wait(input).unwrap_or(STANDING_LOCK_WAIT),
     )
+}
+
+/// What a session-start hook does before anything else: it leaves word beside
+/// the session's state ([`standing_reset_marker`]) that what the prompt hook
+/// showed before is no longer in the model's view. The word is a file written
+/// without the state's lock, so it neither waits nor fails the hook. A session
+/// start stopped before it prints, or before it records
+/// ([`restart_prompt_standing_window`], which takes the word back once the new
+/// window is recorded), thus leaves the next prompt delivered in full. A
+/// session whose state does not exist has nothing to forget.
+pub(crate) fn invalidate_prompt_standing_window(input: &Value, cwd: &str) {
+    if common::host_session_key(input).is_none() {
+        return;
+    }
+    let Some(path) = session_path(&session_state_key(input, cwd)) else {
+        return;
+    };
+    if path.exists() {
+        let _ = std::fs::write(standing_reset_marker(&path), b"");
+    }
 }
 
 /// [`restart_prompt_standing_window`] on the state file at `path`, waiting at

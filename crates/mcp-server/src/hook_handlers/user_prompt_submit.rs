@@ -485,8 +485,14 @@ pub async fn handle() -> Result<()> {
     } else {
         detect_editor(&input)
     };
-    // The person spoke: this session's waiting runs are at work again.
-    super::run_progress::prompt_submitted(&input, &extract_cwd(&input));
+    // The person spoke: this session's waiting runs are at work again. The
+    // record waits for the run's state within the hook's budget (Codex: as
+    // long as it takes, as before).
+    super::run_progress::prompt_submitted_within(
+        &input,
+        &extract_cwd(&input),
+        super::mid_run_notices::hook_state_wait(&input),
+    );
 
     if std::env::var("CONTEXTSTREAM_REMINDER_ENABLED")
         .map(|v| v == "false")

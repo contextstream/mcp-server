@@ -48,15 +48,20 @@ pub async fn handle() -> Result<()> {
     // Startup, resume or compact (the installed matcher; /clear starts a new
     // session id, which has no state): what the prompt hook showed earlier
     // is not in the model's view now, so its next prompt is delivered in full.
-    // The clients with hook names of their own (`super::host`) keep a
-    // resumed session's earlier messages with that text in them (seen with
-    // each one's own program: Droid, Copilot CLI and Kimi Code replay them,
-    // Qwen Code keeps the text and drops a second copy itself, Gemini CLI
-    // keeps the part after the person's words where the text goes), so a
-    // resume does not make all of it new again.
+    // Claude Code and Cursor are written their text first and the window is
+    // started over after it (the end of this function), so a session state
+    // that another hook holds never keeps the text back. Codex and the
+    // clients with hook names of their own (`super::host`) keep the reset
+    // before the text. Those clients keep a resumed session's earlier
+    // messages with that text in them (seen with each one's own program:
+    // Droid, Copilot CLI and Kimi Code replay them, Qwen Code keeps the text
+    // and drops a second copy itself, Gemini CLI keeps the part after the
+    // person's words where the text goes), so a resume does not make all of
+    // it new again.
     let named = super::host::named_host();
+    let codex = super::input_is_codex(&input);
     let resumed_with_its_text = trigger == "resume" && named.is_some();
-    if !resumed_with_its_text {
+    if (codex || named.is_some()) && !resumed_with_its_text {
         super::mid_run_notices::reset_prompt_standing_window(&input, &cwd);
     }
 
@@ -64,7 +69,6 @@ pub async fn handle() -> Result<()> {
     // events and parallel sessions in this checkout must not reset it.
     // Codex has no hook that reads the gate, and neither has a client with
     // hook names of its own (`super::host`).
-    let codex = super::input_is_codex(&input);
     prompt_state::cleanup_stale(360);
     if !codex && named.is_none() {
         prompt_state::mark_session_init_required(&cwd, &input);
@@ -151,7 +155,9 @@ pub async fn handle() -> Result<()> {
     // text: only what the rules cannot say, which is this folder's `init`
     // call, the state of its index, and what the account holds for every
     // turn. Cursor and Codex get what they got before.
-    let lean = rules_loaded && !codex && !super::input_is_cursor(&input);
+    // Codex and the clients with hook names of their own keep the text
+    // they had.
+    let lean = rules_loaded && !codex && named.is_none() && !super::input_is_cursor(&input);
     let mut output_text = if lean {
         String::new()
     } else {
@@ -183,7 +189,7 @@ pub async fn handle() -> Result<()> {
 
     // Add index status info
     match index_info {
-        IndexInfo::Indexed if codex => {
+        IndexInfo::Indexed if codex || named.is_some() => {
             output_text.push_str(
                 "\n\u{2713} Project index is ready \u{2014} search works now and freshens automatically as you edit.\n",
             );
@@ -204,7 +210,7 @@ pub async fn handle() -> Result<()> {
             output_text.push_str("\n\u{2139} Project index not found yet \u{2014} use ContextStream search first (not Explore/Grep) to find code as it builds; fall back to local tools only if search itself returns nothing.\n");
             output_text.push_str("Keep hosted MCP configured, re-establish the intended checkout with `mcp__contextstream__init(folder_path=\"<folder>\")`, then run `mcp__contextstream__project(action=\"index\")`; the exact-checkout sync bridge supplies local bytes. Verify with `mcp__contextstream__project(action=\"index_status\")`.\n");
         }
-        IndexInfo::Synced if codex => {
+        IndexInfo::Synced if codex || named.is_some() => {
             output_text.push_str(
                 "\n\u{2713} This checkout is linked and the sync bridge uploads its changes as you edit, so search reflects it.\n",
             );
@@ -254,7 +260,7 @@ pub async fn handle() -> Result<()> {
     // print again with the session's first prompt: exactly the standing
     // rules printed above, and nothing this hook did not print.
     // Only Claude Code's prompt hook leaves out what this text holds.
-    let printed_standing = if super::input_is_cursor(&input) || codex {
+    let printed_standing = if super::input_is_cursor(&input) || codex || named.is_some() {
         String::new()
     } else {
         lines_the_session_holds(hook_context.unwrap_or(""))
@@ -337,9 +343,13 @@ pub async fn handle() -> Result<()> {
             .as_ref()
             .map(super::credit_notice::user_message),
     )?;
-    // Only after the text is written, and never waiting on the record: a
-    // record that cannot be made leaves the next prompt delivered in full.
-    super::mid_run_notices::seed_prompt_standing_window(&input, &cwd, &printed_standing);
+    // Only after the text is written, and never waiting long on the record:
+    // the session's standing window starts over, with what was printed above
+    // as delivered. A record that cannot be made leaves the next prompt
+    // delivered in full. (Codex and the named clients reset before it.)
+    if !codex && named.is_none() {
+        super::mid_run_notices::restart_prompt_standing_window(&input, &cwd, &printed_standing);
+    }
 
     Ok(())
 }
@@ -740,12 +750,11 @@ fn lesson_already_shown(standing_rules: &str, title: &str) -> bool {
 /// printed under Standing rules (`standing_rules`) is left out of the lessons
 /// section, so it shows once, and takes none of its places.
 ///
-/// With the rules loaded (`rules_loaded`) the recent decisions are left to the
-/// prompt hook, which delivers them as `[DECISION]` lines with the session's
-/// first prompt, except a decision the API flags as conflicting with another:
-/// that one is named here with what it conflicts with, because nothing says
-/// the prompt hook's own answer will carry it. The closing paragraph on how
-/// to start is left to the rules, which say it.
+/// For the short text of a Claude Code session that loaded the rules
+/// (`rules_loaded`), the recent decisions are printed as for any session, and
+/// beyond the first three every decision the API flags as conflicting with
+/// another, with what it conflicts with. The closing paragraph on how to
+/// start is left to the rules, which say it.
 fn render_initial_context(
     data: &Value,
     standing_rules: &str,
@@ -836,16 +845,23 @@ fn render_initial_context(
         .or_else(|| data.get("decisions"))
         .and_then(|d| d.as_array())
     {
+        // The first three, and with the short text every further decision
+        // the API flags as conflicting with another: nothing says the prompt
+        // hook's own answer will carry it, and it is to be acted on.
         let decisions: Vec<&Value> = decisions
             .iter()
-            .filter(|decision| {
-                !rules_loaded
-                    || mcp_tools::domains::grounding::decision_conflict_note(decision).is_some()
+            .enumerate()
+            .filter(|(index, decision)| {
+                *index < 3
+                    || (rules_loaded
+                        && mcp_tools::domains::grounding::decision_conflict_note(decision)
+                            .is_some())
             })
+            .map(|(_, decision)| decision)
             .collect();
         if !decisions.is_empty() {
             let mut text = String::from("## \u{1f4dd} Recent Decisions\n");
-            for decision in decisions.iter().take(3) {
+            for decision in decisions {
                 let title = decision
                     .get("title")
                     .and_then(|t| t.as_str())
@@ -1259,10 +1275,11 @@ mod tests {
         assert!(!is_noise_lesson(&lesson));
     }
 
-    /// With the rules loaded, the startup context leaves the decisions to the
-    /// prompt hook and the how-to-start paragraph to the rules.
+    /// With the rules loaded, the startup context keeps the decisions and
+    /// leaves the how-to-start paragraph to the rules. Beyond the first three
+    /// decisions it names every one that is flagged as conflicting.
     #[test]
-    fn a_session_with_the_rules_loaded_gets_no_decisions_and_no_start_paragraph_here() {
+    fn a_session_with_the_rules_loaded_keeps_its_decisions_and_gets_no_start_paragraph_here() {
         let data = json!({
             "lessons": [{"title": "Check the replica first", "prevention": "Run the check.", "severity": "high"}],
             "recent_decisions": [{"title": "Retry three times"}],
@@ -1271,11 +1288,34 @@ mod tests {
         assert!(without.contains("Retry three times") && without.contains("On the first message"));
         let with = render_initial_context(&data, "", true).expect("startup context");
         assert!(with.contains("Check the replica first"), "{with}");
-        assert!(!with.contains("Retry three times"), "{with}");
+        assert!(with.contains("Retry three times"), "{with}");
         assert!(!with.contains("On the first message"), "{with}");
-        // Decisions alone leave nothing to print.
-        let decisions_only = json!({"recent_decisions": [{"title": "Retry three times"}]});
-        assert!(render_initial_context(&decisions_only, "", true).is_none());
+
+        let flagged = |number: usize| {
+            json!({"title": format!("Flagged {number}"), "possible_conflicts": [
+                {"summary": format!("Earlier rule {number}"), "relation": "contradicts"}
+            ]})
+        };
+        let many = json!({"recent_decisions": [
+            {"title": "Ordinary 1"}, {"title": "Ordinary 2"}, {"title": "Ordinary 3"},
+            {"title": "Ordinary 4"}, flagged(1), flagged(2), flagged(3), flagged(4),
+        ]});
+        let with = render_initial_context(&many, "", true).expect("startup context");
+        for number in 1..=4 {
+            assert!(
+                with.contains(&format!("Flagged {number}"))
+                    && with.contains(&format!("Earlier rule {number}")),
+                "{with}"
+            );
+        }
+        assert!(
+            with.contains("Ordinary 3") && !with.contains("Ordinary 4"),
+            "{with}"
+        );
+        // Without the short text, the first three and no more, as before.
+        let without = render_initial_context(&many, "", false).expect("startup context");
+        assert!(without.contains("Ordinary 3"), "{without}");
+        assert!(!without.contains("Flagged 1"), "{without}");
     }
 
     /// What the prompt hook is told the session holds: the standing rules this
@@ -1306,7 +1346,8 @@ mod tests {
             with.contains("Retry three times") && with.contains("Never retry a payment job"),
             "{with}"
         );
-        assert!(!with.contains("Plain decision"), "{with}");
+        // The decision without a conflict is named as it always was.
+        assert!(with.contains("Plain decision"), "{with}");
     }
 
     /// The remote-checks paragraph was 603 bytes; it says the same in 371.

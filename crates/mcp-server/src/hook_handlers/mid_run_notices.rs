@@ -275,12 +275,55 @@ fn update_session_entry<T>(
     key: &str,
     update: impl FnOnce(&mut MidRunSessionState) -> T,
 ) -> Option<T> {
+    update_session_entry_within(key, None, update)
+}
+
+/// [`update_session_entry`] for a hook with a time limit: with `wait`, `None`
+/// and nothing changed when another process holds the session's state for
+/// longer than that.
+fn update_session_entry_within<T>(
+    key: &str,
+    wait: Option<Duration>,
+    update: impl FnOnce(&mut MidRunSessionState) -> T,
+) -> Option<T> {
     let path = session_path(key)?;
-    with_locked_json(&path, |entry: &mut MidRunSessionState| {
+    let update = |entry: &mut MidRunSessionState| {
         let result = update(entry);
         entry.updated_at = Utc::now().to_rfc3339();
         result
-    })
+    };
+    match wait {
+        Some(wait) => with_locked_json_within(&path, wait, update),
+        None => with_locked_json(&path, update),
+    }
+}
+
+/// How long a session-start or prompt hook may still wait for the session's
+/// state: [`STANDING_LOCK_WAIT`] in all for one hook process, however many
+/// records it makes, so a state that another process holds costs the hook
+/// one wait and none of its text. `None` for Codex, whose hooks wait as they
+/// did.
+fn hook_state_wait(input: &Value) -> Option<Duration> {
+    if super::input_is_codex(input) {
+        return None;
+    }
+    static DEADLINE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let deadline = DEADLINE.get_or_init(|| std::time::Instant::now() + STANDING_LOCK_WAIT);
+    Some(deadline.saturating_duration_since(std::time::Instant::now()))
+}
+
+/// Where a session start leaves word that it could not reset the session's
+/// standing window: beside the state file, and written without its lock.
+fn standing_reset_marker(state: &Path) -> PathBuf {
+    state.with_extension("reset")
+}
+
+/// Forget what the prompt hook showed this session.
+fn forget_standing_window(entry: &mut MidRunSessionState) {
+    entry.standing_window_started_unix_ms = 0;
+    entry.standing_line_hashes.clear();
+    entry.standing_notice_copies.clear();
+    entry.standing_seeded_at_session_start = false;
 }
 
 /// True the first time this session claims `token`, false every time after,
@@ -824,7 +867,7 @@ pub(crate) fn observe_session_context(input: &Value, cwd: &str) {
         return;
     }
     let key = session_state_key(input, cwd);
-    let _ = update_session_entry(&key, |entry| {
+    let _ = update_session_entry_within(&key, hook_state_wait(input), |entry| {
         if let Some((workspace_id, project_id, repo_root)) = discovered {
             entry.observed_workspace_id = Some(workspace_id);
             entry.observed_project_id = Some(project_id);
@@ -979,6 +1022,8 @@ fn tagged_blocks(raw: &str) -> Vec<String> {
 
 /// Record the `[COORDINATION]`, `[LESSONS_WARNING]`, and `[PREFERENCE]` lines
 /// a prompt hook already showed, so a mid-run poll never shows them again.
+/// The prompt does not wait on it: when the session's state stays held past
+/// [`hook_state_wait`], nothing is recorded and a later poll may show them.
 pub(crate) fn record_prompt_delivery(input: &Value, cwd: &str, context_text: &str) {
     if !mid_run_notices_enabled() {
         return;
@@ -987,7 +1032,7 @@ pub(crate) fn record_prompt_delivery(input: &Value, cwd: &str, context_text: &st
     let now_ms = now_unix_ms();
     let agent = derive_agent_name(input, cwd);
     let cwd = cwd.to_string();
-    let _ = update_session_entry(&key, |entry| {
+    let _ = update_session_entry_within(&key, hook_state_wait(input), |entry| {
         entry.last_poll_unix_ms = now_ms;
         entry.checked_in_summary = true;
         entry.cwd = Some(cwd);
@@ -1476,10 +1521,17 @@ pub(crate) fn throttle_prompt_standing_text(input: &Value, cwd: &str, text: Stri
     };
     // The clock is read under the lock: a prompt that waited for another
     // one's lock must not see that prompt's window as starting in its future.
+    // A session start that could not take the lock left word: what was shown
+    // before it is not in the model's view, so nothing counts as delivered.
+    let marker = standing_reset_marker(&path);
     let filtered = with_locked_json_within(
         &path,
-        STANDING_LOCK_WAIT,
+        hook_state_wait(input).unwrap_or(STANDING_LOCK_WAIT),
         |entry: &mut MidRunSessionState| {
+            if marker.exists() {
+                forget_standing_window(entry);
+                let _ = std::fs::remove_file(&marker);
+            }
             let started = entry.standing_window_started_unix_ms;
             let shown = filter_standing_text(entry, &text, now_unix_ms(), repeat);
             entry.updated_at = Utc::now().to_rfc3339();
@@ -1538,38 +1590,79 @@ pub(crate) fn seed_standing_window(entry: &mut MidRunSessionState, held: &str, n
     }
 }
 
-/// [`seed_standing_window`] for the session of a session-start hook, called
-/// after the hook has written its text. Nothing is recorded when the
-/// throttle is off, when there is nothing held, when the payload names no
-/// session, or when the session's state is locked for longer than
-/// [`STANDING_LOCK_WAIT`] or cannot be written: the next prompt is then
-/// delivered in full.
-pub(crate) fn seed_prompt_standing_window(input: &Value, cwd: &str, held: &str) -> bool {
-    if held.trim().is_empty()
-        || StandingRepeat::from_env().standing_ms == 0
-        || common::host_session_key(input).is_none()
-    {
+/// What a session-start hook records once it has written its text: the
+/// session's standing window starts over (what the prompt hook showed before
+/// a start, resume or compaction is no longer in the model's view), and the
+/// standing lines in `held`, which the hook has just written, count as
+/// delivered ([`seed_standing_window`]). `held` is empty for a client whose
+/// prompt hook is not told what session start printed.
+///
+/// The hook never waits on this for longer than [`hook_state_wait`]. When
+/// the session's state stays held, nothing is recorded and word is left
+/// beside it ([`standing_reset_marker`]), so the next prompt forgets the old
+/// window and is delivered in full. Whether the record was made.
+pub(crate) fn restart_prompt_standing_window(input: &Value, cwd: &str, held: &str) -> bool {
+    if common::host_session_key(input).is_none() {
         return false;
     }
     let key = session_state_key(input, cwd);
-    session_path(&key).is_some_and(|path| seed_standing_window_at(&path, held, STANDING_LOCK_WAIT))
+    let Some(path) = session_path(&key) else {
+        return false;
+    };
+    let held = Some(held)
+        .filter(|held| !held.trim().is_empty() && StandingRepeat::from_env().standing_ms != 0);
+    // A session no prompt hook has throttled has nothing to forget.
+    if held.is_none()
+        && read_session_entry(&path).is_none_or(|entry| entry.standing_window_started_unix_ms == 0)
+        && !standing_reset_marker(&path).exists()
+    {
+        return true;
+    }
+    restart_standing_window_at(
+        &path,
+        held,
+        hook_state_wait(input).unwrap_or(STANDING_LOCK_WAIT),
+    )
+}
+
+/// [`restart_prompt_standing_window`] on the state file at `path`, waiting at
+/// most `wait` for its lock.
+fn restart_standing_window_at(path: &Path, held: Option<&str>, wait: Duration) -> bool {
+    let recorded = with_locked_json_within(path, wait, |entry: &mut MidRunSessionState| {
+        forget_standing_window(entry);
+        if let Some(held) = held {
+            seed_standing_window(entry, held, now_unix_ms());
+        }
+        entry.updated_at = Utc::now().to_rfc3339();
+    })
+    .is_some();
+    let marker = standing_reset_marker(path);
+    if recorded {
+        let _ = std::fs::remove_file(marker);
+    } else {
+        let _ = std::fs::write(marker, b"");
+    }
+    recorded
 }
 
 /// [`seed_standing_window`] on the state file at `path`, waiting at most
 /// `wait` for its lock; whether the window was recorded.
+#[cfg(test)]
 fn seed_standing_window_at(path: &Path, held: &str, wait: Duration) -> bool {
-    with_locked_json_within(path, wait, |entry: &mut MidRunSessionState| {
-        seed_standing_window(entry, held, now_unix_ms());
-        entry.updated_at = Utc::now().to_rfc3339();
-    })
-    .is_some()
+    restart_standing_window_at(path, Some(held), wait)
 }
 
 /// Forget what the prompt hook showed this session, so its next prompt is
-/// delivered in full, coordination notices included. Called when a session starts, resumes or comes back from
-/// a compaction: what was shown earlier is no longer in the model's view.
+/// delivered in full, coordination notices included. Called when a session
+/// comes back from a compaction, and by Codex's session start: what was shown
+/// earlier is no longer in the model's view. Claude Code's session start
+/// does it after writing its text ([`restart_prompt_standing_window`]).
 pub(crate) fn reset_prompt_standing_window(input: &Value, cwd: &str) {
     if common::host_session_key(input).is_none() {
+        return;
+    }
+    if !super::input_is_codex(input) {
+        restart_prompt_standing_window(input, cwd, "");
         return;
     }
     let key = session_state_key(input, cwd);
@@ -1578,12 +1671,7 @@ pub(crate) fn reset_prompt_standing_window(input: &Value, cwd: &str) {
     {
         return;
     }
-    let _ = update_session_entry(&key, |entry| {
-        entry.standing_window_started_unix_ms = 0;
-        entry.standing_line_hashes.clear();
-        entry.standing_notice_copies.clear();
-        entry.standing_seeded_at_session_start = false;
-    });
+    let _ = update_session_entry(&key, forget_standing_window);
 }
 
 fn initial_task_summary(input: &Value, cwd: &str) -> Option<String> {
@@ -2374,6 +2462,7 @@ fn prune_stale_sessions() {
         if stale {
             let _ = std::fs::remove_file(&path);
             let _ = std::fs::remove_file(path.with_extension("lock"));
+            let _ = std::fs::remove_file(standing_reset_marker(&path));
         }
     }
 }

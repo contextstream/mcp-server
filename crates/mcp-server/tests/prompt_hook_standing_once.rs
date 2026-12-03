@@ -1040,9 +1040,10 @@ impl Sandbox {
 /// For a linked folder with its index built and three recent decisions, in a
 /// Claude Code that loads the rules block, 1.0.140 wrote 881 bytes: a
 /// title, the `init` call with a sentence before and after it, a sentence on
-/// the index, the decisions (which the prompt hook delivers too) and the
-/// start-of-session paragraph the rules already carry. It now writes at most
-/// half of that. Printed with `--nocapture`.
+/// the index, the decisions and the start-of-session paragraph the rules
+/// already carry. It now writes the call, one line on the index and the
+/// decisions, which stay because the prompt hook's answer may not carry
+/// them: at most half of that. Printed with `--nocapture`.
 #[test]
 fn the_session_start_text_is_at_most_half_of_what_1_0_140_wrote() {
     const BYTES_1_0_140: usize = 881;
@@ -1065,6 +1066,12 @@ fn the_session_start_text_is_at_most_half_of_what_1_0_140_wrote() {
         started.contains("mcp__contextstream__init(folder_path=\""),
         "{started}"
     );
+    for number in 1..=3 {
+        assert!(
+            started.contains(&format!("Decision number {number}")),
+            "{started}"
+        );
+    }
     assert!(
         started.len() * 2 <= BYTES_1_0_140,
         "the session-start text is {} bytes",
@@ -1072,11 +1079,13 @@ fn the_session_start_text_is_at_most_half_of_what_1_0_140_wrote() {
     );
 }
 
-/// What the session-start hook printed is in the session: the first prompt's
-/// hook text does not print it again, and it announces no "shown earlier"
-/// count for text that is right above it. What session start did not print
-/// (the API's reminder of the default workflow, the decisions, the note about
-/// the session id) is delivered.
+/// The standing rules the session-start hook printed are in the session: the
+/// first prompt's hook text does not print them again, and it announces no
+/// "shown earlier" count for text that is right above it. What session start
+/// did not print (the API's reminder of the default workflow, the note about
+/// the session id) is delivered, and so are the API's `[DECISION]` lines,
+/// which are the prompt's own and are not matched against the decision
+/// titles session start names.
 #[test]
 fn the_first_prompt_after_session_start_repeats_nothing_the_session_holds() {
     let text = HookText::new();
@@ -1097,7 +1106,9 @@ fn the_first_prompt_after_session_start_repeats_nothing_the_session_holds() {
             "session start lacks {line}\n{started}"
         );
     }
-    assert!(!started.contains("Decision number"), "{started}");
+    // The recent decisions are named at session start too: the prompt
+    // hook's own answer may carry none of them.
+    assert!(started.contains("Decision number 1"), "{started}");
 
     let first = sandbox.prompt_context(&api, "held-session");
     println!(
@@ -1194,8 +1205,8 @@ fn startup_conflict_survives_missing_prompt_decision() {
         "{started}"
     );
     assert!(started.contains("Never retry a payment job"), "{started}");
-    // A decision without a conflict is left to the prompt hook, as before.
-    assert!(!started.contains("Decision number 1"), "{started}");
+    // A decision without a conflict is named too: the prompt may not carry it.
+    assert!(started.contains("Decision number 1"), "{started}");
     let first = sandbox.prompt_context(&api, "conflict");
     assert!(!first.contains("Retry a failed job"), "{first}");
 }
@@ -1417,8 +1428,14 @@ fn startup_only_decisions_survive_a_missing_prompt_copy() {
 #[test]
 fn codex_session_start_and_first_prompt_are_unchanged() {
     use sha2::{Digest, Sha256};
-    const SESSION_START: (usize, &str) = (0, "");
-    const FIRST_PROMPT: (usize, &str) = (0, "");
+    const SESSION_START: (usize, &str) = (
+        3853,
+        "4f46d931cb3ff9873213982732ecb51f879221054251c2bce0a1003c020f1f9a",
+    );
+    const FIRST_PROMPT: (usize, &str) = (
+        2197,
+        "4383672ce11e51445e5d6248c4e3cca3436829562b7859e324dc261d6445fd05",
+    );
     let text = HookText::new();
     let api = Api::start(&text);
     let sandbox = Sandbox::new();
@@ -1451,18 +1468,24 @@ fn codex_session_start_and_first_prompt_are_unchanged() {
         Some(&api),
         &[],
     );
-    for (name, stdout, (bytes, digest)) in [
+    let sent: Vec<(&str, String, usize, &str)> = [
         ("session start", started, SESSION_START),
         ("first prompt", prompt, FIRST_PROMPT),
-    ] {
+    ]
+    .into_iter()
+    .map(|(name, stdout, (bytes, digest))| {
         let text = context_of(&stdout).replace(&home, "<home>");
         let found = hex::encode(Sha256::digest(text.as_bytes()));
         println!("codex {name}: {} bytes, sha256 {found}\n{text}", text.len());
         assert!(!text.is_empty(), "codex {name} printed no context");
+        (name, format!("{} {found}", text.len()), bytes, digest)
+    })
+    .collect();
+    for (name, found, bytes, digest) in sent {
         assert_eq!(
-            (text.len(), found.as_str()),
-            (bytes, digest),
-            "what Codex is sent at {name} changed:\n{text}"
+            found,
+            format!("{bytes} {digest}"),
+            "what Codex is sent at {name} changed"
         );
     }
 }

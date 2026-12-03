@@ -1425,6 +1425,23 @@ fn startup_only_decisions_survive_a_missing_prompt_copy() {
 /// recent decisions. The two digests are of the texts the commit this change
 /// is based on writes for the same input, with the test's folder replaced by
 /// `<home>`. Printed with `--nocapture`.
+//
+// The digests are a snapshot, not a comparison run in this test. To
+// recompute them from the base commit (BASE below), from the repository
+// root, run the base's three hook files with this test file and put back
+// the current ones:
+//
+//   H=crates/mcp-server/src/hook_handlers
+//   git checkout BASE -- $H/session_start.rs $H/user_prompt_submit.rs $H/mid_run_notices.rs
+//   cargo test --locked -p mcp-server --test prompt_hook_standing_once \
+//       codex_session_start_and_first_prompt_are_unchanged -- --nocapture
+//   git checkout HEAD -- $H/session_start.rs $H/user_prompt_submit.rs $H/mid_run_notices.rs
+//
+// The run prints `codex session start: <bytes> bytes, sha256 <digest>` and
+// the same for the first prompt; those are the two constants. If the rest of
+// the tree no longer builds with the base's hook files, use a checkout of
+// BASE instead (`git worktree add <dir> BASE`), copy this file into its
+// `crates/mcp-server/tests/` and run the same `cargo test` there.
 #[test]
 fn codex_session_start_and_first_prompt_are_unchanged() {
     use sha2::{Digest, Sha256};

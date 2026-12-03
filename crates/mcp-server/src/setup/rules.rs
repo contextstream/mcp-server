@@ -581,8 +581,7 @@ fn set_up_before_this_run(editor: &Editor) -> bool {
 /// the editor before this run, and the file (one setup writes) holds no
 /// ContextStream block. Someone took the block out, so the rules live in the
 /// project files. Putting it back would load the block twice in every session
-/// of each project whose file still holds it, as 1.0.62's `update` did on the
-/// Mac (2026-11-03). Rules writes leave such a file as it is;
+/// of each project whose file still holds it. Rules writes leave such a file as it is;
 /// `CONTEXTSTREAM_PROJECT_RULES=header` puts the block back.
 pub fn global_rules_left_without_block(editor: &Editor) -> Option<PathBuf> {
     if project_rules_choice() == Some(ProjectRulesForm::Header)
@@ -5962,12 +5961,8 @@ mod lean_rules_budget_tests {
         }
     }
 
-    /// Film 3, 2026-12-01: sessions with these rules made 92 tool calls where
-    /// sessions without them made 48. The rules sent each one through a
-    /// ToolSearch before its first call, told it to "Read the returned paths"
-    /// (one Read per file, then one Edit per file), and to record its work in
-    /// a closing call that loaded an 8,000-token schema at the session's
-    /// largest context.
+    /// The rules must let callers use loaded tools directly, work from search hits in
+    /// batches, and record decisions when made. Extra calls delay the user's work.
     #[test]
     fn the_rules_ask_for_no_call_a_session_can_do_without() {
         let block =
@@ -6012,8 +6007,7 @@ mod lean_rules_budget_tests {
             "{block}"
         );
 
-        // An informational coordination notice costs no call (one recorded
-        // session spent six calls and 21 s on a note about an ended session).
+        // An informational coordination notice needs no follow-up call.
         assert!(block.contains("An `(info)` one needs no call."), "{block}");
 
         // Every editor's rules carry the same search step.
@@ -6945,10 +6939,7 @@ mod per_client_rules_tests {
                 }
                 without_hooks += 1;
                 assert_eq!(block.matches("## Without Hooks").count(), 1, "{name}");
-                // The two reasons are what moved agents in the comparison
-                // runs of 2026-12-03: with them `init` came before the first
-                // search in 3 of 3 runs (1 of 6 without), and a follow-up
-                // found the saved decision in 3 of 3 (0 of 3 without).
+                // Explain why callers must initialize before search and save decisions for later turns.
                 for needle in [
                     "context_hint=",
                     "before any other tool, a code search included",

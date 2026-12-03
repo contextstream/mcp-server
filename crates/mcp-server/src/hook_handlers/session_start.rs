@@ -101,10 +101,8 @@ pub async fn handle() -> Result<()> {
             crate::guest_trial::session_start_hook_line(&config.api_url, &config.api_key).await
         }
     };
-    // The drain can take seconds (an upload that does not answer held one
-    // recorded session's start for 8.0 s). A process of its own does it; the
-    // session's first search waits for an upload still on its way
-    // (`dirty_drain::drain_now_sync`), so it sees what the drain sent.
+    // Drain pending edits in a separate process so startup can proceed.
+    // The first search waits for uploads in `dirty_drain::drain_now_sync`.
     let drain_fut = async {
         if !super::post_tool_use::spawn_session_start_drain(&cwd) {
             super::dirty_drain::drain_at_session_start(std::time::Duration::from_secs(8)).await;
@@ -120,9 +118,8 @@ pub async fn handle() -> Result<()> {
         HarnessId::ClaudeCode
     };
     // Claude Code loads `~/.claude/CLAUDE.md` in every session. When that
-    // file holds the rules block, the workflow and the knowledge reminders
-    // below are in the session already, and repeating them here put about
-    // 900 tokens into every model call of every session a second time.
+    // file holds the rules block, repeating its workflow and reminders here
+    // would consume context on each model call.
     let rules_loaded =
         !super::input_is_cursor(&input) && crate::setup::claude_code_rules_are_loaded();
     if !rules_loaded {
@@ -267,11 +264,8 @@ pub async fn handle() -> Result<()> {
     Ok(())
 }
 
-/// For a folder linked to a project: the `init` call with its real values, so
-/// the agent copies it instead of working out placeholders. One recorded
-/// session ran `git remote get-url origin` only because the generic call
-/// showed `repository_url="<git remote get-url origin>"`; with a project id,
-/// `init` needs no repository URL.
+/// Include the linked project in the suggested `init` call so the agent can
+/// use it directly without looking up the repository URL.
 fn linked_init_line(cwd: &str, config: &ApiConfig) -> Option<String> {
     let id = |value: &Option<String>| {
         value

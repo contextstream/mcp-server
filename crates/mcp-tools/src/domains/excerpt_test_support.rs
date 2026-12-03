@@ -1,6 +1,4 @@
-//! What the tests of excerpts share: API responses in the shapes recorded
-//! from the API on 2026-12-02 (every id, name, date and text replaced), a
-//! mock API that serves them, and a way to run the call an answer names.
+//! Shared API response fixtures and a mock server for following excerpt read calls.
 
 use crate::domains::memory::MemoryTool;
 use crate::domains::session::SessionTool;
@@ -19,7 +17,7 @@ pub(crate) const NODE: &str = "11111111-1111-4111-8111-111111111111";
 pub(crate) const EVENT: &str = "22222222-2222-4222-8222-222222222222";
 pub(crate) const DOC: &str = "33333333-3333-4333-8333-333333333333";
 
-/// 91 characters, as the recorded decision's title was.
+/// A multi-word title for exercising the excerpt budget.
 pub(crate) const TITLE: &str =
     "Linear history is required for every pull request merge into a protected branch of the repo";
 
@@ -36,7 +34,7 @@ pub(crate) fn sentences(count: usize) -> String {
     sentences_with(count, " ")
 }
 
-/// A text of 400 characters, as the recorded decision's was.
+/// Decision text short enough to display in full.
 pub(crate) fn recorded_length_text() -> String {
     format!("{} This one ends the short record.", sentences(9))
 }

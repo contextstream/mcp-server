@@ -843,9 +843,8 @@ mod tests {
         )
     }
 
-    /// Film 3, 2026-12-01: every check a tool took was sent to the hosted
-    /// runner, on a machine that ran each of them faster. Now only a check the
-    /// hosted runner helps with is handed to `run`; the others stay as typed.
+    /// Rewrite only checks selected for hosted execution. Other checks keep
+    /// their local command line and avoid a remote round trip.
     #[test]
     fn only_the_checks_the_hosted_runner_helps_with_are_handed_to_run() {
         let cache = test_cache();
@@ -969,8 +968,8 @@ mod tests {
         }
     }
 
-    // What the lines agents type look like (35,020 of them, 2026-11-27): the check stands beside a `cd` to a worktree,
-    // a variable set from `$(…)`, a file edited from a here-document, a group, `time` or `if`. Each check is sent.
+    // A supported check beside other shell constructs still goes to the runner.
+    // Keep the surrounding shell commands intact.
     #[test]
     fn a_check_beside_what_this_reader_steps_over_is_still_sent() {
         let cache = test_cache();

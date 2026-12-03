@@ -506,10 +506,8 @@ async fn try_remote_inner(
     outcome(result, wrote)
 }
 
-/// How this command takes the run's output from the service: as it prints (lever 8, ruling of 2026-11-16), so a
-/// failure is seen when it happens and not when the whole check ends. Held (`Buffered`), the service kept it until it
-/// had decided its answer; streamed, a failure the host later calls its own has been shown already, and the last line
-/// says so (`outcome`).
+/// Stream output so a failure is visible while the check runs. If the host later
+/// rejects the result, `outcome` explains the fallback after the streamed output.
 const DELIVERY: Delivery = Delivery::Streamed;
 
 /// The line said on stderr before the first byte of the run's output, when it is shown as it prints.
@@ -1059,8 +1057,7 @@ mod tests {
         assert_eq!(exit_status(&json!({})), 0);
     }
 
-    /// Lever 8 (ruling of 2026-11-16): the output is shown as it prints, so a failure is seen when it happens
-    /// (1.6 to 2.1 s through the gateway on a check that fails at once, against 52 s when the output was held).
+    /// Mark streamed output so the caller knows when it can see failures and when a local retry may follow.
     #[test]
     fn the_output_comes_as_it_prints_under_a_mark_that_says_so() {
         assert_eq!(DELIVERY, Delivery::Streamed);
@@ -1195,9 +1192,8 @@ mod tests {
         assert_eq!(outcome(Err(stopped), false), Remote::Stopped);
     }
 
-    /// Film 3, 2026-12-01: an integration test went to the hosted runner, failed there for the host's own reasons and
-    /// ran again here, inside `2>&1 | grep -E ...`. The pipe took the line that said so, the agent saw FAIL then PASS
-    /// and ran the test twice more (46 s). The hook after the command now says what happened, whatever the pipe kept.
+    /// Report the local retry from the post-command hook even if a shell pipe filtered out
+    /// the runner's notice. Otherwise the caller may repeat a check that already finished.
     #[test]
     fn a_hosted_run_that_was_dropped_and_run_here_is_never_silent() {
         let tmp = tempfile::tempdir().unwrap();

@@ -2214,8 +2214,7 @@ fn set_submission_content(
 /// prompt): the future is dropped wherever it stands. Dropped between the
 /// reservation and its outcome, it left a receipt that said `reserved` with no
 /// job, which kept its paths out of every later upload until it expired, five
-/// minutes on and only if a drain ran by then (ticket f5d0441c: 11 of 12
-/// edited files never reached the index that session). Dropped before
+/// minutes later and only if a drain ran by then. Dropped before
 /// [`ReservationHold::settle`], the hold releases the reservation at once: the
 /// receipt goes and the exact dirty versions stay, so the next drain sends
 /// them. Sending the same bytes twice is safe; a job the server did accept is
@@ -2996,10 +2995,8 @@ pub async fn observe_shell_changes(cwd: &str, budget: Duration, always_flush: bo
     // The end of a turn flushes every checkout under `cwd`, as it did before.
     let flush_root = if always_flush { cwd } else { root.as_str() };
     if observation.queued() > 0 || always_flush {
-        // What was queued is sent by a process of its own: the upload held
-        // the hook after a shell command that changed files for 1.7 to 3.5 s
-        // (13.9 s of one recorded session), and the end of a turn for 1.2 s.
-        // A search that follows waits for it (`drain_now_sync`).
+        // Upload in the background so a shell edit or turn end can return promptly.
+        // The next search waits for pending edits in `drain_now_sync`.
         if !super::post_tool_use::spawn_queued_flush(flush_root) {
             flush_best_effort(flush_root, budget.saturating_sub(started.elapsed())).await;
         }
@@ -3028,9 +3025,7 @@ pub async fn drain_now_sync(root: &str, budget: Duration) {
 /// How often a wait for an upload in flight looks at the ledger again.
 const IN_FLIGHT_POLL: Duration = Duration::from_millis(25);
 
-/// The longest a search waits for an edit's upload that is still on its way:
-/// what the slowest first edit of a file cost when the edit hook sent it
-/// itself (3.6 s in recorded sessions).
+/// Give a pending upload time to finish without blocking search indefinitely.
 const IN_FLIGHT_SEARCH_WAIT: Duration = Duration::from_secs(4);
 
 /// Whether a process is sending edits of a checkout under `filter` (or above

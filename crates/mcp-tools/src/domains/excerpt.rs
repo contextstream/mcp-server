@@ -282,10 +282,8 @@ fn ends_sentence(chars: &[char], at: usize) -> bool {
 /// The call that returns a row's record, when an answer names one.
 ///
 /// Only one kind of row gets a call: a decision node, read with `get_node`.
-/// `memory_excerpt_tests` runs the call an answer names, from a caller that
-/// has no session and no default workspace, against API responses in the
-/// recorded shape, and gets the row's whole text back. An event, a doc, a
-/// transcript and every other row get no call.
+/// The call carries enough scope to fetch the full text even when the caller
+/// has no session or default workspace. Other row kinds have no read call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadCall<'a> {
     /// No call is named.

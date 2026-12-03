@@ -5,12 +5,9 @@
 //! cache for it yet; everything else runs here, and
 //! `CONTEXTSTREAM_HOSTED_TOOLS=always` sends every supported check.
 //!
-//! Until 1.0.131 every command a hosted tool's patterns matched was sent,
-//! whatever it was. In recorded sessions on a repository whose toolchain and
-//! build cache were on the machine, that sent `gofmt -l` (1.2 to 1.4 s there,
-//! a few hundredths of a second here), `go build` and single-package unit
-//! tests (2.4 to 11.5 s there, 2.3 to 4.9 s here), and a test the host could
-//! not run was run there, failed, and run again here.
+//! Use the local toolchain and build cache for checks they can serve quickly.
+//! Sending them to a remote runner adds a round trip and can repeat work
+//! when the remote environment cannot run the check.
 //!
 //! The decision ([`decide`]) is made from evidence only, in this order:
 //!
@@ -1207,7 +1204,7 @@ mod tests {
         };
         let mut store = Store::default();
 
-        // What the recorded sessions sent to the hosted runner, all of it faster here.
+        // A local Go toolchain can serve these checks from the warm checkout.
         for command in [
             "gofmt -l models services routers modules",
             "go build ./...",

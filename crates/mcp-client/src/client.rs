@@ -1468,7 +1468,7 @@ tokio::task_local! {
     /// transport layer. Lets tools attach a durable session identity to
     /// backend calls (init scope persistence, search scope rehydration) so
     /// scope survives gateway pod restarts and multi-replica routing where
-    /// in-memory SessionState does not (audit 2026-07-17).
+    /// in-memory SessionState does not.
     static TASK_MCP_SESSION_ID: String;
 }
 
@@ -22320,7 +22320,7 @@ pub struct SearchParams {
     pub hot_paths_hint: Option<HotPathsHint>,
     /// Durable session identity (MCP session id on hosted transports). Lets
     /// the backend rehydrate the session's init-resolved scope when the
-    /// request carries no project_id (audit 2026-07-17).
+    /// request carries no project_id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     /// `Some(false)` asks the API not to search the workspaces linked to this

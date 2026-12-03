@@ -18,8 +18,7 @@ use super::common::{extract_cwd, load_config, post_memory_event};
 use super::{read_stdin_json, write_stdout_json, HookOutput};
 
 const FAILURE_COUNTERS_FILE: &str = ".contextstream/hook-failure-counts.json";
-/// Cap machine-global counter cardinality (architectural review 2026-07-29:
-/// 722 unique keys keyed by raw error text never converged).
+/// Bound the shared counter file so distinct failures cannot grow it indefinitely.
 const MAX_FAILURE_COUNTER_ENTRIES: usize = 200;
 /// Failures of one class closer together than this are one mistake: the
 /// calls of a parallel batch fail within moments of each other.

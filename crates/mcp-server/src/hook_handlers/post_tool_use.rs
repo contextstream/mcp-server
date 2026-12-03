@@ -1415,16 +1415,10 @@ async fn capture_exit_plan_mode(
 /// The hook's name for the detached process that sends recorded edits to the
 /// live index (`contextstream-mcp hook live-index-push`, its job on stdin).
 ///
-/// Until 1.0.131 the edit hook sent each edited file itself and waited for
-/// the answer: an ownership check, the upload, then a drain of up to 1.2 s.
-/// In recorded sessions on a 6,469-file repository that held the first edit of
-/// every file for 0.9 to 3.6 s (PostToolUse on Edit and Write: 5.8 s, 12.2 s
-/// and 26.0 s of three sessions), and a hook the editor stopped at its time
-/// limit left its upload half made. Now the hook records the edit in the
-/// ledger, which is local and durable, starts this process and returns. A
-/// search that follows waits for an upload still on its way
-/// (`dirty_drain::drain_now_sync`), so it finds what was just written, as it
-/// did when the edit itself waited.
+/// The edit hook records the change in the local ledger before starting the
+/// sender. The edit survives a hook timeout and the editor can continue
+/// without waiting for the network. A subsequent search waits for pending
+/// uploads in `dirty_drain::drain_now_sync`.
 pub(crate) const LIVE_INDEX_PUSH_HOOK: &str = "live-index-push";
 
 /// How long the detached process may spend on what an upload left to send.
@@ -2092,10 +2086,8 @@ mod tests {
         fs2::FileExt::unlock(&lock).unwrap();
     }
 
-    /// Film 3, 2026-12-01: PostToolUse on Edit and Write held the first edit of
-    /// every file for 0.9 to 3.6 s, because the hook sent the file to the index
-    /// itself and waited for the answer. The edit is now recorded and handed to
-    /// a process of its own; the hook makes no network call.
+    /// The edit hook records the file locally and hands it to the sender so
+    /// network delays do not hold up the editor.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_edit_is_recorded_and_handed_to_the_sender_without_a_network_call() {

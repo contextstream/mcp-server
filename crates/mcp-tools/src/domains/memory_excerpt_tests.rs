@@ -3,7 +3,7 @@
 //! how much is shown and names the call that reads the record when there is
 //! one.
 //!
-//! The rows are in the shape recorded from the API (`excerpt_test_support`).
+//! Shared fixtures exercise the API response format.
 
 use super::render_decisions_envelope;
 use crate::domains::excerpt_test_support::{
@@ -34,12 +34,11 @@ fn marker_lines(text: &str) -> Vec<&str> {
 
 #[test]
 fn the_recorded_decision_is_shown_whole() {
-    // The recorded answer: one decision of 400 characters. It showed the
-    // first 200, cut inside a word, in an answer of 533 characters.
+    // Show the entire decision when it fits in the answer.
     let details = recorded_length_text();
     assert_eq!(details.chars().count(), 400);
     let text = rendered(vec![decision_row(&details)]);
-    assert_eq!(text.chars().count(), 733, "533 before");
+    assert_eq!(text.chars().count(), 733, "full decision in list");
     assert_eq!(
         text,
         format!(

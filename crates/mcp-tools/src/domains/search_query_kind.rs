@@ -866,11 +866,8 @@ pub(crate) fn searched_as_text_hint(query: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
 
-    /// Queries labelled by what a person would say each one is: every
-    /// example of the review of the first three attempts at this (in both
-    /// directions), the 58 questions of a search scorecard on a public Go
-    /// repository, and others written to cover paths on both platforms,
-    /// URLs, code expressions, error messages, log lines and other languages.
+    /// Classify each whole query so that literal names, paths and prose reach
+    /// their intended search modes even when they contain pattern syntax.
     const CORPUS: &[(QueryKind, &[&str])] = &[
         // A glob as a whole, one word or several.
         (

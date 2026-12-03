@@ -3700,9 +3700,8 @@ mod auto_mode_tests {
         assert!(whole_query_found_literally(copied, &fragment));
     }
 
-    /// Auto sends a query to pattern mode only when it is a pattern as a
-    /// whole, and a name written with separators to exact text. The cases
-    /// are those a review found wrong in both directions.
+    /// Only a whole pattern selects pattern mode. Names with separators need
+    /// exact text so their punctuation is matched literally.
     #[test]
     fn auto_routes_patterns_names_and_everything_else_apart() {
         for pattern in [
@@ -15407,8 +15406,7 @@ mod strict_answer_tests {
         assert!(literal.verified(&partial).is_none());
     }
 
-    /// Rows a review found dropped and then called "no match": each is a
-    /// match the row's own data shows.
+    /// Keep a row when its own data shows a match so search does not report a false miss.
     #[test]
     fn a_row_whose_data_shows_a_match_is_kept() {
         let keyword = RowVerifier::new("handle_upload", SearchMode::Keyword);

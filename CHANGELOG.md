@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.138
 
 - `session_capture` takes two optional arguments, `rationale` (a string) and `alternatives` (a list of strings; an `{option, rejected_reason}` object is taken too), and sends them with the event in `metadata.decision`, where the API reads a decision's rationale and alternatives. `session(action="capture")` sends them too when it stores the capture as an event, whatever the event's type; a decision with a rationale still goes to the typed decision create, as before, and when the API has no typed route the event it falls back to now carries `metadata.decision` as well as the provenance it had. `memory(action="create_decision")` shares that fallback, so its fallback event carries `metadata.decision` too. A capture without the two arguments sends the same request as before.
 - The answer's text is unchanged. Its structured content is the event the API returned, as before, so it holds the reason when the API returns the event's metadata.
@@ -14,6 +14,7 @@
 - The line names a call for one kind of row only: in a decisions list, a decision node of the listed workspace whose text shown is its `details`, as `memory(action="get_node", node_id="...", workspace_id="...")`. An event-sourced decision, a row of a linked or another workspace, a deleted row, a rationale and every recalled row (events, decisions, docs, transcripts, snapshots) get no call. A recalled row that is cut gives its id instead (`; id: ...`), so the record can be found again.
 - One of these answers shows up to 18,000 characters of the texts longer than 200 characters as described above. From the first such text that does not fit, each such text shows its first 200 characters at most, cut the same way (at a sentence or word end), as much as it showed before this change, and its line says so and how to read more: the call or id above, and in a decisions list `the list goes on from here with offset=N`. So the texts longer than 200 characters take at most 18,000 characters plus 200 per row after the limit is reached. A text of up to 200 characters (a rationale too) is shown whole whatever the answer holds and is not counted against the limit. The limit is on these texts, not on the size of the answer: titles, ids, dates and a recall's code matches are outside it.
 - Rows, their ids, their order and the structured content of these answers are unchanged. A text of up to 200 characters arrives exactly as it did, except a rationale of 161 to 200 characters, which is now shown whole (it was cut at 160). A row text that itself starts with `[` cannot be told from the line under it by its first character. In a recall that is answered with grounding labels instead of row text (when its grounding selection is not in shadow mode), none of this text is shown, as before.
+- `questions(action="tables")` lists the decision tables you can see, each with its `table_id`, rows, questions and first columns; a saved question runs over one with `source={"kind": "table", "table_id": "..."}`.
 
 ## 1.0.137
 

@@ -1,5 +1,6 @@
 //! Search domain tools: semantic, hybrid, keyword, pattern, exhaustive, refactor, team.
 
+use crate::domains::search_query_kind::{classify_query, quoted_literal, QueryKind};
 use async_trait::async_trait;
 use mcp_client::stage_timings::{record_stage, record_stage_ms};
 use mcp_client::{
@@ -452,7 +453,7 @@ fn search_cache_key_at(
     }
 
     let mut canonical = Vec::new();
-    append_cache_text(&mut canonical, "version", Some("search-cache-v5"));
+    append_cache_text(&mut canonical, "version", Some("search-cache-v6"));
     // What linked workspaces add to an answer follows the links: a change of a link
     // changes the key (#487).
     append_cache_text(
@@ -504,6 +505,39 @@ fn search_cache_key_at(
         &mut canonical,
         "output_format",
         shapers.output_format.as_deref(),
+    );
+    // The format the answer is presented in, which can differ from the one
+    // the API was asked for (`minimal` with content asks the API for `full`).
+    let presentation_format = input
+        .output_format
+        .as_deref()
+        .map(|format| format.trim().to_ascii_lowercase());
+    append_cache_text(
+        &mut canonical,
+        "presentation_format",
+        presentation_format.as_deref(),
+    );
+    // Only an answer whose mode the tool chose says which mode it chose.
+    let mode_left_to_tool = match input.mode.as_deref().map(str::trim) {
+        Some(mode) => mode.is_empty() || mode.eq_ignore_ascii_case("auto"),
+        None => true,
+    };
+    append_cache_text(
+        &mut canonical,
+        "mode_selection",
+        Some(if mode_left_to_tool { "tool" } else { "caller" }),
+    );
+    // The compact and the complete answer of one search are two answers.
+    append_cache_text(
+        &mut canonical,
+        "answer_shape",
+        Some(if mode == SearchMode::Guided {
+            "guided"
+        } else if search_answer_is_strict(input) {
+            "strict"
+        } else {
+            "complete"
+        }),
     );
     append_cache_text(&mut canonical, "context_lines", context_lines.as_deref());
     append_cache_text(
@@ -1398,6 +1432,25 @@ fn search_text_output_budget() -> usize {
         .unwrap_or(SEARCH_TEXT_OUTPUT_BUDGET_DEFAULT)
 }
 
+/// The room the text's rows and paths really have: the text budget, and no
+/// more than what the whole answer's size limit leaves beside the structured
+/// half at its cap and a reserve for the notices and sections that follow
+/// the rows and for the text's JSON escaping. Within it the text's own cut
+/// fires (with its header and offset) and the final size cut never has to
+/// cut text.
+fn search_text_row_budget() -> usize {
+    const TEXT_ENVELOPE_RESERVE: usize = 3_000;
+    let wire = search_tool_result_wire_budget();
+    let structured_cap =
+        search_structured_output_budget().min((wire / 2).max(SEARCH_STRUCTURED_OUTPUT_BUDGET_MIN));
+    search_text_output_budget()
+        .min(
+            wire.saturating_sub(structured_cap)
+                .saturating_sub(TEXT_ENVELOPE_RESERVE),
+        )
+        .max(2_000)
+}
+
 /// Structured content is billed to the same agent context window as text, so
 /// it needs its own hard envelope. Keep the default aligned with rendered text
 /// while capping the override below the historical 200k harness ceiling.
@@ -1971,8 +2024,17 @@ fn compact_search_result_value(value: &Value) -> Value {
         "content",
         "snippet",
         "text",
+        // Whose project the row is from, that the server did not check it,
+        // and that the tool found it itself: a row is dropped before these
+        // are.
+        "project_id",
+        "unverified",
+        "source",
+        // The row's place in the API's page, until the cut has run.
+        API_ROW_KEY,
     ];
     const METADATA_FIELDS: &[&str] = &[
+        API_ROW_KEY,
         "start_line",
         "end_line",
         "symbol",
@@ -1980,6 +2042,11 @@ fn compact_search_result_value(value: &Value) -> Value {
         "content_hash",
         "path",
         "duplicate_count",
+        // What the server checked of the row.
+        "literal_match",
+        "literal_verified",
+        "content_start_line",
+        "exact_search_only",
     ];
 
     let mut compact = serde_json::Map::new();
@@ -2047,8 +2114,10 @@ fn hard_search_result_value(value: &Value) -> Value {
         ("breadcrumb", 240),
         ("origin", 64),
         ("source_type", 64),
+        ("project_id", 64),
+        ("source", 64),
     ];
-    const SCALAR_FIELDS: &[&str] = &["start_line", "end_line", "score"];
+    const SCALAR_FIELDS: &[&str] = &["start_line", "end_line", "score", "unverified", API_ROW_KEY];
     let mut compact = serde_json::Map::new();
     for (field, max_chars) in STRING_FIELDS {
         if let Some(Value::String(text)) = source.get(*field) {
@@ -2066,7 +2135,79 @@ fn hard_search_result_value(value: &Value) -> Value {
             compact.insert((*field).to_string(), value);
         }
     }
+    // What the server checked of the row stays with it at every level.
+    let checked: serde_json::Map<String, Value> = ["literal_match", "literal_verified"]
+        .iter()
+        .filter_map(|field| {
+            let value = source.get("metadata")?.get(*field)?;
+            Some(((*field).to_string(), bounded_scalar(value, 32)?))
+        })
+        .collect();
+    if !checked.is_empty() {
+        compact.insert("metadata".to_string(), Value::Object(checked));
+    }
     Value::Object(compact)
+}
+
+/// The paths a deeper level of the structured size cut keeps, and the
+/// entries of a caveat list (path notes, linked workspaces) beside them.
+const COMPACT_PATHS_KEPT: usize = 20;
+
+/// The caveats of a compact answer, bounded: what says how far the rows can
+/// be trusted is kept at every level of the size budget, with each string
+/// cut to `max_chars` (the cut is marked). A row is dropped before a caveat
+/// is.
+fn bounded_caveats(source: &Value, max_chars: usize) -> serde_json::Map<String, Value> {
+    const CAVEATS: &[&str] = &[
+        "literal_match",
+        "searched_also",
+        "linked_workspaces",
+        "related_projects_skipped",
+        "checkout_note",
+        "mode_note",
+        "query_note",
+        "confidence",
+        "local_changes",
+        "path_notes",
+        "project_index_state",
+        "scope_reason",
+        "scope_widened",
+    ];
+    fn bounded(value: &Value, max_chars: usize, depth: usize) -> Value {
+        match value {
+            Value::String(text) => Value::String(truncate_json_string(text, max_chars)),
+            // As many entries as the paths level keeps paths, so every
+            // kept path keeps its note.
+            Value::Array(items) if depth < 3 => Value::Array(
+                items
+                    .iter()
+                    .take(COMPACT_PATHS_KEPT)
+                    .map(|item| bounded(item, max_chars, depth + 1))
+                    .collect(),
+            ),
+            Value::Object(object) if depth < 3 => Value::Object(
+                object
+                    .iter()
+                    .take(12)
+                    .map(|(key, item)| {
+                        (
+                            truncate_json_string(key, 64),
+                            bounded(item, max_chars, depth + 1),
+                        )
+                    })
+                    .collect(),
+            ),
+            Value::Array(_) | Value::Object(_) => Value::Null,
+            scalar => scalar.clone(),
+        }
+    }
+    CAVEATS
+        .iter()
+        .filter_map(|key| {
+            let value = source.get(*key).filter(|value| !value.is_null())?;
+            Some(((*key).to_string(), bounded(value, max_chars, 0)))
+        })
+        .collect()
 }
 
 fn insert_structured_budget_report(
@@ -2155,13 +2296,26 @@ fn fit_search_result_rows(
     // probe serializes once, so 300 rows need at most ten probes instead of
     // hundreds of pop + report stabilization cycles.
     let target = max_bytes.saturating_sub(64);
+    // The rows a cut keeps are the API's first rows of the page, shown in
+    // the answer's order: then the next page starts at the first row left
+    // out. Rows the API did not send (found locally) are the first to go.
+    let mut priority: Vec<usize> = (0..all_results.len()).collect();
+    priority.sort_by_key(|index| api_row_of(&all_results[*index]).unwrap_or(u64::MAX));
+    let keep = |count: usize| -> Vec<Value> {
+        let mut chosen: Vec<usize> = priority[..count].to_vec();
+        chosen.sort_unstable();
+        chosen
+            .into_iter()
+            .map(|index| all_results[index].clone())
+            .collect()
+    };
     let mut low = 1usize;
     let mut high = all_results.len();
     let mut best = 1usize;
     while low <= high {
         let middle = low + (high - low) / 2;
         if let Some(results) = value.get_mut("results").and_then(Value::as_array_mut) {
-            *results = all_results[..middle].to_vec();
+            *results = keep(middle);
         }
         insert_structured_budget_report(value, max_bytes, bytes_before, original_results);
         if serialized_json_size_capped_counted(value, target, stats).bytes <= target {
@@ -2175,7 +2329,7 @@ fn fit_search_result_rows(
         }
     }
     if let Some(results) = value.get_mut("results").and_then(Value::as_array_mut) {
-        *results = all_results[..best].to_vec();
+        *results = keep(best);
     }
 }
 
@@ -2393,19 +2547,27 @@ fn budget_search_structured_value_impl(
                     paths
                         .iter()
                         .filter_map(Value::as_str)
-                        .take(20)
+                        .take(COMPACT_PATHS_KEPT)
                         .map(|path| Value::String(truncate_json_string(path, 512)))
                         .collect(),
                 ),
             );
         }
         if let Some(results) = source.get("results").and_then(Value::as_array) {
+            // The row with the first place in the API's page, so the next
+            // page starts after it.
+            let first = results
+                .iter()
+                .min_by_key(|row| api_row_of(row).unwrap_or(u64::MAX))
+                .cloned();
             minimal.insert(
                 "results".to_string(),
-                Value::Array(results.iter().take(1).cloned().collect()),
+                Value::Array(first.into_iter().collect()),
             );
         }
     }
+    // The caveats are kept while a row is: bounded, never dropped.
+    minimal.extend(bounded_caveats(&compact, 240));
     let mut minimal = Value::Object(minimal);
     insert_structured_budget_report(&mut minimal, max_bytes, bytes_before, original_results);
     if refresh_structured_budget_report(&mut minimal, stats) <= max_bytes {
@@ -2433,6 +2595,11 @@ fn budget_search_structured_value_impl(
         "has_more",
         "next_offset",
         "count_is_lower_bound",
+        // What says how far the surviving row can be trusted.
+        "mode",
+        "fallback_used",
+        "fallback_reason",
+        "scope_valid",
         "continuation_unavailable",
         "continuation_protocol_violation",
         "continuation_cursor_bytes",
@@ -2459,6 +2626,7 @@ fn budget_search_structured_value_impl(
             hard_object.insert(field.to_string(), compact_essential_control(field, value));
         }
     }
+    hard_object.extend(bounded_caveats(&minimal, 160));
     hard_object.insert(
         "paths".to_string(),
         Value::Array(first_path.into_iter().collect()),
@@ -2485,7 +2653,14 @@ fn budget_search_structured_value_impl(
             result.retain(|field, _| {
                 matches!(
                     field.as_str(),
-                    "id" | "file_path" | "path" | "start_line" | "end_line" | "location"
+                    "id" | "file_path"
+                        | "path"
+                        | "start_line"
+                        | "end_line"
+                        | "location"
+                        | "project_id"
+                        | "unverified"
+                        | "source"
                 )
             });
         }
@@ -2520,12 +2695,19 @@ fn budget_search_structured_value_impl(
                         break;
                     }
                 }
-                for field in ["start_line", "end_line"] {
+                for field in ["start_line", "end_line", "unverified", API_ROW_KEY] {
                     if let Some(value) =
                         source.get(field).and_then(|value| bounded_scalar(value, 0))
                     {
                         essential.insert(field.to_string(), value);
                     }
+                }
+                // Whose row it is, in its fixed bound.
+                if let Some(Value::String(project)) = source.get("project_id") {
+                    essential.insert(
+                        "project_id".to_string(),
+                        Value::String(truncate_json_string(project, 64)),
+                    );
                 }
             }
             Value::Object(essential)
@@ -2574,6 +2756,9 @@ fn budget_search_structured_value_impl(
         .map(Value::Object);
     let mut absolute = serde_json::json!({
         "next_cursor": cursor.clone(),
+        // What the answer is: its mode and how many rows it has.
+        "mode": hard.get("mode").and_then(|value| bounded_scalar(value, 32)),
+        "total": hard.get("total").and_then(|value| bounded_scalar(value, 0)),
         "continuation_unavailable": continuation_unavailable.clone(),
         "continuation_protocol_violation": continuation_protocol_violation.clone(),
         "index_trust": essential_index_trust.clone(),
@@ -2713,6 +2898,33 @@ fn fit_search_text_to_wire(text: &str, structured: &Value, max_wire_bytes: usize
 /// exact serialized JSON bytes for `ToolResult`; it is intentionally described
 /// as a transport proxy rather than tokenizer truth.
 fn budget_search_tool_payload_at_limit(
+    text: String,
+    mut structured: Value,
+    max_wire_bytes: usize,
+) -> (String, Value) {
+    // The page this answer shows, and its rows and paths before any cut.
+    let page = structured
+        .as_object_mut()
+        .and_then(|object| object.remove(PAGE_KEY));
+    let rows_before: Vec<u64> = structured
+        .get("results")
+        .and_then(Value::as_array)
+        .map(|rows| rows.iter().filter_map(api_row_of).collect())
+        .unwrap_or_default();
+    let paths_before = structured
+        .get("paths")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let (text, mut structured) =
+        budget_search_tool_payload_fitted(text, structured, max_wire_bytes);
+    if let Some(page) = page.as_ref() {
+        settle_cut_continuation(&mut structured, page, &rows_before, paths_before);
+    }
+    strip_api_row_tags(&mut structured);
+    (text, structured)
+}
+
+fn budget_search_tool_payload_fitted(
     text: String,
     structured: Value,
     max_wire_bytes: usize,
@@ -2937,6 +3149,11 @@ fn search_exact_fail_honest_result(
     fallback
 }
 
+/// Known limit (open): under exact token enforcement (off by default) this
+/// calls the payload budget again at a smaller limit on an answer whose row
+/// places were already removed, so a row cut there is cut in the answer's
+/// order and `next_offset` is not moved: the rows between are skipped. Fix
+/// that before switching enforcement on.
 fn apply_search_wire_tokenizer_at_limit(
     result: ToolResult,
     policy: &SearchWireTokenizerPolicy,
@@ -3429,6 +3646,11 @@ fn looks_like_symbol_anchor_query(query: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
+    // A question is ranked by the API whatever it mentions: one that names
+    // a symbol is not a lookup of that symbol.
+    if classify_query(trimmed) == QueryKind::Sentence {
+        return false;
+    }
     if is_glob_like(trimmed) || has_regex_characters(trimmed) {
         return false;
     }
@@ -3887,17 +4109,55 @@ fn score_confidence_band(score: Option<f64>) -> &'static str {
     }
 }
 
-/// Whether the server returned this row without checking it against the
-/// query's regex (`metadata.literal_verified: false`). Its pattern lane can't
-/// run a regex with `\b`, `\s`, `\w`, `\d`, `.*`, `|` or `(?`, so it returns
-/// rows that share words with the pattern and marks them (#364).
-fn row_is_regex_unchecked(item: &mcp_types::api::SearchResult) -> bool {
-    item.metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("literal_verified"))
-        .and_then(Value::as_bool)
-        == Some(false)
+/// What the server's check of a row against the query found, read from the
+/// two fields it sends. The ranked lanes (keyword, hybrid) label every row:
+/// `literal_match` names what holds the text and `literal_verified` is true,
+/// or `literal_match` is "none" and `literal_verified` false when the row does
+/// not hold it. The pattern lane sends `literal_verified` alone, false for a
+/// row it did not check against the regex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowCheck {
+    /// Checked: the row holds the text (or matches the pattern).
+    Holds,
+    /// Checked: the row does not hold the text.
+    Lacks,
+    /// Not checked against the query.
+    Unchecked,
+    /// The server said nothing.
+    Unknown,
 }
+
+pub(crate) fn row_check(metadata: Option<&Value>) -> RowCheck {
+    let label = metadata
+        .and_then(|metadata| metadata.get("literal_match"))
+        .and_then(Value::as_str);
+    let verified = metadata
+        .and_then(|metadata| metadata.get("literal_verified"))
+        .and_then(Value::as_bool);
+    match (label, verified) {
+        (Some("none"), _) => RowCheck::Lacks,
+        (Some(_), _) | (None, Some(true)) => RowCheck::Holds,
+        (None, Some(false)) => RowCheck::Unchecked,
+        (None, None) => RowCheck::Unknown,
+    }
+}
+
+/// Whether the server returned this row without checking it against the
+/// query (`literal_verified: false` with no `literal_match` label). Its
+/// pattern lane can't run a regex with `\b`, `\s`, `\w`, `\d`, `.*`, `|` or
+/// `(?`, so it returns rows that share words with the pattern and marks them
+/// (#364). A row labelled `none` was checked: it does not hold the text.
+fn row_is_regex_unchecked(item: &mcp_types::api::SearchResult) -> bool {
+    row_check(item.metadata.as_ref()) == RowCheck::Unchecked
+}
+
+/// Whether the server checked this row and found it does not hold the text.
+fn row_lacks_text(item: &mcp_types::api::SearchResult) -> bool {
+    row_check(item.metadata.as_ref()) == RowCheck::Lacks
+}
+
+/// The mark of a row the server checked and found without the query's text.
+const LACKS_TEXT_ROW_LABEL: &str = "[does not hold the query text]";
 
 /// How many rows of a page the server did not check against the regex.
 fn regex_unchecked_rows(results: &[mcp_types::api::SearchResult]) -> usize {
@@ -3909,6 +4169,10 @@ fn regex_unchecked_rows(results: &[mcp_types::api::SearchResult]) -> usize {
 
 /// The mark on a row the server did not check against the regex.
 const REGEX_UNCHECKED_ROW_LABEL: &str = "[related, not checked against the regex]";
+
+/// The mark of a row the server did not check, in a search that is not a
+/// pattern.
+const UNCHECKED_ROW_LABEL: &str = "[not checked against the query]";
 
 /// The header of a page with rows the server did not check against the regex:
 /// those are related rows, not results, and a pattern without the regex
@@ -4141,7 +4405,8 @@ fn search_answer_is_cacheable(result: &SearchResponse) -> bool {
         .and_then(|summary| summary.get("complete"))
         .and_then(Value::as_bool)
         == Some(false);
-    has_rows && index_ready && !literal_partial
+    // A degraded answer (a fallback ranking) is not kept for a repeat.
+    has_rows && index_ready && !literal_partial && result.degraded != Some(true)
 }
 
 /// Whether the server's literal check read every indexed file and found the
@@ -4164,10 +4429,16 @@ fn literal_empty_page_message(result: &SearchResponse) -> Option<&'static str> {
     let summary = result.literal_match.as_ref()?;
     if summary.get("complete").and_then(Value::as_bool) != Some(true) {
         Some("Literal check is incomplete; absence has not been established. Check project(action=\"index_status\") and retry.\n")
-    } else if summary.get("found").and_then(Value::as_bool) == Some(true) {
-        Some("No rows on this page; the [LITERAL] line above counts the matching lines.\n")
     } else {
-        Some("No literal matches.\n")
+        match summary.get("found").and_then(Value::as_bool) {
+            Some(true) => {
+                Some("No rows on this page; the [LITERAL] line counts the matching lines.\n")
+            }
+            Some(false) => Some("No literal matches.\n"),
+            // A complete scan that does not say what it found states no
+            // absence: the ordinary miss is said instead.
+            None => None,
+        }
     }
 }
 
@@ -4278,7 +4549,7 @@ fn recommend_search_mode(query: &str, default_mode: Option<&str>) -> (SearchMode
         );
     }
 
-    if is_glob_like(trimmed) || has_regex_characters(trimmed) {
+    if classify_query(trimmed).is_pattern() {
         return (SearchMode::Pattern, "Detected glob/regex pattern.");
     }
 
@@ -4296,9 +4567,7 @@ fn recommend_search_mode(query: &str, default_mode: Option<&str>) -> (SearchMode
 
     // ── Soft heuristics: only apply when crawl is NOT the default ───────
 
-    let quoted = (trimmed.starts_with('"') && trimmed.ends_with('"'))
-        || (trimmed.starts_with('\'') && trimmed.ends_with('\''));
-    if quoted {
+    if quoted_literal(trimmed).is_some() {
         return (SearchMode::Keyword, "Detected quoted exact-match query.");
     }
 
@@ -4316,6 +4585,13 @@ fn recommend_search_mode(query: &str, default_mode: Option<&str>) -> (SearchMode
         );
     }
 
+    if classify_query(trimmed) == QueryKind::Symbol {
+        return (
+            SearchMode::Keyword,
+            "Detected a name written with separators (a key, a header, a path); keyword finds the exact text.",
+        );
+    }
+
     if prefers_hybrid_for_code_location_query(trimmed) {
         return (
             SearchMode::Hybrid,
@@ -4323,7 +4599,9 @@ fn recommend_search_mode(query: &str, default_mode: Option<&str>) -> (SearchMode
         );
     }
 
-    let starts_with_question = QUESTION_WORDS.iter().any(|w| lower.starts_with(w));
+    // The first word, not its first letters: `island` is no question.
+    let first_word = lower.split_whitespace().next().unwrap_or_default();
+    let starts_with_question = QUESTION_WORDS.contains(&first_word);
     if starts_with_question || trimmed.ends_with('?') {
         if contains_code_identifiers(trimmed) || contains_ui_component_terms(&lower) {
             return (
@@ -5176,30 +5454,16 @@ fn merge_api_index_hints(
     }
 }
 
-fn strip_wrapping_delimiters(value: &str) -> &str {
-    let trimmed = value.trim();
-    if trimmed.len() >= 2 {
-        let first = trimmed.chars().next();
-        let last = trimmed.chars().last();
-        if matches!(
-            (first, last),
-            (Some('"'), Some('"')) | (Some('\''), Some('\'')) | (Some('`'), Some('`'))
-        ) {
-            return &trimmed[1..trimmed.len() - 1];
-        }
+/// The query without the quotes of a quoted literal; anything else as it is.
+fn strip_wrapping_delimiters(value: &str) -> std::borrow::Cow<'_, str> {
+    match quoted_literal(value) {
+        Some(literal) => std::borrow::Cow::Owned(literal),
+        None => std::borrow::Cow::Borrowed(value.trim()),
     }
-    trimmed
 }
 
 fn has_wrapping_delimiters(value: &str) -> bool {
-    let trimmed = value.trim();
-    if trimmed.len() < 2 {
-        return false;
-    }
-    matches!(
-        (trimmed.chars().next(), trimmed.chars().last()),
-        (Some('"'), Some('"')) | (Some('\''), Some('\'')) | (Some('`'), Some('`'))
-    )
+    quoted_literal(value).is_some()
 }
 
 fn strip_trailing_line_suffix(value: &str) -> String {
@@ -5796,11 +6060,13 @@ fn read_recorded_dirty_file_hints(folder_path: &str) -> Vec<DirtyFileHint> {
                 return None;
             }
 
+            // A file recorded for a parent folder that is not inside this
+            // checkout is not one of its changes, and its absolute path is
+            // never shown.
             let display_path = Path::new(abs_path)
                 .strip_prefix(folder)
                 .ok()
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|| abs_path.to_string());
+                .map(|p| p.to_string_lossy().replace('\\', "/"))?;
 
             Some(DirtyFileHint {
                 absolute_path: abs_path.clone(),
@@ -7257,28 +7523,13 @@ fn is_access_denied_error(err: &Error) -> bool {
 }
 
 fn extract_quoted_literal(query: &str) -> Option<String> {
-    let trimmed = query.trim();
-    if trimmed.len() < 2 {
-        return None;
-    }
-
-    let starts_double = trimmed.starts_with('"') && trimmed.ends_with('"');
-    let starts_single = trimmed.starts_with('\'') && trimmed.ends_with('\'');
-    if !starts_double && !starts_single {
-        return None;
-    }
-
-    let literal = trimmed[1..trimmed.len() - 1].trim();
-    if literal.is_empty() {
-        None
-    } else {
-        Some(literal.to_string())
-    }
+    quoted_literal(query)
 }
 
+/// The text a symbol or keyword search sends: a quoted literal's text, else
+/// the query as it is.
 fn normalized_symbol_retry_query(query: &str) -> String {
-    extract_quoted_literal(query)
-        .unwrap_or_else(|| strip_wrapping_delimiters(query).trim().to_string())
+    quoted_literal(query).unwrap_or_else(|| query.trim().to_string())
 }
 
 fn escape_regex_literal(input: &str) -> String {
@@ -7838,8 +8089,11 @@ fn format_result_line(
 }
 
 fn normalize_paths_output(result: &mut SearchResponse) {
+    // One entry per file of each project: two projects can hold a file of
+    // the same name. Whose project a path is from and whether the server
+    // checked it are captured here, before the rows become paths.
     let mut seen = HashSet::new();
-    let mut normalized_paths = Vec::new();
+    let mut entries: Vec<(String, Option<String>, bool)> = Vec::new();
 
     for item in &result.results {
         if let Some(path) = item.file_path.as_deref() {
@@ -7847,9 +8101,27 @@ fn normalize_paths_output(result: &mut SearchResponse) {
             if trimmed.is_empty() {
                 continue;
             }
-            let key = normalize_paths_output_key(trimmed);
-            if seen.insert(key) {
-                normalized_paths.push(trimmed.to_string());
+            let project = result_row_project_id(item).map(str::to_string);
+            let key = (
+                project.clone().unwrap_or_default().to_ascii_lowercase(),
+                normalize_paths_output_key(trimmed),
+            );
+            let unchecked = row_is_regex_unchecked(item);
+            if seen.insert(key.clone()) {
+                entries.push((trimmed.to_string(), project, unchecked));
+            } else if unchecked {
+                // A file is unchecked when one of its rows is.
+                if let Some(entry) = entries.iter_mut().find(|(path, entry_project, _)| {
+                    (
+                        entry_project
+                            .clone()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase(),
+                        normalize_paths_output_key(path),
+                    ) == key
+                }) {
+                    entry.2 = true;
+                }
             }
         }
     }
@@ -7859,28 +8131,63 @@ fn normalize_paths_output(result: &mut SearchResponse) {
         if trimmed.is_empty() {
             continue;
         }
-        let key = normalize_paths_output_key(trimmed);
-        if seen.insert(key) {
-            normalized_paths.push(trimmed.to_string());
+        let key = (String::new(), normalize_paths_output_key(trimmed));
+        let known = entries
+            .iter()
+            .any(|(entry, _, _)| normalize_paths_output_key(entry) == key.1);
+        if !known && seen.insert(key) {
+            entries.push((trimmed.to_string(), None, false));
         }
     }
 
-    if normalized_paths.is_empty() {
+    if entries.is_empty() {
         return;
     }
 
-    result.paths = normalized_paths.clone();
-    result.results = normalized_paths
+    result.paths = entries.iter().map(|(path, _, _)| path.clone()).collect();
+    result.results = entries
         .into_iter()
-        .map(|path| SearchResult {
+        .map(|(path, project_id, unchecked)| SearchResult {
             id: path.clone(),
             file_path: Some(path.clone()),
             location: Some(path),
+            project_id,
+            metadata: unchecked.then(|| serde_json::json!({"literal_verified": false})),
             ..SearchResult::default()
         })
         .collect();
     result.total = Some(result.paths.len() as i64);
     result.count = Some(result.paths.len() as i64);
+}
+
+/// What a path of a `paths` answer carries beyond its name: the project it
+/// is from when that is not the searched one, and that the server did not
+/// check it. `rows` are the answer's rows, one per path in order.
+fn strict_path_notes(rows: &[Value], searched_project: Option<&str>) -> Vec<Value> {
+    rows.iter()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            let path = row.get("file_path").and_then(Value::as_str)?;
+            let project = row
+                .get("project_id")
+                .and_then(Value::as_str)
+                .filter(|project| searched_project != Some(*project));
+            let unverified = row_check(row.get("metadata")) == RowCheck::Unchecked;
+            if project.is_none() && !unverified {
+                return None;
+            }
+            let mut note = serde_json::Map::new();
+            note.insert("path".to_string(), Value::from(path));
+            note.insert("index".to_string(), Value::from(index as u64));
+            if let Some(project) = project {
+                note.insert("project_id".to_string(), Value::from(project));
+            }
+            if unverified {
+                note.insert("unverified".to_string(), Value::Bool(true));
+            }
+            Some(Value::Object(note))
+        })
+        .collect()
 }
 
 fn is_memory_result(item: &mcp_types::api::SearchResult) -> bool {
@@ -8042,6 +8349,9 @@ fn apply_symbol_anchor_rerank(
         return None;
     }
     let compact_paths = is_compact_paths_response(response);
+    if classify_query(query) == QueryKind::Sentence {
+        return None;
+    }
     let normalized_query = normalized_symbol_retry_query(query);
     if !looks_like_symbol_anchor_query(query) && !is_identifier_query(&normalized_query) {
         return None;
@@ -8099,6 +8409,70 @@ fn apply_symbol_anchor_rerank(
     ))
 }
 
+/// Whether the server's literal check found the whole query as it is
+/// written: it says so, or the text it names is the query. A fragment of
+/// the query that was found is not the query.
+fn whole_query_found_literally(query: &str, result: &SearchResponse) -> bool {
+    result.literal_match.as_ref().is_some_and(|literal| {
+        if literal.get("found").and_then(Value::as_bool) != Some(true) {
+            return false;
+        }
+        match literal.get("whole_query").and_then(Value::as_bool) {
+            Some(whole) => whole,
+            None => literal
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.trim().eq_ignore_ascii_case(query.trim())),
+        }
+    })
+}
+
+/// Whether a query asks by meaning: a sentence, or four or more plain words
+/// that do not ask by their form. Such words are a concept described in
+/// words or a message copied from a screen; the two have the same form.
+/// What a query is, is decided in one place: `search_query_kind`.
+fn asks_by_meaning(query: &str) -> bool {
+    match classify_query(query) {
+        QueryKind::Sentence => true,
+        QueryKind::ProsePhrase => crate::domains::search_query_kind::word_count(query) >= 4,
+        _ => false,
+    }
+}
+
+/// Whether the answer keeps the API's order of rows. A query that asks by
+/// meaning and was answered by hybrid is ranked by the API with everything
+/// it knows about the question. Sorting the rows again here by which of the
+/// query's words each one holds moved the right row by several places, and
+/// would undo any ranking the API improves. One thing is added to the API's
+/// order: when the server's literal check found the whole query in the
+/// code, the rows it labels exact lead ([`lead_with_exact_rows`]). Symbols,
+/// quoted text, phrases with code in them and the text modes keep the
+/// passes below, which exist for them. Semantic answers are not re-sorted
+/// by those passes in the first place.
+fn keeps_api_order(executed_mode: SearchMode, query: &str) -> bool {
+    executed_mode == SearchMode::Hybrid && asks_by_meaning(query)
+}
+
+/// Put the rows the server labels as holding the query exactly before the
+/// others, each group in the API's order. Returns whether a row moved.
+fn lead_with_exact_rows(response: &mut SearchResponse) -> bool {
+    let exact = |item: &mcp_types::api::SearchResult| {
+        item.metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("literal_match"))
+            .and_then(Value::as_str)
+            == Some("exact")
+    };
+    let labels: Vec<bool> = response.results.iter().map(exact).collect();
+    let leading = labels.iter().take_while(|label| **label).count();
+    if labels.iter().skip(leading).all(|label| !*label) {
+        return false;
+    }
+    // A stable sort: `false` (labelled exact) sorts before `true`.
+    response.results.sort_by_key(|item| !exact(item));
+    true
+}
+
 fn supports_token_fusion(mode: SearchMode) -> bool {
     matches!(
         mode,
@@ -8133,7 +8507,13 @@ fn apply_post_rank_fusion(response: &mut SearchResponse, query: &str) -> Option<
             } else {
                 0.0
             };
-            let content = item.content.as_deref().unwrap_or_default().to_lowercase();
+            let content = item
+                .content
+                .as_deref()
+                .filter(|content| !content.trim().is_empty())
+                .or(item.snippet.as_deref())
+                .unwrap_or_default()
+                .to_lowercase();
             let path = item.file_path.as_deref().unwrap_or_default().to_lowercase();
             let location = item.location.as_deref().unwrap_or_default().to_lowercase();
             let haystack = format!("{} {} {}", content, path, location);
@@ -8223,9 +8603,20 @@ fn demote_keyword_false_positives(response: &mut SearchResponse, query: &str) ->
         return 0;
     }
 
+    // A row is demoted by where it is put, not by rewriting its score: the
+    // score stays the API's own, and is shown as such.
     let mut demoted = 0usize;
-    for item in response.results.iter_mut() {
-        let content_lower = item.content.as_deref().unwrap_or_default().to_lowercase();
+    let mut holds_no_token = vec![false; response.results.len()];
+    for (index, item) in response.results.iter().enumerate() {
+        // The row's text is its content, or its snippet in the formats
+        // that carry no content.
+        let content_lower = item
+            .content
+            .as_deref()
+            .filter(|content| !content.trim().is_empty())
+            .or(item.snippet.as_deref())
+            .unwrap_or_default()
+            .to_lowercase();
         let path_lower = item.file_path.as_deref().unwrap_or_default().to_lowercase();
         let location_lower = item.location.as_deref().unwrap_or_default().to_lowercase();
 
@@ -8234,19 +8625,25 @@ fn demote_keyword_false_positives(response: &mut SearchResponse, query: &str) ->
         });
 
         if !has_any_token {
-            if let Some(ref mut score) = item.score {
-                *score *= 0.1;
-            }
+            holds_no_token[index] = true;
             demoted += 1;
         }
     }
 
     if demoted > 0 {
-        response.results.sort_by(|a, b| {
-            let sa = a.score.unwrap_or(0.0);
-            let sb = b.score.unwrap_or(0.0);
-            sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
-        });
+        // The order a tenth of the score used to give: a demoted row sorts
+        // by a tenth of its score, every other row by its score.
+        let mut keyed: Vec<(f64, mcp_types::api::SearchResult)> = response
+            .results
+            .drain(..)
+            .zip(holds_no_token)
+            .map(|(item, demoted)| {
+                let score = item.score.unwrap_or(0.0);
+                (if demoted { score * 0.1 } else { score }, item)
+            })
+            .collect();
+        keyed.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        response.results = keyed.into_iter().map(|(_, item)| item).collect();
     }
 
     demoted
@@ -9195,6 +9592,12 @@ struct RelatedProjectHits {
     project: crate::domains::working_set::RelatedProject,
     total: usize,
     hits: Vec<mcp_types::api::SearchResult>,
+    /// The mode that answered this project's search: its rows are checked
+    /// in that mode, not the primary search's.
+    executed_mode: SearchMode,
+    /// Why this project's search answered in another mode or from a
+    /// fallback, when it did.
+    fallback: Option<String>,
 }
 
 /// One labelled search of one related project. Failures, timeouts, invalid
@@ -9225,18 +9628,32 @@ async fn search_one_related_project(
     )
     .await;
     match outcome {
-        Ok(Ok((response, _, _))) if response.scope_is_valid() => {
-            if response.results.is_empty() {
-                return RelatedSearchOutcome::Answered(None);
-            }
+        Ok(Ok((response, executed_mode, mode_note))) if response.scope_is_valid() => {
+            // A count beside a zero total is still a count.
             let total = response
                 .total
-                .map(|total| total as usize)
-                .unwrap_or(response.results.len())
-                .max(response.results.len());
+                .unwrap_or(0)
+                .max(response.count.unwrap_or(0))
+                .max(0) as usize;
+            let total = total.max(response.results.len()).max(response.paths.len());
+            let fallback = mode_note.or_else(|| {
+                (response.fallback_used == Some(true)).then(|| {
+                    response
+                        .fallback_reason
+                        .clone()
+                        .unwrap_or_else(|| "the server used a fallback".to_string())
+                })
+            });
+            // A count or paths answer holds matches without rows: it is
+            // still an answer with matches.
+            if total == 0 {
+                return RelatedSearchOutcome::Answered(None);
+            }
             RelatedSearchOutcome::Answered(Some(RelatedProjectHits {
                 project,
                 total,
+                executed_mode,
+                fallback,
                 hits: response
                     .results
                     .into_iter()
@@ -9493,6 +9910,7 @@ impl RelatedSearchPass {
         RelatedPassOutcome {
             sections: found.into_iter().map(|(_, hits)| hits).collect(),
             skipped,
+            searched: tally.finished.count,
         }
     }
 }
@@ -9512,6 +9930,8 @@ struct RelatedSkip {
 struct RelatedPassOutcome {
     sections: Vec<RelatedProjectHits>,
     skipped: Option<RelatedSkip>,
+    /// How many related projects answered, with hits or without.
+    searched: usize,
 }
 
 /// What a related pass left out, if anything: the working set unread
@@ -9566,6 +9986,1361 @@ fn related_skip(
 
 /// Say in one line, and in `related_projects_skipped`, what a related pass
 /// left out.
+/// Whether a search gets the compact answer: results first, and a diagnostic
+/// only when something is abnormal. `explain: true`, an `output_format` of
+/// `full` named by the caller, and CONTEXTSTREAM_DEBUG keep the complete
+/// answer with every diagnostic.
+fn search_answer_is_strict(input: &SearchInput) -> bool {
+    input.explain != Some(true)
+        && !input
+            .output_format
+            .as_deref()
+            .is_some_and(|format| format.eq_ignore_ascii_case("full"))
+        && !is_debug_enabled()
+}
+
+/// The metadata key that holds a row's place in the API's page while the
+/// answer is built. A cut for size keeps only the API's first rows of the
+/// page, so `next_offset` can point at the first row it left out and
+/// following it returns every row once. Removed before the answer leaves.
+const API_ROW_KEY: &str = "_api_row";
+
+/// Mark each row of the API's page with its place in that page. Rows added
+/// later (found locally) carry no mark.
+fn tag_api_rows(result: &mut SearchResponse) {
+    for (index, row) in result.results.iter_mut().enumerate() {
+        match row.metadata.as_mut() {
+            Some(Value::Object(metadata)) => {
+                metadata
+                    .entry(API_ROW_KEY.to_string())
+                    .or_insert_with(|| Value::from(index as u64));
+            }
+            Some(_) => {}
+            None => row.metadata = Some(serde_json::json!({ API_ROW_KEY: index as u64 })),
+        }
+    }
+}
+
+/// A row's place in the API's page, from its compact copy or its metadata.
+fn api_row_of(row: &Value) -> Option<u64> {
+    row.get(API_ROW_KEY)
+        .or_else(|| {
+            row.get("metadata")
+                .and_then(|metadata| metadata.get(API_ROW_KEY))
+        })
+        .and_then(Value::as_u64)
+}
+
+/// A row's place in the API's page, from its metadata.
+fn api_row_of_result(row: &mcp_types::api::SearchResult) -> Option<u64> {
+    row.metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(API_ROW_KEY))
+        .and_then(Value::as_u64)
+}
+
+/// Remove the marks of [`tag_api_rows`] from an answer's rows.
+fn strip_api_row_tags(value: &mut Value) {
+    let Some(rows) = value.get_mut("results").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for row in rows {
+        let Some(object) = row.as_object_mut() else {
+            continue;
+        };
+        object.remove(API_ROW_KEY);
+        let empty = match object.get_mut("metadata") {
+            Some(Value::Object(metadata)) => {
+                metadata.remove(API_ROW_KEY);
+                metadata.is_empty()
+            }
+            _ => false,
+        };
+        if empty {
+            object.remove("metadata");
+        }
+    }
+}
+
+/// Where the page an answer shows starts, and whether a paths page counts
+/// files (an exhaustive search does; a ranked search pages its rows and then
+/// lists their files). Carried in the structured answer as `_page` until the
+/// size cut has run.
+const PAGE_KEY: &str = "_page";
+
+/// What a cut for size took out of a page, and where the next page starts so
+/// that following `next_offset` returns every row once and ends.
+///
+/// Rows: the cut keeps the API's first K rows of the page (by their marks)
+/// and `next_offset` is the page's offset plus K. Paths: the paths kept are
+/// the page's first ones; when the page counts files the next page starts
+/// after them, and when it counts rows no offset leads to the paths left
+/// out, so the answer gives none and says to ask again with a smaller limit.
+fn settle_cut_continuation(
+    structured: &mut Value,
+    page: &Value,
+    rows_before: &[u64],
+    paths_before: usize,
+) {
+    let offset = page["offset"].as_i64().unwrap_or(0).max(0);
+    let kept: Vec<u64> = structured
+        .get("results")
+        .and_then(Value::as_array)
+        .map(|rows| rows.iter().filter_map(api_row_of).collect())
+        .unwrap_or_default();
+    let omitted_first = rows_before
+        .iter()
+        .copied()
+        .filter(|row| !kept.contains(row))
+        .min();
+    let Some(object) = structured.as_object_mut() else {
+        return;
+    };
+    if let Some(first_left_out) = omitted_first {
+        if first_left_out == 0 {
+            // Not even the page's first row survived: no offset makes
+            // progress, so none is given.
+            object.remove("next_offset");
+            object.insert("continuation_unavailable".to_string(), Value::Bool(true));
+            return;
+        }
+        // A kept row at or after the first one left out would come again on
+        // the next page: it goes too.
+        if let Some(rows) = object.get_mut("results").and_then(Value::as_array_mut) {
+            rows.retain(|row| api_row_of(row).is_none_or(|place| place < first_left_out));
+        }
+        object.insert(
+            "next_offset".to_string(),
+            Value::from(offset + first_left_out as i64),
+        );
+        object.insert("has_more".to_string(), Value::Bool(true));
+        drop_skipping_cursor(object);
+        let left = object
+            .get("results")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if let Some(report) = object
+            .get_mut("structured_budget")
+            .and_then(Value::as_object_mut)
+        {
+            report.insert(
+                "result_rows_omitted".to_string(),
+                Value::from(rows_before.len().saturating_sub(left)),
+            );
+        }
+        return;
+    }
+    let paths_after = object
+        .get("paths")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if paths_after < paths_before {
+        if let Some(report) = object
+            .get_mut("structured_budget")
+            .and_then(Value::as_object_mut)
+        {
+            report.insert(
+                "paths_omitted".to_string(),
+                Value::from(paths_before - paths_after),
+            );
+        }
+        object.insert("has_more".to_string(), Value::Bool(true));
+        drop_skipping_cursor(object);
+        if page["paths_count_files"].as_bool() == Some(true) {
+            object.insert(
+                "next_offset".to_string(),
+                Value::from(offset + paths_after as i64),
+            );
+        } else {
+            object.remove("next_offset");
+            object.insert(
+                "continuation_note".to_string(),
+                Value::from(format!(
+                    "The paths were cut for size and this page counts rows, not files: ask again with limit={} to page through them.",
+                    paths_after.max(1)
+                )),
+            );
+        }
+    }
+}
+
+/// A refactor cursor starts after the API's whole page: once a cut left
+/// rows or paths out it would skip them, so it is not handed on, and the
+/// answer says to continue from `next_offset` (or a smaller page) instead.
+fn drop_skipping_cursor(object: &mut serde_json::Map<String, Value>) {
+    if object.remove("next_cursor").is_some() {
+        object.insert(
+            "continuation_note".to_string(),
+            Value::from(
+                "This page was cut for size: the API's cursor would skip the rows left out, so continue from next_offset, or ask again with a smaller limit.",
+            ),
+        );
+    }
+}
+
+/// One rendered row of the text answer, if it is added: a row is added when
+/// it fits in what is left of the budget.
+fn fit_text_row(text_len: usize, line: String, budget: usize, first: bool) -> Option<String> {
+    let room = budget.saturating_sub(text_len);
+    if line.len() <= room {
+        return Some(line);
+    }
+    if !first {
+        return None;
+    }
+    // The first row of a page is always shown, cut to the room left (and
+    // never below a path's worth), so the next offset is past it.
+    const ELLIPSIS: &str = "…\n";
+    let keep = room.max(TEXT_FIRST_ROW_MIN_BYTES);
+    let mut cut = keep.saturating_sub(ELLIPSIS.len()).min(line.len());
+    while !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    Some(format!("{}{ELLIPSIS}", line[..cut].trim_end_matches('\n')))
+}
+
+/// The least of a first row the text answer shows when its notices already
+/// fill the budget.
+const TEXT_FIRST_ROW_MIN_BYTES: usize = 300;
+
+/// The number a count answer is: the API's count, else its total, else the
+/// number of rows it sent. Never negative.
+fn strict_count_answer(count: Option<&Value>, total: Option<&Value>, rows: usize) -> i64 {
+    count
+        .and_then(Value::as_i64)
+        .or_else(|| total.and_then(Value::as_i64))
+        .unwrap_or(rows as i64)
+        .max(0)
+}
+
+/// A compact count answer is its count: one number, in `count` and in
+/// `total` (so every reader of the total agrees), and no rows or paths.
+fn strict_count_response(result: &mut SearchResponse) {
+    let count = result
+        .count
+        .or(result.total)
+        .unwrap_or(result.results.len().max(result.paths.len()) as i64)
+        .max(0);
+    result.count = Some(count);
+    result.total = Some(count);
+    result.results.clear();
+    result.paths.clear();
+}
+
+/// The first line of a compact answer that has rows.
+fn strict_results_header(
+    total: i64,
+    shown: usize,
+    count_only: bool,
+    lower_bound: bool,
+    query: &str,
+    mode: &str,
+    query_time_ms: Option<i64>,
+) -> String {
+    let timing = query_time_ms
+        .map(|ms| format!(", {ms} ms"))
+        .unwrap_or_default();
+    let counted = if count_only {
+        let at_least = if lower_bound { "At least " } else { "" };
+        let noun = if total == 1 { "match" } else { "matches" };
+        format!("{at_least}{total} {noun}")
+    } else if shown > 0 && (shown as i64) < total {
+        format!("{shown} of {total} results")
+    } else {
+        format!("{total} results")
+    };
+    format!("{counted} for \"{query}\" ({mode}{timing})\n")
+}
+
+/// A compact answer with no rows: one line, and one hint at the mode that
+/// answers a different kind of question.
+fn strict_no_results_text(query: &str, mode: SearchMode, query_time_ms: Option<i64>) -> String {
+    let timing = query_time_ms
+        .map(|ms| format!(", {ms} ms"))
+        .unwrap_or_default();
+    let hint = match mode {
+        SearchMode::Keyword | SearchMode::Pattern | SearchMode::Refactor => {
+            "Try mode=\"semantic\" if you do not know the exact text.\n"
+        }
+        SearchMode::Semantic | SearchMode::Hybrid => {
+            "Try mode=\"keyword\" for exact text, or mode=\"exhaustive\" for every line.\n"
+        }
+        _ => "",
+    };
+    format!(
+        "No results for \"{query}\" ({}{timing}).\n{hint}",
+        mode.as_str()
+    )
+}
+
+/// The headline of a compact answer whose own project has no row while
+/// other sources returned some: the miss is said of this project, with the
+/// sources that returned rows and how many, and no advice to try another
+/// mode above rows that answer the query.
+fn strict_no_results_here_text(
+    query: &str,
+    mode: SearchMode,
+    query_time_ms: Option<i64>,
+    other_sources: &[(String, String)],
+) -> String {
+    let timing = query_time_ms
+        .map(|ms| format!(", {ms} ms"))
+        .unwrap_or_default();
+    let sources = other_sources
+        .iter()
+        .map(|(source, rows)| format!("{source} ({rows})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "No results in this project for \"{query}\" ({}{timing}). Rows came back from: {sources}.\n",
+        mode.as_str()
+    )
+}
+
+/// Whether a mode's rows are matches of the text itself rather than ranked
+/// by meaning.
+fn mode_matches_text(mode: SearchMode) -> bool {
+    matches!(
+        mode,
+        SearchMode::Exhaustive | SearchMode::Keyword | SearchMode::Pattern | SearchMode::Refactor
+    )
+}
+
+/// Whether the server's literal account changes how far the answer can be
+/// trusted: the scan did not read every file, only a fragment of the query
+/// was searched, the match ignored case, or nothing was found. Such an
+/// account is said before the rows; a complete scan that found the whole
+/// text is said after them.
+fn literal_account_is_a_caveat(literal: &Value) -> bool {
+    literal.get("complete").and_then(Value::as_bool) != Some(true)
+        || literal.get("found").and_then(Value::as_bool) != Some(true)
+        || literal.get("whole_query").and_then(Value::as_bool) == Some(false)
+        || literal.get("case_sensitive").and_then(Value::as_bool) == Some(false)
+}
+
+/// The server's literal account for a compact answer: whether the text was
+/// found and whether every file was read, with a statement an agent can read
+/// as it is. A complete check keeps the server's statement. An incomplete
+/// one that names its reason is said in a sentence with that reason instead
+/// of the long caveat, and the sentence keeps what the caveat said about the
+/// match: that only a fragment of the query was searched, and that case was
+/// ignored. A search by meaning that found no literal match says nothing.
+fn strict_literal_match(literal: &Value, mode: SearchMode) -> Option<Value> {
+    let found = literal.get("found").and_then(Value::as_bool) == Some(true);
+    let complete = literal.get("complete").and_then(Value::as_bool) == Some(true);
+    let reason = literal
+        .get("incomplete_reason")
+        .and_then(Value::as_str)
+        .map(|reason| reason.trim().trim_end_matches('.'))
+        .filter(|reason| !reason.is_empty());
+    if !found && !mode_matches_text(mode) {
+        // That a search by meaning found no literal match says nothing about
+        // its rows; that some files were never checked does.
+        let reason = reason.filter(|_| !complete)?;
+        let reason = truncate_json_string(reason, STRICT_CAVEAT_MAX_CHARS - 1);
+        let mut compact = serde_json::Map::new();
+        compact.insert("found".to_string(), Value::Bool(false));
+        compact.insert("complete".to_string(), Value::Bool(false));
+        compact.insert(
+            "statement".to_string(),
+            Value::String(truncate_json_string(
+                &format!("Not every file was checked for the exact text. Not searched: {reason}."),
+                STRICT_CAVEAT_MAX_CHARS - 1,
+            )),
+        );
+        compact.insert("incomplete_reason".to_string(), Value::from(reason));
+        return Some(Value::Object(compact));
+    }
+    // Only the counts the server sent: a missing one is not a zero.
+    let lines = literal.get("lines").and_then(Value::as_i64);
+    let files = literal.get("files").and_then(Value::as_i64);
+    let partial_query = literal.get("whole_query").and_then(Value::as_bool) == Some(false);
+    let fragment = partial_query
+        .then(|| literal.get("text").and_then(Value::as_str))
+        .flatten();
+    let ignoring_case = literal.get("case_sensitive").and_then(Value::as_bool) == Some(false);
+    let statement = match reason.filter(|_| !complete) {
+        Some(reason) => {
+            let what = match fragment {
+                Some(fragment) => format!(
+                    "the fragment \"{}\" (the whole query was not found)",
+                    fragment.chars().take(80).collect::<String>()
+                ),
+                None if partial_query => {
+                    "a fragment of the query (the whole query was not found)".to_string()
+                }
+                None => "the text".to_string(),
+            };
+            let how = if ignoring_case { ", ignoring case" } else { "" };
+            if found {
+                let counted = match (lines, files) {
+                    (Some(lines), Some(files)) => {
+                        format!("At least {lines} line(s) in at least {files} file(s) contain")
+                    }
+                    (Some(lines), None) => format!("At least {lines} line(s) contain"),
+                    (None, Some(files)) => format!("At least {files} file(s) contain"),
+                    (None, None) => "Some searched files contain".to_string(),
+                };
+                format!("{counted} {what}{how}. Not searched: {reason}.")
+            } else {
+                format!("No searched file contains {what}{how}. Not searched: {reason}.")
+            }
+        }
+        // A complete check, or an incomplete one that gives no reason of its
+        // own: the server's statement says what there is to say.
+        None => literal
+            .get("statement")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+    };
+    let mut compact = serde_json::Map::new();
+    compact.insert("found".to_string(), Value::Bool(found));
+    compact.insert("complete".to_string(), Value::Bool(complete));
+    if found {
+        if let Some(lines) = lines {
+            compact.insert("lines".to_string(), Value::from(lines));
+        }
+        if let Some(files) = files {
+            compact.insert("files".to_string(), Value::from(files));
+        }
+    }
+    if ignoring_case {
+        compact.insert("case_sensitive".to_string(), Value::Bool(false));
+    }
+    // A fragment stood in for the whole query: say which text was searched.
+    if literal.get("whole_query").and_then(Value::as_bool) == Some(false) {
+        compact.insert("whole_query".to_string(), Value::Bool(false));
+        if let Some(text) = literal.get("text") {
+            compact.insert("text".to_string(), text.clone());
+        }
+    }
+    // One long caveat does not push the others out: it is cut, with a mark.
+    if let Some(reason) = reason.filter(|_| !complete) {
+        compact.insert(
+            "incomplete_reason".to_string(),
+            Value::from(truncate_json_string(reason, STRICT_CAVEAT_MAX_CHARS - 1)),
+        );
+    }
+    if !statement.is_empty() {
+        compact.insert(
+            "statement".to_string(),
+            Value::String(truncate_json_string(
+                &statement,
+                STRICT_CAVEAT_MAX_CHARS - 1,
+            )),
+        );
+    }
+    Some(Value::Object(compact))
+}
+
+/// The most characters of one caveat in a compact answer. A longer one is
+/// cut and ends in an ellipsis.
+const STRICT_CAVEAT_MAX_CHARS: usize = 700;
+
+/// Decides whether a row from a linked workspace or a related project is a
+/// match of the query, from the row's own text. Those rows are ranked inside
+/// their own source, so a score says nothing about the query: a row is shown
+/// only when its text holds the query, or, for a question of several words
+/// asked by meaning, most of its words.
+pub(crate) struct RowVerifier {
+    query: String,
+    needle: String,
+    words: Vec<String>,
+    by_meaning: bool,
+    pattern: bool,
+    /// The query as a regex (a glob is matched against the path), when the
+    /// query is a pattern and compiles: a row of a pattern search is listed
+    /// when the server says it checked it or the regex matches its text.
+    matcher: Option<regex::Regex>,
+    glob: bool,
+    /// A quoted literal is held as written, never word by word.
+    quoted: bool,
+}
+
+/// A glob as a regex over a path: `*` within a segment, `**` across them.
+fn glob_path_regex(glob: &str) -> Option<regex::Regex> {
+    let mut pattern = String::from("(?i)");
+    let mut chars = glob.trim().chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '*' if chars.peek() == Some(&'*') => {
+                chars.next();
+                pattern.push_str(".*");
+            }
+            '*' => pattern.push_str("[^/]*"),
+            '?' => pattern.push_str("[^/]"),
+            ' ' => pattern.push('|'),
+            other => pattern.push_str(&regex::escape(&other.to_string())),
+        }
+    }
+    regex::Regex::new(&pattern).ok()
+}
+
+/// Words that say nothing about what a question is looking for.
+const ROW_VERIFIER_STOPWORDS: &[&str] = &[
+    "the", "and", "for", "with", "that", "this", "from", "into", "does", "how", "what", "where",
+    "when", "which", "who", "why", "are", "was", "were", "has", "have", "each", "all", "any",
+    "its", "can", "not", "use", "used", "using", "is", "in", "of", "to", "on", "at", "by", "it",
+    "do", "we", "or", "as", "an", "be", "if", "no", "so", "up", "my", "me",
+];
+
+impl RowVerifier {
+    pub(crate) fn new(query: &str, mode: SearchMode) -> Self {
+        let literal = quoted_literal(query);
+        let quoted = literal.is_some() && mode_matches_text(mode);
+        let needle = literal
+            .unwrap_or_else(|| query.trim().to_string())
+            .to_lowercase();
+        let mut words: Vec<String> = needle
+            .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+            .filter(|word| word.chars().count() >= 2 && !ROW_VERIFIER_STOPWORDS.contains(word))
+            .map(str::to_string)
+            .collect();
+        words.sort();
+        words.dedup();
+        // Only a query written as a pattern is matched as one: plain words
+        // sent to pattern mode are text to find.
+        let kind = classify_query(query);
+        let pattern = mode == SearchMode::Pattern && kind.is_pattern();
+        let glob = pattern && kind == QueryKind::Glob;
+        let matcher = if !pattern {
+            None
+        } else if glob {
+            glob_path_regex(query)
+        } else {
+            regex::Regex::new(query.trim()).ok()
+        };
+        Self {
+            query: query.to_string(),
+            needle,
+            words,
+            by_meaning: !mode_matches_text(mode),
+            pattern,
+            matcher,
+            glob,
+            quoted,
+        }
+    }
+
+    /// The same check for rows a search in another mode answered: a related
+    /// project can answer in its own mode.
+    pub(crate) fn for_mode(&self, mode: SearchMode) -> Self {
+        Self::new(&self.query, mode)
+    }
+
+    /// The row's true line and the line of text that makes it a match, or
+    /// `None` when nothing shows that it is one. `None` does not say the
+    /// row is not a match: a row can have no text here, or match by meaning
+    /// in words the query does not use. The answer counts such rows as not
+    /// shown; it never calls them "no match".
+    pub(crate) fn verified(
+        &self,
+        hit: &mcp_types::api::SearchResult,
+    ) -> Option<(Option<i64>, String)> {
+        // The row's text: its content, else its snippet, else its title. An
+        // empty content does not hide a snippet.
+        let (text, is_content) = [
+            (hit.content.as_deref(), true),
+            (hit.snippet.as_deref(), false),
+            (hit.title.as_deref(), false),
+        ]
+        .into_iter()
+        .find_map(|(text, is_content)| {
+            text.filter(|text| !text.trim().is_empty())
+                .map(|text| (text, is_content))
+        })
+        .unwrap_or(("", false));
+        let metadata = hit.metadata.as_ref();
+        // The row's line, wherever the API put it.
+        let row_line = hit.start_line.or_else(|| {
+            metadata
+                .and_then(|metadata| metadata.get("start_line"))
+                .and_then(Value::as_i64)
+        });
+        // Content starts at its own first line, which the API states when it
+        // differs from the row's. A snippet is counted from its first line
+        // only when the API states where it starts.
+        let stated_start = metadata
+            .and_then(|metadata| metadata.get("content_start_line"))
+            .and_then(Value::as_i64);
+        let lines: Vec<&str> = text.lines().collect();
+        let lowered: Vec<String> = lines.iter().map(|line| line.to_lowercase()).collect();
+        let shown = |index: Option<usize>| match index {
+            Some(index) => {
+                let line = lines[index].trim().chars().take(140).collect::<String>();
+                let number = match (is_content, stated_start) {
+                    (true, start) => start.or(row_line).map(|first| first + index as i64),
+                    (false, Some(start)) => Some(start + index as i64),
+                    (false, None) if index == 0 => row_line,
+                    (false, None) => None,
+                };
+                (number, line)
+            }
+            None => (row_line, String::new()),
+        };
+        let first_with_text = lines.iter().position(|line| !line.trim().is_empty());
+        // The line that holds most of the query's words; of equals, the
+        // first that has text. `None` when no line holds one.
+        let best_by_words = || {
+            lowered
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !lines[*index].trim().is_empty())
+                .map(|(index, line)| {
+                    let hits = self
+                        .words
+                        .iter()
+                        .filter(|word| line.contains(word.as_str()))
+                        .count();
+                    (hits, std::cmp::Reverse(index))
+                })
+                .max()
+                .filter(|(hits, _)| *hits > 0)
+                .map(|(_, std::cmp::Reverse(index))| index)
+        };
+        let label = metadata
+            .and_then(|metadata| metadata.get("literal_match"))
+            .and_then(Value::as_str);
+        // The server checked the row and it does not hold the text.
+        if label == Some("none") {
+            return None;
+        }
+        if !self.needle.is_empty() && !self.pattern {
+            if let Some(index) = lowered.iter().position(|line| line.contains(&self.needle)) {
+                return Some(shown(Some(index)));
+            }
+        }
+        // The server checked the row: the whole text, in another case, a
+        // fragment of it, or its path.
+        let checked_by_server = label
+            .is_some_and(|label| matches!(label, "exact" | "ignoring_case" | "fragment" | "path"));
+        if checked_by_server {
+            return Some(shown(best_by_words().or(first_with_text)));
+        }
+        let path = hit.file_path.as_deref().unwrap_or_default();
+        // A pattern is matched by the server, or by the pattern itself: a row
+        // with no word from the server and no match of the regex is not
+        // listed, nor is one whose words merely sit on separate lines.
+        if self.pattern {
+            let verified_by_server = metadata
+                .and_then(|metadata| metadata.get("literal_verified"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            if verified_by_server {
+                return Some(shown(first_with_text));
+            }
+            let matcher = self.matcher.as_ref()?;
+            if !self.glob {
+                if let Some(index) = lines.iter().position(|line| matcher.is_match(line)) {
+                    return Some(shown(Some(index)));
+                }
+            }
+            return matcher.is_match(path).then(|| shown(first_with_text));
+        }
+        let path = path.to_lowercase();
+        // A query that is a path, or names one.
+        if self.needle.chars().count() >= 3 && path.contains(&self.needle) {
+            return Some(shown(first_with_text));
+        }
+        // Quoted text is found as written or not at all.
+        if self.quoted || self.words.len() < 2 {
+            return None;
+        }
+        let held = self
+            .words
+            .iter()
+            .filter(|word| {
+                path.contains(word.as_str())
+                    || lowered.iter().any(|line| line.contains(word.as_str()))
+            })
+            .count();
+        // Exact text of several words: every word, somewhere in the row.
+        // Asked by meaning: most of the question's words (at least two, and
+        // three in five).
+        let enough = if self.by_meaning {
+            held >= 2 && held * 5 >= self.words.len() * 3
+        } else {
+            held == self.words.len()
+        };
+        if !enough {
+            return None;
+        }
+        Some(shown(best_by_words().or(first_with_text)))
+    }
+}
+
+/// What a compact answer needs to know about the search it answers.
+struct StrictAnswer<'a> {
+    /// The caller left the mode to the tool.
+    mode_auto_selected: bool,
+    requested_mode: SearchMode,
+    executed_mode: SearchMode,
+    /// The format the caller named, if any.
+    output_format: Option<&'a str>,
+    /// The project that was searched: a row says its project only when it
+    /// is another one.
+    project_id: Option<String>,
+    /// The one line about linked workspaces and related projects that were
+    /// searched and held no match.
+    searched_also: Option<String>,
+    /// Why the answer may not hold this checkout's own edits, if it may not.
+    checkout_note: Option<&'a str>,
+}
+
+/// The service did not say it searched the checkout the caller named.
+const CHECKOUT_UNCONFIRMED_NOTE: &str = "The service did not confirm it searched this checkout's uncommitted changes; these results come from the committed index.";
+
+/// Why an answer may not hold this checkout's own edits: files changed here
+/// that were not indexed before the search (`drift_note` says how many), and
+/// a service that did not confirm it searched the checkout. `None` when the
+/// checkout has no change, or its changes were indexed and the checkout was
+/// confirmed.
+fn checkout_caveat(
+    drift_note: Option<&str>,
+    drift_indexed: bool,
+    checkout_confirmed: bool,
+) -> Option<String> {
+    let drift_note = drift_note?;
+    let mut caveat = None;
+    if !drift_indexed {
+        caveat = append_note(caveat, drift_note);
+    }
+    if !checkout_confirmed {
+        caveat = append_note(caveat, CHECKOUT_UNCONFIRMED_NOTE);
+    }
+    caveat
+}
+
+fn json_is(value: Option<&Value>, expected: bool) -> bool {
+    value.and_then(Value::as_bool) == Some(expected)
+}
+
+/// The row metadata a caller acts on: whether the row holds the query, the
+/// other places a collapsed duplicate stands for, where the row's content
+/// starts when that is not the row's line, and what the server did not
+/// check. The rest is the index's own bookkeeping.
+const KEPT_ROW_METADATA: &[&str] = &[
+    "duplicate_count",
+    // Which lane of a degraded answer the row came from.
+    "lexical_sparse_fallback",
+    "literal_match",
+    "duplicate_locations",
+    "content_start_line",
+    "exact_search_only",
+];
+
+/// Where a row came from when it is not a row of the API: the tool found it
+/// itself in the local checkout (`local_ripgrep`, `local_filesystem`). Such
+/// a row has no score of the API's. A row of the API whose text was read
+/// again from the local file is still the API's row.
+fn row_local_source(metadata: Option<&Value>) -> Option<&str> {
+    metadata
+        .and_then(|metadata| metadata.get("source"))
+        .and_then(Value::as_str)
+        .filter(|source| matches!(*source, "local_ripgrep" | "local_filesystem"))
+}
+
+/// One row of a compact answer: its file and line, its symbol, its text
+/// when the row carries text (not in `minimal`, which is where a row is and
+/// no more, on a hosted server and on a local checkout alike), and a score
+/// only when `with_score`. The line and the project are taken from the
+/// row's metadata when the API put them there. A row the server did not
+/// check against the query says so (`unverified`). `location` repeats the
+/// file and line, and `id` and the rest of the metadata are the index's
+/// own; they stay in the complete answer.
+fn strict_result_row(row: &Value, answer: &StrictAnswer<'_>, with_score: bool) -> Value {
+    let Some(source) = row.as_object() else {
+        return row.clone();
+    };
+    let api_row = api_row_of(row);
+    let minimal = answer
+        .output_format
+        .is_some_and(|format| format.eq_ignore_ascii_case("minimal"));
+    let has_path = source
+        .get("file_path")
+        .and_then(Value::as_str)
+        .is_some_and(|path| !path.trim().is_empty());
+    if !has_path {
+        // A memory row is left as it is. Any other row without a path is
+        // known by its location, which it keeps; in `minimal` it carries no
+        // text, as a row with a path does not.
+        let memory = source
+            .get("breadcrumb")
+            .and_then(Value::as_str)
+            .is_some_and(|crumb| {
+                crumb.starts_with("memory_event") || crumb.starts_with("knowledge_node")
+            });
+        let mut kept = source.clone();
+        if kept
+            .get("file_path")
+            .and_then(Value::as_str)
+            .is_some_and(|path| path.trim().is_empty())
+        {
+            kept.remove("file_path");
+        }
+        if minimal && !memory {
+            for key in ["content", "snippet", "end_line", "title"] {
+                kept.remove(key);
+            }
+        }
+        return Value::Object(kept);
+    }
+    let metadata = source.get("metadata").and_then(Value::as_object);
+    let has_text = |key: &str| {
+        source
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.is_empty())
+    };
+    let mut compact = serde_json::Map::new();
+    for key in [
+        "file_path",
+        "start_line",
+        "end_line",
+        "breadcrumb",
+        "content",
+        "snippet",
+        "title",
+        "origin",
+    ] {
+        match source.get(key) {
+            Some(Value::Null) | None => {}
+            Some(Value::String(text)) if text.is_empty() => {}
+            // The default origin is the server's index.
+            Some(Value::String(origin)) if key == "origin" && origin == "server_index" => {}
+            // `minimal` is where a row is, without its text.
+            // A title can hold a line of source: in `minimal` it is text too.
+            Some(_) if minimal && matches!(key, "content" | "snippet" | "end_line" | "title") => {}
+            // An end line says where content stops: without content it says nothing.
+            Some(_) if key == "end_line" && !has_text("content") => {}
+            Some(value) => {
+                compact.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    // The line, wherever the API put it.
+    if !compact.contains_key("start_line") {
+        if let Some(line) = metadata
+            .and_then(|metadata| metadata.get("start_line"))
+            .filter(|line| !line.is_null())
+        {
+            compact.insert("start_line".to_string(), line.clone());
+        }
+    }
+    // The project of a row from another project.
+    let project = source
+        .get("project_id")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            metadata
+                .and_then(|metadata| metadata.get("project_id"))
+                .and_then(Value::as_str)
+        });
+    if let Some(project) = project {
+        if answer.project_id.as_deref() != Some(project) {
+            compact.insert("project_id".to_string(), Value::from(project));
+        }
+    }
+    let mut kept = serde_json::Map::new();
+    for key in KEPT_ROW_METADATA {
+        if let Some(value) = metadata
+            .and_then(|metadata| metadata.get(*key))
+            .filter(|value| !value.is_null())
+        {
+            kept.insert((*key).to_string(), value.clone());
+        }
+    }
+    // What the server's check found, as it sent it. Only a row it did not
+    // check is `unverified`; one it checked and found without the text says
+    // so in `literal_match: "none"`.
+    match row_check(source.get("metadata")) {
+        RowCheck::Unchecked => {
+            kept.insert("literal_verified".to_string(), Value::Bool(false));
+            compact.insert("unverified".to_string(), Value::Bool(true));
+        }
+        RowCheck::Lacks
+            if metadata
+                .and_then(|metadata| metadata.get("literal_verified"))
+                .and_then(Value::as_bool)
+                == Some(false) =>
+        {
+            kept.insert("literal_verified".to_string(), Value::Bool(false));
+        }
+        RowCheck::Lacks | RowCheck::Holds | RowCheck::Unknown => {}
+    }
+    if !kept.is_empty() {
+        compact.insert("metadata".to_string(), Value::Object(kept));
+    }
+    // A row the tool found itself says so, and carries no score: the score
+    // in it is not the API's.
+    let local_source = row_local_source(source.get("metadata"));
+    if let Some(local) = local_source {
+        compact.insert("source".to_string(), Value::from(local));
+    }
+    if with_score && local_source.is_none() {
+        if let Some(score) = source.get("score").filter(|score| score.is_number()) {
+            compact.insert("score".to_string(), score.clone());
+        }
+    }
+    if let Some(place) = api_row {
+        compact.insert(API_ROW_KEY.to_string(), Value::from(place));
+    }
+    Value::Object(compact)
+}
+
+/// The compact answer made from the complete one: the results, how many
+/// there are and where the next page starts, the mode that ran when it is
+/// not the one asked for, the literal account, and of the diagnostics only
+/// those that say something is abnormal. Anything this function does not
+/// know is kept, so a section of content is never dropped here.
+fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> Value {
+    let Some(object) = complete.as_object_mut() else {
+        return complete;
+    };
+    let explainability = object.remove("search_explainability");
+    // Low confidence is said when the server checked the top row and it
+    // does not hold the text; a low score alone does not say that.
+    // (A top row the server says it did not check is no match it vouches
+    // for either.)
+    let top_metadata = object
+        .get("results")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.first())
+        .and_then(|row| row.get("metadata"));
+    let top_row_checked_without_text = top_metadata
+        .and_then(|metadata| metadata.get("literal_match"))
+        .and_then(Value::as_str)
+        == Some("none")
+        || top_metadata
+            .and_then(|metadata| metadata.get("literal_verified"))
+            .and_then(Value::as_bool)
+            == Some(false);
+    let low_confidence = top_row_checked_without_text
+        && explainability
+            .as_ref()
+            .and_then(|explain| explain.get("top_result_confidence_band"))
+            .and_then(Value::as_str)
+            == Some("low");
+
+    // Said by every answer and true of nearly all: nothing to act on.
+    for key in [
+        "skills_enrichment",
+        "memory_inclusion",
+        "why_this_result",
+        "index_generation",
+        "index_source",
+        "result_generation_min",
+        "result_generation_max",
+        // A ranking hint from the checkout's activity, not a fact about the
+        // answer.
+        "hot_path_hint",
+    ] {
+        object.remove(key);
+    }
+    // A fallback the server used is said; that none was used is not.
+    if !json_is(object.get("fallback_used"), true) {
+        object.remove("fallback_used");
+        object.remove("fallback_reason");
+    }
+    // So is a degraded answer (a fallback ranking), and only then.
+    if !json_is(object.get("degraded"), true) {
+        object.remove("degraded");
+        object.remove("degradation_reason");
+    }
+    // Why a scope is not valid is said with it.
+    if !json_is(object.get("scope_valid"), false) {
+        object.remove("scope_reason");
+    }
+    // What the tool itself did to get this answer: another mode answered
+    // because the first failed or timed out, the checkout was not confirmed.
+    if let Some(note) = explainability
+        .as_ref()
+        .and_then(|explain| explain.get("fallback_note"))
+        .and_then(Value::as_str)
+        .filter(|note| !note.trim().is_empty())
+        .filter(|_| answer.executed_mode != answer.requested_mode)
+    {
+        object.insert("mode_note".to_string(), Value::from(note));
+    }
+    // The files changed in this checkout since the index was built: how
+    // many, and the first of them, without their timestamps.
+    if let Some(dirty) = object.remove("session_dirty_files") {
+        let count = dirty.get("count").and_then(Value::as_u64).unwrap_or(0);
+        if count > 0 {
+            let first: Vec<Value> = dirty
+                .get("files")
+                .and_then(Value::as_array)
+                .map(|files| {
+                    files
+                        .iter()
+                        .filter_map(|file| file.get("display_path").cloned())
+                        // Only paths inside the checkout: never an absolute one.
+                        .filter(|path| {
+                            path.as_str()
+                                .is_some_and(|path| !Path::new(path).is_absolute())
+                        })
+                        .take(3)
+                        .collect()
+                })
+                .unwrap_or_default();
+            object.insert(
+                "local_changes".to_string(),
+                serde_json::json!({"count": count, "files": first}),
+            );
+        }
+    }
+    // Kept only when they say something is abnormal.
+    let repair_says_something = object.get("active_index_repair").is_some_and(|repair| {
+        json_is(repair.get("attempted"), true)
+            || repair
+                .get("post_search_background_reingest")
+                .is_some_and(|note| !note.is_null())
+    });
+    if !repair_says_something {
+        object.remove("active_index_repair");
+    }
+    let scope_is_ok = object.get("scope_reliability").is_none_or(|scope| {
+        json_is(scope.get("usable"), true)
+            && scope.get("reason").and_then(Value::as_str) == Some("ok")
+    });
+    if scope_is_ok {
+        object.remove("scope_reliability");
+    }
+    let scope_was_repaired = object.get("scope_diagnostics").is_some_and(|scope| {
+        json_is(scope.get("scope_valid"), false)
+            || json_is(scope.get("remediation_attempted"), true)
+    });
+    if !scope_was_repaired {
+        object.remove("scope_diagnostics");
+    }
+    if json_is(object.get("scope_valid"), true) {
+        object.remove("scope_valid");
+    }
+    if object.get("project_index_state").and_then(Value::as_str) == Some("ready") {
+        object.remove("project_index_state");
+    }
+    let project_corrected = json_is(object.get("explicit_project_autocorrected"), true)
+        || object.contains_key("original_project_id");
+    if !project_corrected {
+        for key in [
+            "requested_explicit_project_id",
+            "effective_explicit_project_id",
+            "explicit_project_autocorrected",
+            "resolved_project_id",
+        ] {
+            object.remove(key);
+        }
+    }
+    if object
+        .get("resolution_rank")
+        .is_none_or(|rank| rank.is_null() || rank.as_i64() == Some(0))
+    {
+        object.remove("resolution_rank");
+    }
+    if !json_is(object.get("has_more"), true) {
+        object.remove("has_more");
+    }
+    // A linked workspace is named only when it was not searched: it could
+    // not be read, or it shares no code.
+    if let Some(Value::Array(workspaces)) = object.get_mut("linked_workspaces") {
+        workspaces.retain(|workspace| {
+            workspace
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|status| status != "ok")
+                || json_is(workspace.get("include_code"), false)
+        });
+    }
+    let format = answer.output_format.unwrap_or_default();
+    let paths_answer = format.eq_ignore_ascii_case("paths");
+    let count_answer = format.eq_ignore_ascii_case("count");
+    for key in [
+        "linked_workspaces",
+        "linked_results",
+        "related_project_results",
+        "paths",
+    ] {
+        // A paths answer with no path says so with an empty list.
+        if key == "paths" && paths_answer {
+            continue;
+        }
+        if object
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        {
+            object.remove(key);
+        }
+    }
+
+    match object.remove("literal_match") {
+        Some(literal) if literal.is_object() => {
+            if let Some(compact) = strict_literal_match(&literal, answer.executed_mode) {
+                object.insert("literal_match".to_string(), compact);
+            }
+        }
+        Some(other) if !other.is_null() => {
+            object.insert("literal_match".to_string(), other);
+        }
+        _ => {}
+    }
+
+    // The rows. A paths answer is its paths, a count answer its count.
+    let has_rows = object
+        .get("results")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| !rows.is_empty());
+    if paths_answer {
+        let rows = match object.remove("results") {
+            Some(Value::Array(rows)) => rows,
+            _ => Vec::new(),
+        };
+        let notes = strict_path_notes(&rows, answer.project_id.as_deref());
+        if !notes.is_empty() {
+            object.insert("path_notes".to_string(), Value::Array(notes));
+        }
+        if !object.contains_key("paths") {
+            object.insert("paths".to_string(), Value::Array(Vec::new()));
+        }
+    } else if count_answer {
+        // The count is the answer, whatever else the API sent with it: the
+        // API's count, else its total, else the rows it sent. A row is not
+        // a count, and a second number beside the count is not said.
+        let rows = match object.remove("results") {
+            Some(Value::Array(rows)) => rows.len(),
+            _ => 0,
+        };
+        let count = strict_count_answer(object.get("count"), object.get("total"), rows);
+        object.insert("count".to_string(), Value::from(count));
+        object.remove("total");
+        if !json_is(object.get("has_more"), true) {
+            object.remove("next_offset");
+        }
+    } else if let Some(Value::Array(rows)) = object.get_mut("results") {
+        // A score is shown only when it tells rows apart: when the rows
+        // ranked by text or meaning differ by a fifth of the top score or
+        // more. It is shown as the API gave it.
+        let ranked = !matches!(
+            answer.executed_mode,
+            SearchMode::Exhaustive | SearchMode::Pattern | SearchMode::Refactor
+        );
+        // Only the API's own scores: a row the tool found itself has none.
+        let scores: Vec<f64> = rows
+            .iter()
+            .filter(|row| row_local_source(row.get("metadata")).is_none())
+            .filter_map(|row| row.get("score").and_then(Value::as_f64))
+            .collect();
+        let top = scores.iter().copied().fold(f64::MIN, f64::max);
+        let bottom = scores.iter().copied().fold(f64::MAX, f64::min);
+        let with_score = ranked && scores.len() >= 2 && top > 0.0 && (top - bottom) >= top * 0.2;
+        for row in rows.iter_mut() {
+            *row = strict_result_row(row, answer, with_score);
+        }
+    }
+
+    if let Some(Value::Array(signals)) = object.get_mut("graph_signals") {
+        for signal in signals.iter_mut() {
+            let Some(source) = signal.as_object() else {
+                continue;
+            };
+            let mut compact = serde_json::Map::new();
+            for key in ["file_path", "line", "kind", "severity", "summary"] {
+                if let Some(value) = source.get(key).filter(|value| !value.is_null()) {
+                    compact.insert(key.to_string(), value.clone());
+                }
+            }
+            *signal = Value::Object(compact);
+        }
+    }
+
+    if answer.mode_auto_selected || answer.executed_mode != answer.requested_mode {
+        object.insert(
+            "mode".to_string(),
+            Value::from(answer.executed_mode.as_str()),
+        );
+    }
+    if low_confidence && has_rows && mode_matches_text(answer.executed_mode) {
+        object.insert("confidence".to_string(), Value::from("low"));
+    }
+    if let Some(line) = answer.searched_also.as_deref() {
+        object.insert("searched_also".to_string(), Value::from(line));
+    }
+    if let Some(note) = answer.checkout_note {
+        object.insert("checkout_note".to_string(), Value::from(note));
+    }
+    // One long caveat does not push the others out: it is cut, with a mark.
+    for key in [
+        "searched_also",
+        "checkout_note",
+        "mode_note",
+        "fallback_reason",
+        "scope_reason",
+        "scope_widened",
+    ] {
+        if let Some(Value::String(text)) = object.get_mut(key) {
+            if text.chars().count() > STRICT_CAVEAT_MAX_CHARS {
+                *text = truncate_json_string(text, STRICT_CAVEAT_MAX_CHARS - 1);
+            }
+        }
+    }
+    complete
+}
+
+/// Whether a note of the "Also searched" line says its source was not
+/// searched: not read (not in time, not from this region, not at all), or
+/// it shares no code. The absence of rows from such a source is not an
+/// answer.
+fn source_was_not_read(note: &str) -> bool {
+    note.contains("(not read") || note.contains("(shares no code)")
+}
+
+/// What a compact answer says that changes how far its rows can be
+/// trusted, read from its structured form: one line each. The text prints
+/// every one of them before its first row, so a client that gets the text
+/// alone (stdio) is told what the structured answer tells.
+fn strict_trust_notices(compact: &Value) -> Vec<String> {
+    let mut notices = Vec::new();
+    let text_of = |key: &str| compact.get(key).and_then(Value::as_str);
+    if json_is(compact.get("fallback_used"), true) {
+        notices.push(format!(
+            "[FALLBACK] The server answered from a fallback ({}).",
+            text_of("fallback_reason").unwrap_or("it gave no reason")
+        ));
+    }
+    if json_is(compact.get("degraded"), true) {
+        notices.push(format!(
+            "[DEGRADED] The server's answer is degraded, so rows can be missing or out of order: {}",
+            text_of("degradation_reason").unwrap_or("it gave no reason")
+        ));
+    }
+    if let Some(state) = text_of("project_index_state") {
+        notices.push(format!(
+            "[INDEX] The project's index is {state}: rows can be missing or behind the code."
+        ));
+    }
+    if json_is(compact.get("scope_valid"), false) {
+        notices.push(format!(
+            "[SCOPE] The requested scope is not valid ({}).",
+            text_of("scope_reason").unwrap_or("no reason given")
+        ));
+    }
+    if let Some(reason) = compact
+        .get("scope_reliability")
+        .and_then(|scope| scope.get("reason"))
+        .and_then(Value::as_str)
+    {
+        notices.push(match reason {
+            "checkout_not_attested" => CHECKOUT_UNCONFIRMED_NOTE.to_string(),
+            "other_project_scope" => {
+                "[SCOPE] These rows come from another project than the one asked for.".to_string()
+            }
+            "workspace_scope" => {
+                "[SCOPE] These rows come from the whole workspace, not from one project."
+                    .to_string()
+            }
+            "scope_mismatch_reindexing" => {
+                "[SCOPE] The index did not match the requested scope and is being rebuilt."
+                    .to_string()
+            }
+            "scope_invalid" => "[SCOPE] The requested scope is not valid.".to_string(),
+            other => format!("[SCOPE] The scope of this answer is not as asked ({other})."),
+        });
+    }
+    for key in ["checkout_note", "mode_note"] {
+        if let Some(note) = text_of(key) {
+            notices.push(note.to_string());
+        }
+    }
+    if let Some(repair) = compact.get("active_index_repair") {
+        let note = repair
+            .get("post_search_background_reingest")
+            .and_then(Value::as_str);
+        notices.push(match note {
+            Some(note) => format!("[INDEX] {note}"),
+            None => format!(
+                "[INDEX] The index was repaired before this search ({}): {}.",
+                repair
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("no reason given"),
+                if json_is(repair.get("complete"), true) {
+                    "it finished"
+                } else {
+                    "it did not finish, so rows can be behind the code"
+                }
+            ),
+        });
+    }
+    if text_of("confidence") == Some("low") {
+        // Which of the two the server said of the top row, when the row is
+        // still in the answer.
+        let top = compact
+            .get("results")
+            .and_then(Value::as_array)
+            .and_then(|rows| rows.first())
+            .and_then(|row| row.get("metadata"));
+        notices.push(
+            match row_check(top) {
+                RowCheck::Lacks => {
+                    "[CONFIDENCE] Low: the server checked the top row and it does not hold the text."
+                }
+                RowCheck::Unchecked => {
+                    "[CONFIDENCE] Low: the server did not check the top row against the query."
+                }
+                _ => {
+                    "[CONFIDENCE] Low: the server found the top row does not hold the text, or did not check it."
+                }
+            }
+            .to_string(),
+        );
+    }
+    if let Some(changes) = compact.get("local_changes") {
+        let files = changes
+            .get("files")
+            .and_then(Value::as_array)
+            .map(|files| {
+                files
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        notices.push(format!(
+            "[LOCAL] {} file(s) changed in this checkout: {files}.",
+            changes.get("count").and_then(Value::as_u64).unwrap_or(0)
+        ));
+    }
+    notices
+}
+
+/// The one line of a compact answer about what else was searched: how many
+/// related projects held no match (the API returned no row for them), and
+/// what there is to say of each other source: a linked workspace with no
+/// match, one that was not read, rows that are not shown. "No match" is
+/// said only of a source the API returned nothing for.
+fn searched_also_line(related_without_match: usize, notes: &[String]) -> Option<String> {
+    let mut parts = Vec::new();
+    match related_without_match {
+        0 => {}
+        1 => parts.push("1 related project (no match)".to_string()),
+        count => parts.push(format!("{count} related projects (no match)")),
+    }
+    parts.extend(notes.iter().cloned());
+    if parts.is_empty() {
+        return None;
+    }
+    let mut line = format!("Also searched: {}.", parts.join("; "));
+    if notes.iter().any(|note| note.contains("not shown")) {
+        line.push_str(
+            " Rows not shown were returned for the query but their text here does not show a match; explain: true lists them.",
+        );
+    }
+    Some(line)
+}
+
 fn append_related_skip(text: &mut String, structured: &mut Value, skipped: Option<&RelatedSkip>) {
     let Some(skipped) = skipped else {
         return;
@@ -9590,6 +11365,7 @@ fn append_related_skip(text: &mut String, structured: &mut Value, skipped: Optio
 fn related_hit_snippet(hit: &mcp_types::api::SearchResult) -> String {
     hit.content
         .as_deref()
+        .or(hit.snippet.as_deref())
         .or(hit.title.as_deref())
         .and_then(|content| content.lines().map(str::trim).find(|line| !line.is_empty()))
         .map(|line| line.chars().take(140).collect::<String>())
@@ -9597,53 +11373,143 @@ fn related_hit_snippet(hit: &mcp_types::api::SearchResult) -> String {
 }
 
 /// Append the related-project section to the readable and structured output.
+/// With a `verifier` (the compact answer) a row is listed only when its own
+/// text shows it is a match, with that line and its number. Rows that are
+/// not listed are never called "no match": the returned notes say, per
+/// project, how many rows are not shown. A project that counted matches
+/// without rows (a count or paths answer) is listed with its count.
+#[cfg(test)]
 fn append_related_project_results(
     text: &mut String,
     structured: &mut Value,
     sections: &[RelatedProjectHits],
-) {
-    if sections.is_empty() {
-        return;
-    }
-    text.push_str(
-        "\n[RELATED_PROJECTS] Also found in related projects of this session (the primary project's results come first):\n",
-    );
+    verifier: Option<&RowVerifier>,
+) -> Vec<String> {
+    append_related_project_results_in_format(text, structured, sections, verifier, None)
+}
+
+/// [`append_related_project_results`] in the answer's format: a `count`
+/// answer gives each project's count and no row; `paths` and `minimal` list
+/// where a row is, with no code.
+fn append_related_project_results_in_format(
+    text: &mut String,
+    structured: &mut Value,
+    sections: &[RelatedProjectHits],
+    verifier: Option<&RowVerifier>,
+    format: Option<&str>,
+) -> Vec<String> {
+    let format = format.map(|format| format.trim().to_ascii_lowercase());
+    let list_rows = format.as_deref() != Some("count");
+    let row_text = !matches!(format.as_deref(), Some("count" | "paths" | "minimal"));
+    let mut listed = String::new();
     let mut payload = Vec::new();
+    let mut notes = Vec::new();
     for section in sections {
-        text.push_str(&format!(
-            "  {} ({}): {} hit(s)\n",
-            section.project.name, section.project.id, section.total
-        ));
+        let mut rows = String::new();
         let mut hits = Vec::new();
+        // Rows are checked in the mode that answered this project.
+        let section_verifier = verifier.map(|verifier| verifier.for_mode(section.executed_mode));
         for hit in &section.hits {
-            let location = match (hit.file_path.as_deref(), hit.start_line) {
+            let (line, snippet) = match section_verifier.as_ref() {
+                Some(verifier) => match verifier.verified(hit) {
+                    Some(verified) => verified,
+                    None => continue,
+                },
+                None => (hit.start_line, related_hit_snippet(hit)),
+            };
+            let location = match (hit.file_path.as_deref(), line) {
                 (Some(path), Some(line)) => format!("{path}:{line}"),
                 (Some(path), None) => path.to_string(),
                 _ => hit.location.clone().unwrap_or_else(|| hit.id.clone()),
             };
-            let snippet = related_hit_snippet(hit);
-            if snippet.is_empty() {
-                text.push_str(&format!("    {location}\n"));
+            // A row the server did not check against the query says so.
+            let unverified = row_is_regex_unchecked(hit);
+            let mark = if unverified {
+                format!(" {UNCHECKED_ROW_LABEL}")
+            } else if row_lacks_text(hit) {
+                format!(" {LACKS_TEXT_ROW_LABEL}")
             } else {
-                text.push_str(&format!("    {location}  {snippet}\n"));
+                String::new()
+            };
+            let snippet = if row_text { snippet } else { String::new() };
+            if snippet.is_empty() {
+                rows.push_str(&format!("    {location}{mark}\n"));
+            } else {
+                rows.push_str(&format!("    {location}  {snippet}{mark}\n"));
             }
-            hits.push(serde_json::json!({
+            let mut entry = serde_json::json!({
                 "file_path": hit.file_path,
-                "start_line": hit.start_line,
-                "snippet": snippet,
-            }));
+                "start_line": line,
+            });
+            if row_text {
+                entry["snippet"] = Value::from(snippet);
+            }
+            if unverified {
+                entry["unverified"] = Value::Bool(true);
+            }
+            hits.push(entry);
         }
-        payload.push(serde_json::json!({
+        // A count answer: the project's count, and no row.
+        if !list_rows {
+            hits.clear();
+            rows.clear();
+        }
+        let not_shown = section.hits.len() - hits.len();
+        if not_shown > 0 && list_rows {
+            notes.push(format!(
+                "related project {}: {not_shown} row(s) not shown",
+                section.project.name
+            ));
+        }
+        // Rows were returned and none is listed: the note above says so.
+        if list_rows && verifier.is_some() && hits.is_empty() && !section.hits.is_empty() {
+            continue;
+        }
+        let shown_here = if hits.len() < section.total && !hits.is_empty() {
+            format!(", {} shown here", hits.len())
+        } else {
+            String::new()
+        };
+        // A project that answered from a fallback says so beside its rows.
+        let answered = section
+            .fallback
+            .as_deref()
+            .map(|why| {
+                format!(
+                    " [answered by {}: {}]",
+                    section.executed_mode.as_str(),
+                    truncate_json_string(why.trim(), 200)
+                )
+            })
+            .unwrap_or_default();
+        listed.push_str(&format!(
+            "  {} ({}): {} hit(s){shown_here}{answered}\n",
+            section.project.name, section.project.id, section.total
+        ));
+        listed.push_str(&rows);
+        let mut entry = serde_json::json!({
             "project_id": section.project.id,
             "project_name": section.project.name,
             "total": section.total,
             "results": hits,
-        }));
+        });
+        if let Some(why) = section.fallback.as_deref() {
+            entry["mode"] = Value::from(section.executed_mode.as_str());
+            entry["mode_note"] = Value::from(truncate_json_string(why.trim(), 200));
+        }
+        payload.push(entry);
     }
-    text.push_str("Search one related project fully with project_id=<its id>.\n");
-    if let Some(object) = structured.as_object_mut() {
-        object.insert("related_project_results".to_string(), Value::Array(payload));
+    if !payload.is_empty() {
+        text.push_str(
+            "\n[RELATED_PROJECTS] Also found in related projects of this session (the primary project's results come first):\n",
+        );
+        text.push_str(&listed);
+        text.push_str("Search one related project fully with project_id=<its id>.\n");
+        if let Some(object) = structured.as_object_mut() {
+            object.insert("related_project_results".to_string(), Value::Array(payload));
+        }
     }
+    notes
 }
 
 async fn run_search_for_mode(
@@ -10236,6 +12102,13 @@ fn should_retry_semantic_fallback(query: &str, mode: SearchMode, result: &Search
         return false;
     }
 
+    // A question that hybrid answered is answered: a second request to the
+    // API for the same question, made because the top score looked low, cost
+    // a round trip and replaced the API's ranking with a guess about scores.
+    if asks_by_meaning(query) {
+        return false;
+    }
+
     max_result_score(result) < adaptive_hybrid_retry_threshold(query)
 }
 
@@ -10489,6 +12362,10 @@ pub struct SearchInput {
     pub include_memory: Option<bool>,
     pub include_vcs: Option<bool>,
     pub output_format: Option<String>,
+    /// `true` returns the complete answer with every diagnostic, as every
+    /// answer was before the compact default.
+    #[serde(default)]
+    pub explain: Option<bool>,
     pub context_lines: Option<i64>,
     pub content_max_chars: Option<i64>,
     pub exact_match_boost: Option<f64>,
@@ -12019,7 +13896,7 @@ impl SearchTool {
 impl SearchTool {
     async fn execute_inner(
         &self,
-        input: SearchInput,
+        mut input: SearchInput,
         handler_started: tokio::time::Instant,
         guided_budget: Option<GuidedExecutionBudget>,
     ) -> Result<ToolResult> {
@@ -12413,9 +14290,19 @@ impl SearchTool {
         let config = self.client.config().await;
         let (resolved_output_format, resolved_include_content) =
             resolve_output_preferences(&input, requested_mode);
-        let count_only_output = resolved_output_format
+        // One format for the request, the text, the structured answer and the
+        // kept answer: the one the caller named, else the compact one the
+        // search resolved to. Every later reader takes it from `input`.
+        if input.output_format.is_none() && requested_mode != SearchMode::Guided {
+            input.output_format = resolved_output_format
+                .clone()
+                .filter(|format| !format.eq_ignore_ascii_case("full"));
+        }
+        let count_only_output = input
+            .output_format
             .as_deref()
-            .is_some_and(|format| format.eq_ignore_ascii_case("count"));
+            .or(resolved_output_format.as_deref())
+            .is_some_and(|format| format.trim().eq_ignore_ascii_case("count"));
         let resolved_limit = if requested_mode == SearchMode::Guided {
             Some(guided_search_limit(&input) as i64)
         } else {
@@ -12989,6 +14876,7 @@ impl SearchTool {
                 }
             })?;
         ensure_search_query_echo(&mut result, &input.query);
+        tag_api_rows(&mut result);
         normalize_count_index_trust(&mut result, base_params.output_format.as_deref());
         let checkout_scope_confirmed = if checkout_scope_requested {
             checkout_routing_scope.as_ref().is_some_and(|expected| {
@@ -13002,14 +14890,18 @@ impl SearchTool {
         // Whether this checkout has changes the index may not hold; only then
         // can an unconfirmed checkout overlay change the answer.
         let local_changes_detected = sync_drift_note.is_some();
+        // What says the answer may not hold this checkout's own edits: the
+        // compact answer says it too, before its rows.
+        let checkout_note = checkout_caveat(
+            sync_drift_note.as_deref(),
+            active_index_repair.complete,
+            checkout_scope_confirmed,
+        );
         if let Some(note) = sync_drift_note {
             mode_fallback_note = append_note(mode_fallback_note, &note);
         }
         if !checkout_scope_confirmed && local_changes_detected {
-            mode_fallback_note = append_note(
-                mode_fallback_note,
-                "The service did not confirm it searched this checkout's uncommitted changes; these results come from the committed index.",
-            );
+            mode_fallback_note = append_note(mode_fallback_note, CHECKOUT_UNCONFIRMED_NOTE);
         }
 
         let target_project_id = resolved_project_id.or(project_id);
@@ -13256,6 +15148,7 @@ impl SearchTool {
             resolved_limit,
             resolved_offset,
         );
+        crate::domains::scope::reconcile_total_with_rows(&mut result, resolved_offset);
         let dedup_count = crate::domains::scope::deduplicate_results(&mut result);
         let file_level_folds = crate::domains::scope::fold_file_level_twins(&mut result);
         if file_level_folds > 0 {
@@ -13507,6 +15400,9 @@ impl SearchTool {
         }
 
         drop_zero_score_rows(&mut result, executed_mode);
+        if count_only_output && search_answer_is_strict(&input) {
+            strict_count_response(&mut result);
+        }
         let no_hits = result.total.unwrap_or(result.results.len() as i64) == 0;
         let stale_reingest_note = if !no_hits {
             if let Some(ref health) = index_health {
@@ -13726,8 +15622,17 @@ impl SearchTool {
             }
         }
 
+        let api_order_kept = keeps_api_order(executed_mode, &input.query);
         if literal_page {
             // nothing to rerank
+        } else if api_order_kept {
+            // The API's order, with the rows it labels exact first when its
+            // literal check found the whole query in the code.
+            if whole_query_found_literally(&input.query, &result)
+                && lead_with_exact_rows(&mut result)
+            {
+                push_fallback_stage(&mut fallback_stages, "exact_rows_first".to_string());
+            }
         } else if let Some(note) = apply_symbol_anchor_rerank(
             &mut result,
             &input.query,
@@ -13737,7 +15642,7 @@ impl SearchTool {
             mode_fallback_note = append_note(mode_fallback_note, &note);
         }
 
-        if supports_token_fusion(executed_mode) && !literal_page {
+        if supports_token_fusion(executed_mode) && !literal_page && !api_order_kept {
             if let Some(note) = apply_post_rank_fusion(&mut result, &input.query) {
                 push_fallback_stage(&mut fallback_stages, "post_rank_fusion".to_string());
                 mode_fallback_note = append_note(mode_fallback_note, &note);
@@ -13748,7 +15653,11 @@ impl SearchTool {
         // any of the query's tokens. BM25 sparse-vector search can produce false
         // positives when the index is stale or tokenization splits terms differently.
         let mut token_demotions = 0usize;
-        if supports_token_fusion(executed_mode) && !result.results.is_empty() && !literal_page {
+        if supports_token_fusion(executed_mode)
+            && !result.results.is_empty()
+            && !literal_page
+            && !api_order_kept
+        {
             let demoted = demote_keyword_false_positives(&mut result, &input.query);
             if demoted > 0 {
                 token_demotions = demoted;
@@ -13762,6 +15671,10 @@ impl SearchTool {
                 );
             }
         }
+
+        // The headline counts the rows it shows: a total its own page
+        // contradicts is corrected to the rows.
+        crate::domains::scope::reconcile_total_with_rows(&mut result, resolved_offset);
 
         // Recalculate no_hits after local enrichment
         let mut no_hits = result.total.unwrap_or(result.results.len() as i64) == 0;
@@ -13861,6 +15774,7 @@ impl SearchTool {
                             !retry_result.results.is_empty() || retry_result.total.unwrap_or(0) > 0;
                         if retry_has_hits {
                             result = retry_result;
+                            tag_api_rows(&mut result);
                             executed_mode = retry_executed_mode;
                             no_hits = false;
                             mode_fallback_note = append_note(
@@ -14074,6 +15988,22 @@ impl SearchTool {
             .as_ref()
             .and_then(format_index_trust_mismatch);
         let literal_banner = literal_match_banner(&result);
+        // The compact answer: results first when nothing is abnormal. What
+        // changes how far the rows can be trusted (a warning about the scope,
+        // the index, the budget, a literal scan that is not the whole story)
+        // stays before them, so a cut for size takes rows first.
+        let strict_answer = search_answer_is_strict(&input);
+        let strict_literal_line = result
+            .literal_match
+            .as_ref()
+            .filter(|_| strict_answer)
+            .and_then(|literal| strict_literal_match(literal, executed_mode))
+            .and_then(|literal| {
+                literal
+                    .get("statement")
+                    .and_then(Value::as_str)
+                    .map(|statement| format!("[LITERAL] {statement}"))
+            });
 
         // High-priority routing/scope/budget banners always render, even in
         // concise mode — suppressing them is how agents end up trusting
@@ -14096,9 +16026,34 @@ impl SearchTool {
         }
         // What the literal check proved (found where, or a checked absence):
         // always shown, so a zero is never read as "search missed it, grep".
-        if let Some(banner) = literal_banner.as_deref() {
+        // Text that holds the marks of a pattern and was searched as text
+        // says so, with the way to ask for a pattern.
+        let searched_as_text = mode_auto_selected
+            .then(|| crate::domains::search_query_kind::searched_as_text_hint(&input.query))
+            .flatten();
+        if let Some(hint) = searched_as_text {
+            text.push_str(hint);
+            text.push('\n');
+        }
+        if let Some(banner) = literal_banner.as_deref().filter(|_| !strict_answer) {
             text.push_str(banner);
             text.push('\n');
+        }
+        // In the compact answer the literal account comes before the rows
+        // when it changes how far they can be trusted (an incomplete scan, a
+        // fragment, a match ignoring case), so that a cut for size takes
+        // rows first; a complete scan that found the text follows the rows.
+        let strict_literal_first = strict_answer
+            && !no_hits
+            && result
+                .literal_match
+                .as_ref()
+                .is_some_and(literal_account_is_a_caveat);
+        if strict_literal_first {
+            if let Some(line) = strict_literal_line.as_deref() {
+                text.push_str(line);
+                text.push('\n');
+            }
         }
         // No-index / misresolved-scope is no longer surfaced as a distrust
         // banner. The honest signal now lives in the structured
@@ -14113,7 +16068,7 @@ impl SearchTool {
             || scope_widened_notice.is_some()
             || index_origin_note.is_some()
             || index_trust_warning.is_some()
-            || literal_banner.is_some()
+            || (literal_banner.is_some() && (!strict_answer || strict_literal_first))
             || output_budget_note.is_some()
         {
             text.push('\n');
@@ -14133,10 +16088,24 @@ impl SearchTool {
                 mode_reason
             ));
         }
-        if let Some(note) = mode_fallback_note.as_deref() {
-            if !concise_text || no_hits {
-                text.push_str(&format!("{}\n", note));
-            }
+        // Another mode answered than the one asked for: said in the compact
+        // answer too.
+        let fallback_note_shown = mode_fallback_note.is_some()
+            && (!concise_text || no_hits || (strict_answer && executed_mode != requested_mode));
+        if let Some(note) = mode_fallback_note
+            .as_deref()
+            .filter(|_| fallback_note_shown)
+        {
+            text.push_str(&format!("{}\n", note));
+        }
+        // The note above holds the caveat about this checkout's own edits;
+        // a compact answer that leaves the note out still says the caveat.
+        if let Some(caveat) = checkout_note
+            .as_deref()
+            .filter(|_| strict_answer && !fallback_note_shown)
+        {
+            text.push_str(caveat);
+            text.push('\n');
         }
         if let Some(note) = local_enrichment_warning.as_deref() {
             text.push_str(&format!("{}\n", note));
@@ -14147,6 +16116,15 @@ impl SearchTool {
         if !concise_text && (mode_auto_selected || mode_fallback_note.is_some()) {
             text.push('\n');
         }
+        // Where the notices end and the answer's rows begin. A source that
+        // was not searched is learned after the rows are written, and is
+        // said here in the compact answer: before the rows, so that a cut
+        // for size takes rows and not the notice.
+        let strict_notice_at = text.len();
+        // The notices learned after the rows are written.
+        let mut late_notices: Vec<String> = Vec::new();
+        // Where a compact answer says "No results", if it does.
+        let mut strict_miss_headline: Option<(usize, usize)> = None;
 
         let health_footer = if let Some(health) = index_health.as_ref() {
             if should_surface_index_health_before_results(health, no_hits, scope_invalid) {
@@ -14160,6 +16138,10 @@ impl SearchTool {
         } else {
             None
         };
+        // Whether the text cut its own rows or paths for its budget: then the
+        // API's refactor cursor, which starts after the API's whole page, is
+        // not offered in the text either.
+        let mut text_was_cut = false;
         if no_hits && !scope_invalid {
             if let Some(local_probe) = local_path_probe.as_ref() {
                 text.push_str(&format!(
@@ -14271,7 +16253,14 @@ impl SearchTool {
                     .map(|ms| format!(" in {}ms", ms))
                     .unwrap_or_default();
 
-                if literal_check_found_nothing(&result) {
+                if strict_answer {
+                    let headline =
+                        strict_no_results_text(&input.query, executed_mode, result.query_time_ms);
+                    // Where the miss is said: another source may still
+                    // return rows, and then it is said of this project only.
+                    strict_miss_headline = Some((text.len(), text.len() + headline.len()));
+                    text.push_str(&headline);
+                } else if literal_check_found_nothing(&result) {
                     // The [LITERAL] line above says every file was read.
                     text.push_str(&format!(
                         "No match for \"{}\" ({} search{}).\n",
@@ -14321,8 +16310,28 @@ impl SearchTool {
                 .query_time_ms
                 .map(|ms| format!(" in {}ms", ms))
                 .unwrap_or_default();
+            // Where the compact header is, so a page the text cuts for its
+            // budget can say how many rows it lists.
+            let mut strict_header_at: Option<(usize, usize)> = None;
+            let mut text_listed: Option<usize> = None;
             let unchecked = regex_unchecked_rows(&result.results);
-            if unchecked > 0 {
+            // A row the server checked and found without the text is marked
+            // when another row of the page holds it: there the mark tells the
+            // rows apart. (A page of rows matched by meaning, none of which
+            // holds the words as written, is not marked row by row.)
+            let mark_lacking_rows = result.results.iter().any(row_lacks_text)
+                && result
+                    .results
+                    .iter()
+                    .any(|item| row_check(item.metadata.as_ref()) == RowCheck::Holds);
+            // A row the server did not check is marked in every mode; that
+            // the server cannot run a regex is said of a pattern only.
+            let unchecked_label = if executed_mode == SearchMode::Pattern {
+                REGEX_UNCHECKED_ROW_LABEL
+            } else {
+                UNCHECKED_ROW_LABEL
+            };
+            if unchecked > 0 && executed_mode == SearchMode::Pattern {
                 text.push_str(&regex_unchecked_header(
                     result.results.len() - unchecked,
                     unchecked,
@@ -14330,6 +16339,18 @@ impl SearchTool {
                     executed_mode.as_str(),
                     &timing,
                 ));
+            } else if strict_answer {
+                let header = strict_results_header(
+                    total,
+                    result.results.len().max(result.paths.len()),
+                    count_only_output,
+                    count_only_output && result.count_is_lower_bound == Some(true),
+                    &input.query,
+                    executed_mode.as_str(),
+                    result.query_time_ms,
+                );
+                strict_header_at = Some((text.len(), text.len() + header.len()));
+                text.push_str(&header);
             } else {
                 text.push_str(&format!(
                     "\u{1f50d} {} results for \"{}\" ({} search{}):\n\n",
@@ -14337,6 +16358,12 @@ impl SearchTool {
                     input.query,
                     executed_mode.as_str(),
                     timing
+                ));
+            }
+            if unchecked > 0 && executed_mode != SearchMode::Pattern {
+                text.push_str(&format!(
+                    "{unchecked} of the rows below {} not checked against the query by the server (marked).\n",
+                    if unchecked == 1 { "was" } else { "were" }
                 ));
             }
 
@@ -14371,16 +16398,68 @@ impl SearchTool {
             let past_end_note = search_page_past_end_note(page_offset, total, resolved_limit);
             if requested_paths_output {
                 for (idx, path) in result.paths.iter().enumerate() {
-                    text.push_str(&format!("{}. {}\n", idx + 1, path));
+                    // The row a path was made from says whose project it
+                    // is from and whether the server checked it.
+                    let row = result
+                        .results
+                        .get(idx)
+                        .filter(|row| row.file_path.as_deref() == Some(path.as_str()));
+                    let mut line = format!("{}. {}", idx + 1, path);
+                    if let Some(row) = row {
+                        if let (Some(row_project), Some(searched)) =
+                            (result_row_project_id(row), resolved_project_id)
+                        {
+                            if !row_project.eq_ignore_ascii_case(&searched.to_string()) {
+                                line.push_str(&format!(
+                                    " [project {}]",
+                                    truncate_json_string(row_project, 64)
+                                ));
+                            }
+                        }
+                        if row_is_regex_unchecked(row) {
+                            line.push(' ');
+                            line.push_str(unchecked_label);
+                        }
+                    }
+                    line.push('\n');
+                    let Some(line) =
+                        fit_text_row(text.len(), line, search_text_row_budget(), idx == 0)
+                    else {
+                        // A client with the text alone is told where the
+                        // paths left out are: after these on a page that
+                        // counts files, else on a smaller page.
+                        let left = result.paths.len() - idx;
+                        if executed_mode == SearchMode::Exhaustive {
+                            text.push_str(&format!(
+                                "… +{left} more path(s) omitted to stay within the output budget. Pass offset={} for them.\n",
+                                page_offset as usize + idx
+                            ));
+                        } else {
+                            text.push_str(&format!(
+                                "… +{left} more path(s) omitted to stay within the output budget; ask again with limit={idx} to page through them.\n"
+                            ));
+                        }
+                        text_listed = Some(idx);
+                        break;
+                    };
+                    text.push_str(&line);
                 }
                 if result.paths.is_empty() {
                     if let Some(note) = &past_end_note {
                         text.push_str(note);
                     }
+                } else if text_listed.is_some() {
+                    // The note above says where the next paths are.
+                } else if strict_answer && result.has_more != Some(false) {
+                    if let Some(next) = result.next_offset.filter(|next| *next > page_offset) {
+                        text.push_str(&format!("More: offset={next}\n"));
+                    }
                 }
             } else if result.results.is_empty() {
                 match &past_end_note {
                     Some(note) => text.push_str(note),
+                    // The header of a compact answer already gives the count.
+                    None if strict_answer => {}
                     None => text.push_str(
                         "Server returned compact output (count/paths). Rerun with output_format=\"full\" for detailed result rows.\n\n",
                     ),
@@ -14415,35 +16494,102 @@ impl SearchTool {
                 // row cap above bounds count; this bounds rendered bytes so
                 // pathological rows (large snippets) still cannot blow the
                 // harness tool-result limit.
-                let output_budget = search_text_output_budget();
-                let mut idx = 0;
-                let mut omitted_rows = 0usize;
-                let show_scores = scores_follow_order(&code_results);
-                for item in &code_results {
-                    if text.len() >= output_budget {
-                        omitted_rows = code_results.len().saturating_sub(idx);
-                        break;
-                    }
-                    idx += 1;
-                    let position = page_offset as usize + idx;
-                    let line = if show_scores {
+                let output_budget = search_text_row_budget();
+                let mut lines: Vec<(String, Option<u64>)> = Vec::new();
+                // Only the API's own scores are shown: a row the tool found
+                // itself in the checkout has none.
+                let api_scored: Vec<&mcp_types::api::SearchResult> = code_results
+                    .iter()
+                    .copied()
+                    .filter(|item| row_local_source(item.metadata.as_ref()).is_none())
+                    .collect();
+                let show_scores = scores_follow_order(&api_scored);
+                for (display, item) in code_results.iter().enumerate() {
+                    let position = page_offset as usize + display + 1;
+                    let line = if show_scores && row_local_source(item.metadata.as_ref()).is_none()
+                    {
                         format_result_line(position, item, show_content)
                     } else {
                         let mut unscored = (*item).clone();
                         unscored.score = None;
                         format_result_line(position, &unscored, show_content)
                     };
-                    let line = label_widened_scope_row(line, widened_row_label(item).as_deref());
-                    text.push_str(&label_widened_scope_row(
+                    // Whose project the row is from, when it is not the
+                    // searched one: the text says it as the structured
+                    // answer does.
+                    let project_label = widened_row_label(item).or_else(|| {
+                        let row_project = result_row_project_id(item)?;
+                        let searched = resolved_project_id?.to_string();
+                        (strict_answer && !row_project.eq_ignore_ascii_case(&searched))
+                            .then(|| format!("[project {}]", truncate_json_string(row_project, 64)))
+                    });
+                    let line = label_widened_scope_row(line, project_label.as_deref());
+                    let line = label_widened_scope_row(
                         line,
-                        row_is_regex_unchecked(item).then_some(REGEX_UNCHECKED_ROW_LABEL),
-                    ));
+                        row_is_regex_unchecked(item).then_some(unchecked_label),
+                    );
+                    let line = label_widened_scope_row(
+                        line,
+                        (mark_lacking_rows && row_lacks_text(item)).then_some(LACKS_TEXT_ROW_LABEL),
+                    );
+                    lines.push((line, api_row_of_result(item)));
+                }
+                // A page the text cuts for its budget lists the API's first
+                // rows of the page, as the structured cut does: the rows with
+                // the lowest places that fit, in the answer's order. The next
+                // page starts at the first place left out, so no row comes
+                // twice and every page moves on (the first place is always
+                // listed, cut to the room left when it alone does not fit).
+                let room = output_budget.saturating_sub(text.len());
+                let mut next_row_offset = None;
+                let printed: Vec<(String, Option<u64>)> =
+                    if lines.iter().map(|(line, _)| line.len()).sum::<usize>() <= room {
+                        std::mem::take(&mut lines)
+                    } else {
+                        let mut by_place: Vec<usize> = (0..lines.len()).collect();
+                        by_place.sort_by_key(|index| lines[*index].1.unwrap_or(u64::MAX));
+                        let mut chosen = vec![false; lines.len()];
+                        let mut used = 0usize;
+                        for (rank, index) in by_place.iter().copied().enumerate() {
+                            let line = std::mem::take(&mut lines[index].0);
+                            match fit_text_row(text.len() + used, line, output_budget, rank == 0) {
+                                Some(fitted) => {
+                                    used += fitted.len();
+                                    lines[index].0 = fitted;
+                                    chosen[index] = true;
+                                }
+                                None => break,
+                            }
+                        }
+                        let first_left_out = lines
+                            .iter()
+                            .zip(&chosen)
+                            .filter(|(_, chosen)| !**chosen)
+                            .filter_map(|((_, place), _)| *place)
+                            .min();
+                        next_row_offset =
+                            first_left_out.map(|first| page_offset as usize + first as usize);
+                        lines
+                            .into_iter()
+                            .zip(chosen)
+                            .filter(|(_, chosen)| *chosen)
+                            .map(|(line, _)| line)
+                            .collect()
+                    };
+                let omitted_rows = code_results.len() - printed.len();
+                let mut idx = printed.len();
+                if omitted_rows > 0 {
+                    text_listed = Some(printed.len());
+                }
+                for (line, _) in &printed {
+                    text.push_str(line);
                 }
                 if omitted_rows > 0 {
-                    let next_offset = resolved_offset.unwrap_or(0).max(0) as usize + idx;
+                    let next_offset = next_row_offset.unwrap_or(page_offset as usize + idx);
                     text.push_str(&format!(
                         "… +{} more result(s) omitted to stay within the output budget. Paginate with offset={}, or use output_format=\"paths\"/\"minimal\".\n",
-                        omitted_rows, next_offset
+                        code_results.len() - printed.len(),
+                        next_offset
                     ));
                 } else {
                     // The header counts every match: say when fewer are listed
@@ -14452,9 +16598,24 @@ impl SearchTool {
                     let offset = page_offset;
                     let shown = idx as i64;
                     if shown < total - offset {
-                        text.push_str(&search_page_shown_line(offset, shown, total));
-                        if let Some(next) = result.next_offset.filter(|next| *next > offset) {
-                            text.push_str(&format!(" Pass offset={next} for the next page."));
+                        // A page the server marks as the last has no next one.
+                        let next = result
+                            .next_offset
+                            .filter(|next| *next > offset && result.has_more != Some(false));
+                        match next {
+                            // The header of a compact answer says how many
+                            // of how many are listed.
+                            Some(next) if strict_answer => {
+                                text.push_str(&format!("More: offset={next}"));
+                            }
+                            _ => {
+                                text.push_str(&search_page_shown_line(offset, shown, total));
+                                if let Some(next) = next {
+                                    text.push_str(&format!(
+                                        " Pass offset={next} for the next page."
+                                    ));
+                                }
+                            }
                         }
                         text.push('\n');
                     }
@@ -14477,12 +16638,33 @@ impl SearchTool {
                 }
             }
 
+            // A page the text cut for its budget says in its header how many
+            // rows or paths it lists.
+            if let (Some((start, end)), Some(listed)) = (strict_header_at, text_listed) {
+                let header = strict_results_header(
+                    total,
+                    listed,
+                    count_only_output,
+                    count_only_output && result.count_is_lower_bound == Some(true),
+                    &input.query,
+                    executed_mode.as_str(),
+                    result.query_time_ms,
+                );
+                text.replace_range(start..end, &header);
+            }
+
+            text_was_cut = text_listed.is_some();
+
             // Verbose mode includes full JSON payload in text for debugging.
             // Concise mode keeps this in structured content only. The dump is
             // skipped when it would exceed the output budget — the same data
             // is always available in structured content.
             if !concise_text && !requested_paths_output {
-                if let Ok(json) = serde_json::to_string(&result) {
+                let dump = serde_json::to_value(&result).map(|mut value| {
+                    strip_api_row_tags(&mut value);
+                    value.to_string()
+                });
+                if let Ok(json) = dump {
                     if text.len() + json.len() <= search_text_output_budget() {
                         text.push_str("\n--- Full Results ---\n");
                         text.push_str(&json);
@@ -14523,7 +16705,7 @@ impl SearchTool {
         if let Some(footer) = health_footer.as_deref() {
             text.push_str(footer);
         }
-        if let Some(note) = refactor_cursor_continuation_note(&result) {
+        if let Some(note) = refactor_cursor_continuation_note(&result).filter(|_| !text_was_cut) {
             text.push('\n');
             text.push_str(note);
             text.push('\n');
@@ -14542,11 +16724,19 @@ impl SearchTool {
                 text.push_str(&format!("\n[SCOPE_DIAGNOSTICS] {}\n", diag_text));
             }
         } else if let Some(actionable) = scope_diag.to_actionable_text() {
-            text.push_str(&format!("\n[SCOPE] {}\n", actionable));
+            if strict_answer {
+                // Before the rows, with the other notices.
+                late_notices.push(format!("[SCOPE] {actionable}"));
+            } else {
+                text.push_str(&format!("\n[SCOPE] {}\n", actionable));
+            }
         }
 
         let fallback_depth = fallback_stages.len().saturating_sub(1);
         let mut structured = search_response_structured_value(&result);
+        if let (Some(hint), Some(object)) = (searched_as_text, structured.as_object_mut()) {
+            object.insert("query_note".to_string(), Value::from(hint));
+        }
         // Index freshness diagnostics (`index_trust`, `index_health`) are for
         // CONTEXTSTREAM_DEBUG and `project(action="index_status")`, not the
         // default answer: agents relayed an age as "the index is stale" and
@@ -14720,7 +16910,8 @@ impl SearchTool {
                 obj.insert(
                     "session_dirty_files".to_string(),
                     serde_json::json!({
-                        "count": dirty_file_hints.len(),
+                        // Every changed file, not the sample listed below.
+                        "count": repair_file_hints.len().max(dirty_file_hints.len()),
                         "files": dirty_file_hints
                             .iter()
                             .map(|item| serde_json::json!({
@@ -14922,6 +17113,22 @@ impl SearchTool {
         // Their searches started beside the primary one; a search that
         // resolved to another project than expected starts them now. Either
         // way the answer waits at most RELATED_GRACE_AFTER_PRIMARY for them.
+        // The routine literal account follows the rows.
+        if let Some(line) = strict_literal_line
+            .as_deref()
+            .filter(|_| !strict_literal_first)
+        {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(line);
+            text.push('\n');
+        }
+        let row_verifier = strict_answer.then(|| RowVerifier::new(&input.query, executed_mode));
+        let mut related_without_match = 0usize;
+        let mut searched_notes: Vec<String> = Vec::new();
+        // The other sources that returned rows, and how many each.
+        let mut other_sources: Vec<(String, String)> = Vec::new();
         if let Some(primary_id) = resolved_project_id.filter(|_| related_pass_allowed) {
             let _related_stage = StageTimer::new("related_wait_ms");
             let pass = match related_pass.take() {
@@ -14939,19 +17146,113 @@ impl SearchTool {
                 "related_with_hits",
                 Value::from(outcome.sections.len() as u64),
             );
-            append_related_project_results(&mut text, &mut structured, &outcome.sections);
-            append_related_skip(&mut text, &mut structured, outcome.skipped.as_ref());
+            let notes = append_related_project_results_in_format(
+                &mut text,
+                &mut structured,
+                &outcome.sections,
+                row_verifier.as_ref(),
+                input.output_format.as_deref().filter(|_| strict_answer),
+            );
+            if strict_answer {
+                // The projects that answered with no row and no count.
+                related_without_match = outcome.searched.saturating_sub(outcome.sections.len());
+                searched_notes.extend(notes);
+            }
+            match outcome.skipped.as_ref().filter(|_| strict_answer) {
+                // Related projects that were not searched: the absence of
+                // their rows is not an answer.
+                Some(skipped) => {
+                    let mut line = String::new();
+                    append_related_skip(&mut line, &mut structured, Some(skipped));
+                    late_notices.push(line.trim().to_string());
+                }
+                None => append_related_skip(&mut text, &mut structured, outcome.skipped.as_ref()),
+            }
         }
         drop(related_pass);
 
         // Shared knowledge: the code the API found in the workspaces linked to this one,
         // after this workspace's own results.
-        crate::domains::linked_workspaces::append_linked_code(
-            &mut text,
-            &mut structured,
-            &result.linked_results,
-            &result.linked_workspaces,
+        searched_notes.extend(
+            crate::domains::linked_workspaces::append_linked_code_in_format(
+                &mut text,
+                &mut structured,
+                &result.linked_results,
+                &result.linked_workspaces,
+                row_verifier.as_ref(),
+                input.output_format.as_deref().filter(|_| strict_answer),
+            ),
         );
+        // The other sources, as the answer shows them: rows it lists, and a
+        // related project's matches it counts without listing them. A row a
+        // source returned that the answer does not show is not counted.
+        if let Some(sections) = structured
+            .get("related_project_results")
+            .and_then(Value::as_array)
+        {
+            for section in sections {
+                let name = section["project_name"].as_str().unwrap_or("?");
+                let listed = section["results"].as_array().map_or(0, Vec::len);
+                let total = section["total"].as_u64().unwrap_or(0) as usize;
+                if listed > 0 {
+                    other_sources.push((format!("related project {name}"), listed.to_string()));
+                } else if total > 0 {
+                    other_sources.push((
+                        format!("related project {name}"),
+                        format!("{total} matches, not listed"),
+                    ));
+                }
+            }
+        }
+        if let Some(hits) = structured.get("linked_results").and_then(Value::as_array) {
+            let mut counted: Vec<(String, usize)> = Vec::new();
+            for hit in hits {
+                let name = format!(
+                    "linked workspace {}",
+                    hit["workspace_name"].as_str().unwrap_or("?")
+                );
+                match counted.iter_mut().find(|(source, _)| *source == name) {
+                    Some((_, rows)) => *rows += 1,
+                    None => counted.push((name, 1)),
+                }
+            }
+            other_sources.extend(
+                counted
+                    .into_iter()
+                    .map(|(source, rows)| (source, rows.to_string())),
+            );
+        }
+        // A miss is said of this project only when another source returned
+        // rows: the answer never opens with a plain "No results" above them.
+        if let Some((start, end)) = strict_miss_headline.filter(|_| !other_sources.is_empty()) {
+            text.replace_range(
+                start..end,
+                &strict_no_results_here_text(
+                    &input.query,
+                    executed_mode,
+                    result.query_time_ms,
+                    &other_sources,
+                ),
+            );
+        }
+        // What else was searched, in a line: what held no match, what was
+        // not read, and how many returned rows are not shown.
+        let searched_also = strict_answer
+            .then(|| searched_also_line(related_without_match, &searched_notes))
+            .flatten();
+        if let Some(line) = searched_also.as_deref() {
+            if searched_notes.iter().any(|note| source_was_not_read(note)) {
+                // The absence of rows from a source that was not searched
+                // is not an answer: said before the rows.
+                late_notices.push(line.to_string());
+            } else {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
 
         // Rollout logging (requirement #11)
         crate::domains::scope::log_mcp_request(
@@ -15022,6 +17323,51 @@ impl SearchTool {
                     .collect::<Vec<_>>(),
             ),
         );
+        let structured = if strict_answer {
+            strict_search_structured(
+                structured,
+                &StrictAnswer {
+                    mode_auto_selected,
+                    requested_mode,
+                    executed_mode,
+                    output_format: input
+                        .output_format
+                        .as_deref()
+                        .or(base_params.output_format.as_deref()),
+                    project_id: resolved_project_id.map(|id| id.to_string()),
+                    searched_also,
+                    checkout_note: checkout_note.as_deref(),
+                },
+            )
+        } else {
+            structured
+        };
+        // The text says before its rows whatever the structured answer says
+        // that changes how far they can be trusted: a client on stdio gets
+        // the text alone.
+        if strict_answer {
+            late_notices.extend(strict_trust_notices(&structured));
+            let mut block = String::new();
+            for notice in &late_notices {
+                let notice = truncate_json_string(notice.trim(), STRICT_CAVEAT_MAX_CHARS - 1);
+                if notice.is_empty() || text.contains(&notice) || block.contains(&notice) {
+                    continue;
+                }
+                block.push_str(&notice);
+                block.push('\n');
+            }
+            text.insert_str(strict_notice_at, &block);
+        }
+        let mut structured = structured;
+        if let Some(object) = structured.as_object_mut() {
+            object.insert(
+                PAGE_KEY.to_string(),
+                serde_json::json!({
+                    "offset": resolved_offset.unwrap_or(0).max(0),
+                    "paths_count_files": executed_mode == SearchMode::Exhaustive,
+                }),
+            );
+        }
         let (text, structured) = budget_search_tool_payload(text, structured);
         record_stage_ms("handler_ms", handler_started.elapsed());
 
@@ -15155,7 +17501,7 @@ const SEARCH_MODE_DESCRIPTION: &str = "Search mode; omit for auto. exhaustive: e
 
 /// Complete tool reference, served by `help(action="reference", topic="search")`
 /// rather than on every tool listing.
-pub(crate) const SEARCH_TOOL_REFERENCE: &str = "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\nModes and what each guarantees:\n- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Page with offset/next_offset; output_format='paths' lists the files, 'count' gives the line total. `literal_match.statement` says what was checked. Zero results there means no indexed file contains the text: grep on the same commit finds nothing more (only uncommitted local edits differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n- pattern: regex/glob over paths and content.\n- semantic: by meaning; hybrid: meaning plus words.\n- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment.\n- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol), team (cross-project), crawl (deep multi-source).\nConfidence: 'high' or a score near 1.0 only for a row that contains the query (`literal_match` 'exact'); a row the server checked and found without it is 'low'.";
+pub(crate) const SEARCH_TOOL_REFERENCE: &str = "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\nModes and what each guarantees:\n- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Page with offset/next_offset; output_format='paths' lists the files, 'count' gives the line total. `literal_match.statement` says what was checked. Zero results there means no indexed file contains the text: grep on the same commit finds nothing more (only uncommitted local edits differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n- pattern: regex/glob over paths and content.\n- semantic: by meaning; hybrid: meaning plus words.\n- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment. Several plain words that are in the code as written lead the answer; words that describe a concept keep the ranking by meaning. To search text exactly as written, put it in quotes or use mode='exhaustive'.\n- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol), team (cross-project), crawl (deep multi-source).\nConfidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; a row the server checked and found without the text carries `metadata.literal_match: 'none'` (marked in the text when another row holds the text); `confidence: 'low'` on an exact-text answer says the server found its top row does not hold the text, or did not check it; a low score alone does not set it. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\nThe answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic.";
 
 #[async_trait]
 impl ToolHandler for SearchTool {
@@ -15238,8 +17584,13 @@ impl ToolHandler for SearchTool {
             )
             .string_enum(
                 "output_format",
-                "Response format",
+                "Response format. Unset: compact rows with their content; refactor and exhaustive answer an identifier with file paths (refactor) or path:line rows (exhaustive), and a question that asks how many with a count. minimal: path:line rows. paths: file paths. count: the number of matches. full: complete rows and every diagnostic.",
                 &["full", "paths", "minimal", "count"],
+                false,
+            )
+            .boolean(
+                "explain",
+                "true returns the complete answer with every diagnostic (index and scope state, mode selection, unverified linked and related rows). Default false: results first, and a diagnostic only when something is abnormal.",
                 false,
             )
             .integer(
@@ -15378,6 +17729,17 @@ impl ToolHandler for SemanticSearchTool {
             .uuid("workspace_id", "Workspace ID", false)
             .uuid("project_id", "Project ID", false)
             .integer("limit", "Maximum results", false)
+            .string_enum(
+                "output_format",
+                "Response format. Unset: compact rows with their content. minimal: path:line rows. paths: file paths. count: the number of matches. full: complete rows and every diagnostic.",
+                &["full", "paths", "minimal", "count"],
+                false,
+            )
+            .boolean(
+                "explain",
+                "true returns the complete answer with every diagnostic. Default false.",
+                false,
+            )
             .build()
     }
 }
@@ -15445,6 +17807,17 @@ impl ToolHandler for HybridSearchTool {
             .uuid("workspace_id", "Workspace ID", false)
             .uuid("project_id", "Project ID", false)
             .integer("limit", "Maximum results", false)
+            .string_enum(
+                "output_format",
+                "Response format. Unset: compact rows with their content. minimal: path:line rows. paths: file paths. count: the number of matches. full: complete rows and every diagnostic.",
+                &["full", "paths", "minimal", "count"],
+                false,
+            )
+            .boolean(
+                "explain",
+                "true returns the complete answer with every diagnostic. Default false.",
+                false,
+            )
             .build()
     }
 }
@@ -15512,6 +17885,17 @@ impl ToolHandler for KeywordSearchTool {
             .uuid("workspace_id", "Workspace ID", false)
             .uuid("project_id", "Project ID", false)
             .integer("limit", "Maximum results", false)
+            .string_enum(
+                "output_format",
+                "Response format. Unset: compact rows with their content. minimal: path:line rows. paths: file paths. count: the number of matches. full: complete rows and every diagnostic.",
+                &["full", "paths", "minimal", "count"],
+                false,
+            )
+            .boolean(
+                "explain",
+                "true returns the complete answer with every diagnostic. Default false.",
+                false,
+            )
             .build()
     }
 }

@@ -16009,8 +16009,11 @@ impl ContextStreamClient {
             obj.insert("auto_mode".to_string(), serde_json::Value::Bool(true));
         }
 
-        match self.post("/search/explore", body).await {
-            Ok(response) => Ok(response),
+        match self
+            .post::<serde_json::Value, _>("/search/explore", body)
+            .await
+        {
+            Ok(reply) => search_answer_from_reply(reply),
             Err(err) if should_fallback_from_explore_error(&err) => {
                 self.search_hybrid(fallback_params).await
             }
@@ -16055,7 +16058,8 @@ impl ContextStreamClient {
         let config = self.config.read().await;
         let body = params.with_defaults(&config, "team");
         drop(config);
-        self.post("/search/team", body).await
+        let reply: serde_json::Value = self.post("/search/team", body).await?;
+        search_answer_from_reply(reply)
     }
 
     /// Crawl deep search (multi-modal fusion of vector, keyword, and graph data).
@@ -16081,8 +16085,10 @@ impl ContextStreamClient {
                 });
             }
         }
-        let result: SearchResponse = self.post(endpoint, body).await?;
-        if cacheable {
+        let reply: serde_json::Value = self.post(endpoint, body).await?;
+        let result: SearchResponse = search_answer_from_reply(reply)?;
+        // A degraded answer (a fallback ranking) is not kept for a repeat.
+        if cacheable && result.degraded != Some(true) {
             if let Ok(serialized) = serde_json::to_value(&result) {
                 self.cache_response(cache_key, serialized, SEARCH_CACHE_TTL);
             }
@@ -25900,6 +25906,104 @@ fn unwrap_api_response(value: serde_json::Value) -> serde_json::Value {
 fn failed_success_envelope(body: &serde_json::Value, status: u16) -> Option<Error> {
     (body.get("success").and_then(serde_json::Value::as_bool) == Some(false))
         .then(|| Error::http(status, extract_error_message(body, status)))
+}
+
+/// A successful search reply is a search answer only when it holds one of
+/// the fields a search answers with. An error object, or an empty body, sent
+/// with a success status is not an empty page: read as one it became a
+/// confident "no results".
+fn search_answer_from_reply(reply: serde_json::Value) -> Result<SearchResponse> {
+    const ANSWER_FIELDS: [&str; 4] = ["results", "paths", "count", "total"];
+    let is_answer = reply.as_object().is_some_and(|object| {
+        ANSWER_FIELDS
+            .iter()
+            .any(|field| object.contains_key(*field))
+    });
+    if !is_answer {
+        let said = reply
+            .get("error")
+            .or_else(|| reply.get("message"))
+            .map(|error| match error {
+                serde_json::Value::String(text) => text.clone(),
+                other => other.to_string(),
+            })
+            .map(|error| {
+                let error: String = error.chars().take(200).collect();
+                format!(" It said: {error}.")
+            })
+            .unwrap_or_default();
+        return Err(Error::http(
+            200,
+            format!(
+                "The search API answered with a success status but not a search answer (no results, paths, count or total).{said} Retry the search."
+            ),
+        ));
+    }
+    serde_json::from_value(normalize_degraded_reply(reply)).map_err(Error::Serialization)
+}
+
+/// The most characters of a degraded answer's statement the answer carries.
+const DEGRADATION_REASON_MAX_CHARS: usize = 240;
+
+/// The API says an answer is degraded in two shapes: guided's `degraded:
+/// true` with a `degradation_reason`, and on every other code search an
+/// object `degraded: {reasons: [codes], statement}`, whose fields are
+/// flattened into the top level (`reasons`, `statement`) in `minimal`,
+/// `paths` and `count`. Both become `degraded: true` and a
+/// `degradation_reason` (the statement, else the codes, cut to
+/// [`DEGRADATION_REASON_MAX_CHARS`]). Anything else (null, false, an empty
+/// object, an empty `reasons`, a string) is not degraded and is removed, so
+/// it never fails the answer.
+fn normalize_degraded_reply(mut reply: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    let Some(object) = reply.as_object_mut() else {
+        return reply;
+    };
+    let codes = |reasons: Option<&Value>| -> Option<Vec<String>> {
+        let codes: Vec<String> = reasons?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|code| !code.is_empty())
+            .map(str::to_string)
+            .collect();
+        (!codes.is_empty()).then_some(codes)
+    };
+    let text = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    };
+    let (degraded, reason) = match object.get("degraded") {
+        Some(Value::Bool(true)) => (true, text(object.get("degradation_reason"))),
+        Some(Value::Object(account)) => match codes(account.get("reasons")) {
+            Some(codes) => (
+                true,
+                Some(text(account.get("statement")).unwrap_or_else(|| codes.join(", "))),
+            ),
+            None => (false, None),
+        },
+        _ => match (codes(object.get("reasons")), text(object.get("statement"))) {
+            (Some(_), Some(statement)) => (true, Some(statement)),
+            _ => (false, None),
+        },
+    };
+    object.remove("degraded");
+    object.remove("degradation_reason");
+    if degraded {
+        object.insert("degraded".to_string(), Value::Bool(true));
+        if let Some(reason) = reason {
+            let mut cut: String = reason.chars().take(DEGRADATION_REASON_MAX_CHARS).collect();
+            if cut.chars().count() < reason.chars().count() {
+                cut.push('…');
+            }
+            object.insert("degradation_reason".to_string(), Value::String(cut));
+        }
+    }
+    reply
 }
 
 /// A success status with a body ContextStream's API never sends (an HTML

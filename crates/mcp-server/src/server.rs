@@ -4023,7 +4023,7 @@ mod tests {
         ),
         (
             "search",
-            "72b6dc57fa1afead49d7515ed2a1480a59e868a6cd90dae8d04817090c927d38",
+            "35f2a4daf9aebfbd96033da85e20345a0fc06c594515b008d4929c49441fcdc6",
         ),
         (
             // Advanced in Wave 3b: additive inputs (successor_id, rationale,
@@ -4367,6 +4367,34 @@ mod tests {
             }
         }
         assert_eq!(actual, expected);
+    }
+
+    /// The contract of `search` before the compact answer (MCP 1.0.136).
+    const SEARCH_CONTRACT_BEFORE_EXPLAIN: &str =
+        "72b6dc57fa1afead49d7515ed2a1480a59e868a6cd90dae8d04817090c927d38";
+
+    /// The compact answer added one optional argument to `search`, `explain`,
+    /// and changed nothing else of its input: without it the schema is the
+    /// contract it was.
+    #[test]
+    fn the_compact_answer_only_added_explain_to_the_search_schema() {
+        let tools = contextstream_tools_list(&test_registry(Config::default()), None);
+        let mut schema = tool_by_name(&tools, "search")["inputSchema"].clone();
+        let explain = schema["properties"]
+            .as_object_mut()
+            .expect("schema properties")
+            .remove("explain")
+            .expect("search lists explain");
+        assert_eq!(explain["type"], "boolean");
+        let required = schema["required"].as_array().cloned().unwrap_or_default();
+        assert!(
+            !required.iter().any(|name| name == "explain"),
+            "{required:?}"
+        );
+        assert_eq!(
+            schema_contract_hash(&schema),
+            SEARCH_CONTRACT_BEFORE_EXPLAIN
+        );
     }
 
     /// The plan loop actions and parameters of contract v1.2.

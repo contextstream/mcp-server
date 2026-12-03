@@ -108,6 +108,10 @@ pub struct SearchResult {
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    /// The matching text of a row whose content was not asked for: the
+    /// compact formats carry it instead of `content`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -240,6 +244,25 @@ impl CheckoutScopeStatus {
     }
 }
 
+/// `Some(true)` for a JSON `true`, `None` for anything else: a field the
+/// answer only reads when set never fails the whole answer.
+fn deserialize_true_only<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok((value == serde_json::Value::Bool(true)).then_some(true))
+}
+
+/// A JSON string, or `None` for anything else.
+fn deserialize_text_only<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_str().map(str::to_string))
+}
+
 /// Search response.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SearchResponse {
@@ -291,6 +314,22 @@ pub struct SearchResponse {
     pub fallback_used: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
+    /// Set when the server answered from a fallback ranking (a degraded
+    /// answer): rows can be missing or out of order.
+    /// Anything the server sends but `true` reads as not degraded.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_true_only",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub degraded: Option<bool>,
+    /// Why the answer is degraded, when the server says so in words.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_text_only",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub degradation_reason: Option<String>,
     /// Present when the server rewrote a zero-result NL query via the fast
     /// generative tier and the results came from those rewrites.
     #[serde(skip_serializing_if = "Option::is_none")]

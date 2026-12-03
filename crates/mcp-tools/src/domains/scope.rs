@@ -1290,13 +1290,42 @@ pub fn deduplicate_results(response: &mut SearchResponse) -> usize {
         if canonical.is_empty() {
             return true;
         }
-        let key = format!("{}:{}", canonical, item.start_line.unwrap_or(0));
-        seen.insert(key)
+        let metadata = item.metadata.as_ref();
+        // The line wherever the API put it. A row whose line is not known
+        // is not a copy of another: two such rows can be two hits.
+        let Some(line) = item.start_line.or_else(|| {
+            metadata
+                .and_then(|metadata| metadata.get("start_line"))
+                .and_then(serde_json::Value::as_i64)
+        }) else {
+            return true;
+        };
+        // The same file and line in two projects are two hits.
+        let project = item
+            .project_id
+            .as_deref()
+            .or_else(|| {
+                metadata
+                    .and_then(|metadata| metadata.get("project_id"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        seen.insert((project, canonical, line))
     });
 
     let removed = before - response.results.len();
     if removed > 0 {
-        response.total = Some(response.results.len() as i64);
+        // The server's total counts every page: it loses the copies removed
+        // here, and is never below the rows left.
+        let left = response.results.len() as i64;
+        response.total = Some(
+            response
+                .total
+                .map(|total| total.saturating_sub(removed as i64).max(left))
+                .unwrap_or(left),
+        );
         debug!("Deduplicated {} mirror-prefix duplicate(s)", removed);
     }
     removed
@@ -1308,7 +1337,7 @@ pub fn deduplicate_results(response: &mut SearchResponse) -> usize {
 /// record, not a chunk. When the same file (same project, when rows name one)
 /// also has a chunk row, the summary is a second copy of the same hit: it
 /// would double the count and spend half the `limit` on twins. The chunk row
-/// keeps the better rank and score of the pair. A file-level row with no
+/// keeps the better rank of the pair and its own score. A file-level row with no
 /// chunk row is kept. Returns the number of rows folded and lowers `total` by
 /// the same amount.
 pub fn fold_file_level_twins(response: &mut SearchResponse) -> usize {
@@ -1320,14 +1349,19 @@ pub fn fold_file_level_twins(response: &mut SearchResponse) -> usize {
             .as_deref()
             .map(canonicalize_repo_path)
             .filter(|path| !path.is_empty())?;
+        // The project wherever the row names it.
         let project = item
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("project_id"))
-            .and_then(serde_json::Value::as_str)
+            .project_id
+            .as_deref()
+            .or_else(|| {
+                item.metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.get("project_id"))
+                    .and_then(serde_json::Value::as_str)
+            })
             .unwrap_or_default()
             .trim()
-            .to_string();
+            .to_ascii_lowercase();
         Some((project, path))
     }
 
@@ -1369,23 +1403,16 @@ pub fn fold_file_level_twins(response: &mut SearchResponse) -> usize {
         else {
             continue;
         };
-        let Some(file_row) = slots[index].take() else {
+        if slots[index].take().is_none() {
             continue;
-        };
+        }
         folded += 1;
         if twin_index > index {
             // The summary outranked its chunk: move the chunk row up into the
-            // summary's place so the file keeps its rank.
-            if let Some(mut chunk_row) = slots[twin_index].take() {
-                chunk_row.score = match (chunk_row.score, file_row.score) {
-                    (Some(chunk), Some(file)) => Some(chunk.max(file)),
-                    (chunk, file) => chunk.or(file),
-                };
+            // summary's place so the file keeps its rank. The chunk row keeps
+            // its own score: a score is the API's for that row, or absent.
+            if let Some(chunk_row) = slots[twin_index].take() {
                 slots[index] = Some(chunk_row);
-            }
-        } else if let Some(chunk_row) = slots[twin_index].as_mut() {
-            if let (Some(chunk), Some(file)) = (chunk_row.score, file_row.score) {
-                chunk_row.score = Some(chunk.max(file));
             }
         }
     }
@@ -1432,6 +1459,27 @@ pub fn clamp_total_to_final_page(
         return true;
     }
     false
+}
+
+/// Make the total agree with the page it came with. The rows are evidence:
+/// a total of zero beside a row, a total smaller than the rows from the
+/// page's offset, or a negative total is the server contradicting its own
+/// page, and the answer would print "No results" above rows, or a count
+/// smaller than what it lists. Returns whether the total changed.
+pub fn reconcile_total_with_rows(response: &mut SearchResponse, offset: Option<i64>) -> bool {
+    let shown = response.results.len().max(response.paths.len()) as i64;
+    let floor = if shown > 0 {
+        offset.unwrap_or(0).max(0) + shown
+    } else {
+        0
+    };
+    match response.total {
+        Some(total) if total < floor => {
+            response.total = Some(floor);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Deduplicate the paths list by canonical form.

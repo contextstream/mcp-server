@@ -54,6 +54,13 @@ pub(crate) enum QueryKind {
     CodePhrase,
     /// Several plain words that are not a question by their form.
     ProsePhrase,
+    /// Asks by its form who calls a named symbol: "who calls X", "callers of
+    /// X", "where is X called". Only [`query_kind`] says it.
+    Callers,
+    /// Asks by its form what changing a named symbol breaks: "what breaks if
+    /// I change X", "impact of changing X", "what depends on X". Only
+    /// [`query_kind`] says it.
+    Impact,
 }
 
 impl QueryKind {
@@ -831,6 +838,160 @@ pub(crate) fn classify_query(query: &str) -> QueryKind {
     }
 }
 
+/// What a question about a named symbol asks of the code graph, by its form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StructureAsk {
+    /// Who calls it: "who calls X", "callers of X", "where is X called".
+    Callers,
+    /// What changing it breaks: "what breaks if I change X", "impact of
+    /// changing X", "what depends on X".
+    Impact,
+}
+
+impl StructureAsk {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Callers => "callers",
+            Self::Impact => "impact",
+        }
+    }
+}
+
+/// A question about one named symbol: what it asks, the symbol as the
+/// graph knows it (the last segment), and what the question wrote before
+/// it (`Repo` of `Repo.Save`, `pull` of `pull::check`), if anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StructureQuestion {
+    pub(crate) ask: StructureAsk,
+    pub(crate) symbol: String,
+    pub(crate) qualifier: Option<String>,
+}
+
+/// The phrasings of a structure question: what comes before the symbol,
+/// what comes after it, and what is asked. Lowercase; the symbol keeps its
+/// own case.
+const STRUCTURE_PHRASINGS: &[(&str, &str, StructureAsk)] = &[
+    ("who calls ", "", StructureAsk::Callers),
+    ("what calls ", "", StructureAsk::Callers),
+    ("who uses ", "", StructureAsk::Callers),
+    ("what uses ", "", StructureAsk::Callers),
+    ("callers of ", "", StructureAsk::Callers),
+    ("usages of ", "", StructureAsk::Callers),
+    ("find callers of ", "", StructureAsk::Callers),
+    ("where do we call ", "", StructureAsk::Callers),
+    ("where is ", " called", StructureAsk::Callers),
+    ("where is ", " used", StructureAsk::Callers),
+    ("where is ", " called from", StructureAsk::Callers),
+    ("what depends on ", "", StructureAsk::Impact),
+    (
+        "what breaks if i change the signature of ",
+        "",
+        StructureAsk::Impact,
+    ),
+    ("what breaks if i change ", "", StructureAsk::Impact),
+    ("what breaks if we change ", "", StructureAsk::Impact),
+    ("what breaks if ", " changes", StructureAsk::Impact),
+    ("what would break if i change ", "", StructureAsk::Impact),
+    ("what would break if i changed ", "", StructureAsk::Impact),
+    ("what is affected by changing ", "", StructureAsk::Impact),
+    ("impact of changing ", "", StructureAsk::Impact),
+];
+
+/// A name written like code: an identifier with a capital inside it, an
+/// underscore or a digit (`CheckPullMergeable`, `processAvatarImage`,
+/// `parse_config`). A plain word (`upload`, `Login`) is not taken for a
+/// symbol: "who calls support" is a question for people.
+fn identifier_written_like_code(name: &str) -> bool {
+    let Some(first) = name.chars().next() else {
+        return false;
+    };
+    name.len() >= 3
+        && (first.is_alphabetic() || first == '_')
+        && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+        && name
+            .chars()
+            .skip(1)
+            .any(|ch| ch.is_uppercase() || ch == '_' || ch.is_ascii_digit())
+}
+
+fn is_identifier_segment(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+        && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+}
+
+/// The symbol a structure question names, as (symbol, qualifier): an
+/// identifier written like code, `Type.method` or a path `a::b::symbol`
+/// (each segment an identifier, the type or a segment written like code or
+/// capitalised). `None` for anything else, a phrase of words among them.
+fn structure_symbol(written: &str) -> Option<(String, Option<String>)> {
+    let written = written.trim().trim_matches('`').trim_end_matches("()");
+    if identifier_written_like_code(written) {
+        return Some((written.to_string(), None));
+    }
+    let (qualifier, symbol) = written
+        .rsplit_once("::")
+        .or_else(|| written.rsplit_once('.'))?;
+    let segments: Vec<&str> = qualifier
+        .split("::")
+        .flat_map(|part| part.split('.'))
+        .collect();
+    if !is_identifier_segment(symbol)
+        || !segments
+            .iter()
+            .all(|segment| is_identifier_segment(segment))
+    {
+        return None;
+    }
+    let code_like = identifier_written_like_code(symbol)
+        || segments.iter().any(|segment| {
+            identifier_written_like_code(segment)
+                || segment.chars().next().is_some_and(char::is_uppercase)
+        })
+        || written.contains("::");
+    code_like.then(|| (symbol.to_string(), Some(qualifier.to_string())))
+}
+
+/// The structure question a query asks by its form, if it is one: one of
+/// the phrasings around a single named symbol, which may be written in
+/// backticks or with `()`. Prose that holds the same words around anything
+/// but a symbol (`who calls the support line`) is not one.
+pub(crate) fn structure_question(query: &str) -> Option<StructureQuestion> {
+    let trimmed = query.trim().trim_end_matches(['?', '.']).trim();
+    let lower = trimmed.to_lowercase();
+    STRUCTURE_PHRASINGS.iter().find_map(|(before, after, ask)| {
+        if !lower.starts_with(before) || !lower.ends_with(after) {
+            return None;
+        }
+        // The phrasings are ASCII, so the same byte offsets hold in `trimmed`.
+        let end = trimmed.len().checked_sub(after.len())?;
+        let written = trimmed.get(before.len()..end)?;
+        if written.trim().contains(char::is_whitespace) {
+            return None;
+        }
+        let (symbol, qualifier) = structure_symbol(written)?;
+        Some(StructureQuestion {
+            ask: *ask,
+            symbol,
+            qualifier,
+        })
+    })
+}
+
+/// What `query` is, a question about a named symbol included: `Callers` or
+/// `Impact` when it asks by its form who calls a symbol or what changing it
+/// breaks, else [`classify_query`]. Routing, ordering and the row check read
+/// [`classify_query`], so a structure question that falls back to the
+/// ordinary search is searched as it always was.
+pub(crate) fn query_kind(query: &str) -> QueryKind {
+    match structure_question(query).map(|question| question.ask) {
+        Some(StructureAsk::Callers) => QueryKind::Callers,
+        Some(StructureAsk::Impact) => QueryKind::Impact,
+        None => classify_query(query),
+    }
+}
+
 /// How many words a query has, as the classifier counts them.
 pub(crate) fn word_count(query: &str) -> usize {
     words(query.trim()).len()
@@ -1114,8 +1275,6 @@ mod tests {
                 "where is the LFS batch API request handled",
                 "where are scheduled cron tasks registered",
                 "where is the default branch of a repository changed",
-                "what breaks if I change CheckPullMergeable",
-                "what breaks if I change processAvatarImage",
                 "how do we rotate the signing keys?",
                 "why does the worker retry failed jobs forever",
                 "which module owns the billing webhooks",
@@ -1134,10 +1293,6 @@ mod tests {
                 "what is the S3 API",
                 "how does auth work",
                 "list the places that read the feature flags",
-                "what breaks if I change IsUserMergeWhitelisted",
-                "what breaks if I change ComputeBlobHash",
-                "what breaks if I change GenerateRandomAvatar",
-                "what breaks if I change SetRepoDefaultBranch",
             ],
         ),
         // Several words with code among them: copied errors and log lines, signatures, commands, a short question around a symbol, code expressions with bars and brackets.
@@ -1150,9 +1305,6 @@ mod tests {
                 "function foo(x: string|number)",
                 ".map_err(|e| e.to_string())?",
                 "return dp[n-1]",
-                "who calls CheckPullMergeable",
-                "who calls IsMergeStyleAllowed",
-                "who calls getPullWorkingLockKey",
                 "ERROR failed to connect to database",
                 "pub async fn execute",
                 "impl SearchTool for Handler",
@@ -1185,15 +1337,8 @@ mod tests {
                 "exit status 137",
                 "expected `;`, found `}`",
                 "undefined reference to `pthread_create'",
-                "callers of handleUpload",
-                "usages of parse_config",
                 "README install section",
                 "TODO remove after migration",
-                "who calls IsUserMergeWhitelisted",
-                "who calls MergeRequiredContextsCommitStatus",
-                "who calls SanitizeRefPattern",
-                "who calls AddDeletePRBranchComment",
-                "who calls DeleteRepositoryDirectly",
                 "are handle_(upload|download) called",
                 "do foo_(a|b) run",
                 "did foo\\.bar fail",
@@ -1241,6 +1386,47 @@ mod tests {
                 "где проверяется лимит размера загрузки",
             ],
         ),
+        // Asks by its form who calls a named symbol: an identifier, a path
+        // or a `Type.method`.
+        (
+            QueryKind::Callers,
+            &[
+                "who calls CheckPullMergeable",
+                "who calls IsMergeStyleAllowed",
+                "who calls getPullWorkingLockKey",
+                "callers of handleUpload",
+                "usages of parse_config",
+                "who calls IsUserMergeWhitelisted",
+                "who calls MergeRequiredContextsCommitStatus",
+                "who calls SanitizeRefPattern",
+                "who calls AddDeletePRBranchComment",
+                "who calls DeleteRepositoryDirectly",
+                "what calls getPullWorkingLockKey",
+                "where is CheckPullMergeable called",
+                "where is `parse_config()` used",
+                "who calls scope::deduplicate_results",
+                "callers of PullRequest.LoadIssue",
+                "what calls Repository.GetBranch?",
+            ],
+        ),
+        // Asks by its form what changing a named symbol breaks.
+        (
+            QueryKind::Impact,
+            &[
+                "what breaks if I change CheckPullMergeable",
+                "what breaks if I change processAvatarImage",
+                "what breaks if I change IsUserMergeWhitelisted",
+                "what breaks if I change ComputeBlobHash",
+                "what breaks if I change GenerateRandomAvatar",
+                "what breaks if I change SetRepoDefaultBranch",
+                "impact of changing ComputeBlobHash",
+                "what depends on SetRepoDefaultBranch",
+                "what breaks if I change models::repo::get_branch",
+                "what would break if I change User.IsAdmin",
+                "what depends on `processAvatarImage`",
+                "What breaks if I change the signature of CheckPullMergeable?",
+            ],
+        ),
     ];
 
     #[test]
@@ -1250,7 +1436,7 @@ mod tests {
         for (kind, queries) in CORPUS {
             for query in *queries {
                 total += 1;
-                let got = classify_query(query);
+                let got = query_kind(query);
                 if got != *kind {
                     wrong.push(format!("{query:?}: {got:?}, labelled {kind:?}"));
                 }
@@ -1269,8 +1455,10 @@ mod tests {
         assert_eq!(all.len(), before, "a query is labelled twice");
         for (kind, least) in [
             (QueryKind::Symbol, 60),
-            (QueryKind::Sentence, 50),
-            (QueryKind::CodePhrase, 45),
+            (QueryKind::Sentence, 45),
+            (QueryKind::CodePhrase, 35),
+            (QueryKind::Callers, 15),
+            (QueryKind::Impact, 10),
             (QueryKind::Regex, 38),
             (QueryKind::ProsePhrase, 35),
             (QueryKind::Word, 22),
@@ -1292,6 +1480,34 @@ mod tests {
             "{} of {total} wrong:\n{}",
             wrong.len(),
             wrong.join("\n")
+        );
+    }
+
+    /// Prose that holds the words of a structure question around anything
+    /// but one named symbol is not one.
+    #[test]
+    fn prose_with_the_words_of_a_structure_question_is_not_one() {
+        for query in [
+            "who calls the support line on weekends",
+            "who calls support",
+            "callers of the billing API",
+            "what depends on the weather",
+            "what breaks if I change the logo colour",
+            "impact of changing the release schedule",
+            "where is the upload called",
+            "what calls handle_(upload|download) in the worker",
+            "where is handle_upload called in src/api/routes.rs",
+            "who calls Login",
+        ] {
+            assert!(
+                !matches!(query_kind(query), QueryKind::Callers | QueryKind::Impact),
+                "{query}"
+            );
+        }
+        // A structure question names its symbol as the graph knows it.
+        assert_eq!(
+            query_kind("who calls Repository.GetBranch"),
+            QueryKind::Callers
         );
     }
 

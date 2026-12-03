@@ -13000,6 +13000,1004 @@ mod scope_widening_tests {
         assert!(text.contains(&format!("offset={next}")), "{tail}");
     }
 
+    /// Structure questions with verified answers, from a public Go
+    /// repository: the question, its symbol, where the symbol is defined, and
+    /// every call of it as (file, line of the call, calling function, line
+    /// of that function).
+    #[allow(clippy::type_complexity)]
+    const STRUCTURE_CASES: &[(&str, &str, (&str, i64), &[(&str, i64, &str, i64)])] = &[
+        (
+            "who calls IsMergeStyleAllowed",
+            "IsMergeStyleAllowed",
+            ("models/repo/repo_unit.go", 191),
+            &[
+                ("models/git/protected_branch.go", 123, "SetMergeQueue", 120),
+                (
+                    "routers/web/repo/setting/protected_branch.go",
+                    116,
+                    "SettingsProtectedBranch",
+                    63,
+                ),
+                ("services/pull/merge.go", 312, "Merge", 280),
+                ("services/pull/merge.go", 762, "MergedManually", 750),
+            ],
+        ),
+        (
+            "who calls CheckPullMergeable",
+            "CheckPullMergeable",
+            ("services/pull/check.go", 140),
+            &[
+                (
+                    "routers/api/v1/repo/pull.go",
+                    833,
+                    "checkPullMergeable",
+                    832,
+                ),
+                ("routers/web/repo/pull.go", 1023, "MergePullRequest", 1001),
+                (
+                    "services/automerge/automerge.go",
+                    228,
+                    "handlePullRequestAutoMerge",
+                    139,
+                ),
+            ],
+        ),
+        (
+            "who calls getPullWorkingLockKey",
+            "getPullWorkingLockKey",
+            ("services/pull/pull.go", 43),
+            &[
+                (
+                    "services/pull/check.go",
+                    117,
+                    "StartPullRequestCheckOnView",
+                    105,
+                ),
+                (
+                    "services/pull/check.go",
+                    467,
+                    "checkPullRequestMergeable",
+                    461,
+                ),
+                ("services/pull/merge.go", 296, "Merge", 280),
+                ("services/pull/merge.go", 751, "MergedManually", 750),
+                (
+                    "services/pull/merge_queue.go",
+                    44,
+                    "RestoreInterruptedMerge",
+                    39,
+                ),
+                (
+                    "services/pull/merge_queue.go",
+                    158,
+                    "MergeQueuePullRequests",
+                    154,
+                ),
+                ("services/pull/pull.go", 237, "ChangeTargetBranch", 236),
+                ("services/pull/update.go", 34, "Update", 24),
+            ],
+        ),
+        (
+            "who calls IsUserMergeWhitelisted",
+            "IsUserMergeWhitelisted",
+            ("models/git/protected_branch.go", 280),
+            &[
+                (
+                    "routers/web/repo/pull_merge_queue.go",
+                    105,
+                    "MergeQueue",
+                    75,
+                ),
+                ("services/convert/convert.go", 108, "ToBranch", 58),
+                (
+                    "services/pull/merge.go",
+                    685,
+                    "isUserAllowedToMergeInRepoBranch",
+                    675,
+                ),
+                ("services/pull/merge_queue.go", 68, "IsBlocked", 59),
+            ],
+        ),
+        (
+            "who calls MergeRequiredContextsCommitStatus",
+            "MergeRequiredContextsCommitStatus",
+            ("services/pull/commit_status.go", 28),
+            &[
+                (
+                    "routers/web/repo/pull.go",
+                    418,
+                    "prepareMergeBoxStatusCheckData",
+                    388,
+                ),
+                ("services/mergequeue/mergequeue.go", 223, "readyGroup", 201),
+                (
+                    "services/pull/commit_status.go",
+                    158,
+                    "GetPullRequestCommitStatusState",
+                    106,
+                ),
+                (
+                    "services/pull/commit_status_test.go",
+                    95,
+                    "TestMergeRequiredContextsCommitStatus",
+                    21,
+                ),
+            ],
+        ),
+        (
+            "who calls SanitizeRefPattern",
+            "SanitizeRefPattern",
+            ("modules/git/ref.go", 31),
+            &[
+                ("services/migrations/dump.go", 532, "handlePullRequest", 418),
+                ("services/migrations/dump.go", 544, "handlePullRequest", 418),
+                (
+                    "services/migrations/gitea_uploader.go",
+                    715,
+                    "updateGitForPullRequest",
+                    641,
+                ),
+                (
+                    "services/migrations/gitea_uploader.go",
+                    727,
+                    "updateGitForPullRequest",
+                    641,
+                ),
+            ],
+        ),
+        (
+            "who calls AddDeletePRBranchComment",
+            "AddDeletePRBranchComment",
+            ("models/issues/issue_update.go", 250),
+            &[
+                (
+                    "services/pull/pull.go",
+                    700,
+                    "AdjustPullsCausedByBranchDeleted",
+                    679,
+                ),
+                (
+                    "services/pull/pull.go",
+                    731,
+                    "AdjustPullsCausedByBranchDeleted",
+                    679,
+                ),
+                (
+                    "services/repository/branch.go",
+                    989,
+                    "DeleteBranchAfterMerge",
+                    901,
+                ),
+            ],
+        ),
+        (
+            "who calls DeleteRepositoryDirectly",
+            "DeleteRepositoryDirectly",
+            ("services/repository/delete.go", 56),
+            &[
+                ("routers/api/v1/repo/migrate.go", 187, "Migrate", 36),
+                (
+                    "services/doctor/repository.go",
+                    61,
+                    "deleteOrphanedRepos",
+                    33,
+                ),
+                (
+                    "services/org/team_test.go",
+                    280,
+                    "TestIncludesAllRepositoriesTeams",
+                    165,
+                ),
+                (
+                    "services/org/team_test.go",
+                    292,
+                    "TestIncludesAllRepositoriesTeams",
+                    165,
+                ),
+                (
+                    "services/repository/branch_test.go",
+                    95,
+                    "TestSyncBranchesToDBDefaultBranch",
+                    74,
+                ),
+                (
+                    "services/repository/check.go",
+                    166,
+                    "DeleteMissingRepositories",
+                    149,
+                ),
+                (
+                    "services/repository/create.go",
+                    430,
+                    "cleanupRepository",
+                    428,
+                ),
+                (
+                    "services/repository/create_test.go",
+                    52,
+                    "TestCreateRepositoryDirectly",
+                    20,
+                ),
+                (
+                    "services/repository/delete.go",
+                    418,
+                    "DeleteOwnerRepositoriesDirectly",
+                    401,
+                ),
+                (
+                    "services/repository/delete_test.go",
+                    54,
+                    "TestDeleteOwnerRepositoriesDirectly",
+                    49,
+                ),
+                (
+                    "services/repository/delete_test.go",
+                    79,
+                    "TestDeleteRepositoryDirectlyPurgesRepoScopedRows",
+                    64,
+                ),
+                (
+                    "services/repository/fork_test.go",
+                    73,
+                    "TestForkRepositoryCleanup",
+                    53,
+                ),
+                (
+                    "services/repository/repository.go",
+                    79,
+                    "DeleteRepository",
+                    69,
+                ),
+                (
+                    "tests/integration/api_repo_test.go",
+                    637,
+                    "TestAPIRepoTransfer",
+                    581,
+                ),
+                (
+                    "tests/integration/ephemeral_actions_runner_deletion_test.go",
+                    53,
+                    "testEphemeralActionsRunnerDeletionByRepository",
+                    44,
+                ),
+                (
+                    "tests/integration/git_push_test.go",
+                    274,
+                    "runTestGitPush",
+                    218,
+                ),
+                (
+                    "tests/integration/pull_compare_test.go",
+                    111,
+                    "TestPullCompare",
+                    54,
+                ),
+                (
+                    "tests/integration/repo_test.go",
+                    663,
+                    "TestGenerateRepository",
+                    622,
+                ),
+            ],
+        ),
+        (
+            "what breaks if I change CheckPullMergeable",
+            "CheckPullMergeable",
+            ("services/pull/check.go", 140),
+            &[
+                (
+                    "routers/api/v1/repo/pull.go",
+                    833,
+                    "checkPullMergeable",
+                    832,
+                ),
+                ("routers/web/repo/pull.go", 1023, "MergePullRequest", 1001),
+                (
+                    "services/automerge/automerge.go",
+                    228,
+                    "handlePullRequestAutoMerge",
+                    139,
+                ),
+            ],
+        ),
+        (
+            "what breaks if I change IsUserMergeWhitelisted",
+            "IsUserMergeWhitelisted",
+            ("models/git/protected_branch.go", 280),
+            &[
+                (
+                    "routers/web/repo/pull_merge_queue.go",
+                    105,
+                    "MergeQueue",
+                    75,
+                ),
+                ("services/convert/convert.go", 108, "ToBranch", 58),
+                (
+                    "services/pull/merge.go",
+                    685,
+                    "isUserAllowedToMergeInRepoBranch",
+                    675,
+                ),
+                ("services/pull/merge_queue.go", 68, "IsBlocked", 59),
+            ],
+        ),
+        (
+            "what breaks if I change ComputeBlobHash",
+            "ComputeBlobHash",
+            ("modules/git/object_id.go", 102),
+            &[
+                (
+                    "modules/git/object_id_test.go",
+                    14,
+                    "TestIsValidSHAPattern",
+                    13,
+                ),
+                (
+                    "modules/git/object_id_test.go",
+                    15,
+                    "TestIsValidSHAPattern",
+                    13,
+                ),
+                (
+                    "modules/git/object_id_test.go",
+                    16,
+                    "TestIsValidSHAPattern",
+                    13,
+                ),
+                (
+                    "modules/git/object_id_test.go",
+                    17,
+                    "TestIsValidSHAPattern",
+                    13,
+                ),
+                ("routers/web/repo/setting/lfs.go", 363, "LFSFileFind", 345),
+                (
+                    "services/repository/lfs.go",
+                    92,
+                    "GarbageCollectLFSMetaObjectsForRepo",
+                    63,
+                ),
+            ],
+        ),
+        (
+            "what breaks if I change GenerateRandomAvatar",
+            "GenerateRandomAvatar",
+            ("models/user/avatar.go", 28),
+            &[
+                ("models/organization/org.go", 342, "CreateOrganization", 305),
+                ("models/user/avatar.go", 69, "AvatarLinkWithSize", 49),
+                (
+                    "models/user/avatar_test.go",
+                    45,
+                    "TestUserAvatarGenerate",
+                    34,
+                ),
+                (
+                    "models/user/avatar_test.go",
+                    58,
+                    "TestUserAvatarGenerate",
+                    34,
+                ),
+                (
+                    "routers/web/user/setting/profile.go",
+                    140,
+                    "UpdateAvatarSetting",
+                    107,
+                ),
+            ],
+        ),
+        (
+            "what breaks if I change SetRepoDefaultBranch",
+            "SetRepoDefaultBranch",
+            ("services/repository/branch.go", 789),
+            &[(
+                "routers/web/repo/setting/default_branch.go",
+                37,
+                "SetDefaultBranchPost",
+                18,
+            )],
+        ),
+        (
+            "what breaks if I change processAvatarImage",
+            "processAvatarImage",
+            ("modules/avatar/avatar.go", 46),
+            &[
+                ("modules/avatar/avatar.go", 102, "ProcessAvatarImage", 101),
+                (
+                    "modules/avatar/avatar_test.go",
+                    28,
+                    "Test_ProcessAvatarFormats",
+                    19,
+                ),
+                (
+                    "modules/avatar/avatar_test.go",
+                    38,
+                    "Test_ProcessAvatarInvalidData",
+                    34,
+                ),
+                (
+                    "modules/avatar/avatar_test.go",
+                    49,
+                    "Test_ProcessAvatarInvalidImageSize",
+                    42,
+                ),
+                (
+                    "modules/avatar/avatar_test.go",
+                    73,
+                    "Test_ProcessAvatarImage",
+                    53,
+                ),
+                (
+                    "modules/avatar/avatar_test.go",
+                    83,
+                    "Test_ProcessAvatarImage",
+                    53,
+                ),
+                (
+                    "modules/avatar/avatar_test.go",
+                    89,
+                    "Test_ProcessAvatarImage",
+                    53,
+                ),
+                (
+                    "modules/avatar/avatar_test.go",
+                    95,
+                    "Test_ProcessAvatarImage",
+                    53,
+                ),
+                (
+                    "modules/avatar/avatar_test.go",
+                    102,
+                    "Test_ProcessAvatarImage",
+                    53,
+                ),
+                (
+                    "modules/avatar/avatar_test.go",
+                    108,
+                    "Test_ProcessAvatarImage",
+                    53,
+                ),
+                (
+                    "modules/avatar/avatar_test.go",
+                    115,
+                    "Test_ProcessAvatarImage",
+                    53,
+                ),
+            ],
+        ),
+    ];
+
+    /// The graph endpoints as the API answers them, with the API's own
+    /// request rules: a request the real route would refuse is refused here
+    /// too (400, recorded in `refused`), so a test fails when the tool sends
+    /// one. Usages: `target_id`, `target_type` and `project_id` are required
+    /// (a missing one fails deserialisation), the limit is a whole number;
+    /// the API matches a function by its id (`path::name`) else by its name,
+    /// returns every edge into it but `BELONGS_TO`, at most `limit` rows
+    /// (1..=100, 25 when none is sent), and 404 for a symbol its graph does
+    /// not hold. Impact: `project_id` is required; a shared name is answered
+    /// for all functions of that name with a first recommendation naming
+    /// them. Status: the graph's build status and node count.
+    struct GraphApi {
+        refused: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl GraphApi {
+        fn new() -> Self {
+            Self {
+                refused: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn answer(&self, line: &str, body: &str, status: &str) -> Option<(u16, String)> {
+            let refuse = |why: String| {
+                self.refused.lock().unwrap().push(why.clone());
+                Some((400, json!({"error": why}).to_string()))
+            };
+            if line.contains("/graph/") && line.contains("/status") {
+                return Some((
+                    200,
+                    json!({"status": status, "node_count": 5_000, "edge_count": 20_000,
+                           "tier": "full", "project_id": Uuid::nil()})
+                    .to_string(),
+                ));
+            }
+            let body: Value = serde_json::from_str(body).unwrap_or_default();
+            if line.contains("/graph/usages") {
+                for field in ["target_id", "target_type", "project_id"] {
+                    if !body[field].is_string() {
+                        return refuse(format!("usages: {field} is required"));
+                    }
+                }
+                if body["project_id"]
+                    .as_str()
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                    .is_none()
+                {
+                    return refuse("usages: project_id is not a UUID".to_string());
+                }
+                if !body["limit"].is_null() && !body["limit"].is_i64() {
+                    return refuse("usages: limit is not a whole number".to_string());
+                }
+                let limit = body["limit"].as_i64().unwrap_or(25).clamp(1, 100) as usize;
+                let target = body["target_id"].as_str().unwrap_or_default();
+                let mut usages = graph_usages_of(target);
+                if usages.is_empty() {
+                    return Some((
+                        404,
+                        json!({"error": format!("\"{target}\" is not in this project's code graph: no function, type, module or file has that id, path or name. Check the spelling, or find its id with search.")}).to_string(),
+                    ));
+                }
+                usages.truncate(limit);
+                return Some((
+                    200,
+                    json!({"total_count": usages.len(), "usages": usages}).to_string(),
+                ));
+            }
+            if line.contains("/graph/impact-analysis") {
+                if body["project_id"]
+                    .as_str()
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                    .is_none()
+                {
+                    return refuse("impact: project_id is required".to_string());
+                }
+                let target = body["target_id"]
+                    .as_str()
+                    .or_else(|| body["target"]["id"].as_str())
+                    .unwrap_or_default();
+                let Some(case) = STRUCTURE_CASES.iter().find(|case| case.1 == target) else {
+                    return Some((404, json!({"error": format!("\"{target}\" is not in this project's code graph")}).to_string()));
+                };
+                let mut functions: Vec<String> = case
+                    .3
+                    .iter()
+                    .map(|(path, _, function, _)| format!("{path}::{function}"))
+                    .collect();
+                functions.sort();
+                functions.dedup();
+                let mut modules: Vec<String> = case
+                    .3
+                    .iter()
+                    .map(|(path, _, _, _)| path.to_string())
+                    .collect();
+                modules.sort();
+                modules.dedup();
+                return Some((
+                    200,
+                    json!({"directly_affected": functions.len() + modules.len(),
+                           "affected_functions": functions, "affected_modules": modules,
+                           "risk_level": "Medium", "recommendations": []})
+                    .to_string(),
+                ));
+            }
+            None
+        }
+    }
+
+    /// The graph's usages of a target as the API returns them: one row per
+    /// edge into the function, the caller's own line as the graph has it.
+    /// Besides the recorded callers: two methods named `Save` in one file
+    /// (two ids), a module-level caller, an import that is no call, and a
+    /// function with 120 callers.
+    fn graph_usages_of(target: &str) -> Vec<Value> {
+        let edge = |path: &str, name: &str, kind: &str, node: &str, line: i64| {
+            json!({"id": format!("{path}::{name}"), "file_path": path, "name": name,
+                   "usage_type": kind, "node_type": node, "line_number": line})
+        };
+        if target == "ManyCallersFn" {
+            return (0..120)
+                .map(|n| edge(&format!("pkg/c{n:03}.go"), "Use", "CALLS", "function", 10))
+                .collect();
+        }
+        if target == "SharedHelper" {
+            return vec![
+                json!({"id": "store/repo.go::Repo.Save", "file_path": "store/repo.go", "name": "Save",
+                       "usage_type": "CALLS", "node_type": "function", "line_number": 12}),
+                json!({"id": "store/repo.go::Mirror.Save", "file_path": "store/repo.go", "name": "Save",
+                       "usage_type": "CALLS", "node_type": "function", "line_number": 40}),
+                edge("cmd/main.go", "main.go", "CALLS", "module", 1),
+                edge("store/types.go", "types.go", "IMPORTS", "module", 1),
+            ];
+        }
+        let Some(case) = STRUCTURE_CASES
+            .iter()
+            .find(|case| case.1 == target || target.ends_with(&format!("::{}", case.1)))
+        else {
+            return Vec::new();
+        };
+        let mut usages: Vec<Value> = Vec::new();
+        for (path, _, function, function_line) in case.3 {
+            let row = edge(path, function, "CALLS", "function", *function_line);
+            if !usages.contains(&row) {
+                usages.push(row);
+            }
+        }
+        usages
+    }
+
+    fn graph_server(
+        project: Uuid,
+        workspace: Uuid,
+        api: Arc<GraphApi>,
+        status: &'static str,
+    ) -> RoutedServer {
+        RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if let Some(answer) = api.answer(line, body, status) {
+                return answer;
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({"results": [{"id": "a", "file_path": "docs/ranked_one.md", "start_line": 3,
+                                        "content": "a ranked row", "score": 0.9}], "total": 1})
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }))
+    }
+
+    /// "Who calls X", asked of `search` in auto, is answered from the
+    /// graph's usages: one valid request (limit 100), the graph's rows in
+    /// the shape of a search answer (the calling function at the graph's
+    /// own line, its id and the kind of edge), and a first line that says
+    /// what the count is: calls to the functions named X, as many as the
+    /// graph lists. Checked against the eight recorded callers questions.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_callers_question_is_answered_from_the_graphs_usages() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let api = Arc::new(GraphApi::new());
+        let server = graph_server(project, workspace, api.clone(), "completed");
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        for (question, symbol, _, call_sites) in STRUCTURE_CASES
+            .iter()
+            .filter(|case| case.0.starts_with("who calls"))
+        {
+            let before = server.requests.lock().unwrap().len();
+            let (result, stages) = mcp_client::stage_timings::run_collecting_stages(
+                mcp_client::run_with_auth_override(key_only_auth(), || {
+                    tool.execute(json!({"query": question, "limit": 50}))
+                }),
+            )
+            .await;
+            let result = result.unwrap_or_else(|error| panic!("{question}: {error:?}"));
+            let text = text_of(&result);
+            let structured = result.structured_content.clone().unwrap();
+            let mut expected: Vec<(String, i64, String)> = Vec::new();
+            for (path, _, function, line) in *call_sites {
+                let row = (path.to_string(), *line, function.to_string());
+                if !expected.contains(&row) {
+                    expected.push(row);
+                }
+            }
+            let rows: Vec<(String, i64, String)> = structured["results"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{question}: {structured}"))
+                .iter()
+                .map(|row| {
+                    (
+                        row["file_path"].as_str().unwrap().to_string(),
+                        row["start_line"].as_i64().unwrap(),
+                        row["breadcrumb"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect();
+            assert_eq!(rows, expected, "{question}");
+            assert_eq!(structured["source"], "code_graph");
+            assert_eq!(structured["kind"], "callers");
+            assert_eq!(structured["total"], expected.len());
+            let first = text.lines().next().unwrap_or_default();
+            assert!(first.starts_with("From the code graph:"), "{text}");
+            assert!(first.contains(&format!("named `{symbol}`")), "{first}");
+            assert!(first.contains(&expected.len().to_string()), "{first}");
+            assert_eq!(stages["graph_outcome"], json!("answered"), "{stages:?}");
+            let requests: Vec<(String, String)> = server.requests.lock().unwrap()[before..]
+                .iter()
+                .filter(|(line, _)| line.contains("/graph/") || line.contains("/search/"))
+                .cloned()
+                .collect();
+            let usages: Vec<&(String, String)> = requests
+                .iter()
+                .filter(|(line, _)| line.contains("/graph/usages"))
+                .collect();
+            assert_eq!(usages.len(), 1, "{requests:?}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&usages[0].1).unwrap()["limit"],
+                100,
+                "{requests:?}"
+            );
+            assert!(
+                requests.iter().all(|(line, _)| !line.contains("/search/")),
+                "{requests:?}"
+            );
+            assert!(requests.len() <= 2, "{question}: {requests:?}");
+        }
+        assert!(
+            api.refused.lock().unwrap().is_empty(),
+            "{:?}",
+            api.refused.lock().unwrap()
+        );
+    }
+
+    /// What the graph returns is shown as it is: two callers with one name
+    /// in one file are two rows (their ids differ), a caller that is a
+    /// module is a row, an edge that is no call is counted apart, not called
+    /// a call; a list as long as the API's cap says it can be longer; a page
+    /// shorter than the list says how to see the rest.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_graphs_rows_are_shown_as_the_graph_returns_them() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let api = Arc::new(GraphApi::new());
+        let server = graph_server(project, workspace, api.clone(), "completed");
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let ask = |arguments: Value| {
+            let tool = &tool;
+            async move {
+                let result =
+                    mcp_client::run_with_auth_override(key_only_auth(), || tool.execute(arguments))
+                        .await
+                        .expect("the search answers");
+                (text_of(&result), result.structured_content.clone().unwrap())
+            }
+        };
+        let (text, structured) = ask(json!({"query": "who calls SharedHelper", "limit": 10})).await;
+        let rows = structured["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "{structured}");
+        assert_eq!(rows[0]["breadcrumb"], "Save");
+        assert_eq!(rows[1]["breadcrumb"], "Save");
+        assert_ne!(rows[0]["id"], rows[1]["id"], "{structured}");
+        assert_eq!(rows[2]["node_type"], "module", "{structured}");
+        assert_eq!(structured["total"], 3);
+        assert_eq!(structured["other_uses"], 1, "{structured}");
+        assert!(text.contains("1 other use"), "{text}");
+
+        let (text, structured) =
+            ask(json!({"query": "who calls ManyCallersFn", "limit": 10})).await;
+        assert_eq!(structured["total"], 100, "{structured}");
+        assert_eq!(structured["results"].as_array().unwrap().len(), 10);
+        let first = text.lines().next().unwrap_or_default();
+        assert!(first.contains("at least 100"), "{first}");
+        assert!(text.contains("limit="), "{text}");
+        assert!(api.refused.lock().unwrap().is_empty());
+    }
+
+    /// "What breaks if I change X" is answered by the graph's impact
+    /// analysis (callers up to ten calls away, as that endpoint counts
+    /// them): one request, one row per affected function, the first line
+    /// saying what the set is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_impact_question_is_answered_by_the_graphs_impact_analysis() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let api = Arc::new(GraphApi::new());
+        let server = graph_server(project, workspace, api.clone(), "completed");
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        for (question, symbol, _, call_sites) in STRUCTURE_CASES
+            .iter()
+            .filter(|case| case.0.starts_with("what breaks"))
+        {
+            let before = server.requests.lock().unwrap().len();
+            let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(json!({"query": question, "limit": 50}))
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{question}: {error:?}"));
+            let text = text_of(&result);
+            let structured = result.structured_content.clone().unwrap();
+            let mut expected: Vec<(String, String)> = call_sites
+                .iter()
+                .map(|(path, _, function, _)| (path.to_string(), function.to_string()))
+                .collect();
+            expected.sort();
+            expected.dedup();
+            let mut rows: Vec<(String, String)> = structured["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    (
+                        row["file_path"].as_str().unwrap().to_string(),
+                        row["breadcrumb"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect();
+            rows.sort();
+            assert_eq!(rows, expected, "{question}");
+            assert_eq!(structured["kind"], "impact");
+            let first = text.lines().next().unwrap_or_default();
+            assert!(first.starts_with("From the code graph:"), "{text}");
+            assert!(first.contains(&format!("`{symbol}`")), "{first}");
+            assert!(first.contains("impact analysis"), "{first}");
+            let requests: Vec<String> = server.requests.lock().unwrap()[before..]
+                .iter()
+                .map(|(line, _)| line.clone())
+                .filter(|line| line.contains("/graph/") || line.contains("/search/"))
+                .collect();
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|line| line.contains("/graph/impact-analysis"))
+                    .count(),
+                1,
+                "{requests:?}"
+            );
+            assert!(
+                requests
+                    .iter()
+                    .all(|line| !line.contains("/search/") && !line.contains("/graph/usages")),
+                "{requests:?}"
+            );
+        }
+        assert!(
+            api.refused.lock().unwrap().is_empty(),
+            "{:?}",
+            api.refused.lock().unwrap()
+        );
+    }
+
+    /// Each way the graph does not answer is recorded where a measurement
+    /// reads it, and the ordinary search answers: a symbol the graph does
+    /// not hold, a graph that is being built, a qualified name the graph
+    /// cannot address, a failed request. A filter the graph cannot honour,
+    /// an explicit mode and a configured default mode are never put to it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_way_the_graph_does_not_answer_is_recorded() {
+        let workspace = Uuid::new_v4();
+        for (status, query, outcome) in [
+            (
+                "completed",
+                "who calls NoSuchFunctionAnywhere",
+                "unknown_symbol",
+            ),
+            ("running", "who calls CheckPullMergeable", "stale"),
+            (
+                "completed",
+                "who calls Repository.CheckPullMergeable",
+                "ambiguous",
+            ),
+        ] {
+            // A project of its own: the graph's status is kept a minute per project.
+            let project = Uuid::new_v4();
+            let api = Arc::new(GraphApi::new());
+            let server = graph_server(project, workspace, api.clone(), status);
+            let (tool, session) = gateway_tool(&server.base_url);
+            session
+                .update_scope(Some(workspace), Some(project), None)
+                .await;
+            let (result, stages) = mcp_client::stage_timings::run_collecting_stages(
+                mcp_client::run_with_auth_override(key_only_auth(), || {
+                    tool.execute(json!({"query": query}))
+                }),
+            )
+            .await;
+            let text = text_of(&result.expect("the search answers"));
+            assert!(text.contains("docs/ranked_one.md"), "{query}: {text}");
+            assert!(!text.contains("code graph"), "{query}: {text}");
+            assert_eq!(
+                stages["graph_outcome"],
+                json!(outcome),
+                "{query}: {stages:?}"
+            );
+        }
+
+        let project = Uuid::new_v4();
+        let api = Arc::new(GraphApi::new());
+        let server = graph_server(project, workspace, api.clone(), "completed");
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let graph_requests = || {
+            server
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(line, _)| {
+                    line.contains("/graph/usages") || line.contains("/graph/impact")
+                })
+                .count()
+        };
+        for input in [
+            json!({"query": "who calls CheckPullMergeable", "file_types": ["go"]}),
+            json!({"query": "who calls CheckPullMergeable", "mode": "hybrid"}),
+            json!({"query": "who calls the billing team"}),
+        ] {
+            let before = graph_requests();
+            mcp_client::run_with_auth_override(key_only_auth(), || tool.execute(input.clone()))
+                .await
+                .expect("the search answers");
+            assert_eq!(graph_requests(), before, "{input}");
+        }
+        // A workspace's configured default mode is not auto.
+        session
+            .initialize_with_session_id(
+                Some(workspace),
+                Some(project),
+                None,
+                Some("hybrid".to_string()),
+                None,
+            )
+            .await;
+        let before = graph_requests();
+        mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "who calls CheckPullMergeable"}))
+        })
+        .await
+        .expect("the search answers");
+        assert_eq!(
+            graph_requests(),
+            before,
+            "a configured default mode was rerouted"
+        );
+        // `mode: "auto"` is auto whatever the default.
+        mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "who calls CheckPullMergeable", "mode": "auto"}))
+        })
+        .await
+        .expect("the search answers");
+        assert_eq!(graph_requests(), before + 1);
+    }
+
+    /// A failed graph request is an error outcome, and the search answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_graph_request_is_an_error_outcome() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/graph/") && line.contains("/status") {
+                return (
+                    200,
+                    json!({"status": "completed", "node_count": 10}).to_string(),
+                );
+            }
+            // The graph is switched off for this plan: an error the client
+            // does not retry.
+            if line.contains("/graph/usages") {
+                return (
+                    403,
+                    json!({"error": "Graph usages are disabled by the current configuration"})
+                        .to_string(),
+                );
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({"results": [{"id": "a", "file_path": "docs/ranked_one.md", "start_line": 3,
+                                        "content": "a ranked row", "score": 0.9}], "total": 1})
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let (result, stages) = mcp_client::stage_timings::run_collecting_stages(
+            mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(json!({"query": "who calls CheckPullMergeable"}))
+            }),
+        )
+        .await;
+        assert!(text_of(&result.expect("the search answers")).contains("docs/ranked_one.md"));
+        assert_eq!(stages["graph_outcome"], json!("error"), "{stages:?}");
+    }
+
     /// An exhaustive search of an identifier that names no format resolves
     /// to `minimal`: the compact answer follows the format the search
     /// resolved to, so its rows carry no text.

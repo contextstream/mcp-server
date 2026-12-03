@@ -9613,6 +9613,10 @@ const RELATED_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_mi
 /// slowest related project, so one slow related project held the whole answer.
 const RELATED_GRACE_AFTER_PRIMARY: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// How long a structure question waits for the code graph's answer before
+/// the ordinary search answers it.
+const STRUCTURE_WAIT: std::time::Duration = std::time::Duration::from_millis(1_500);
+
 struct RelatedProjectHits {
     project: crate::domains::working_set::RelatedProject,
     total: usize,
@@ -14686,6 +14690,82 @@ impl SearchTool {
                 requested_mode,
                 SearchMode::Team | SearchMode::Refactor | SearchMode::Crawl
             );
+        // A question that asks by its form who calls a named symbol, or what
+        // changing it breaks, is answered from the code graph when the caller
+        // left the mode to the tool: two API requests (the graph's usages and
+        // one literal scan), no ranked search. When the graph cannot answer
+        // for sure, the ordinary search answers and says nothing of it.
+        let graph_format = input
+            .output_format
+            .as_deref()
+            .is_none_or(|format| matches!(format, "minimal" | "full"));
+        // Only a call that leaves the mode to the tool: no mode (and no mode
+        // configured for the workspace), or `auto`.
+        let caller_left_mode = match input.mode.as_deref().map(str::trim) {
+            None | Some("") => state.default_search_mode.is_none(),
+            Some(mode) => mode.eq_ignore_ascii_case("auto"),
+        };
+        let asks_the_graph = matches!(
+            crate::domains::search_query_kind::query_kind(&input.query),
+            QueryKind::Callers | QueryKind::Impact
+        );
+        // What the graph cannot honour is left to the ordinary search: a
+        // file type filter, a page past the first, a cursor, local edits the
+        // graph does not hold.
+        let structure_question = (caller_left_mode && asks_the_graph)
+            .then(|| crate::domains::search_structure::structure_question(&input.query))
+            .flatten()
+            .filter(|_| {
+                graph_format
+                    && input.cursor.is_none()
+                    && input.offset.unwrap_or(0) == 0
+                    && input.file_types.as_ref().is_none_or(Vec::is_empty)
+                    && !folder_has_drift
+            });
+        if let (Some(question), Some(project)) = (
+            structure_question,
+            candidate_project_ids.iter().flatten().next().copied(),
+        ) {
+            let outcome = {
+                let _graph_stage = StageTimer::new("graph_wait_ms");
+                tokio::time::timeout(
+                    STRUCTURE_WAIT,
+                    crate::domains::search_structure::answer_structure_question(
+                        &self.client,
+                        workspace_id,
+                        project,
+                        question,
+                    ),
+                )
+                .await
+            };
+            match outcome {
+                Ok(Ok(answer)) => {
+                    record_stage("graph_outcome", Value::from("answered"));
+                    record_stage("graph_answer", Value::from(answer.question.ask.as_str()));
+                    record_stage("graph_rows", Value::from(answer.rows.len() as u64));
+                    let limit = resolved_limit.unwrap_or(10).clamp(1, 100) as usize;
+                    let minimal = input
+                        .output_format
+                        .as_deref()
+                        .is_some_and(|format| format == "minimal");
+                    let (text, structured) = answer.render(&input.query, limit, minimal);
+                    let (text, structured) = budget_search_tool_payload(text, structured);
+                    record_stage_ms("handler_ms", handler_started.elapsed());
+                    return Ok(apply_search_wire_tokenizer(
+                        bounded_existing_search_tool_result(ToolResult::with_structured(
+                            text, structured,
+                        )),
+                        &wire_tokenizer_policy,
+                    ));
+                }
+                Ok(Err(why)) => record_stage("graph_outcome", Value::from(why.as_str())),
+                Err(_) => record_stage(
+                    "graph_outcome",
+                    Value::from(crate::domains::search_structure::GraphFallback::Timeout.as_str()),
+                ),
+            }
+        }
         let mut related_pass = related_pass_allowed
             .then(|| candidate_project_ids.iter().flatten().next().copied())
             .flatten()

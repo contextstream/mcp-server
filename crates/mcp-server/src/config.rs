@@ -170,10 +170,11 @@ fn load_config_with_credentials(require_credentials: bool) -> Result<Config> {
     let auto_hide_integrations =
         parse_bool_env_default("CONTEXTSTREAM_AUTO_HIDE_INTEGRATIONS", true);
 
-    let search_limit = std::env::var("CONTEXTSTREAM_SEARCH_LIMIT")
+    let configured_search_limit: Option<usize> = std::env::var("CONTEXTSTREAM_SEARCH_LIMIT")
         .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(10);
+        .and_then(|s| s.parse().ok());
+    let search_limit_configured = configured_search_limit.is_some();
+    let search_limit = configured_search_limit.unwrap_or(10);
 
     let search_max_chars = std::env::var("CONTEXTSTREAM_SEARCH_MAX_CHARS")
         .ok()
@@ -257,6 +258,7 @@ fn load_config_with_credentials(require_credentials: bool) -> Result<Config> {
         auto_hide_integrations,
         capsule_enabled,
         search_limit,
+        search_limit_configured,
         search_max_chars,
         transcripts_enabled,
         hook_transcripts_enabled,

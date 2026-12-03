@@ -8866,6 +8866,7 @@ mod scope_widening_tests {
                         {"id":"c", "file_path":"deleted.js", "start_line":2, "content":"quasarTune", "score":1.0, "metadata":{"literal_match":"exact"}}
                     ],
                     "total":3, "project_index_state":"ready",
+                    "fallback_used":false, "fallback_reason":"exact_literal",
                     "literal_match":{"complete":true,"found":true,"statement":"3 indexed matching lines."}
                 }).to_string());
             }
@@ -17246,9 +17247,16 @@ mod scope_widening_tests {
             .expect("the search answers");
             let bodies = server.search_bodies();
             assert_eq!(bodies[0]["limit"], 5, "{}", bodies[0]);
-            let first = text_of(&result).lines().next().unwrap_or_default().to_string();
+            let first = text_of(&result)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string();
             assert!(first.starts_with("5 of 24 results"), "{first}");
-            assert!(first.contains("The other 19: offset=5, limit=19."), "{first}");
+            assert!(
+                first.contains("The other 19: offset=5, limit=19."),
+                "{first}"
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1454,12 +1454,12 @@ fn startup_only_decisions_survive_a_missing_prompt_copy() {
 /// `<home>`. Printed with `--nocapture`.
 //
 // The digests are a snapshot, not a comparison run in this test. The base
-// commit is 74e55b6bad4258a19af55156415b80add55f5c69. To recompute them, from
+// commit is b8d14fcfa50819a338a2971966f2f9277c4d3cb4. To recompute them, from
 // the repository root, build the base's crates with this test file, run it,
 // and put the current crates back (files the base does not have stay in place
 // and are not built):
 //
-//   git checkout 74e55b6bad4258a19af55156415b80add55f5c69 -- crates
+//   git checkout b8d14fcfa50819a338a2971966f2f9277c4d3cb4 -- crates
 //   git checkout HEAD -- crates/mcp-server/tests/prompt_hook_standing_once.rs
 //   cargo test --locked -p mcp-server --test prompt_hook_standing_once \
 //       codex_session_start_and_first_prompt_are_unchanged -- --nocapture
@@ -1467,7 +1467,7 @@ fn startup_only_decisions_survive_a_missing_prompt_copy() {
 //
 // The run prints `codex session start: <bytes> bytes, sha256 <digest>` and
 // the same for the first prompt; those are the two constants. A checkout of
-// the base (`git worktree add <dir> 74e55b6b`) with this file copied into its
+// the base (`git worktree add <dir> b8d14fcf`) with this file copied into its
 // `crates/mcp-server/tests/` gives the same values.
 #[test]
 fn codex_session_start_and_first_prompt_are_unchanged() {

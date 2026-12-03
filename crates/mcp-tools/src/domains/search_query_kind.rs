@@ -54,6 +54,13 @@ pub(crate) enum QueryKind {
     CodePhrase,
     /// Several plain words that are not a question by their form.
     ProsePhrase,
+    /// Asks by its form who calls a named symbol: "who calls X", "callers of
+    /// X", "where is X called". Only [`query_kind`] says it.
+    Callers,
+    /// Asks by its form what changing a named symbol breaks: "what breaks if
+    /// I change X", "impact of changing X", "what depends on X". Only
+    /// [`query_kind`] says it.
+    Impact,
 }
 
 impl QueryKind {
@@ -831,6 +838,11 @@ pub(crate) fn classify_query(query: &str) -> QueryKind {
     }
 }
 
+/// What `query` is, a question about a named symbol included.
+pub(crate) fn query_kind(query: &str) -> QueryKind {
+    classify_query(query)
+}
+
 /// How many words a query has, as the classifier counts them.
 pub(crate) fn word_count(query: &str) -> usize {
     words(query.trim()).len()
@@ -1117,8 +1129,6 @@ mod tests {
                 "where is the LFS batch API request handled",
                 "where are scheduled cron tasks registered",
                 "where is the default branch of a repository changed",
-                "what breaks if I change CheckPullMergeable",
-                "what breaks if I change processAvatarImage",
                 "how do we rotate the signing keys?",
                 "why does the worker retry failed jobs forever",
                 "which module owns the billing webhooks",
@@ -1137,10 +1147,6 @@ mod tests {
                 "what is the S3 API",
                 "how does auth work",
                 "list the places that read the feature flags",
-                "what breaks if I change IsUserMergeWhitelisted",
-                "what breaks if I change ComputeBlobHash",
-                "what breaks if I change GenerateRandomAvatar",
-                "what breaks if I change SetRepoDefaultBranch",
             ],
         ),
         // Several words with code among them: copied errors and log lines, signatures, commands, a short question around a symbol, code expressions with bars and brackets.
@@ -1153,9 +1159,6 @@ mod tests {
                 "function foo(x: string|number)",
                 ".map_err(|e| e.to_string())?",
                 "return dp[n-1]",
-                "who calls CheckPullMergeable",
-                "who calls IsMergeStyleAllowed",
-                "who calls getPullWorkingLockKey",
                 "ERROR failed to connect to database",
                 "pub async fn execute",
                 "impl SearchTool for Handler",
@@ -1188,15 +1191,8 @@ mod tests {
                 "exit status 137",
                 "expected `;`, found `}`",
                 "undefined reference to `pthread_create'",
-                "callers of handleUpload",
-                "usages of parse_config",
                 "README install section",
                 "TODO remove after migration",
-                "who calls IsUserMergeWhitelisted",
-                "who calls MergeRequiredContextsCommitStatus",
-                "who calls SanitizeRefPattern",
-                "who calls AddDeletePRBranchComment",
-                "who calls DeleteRepositoryDirectly",
                 "are handle_(upload|download) called",
                 "do foo_(a|b) run",
                 "did foo\\.bar fail",
@@ -1244,6 +1240,46 @@ mod tests {
                 "где проверяется лимит размера загрузки",
             ],
         ),
+        // Asks by its form who calls a named symbol: an identifier, a path
+        // or a `Type.method`.
+        (
+            QueryKind::Callers,
+            &[
+                "who calls CheckPullMergeable",
+                "who calls IsMergeStyleAllowed",
+                "who calls getPullWorkingLockKey",
+                "callers of handleUpload",
+                "usages of parse_config",
+                "who calls IsUserMergeWhitelisted",
+                "who calls MergeRequiredContextsCommitStatus",
+                "who calls SanitizeRefPattern",
+                "who calls AddDeletePRBranchComment",
+                "who calls DeleteRepositoryDirectly",
+                "what calls getPullWorkingLockKey",
+                "where is CheckPullMergeable called",
+                "where is `parse_config()` used",
+                "who calls scope::deduplicate_results",
+                "callers of PullRequest.LoadIssue",
+                "what calls Repository.GetBranch?",
+            ],
+        ),
+        // Asks by its form what changing a named symbol breaks.
+        (
+            QueryKind::Impact,
+            &[
+                "what breaks if I change CheckPullMergeable",
+                "what breaks if I change processAvatarImage",
+                "what breaks if I change IsUserMergeWhitelisted",
+                "what breaks if I change ComputeBlobHash",
+                "what breaks if I change GenerateRandomAvatar",
+                "what breaks if I change SetRepoDefaultBranch",
+                "impact of changing ComputeBlobHash",
+                "what depends on SetRepoDefaultBranch",
+                "what breaks if I change models::repo::get_branch",
+                "what would break if I change User.IsAdmin",
+                "what depends on `processAvatarImage`",
+            ],
+        ),
     ];
 
     #[test]
@@ -1253,7 +1289,7 @@ mod tests {
         for (kind, queries) in CORPUS {
             for query in *queries {
                 total += 1;
-                let got = classify_query(query);
+                let got = query_kind(query);
                 if got != *kind {
                     wrong.push(format!("{query:?}: {got:?}, labelled {kind:?}"));
                 }
@@ -1272,8 +1308,10 @@ mod tests {
         assert_eq!(all.len(), before, "a query is labelled twice");
         for (kind, least) in [
             (QueryKind::Symbol, 60),
-            (QueryKind::Sentence, 50),
-            (QueryKind::CodePhrase, 45),
+            (QueryKind::Sentence, 45),
+            (QueryKind::CodePhrase, 35),
+            (QueryKind::Callers, 15),
+            (QueryKind::Impact, 10),
             (QueryKind::Regex, 38),
             (QueryKind::ProsePhrase, 35),
             (QueryKind::Word, 22),
@@ -1295,6 +1333,34 @@ mod tests {
             "{} of {total} wrong:\n{}",
             wrong.len(),
             wrong.join("\n")
+        );
+    }
+
+    /// Prose that holds the words of a structure question around anything
+    /// but one named symbol is not one.
+    #[test]
+    fn prose_with_the_words_of_a_structure_question_is_not_one() {
+        for query in [
+            "who calls the support line on weekends",
+            "who calls support",
+            "callers of the billing API",
+            "what depends on the weather",
+            "what breaks if I change the logo colour",
+            "impact of changing the release schedule",
+            "where is the upload called",
+            "what calls handle_(upload|download) in the worker",
+            "where is handle_upload called in src/api/routes.rs",
+            "who calls Login",
+        ] {
+            assert!(
+                !matches!(query_kind(query), QueryKind::Callers | QueryKind::Impact),
+                "{query}"
+            );
+        }
+        // A structure question names its symbol as the graph knows it.
+        assert_eq!(
+            query_kind("who calls Repository.GetBranch"),
+            QueryKind::Callers
         );
     }
 

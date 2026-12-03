@@ -13403,8 +13403,29 @@ mod scope_widening_tests {
         let body: Value = serde_json::from_str(body).unwrap_or_default();
         let case_of = |symbol: &str| STRUCTURE_CASES.iter().find(|case| case.1 == symbol);
         if line.contains("/graph/usages") {
-            let Some(case) = case_of(body["target_id"].as_str().unwrap_or_default()) else {
-                return Some((200, json!({"usages": [], "total_count": 0}).to_string()));
+            let target = body["target_id"].as_str().unwrap_or_default();
+            // A symbol defined in two files; a caller in a file the index
+            // no longer holds the symbol in (the graph is behind the index).
+            if target == "AmbiguousHelper" || target == "StaleHelper" {
+                let path = if target == "StaleHelper" {
+                    "services/gone.go"
+                } else {
+                    "services/use.go"
+                };
+                return Some((
+                    200,
+                    json!({"total_count": 1, "usages": [{"id": format!("{path}::Use"), "name": "Use",
+                        "file_path": path, "line_number": 9, "node_type": "function",
+                        "usage_type": "CALLS"}]})
+                    .to_string(),
+                ));
+            }
+            let Some(case) = case_of(target) else {
+                // As the API answers a symbol its graph does not hold.
+                return Some((
+                    404,
+                    json!({"error": format!("\"{target}\" is not in this project's code graph: no function, type, module or file has that id, path or name.")}).to_string(),
+                ));
             };
             let mut usages: Vec<Value> = Vec::new();
             for (path, _, function, function_line) in case.3 {
@@ -13424,6 +13445,26 @@ mod scope_widening_tests {
         }
         if line.contains("/search/exhaustive") {
             let symbol = body["query"].as_str().unwrap_or_default();
+            if symbol == "AmbiguousHelper" || symbol == "StaleHelper" {
+                let mut rows = vec![
+                    json!({"id": "", "file_path": "pkg/a/helper.go", "start_line": 4,
+                    "content": format!("func {symbol}() error {{")}),
+                ];
+                if symbol == "AmbiguousHelper" {
+                    rows.push(
+                        json!({"id": "", "file_path": "pkg/b/helper.go", "start_line": 7,
+                        "content": format!("func {symbol}() error {{")}),
+                    );
+                    rows.push(
+                        json!({"id": "", "file_path": "services/use.go", "start_line": 12,
+                        "content": format!("\t{symbol}()")}),
+                    );
+                }
+                return Some((
+                    200,
+                    json!({"total": rows.len(), "results": rows}).to_string(),
+                ));
+            }
             if let Some(case) = case_of(symbol) {
                 let (defined_in, defined_at) = case.2;
                 let mut rows = vec![
@@ -13445,13 +13486,18 @@ mod scope_widening_tests {
         None
     }
 
-    /// "Who calls X" and "what breaks if I change X" are answered from the
-    /// code graph first: every call of the symbol, in the function that
-    /// makes it, at the call's own line, before the ranked rows. Checked
-    /// against the verified answers of eight callers questions and six
-    /// impact questions.
+    /// "Who calls X" and "what breaks if I change X", asked of `search` in
+    /// auto, are answered from the code graph in the shape of any search
+    /// answer: one row per calling function, in the graph's order, at the
+    /// line of its first call read from the index (never the graph's own
+    /// line), with that line's text and the function as its symbol. The
+    /// first line says the answer came from the code graph and how many
+    /// functions there are. Two API requests (the graph's usages and one
+    /// literal scan) and no ranked search. Checked against the verified
+    /// answers of the eight callers questions and six impact questions of
+    /// the scorecard.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_structure_question_is_answered_from_the_code_graph_first() {
+    async fn a_structure_question_is_answered_from_the_code_graph() {
         let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
         let server = RoutedServer::spawn(Box::new(move |line, body| {
             if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
@@ -13467,10 +13513,8 @@ mod scope_widening_tests {
                         "results": [
                             {"id": "a", "file_path": "docs/ranked_one.md", "start_line": 3,
                              "content": "a ranked row", "score": 0.9},
-                            {"id": "b", "file_path": "docs/ranked_two.md", "start_line": 8,
-                             "content": "another ranked row", "score": 0.6},
                         ],
-                        "total": 2,
+                        "total": 1,
                     })
                     .to_string(),
                 );
@@ -13484,8 +13528,9 @@ mod scope_widening_tests {
 
         assert_eq!(STRUCTURE_CASES.len(), 14);
         for (question, symbol, _, call_sites) in STRUCTURE_CASES {
+            let before = server.requests.lock().unwrap().len();
             let result = mcp_client::run_with_auth_override(key_only_auth(), || {
-                tool.execute(json!({"query": question, "limit": 5, "output_format": "full"}))
+                tool.execute(json!({"query": question, "limit": 50}))
             })
             .await
             .unwrap_or_else(|error| panic!("{question}: {error:?}"));
@@ -13493,69 +13538,111 @@ mod scope_widening_tests {
             let structured = result.structured_content.as_ref().unwrap();
 
             // The verified answer: each calling function in the order the
-            // graph names it, with every line where it calls the symbol.
+            // graph names it, at the line of its first call.
             let mut expected: Vec<(String, i64, String)> = Vec::new();
-            let mut callers: Vec<(&str, &str)> = Vec::new();
             for (path, _, function, _) in *call_sites {
-                if !callers.contains(&(*path, *function)) {
-                    callers.push((*path, *function));
+                if expected.iter().any(|(p, _, f)| p == path && f == function) {
+                    continue;
                 }
-            }
-            for (path, function) in &callers {
-                let mut lines: Vec<i64> = call_sites
+                let first = call_sites
                     .iter()
                     .filter(|site| site.0 == *path && site.2 == *function)
                     .map(|site| site.1)
-                    .collect();
-                lines.sort_unstable();
-                lines.dedup();
-                for line in lines {
-                    expected.push((path.to_string(), line, function.to_string()));
-                }
+                    .min()
+                    .unwrap();
+                expected.push((path.to_string(), first, function.to_string()));
             }
-            let graph = &structured["graph_results"];
-            let rows: Vec<(String, i64, String)> = graph["rows"]
+            let rows: Vec<(String, i64, String)> = structured["results"]
                 .as_array()
-                .unwrap_or_else(|| panic!("{question}: no graph rows in {structured}"))
+                .unwrap_or_else(|| panic!("{question}: no rows in {structured}"))
                 .iter()
                 .map(|row| {
-                    assert_eq!(row["line_from"], "index", "{question}: {row}");
+                    assert!(
+                        row["snippet"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .contains(*symbol),
+                        "{question}: {row}"
+                    );
                     (
                         row["file_path"].as_str().unwrap().to_string(),
                         row["start_line"].as_i64().unwrap(),
-                        row["function"].as_str().unwrap().to_string(),
+                        row["breadcrumb"].as_str().unwrap().to_string(),
                     )
                 })
                 .collect();
             assert_eq!(rows, expected, "{question}");
-            assert_eq!(graph["symbol"], *symbol);
-            assert_eq!(graph["source"], "code_graph");
-            assert_eq!(graph["callers"], callers.len());
+            assert_eq!(structured["source"], "code_graph", "{question}");
+            assert_eq!(structured["total"], expected.len(), "{question}");
             let kind = if question.starts_with("who calls") {
                 "callers"
             } else {
                 "impact"
             };
-            assert_eq!(graph["kind"], kind, "{question}");
+            assert_eq!(structured["kind"], kind, "{question}");
 
-            // The graph's rows come first, and the ranked rows are all there.
-            let graph_at = text.find("[GRAPH]").unwrap_or_else(|| panic!("{text}"));
-            let ranked_at = text
-                .find("docs/ranked_one.md")
-                .unwrap_or_else(|| panic!("{text}"));
-            assert!(graph_at < ranked_at, "{text}");
+            // The first line says where the answer came from and how many.
+            let first_line = text.lines().next().unwrap_or_default();
+            assert!(first_line.starts_with("From the code graph:"), "{text}");
+            assert!(first_line.contains(&expected.len().to_string()), "{text}");
             let first = &expected[0];
-            assert!(
-                text.contains(&format!("  {}:{}  in {}", first.0, first.1, first.2)),
-                "{text}"
+            assert!(text.contains(&format!("{}:{}", first.0, first.1)), "{text}");
+            assert!(!text.contains("docs/ranked_one.md"), "{text}");
+
+            // Two requests: the graph's usages and one literal scan.
+            let requests: Vec<String> = server.requests.lock().unwrap()[before..]
+                .iter()
+                .map(|(line, _)| line.clone())
+                .filter(|line| line.contains("/graph/") || line.contains("/search/"))
+                .collect();
+            assert_eq!(requests.len(), 2, "{question}: {requests:?}");
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|line| line.contains("/graph/usages"))
+                    .count(),
+                1,
+                "{requests:?}"
             );
-            assert_eq!(structured["results"].as_array().unwrap().len(), 2);
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|line| line.contains("/search/exhaustive"))
+                    .count(),
+                1,
+                "{requests:?}"
+            );
         }
+
+        // The minimal answer of five callers stays within 1.5 KB, in each
+        // half, and carries no code.
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(
+                json!({"query": "who calls getPullWorkingLockKey", "limit": 5,
+                                "output_format": "minimal"}),
+            )
+        })
+        .await
+        .expect("the search answers");
+        let text = text_of(&result);
+        let structured = result.structured_content.clone().unwrap();
+        let rows = structured["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 5, "{structured}");
+        assert!(
+            rows.iter().all(|row| row.get("snippet").is_none()),
+            "{structured}"
+        );
+        assert!(text.len() <= 1_500, "{} bytes: {text}", text.len());
+        let bytes = serde_json::to_vec(&structured).unwrap().len();
+        assert!(bytes <= 1_500, "{bytes} bytes: {structured}");
     }
 
-    /// A symbol the graph does not know, a question that is not about a
-    /// symbol, and a search that names its mode are answered as before, with
-    /// no word about the graph.
+    /// The graph answers only what it can answer for sure. A symbol it does
+    /// not hold, a symbol defined in two files with no way to choose, and a
+    /// graph behind the index (a caller in a file whose code no longer holds
+    /// the symbol) are answered by the ordinary auto search, with no word
+    /// about the graph. A question that is not about a symbol, and a search
+    /// that names its mode, are never put to the graph.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_search_the_graph_cannot_answer_is_answered_as_before() {
         let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
@@ -13584,33 +13671,54 @@ mod scope_widening_tests {
             .update_scope(Some(workspace), Some(project), None)
             .await;
 
-        for input in [
+        let graph_requests = || {
+            server
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(line, _)| line.contains("/graph/usages"))
+                .count()
+        };
+        for (input, asks_graph) in [
             // The graph has no such function.
-            json!({"query": "who calls NoSuchFunctionAnywhere", "output_format": "full"}),
+            (json!({"query": "who calls NoSuchFunctionAnywhere"}), true),
+            // Two candidates and no way to choose.
+            (json!({"query": "who calls AmbiguousHelper"}), true),
+            // The graph is behind the index.
+            (
+                json!({"query": "what breaks if I change StaleHelper"}),
+                true,
+            ),
             // Not a symbol.
-            json!({"query": "who calls the billing team", "output_format": "full"}),
+            (json!({"query": "who calls the billing team"}), false),
             // The caller chose the mode.
-            json!({"query": "who calls CheckPullMergeable", "mode": "hybrid", "output_format": "full"}),
+            (
+                json!({"query": "who calls CheckPullMergeable", "mode": "hybrid"}),
+                false,
+            ),
+            (
+                json!({"query": "who calls CheckPullMergeable", "mode": "keyword"}),
+                false,
+            ),
         ] {
+            let before = graph_requests();
             let result =
                 mcp_client::run_with_auth_override(key_only_auth(), || tool.execute(input.clone()))
                     .await
                     .unwrap_or_else(|error| panic!("{input}: {error:?}"));
             let text = text_of(&result);
-            assert!(!text.contains("[GRAPH]"), "{input}: {text}");
+            assert!(!text.contains("code graph"), "{input}: {text}");
             assert!(text.contains("docs/ranked_one.md"), "{input}: {text}");
             let structured = result.structured_content.as_ref().unwrap();
+            assert!(structured.get("source").is_none(), "{input}: {structured}");
             assert!(structured.get("graph_results").is_none(), "{input}");
+            assert_eq!(
+                graph_requests() - before,
+                usize::from(asks_graph),
+                "{input}"
+            );
         }
-        // Only the first question was put to the graph.
-        let graph_requests = server
-            .requests
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(line, _)| line.contains("/graph/usages"))
-            .count();
-        assert_eq!(graph_requests, 1);
     }
 
     /// The graph is read in a task of its own. On the hosted gateway the

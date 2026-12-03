@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.139
 
 - **Search answers are compact by default.** A search that names no `output_format`, and the `minimal`, `paths` and `count` formats, answer with their results and with what changes how far the results can be trusted, and nothing else. An answer in which nothing is abnormal starts with its results.
   - **Gone from these answers** (they said "all is normal" on every answer): `active_index_repair` unless a repair was attempted or left a note, `scope_reliability` unless the scope is not ok, `scope_diagnostics` unless the scope is invalid or was repaired, `search_explainability`, `skills_enrichment`, `memory_inclusion`, `hot_path_hint`, `why_this_result`, `index_generation`, `index_source`, `result_generation_min`/`max`, `project_index_state` when ready, `scope_valid` when true and `scope_reason` with it, `fallback_used`/`fallback_reason` when no fallback was used, the project ids and `resolution_rank` unless the project was corrected, `has_more` when false, empty lists, `session_dirty_files` (replaced by `local_changes`: a count and the first three paths).

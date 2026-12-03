@@ -11321,6 +11321,7 @@ fn related_hit_snippet(hit: &mcp_types::api::SearchResult) -> String {
 /// not listed are never called "no match": the returned notes say, per
 /// project, how many rows are not shown. A project that counted matches
 /// without rows (a count or paths answer) is listed with its count.
+#[cfg(test)]
 fn append_related_project_results(
     text: &mut String,
     structured: &mut Value,

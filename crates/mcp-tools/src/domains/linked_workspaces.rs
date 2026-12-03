@@ -180,6 +180,7 @@ pub(crate) fn answer_reports(reads: &[Vec<Value>], shown: &[&Value]) -> Vec<Valu
 /// `linked_workspaces`): the `[LINKED_WORKSPACES]` line, then one line per hit naming its
 /// workspace and project. Both go into the structured output too. Nothing when the search read no
 /// linked workspace.
+#[cfg(test)]
 pub(crate) fn append_linked_code(
     text: &mut String,
     structured: &mut Value,

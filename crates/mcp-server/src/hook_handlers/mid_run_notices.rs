@@ -153,6 +153,12 @@ pub(crate) struct MidRunSessionState {
     /// The API said it has no delivery routes: not asked again before this.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub deliveries_not_there_until_unix_ms: u64,
+    /// The standing window was opened by the session-start hook, which printed
+    /// the lines it holds, and no prompt has been answered in it yet: that
+    /// prompt's text does not count the lines left out (see
+    /// [`seed_standing_window`]).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub standing_seeded_at_session_start: bool,
     /// Reminders a hook shows at most once per session, by token (at most
     /// `MAX_SHOWN_ONCE`); see [`claim_once_per_session`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -191,6 +197,10 @@ pub(crate) struct ResolvedHookScope {
     pub agent_name: Option<String>,
     pub coordination_session_id: Option<String>,
     pub host_session_id: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -1305,6 +1315,10 @@ pub(crate) fn filter_standing_text(
 ) -> String {
     let started = entry.standing_window_started_unix_ms;
     let window_open = started != 0 && now_ms >= started && now_ms - started < repeat.standing_ms;
+    // The first prompt of a window the session-start hook opened: what is
+    // left out stands right above it, so no line says it was shown earlier.
+    let follows_session_start =
+        std::mem::take(&mut entry.standing_seeded_at_session_start) && window_open;
     let blocks = standing_blocks(text);
     if !window_open {
         entry.standing_window_started_unix_ms = now_ms;
@@ -1421,7 +1435,7 @@ pub(crate) fn filter_standing_text(
     }
 
     let mut rendered: Vec<String> = Vec::new();
-    if omitted_lines > 0 {
+    if omitted_lines > 0 && !follows_session_start {
         let lines = if omitted_lines == 1 { "line" } else { "lines" };
         let minutes = now_ms.saturating_sub(started) / 60_000;
         let ago = if minutes == 0 {
@@ -1485,6 +1499,72 @@ pub(crate) fn throttle_prompt_standing_text(input: &Value, cwd: &str, text: Stri
     }
 }
 
+/// Open a standing window in which `held` counts as delivered: the standing
+/// lines the session-start hook has just written into the session, and the
+/// ones the session's rules file says. The prompt hook then leaves them out
+/// of the session's first prompt as it leaves out a line it delivered itself
+/// (by the same hashes, so a line that differs by a word is delivered), and
+/// that prompt carries no count of them. Coordination notices and the blocks
+/// that belong to one prompt are never held.
+pub(crate) fn seed_standing_window(entry: &mut MidRunSessionState, held: &str, now_ms: u64) {
+    entry.standing_window_started_unix_ms = now_ms;
+    entry.standing_line_hashes.clear();
+    entry.standing_seeded_at_session_start = true;
+    for block in standing_blocks(held) {
+        let header = block.header.unwrap_or_default();
+        if block.wrapped
+            || is_per_prompt_block(header.trim())
+            || header.trim().starts_with("[COORDINATION]")
+        {
+            continue;
+        }
+        let hashes = block
+            .header
+            .map(|line| standing_line_hash("", line))
+            .into_iter()
+            .chain(
+                block
+                    .lines
+                    .iter()
+                    .map(|line| standing_line_hash(header, line)),
+            );
+        for hash in hashes {
+            push_bounded(
+                &mut entry.standing_line_hashes,
+                hash,
+                MAX_STANDING_LINE_HASHES,
+            );
+        }
+    }
+}
+
+/// [`seed_standing_window`] for the session of a session-start hook, called
+/// after the hook has written its text. Nothing is recorded when the
+/// throttle is off, when there is nothing held, when the payload names no
+/// session, or when the session's state is locked for longer than
+/// [`STANDING_LOCK_WAIT`] or cannot be written: the next prompt is then
+/// delivered in full.
+pub(crate) fn seed_prompt_standing_window(input: &Value, cwd: &str, held: &str) -> bool {
+    if held.trim().is_empty()
+        || StandingRepeat::from_env().standing_ms == 0
+        || common::host_session_key(input).is_none()
+    {
+        return false;
+    }
+    let key = session_state_key(input, cwd);
+    session_path(&key).is_some_and(|path| seed_standing_window_at(&path, held, STANDING_LOCK_WAIT))
+}
+
+/// [`seed_standing_window`] on the state file at `path`, waiting at most
+/// `wait` for its lock; whether the window was recorded.
+fn seed_standing_window_at(path: &Path, held: &str, wait: Duration) -> bool {
+    with_locked_json_within(path, wait, |entry: &mut MidRunSessionState| {
+        seed_standing_window(entry, held, now_unix_ms());
+        entry.updated_at = Utc::now().to_rfc3339();
+    })
+    .is_some()
+}
+
 /// Forget what the prompt hook showed this session, so its next prompt is
 /// delivered in full, coordination notices included. Called when a session starts, resumes or comes back from
 /// a compaction: what was shown earlier is no longer in the model's view.
@@ -1502,6 +1582,7 @@ pub(crate) fn reset_prompt_standing_window(input: &Value, cwd: &str) {
         entry.standing_window_started_unix_ms = 0;
         entry.standing_line_hashes.clear();
         entry.standing_notice_copies.clear();
+        entry.standing_seeded_at_session_start = false;
     });
 }
 
@@ -3600,5 +3681,74 @@ mod tests {
             let entry = read_session_entry_fast(&key).expect("state written");
             assert_eq!(entry.self_authored_titles, vec!["prefer x".to_string()]);
         });
+    }
+
+    /// Seeding waits a bounded time for the session's state and gives up: a
+    /// lock another process holds never delays the hook past that wait, and
+    /// nothing is then marked as delivered.
+    #[test]
+    fn startup_delivers_standing_rules_when_seed_lock_is_busy() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.json");
+        let holder = path.clone();
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            with_locked_json(&holder, |_: &mut MidRunSessionState| {
+                locked.send(()).unwrap();
+                let _ = released.recv_timeout(Duration::from_secs(10));
+            });
+        });
+        is_locked.recv().unwrap();
+        let started = std::time::Instant::now();
+        let seeded = seed_standing_window_at(
+            &path,
+            "[PREFERENCE] style: plain",
+            Duration::from_millis(100),
+        );
+        assert!(!seeded, "nothing is recorded while the state is locked");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        release.send(()).unwrap();
+        thread.join().unwrap();
+        // Nothing was marked: the next prompt is delivered in full.
+        let mut entry: MidRunSessionState =
+            serde_json::from_slice(&std::fs::read(&path).unwrap_or_else(|_| b"{}".to_vec()))
+                .unwrap();
+        assert!(entry.standing_line_hashes.is_empty());
+        let text = "[PREFERENCE] style: plain";
+        assert_eq!(
+            filter_standing_text(
+                &mut entry,
+                text,
+                1_000,
+                StandingRepeat {
+                    standing_ms: 600_000,
+                    notice_ms: 1_800_000
+                }
+            ),
+            text
+        );
+        // With the lock free the same call records the line, and the first
+        // prompt leaves it out without a count.
+        assert!(seed_standing_window_at(
+            &path,
+            text,
+            Duration::from_millis(100)
+        ));
+        let mut entry: MidRunSessionState =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let now = entry.standing_window_started_unix_ms + 1;
+        assert_eq!(
+            filter_standing_text(
+                &mut entry,
+                text,
+                now,
+                StandingRepeat {
+                    standing_ms: 600_000,
+                    notice_ms: 1_800_000
+                }
+            ),
+            ""
+        );
     }
 }

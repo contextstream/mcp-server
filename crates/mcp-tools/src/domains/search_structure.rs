@@ -44,6 +44,9 @@ pub(crate) const GRAPH_SCOPE: &str = "this project's indexed graph only";
 /// How long a graph status read is kept for one caller and project.
 const GRAPH_STATUS_TTL: Duration = Duration::from_secs(60);
 
+/// The most graph status reads kept; past it, the oldest go first.
+const GRAPH_STATUS_KEPT: usize = 10_000;
+
 /// The order the usages endpoint pages by. The other graph backend answers
 /// in no order, the first page only: its answers are not used.
 const PAGED_ORDER: &str = "file_path,line,id";
@@ -579,6 +582,8 @@ impl StatusRead {
 
 type StatusReads = HashMap<StatusKey, StatusRead>;
 
+/// Every caller's status reads, each kept for a minute, at most
+/// [`GRAPH_STATUS_KEPT`] of them.
 fn status_reads() -> MutexGuard<'static, StatusReads> {
     static READS: OnceLock<Mutex<StatusReads>> = OnceLock::new();
     READS
@@ -587,14 +592,36 @@ fn status_reads() -> MutexGuard<'static, StatusReads> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The read of `key` within the minute among `reads`, if there is one.
-fn read_within_the_minute(reads: &mut StatusReads, key: &StatusKey) -> Option<StatusRead> {
+/// Removes every read among `reads` older than a minute, and every read on
+/// its way that stopped before it found anything.
+fn forget_old(reads: &mut StatusReads) {
     let now = Instant::now();
-    reads.get(key).filter(|read| read.live(now)).cloned()
+    reads.retain(|_, read| read.live(now));
 }
 
-/// Keeps `read` as the read of `key` among `reads`.
+/// The read of `key` within the minute among `reads`, if there is one.
+/// Every read older than that is removed first.
+fn read_within_the_minute(reads: &mut StatusReads, key: &StatusKey) -> Option<StatusRead> {
+    forget_old(reads);
+    reads.get(key).cloned()
+}
+
+/// Keeps `read` as the read of `key` among `reads`: every read older than
+/// a minute is removed first, and at most [`GRAPH_STATUS_KEPT`] are kept,
+/// the oldest going first.
 fn keep(reads: &mut StatusReads, key: StatusKey, read: StatusRead) {
+    forget_old(reads);
+    reads.remove(&key);
+    while reads.len() >= GRAPH_STATUS_KEPT {
+        let Some(oldest) = reads
+            .iter()
+            .min_by_key(|(_, read)| read.at())
+            .map(|(key, _)| *key)
+        else {
+            break;
+        };
+        reads.remove(&oldest);
+    }
     reads.insert(key, read);
 }
 

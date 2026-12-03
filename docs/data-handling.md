@@ -319,6 +319,15 @@ uses. Workspace members who can read the run's project see it live, on the ticke
   from its process ending. With both switches off the next `update-hooks` takes the two hooks out, and `uninstall`
   always does; your own Codex hooks are never touched. Until you turn it on and approve them, a Codex session gets
   none of this section, as before.
+- **Factory Droid, Qwen Code, Gemini CLI, Copilot CLI and Kimi Code:** setup writes each of them two hooks, one at a
+  session's start and one with each message, which hand the session its ContextStream context. They are not part of
+  live progress, and what this section says is never sent does not describe them: they make the same requests as
+  Codex's two (your lessons, preferences and decisions, asked for with the workspace, project and session ids and the
+  folder path; with a message, its first 500 characters as the session's task summary, which
+  `CONTEXTSTREAM_COORDINATION_CHECKIN=false` in the client's environment keeps out). For these clients they keep no
+  transcript of the session and report no live progress. Gemini CLI's session-start text waits in
+  `~/.contextstream/held-hook-text/`, one file per session that only you can read, until the session's next message
+  takes it with its own; a file no message took is removed after a week.
 - **Windows:** the session's process cannot be watched there. A session that crashes is shown as stalled and later as
   lost, not as ended, and the keep-alive process leaves 10 minutes after the last hook event (60 minutes when a tool
   call never reported back).

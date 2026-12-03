@@ -9854,3 +9854,167 @@ async fn init_answers_within_600_tokens_unless_the_whole_answer_is_asked_for() {
         "{structured}"
     );
 }
+
+/// One `init` against an API that answers `api_answer`, on a manager of its own.
+async fn init_once(api_answer: Value, arguments: Value) -> mcp_types::tool::ToolResult {
+    let (address, server) = spawn_restore_mock(api_answer).await;
+    let mut config = TestFixtures::test_config();
+    config.api_url = format!("http://{address}");
+    let client = ContextStreamClient::new(config.clone());
+    let session = Arc::new(SessionManager::new(client.clone(), config));
+    let result = InitTool::new(client, session)
+        .execute(arguments)
+        .await
+        .expect("init");
+    server.abort();
+    result
+}
+
+/// The hooks record a session's scope from the top-level `workspace_id` and
+/// `project_id` of an `init` answer. An API answer that names the project
+/// only inside `project` still resolves both ids: the default answer carries
+/// them at the top level.
+#[tokio::test]
+async fn compact_init_records_resolved_ids_without_top_level_echo() {
+    let (workspace_id, project_id) = (Uuid::new_v4(), Uuid::new_v4());
+    let result = init_once(
+        json!({
+            "session_id": "01234567-89ab-4cde-8fab-0123456789ab",
+            "workspace": {"id": workspace_id, "name": "Example Team"},
+            "project": {"id": project_id, "name": "app"},
+            "resolved_scope": {"project_scope_status": "resolved", "workspace_id": workspace_id, "project_id": project_id},
+        }),
+        json!({"auto_update": false, "auto_index": false, "workspace_id": workspace_id}),
+    )
+    .await;
+    let structured = result.structured_content.expect("structured");
+    assert_eq!(
+        structured["workspace_id"],
+        json!(workspace_id),
+        "{structured}"
+    );
+    assert_eq!(structured["project_id"], json!(project_id), "{structured}");
+    assert_eq!(
+        structured["session_id"],
+        "01234567-89ab-4cde-8fab-0123456789ab"
+    );
+}
+
+/// The default answer's `more` line names the call that returns the rest.
+/// Made exactly as written, on the same session, it returns the first
+/// answer whole: the brief and the whole lesson records, not "already
+/// initialized".
+#[tokio::test]
+async fn full_after_compact_returns_the_omitted_records() {
+    let (workspace_id, project_id) = (Uuid::new_v4(), Uuid::new_v4());
+    let api_answer = init_api_answer_of_a_small_project(workspace_id, project_id);
+    let (address, server) = spawn_restore_mock(api_answer.clone()).await;
+    let mut config = TestFixtures::test_config();
+    config.api_url = format!("http://{address}");
+    let client = ContextStreamClient::new(config.clone());
+    let session = Arc::new(SessionManager::new(client.clone(), config));
+    let tool = InitTool::new(client, session);
+
+    let first = tool
+        .execute(json!({"auto_update": false, "auto_index": false}))
+        .await
+        .expect("init");
+    let more = first.structured_content.as_ref().expect("structured")["more"]
+        .as_str()
+        .expect("more")
+        .to_string();
+    assert!(more.starts_with("init(detail=\"full\")"), "{more}");
+
+    // The API is gone: the session answers a repeated init from what it holds.
+    server.abort();
+    let again = tool.execute(json!({})).await.expect("a repeated init");
+    assert_eq!(
+        again.structured_content.as_ref().expect("structured")["cached"],
+        true,
+        "the session is initialized"
+    );
+
+    let second = tool
+        .execute(json!({"detail": "full"}))
+        .await
+        .expect("init(detail=\"full\")");
+    let structured = second.structured_content.as_ref().expect("structured");
+    assert_eq!(
+        structured["project_brief"], api_answer["project_brief"],
+        "{structured}"
+    );
+    assert_eq!(structured["lesson_warnings"], api_answer["lesson_warnings"]);
+    assert_eq!(
+        structured["acceleration_layer"],
+        api_answer["acceleration_layer"]
+    );
+    assert!(
+        result_text(&second).contains("Repository reference data"),
+        "{}",
+        result_text(&second)
+    );
+    assert!(!result_text(&second).contains("already initialized"));
+}
+
+/// The rules say an `init` that carries the first message is its grounding.
+/// So what the agent must act on at once is in the default answer, whole: the
+/// user's preferences, matched skills, and a critical lesson up to its last
+/// clause. And what the caller asked for by name (`include_recent_memory`)
+/// is there as the API sent it.
+#[tokio::test]
+async fn first_init_keeps_actionable_grounding_and_explicit_memory() {
+    let (workspace_id, project_id) = (Uuid::new_v4(), Uuid::new_v4());
+    let prevention = format!(
+        "{}Never run the migration on the primary, unless the replica check printed OK in this same session.",
+        "Check the replica first and read its whole output before anything else. ".repeat(6)
+    );
+    let mut api_answer = init_api_answer_of_a_small_project(workspace_id, project_id);
+    api_answer["user_preferences"] =
+        json!([{"key": "commit_style", "value": "small commits, imperative subject"}]);
+    api_answer["matched_skills"] = json!([{"name": "release-checklist", "priority": 90}]);
+    api_answer["lesson_warnings"] = json!([
+        {"lesson": {"id": "lesson-low", "title": "Prefer short names", "prevention": "Keep names short.", "severity": "low"}},
+        {"lesson": {"id": "lesson-critical", "title": "Check the replica before a migration", "prevention": prevention, "severity": "critical"}},
+    ]);
+    api_answer["recent_memory"] = json!([{"id": "event-1", "event_type": "note", "title": "The staging database moved", "content": "It is on the second cluster now."}]);
+
+    let result = init_once(
+        api_answer.clone(),
+        json!({"auto_update": false, "auto_index": false, "include_recent_memory": true}),
+    )
+    .await;
+    let structured = result.structured_content.expect("structured");
+    assert_eq!(
+        structured["user_preferences"], api_answer["user_preferences"],
+        "{structured}"
+    );
+    assert_eq!(
+        structured["matched_skills"], api_answer["matched_skills"],
+        "{structured}"
+    );
+    // The critical lesson comes first and keeps its operative last clause.
+    let lessons = structured["lessons"].as_array().expect("lessons");
+    assert_eq!(
+        lessons[0]["title"], "Check the replica before a migration",
+        "{structured}"
+    );
+    assert_eq!(lessons[0]["prevention"], json!(prevention));
+    // Asked for by name: returned as sent.
+    assert_eq!(
+        structured["recent_memory"], api_answer["recent_memory"],
+        "{structured}"
+    );
+
+    // Not asked for: left to the full answer, and `more` says so.
+    let unasked = init_once(
+        api_answer,
+        json!({"auto_update": false, "auto_index": false}),
+    )
+    .await
+    .structured_content
+    .expect("structured");
+    assert!(unasked.get("recent_memory").is_none(), "{unasked}");
+    assert!(unasked["more"]
+        .as_str()
+        .is_some_and(|more| more.contains("recent_memory")));
+}

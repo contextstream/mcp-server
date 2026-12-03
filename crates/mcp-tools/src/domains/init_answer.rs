@@ -749,4 +749,197 @@ mod tests {
         assert_eq!(cut.chars().count(), 8);
         assert!(cut.ends_with('…'));
     }
+    /// A working set with a suggestion and no related project is still sent:
+    /// the hook replaces its list with it, and so forgets a project that left.
+    #[test]
+    fn suggested_only_init_clears_previous_related_project() {
+        let mut full = full_answer();
+        full["working_set"] = json!({
+            "primary": {"project_id": PROJECT, "project_name": "app"},
+            "related": [],
+            "suggested": [{"project_id": WORKSPACE, "project_name": "web"}],
+        });
+        let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, o200k);
+        assert_eq!(
+            compact["working_set"],
+            json!({
+                "primary": {"project_id": PROJECT, "project_name": "app"},
+                "related": [],
+                "suggested": [{"project_id": WORKSPACE, "project_name": "web"}],
+            }),
+            "{compact}"
+        );
+    }
+
+    fn multilingual_row(number: usize, excerpt: String) -> Value {
+        json!({
+            "id": format!("c000000{number}-1111-4222-8333-444444444444"),
+            "kind": "decision",
+            "title": format!("行 {number}: キューのワーカーは三回再試行する"),
+            "date": "2026-01-02",
+            "personal": number == 2,
+            "excerpt": excerpt,
+        })
+    }
+
+    /// Three rows are what the API sends at most. All three come back with
+    /// every field under either estimate, whatever script their text is in;
+    /// only the excerpts get shorter.
+    #[test]
+    fn three_multilingual_matches_keep_all_three_ids() {
+        let rows: Vec<Value> = (1..=3)
+            .map(|number| multilingual_row(number, "\u{1F600}".repeat(160)))
+            .collect();
+        let mut full = full_answer();
+        full["relevant_context"] = Value::Array(rows.clone());
+        for (name, estimate) in [
+            ("proxy", proxy_tokens as fn(&str) -> usize),
+            ("exact", o200k as fn(&str) -> usize),
+        ] {
+            let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, estimate);
+            let shown = compact["relevant_context"].as_array().expect("rows");
+            assert_eq!(shown.len(), 3, "{name}: {compact}");
+            for (shown, sent) in shown.iter().zip(&rows) {
+                for key in ["id", "kind", "title", "date", "personal"] {
+                    assert_eq!(shown[key], sent[key], "{name} {key}");
+                }
+                let excerpt = shown["excerpt"].as_str().unwrap();
+                assert!(
+                    excerpt.starts_with('\u{1F600}') && !excerpt.is_empty(),
+                    "{name}"
+                );
+            }
+        }
+        // A long first row does not cost a short later one its place.
+        full["relevant_context"] = json!([
+            multilingual_row(1, "\u{1F600}".repeat(300)),
+            multilingual_row(2, "short".to_string()),
+        ]);
+        let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, proxy_tokens);
+        assert_eq!(compact["relevant_context"][1]["excerpt"], "short");
+    }
+
+    /// An excerpt is cut between characters as a reader sees them: a letter
+    /// keeps its accent, a joined emoji stays whole.
+    #[test]
+    fn excerpt_cut_keeps_combining_and_zwj_clusters() {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        for cluster in ["e\u{0301}", family] {
+            let excerpt = format!("{}{cluster}{}", "a".repeat(158), "b".repeat(100));
+            let mut full = full_answer();
+            full["relevant_context"] = json!([multilingual_row(1, excerpt)]);
+            let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, o200k);
+            let shown = compact["relevant_context"][0]["excerpt"].as_str().unwrap();
+            let body = shown.strip_suffix('…').expect("an ellipsis");
+            assert!(
+                body.ends_with(cluster) || body.chars().all(|c| c == 'a'),
+                "the cut split {cluster:?}: {shown:?}"
+            );
+        }
+        // An excerpt that fits is returned as it was sent, spaces included.
+        let mut full = full_answer();
+        full["relevant_context"] = json!([multilingual_row(1, "  padded  ".to_string())]);
+        let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, o200k);
+        assert_eq!(compact["relevant_context"][0]["excerpt"], "  padded  ");
+    }
+
+    #[test]
+    fn confirmed_routing_with_switch_signal_keeps_action() {
+        let mut full = full_answer();
+        full["project_routing"]["project_switch_signal"] = json!(true);
+        full["project_routing"]["suggested_action"] = json!("Confirm the project before writing.");
+        let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, o200k);
+        assert_eq!(
+            compact["project_routing"], full["project_routing"],
+            "{compact}"
+        );
+    }
+
+    /// A decision's `id` is its whole id: two decisions that share their
+    /// first eight characters stay two records.
+    #[test]
+    fn compact_decision_ids_round_trip_on_prefix_collision() {
+        let mut full = full_answer();
+        full["lesson_warnings"] = json!([]);
+        full["recent_decisions"] = json!([
+            {"id": "d0000001-1111-4222-8333-44444444444a", "title": "Retry three times"},
+            {"id": "d0000001-1111-4222-8333-44444444444b", "title": "Park the job"},
+        ]);
+        let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, o200k);
+        assert_eq!(
+            compact["recent_decisions"][0]["id"],
+            "d0000001-1111-4222-8333-44444444444a"
+        );
+        assert_eq!(
+            compact["recent_decisions"][1]["id"],
+            "d0000001-1111-4222-8333-44444444444b"
+        );
+    }
+
+    /// A decision the API flags as conflicting with another keeps the flag.
+    #[test]
+    fn a_decision_conflict_is_carried_with_the_decision() {
+        let mut full = full_answer();
+        let conflict = json!([{"summary": "Never retry a payment job", "relation": "contradicts"}]);
+        full["recent_decisions"] = json!([
+            {"id": "d0000001-1111-4222-8333-444444444444", "title": "Retry three times", "possible_conflicts": conflict},
+        ]);
+        let compact = compact_structured_with(&full, 150, o200k);
+        assert_eq!(
+            compact["recent_decisions"][0]["possible_conflicts"], conflict,
+            "{compact}"
+        );
+    }
+
+    #[test]
+    fn fresh_and_cached_init_report_the_same_learning_choice() {
+        let mut full = full_answer();
+        full["account_learning"] = json!({"enabled": false, "status_only": true});
+        let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, o200k);
+        assert_eq!(
+            compact["account_learning"], full["account_learning"],
+            "{compact}"
+        );
+    }
+
+    /// The 600 tokens are the size of a settled first turn with nothing to
+    /// say. They are not a cap: a restore that was asked for, the scope, and
+    /// what the agent must act on are whole however large they are, and only
+    /// the rest gives way.
+    #[test]
+    fn compact_budget_with_large_restore_and_context_pack() {
+        let mut full = full_answer();
+        let restore =
+            json!({"restored": true, "summary": "What the session was doing. ".repeat(200)});
+        let context = "W:Example|P:app|D:Retry three times. ".repeat(60);
+        let rule = format!(
+            "{}Stop at the first warning.",
+            "Read the whole output. ".repeat(40)
+        );
+        full["post_compact_restore"] = restore.clone();
+        full["context"] = json!(context);
+        full["lesson_warnings"] = json!([
+            {"lesson": {"title": "Low", "prevention": "Keep names short.", "severity": "low"}},
+            {"lesson": {"title": "Critical", "prevention": rule, "severity": "critical"}},
+        ]);
+        full["scope_alerts"] = json!([format!(
+            "[SCOPE_MISMATCH] {} Fix: init(folder_path=\"/work/app\").",
+            "The folder belongs to another project. ".repeat(20)
+        )]);
+        let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, o200k);
+        assert_eq!(compact["post_compact_restore"], restore);
+        assert_eq!(compact["context"], json!(context));
+        assert_eq!(compact["scope_alerts"], full["scope_alerts"]);
+        assert_eq!(compact["lessons"][0]["title"], "Critical");
+        assert_eq!(compact["lessons"][0]["prevention"], json!(rule));
+        for key in ["workspace_id", "project_id", "session_id"] {
+            assert_eq!(compact[key], full[key]);
+        }
+        // What gives way: the lesson that is not urgent, the decisions.
+        assert!(compact.get("recent_decisions").is_none(), "{compact}");
+        assert!(compact["more"]
+            .as_str()
+            .unwrap()
+            .contains("recent_decisions"));
+    }
 }

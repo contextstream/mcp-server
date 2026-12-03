@@ -13845,7 +13845,7 @@ mod scope_widening_tests {
         assert_eq!(take.stages["graph_outcome"], json!("answered"));
     }
 
-    /// N1: what changing a symbol breaks is not asked of the graph by
+    /// What changing a symbol breaks is not asked of the graph by
     /// `search`. The ordinary search answers, with no graph request of any
     /// kind.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13873,8 +13873,8 @@ mod scope_widening_tests {
         assert_eq!(graph_requests(&server), Vec::new());
     }
 
-    /// The ordinary file and setting questions two reviews listed, and the
-    /// same names under the phrasings that do ask the graph.
+    /// Ordinary questions about files, settings, products and what a change
+    /// breaks, and the same names under the phrasings that do ask the graph.
     const NOT_CALLERS_QUESTIONS: &[&str] = &[
         "who uses App.prod.ini",
         "usages of App.test.cjs",
@@ -13937,7 +13937,7 @@ mod scope_widening_tests {
         "what uses store/repo.go::Repo.Save()",
     ];
 
-    /// N2: a question that is not a callers question about a name written
+    /// A question that is not a callers question about a name written
     /// as code costs nothing: no graph request and no status read, with a
     /// graph that would answer every one of them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13967,7 +13967,7 @@ mod scope_widening_tests {
         }
     }
 
-    /// N2: callers questions about a function written as code are asked of
+    /// Callers questions about a function written as code are asked of
     /// the graph, each for the name or the id written. After a file's path
     /// and `::` the name is code whatever its letters (`Repo.Save`, `GET`,
     /// `Renderer.html`).
@@ -14082,7 +14082,7 @@ mod scope_widening_tests {
         assert!(takes[0].ordinary(), "{}", takes[0].text);
     }
 
-    /// N3: a graph answer is given only for the session's own project,
+    /// A graph answer is given only for the session's own project,
     /// asked without naming another: a named other project, a named project
     /// that was replaced, and a session with no project take the ordinary
     /// search and send nothing to the graph.
@@ -14163,7 +14163,7 @@ mod scope_widening_tests {
         assert_eq!(graph_requests(&server), Vec::new());
     }
 
-    /// N3 and N4: the project a graph answer is given for is the
+    /// The project a graph answer is given for is the
     /// session's own and no other: not when another project was asked for,
     /// when the search goes elsewhere first, or when the session's checkout
     /// is another project's.
@@ -14271,7 +14271,7 @@ mod scope_widening_tests {
         (server, tool, project)
     }
 
-    /// N4: on a local checkout the graph answers only when every path of
+    /// On a local checkout the graph answers only when every path of
     /// the answer is there and not ignored: a caller's file or a matched
     /// definition's file that is deleted or ignored leaves the whole
     /// question to the ordinary search. Nothing is pruned or recounted, and
@@ -14321,7 +14321,7 @@ mod scope_widening_tests {
         }
     }
 
-    /// N4: a sentence the graph gives instead of an answer names no path
+    /// A sentence the graph gives instead of an answer names no path
     /// the checkout hides. A function nothing calls in an ignored file or
     /// in a file the checkout no longer has, and a first page of other uses
     /// of a function in an ignored file, take the ordinary search with no
@@ -14491,7 +14491,7 @@ mod scope_widening_tests {
         false
     }
 
-    /// N3: a request names a project by its id, by its id with spaces
+    /// A request names a project by its id, by its id with spaces
     /// around it, or by its name, and the graph code reads it as the scope
     /// step does. On a checkout whose config pins the session's project, a
     /// request that names another project in any of these forms, or names
@@ -14657,7 +14657,7 @@ mod scope_widening_tests {
         }
     }
 
-    /// N5: only two states are certain. `found_without_usages` is said in
+    /// Only two states are certain. `found_without_usages` is said in
     /// one sentence before the ordinary search; every other state, a page
     /// with no call on it, the other backend's answer, an offset echo that
     /// is missing or not the one asked, and an answer without the state are
@@ -14841,7 +14841,7 @@ mod scope_widening_tests {
         );
     }
 
-    /// N6: an answer shows at most `limit` rows and no more than fit the
+    /// An answer shows at most `limit` rows and no more than fit the
     /// size limit with every field, and its continuation is the API's row
     /// after the last row shown. 120 callers with long paths and two
     /// definitions each, at limits 5, 10 and 100: following only the
@@ -15106,7 +15106,7 @@ mod scope_widening_tests {
         }
     }
 
-    /// N7: a status already known to say the graph is being built sends no
+    /// A status already known to say the graph is being built sends no
     /// usages request.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn known_building_graph_skips_paid_lookup() {
@@ -15132,7 +15132,7 @@ mod scope_widening_tests {
         assert_eq!(graph_requests(&server).len(), before);
     }
 
-    /// N7: the usages request is sent once: a failure that could be retried
+    /// The usages request is sent once: a failure that could be retried
     /// is not, and the ordinary search answers.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn charged_graph_failure_is_not_replayed() {
@@ -15179,7 +15179,7 @@ mod scope_widening_tests {
         );
     }
 
-    /// N7: ten questions about one new project at once read its graph
+    /// Ten questions about one new project at once read its graph
     /// status once, whether the read answers or fails.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_questions_share_one_status_read() {

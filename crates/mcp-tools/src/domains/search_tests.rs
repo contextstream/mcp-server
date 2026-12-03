@@ -13478,14 +13478,33 @@ mod scope_widening_tests {
     /// not hold. Impact: `project_id` is required; a shared name is answered
     /// for all functions of that name with a first recommendation naming
     /// them. Status: the graph's build status and node count.
+    ///
+    /// `exact` answers with the fields the API's next answers add (each
+    /// optional for the tool): usages gain the true total, the page
+    /// (`offset`, `limit`, `has_more`, `order`), the definitions matched
+    /// (`matched_targets`), `target_state` and `target_kinds`,
+    /// `line_number_refers_to` and each row's `target_id`, and honour
+    /// `offset`; impact gains `analysis`, `affected_function_details` and
+    /// `matched_targets`; the status gains `index_newer_than_graph`. `cut`,
+    /// `no_modules` and `index_newer` shape those fields.
+    #[derive(Default)]
     struct GraphApi {
         refused: Arc<Mutex<Vec<String>>>,
+        exact: bool,
+        cut: bool,
+        no_modules: bool,
+        index_newer: bool,
     }
 
     impl GraphApi {
         fn new() -> Self {
+            Self::default()
+        }
+
+        fn exact() -> Self {
             Self {
-                refused: Arc::new(Mutex::new(Vec::new())),
+                exact: true,
+                ..Self::default()
             }
         }
 
@@ -13495,12 +13514,12 @@ mod scope_widening_tests {
                 Some((400, json!({"error": why}).to_string()))
             };
             if line.contains("/graph/") && line.contains("/status") {
-                return Some((
-                    200,
-                    json!({"status": status, "node_count": 5_000, "edge_count": 20_000,
-                           "tier": "full", "project_id": Uuid::nil()})
-                    .to_string(),
-                ));
+                let mut answer = json!({"status": status, "node_count": 5_000, "edge_count": 20_000,
+                                        "tier": "full", "project_id": Uuid::nil()});
+                if self.exact || self.index_newer {
+                    answer["index_newer_than_graph"] = Value::Bool(self.index_newer);
+                }
+                return Some((200, answer.to_string()));
             }
             let body: Value = serde_json::from_str(body).unwrap_or_default();
             if line.contains("/graph/usages") {
@@ -13531,22 +13550,148 @@ mod scope_widening_tests {
                         json!({"error": format!("\"{target}\" is not in this project's code graph: no function, type, module or file has that id, path or name. Check the spelling, or find its id with search.")}).to_string(),
                     ));
                 }
-                usages.truncate(limit);
-                return Some((
-                    200,
-                    json!({"total_count": usages.len(), "usages": usages}).to_string(),
-                ));
+                if !self.exact {
+                    usages.truncate(limit);
+                    return Some((
+                        200,
+                        json!({"total_count": usages.len(), "usages": usages}).to_string(),
+                    ));
+                }
+                let matched = graph_matched_of(target);
+                let total = usages.len();
+                let offset = (body["offset"].as_u64().unwrap_or(0) as usize).min(total);
+                let mut page: Vec<Value> = usages.drain(offset..).take(limit).collect();
+                for row in &mut page {
+                    row["target_id"] = graph_row_target(target, row, &matched);
+                }
+                let state = if total > 0 {
+                    "found_with_usages"
+                } else if target == "UserService" {
+                    "only_other_kinds"
+                } else {
+                    "found_without_usages"
+                };
+                let mut answer = json!({
+                    "total_count": page.len(), "usages": page,
+                    "total_usages": total, "total_usages_is_lower_bound": false,
+                    "offset": offset, "limit": limit, "has_more": offset + limit < total,
+                    "order": "file_path", "match_kind": if target.contains("::") { "id" } else { "name" },
+                    "matched_targets": matched, "matched_targets_truncated": false,
+                    "matched_targets_cap": 20, "target_state": state,
+                    "line_number_refers_to": "definition",
+                });
+                if state == "only_other_kinds" {
+                    answer["target_kinds"] = json!(["type"]);
+                }
+                return Some((200, answer.to_string()));
             }
             if line.contains("/graph/impact-analysis") {
-                return Some(impact_answer(&body, &refuse));
+                let (code, answer) = impact_answer(&body, &refuse);
+                if code != 200 || !self.exact {
+                    return Some((code, answer));
+                }
+                return Some((200, self.exact_impact(&body, answer)));
             }
             None
         }
+
+        /// The fields the API's next impact answers add.
+        fn exact_impact(&self, body: &Value, answer: String) -> String {
+            let mut answer: Value = serde_json::from_str(&answer).unwrap();
+            let target = body["target_id"].as_str().unwrap_or_default();
+            let change = body["change_type"].as_str().unwrap_or("modify_signature");
+            let signature = change == "modify_signature";
+            let depth = body["max_depth"].as_u64().unwrap_or(10).clamp(1, 10);
+            let mut matched = graph_matched_of(target);
+            let truncated = matched.len() > 20;
+            matched.truncate(20);
+            answer["matched_targets"] = json!(matched);
+            answer["matched_targets_truncated"] = Value::Bool(truncated);
+            let includes_modules = !signature && !self.no_modules;
+            if !includes_modules {
+                answer["affected_modules"] = json!([]);
+            }
+            answer["analysis"] = json!({"mode": change, "includes_modules": includes_modules,
+                                        "depth_limit": if signature { 1 } else { depth },
+                                        "depth_walked": if signature { 1 } else { depth.min(3) },
+                                        "cut": self.cut});
+            let details: Vec<Value> = answer["affected_functions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|id| {
+                    let (path, _) = id.rsplit_once("::").unwrap();
+                    json!({"id": id, "file_path": path, "start_line": graph_line_of(id),
+                           "node_kind": "function"})
+                })
+                .collect();
+            answer["affected_function_details"] = json!(details);
+            answer["affected_function_details_truncated"] = Value::Bool(false);
+            answer.to_string()
+        }
+    }
+
+    /// The definitions the API matches for a target, as `matched_targets`:
+    /// a recorded symbol's definition, the two `SharedHelper` functions, the
+    /// 25 functions named `CommonName`, or the one function an id names.
+    fn graph_matched_of(target: &str) -> Vec<Value> {
+        let def = |id: String, line: i64| {
+            let (path, _) = id.rsplit_once("::").unwrap();
+            json!({"id": id, "file_path": path, "start_line": line, "node_kind": "function"})
+        };
+        match target {
+            "SharedHelper" => vec![
+                def("store/mirror.go::SharedHelper".to_string(), 9),
+                def("store/repo.go::SharedHelper".to_string(), 5),
+            ],
+            "CommonName" => (0..25)
+                .map(|n| def(format!("pkg/n{n:02}.go::CommonName"), 3))
+                .collect(),
+            "ManyCallersFn" => vec![def("pkg/many.go::ManyCallersFn".to_string(), 3)],
+            "NoCallsFn" => vec![def("pkg/idle.go::NoCallsFn".to_string(), 4)],
+            "UserService" => Vec::new(),
+            _ => STRUCTURE_CASES
+                .iter()
+                .find(|case| case.1 == target || target == format!("{}::{}", case.2 .0, case.1))
+                .map(|case| vec![def(format!("{}::{}", case.2 .0, case.1), case.2 .1)])
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Which matched definition a usage row calls.
+    fn graph_row_target(target: &str, row: &Value, matched: &[Value]) -> Value {
+        if target == "SharedHelper" {
+            let name = row["id"].as_str().unwrap_or_default();
+            return if name.ends_with("Repo.Save") || name.ends_with("types.go") {
+                json!("store/repo.go::SharedHelper")
+            } else {
+                json!("store/mirror.go::SharedHelper")
+            };
+        }
+        matched
+            .first()
+            .map_or(Value::Null, |known| known["id"].clone())
+    }
+
+    /// The line where the graph says a function is defined.
+    fn graph_line_of(id: &str) -> i64 {
+        for case in STRUCTURE_CASES {
+            if id == format!("{}::{}", case.2 .0, case.1) {
+                return case.2 .1;
+            }
+            for (path, _, function, line) in case.3 {
+                if id == format!("{path}::{function}") {
+                    return *line;
+                }
+            }
+        }
+        7
     }
 
     /// Names the graph holds as no called function (a type, a constant):
     /// usages answers 200 with no rows for them, not 404.
-    const GRAPH_OTHER_NODES: &[&str] = &["UserService"];
+    const GRAPH_OTHER_NODES: &[&str] = &["UserService", "NoCallsFn"];
 
     /// The impact route as its code answers: `target.type`, when given,
     /// must be one of the code graph's types (400 otherwise); no
@@ -13633,9 +13778,27 @@ mod scope_widening_tests {
                             "store/mirror.go::SharedHelper".to_string(),
                             "cmd/main.go::main".to_string(),
                         ],
+                        // A method that wraps it and is no target.
+                        vec![
+                            "store/mirror.go::SharedHelper".to_string(),
+                            "store/repo.go::Repo.SharedHelper".to_string(),
+                        ],
                     ],
                 ),
             ]
+        } else if target == "CommonName" {
+            // 25 functions of that name; the API walks the first 20.
+            (0..20)
+                .map(|n| {
+                    let id = format!("pkg/n{n:02}.go::CommonName");
+                    let paths = if n == 0 {
+                        vec![vec![id.clone(), "cmd/run.go::run".to_string()]]
+                    } else {
+                        Vec::new()
+                    };
+                    (id, paths)
+                })
+                .collect()
         } else if let Some(case) = STRUCTURE_CASES
             .iter()
             .find(|case| case.1 == target || target == format!("{}::{}", case.2 .0, case.1))
@@ -14244,6 +14407,381 @@ mod scope_widening_tests {
             assert_eq!(stages["graph_billed"], json!(1), "{query}: {stages:?}");
             assert!(api.refused.lock().unwrap().is_empty(), "{query}");
         }
+    }
+
+    /// One graph answer as the tests read it.
+    struct GraphTake {
+        text: String,
+        structured: Value,
+        stages: serde_json::Map<String, Value>,
+        /// The bodies of the graph requests (usages or impact) it sent.
+        sent: Vec<Value>,
+    }
+
+    /// Ask `search` each input in turn, in one project, against `api`.
+    async fn ask_the_graph(api: GraphApi, inputs: &[Value]) -> Vec<GraphTake> {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let api = Arc::new(api);
+        let server = graph_server(project, workspace, api.clone(), "completed");
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let mut takes = Vec::new();
+        for input in inputs {
+            let before = server.requests.lock().unwrap().len();
+            let (result, stages) = mcp_client::stage_timings::run_collecting_stages(
+                mcp_client::run_with_auth_override(key_only_auth(), || tool.execute(input.clone())),
+            )
+            .await;
+            let result = result.unwrap_or_else(|error| panic!("{input}: {error:?}"));
+            let sent = server.requests.lock().unwrap()[before..]
+                .iter()
+                .filter(|(line, _)| {
+                    line.contains("/graph/usages") || line.contains("/graph/impact-analysis")
+                })
+                .map(|(_, body)| serde_json::from_str(body).unwrap())
+                .collect();
+            takes.push(GraphTake {
+                text: text_of(&result),
+                structured: result.structured_content.clone().unwrap_or(Value::Null),
+                stages,
+                sent,
+            });
+        }
+        assert!(
+            api.refused.lock().unwrap().is_empty(),
+            "{:?}",
+            api.refused.lock().unwrap()
+        );
+        takes
+    }
+
+    fn first_line(text: &str) -> &str {
+        text.lines().next().unwrap_or_default()
+    }
+
+    /// The usages answer's true total and page, present: the first line
+    /// states the true total and where the page sits instead of "at least
+    /// 100", and a page past the first is asked with `offset` once the
+    /// endpoint has been seen to page. Absent (the same questions against
+    /// today's answer): "at least 100", and a page past the first is the
+    /// ordinary search, the graph not asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_usages_true_total_and_offset_present_page_the_answer() {
+        let takes = ask_the_graph(
+            GraphApi::exact(),
+            &[
+                json!({"query": "who calls ManyCallersFn", "limit": 10}),
+                json!({"query": "who calls ManyCallersFn", "limit": 10, "offset": 100}),
+            ],
+        )
+        .await;
+        let first = first_line(&takes[0].text);
+        assert!(first.contains("usages 1 to 100 of 120"), "{first}");
+        assert!(first.contains("offset=100"), "{first}");
+        assert!(!first.contains("at least"), "{first}");
+        assert_eq!(takes[0].structured["total_usages"], 120);
+        assert_eq!(takes[0].structured["next_offset"], 100);
+        assert_eq!(takes[1].sent.len(), 1, "{:?}", takes[1].sent);
+        assert_eq!(takes[1].sent[0]["offset"], 100);
+        let first = first_line(&takes[1].text);
+        assert!(
+            first.contains("usages 101 to 120 of 120, the last"),
+            "{first}"
+        );
+        assert_eq!(takes[1].structured["results"].as_array().unwrap().len(), 10);
+        assert!(takes[1].structured.get("next_offset").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_usages_true_total_and_offset_absent_read_as_today() {
+        let takes = ask_the_graph(
+            GraphApi::new(),
+            &[
+                json!({"query": "who calls ManyCallersFn", "limit": 10}),
+                json!({"query": "who calls ManyCallersFn", "limit": 10, "offset": 100}),
+            ],
+        )
+        .await;
+        let first = first_line(&takes[0].text);
+        assert!(first.contains("at least 100"), "{first}");
+        assert!(!first.contains("offset="), "{first}");
+        assert!(takes[0].structured.get("total_usages").is_none());
+        assert!(takes[0].structured.get("next_offset").is_none());
+        assert_eq!(takes[0].sent[0].get("offset"), None);
+        // A page past the first is not put to the graph.
+        assert!(takes[1].sent.is_empty(), "{:?}", takes[1].sent);
+        assert!(!takes[1].text.contains("code graph"), "{}", takes[1].text);
+    }
+
+    /// The definitions a bare name matched, present: more than one is named
+    /// (id, file and line) after the first line and each row says which it
+    /// calls. Absent: no such line and no mark.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn matched_targets_present_name_the_definitions_and_mark_the_rows() {
+        let takes = ask_the_graph(
+            GraphApi::exact(),
+            &[json!({"query": "who calls SharedHelper", "limit": 10})],
+        )
+        .await;
+        let text = &takes[0].text;
+        assert!(
+            text.contains("`SharedHelper` matches 2 definitions: `store/mirror.go::SharedHelper` (store/mirror.go:9), `store/repo.go::SharedHelper` (store/repo.go:5)."),
+            "{text}"
+        );
+        assert!(
+            text.contains("store/repo.go:12  Save (calls `store/repo.go::SharedHelper`)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("store/repo.go:40  Save (calls `store/mirror.go::SharedHelper`)"),
+            "{text}"
+        );
+        assert_eq!(
+            takes[0].structured["results"][0]["target_id"],
+            "store/repo.go::SharedHelper"
+        );
+        assert_eq!(
+            takes[0].structured["matched_targets"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn matched_targets_absent_read_as_today() {
+        let takes = ask_the_graph(
+            GraphApi::new(),
+            &[json!({"query": "who calls SharedHelper", "limit": 10})],
+        )
+        .await;
+        let text = &takes[0].text;
+        assert!(!text.contains("definitions:"), "{text}");
+        assert!(!text.contains("(calls `"), "{text}");
+        assert!(takes[0].structured.get("matched_targets").is_none());
+        assert!(takes[0].structured["results"][0].get("target_id").is_none());
+    }
+
+    /// `target_state`, present: a name the graph holds only as a type is
+    /// said to be one ("not a function"), outcome `not_a_function`; a
+    /// function with no callers is said to be one, outcome `no_callers`;
+    /// both followed by the ordinary search. Absent: today's line.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn target_state_present_says_what_the_name_is() {
+        let takes = ask_the_graph(
+            GraphApi::exact(),
+            &[
+                json!({"query": "who calls UserService"}),
+                json!({"query": "who calls NoCallsFn"}),
+            ],
+        )
+        .await;
+        assert!(
+            takes[0].text.contains(
+                "`UserService` is a type, not a function; the graph lists callers of functions only."
+            ),
+            "{}",
+            takes[0].text
+        );
+        assert_eq!(takes[0].stages["graph_outcome"], json!("not_a_function"));
+        assert!(
+            takes[1]
+                .text
+                .contains("The code graph holds function `NoCallsFn` and lists no callers of it"),
+            "{}",
+            takes[1].text
+        );
+        assert_eq!(takes[1].stages["graph_outcome"], json!("no_callers"));
+        for take in &takes {
+            assert!(take.text.contains("docs/ranked_one.md"), "{}", take.text);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn target_state_absent_reads_as_today() {
+        let takes = ask_the_graph(
+            GraphApi::new(),
+            &[
+                json!({"query": "who calls UserService"}),
+                json!({"query": "who calls NoCallsFn"}),
+            ],
+        )
+        .await;
+        for (take, symbol) in takes.iter().zip(["UserService", "NoCallsFn"]) {
+            assert!(
+                take.text
+                    .contains(&format!("The code graph lists no callers of `{symbol}`")),
+                "{}",
+                take.text
+            );
+            assert_eq!(take.stages["graph_outcome"], json!("no_callers"));
+        }
+    }
+
+    /// Impact's `analysis` and `affected_function_details`, present: rows
+    /// at their file and line, modules counted as module-level callers, the
+    /// depth as the API says it walked; a cut walk says the set is
+    /// incomplete; modules not walked are not counted. Absent: today's
+    /// line (rows with no line, "N module(s)").
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn impact_analysis_and_details_present_shape_the_first_line() {
+        let question = json!({"query": "what breaks if I change CheckPullMergeable", "limit": 10});
+        let takes = ask_the_graph(GraphApi::exact(), &[question.clone()]).await;
+        let first = first_line(&takes[0].text);
+        assert!(first.contains("1 module-level caller"), "{first}");
+        assert!(first.contains("up to three calls away"), "{first}");
+        assert!(first.contains("each shown where it is defined"), "{first}");
+        assert!(!first.contains("incomplete"), "{first}");
+        assert!(
+            takes[0]
+                .text
+                .contains("routers/web/repo/pull.go:1001  MergePullRequest"),
+            "{}",
+            takes[0].text
+        );
+        assert_eq!(takes[0].structured["results"][0]["start_line"], 7);
+
+        let cut = GraphApi {
+            cut: true,
+            ..GraphApi::exact()
+        };
+        let takes = ask_the_graph(cut, &[question.clone()]).await;
+        let first = first_line(&takes[0].text);
+        assert!(
+            first.contains("The walk was cut before it finished: the set is incomplete."),
+            "{first}"
+        );
+        assert_eq!(takes[0].structured["incomplete"], true);
+
+        let no_modules = GraphApi {
+            no_modules: true,
+            ..GraphApi::exact()
+        };
+        let takes = ask_the_graph(no_modules, &[question]).await;
+        let first = first_line(&takes[0].text);
+        assert!(!first.contains("module"), "{first}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn impact_analysis_and_details_absent_read_as_today() {
+        let takes = ask_the_graph(
+            GraphApi::new(),
+            &[json!({"query": "what breaks if I change CheckPullMergeable", "limit": 10})],
+        )
+        .await;
+        let first = first_line(&takes[0].text);
+        assert!(first.contains("and 1 module:"), "{first}");
+        assert!(!first.contains("module-level"), "{first}");
+        assert!(!first.contains("where it is defined"), "{first}");
+        assert!(!first.contains("incomplete"), "{first}");
+        assert!(takes[0].structured["results"][0]
+            .get("start_line")
+            .is_none());
+        assert!(takes[0].structured.get("incomplete").is_none());
+    }
+
+    /// Impact's `matched_targets`, present: the rows leave out exactly the
+    /// definitions matched, so a method that wraps the name and is no target
+    /// stays; a name of more functions than the API analyses says how many
+    /// were analysed and that the set is incomplete, and the API's sentence
+    /// "covers all of them" is not passed on. Absent: every function of that
+    /// name is left out, and the API's sentence is shown as today.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn impact_matched_targets_present_settle_the_targets() {
+        let takes = ask_the_graph(
+            GraphApi::exact(),
+            &[
+                json!({"query": "what breaks if I change SharedHelper", "limit": 10}),
+                json!({"query": "what breaks if I change CommonName", "limit": 10}),
+            ],
+        )
+        .await;
+        let rows: Vec<&str> = takes[0].structured["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["breadcrumb"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            rows,
+            vec!["main", "Mirror.Save", "Repo.Save", "Repo.SharedHelper"]
+        );
+        let text = &takes[1].text;
+        assert!(
+            text.contains("only the first 20 were analysed, so the set is incomplete"),
+            "{text}"
+        );
+        assert!(!text.contains("covers all of them"), "{text}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn impact_matched_targets_absent_read_as_today() {
+        let takes = ask_the_graph(
+            GraphApi::new(),
+            &[
+                json!({"query": "what breaks if I change SharedHelper", "limit": 10}),
+                json!({"query": "what breaks if I change CommonName", "limit": 10}),
+            ],
+        )
+        .await;
+        let rows: Vec<&str> = takes[0].structured["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["breadcrumb"].as_str().unwrap())
+            .collect();
+        assert_eq!(rows, vec!["main", "Mirror.Save", "Repo.Save"]);
+        assert!(
+            takes[1].text.contains("covers all of them"),
+            "{}",
+            takes[1].text
+        );
+        assert!(!takes[1].text.contains("analysed"), "{}", takes[1].text);
+    }
+
+    /// The status's `index_newer_than_graph`, present and true: a line says
+    /// the index is newer than the graph. Absent: no such line.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn index_newer_than_graph_present_adds_the_notice() {
+        let newer = GraphApi {
+            index_newer: true,
+            ..GraphApi::exact()
+        };
+        let takes = ask_the_graph(newer, &[json!({"query": "who calls CheckPullMergeable"})]).await;
+        assert!(
+            takes[0]
+                .text
+                .contains("The code index is newer than the graph"),
+            "{}",
+            takes[0].text
+        );
+        let takes = ask_the_graph(
+            GraphApi::exact(),
+            &[json!({"query": "who calls CheckPullMergeable"})],
+        )
+        .await;
+        assert!(
+            !takes[0].text.contains("index is newer"),
+            "{}",
+            takes[0].text
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn index_newer_than_graph_absent_reads_as_today() {
+        let takes = ask_the_graph(
+            GraphApi::new(),
+            &[json!({"query": "who calls CheckPullMergeable"})],
+        )
+        .await;
+        assert!(
+            !takes[0].text.contains("index is newer"),
+            "{}",
+            takes[0].text
+        );
+        assert_eq!(takes[0].stages["graph_outcome"], json!("answered"));
     }
 
     /// Each way the graph does not answer is recorded where a measurement

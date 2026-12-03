@@ -1643,6 +1643,9 @@ mod resolve_drift_status_tests {
 /// The callers (`usages`) action against an API that answers as the real
 /// route does: at most `limit` rows (25 when none is sent, clamped to
 /// 1..=100), and a `total_count` that is only the number of rows returned.
+/// Each row carries the using element's id, file, name and node type, the
+/// kind of edge, and the line where that element is defined (none for a
+/// module).
 mod usages_limit_tests {
     use super::{json, GraphTool, TestFixtures, ToolHandler};
     use crate::testing::within_real_time;
@@ -1700,10 +1703,19 @@ mod usages_limit_tests {
                         let limit = body["limit"].as_i64().unwrap_or(25).clamp(1, 100) as usize;
                         recorded.lock().unwrap().push(body);
                         let rows: Vec<Value> = (0..callers.min(limit))
-                            .map(|n| {
-                                json!({"id": format!("pkg/c{n:03}.go::Use"), "file_path": format!("pkg/c{n:03}.go"),
-                                       "name": "Use", "usage_type": "CALLS", "node_type": "function",
-                                       "line_number": 10})
+                            .map(|n| match n {
+                                // A module that calls it at top level: no line.
+                                0 => json!({"id": "cmd/main.go", "file_path": "cmd/main.go",
+                                            "name": "main.go", "usage_type": "CALLS",
+                                            "node_type": "module"}),
+                                // An edge that is no call.
+                                1 => json!({"id": "pkg/types.go", "file_path": "pkg/types.go",
+                                            "name": "types.go", "usage_type": "IMPORTS",
+                                            "node_type": "module", "line_number": 1}),
+                                _ => json!({"id": format!("pkg/c{n:03}.go::Use{n:03}"),
+                                            "file_path": format!("pkg/c{n:03}.go"),
+                                            "name": format!("Use{n:03}"), "usage_type": "CALLS",
+                                            "node_type": "function", "line_number": 10 + n}),
                             })
                             .collect();
                         json!({"total_count": rows.len(), "usages": rows})
@@ -1779,5 +1791,35 @@ mod usages_limit_tests {
         let (text, _, bodies) = usages(80, json!({"limit": 40})).await;
         assert_eq!(bodies[0]["limit"], 40, "{bodies:?}");
         assert!(text.contains("at least 40"), "{text}");
+    }
+
+    /// Every row the API returned is in the text, one line each: the
+    /// using element at `path:line` and its name, its node type when it is
+    /// not a function, the edge when it is not a call. The first line says
+    /// once what a row is. The structured content is the API's answer.
+    #[tokio::test]
+    async fn every_row_returned_is_listed_with_the_users_name() {
+        let (text, structured, _) = usages(120, json!({})).await;
+        assert_eq!(structured["usages"].as_array().map(Vec::len), Some(100));
+        let rows: Vec<&str> = text
+            .lines()
+            .filter(|line| {
+                line.split_once(". ")
+                    .is_some_and(|(n, _)| n.parse::<usize>().is_ok())
+            })
+            .collect();
+        assert_eq!(rows.len(), 100, "{text}");
+        assert!(!text.contains("more usages"), "{text}");
+        assert_eq!(rows[0], "1. cmd/main.go  main.go [module]");
+        assert_eq!(rows[1], "2. pkg/types.go:1  types.go [module, IMPORTS]");
+        assert_eq!(rows[2], "3. pkg/c002.go:12  Use002");
+        assert_eq!(rows[99], "100. pkg/c099.go:109  Use099");
+        let first = text.lines().next().unwrap_or_default();
+        assert!(first.starts_with("Found at least 100 usages"), "{first}");
+        assert!(
+            first.contains("each row is the element that uses it, at the line where that element is defined, not the line of the use"),
+            "{first}"
+        );
+        assert!(!text.contains("the call"), "{text}");
     }
 }

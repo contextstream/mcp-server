@@ -17839,6 +17839,351 @@ mod scope_widening_tests {
             assert_eq!(bodies[0]["limit"], 50, "{}", bodies[0]);
         }
 
+        /// The refactor matcher against the API's: for each bare name, lines
+        /// it must verify and lines it must not; names that are not bare get
+        /// no line rows at all.
+        #[test]
+        fn the_refactor_matcher_verifies_what_the_api_matches_and_nothing_else() {
+            let cases: &[(&str, &[&str], &[&str])] = &[
+                (
+                    "lockKey",
+                    &["k := lock_key(x)", "LOCK-KEY", "LockKey()"],
+                    &["lock.key()", "unlockKeyring()", "lock key", "lockKeys"],
+                ),
+                ("LockKey", &["lockKey()"], &["Lockkeys"]),
+                ("lock_key", &["lock-key", "lockkey = 1"], &["lock.key"]),
+                (
+                    "LOCK_KEY",
+                    &["LOCK_KEY", "lockKey", "LockKey", "lock_key", "LOCK-KEY"],
+                    &["Lock_Key"],
+                ),
+                (
+                    "HTTPServer",
+                    &["http_server()", "HttpServer{}"],
+                    &["HTTPServers"],
+                ),
+                (
+                    "parseHTTP2Frame",
+                    &["parse_http2_frame(b)"],
+                    &["parseHTTP2Frames"],
+                ),
+                ("x", &["x = 1"], &["xy = 1"]),
+                ("_", &[], &["_", "a _ b"]),
+                ("__", &[], &["__"]),
+                ("__init__", &["def __init__(self):", "init()"], &["initial"]),
+                ("a1", &["a1 + 2"], &["a12"]),
+            ];
+            for (name, verify, refuse) in cases {
+                for line in *verify {
+                    assert!(refactor_line_holds_usage(line, name), "{name} in {line:?}");
+                }
+                for line in *refuse {
+                    assert!(
+                        !refactor_line_holds_usage(line, name),
+                        "{name} not in {line:?}"
+                    );
+                }
+            }
+            for name in ["lock-key", "Type::member", "$name", "naïveUser"] {
+                assert!(!is_api_bare_identifier(name), "{name}");
+            }
+        }
+
+        /// The rows one API route answers in the table below: path, line,
+        /// the line as it is in the file. The fourth holds `lockKey` only as
+        /// the start of `lockKeyring` before the API's cut, and the usage
+        /// past it; the fifth is a usage in another written form (refactor
+        /// only, as the literal scan would not return it).
+        fn table_rows(refactor: bool) -> Vec<(&'static str, usize, String)> {
+            let mut rows = vec![
+                ("src/a.go", 12, "\t\tkey := lockKey(repoID)".to_string()),
+                ("src/gone.go", 20, "\tlockKey()".to_string()),
+                ("src/build/mod.go", 3, "lockKey(x)".to_string()),
+                (
+                    "src/long.go",
+                    7,
+                    format!(
+                        "{}lockKeyring();{}lockKey();",
+                        "x".repeat(93),
+                        " ".repeat(20)
+                    ),
+                ),
+            ];
+            if refactor {
+                rows.push(("src/b.go", 5, "\tlock_key := 1".to_string()));
+            }
+            rows
+        }
+
+        /// The API for the table: keyword and hybrid miss; exhaustive and
+        /// refactor answer `table_rows` in the shape the format asks for,
+        /// with a total of 137 and a next page.
+        fn table_route(project: Uuid, workspace: Uuid) -> Route {
+            Box::new(move |line, body| {
+                if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                    return (200, project_body(project, workspace));
+                }
+                if !line.contains("/search/") {
+                    return (404, json!({"error": "not found"}).to_string());
+                }
+                let exhaustive = line.contains("/search/exhaustive");
+                let refactor = line.contains("/search/refactor");
+                let request: Value = serde_json::from_str(body).unwrap_or_default();
+                let query = request["query"].as_str().unwrap_or_default().to_string();
+                if !(exhaustive || refactor) || !query.contains("lockKey") {
+                    return (
+                        200,
+                        json!({"success": true, "data": {"results": [], "total": 0,
+                               "project_index_state": "ready"}})
+                        .to_string(),
+                    );
+                }
+                let rows = table_rows(refactor);
+                let include_content = request["include_content"].as_bool() == Some(true);
+                let format = match request["output_format"].as_str().unwrap_or("full") {
+                    _ if include_content => "full",
+                    "full" if exhaustive => "minimal",
+                    "full" => "paths",
+                    other => other,
+                };
+                let mut answer = json!({
+                    "total": 137, "query_time_ms": 9, "has_more": true,
+                    "next_offset": rows.len(), "project_index_state": "ready",
+                    "index_generation": 7, "scope_valid": true, "fallback_used": false,
+                });
+                answer["results"] = match format {
+                    "paths" => {
+                        answer["paths"] = json!(rows.iter().map(|r| r.0).collect::<Vec<_>>());
+                        json!([])
+                    }
+                    "minimal" => json!(rows
+                        .iter()
+                        .map(|(path, line, text)| json!({
+                            "location": format!("{path}:{line}"), "file_path": path,
+                            "start_line": line, "snippet": api_snippet(text), "score": 1.0}))
+                        .collect::<Vec<_>>()),
+                    _ => json!(rows
+                        .iter()
+                        .map(|(path, line, text)| json!({
+                            "id": format!("{path}#L{line}"), "file_path": path,
+                            "location": format!("{path}:{line}"), "chunk_type": "line",
+                            "content": text, "highlights": null, "score": 1.0,
+                            "start_line": line, "end_line": line, "language": "go",
+                            "metadata": {"match_type": "exact_literal", "literal_match": "exact",
+                                         "literal_verified": true}}))
+                        .collect::<Vec<_>>()),
+                };
+                if exhaustive {
+                    let whole = query == "lockKey";
+                    answer["fallback_reason"] = json!(if whole {
+                        "exact_literal"
+                    } else {
+                        "literal_fragment"
+                    });
+                    answer["literal_match"] = json!({
+                        "query": query, "text": "lockKey", "found": true, "whole_query": whole,
+                        "case_sensitive": true, "files": 4, "lines": 137, "complete": true,
+                        "statement": "Every committed indexed file was checked. 137 line(s) in 4 file(s) contain the text exactly (case-sensitive).",
+                    });
+                }
+                (200, json!({"success": true, "data": answer}).to_string())
+            })
+        }
+
+        /// Whether a text an answer shows beside `path` verifies for the
+        /// mode that answered.
+        fn table_text_verifies(text: &str, refactor: bool) -> bool {
+            let text = text.trim().trim_start_matches('…').trim_end_matches('…');
+            if text.contains("return false") {
+                return false;
+            }
+            if refactor {
+                refactor_line_holds_usage(text, "lockKey")
+            } else {
+                text.contains("lockKey")
+            }
+        }
+
+        /// Every route to an exhaustive or refactor answer, in every format
+        /// and three checkout states, keeps the index's rows, total and next
+        /// page, and shows no text the mode's check would not verify. The
+        /// auto and hybrid routes reach such an answer only for these query
+        /// shapes (an all-occurrences question; a call); the others use the
+        /// bare name.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn every_route_to_line_rows_keeps_the_index_answer_and_verified_text() {
+            let routes: [(&str, Value); 5] = [
+                (
+                    "named exhaustive",
+                    json!({"query": "lockKey", "mode": "exhaustive"}),
+                ),
+                (
+                    "named refactor",
+                    json!({"query": "lockKey", "mode": "refactor"}),
+                ),
+                (
+                    "hybrid symbol fallback",
+                    json!({"query": "lockKey()", "mode": "hybrid"}),
+                ),
+                (
+                    "quoted keyword miss",
+                    json!({"query": "\"lockKey\"", "mode": "keyword"}),
+                ),
+                (
+                    "auto",
+                    json!({"query": "all occurrences of lockKey", "mode": "auto"}),
+                ),
+            ];
+            let formats: [(&str, Value); 4] = [
+                ("default", json!({})),
+                ("minimal", json!({"output_format": "minimal"})),
+                ("full", json!({"output_format": "full"})),
+                ("include_content", json!({"include_content": true})),
+            ];
+            let mut cells = 0;
+            for (route, base) in &routes {
+                for (format, extra) in &formats {
+                    for checkout in ["none", "clean", "changed"] {
+                        let mut arguments = base.clone();
+                        for (key, value) in extra.as_object().unwrap() {
+                            arguments[key] = value.clone();
+                        }
+                        let cell = format!("{route} / {format} / {checkout}");
+                        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+                        let server = RoutedServer::spawn(table_route(project, workspace));
+                        let temp = tempfile::tempdir().unwrap();
+                        let result = if checkout == "none" {
+                            let (tool, session) = gateway_tool(&server.base_url);
+                            session
+                                .update_scope(Some(workspace), Some(project), None)
+                                .await;
+                            mcp_client::run_with_auth_override(key_only_auth(), || {
+                                tool.execute(arguments.clone())
+                            })
+                            .await
+                        } else {
+                            let root = temp.path();
+                            std::fs::create_dir_all(root.join("src/build")).unwrap();
+                            let file = |n: usize, line: &str| {
+                                let mut lines = vec![String::from("// filler"); n];
+                                lines[n - 1] = line.to_string();
+                                lines.join("\n") + "\n"
+                            };
+                            for (path, line, text) in table_rows(true) {
+                                if checkout == "changed" && path == "src/gone.go" {
+                                    continue;
+                                }
+                                let text = if checkout == "changed" && path == "src/a.go" {
+                                    "\t\treturn false".to_string()
+                                } else {
+                                    text
+                                };
+                                std::fs::write(root.join(path), file(line, &text)).unwrap();
+                            }
+                            if checkout == "changed" {
+                                std::fs::write(root.join("src/disk_only.go"), "lockKey()\n")
+                                    .unwrap();
+                            }
+                            let mut config = TestFixtures::test_config();
+                            config.api_url = server.base_url.clone();
+                            config.default_workspace_id = Some(workspace);
+                            config.default_project_id = Some(project);
+                            let client = ContextStreamClient::new(config.clone());
+                            let session = Arc::new(SessionManager::new(client.clone(), config));
+                            session
+                                .update_scope(
+                                    Some(workspace),
+                                    Some(project),
+                                    Some(root.to_string_lossy().into_owned()),
+                                )
+                                .await;
+                            let keeper = create_mock_index_keeper(&client, &session);
+                            let tool = SearchTool::new(
+                                client,
+                                session,
+                                keeper,
+                                mcp_types::atlas_layer::noop_layer(),
+                            );
+                            arguments["project_id"] = json!(project);
+                            arguments["workspace_id"] = json!(workspace);
+                            tool.execute(arguments.clone()).await
+                        };
+                        let result = result.unwrap_or_else(|e| panic!("{cell}: {e}"));
+                        let text = text_of(&result);
+                        let structured = result.structured_content.clone().unwrap_or_default();
+                        // The endpoint that answered: the last exhaustive or
+                        // refactor request.
+                        let answered =
+                            server
+                                .requests
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .rev()
+                                .find_map(|(line, _)| {
+                                    if line.contains("/search/refactor") {
+                                        Some(true)
+                                    } else if line.contains("/search/exhaustive") {
+                                        Some(false)
+                                    } else {
+                                        None
+                                    }
+                                });
+                        let refactor = answered
+                            .unwrap_or_else(|| panic!("{cell}: no line rows asked: {text}"));
+                        let rows = structured["results"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default();
+                        for (path, line, _) in table_rows(refactor) {
+                            assert!(
+                                rows.iter().any(|row| {
+                                    row["file_path"].as_str().is_some_and(|p| p.ends_with(path))
+                                        && row["start_line"] == line
+                                }),
+                                "{cell}: {path}:{line} missing: {structured}"
+                            );
+                        }
+                        assert_eq!(
+                            rows.len(),
+                            table_rows(refactor).len(),
+                            "{cell}: {structured}"
+                        );
+                        assert_eq!(structured["total"], 137, "{cell}: {structured}");
+                        assert_eq!(
+                            structured["next_offset"],
+                            table_rows(refactor).len(),
+                            "{cell}: {structured}"
+                        );
+                        assert!(!text.contains("disk_only"), "{cell}: {text}");
+                        for row in &rows {
+                            for key in ["snippet", "content"] {
+                                if let Some(shown) = row[key].as_str() {
+                                    assert!(*format != "minimal", "{cell}: {row}");
+                                    assert!(
+                                        table_text_verifies(shown, refactor),
+                                        "{cell}: {key} {shown:?}"
+                                    );
+                                }
+                            }
+                        }
+                        for line in text.lines() {
+                            let Some((place, shown)) = line.split_once("  ") else {
+                                continue;
+                            };
+                            if !place.contains(".go:") || place.trim_start().starts_with('[') {
+                                continue;
+                            }
+                            assert!(*format != "minimal", "{cell}: {line}");
+                            assert!(table_text_verifies(shown, refactor), "{cell}: {line}");
+                        }
+                        cells += 1;
+                    }
+                }
+            }
+            assert_eq!(cells, 60);
+        }
+
         /// The description says what is exactly true of the two modes: every
         /// line that contains a text is exhaustive, every usage of an
         /// identifier is refactor. It sends no callers question anywhere.

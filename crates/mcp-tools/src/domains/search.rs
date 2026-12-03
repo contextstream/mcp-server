@@ -10723,6 +10723,8 @@ fn json_is(value: Option<&Value>, expected: bool) -> bool {
 /// check. The rest is the index's own bookkeeping.
 const KEPT_ROW_METADATA: &[&str] = &[
     "duplicate_count",
+    // Which lane of a degraded answer the row came from.
+    "lexical_sparse_fallback",
     "literal_match",
     "duplicate_locations",
     "content_start_line",
@@ -11209,7 +11211,7 @@ fn strict_trust_notices(compact: &Value) -> Vec<String> {
     }
     if json_is(compact.get("degraded"), true) {
         notices.push(format!(
-            "[DEGRADED] The server answered from a fallback ranking ({}): rows can be missing or out of order.",
+            "[DEGRADED] The server's answer is degraded, so rows can be missing or out of order: {}",
             text_of("degradation_reason").unwrap_or("it gave no reason")
         ));
     }

@@ -14868,7 +14868,7 @@ mod strict_answer_tests {
             ),
             (
                 json!({"degraded": true, "degradation_reason": "ranker_timeout"}),
-                "[DEGRADED] The server answered from a fallback ranking (ranker_timeout): rows can be missing or out of order.",
+                "[DEGRADED] The server's answer is degraded, so rows can be missing or out of order: ranker_timeout",
             ),
             (
                 json!({"project_index_state": "stale"}),

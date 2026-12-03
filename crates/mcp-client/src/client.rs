@@ -25939,7 +25939,71 @@ fn search_answer_from_reply(reply: serde_json::Value) -> Result<SearchResponse> 
             ),
         ));
     }
-    serde_json::from_value(reply).map_err(Error::Serialization)
+    serde_json::from_value(normalize_degraded_reply(reply)).map_err(Error::Serialization)
+}
+
+/// The most characters of a degraded answer's statement the answer carries.
+const DEGRADATION_REASON_MAX_CHARS: usize = 240;
+
+/// The API says an answer is degraded in two shapes: guided's `degraded:
+/// true` with a `degradation_reason`, and on every other code search an
+/// object `degraded: {reasons: [codes], statement}`, whose fields are
+/// flattened into the top level (`reasons`, `statement`) in `minimal`,
+/// `paths` and `count`. Both become `degraded: true` and a
+/// `degradation_reason` (the statement, else the codes, cut to
+/// [`DEGRADATION_REASON_MAX_CHARS`]). Anything else (null, false, an empty
+/// object, an empty `reasons`, a string) is not degraded and is removed, so
+/// it never fails the answer.
+fn normalize_degraded_reply(mut reply: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    let Some(object) = reply.as_object_mut() else {
+        return reply;
+    };
+    let codes = |reasons: Option<&Value>| -> Option<Vec<String>> {
+        let codes: Vec<String> = reasons?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|code| !code.is_empty())
+            .map(str::to_string)
+            .collect();
+        (!codes.is_empty()).then_some(codes)
+    };
+    let text = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    };
+    let (degraded, reason) = match object.get("degraded") {
+        Some(Value::Bool(true)) => (true, text(object.get("degradation_reason"))),
+        Some(Value::Object(account)) => match codes(account.get("reasons")) {
+            Some(codes) => (
+                true,
+                Some(text(account.get("statement")).unwrap_or_else(|| codes.join(", "))),
+            ),
+            None => (false, None),
+        },
+        _ => match (codes(object.get("reasons")), text(object.get("statement"))) {
+            (Some(_), Some(statement)) => (true, Some(statement)),
+            _ => (false, None),
+        },
+    };
+    object.remove("degraded");
+    object.remove("degradation_reason");
+    if degraded {
+        object.insert("degraded".to_string(), Value::Bool(true));
+        if let Some(reason) = reason {
+            let mut cut: String = reason.chars().take(DEGRADATION_REASON_MAX_CHARS).collect();
+            if cut.chars().count() < reason.chars().count() {
+                cut.push('…');
+            }
+            object.insert("degradation_reason".to_string(), Value::String(cut));
+        }
+    }
+    reply
 }
 
 /// A success status with a body ContextStream's API never sends (an HTML

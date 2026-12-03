@@ -16918,6 +16918,7 @@ mod scope_widening_tests {
                 "lockKeyTwentyFour" => 24,
                 "lockKeyMany" => 137,
                 "lockKeyLong" => 3,
+                "lockKeyForms" => 2,
                 _ => 0,
             }
         }
@@ -16933,6 +16934,10 @@ mod scope_widening_tests {
         /// The line as it is in the file: indented with tabs. The second
         /// line of `lockKeyLong` holds the text past its 100th character.
         fn hit_text(query: &str, n: usize) -> String {
+            // A usage refactor matched in another written form.
+            if query == "lockKeyForms" && n == 1 {
+                return "\t// lock key forms stay for old callers".to_string();
+            }
             if query == "lockKeyLong" && n == 1 {
                 return format!("\tlog.Printf(\"{}\", {query}(repoID))", "y".repeat(110));
             }
@@ -17381,6 +17386,95 @@ mod scope_widening_tests {
             assert!(text.contains(". internal/lock/keys.go:30 [go]"), "{text}");
             assert!(
                 text.contains("\n   func lockKeyNine(repoID string) string {"),
+                "{text}"
+            );
+        }
+
+        /// Setup writes its own search limit into every client: the local
+        /// server's environment and the hosted client's header. That value is
+        /// the default, not a choice, so an exact-text search still asks for
+        /// 50; a different value is a choice and wins, smaller or larger.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_limit_written_by_setup_is_the_default_on_both_paths() {
+            let setup_limit: usize = mcp_types::config::SETUP_SEARCH_LIMIT
+                .parse()
+                .expect("setup writes a number");
+
+            // Hosted: the header becomes a request-scoped override.
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let server = RoutedServer::spawn(exact_route(project, workspace));
+            let (tool, session) = gateway_tool(&server.base_url);
+            session
+                .update_scope(Some(workspace), Some(project), None)
+                .await;
+            let from_header = mcp_types::config::ConfigOverride {
+                search_limit: Some(setup_limit),
+                ..Default::default()
+            };
+            let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                mcp_client::run_with_config_override(from_header, || {
+                    tool.execute(json!({"query": "lockKeyTwentyFour", "mode": "exhaustive"}))
+                })
+            })
+            .await
+            .expect("the search answers");
+            assert_eq!(server.search_bodies()[0]["limit"], 50);
+            assert!(
+                text_of(&result).starts_with("24 results for"),
+                "{}",
+                text_of(&result)
+            );
+
+            // Local: the environment variable, as the server loads it.
+            for (limit, asked) in [(setup_limit, 50), (30, 30), (5, 5)] {
+                let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+                let server = RoutedServer::spawn(exact_route(project, workspace));
+                let mut config = TestFixtures::test_config();
+                config.api_url = server.base_url.clone();
+                config.default_workspace_id = None;
+                config.default_project_id = None;
+                config.is_http_transport = true;
+                config.search_limit = limit;
+                config.search_limit_configured = true;
+                let client = ContextStreamClient::new(config.clone());
+                let session = Arc::new(SessionManager::new(client.clone(), config));
+                let index_keeper = create_mock_index_keeper(&client, &session);
+                let tool = SearchTool::new(
+                    client,
+                    session.clone(),
+                    index_keeper,
+                    mcp_types::atlas_layer::noop_layer(),
+                );
+                session
+                    .update_scope(Some(workspace), Some(project), None)
+                    .await;
+                mcp_client::run_with_auth_override(key_only_auth(), || {
+                    tool.execute(json!({"query": "lockKeyTwentyFour", "mode": "exhaustive"}))
+                })
+                .await
+                .expect("the search answers");
+                assert_eq!(
+                    server.search_bodies()[0]["limit"],
+                    asked,
+                    "a configured limit of {limit}"
+                );
+            }
+        }
+
+        /// A usage refactor found in another written form (here words with
+        /// spaces) is a real usage line: it is shown, and no row is said to
+        /// be cut.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_refactor_usage_in_another_form_shows_its_line() {
+            let (text, _, _) = ask(json!({"query": "lockKeyForms", "mode": "refactor"})).await;
+            let first = text.lines().next().unwrap_or_default();
+            assert!(!first.contains("place only"), "{text}");
+            assert!(
+                text.contains(&format!(
+                    "2. {}:{}  // lock key forms stay for old callers\n",
+                    hit_path(1),
+                    hit_line(1)
+                )),
                 "{text}"
             );
         }

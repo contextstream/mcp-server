@@ -11,6 +11,12 @@ pub const DEFAULT_API_URL: &str = "https://api.contextstream.io";
 /// MCP server version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The search limit setup writes into every client it configures: into a
+/// local server's `CONTEXTSTREAM_SEARCH_LIMIT` and a hosted client's
+/// `X-ContextStream-Search-Limit` header. A search that sees this value
+/// cannot tell it from a limit a person chose to be the same.
+pub const SETUP_SEARCH_LIMIT: &str = "15";
+
 /// Server configuration loaded from environment variables or config file.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Config {

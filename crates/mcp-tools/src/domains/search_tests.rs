@@ -11137,11 +11137,13 @@ mod scope_widening_tests {
             json!([{"file_path": "src/a.rs", "start_line": 3, "snippet": "let n = quasar_tune();"}]),
             "{structured}"
         );
-        assert!(text.contains("src/a.rs:3  let n = quasar_tune();\n"), "{text}");
-        let (text, structured) = ask(
-            json!({"query": "quasar_tune", "mode": "exhaustive", "output_format": "minimal"}),
-        )
-        .await;
+        assert!(
+            text.contains("src/a.rs:3  let n = quasar_tune();\n"),
+            "{text}"
+        );
+        let (text, structured) =
+            ask(json!({"query": "quasar_tune", "mode": "exhaustive", "output_format": "minimal"}))
+                .await;
         assert_eq!(
             structured["results"],
             json!([{"file_path": "src/a.rs", "start_line": 3}]),
@@ -11152,10 +11154,9 @@ mod scope_widening_tests {
 
         // A refactor search named `paths`: a row the API sent in place of a
         // path is a path, in both halves.
-        let (text, structured) = ask(
-            json!({"query": "rows_only_fn", "mode": "refactor", "output_format": "paths"}),
-        )
-        .await;
+        let (text, structured) =
+            ask(json!({"query": "rows_only_fn", "mode": "refactor", "output_format": "paths"}))
+                .await;
         assert_eq!(structured["paths"], json!(["src/a.rs"]), "{structured}");
         assert!(structured.get("results").is_none(), "{structured}");
         assert!(text.contains("1. src/a.rs\n"), "{text}");
@@ -16338,7 +16339,10 @@ mod scope_widening_tests {
             text.starts_with("2 results for \"quasar_tune\" (exhaustive"),
             "{text}"
         );
-        assert!(text.contains("1. src/a.rs:3  let n = quasar_tune();\n"), "{text}");
+        assert!(
+            text.contains("1. src/a.rs:3  let n = quasar_tune();\n"),
+            "{text}"
+        );
         let rows_at = text
             .find("2. src/b.rs:9  quasar_tune()\n")
             .unwrap_or_else(|| panic!("{text}"));
@@ -17043,14 +17047,16 @@ mod scope_widening_tests {
             session
                 .update_scope(Some(workspace), Some(project), None)
                 .await;
-            let result = mcp_client::run_with_auth_override(key_only_auth(), || {
-                tool.execute(arguments)
-            })
-            .await
-            .expect("the search answers");
+            let result =
+                mcp_client::run_with_auth_override(key_only_auth(), || tool.execute(arguments))
+                    .await
+                    .expect("the search answers");
             (
                 text_of(&result),
-                result.structured_content.clone().expect("structured answer"),
+                result
+                    .structured_content
+                    .clone()
+                    .expect("structured answer"),
                 server.search_bodies(),
             )
         }
@@ -17111,10 +17117,8 @@ mod scope_widening_tests {
         async fn a_cut_exact_text_answer_says_so_on_its_first_line() {
             // The caller's own page size cuts the set: the first line says
             // how many there are and the one call that returns the rest.
-            let (text, _, _) = ask(
-                json!({"query": "lockKeyTwentyFour", "mode": "exhaustive", "limit": 15}),
-            )
-            .await;
+            let (text, _, _) =
+                ask(json!({"query": "lockKeyTwentyFour", "mode": "exhaustive", "limit": 15})).await;
             let first = text.lines().next().unwrap_or_default();
             assert!(first.starts_with("15 of 24 results"), "{text}");
             assert!(first.contains("offset=15, limit=9"), "{text}");
@@ -17133,7 +17137,10 @@ mod scope_widening_tests {
                 ask(json!({"query": "lockKeyNine", "mode": "refactor"})).await;
             assert_eq!(bodies[0]["output_format"], "minimal", "{}", bodies[0]);
             assert_eq!(bodies[0]["limit"], 50, "{}", bodies[0]);
-            assert!(text.starts_with("9 results for \"lockKeyNine\" (refactor"), "{text}");
+            assert!(
+                text.starts_with("9 results for \"lockKeyNine\" (refactor"),
+                "{text}"
+            );
             for n in 0..9 {
                 assert!(text.contains(&grep_row("lockKeyNine", n)), "{text}");
             }
@@ -17162,10 +17169,9 @@ mod scope_widening_tests {
                 "{structured}"
             );
 
-            let (text, structured, _) = ask(
-                json!({"query": "lockKeyNine", "mode": "refactor", "output_format": "paths"}),
-            )
-            .await;
+            let (text, structured, _) =
+                ask(json!({"query": "lockKeyNine", "mode": "refactor", "output_format": "paths"}))
+                    .await;
             assert!(!text.contains("key :="), "{text}");
             assert_eq!(structured["paths"][0], hit_path(0), "{structured}");
 
@@ -17245,7 +17251,10 @@ mod scope_widening_tests {
             assert!(shown.chars().count() <= 121, "{row}");
             // The ranked function keeps its content under its row.
             assert!(text.contains(". internal/lock/keys.go:30 [go]"), "{text}");
-            assert!(text.contains("\n   func lockKeyNine(repoID string) string {"), "{text}");
+            assert!(
+                text.contains("\n   func lockKeyNine(repoID string) string {"),
+                "{text}"
+            );
         }
 
         #[test]

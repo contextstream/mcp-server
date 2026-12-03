@@ -4664,11 +4664,13 @@ fn suggest_output_format(query: &str, mode: SearchMode) -> Option<&'static str> 
 
     if is_identifier_query(query) {
         return match mode {
-            SearchMode::Refactor => Some("paths"),
             // Exhaustive promises every matching line with its true line
             // number; "paths" made the API answer one bare path per file
-            // (#382). "minimal" keeps rows small and keeps `path:line`.
-            SearchMode::Exhaustive => Some("minimal"),
+            // (#382). The API's "minimal" rows are small and carry each
+            // line's place and text (its first 100 characters); refactor's
+            // usages are asked for the same way, so both answer like grep
+            // (see `exact_text_line_rows`).
+            SearchMode::Refactor | SearchMode::Exhaustive => Some("minimal"),
             SearchMode::Keyword => Some("full"),
             _ => None,
         };
@@ -4717,6 +4719,49 @@ fn resolve_output_preferences(
     };
 
     (output_format, include_content)
+}
+
+/// How many rows an exact-text answer asks for when the caller names no
+/// limit. Sets of a symbol's lines are usually small (tens of lines), and a
+/// first page of the configured 10 made the caller page or grep for the
+/// rest. 50 rows fit the text's row budget (13,000 characters by default,
+/// see `search_text_row_budget`) at the row bound below: a row is its number,
+/// a path of about 80 characters, two spaces and at most
+/// `EXACT_LINE_TEXT_MAX_CHARS` of the line, about 210 characters, so 50 rows
+/// take about 10,500; the structured half's rows (path, line, text) take
+/// about 11,000 bytes of its 16,000.
+const EXACT_TEXT_FIRST_PAGE_ROWS: i64 = 50;
+
+/// Whether an answer lists exact-text rows as `git grep -n` prints them:
+/// each row its file, its line number and the line itself. An exhaustive
+/// search, and a refactor search of an identifier, whose caller named no
+/// output format and did not ask for whole content. The API is asked for
+/// `minimal` rows, whose `snippet` is the line; the answer's own format stays
+/// unnamed, so `minimal` named by a caller keeps meaning the place of each
+/// row and no more.
+fn exact_text_line_rows(
+    mode: SearchMode,
+    input: &SearchInput,
+    resolved_output_format: Option<&str>,
+) -> bool {
+    let asks_minimal = resolved_output_format.is_some_and(|f| f.eq_ignore_ascii_case("minimal"));
+    let mode_fits = match mode {
+        // The API answers exhaustive in `minimal` rows when no format is sent.
+        SearchMode::Exhaustive => resolved_output_format.is_none() || asks_minimal,
+        SearchMode::Refactor => asks_minimal,
+        _ => false,
+    };
+    mode_fits && input.output_format.is_none() && input.include_content != Some(true)
+}
+
+/// The first page of an exact-text answer with no limit named: the
+/// configured limit, raised to [`EXACT_TEXT_FIRST_PAGE_ROWS`].
+fn exact_text_first_page_limit(configured_limit: usize) -> Option<i64> {
+    Some(
+        (configured_limit as i64)
+            .max(EXACT_TEXT_FIRST_PAGE_ROWS)
+            .clamp(1, 100),
+    )
 }
 
 fn resolve_search_limit(input: &SearchInput, configured_limit: usize) -> Option<i64> {
@@ -8113,6 +8158,97 @@ fn format_result_line(
     line
 }
 
+/// The most of a matching line an exact-text row shows, in characters, after
+/// its indentation is trimmed; a longer line is cut and ends in `…`. The
+/// API's `minimal` rows send a line's first 100 characters, so this cuts only
+/// the longer lines of other rows (a keyword row's line can hold up to 400).
+/// See [`EXACT_TEXT_FIRST_PAGE_ROWS`] for how 50 such rows fit the budget.
+const EXACT_LINE_TEXT_MAX_CHARS: usize = 120;
+
+/// A row's text as one line of a file: trimmed of its indentation and cut to
+/// [`EXACT_LINE_TEXT_MAX_CHARS`]. `None` when the text is empty or holds more
+/// than one line (a chunk, or a line with context around it): its first line
+/// need not be the line the row's number names.
+fn exact_line_of(text: &str) -> Option<String> {
+    let text = text.trim_end_matches(['\n', '\r']);
+    if text.contains('\n') {
+        return None;
+    }
+    let line = text.trim();
+    if line.is_empty() {
+        return None;
+    }
+    if line.chars().count() <= EXACT_LINE_TEXT_MAX_CHARS {
+        return Some(line.to_string());
+    }
+    let cut: String = line.chars().take(EXACT_LINE_TEXT_MAX_CHARS).collect();
+    Some(format!("{}…", cut.trim_end()))
+}
+
+/// Whether the API built a ranked row as one matching line of a file (its
+/// literal check adds the files a ranking missed as such rows).
+fn is_literal_line_row(item: &mcp_types::api::SearchResult) -> bool {
+    item.metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("match_type"))
+        .and_then(Value::as_str)
+        .is_some_and(|kind| {
+            matches!(
+                kind,
+                "exact_literal"
+                    | "exact_literal_ignoring_case"
+                    | "literal_fragment"
+                    | "literal_fragment_ignoring_case"
+            )
+        })
+}
+
+/// An exact-text row as `git grep -n` prints it: `N. path:line  <the line>`.
+/// `plain` (exhaustive and refactor rows) leaves out the score and the
+/// language, which tell such rows nothing; a keyword or pattern row keeps
+/// them. `None` when the row has no line number or its text is not one line.
+fn format_exact_line_row(
+    index: usize,
+    item: &mcp_types::api::SearchResult,
+    plain: bool,
+) -> Option<String> {
+    item.start_line.filter(|line| *line > 0)?;
+    let text = item
+        .content
+        .as_deref()
+        .filter(|content| !content.trim().is_empty())
+        .or(item.snippet.as_deref())
+        .and_then(exact_line_of)?;
+    let head = if plain {
+        let mut bare = item.clone();
+        bare.score = None;
+        bare.language = None;
+        if let Some(Value::Object(metadata)) = bare.metadata.as_mut() {
+            metadata.remove("language");
+        }
+        format_result_line(index, &bare, false)
+    } else {
+        format_result_line(index, item, false)
+    };
+    let end = head.find('\n').unwrap_or(head.len());
+    Some(format!("{}  {}{}", &head[..end], text, &head[end..]))
+}
+
+/// What the first line of an exact-text answer that does not hold every row
+/// adds: the offset and limit that return the rest in one call (a call
+/// returns at most 100 rows).
+fn exact_rows_rest_clause(total: i64, next: i64) -> Option<String> {
+    let rest = total - next;
+    if rest <= 0 || next <= 0 {
+        return None;
+    }
+    Some(if rest <= 100 {
+        format!("The other {rest}: offset={next}, limit={rest}.")
+    } else {
+        format!("The next 100 of the other {rest}: offset={next}, limit=100.")
+    })
+}
+
 fn normalize_paths_output(result: &mut SearchResponse) {
     // One entry per file of each project: two projects can hold a file of
     // the same name. Whose project a path is from and whether the server
@@ -10972,6 +11108,13 @@ fn strict_result_row(row: &Value, answer: &StrictAnswer<'_>, with_score: bool) -
             .and_then(Value::as_str)
             .is_some_and(|text| !text.is_empty())
     };
+    // An exact-text row's text is its line: kept without its indent and cut
+    // to the row bound, as the text answer shows it.
+    let line_rows = answer.output_format.is_none()
+        && matches!(
+            answer.executed_mode,
+            SearchMode::Exhaustive | SearchMode::Refactor
+        );
     let mut compact = serde_json::Map::new();
     for key in [
         "file_path",
@@ -10993,6 +11136,10 @@ fn strict_result_row(row: &Value, answer: &StrictAnswer<'_>, with_score: bool) -
             Some(_) if minimal && matches!(key, "content" | "snippet" | "end_line" | "title") => {}
             // An end line says where content stops: without content it says nothing.
             Some(_) if key == "end_line" && !has_text("content") => {}
+            Some(Value::String(text)) if line_rows && matches!(key, "content" | "snippet") => {
+                let kept = exact_line_of(text).unwrap_or_else(|| text.clone());
+                compact.insert(key.to_string(), Value::from(kept));
+            }
             Some(value) => {
                 compact.insert(key.to_string(), value.clone());
             }
@@ -14483,12 +14630,21 @@ impl SearchTool {
         );
         let include_memory = Some(memory_decision.enabled);
         let config = self.client.config().await;
-        let (resolved_output_format, resolved_include_content) =
+        let (mut resolved_output_format, resolved_include_content) =
             resolve_output_preferences(&input, requested_mode);
+        // Exact-text rows read like grep's: the API is asked for `minimal`
+        // rows (each carries its line) while the answer's format stays
+        // unnamed, so the text and the structured answer keep each line.
+        let exact_line_rows =
+            exact_text_line_rows(requested_mode, &input, resolved_output_format.as_deref());
+        if exact_line_rows {
+            resolved_output_format = Some("minimal".to_string());
+        }
         // One format for the request, the text, the structured answer and the
         // kept answer: the one the caller named, else the compact one the
         // search resolved to. Every later reader takes it from `input`.
-        if input.output_format.is_none() && requested_mode != SearchMode::Guided {
+        if input.output_format.is_none() && requested_mode != SearchMode::Guided && !exact_line_rows
+        {
             input.output_format = resolved_output_format
                 .clone()
                 .filter(|format| !format.eq_ignore_ascii_case("full"));
@@ -14500,6 +14656,8 @@ impl SearchTool {
             .is_some_and(|format| format.trim().eq_ignore_ascii_case("count"));
         let resolved_limit = if requested_mode == SearchMode::Guided {
             Some(guided_search_limit(&input) as i64)
+        } else if exact_line_rows && input.limit.is_none() {
+            exact_text_first_page_limit(config.search_limit)
         } else {
             resolve_search_limit(&input, config.search_limit)
         };
@@ -16351,6 +16509,10 @@ impl SearchTool {
         // the index, the budget, a literal scan that is not the whole story)
         // stays before them, so a cut for size takes rows first.
         let strict_answer = search_answer_is_strict(&input);
+        // Exact-text rows, when the mode that answered is one whose rows are
+        // lines (a fallback to a ranked mode keeps that mode's rows).
+        let exact_line_rows_text = exact_line_rows
+            && matches!(executed_mode, SearchMode::Exhaustive | SearchMode::Refactor);
         let strict_literal_line = result
             .literal_match
             .as_ref()
@@ -16677,6 +16839,9 @@ impl SearchTool {
             // budget can say how many rows it lists.
             let mut strict_header_at: Option<(usize, usize)> = None;
             let mut text_listed: Option<usize> = None;
+            // Where an exact-text answer's rest starts, said on its first
+            // line: after the rows the text listed, or the API's next page.
+            let mut exact_rest_next: Option<i64> = None;
             let unchecked = regex_unchecked_rows(&result.results);
             // A row the server checked and found without the text is marked
             // when another row of the page holds it: there the mark tells the
@@ -16869,14 +17034,29 @@ impl SearchTool {
                 let show_scores = scores_follow_order(&api_scored);
                 for (display, item) in code_results.iter().enumerate() {
                     let position = page_offset as usize + display + 1;
-                    let line = if show_scores && row_local_source(item.metadata.as_ref()).is_none()
+                    let scored =
+                        if show_scores && row_local_source(item.metadata.as_ref()).is_none() {
+                            std::borrow::Cow::Borrowed(*item)
+                        } else {
+                            let mut unscored = (*item).clone();
+                            unscored.score = None;
+                            std::borrow::Cow::Owned(unscored)
+                        };
+                    // An exact-text row reads like grep's: its line on the
+                    // row. So does a keyword or pattern row the API built as
+                    // one matching line, when the answer shows text.
+                    let exact_line = if exact_line_rows_text {
+                        format_exact_line_row(position, &scored, true)
+                    } else if show_content
+                        && matches!(executed_mode, SearchMode::Keyword | SearchMode::Pattern)
+                        && is_literal_line_row(item)
                     {
-                        format_result_line(position, item, show_content)
+                        format_exact_line_row(position, &scored, false)
                     } else {
-                        let mut unscored = (*item).clone();
-                        unscored.score = None;
-                        format_result_line(position, &unscored, show_content)
+                        None
                     };
+                    let line = exact_line
+                        .unwrap_or_else(|| format_result_line(position, &scored, show_content));
                     // Whose project the row is from, when it is not the
                     // searched one: the text says it as the structured
                     // answer does.
@@ -16949,6 +17129,9 @@ impl SearchTool {
                 }
                 if omitted_rows > 0 {
                     let next_offset = next_row_offset.unwrap_or(page_offset as usize + idx);
+                    if exact_line_rows_text {
+                        exact_rest_next = Some(next_offset as i64);
+                    }
                     text.push_str(&format!(
                         "… +{} more result(s) omitted to stay within the output budget. Paginate with offset={}, or use output_format=\"paths\"/\"minimal\".\n",
                         code_results.len() - printed.len(),
@@ -16966,10 +17149,20 @@ impl SearchTool {
                             .next_offset
                             .filter(|next| *next > offset && result.has_more != Some(false));
                         match next {
+                            // An exact-text answer says on its first line
+                            // where the rest starts (a refactor page with a
+                            // cursor is continued by the cursor instead).
+                            Some(next)
+                                if strict_answer
+                                    && exact_line_rows_text
+                                    && result.next_cursor.is_none() =>
+                            {
+                                exact_rest_next = Some(next);
+                            }
                             // The header of a compact answer says how many
                             // of how many are listed.
                             Some(next) if strict_answer => {
-                                text.push_str(&format!("More: offset={next}"));
+                                text.push_str(&format!("More: offset={next}\n"));
                             }
                             _ => {
                                 text.push_str(&search_page_shown_line(offset, shown, total));
@@ -16978,9 +17171,9 @@ impl SearchTool {
                                         " Pass offset={next} for the next page."
                                     ));
                                 }
+                                text.push('\n');
                             }
                         }
-                        text.push('\n');
                     }
                 }
 
@@ -17002,18 +17195,27 @@ impl SearchTool {
             }
 
             // A page the text cut for its budget says in its header how many
-            // rows or paths it lists.
-            if let (Some((start, end)), Some(listed)) = (strict_header_at, text_listed) {
-                let header = strict_results_header(
-                    total,
-                    listed,
-                    count_only_output,
-                    count_only_output && result.count_is_lower_bound == Some(true),
-                    &input.query,
-                    executed_mode.as_str(),
-                    result.query_time_ms,
-                );
-                text.replace_range(start..end, &header);
+            // rows or paths it lists; an exact-text answer that does not hold
+            // every row also says there the one call that returns the rest.
+            let rest_clause = exact_rest_next.and_then(|next| exact_rows_rest_clause(total, next));
+            if let Some((start, end)) = strict_header_at {
+                if text_listed.is_some() || rest_clause.is_some() {
+                    let listed =
+                        text_listed.unwrap_or(result.results.len().max(result.paths.len()));
+                    let mut header = strict_results_header(
+                        total,
+                        listed,
+                        count_only_output,
+                        count_only_output && result.count_is_lower_bound == Some(true),
+                        &input.query,
+                        executed_mode.as_str(),
+                        result.query_time_ms,
+                    );
+                    if let Some(clause) = rest_clause.as_deref() {
+                        header = format!("{}. {clause}\n", header.trim_end());
+                    }
+                    text.replace_range(start..end, &header);
+                }
             }
 
             text_was_cut = text_listed.is_some();
@@ -17693,10 +17895,12 @@ impl SearchTool {
                     mode_auto_selected,
                     requested_mode,
                     executed_mode,
-                    output_format: input
+                    // Exact-text rows asked the API for `minimal` rows for
+                    // their lines: the answer's format is still unnamed.
+                    output_format: input.output_format.as_deref().or(base_params
                         .output_format
                         .as_deref()
-                        .or(base_params.output_format.as_deref()),
+                        .filter(|_| !exact_line_rows)),
                     project_id: resolved_project_id.map(|id| id.to_string()),
                     searched_also,
                     checkout_note: checkout_note.as_deref(),
@@ -17871,7 +18075,7 @@ const SEARCH_MODE_DESCRIPTION: &str = "Search mode; omit for auto. exhaustive: e
 
 /// Complete tool reference, served by `help(action="reference", topic="search")`
 /// rather than on every tool listing.
-pub(crate) const SEARCH_TOOL_REFERENCE: &str = "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\nModes and what each guarantees:\n- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Page with offset/next_offset; output_format='paths' lists the files, 'count' gives the line total. `literal_match.statement` says what was checked. Zero results there means no indexed file contains the text: grep on the same commit finds nothing more (only uncommitted local edits differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n- pattern: regex/glob over paths and content.\n- semantic: by meaning; hybrid: meaning plus words.\n- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment. Several plain words that are in the code as written lead the answer; words that describe a concept keep the ranking by meaning. To search text exactly as written, put it in quotes or use mode='exhaustive'.\n- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol), team (cross-project), crawl (deep multi-source).\nConfidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; a row the server checked and found without the text carries `metadata.literal_match: 'none'` (marked in the text when another row holds the text); `confidence: 'low'` on an exact-text answer says the server found its top row does not hold the text, or did not check it; a low score alone does not set it. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\nCallers from the code graph: in auto mode, the questions \"who calls X\", \"what calls X\", \"callers of X\", \"find callers of X\", \"where is X called (from)\" and \"where do we call X\", with X written as code (`parse()`, `handle_request`, `CheckPullMergeable`, or a graph id such as `store/repo.go::Repo.Save`), are answered from the code graph of the session's own project when it can say for sure: each caller with its file and the line where the caller is defined (`source: 'code_graph'`), and the `offset` to ask for more. On a local checkout the graph is asked only when the checkout's own config binds its root to that project (linking the folder or indexing it writes that; a git worktree or a submodule inside another checkout is a checkout of its own), and the answer's paths are relative to that root. Everything else is the ordinary search, as is a request that names another project, a format other than 'minimal', `explain: true` or content.\n\nThe answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic.";
+pub(crate) const SEARCH_TOOL_REFERENCE: &str = "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\nModes and what each guarantees:\n- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Each row is `path:line  <the line>`, the line trimmed and cut at 120 characters; up to 50 rows come in the first answer, and one that holds fewer than all says on its first line the offset and limit for the rest. output_format='minimal' gives the places only, 'paths' lists the files, 'count' gives the line total. `literal_match.statement` says what was checked. Zero results there means no indexed file contains the text: grep on the same commit finds nothing more (only uncommitted local edits differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n- pattern: regex/glob over paths and content.\n- semantic: by meaning; hybrid: meaning plus words.\n- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment. Several plain words that are in the code as written lead the answer; words that describe a concept keep the ranking by meaning. To search text exactly as written, put it in quotes or use mode='exhaustive'.\n- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol, each with its line), team (cross-project), crawl (deep multi-source).\nConfidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; a row the server checked and found without the text carries `metadata.literal_match: 'none'` (marked in the text when another row holds the text); `confidence: 'low'` on an exact-text answer says the server found its top row does not hold the text, or did not check it; a low score alone does not set it. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\nCallers from the code graph: in auto mode, the questions \"who calls X\", \"what calls X\", \"callers of X\", \"find callers of X\", \"where is X called (from)\" and \"where do we call X\", with X written as code (`parse()`, `handle_request`, `CheckPullMergeable`, or a graph id such as `store/repo.go::Repo.Save`), are answered from the code graph of the session's own project when it can say for sure: each caller with its file and the line where the caller is defined (`source: 'code_graph'`), and the `offset` to ask for more. On a local checkout the graph is asked only when the checkout's own config binds its root to that project (linking the folder or indexing it writes that; a git worktree or a submodule inside another checkout is a checkout of its own), and the answer's paths are relative to that root. Everything else is the ordinary search, as is a request that names another project, a format other than 'minimal', `explain: true` or content.\n\nThe answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic.";
 
 #[async_trait]
 impl ToolHandler for SearchTool {
@@ -17954,7 +18158,7 @@ impl ToolHandler for SearchTool {
             )
             .string_enum(
                 "output_format",
-                "Response format. Unset: compact rows with their content; refactor and exhaustive answer an identifier with file paths (refactor) or path:line rows (exhaustive), and a question that asks how many with a count. minimal: path:line rows. paths: file paths. count: the number of matches. full: complete rows and every diagnostic.",
+                "Response format. Unset: compact rows with their content; exhaustive, and refactor of an identifier, answer with `path:line  <the line>` rows, and a question that asks how many with a count. minimal: path:line rows only. paths: file paths. count: the number of matches. full: complete rows and every diagnostic.",
                 &["full", "paths", "minimal", "count"],
                 false,
             )

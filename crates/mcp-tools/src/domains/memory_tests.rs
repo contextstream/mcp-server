@@ -1481,91 +1481,282 @@ mod memory_result_normalization_tests {
     }
 }
 
-/// A memory hit shows the record's own text, as the API returns it: an
-/// event's `metadata.content_preview`, a node's `metadata.details`. When the
-/// text is long, the part that answers the query: for a question that asks
-/// why, the sentence that gives the reason with the one before it.
-mod memory_search_excerpt_tests {
-    use super::{build_hybrid_search_results, format_hybrid_search_results};
+/// `memory(action="search")` against hits shaped as the API returns them: an
+/// event's text in `metadata.content_preview`, cut by the API at 1,024 bytes
+/// with no mark; a stop hook's note is that cut JSON of eight keys; a node's
+/// text in `metadata.details`. The text shows each hit's part that answers
+/// the query, within a bound that shrinks as hits grow; the structured half
+/// keeps its preview as before.
+mod memory_search_answer_tests {
+    use super::{gives_a_reason, MemorySearchTool, TestFixtures, ToolHandler};
+    use mcp_client::ContextStreamClient;
+    use mcp_types::tool::ContentItem;
     use serde_json::{json, Value};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    const QUESTION: &str = "When we added the \"Require signed commits\" option to branch protection, can an admin push get around it, and why did we decide that?";
-
-    /// A note written by a session's stop hook: its JSON with the session's
-    /// last message, longer than a preview, the reason far from the start.
-    fn checkpoint() -> Value {
-        let message = "Branch protection now has a \"Require signed commits\" option. When it is on, every commit pushed to that branch must carry a verified signature. All the new tests pass. Nothing is committed.\n\n**What it does**\n- **What is blocked:** unsigned commits and commits signed by an unknown key are rejected.\n- **Where it is enforced:** the check sits in the pre-receive hook, which every push goes through: web edits, API commits and merges.\n  - An admin push cannot get around it. I chose this because you said every way of writing to the branch must respect it.\n- **Settings page:** the option sits under the push rules, with a short help text.";
-        json!({
-            "id": "11111111-2222-4333-8444-555555555555",
-            "result_type": "Event",
-            "score": 0.24,
-            "metadata": {
-                "content_preview": json!({"hook": "stop", "last_assistant_message": message}).to_string(),
-                "event_type": "manual_note",
-                "title": "Stop checkpoint"
+    /// Runs `memory(action="search")` for `query` against an API whose memory
+    /// search answers `hits` and whose docs list is empty: the text and the
+    /// structured half.
+    async fn search(query: &str, limit: usize, hits: Vec<Value>) -> (String, Value) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind memory search listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let body = json!({"success": true, "data": {"results": hits}}).to_string();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buffer = vec![0u8; 64 * 1024];
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                let line = request.lines().next().unwrap_or_default();
+                let reply = if line.starts_with("POST /api/v1/memory/search ") {
+                    body.clone()
+                } else {
+                    json!({"items": []}).to_string()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
             }
-        })
+        });
+        let mut config = TestFixtures::test_config();
+        config.api_url = format!("http://{addr}");
+        config.api_key = Some("test-key".to_string());
+        let result = MemorySearchTool::new(ContextStreamClient::new(config))
+            .execute(json!({"query": query, "limit": limit}))
+            .await
+            .expect("the memory search answers");
+        server.abort();
+        let text = match &result.content[0] {
+            ContentItem::Text { text } => text.clone(),
+            other => panic!("expected text, got {other:?}"),
+        };
+        (
+            text,
+            result.structured_content.clone().unwrap_or(Value::Null),
+        )
     }
 
-    fn decision_node() -> Value {
-        json!({
-            "id": "66666666-6666-4666-8666-666666666666",
-            "result_type": "KnowledgeNode",
-            "score": 0.5,
-            "metadata": {
-                "node_type": "decision",
-                "summary": "Branch protection \"Require signed commits\" rejects unsigned pushes",
-                "details": "RequireSignedCommits rejects unsigned commits in the pre-receive hook. Config is stored as JSON, so no DB migration is needed."
-            }
-        })
+    /// The API's cut of an event's text: the first 1,024 bytes, no mark.
+    fn api_cut(text: &str) -> String {
+        let mut end = text.len().min(1024);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text[..end].to_string()
     }
 
-    fn decision_event() -> Value {
+    /// A stop hook's note as the hook writes it (`stop.rs`): eight keys.
+    fn stop_note(message: Option<&str>) -> String {
         json!({
-            "id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
-            "result_type": "Event",
-            "score": 0.6,
-            "metadata": {
-                "event_type": "decision",
-                "title": "Branch protection \"Require signed commits\" rejects unsigned pushes",
-                "content_preview": "RequireSignedCommits rejects unsigned commits in the pre-receive hook. Config is stored as JSON, so no DB migration is needed."
-            }
+            "session_id": "session-1", "reason": "response_complete", "hook": "stop",
+            "timestamp": "2026-01-01T00:00:00+00:00", "tool_name": null, "model": "model-1",
+            "stop_hook_active": false, "last_assistant_message": message,
         })
+        .to_string()
     }
 
-    #[test]
-    fn a_why_question_shows_the_sentence_that_gives_the_reason() {
-        let results = build_hybrid_search_results(QUESTION, &[checkpoint()], &[], 10);
-        let text = format_hybrid_search_results(QUESTION, &results);
+    fn event_hit(id: &str, title: &str, preview: &str, score: f64) -> Value {
+        json!({"id": id, "result_type": "Event", "score": score, "highlights": [],
+               "metadata": {"content_preview": preview, "event_type": "manual_note",
+                            "title": title, "occurred_at": "2026-01-01T00:00:00Z"}})
+    }
+
+    /// The lines a hit shows under its title, joined.
+    fn hit_excerpt(text: &str, title: &str) -> String {
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines
+            .iter()
+            .position(|line| line.contains(&format!("**{title}**")))
+            .unwrap_or_else(|| panic!("no hit titled {title}: {text}"));
+        lines[at + 1..]
+            .iter()
+            .take_while(|line| line.starts_with("   "))
+            .map(|line| line.trim())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    const REASON: &str = "An admin push cannot get around it. I chose this because you said every way of writing to the branch must respect it.";
+
+    /// A last message of about 3 KB: the note arrives cut, and is not JSON.
+    fn long_message() -> String {
+        let mut message = format!(
+            "Branch protection now has a \"Require signed commits\" option. When it is on, every commit pushed to that branch must carry a verified signature.\n\n**What it does**\n- **What is blocked:** unsigned commits are rejected.\n- {REASON}\n"
+        );
+        while message.len() < 3000 {
+            message.push_str("- The settings page shows the option under the push rules, with a short help text that names the rule.\n");
+        }
+        message
+    }
+
+    #[tokio::test]
+    async fn a_cut_stop_note_shows_its_message_not_json() {
+        let note = api_cut(&stop_note(Some(&long_message())));
+        assert_eq!(note.len(), 1024);
+        assert!(serde_json::from_str::<Value>(&note).is_err());
+        let (text, _) = search(
+            "Can an admin push get around the signed commits rule, and why was it decided?",
+            5,
+            vec![event_hit("event-cut", "Stop checkpoint", &note, 0.4)],
+        )
+        .await;
+        let excerpt = hit_excerpt(&text, "Stop checkpoint");
+        assert!(excerpt.contains(REASON), "{text}");
+        assert!(!text.contains("{\""), "{text}");
+        assert!(!text.contains("\\\""), "{text}");
+        assert!(!text.contains("\\n"), "{text}");
+        assert!(excerpt.ends_with("..."), "{excerpt}");
+    }
+
+    #[tokio::test]
+    async fn a_hook_note_without_a_message_shows_its_title() {
+        let (text, _) = search(
+            "what happened at the end of the session",
+            5,
+            vec![event_hit(
+                "event-empty",
+                "Stop checkpoint",
+                &stop_note(None),
+                0.4,
+            )],
+        )
+        .await;
+        assert_eq!(hit_excerpt(&text, "Stop checkpoint"), "", "{text}");
+        assert!(!text.contains("session-1"), "{text}");
+        assert!(!text.contains("model-1"), "{text}");
+    }
+
+    /// Each hit's excerpt is bounded, the bound shrinking as hits grow (400
+    /// characters for up to 3 hits, 240 up to 6, 160 above), and all
+    /// excerpts together hold at most 1,600 characters. The excerpt is
+    /// written once, in the text (what clients show the model); the
+    /// structured half keeps its preview as before (none for an event).
+    #[tokio::test]
+    async fn the_answer_is_bounded_and_the_excerpt_is_written_once() {
+        for (limit, per_hit) in [(5usize, 240usize), (10, 160), (25, 160)] {
+            let hits: Vec<Value> = (0..limit)
+                .map(|n| {
+                    let mut body = String::new();
+                    while body.len() < 1000 {
+                        body.push_str("The release gate checks each signature against the key list before it publishes a build. ");
+                    }
+                    event_hit(&format!("event-{n:02}"), &format!("Release note {n:02}"), &api_cut(&body), 1.0 - n as f64 / 100.0)
+                })
+                .collect();
+            let query = format!("how does the release gate check signatures ({limit})");
+            let (text, structured) = search(&query, limit, hits).await;
+            let excerpts: Vec<String> = (0..limit)
+                .map(|n| hit_excerpt(&text, &format!("Release note {n:02}")))
+                .collect();
+            for excerpt in &excerpts {
+                assert!(excerpt.chars().count() <= per_hit + 8, "{limit}: {excerpt}");
+            }
+            let total: usize = excerpts.iter().map(|e| e.chars().count()).sum();
+            assert!(total <= 1_600 + 8 * limit, "{limit}: {total}");
+            assert!(!excerpts[0].is_empty(), "{text}");
+            for row in structured["results"].as_array().unwrap() {
+                assert!(row["preview"].is_null(), "{limit}: {row}");
+            }
+            eprintln!(
+                "memory search answer, {limit} long hits: text {} bytes, structured results {} bytes, whole structured {} bytes",
+                text.len(),
+                structured["results"].to_string().len(),
+                structured.to_string().len()
+            );
+        }
+    }
+
+    /// For a question that asks why, the sentence that gives the reason is
+    /// shown whole; the sentence before it only if room remains. A cut is
+    /// marked at both ends.
+    #[tokio::test]
+    async fn the_reason_comes_first_and_cuts_are_marked() {
+        let long_before = format!(
+            "The settings page lists the option under the push rules {} and nothing else",
+            "with a help text that names the rule ".repeat(9)
+        );
+        let reason =
+            "I chose this because you said every way of writing to the branch must respect it.";
+        let body = format!(
+            "{long_before}. {reason} {}",
+            "The help text links to the docs page for signing keys and names the rule it belongs to. ".repeat(6)
+        );
+        assert!(body.len() > 400);
+        let (text, _) = search(
+            "why can an admin push not get around the signed commits rule",
+            5,
+            vec![event_hit("event-reason", "Signed commits", &body, 0.5)],
+        )
+        .await;
+        let excerpt = hit_excerpt(&text, "Signed commits");
+        assert!(excerpt.contains(reason), "{excerpt}");
+        assert!(excerpt.starts_with("..."), "{excerpt}");
+        assert!(excerpt.ends_with("..."), "{excerpt}");
+    }
+
+    /// "e.g.", "i.e." and a list number end no sentence; the text is shown
+    /// verbatim (a `-5` and a `--force` keep their dashes).
+    #[tokio::test]
+    async fn the_splitter_knows_abbreviations_list_numbers_and_keeps_the_text() {
+        let filler = "The queue worker reads the ledger balance once per job and stores the answer in the cache for later reads. ".repeat(3);
+        let body = format!(
+            "{filler}We block it because, e.g. the hook fails on a missing key, i.e. the push is refused. {filler}"
+        );
+        let (text, _) = search(
+            "why do we block it at the hook",
+            5,
+            vec![event_hit("event-eg", "Hook rule", &body, 0.5)],
+        )
+        .await;
+        let excerpt = hit_excerpt(&text, "Hook rule");
         assert!(
-            text.contains("An admin push cannot get around it. I chose this because you said every way of writing to the branch must respect it."),
-            "{text}"
+            excerpt.contains("We block it because, e.g. the hook fails on a missing key, i.e. the push is refused."),
+            "{excerpt}"
         );
-        assert!(!text.contains("\"hook\""), "{text}");
-    }
 
-    #[test]
-    fn an_event_and_a_node_show_their_own_text_not_the_title_again() {
-        let results =
-            build_hybrid_search_results(QUESTION, &[decision_event(), decision_node()], &[], 10);
-        let text = format_hybrid_search_results(QUESTION, &results);
-        assert_eq!(
-            text.matches("Config is stored as JSON, so no DB migration is needed.")
-                .count(),
-            2,
-            "{text}"
+        let body = format!(
+            "{filler}Steps: 1. Open the settings page. --force is banned because it rewrites history, and -5 retries are allowed. {filler}"
         );
-    }
-
-    #[test]
-    fn a_question_that_does_not_ask_why_shows_the_part_with_its_words() {
-        let query = "where is the signed commits check enforced";
-        let results = build_hybrid_search_results(query, &[checkpoint()], &[], 10);
-        let text = format_hybrid_search_results(query, &results);
+        let (text, _) = search(
+            "why is --force banned",
+            5,
+            vec![event_hit("event-force", "Force rule", &body, 0.5)],
+        )
+        .await;
+        let excerpt = hit_excerpt(&text, "Force rule");
         assert!(
-            text.contains("the check sits in the pre-receive hook"),
-            "{text}"
+            excerpt.contains(
+                "--force is banned because it rewrites history, and -5 retries are allowed."
+            ),
+            "{excerpt}"
         );
+    }
+
+    #[test]
+    fn what_gives_a_reason() {
+        for sentence in [
+            "Why: the hook rejects an unsigned push.",
+            "Reason: the queue must stay ordered.",
+            "It fails due to a missing key.",
+            "We sign in order to prove the author.",
+            "We block it because, as you said, it rewrites history.",
+            "Therefore the rule covers every push.",
+        ] {
+            assert!(gives_a_reason(sentence), "{sentence}");
+        }
+        for sentence in [
+            "This option has been on since 2024.",
+            "It shipped since v1.0 of the server.",
+            "The page shows the option.",
+        ] {
+            assert!(!gives_a_reason(sentence), "{sentence}");
+        }
     }
 }
 

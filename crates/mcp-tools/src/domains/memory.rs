@@ -578,6 +578,157 @@ fn extract_content_preview(item: &Value) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// A memory hit's text longer than this is shown by the part that answers
+/// the query.
+const MEMORY_HIT_TEXT_CHARS: usize = 400;
+
+/// The record's own text as the API returns it in a search hit: an event's
+/// content (`metadata.content_preview`), a node's `details`. A note written
+/// by a session's stop hook is JSON; its message is the text.
+fn memory_hit_text(item: &Value) -> Option<String> {
+    let fields = [
+        item.get("content"),
+        item.get("details"),
+        item.get("metadata").and_then(|m| m.get("content_preview")),
+        item.get("metadata").and_then(|m| m.get("details")),
+        item.get("metadata").and_then(|m| m.get("content")),
+    ];
+    let raw = fields
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|text| !text.is_empty())?;
+    let message = serde_json::from_str::<Value>(raw).ok().and_then(|value| {
+        value
+            .get("last_assistant_message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    Some(message.unwrap_or_else(|| raw.to_string()))
+}
+
+/// The text's sentences, one per line or sentence end, without list marks.
+fn hit_sentences(text: &str) -> Vec<String> {
+    let mut sentences = Vec::new();
+    for line in text.lines() {
+        let mut current = String::new();
+        let chars: Vec<char> = line.chars().collect();
+        for (index, ch) in chars.iter().enumerate() {
+            current.push(*ch);
+            let at_end = matches!(ch, '.' | '!' | '?')
+                && chars.get(index + 1).is_none_or(|next| next.is_whitespace());
+            if at_end {
+                sentences.push(std::mem::take(&mut current));
+            }
+        }
+        sentences.push(current);
+    }
+    sentences
+        .into_iter()
+        .map(|sentence| {
+            sentence
+                .trim()
+                .trim_start_matches(['-', '*', ' '])
+                .trim()
+                .to_string()
+        })
+        .filter(|sentence| !sentence.is_empty())
+        .collect()
+}
+
+/// The query's words as a sentence is matched against them: words of four
+/// letters or more but the question's own, by their first four letters
+/// (`merge` matches `merging`).
+fn query_stems(text: &str) -> std::collections::HashSet<String> {
+    const SKIP: &[&str] = &[
+        "what", "when", "where", "which", "with", "that", "this", "from", "have", "does", "there",
+        "their", "they", "them", "then", "would", "could", "should", "about", "into", "your",
+        "were", "been", "will", "after", "before", "because", "need", "also",
+    ];
+    text.split(|ch: char| !ch.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|word| word.chars().count() >= 4 && !SKIP.contains(&word.as_str()))
+        .map(|word| word.chars().take(4).collect())
+        .collect()
+}
+
+/// Whether a sentence gives a reason.
+fn gives_a_reason(sentence: &str) -> bool {
+    let lower = format!(" {} ", sentence.to_lowercase());
+    [
+        " because ",
+        " since ",
+        " so that ",
+        " chose ",
+        " decided ",
+        " reason ",
+        " rationale ",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+/// What a memory hit shows: its own text, whole when short; when long, the
+/// sentences that answer the query. For a question that asks why, the first
+/// sentence that gives a reason where it and the sentence before it hold
+/// most of the query's words, with that sentence; else the sentence holding
+/// most of the query's words, with the next one. With none of them, the
+/// start of the text.
+fn memory_search_preview(item: &Value, query: &str) -> Option<String> {
+    let text = memory_hit_text(item)?;
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= MEMORY_HIT_TEXT_CHARS {
+        return Some(flat);
+    }
+    let sentences = hit_sentences(&text);
+    let wanted = query_stems(query);
+    let covered = |indexes: &[usize]| {
+        let mut stems = std::collections::HashSet::new();
+        for index in indexes {
+            stems.extend(query_stems(&sentences[*index]));
+        }
+        stems.intersection(&wanted).count()
+    };
+    let asks_why = query
+        .split(|ch: char| !ch.is_alphanumeric())
+        .any(|word| matches!(word.to_lowercase().as_str(), "why" | "reason" | "rationale"));
+    let mut pick: Option<(usize, usize)> = None;
+    if asks_why {
+        let mut best = 0;
+        for index in (0..sentences.len()).filter(|index| gives_a_reason(&sentences[*index])) {
+            let from = index.saturating_sub(1);
+            let score = covered(&(from..=index).collect::<Vec<_>>());
+            if score > best {
+                best = score;
+                pick = Some((from, index));
+            }
+        }
+    }
+    if pick.is_none() {
+        let mut best = 0;
+        for index in 0..sentences.len() {
+            let score = covered(&[index]);
+            if score > best {
+                best = score;
+                pick = Some((index, (index + 1).min(sentences.len() - 1)));
+            }
+        }
+    }
+    let excerpt = match pick {
+        Some((from, to)) => {
+            let part = sentences[from..=to].join(" ");
+            if from == 0 {
+                part
+            } else {
+                format!("... {part}")
+            }
+        }
+        None => flat,
+    };
+    Some(truncate_preview(&excerpt, MEMORY_HIT_TEXT_CHARS))
+}
+
 fn extract_memory_result_id(item: &Value) -> String {
     item.get("id")
         .or_else(|| item.get("node_id"))
@@ -2458,14 +2609,20 @@ fn result_entity_rank(item: &Value) -> i64 {
 }
 
 fn build_hybrid_search_results(
-    _query: &str,
+    query: &str,
     memory_results: &[Value],
     docs: &[Value],
     limit: usize,
 ) -> Vec<Value> {
     let mut results = Vec::new();
     results.extend(docs.iter().map(normalize_doc_search_result));
-    results.extend(memory_results.iter().map(normalize_memory_search_result));
+    results.extend(memory_results.iter().map(|item| {
+        let mut normalized = normalize_memory_search_result(item);
+        if let Some(preview) = memory_search_preview(item, query) {
+            normalized["preview"] = Value::String(preview);
+        }
+        normalized
+    }));
     results.sort_by(|a, b| {
         result_score(b)
             .cmp(&result_score(a))

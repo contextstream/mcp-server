@@ -1217,3 +1217,252 @@ fn startup_delivers_standing_rules_when_the_record_cannot_be_written() {
     let first = sandbox.prompt_context(&api, "unrecorded");
     assert!(first.contains(text.preferences[0].as_str()), "{first}");
 }
+
+/// How long a hook may take in these tests: well inside the 15 seconds the
+/// installed session-start hook is given.
+const HOOK_LIMIT: std::time::Duration = std::time::Duration::from_secs(8);
+
+impl Sandbox {
+    /// Runs one hook and returns its standard output, or `None` when it has
+    /// not finished within `limit` (it is then stopped).
+    fn hook_within(
+        &self,
+        hook: &str,
+        input: Value,
+        api: &Api,
+        limit: std::time::Duration,
+    ) -> Option<String> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"))
+            .args(["hook", hook, "--contextstream-managed-hook=v1"])
+            .env_clear()
+            .env("HOME", self.home.path())
+            .env("CLAUDE_CONFIG_DIR", self.home.path().join(".claude"))
+            .env("CONTEXTSTREAM_API_URL", api.url.as_str())
+            .env("CONTEXTSTREAM_API_KEY", "loopback-test-key")
+            .current_dir(self.home.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let deadline = std::time::Instant::now() + limit;
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{hook}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Some(String::from_utf8(output.stdout).unwrap())
+    }
+}
+
+/// The `additionalContext` of a hook's output; empty when it printed none.
+fn context_of(stdout: &str) -> String {
+    if stdout.trim().is_empty() {
+        return String::new();
+    }
+    let output: Value = serde_json::from_str(stdout.trim()).expect("hook JSON");
+    output["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// A session that resumes while another of its hooks holds the session's
+/// state still gets its startup text, and in time: the hook prints first and
+/// gives up on the record. Nothing then counts as delivered, so the prompts
+/// that follow carry their guidance in full, with the state still held and
+/// after it is let go.
+#[test]
+fn resume_with_existing_locked_window_writes_before_deadline() {
+    use fs2::FileExt;
+    let text = HookText::new();
+    let api = Api::start(&text);
+    let sandbox = Sandbox::new();
+    sandbox.set_up_for_claude_code();
+    let session = "resumed";
+    // A window that is really open: session start, then a prompt.
+    sandbox.session_start(&api, session);
+    sandbox.prompt_context(&api, session);
+    let (state, before) = sandbox.only_state();
+    assert_ne!(
+        before["standing_window_started_unix_ms"],
+        json!(0),
+        "{before}"
+    );
+    // What the API says from now on has a line the session has not seen.
+    let mut changed = HookText::new();
+    changed
+        .preferences
+        .push("[PREFERENCE] review: two reviewers".to_string());
+    api.serve(&changed);
+
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(state.with_extension("lock"))
+        .unwrap();
+    lock.lock_exclusive().unwrap();
+    let resume = json!({
+        "hook_event_name": "SessionStart",
+        "session_id": session,
+        "source": "resume",
+        "cwd": sandbox.home.path(),
+    });
+    let prompt = json!({
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": session,
+        "cwd": sandbox.home.path(),
+        "prompt": "Explain this module.",
+    });
+    let started = sandbox.hook_within("session-start", resume, &api, HOOK_LIMIT);
+    let held_prompt = started
+        .is_some()
+        .then(|| sandbox.hook_within("user-prompt-submit", prompt, &api, HOOK_LIMIT));
+    lock.unlock().unwrap();
+
+    let started = context_of(&started.unwrap_or_else(|| {
+        panic!("the resumed session start printed nothing within {HOOK_LIMIT:?}")
+    }));
+    for line in changed
+        .preferences
+        .iter()
+        .chain([&COACHING_HEADER.to_string()])
+    {
+        assert!(started.contains(line.as_str()), "{line}: {started}");
+    }
+    let held_prompt = context_of(&held_prompt.flatten().unwrap_or_else(|| {
+        panic!("the prompt printed nothing within {HOOK_LIMIT:?} while the state was held")
+    }));
+    for line in &changed.preferences {
+        assert!(held_prompt.contains(line.as_str()), "{line}: {held_prompt}");
+    }
+    // The state is free again. Session start recorded nothing, so the old
+    // window does not stand for what was delivered before the resume.
+    let first = sandbox.prompt_context(&api, session);
+    for line in changed
+        .preferences
+        .iter()
+        .chain([&COACHING_HEADER.to_string()])
+    {
+        assert!(first.contains(line.as_str()), "{line}: {first}");
+    }
+    assert!(!first.contains("Standing guidance ("), "{first}");
+    // And from there the session is throttled as any other.
+    let second = sandbox.prompt_context(&api, session);
+    assert!(
+        !second.contains(changed.preferences[0].as_str()),
+        "{second}"
+    );
+}
+
+/// With the rules loaded, session start still names what a reader must act
+/// on: the recent decisions as before, and every decision the API flags as
+/// conflicting with another, with what it conflicts with, however many there
+/// are. The prompt hook's own answer may carry none of them.
+#[test]
+fn startup_only_decisions_survive_a_missing_prompt_copy() {
+    let api = Api::start(&HookText::new());
+    *api.context.lock().unwrap() =
+        "[CONTEXTSTREAM] Default: call context(user_message=\"...\") first.".to_string();
+    let flagged: Vec<Value> = (1..=4)
+        .map(|number| {
+            json!({"title": format!("Flagged decision {number}"), "possible_conflicts": [
+                {"summary": format!("Earlier rule {number}"), "relation": "contradicts"}
+            ]})
+        })
+        .collect();
+    let mut decisions = vec![json!({"title": "Require approval before release"})];
+    decisions.extend(flagged);
+    *api.startup.lock().unwrap() = json!({ "recent_decisions": decisions });
+    let sandbox = Sandbox::new();
+    sandbox.set_up_for_claude_code();
+    let started = sandbox.session_start(&api, "decisions");
+    assert!(
+        started.contains("Require approval before release"),
+        "{started}"
+    );
+    for number in 1..=4 {
+        let line = started
+            .lines()
+            .find(|line| line.contains(&format!("Flagged decision {number}")))
+            .unwrap_or_else(|| panic!("Flagged decision {number} is not named: {started}"));
+        assert!(line.contains(&format!("Earlier rule {number}")), "{line}");
+    }
+    let first = sandbox.prompt_context(&api, "decisions");
+    assert!(!first.contains("Flagged decision"), "{first}");
+}
+
+/// Codex is sent what it was sent before this change to what Claude Code is
+/// sent: the session-start text and the first prompt's text, for a linked
+/// folder with its index built, the standing rules of [`HookText`] and three
+/// recent decisions. The two digests are of the texts the commit this change
+/// is based on writes for the same input, with the test's folder replaced by
+/// `<home>`. Printed with `--nocapture`.
+#[test]
+fn codex_session_start_and_first_prompt_are_unchanged() {
+    use sha2::{Digest, Sha256};
+    const SESSION_START: (usize, &str) = (0, "");
+    const FIRST_PROMPT: (usize, &str) = (0, "");
+    let text = HookText::new();
+    let api = Api::start(&text);
+    let sandbox = Sandbox::new();
+    sandbox.set_up_for_claude_code();
+    let home = sandbox.home.path().to_string_lossy().to_string();
+    let started = sandbox.hook(
+        "session-start",
+        json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "codex-unchanged",
+            "model": "gpt-5",
+            "permission_mode": "default",
+            "source": "startup",
+            "cwd": sandbox.home.path(),
+        }),
+        Some(&api),
+        &[],
+    );
+    let prompt = sandbox.hook(
+        "user-prompt-submit",
+        json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "codex-unchanged",
+            "turn_id": "turn-1",
+            "model": "gpt-5",
+            "permission_mode": "default",
+            "cwd": sandbox.home.path(),
+            "prompt": "Explain this module.",
+        }),
+        Some(&api),
+        &[],
+    );
+    for (name, stdout, (bytes, digest)) in [
+        ("session start", started, SESSION_START),
+        ("first prompt", prompt, FIRST_PROMPT),
+    ] {
+        let text = context_of(&stdout).replace(&home, "<home>");
+        let found = hex::encode(Sha256::digest(text.as_bytes()));
+        println!("codex {name}: {} bytes, sha256 {found}\n{text}", text.len());
+        assert!(!text.is_empty(), "codex {name} printed no context");
+        assert_eq!(
+            (text.len(), found.as_str()),
+            (bytes, digest),
+            "what Codex is sent at {name} changed:\n{text}"
+        );
+    }
+}

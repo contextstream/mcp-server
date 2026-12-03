@@ -8858,14 +8858,15 @@ mod scope_widening_tests {
         .unwrap();
         std::fs::write(temp.path().join("uncommitted.js"), "quasarTune").unwrap();
         // The folder is the project's bound checkout: the root of its paths.
-        std::fs::create_dir_all(temp.path().join(".contextstream")).unwrap();
-        std::fs::write(
-            temp.path().join(".contextstream/config.json"),
-            json!({"checkout_root": std::fs::canonicalize(temp.path()).unwrap(),
-                   "project_id": project, "workspace_id": workspace})
-            .to_string(),
+        mcp_session::auto_init::establish_folder_binding(
+            &temp.path().to_string_lossy(),
+            workspace,
+            "fixture",
+            Some(project),
+            None,
         )
-        .unwrap();
+        .await
+        .expect("bind the checkout");
         let server = RoutedServer::spawn(Box::new(move |line, _| {
             if line.contains("/search/") {
                 return (200, json!({
@@ -18105,20 +18106,20 @@ mod scope_widening_tests {
         /// the client's checkout, which the server does not hold.
         const HOSTED_FOLDER: &str = "/srv/checkouts/acme-web";
 
-        /// Bind `root` to `project` as `init` does in its own config:
-        /// `.contextstream/config.json` naming the folder (`checkout_root`)
-        /// and the project. The root of a checkout's index paths is the folder
-        /// so bound.
-        fn bind_checkout(root: &std::path::Path, project: Uuid, workspace: Uuid) {
-            std::fs::create_dir_all(root.join(".contextstream")).unwrap();
-            let canonical = std::fs::canonicalize(root).unwrap();
-            std::fs::write(
-                root.join(".contextstream/config.json"),
-                json!({"checkout_root": canonical, "project_id": project,
-                       "workspace_id": workspace})
-                .to_string(),
+        /// Bind `root` to `project` as `init` does: its own
+        /// `.contextstream/config.json`, with this machine's identity of the
+        /// checkout. The root of a checkout's index paths is the folder so
+        /// bound.
+        async fn bind_checkout(root: &std::path::Path, project: Uuid, workspace: Uuid) {
+            mcp_session::auto_init::establish_folder_binding(
+                &root.to_string_lossy(),
+                workspace,
+                "fixture",
+                Some(project),
+                None,
             )
-            .unwrap();
+            .await
+            .expect("bind the checkout");
         }
 
         /// Where a search runs: the hosted gateway with no folder or with the
@@ -18267,7 +18268,7 @@ mod scope_widening_tests {
                         ));
                         let temp = tempfile::tempdir().unwrap();
                         let root = temp.path();
-                        bind_checkout(root, project, workspace);
+                        bind_checkout(root, project, workspace).await;
                         for path in &paths[..3] {
                             let file = root.join(path);
                             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -18417,6 +18418,18 @@ mod scope_widening_tests {
             workspace: Uuid,
             rows: &[(&str, usize)],
         ) -> Vec<Vec<String>> {
+            local_places_in(session_folder, project, workspace, rows, "minimal").await
+        }
+
+        /// [`local_places`] in `format` (`minimal`, `paths`, or `default`:
+        /// none named).
+        async fn local_places_in(
+            session_folder: &std::path::Path,
+            project: Uuid,
+            workspace: Uuid,
+            rows: &[(&str, usize)],
+            format: &str,
+        ) -> Vec<Vec<String>> {
             let rows: Vec<IndexRow> = rows
                 .iter()
                 .map(|(path, line)| (path.to_string(), *line, "\tlockKey()".to_string()))
@@ -18428,8 +18441,10 @@ mod scope_widening_tests {
                 rows.clone(),
                 rows,
             ));
-            let arguments =
-                json!({"query": "lockKey", "mode": "refactor", "output_format": "minimal"});
+            let mut arguments = json!({"query": "lockKey", "mode": "refactor"});
+            if format != "default" {
+                arguments["output_format"] = json!(format);
+            }
             ask_twice(
                 &server,
                 workspace,
@@ -18439,7 +18454,7 @@ mod scope_widening_tests {
             )
             .await
             .iter()
-            .map(|(_, structured)| listed_places(structured, false))
+            .map(|(_, structured)| listed_places(structured, format == "paths"))
             .collect()
         }
 
@@ -18451,7 +18466,7 @@ mod scope_widening_tests {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path();
             let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
-            bind_checkout(root, project, workspace);
+            bind_checkout(root, project, workspace).await;
             std::fs::create_dir_all(root.join(".git")).unwrap();
             for folder in ["src", "apps/web/src"] {
                 std::fs::create_dir_all(root.join(folder)).unwrap();
@@ -18479,7 +18494,7 @@ mod scope_widening_tests {
             let root = temp.path().join("repo");
             let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
             std::fs::create_dir_all(root.join("src")).unwrap();
-            bind_checkout(&root, project, workspace);
+            bind_checkout(&root, project, workspace).await;
             std::fs::write(temp.path().join("outside.txt"), "lockKey()\n").unwrap();
             std::fs::write(root.join("src/a.go"), "lockKey()\n").unwrap();
             let mut rows = vec![("../outside.txt", 1), ("src/a.go", 1)];
@@ -18509,7 +18524,7 @@ mod scope_widening_tests {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path();
             let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
-            bind_checkout(root, project, workspace);
+            bind_checkout(root, project, workspace).await;
             let worktree = root.join("wt");
             std::fs::create_dir_all(worktree.join("src")).unwrap();
             std::fs::write(worktree.join(".git"), "gitdir: ../.git/worktrees/wt\n").unwrap();
@@ -18518,6 +18533,103 @@ mod scope_widening_tests {
             std::fs::write(root.join("src/lock.ts"), "a\nb\nc\nlockKey()\n").unwrap();
             for listed in local_places(&worktree, project, workspace, &[("src/lock.ts", 4)]).await {
                 assert_eq!(listed, vec!["src/lock.ts:4".to_string()]);
+            }
+        }
+
+        /// A local session with no binding (no config, with or without
+        /// `.git`) keeps every path exactly as the index gave it, in every
+        /// format that roots paths.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_unbound_local_session_keeps_the_index_paths() {
+            for git in [false, true] {
+                for format in ["default", "minimal", "paths"] {
+                    let temp = tempfile::tempdir().unwrap();
+                    let root = temp.path();
+                    if git {
+                        std::fs::create_dir_all(root.join(".git")).unwrap();
+                    }
+                    std::fs::create_dir_all(root.join("src")).unwrap();
+                    std::fs::write(root.join("src/lock.ts"), "a\nb\nc\nlockKey()\n").unwrap();
+                    let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+                    let wanted = if format == "paths" {
+                        "src/lock.ts"
+                    } else {
+                        "src/lock.ts:4"
+                    };
+                    for listed in
+                        local_places_in(root, project, workspace, &[("src/lock.ts", 4)], format)
+                            .await
+                    {
+                        assert_eq!(listed, vec![wanted.to_string()], "git {git} / {format}");
+                    }
+                }
+            }
+        }
+
+        /// A checkout whose own config does not bind it to the searched
+        /// project exactly as `init` binds it is no root: a config copied from
+        /// another folder, one bound to another project, a `.contextstream`
+        /// or a `config.json` reached through a symbolic link, and a committed
+        /// config without this machine's identity of the checkout. Each keeps
+        /// the index's paths.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_config_that_binds_another_folder_or_project_roots_nothing() {
+            for cell in [
+                "another folder",
+                "another project",
+                "linked folder",
+                "linked file",
+                "no identity",
+            ] {
+                if cell.starts_with("linked") && !cfg!(unix) {
+                    continue;
+                }
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path().join("repo");
+                let elsewhere = temp.path().join("elsewhere");
+                std::fs::create_dir_all(root.join("src")).unwrap();
+                std::fs::create_dir_all(&elsewhere).unwrap();
+                std::fs::write(root.join("src/lock.ts"), "a\nb\nc\nlockKey()\n").unwrap();
+                let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+                match cell {
+                    "another folder" => {
+                        bind_checkout(&elsewhere, project, workspace).await;
+                        std::fs::create_dir_all(root.join(".contextstream")).unwrap();
+                        std::fs::copy(
+                            elsewhere.join(".contextstream/config.json"),
+                            root.join(".contextstream/config.json"),
+                        )
+                        .unwrap();
+                    }
+                    "another project" => bind_checkout(&root, Uuid::new_v4(), workspace).await,
+                    "linked folder" | "linked file" => {
+                        bind_checkout(&root, project, workspace).await;
+                        let (from, to) = if cell == "linked folder" {
+                            (root.join(".contextstream"), elsewhere.join("cs"))
+                        } else {
+                            (
+                                root.join(".contextstream/config.json"),
+                                elsewhere.join("config.json"),
+                            )
+                        };
+                        std::fs::rename(&from, &to).unwrap();
+                        #[cfg(unix)]
+                        std::os::unix::fs::symlink(&to, &from).unwrap();
+                    }
+                    _ => {
+                        std::fs::create_dir_all(root.join(".contextstream")).unwrap();
+                        std::fs::write(
+                            root.join(".contextstream/config.json"),
+                            json!({"checkout_root": std::fs::canonicalize(&root).unwrap(),
+                                   "project_id": project, "workspace_id": workspace})
+                            .to_string(),
+                        )
+                        .unwrap();
+                    }
+                }
+                for listed in local_places(&root, project, workspace, &[("src/lock.ts", 4)]).await {
+                    assert_eq!(listed, vec!["src/lock.ts:4".to_string()], "{cell}");
+                }
             }
         }
 
@@ -18673,7 +18785,11 @@ mod scope_widening_tests {
                 ("project", Seat::Local(root)),
             ] {
                 let (workspace, project, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-                bind_checkout(root, project, workspace);
+                // Only the project seat's folder is bound: a bound folder
+                // makes the search the project's.
+                if seat_name == "project" {
+                    bind_checkout(root, project, workspace).await;
+                }
                 let server = RoutedServer::spawn(other_project_route(project, workspace, other));
                 let answers = ask_twice(&server, workspace, project, &arguments, seat).await;
                 let own = if seat_name == "project" {
@@ -18698,9 +18814,11 @@ mod scope_widening_tests {
         /// scan pages a `paths` request by file, so its total of 12 counts
         /// files (`total = scan.file_count()`), and its answer carries the
         /// scan's account and `fallback_reason`; a one-token regex goes to the
-        /// pattern lane, whose total counts the matching rows it found (its
-        /// fast path totals its hits), 7 rows in 2 files, with no account of
-        /// a scan.
+        /// pattern lane, which returns one page of rows at most (its total is
+        /// the rows on that page, capped at the request's limit, with no next
+        /// page) and checks few of them: `foo.*` answers a page that is not
+        /// full (7 rows in 2 files), `bar.*` a full one (as many rows as the
+        /// limit, in 6 files), each with no account of a scan.
         fn paths_lanes_route(project: Uuid, workspace: Uuid) -> Route {
             Box::new(move |line, body| {
                 if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
@@ -18711,6 +18829,10 @@ mod scope_widening_tests {
                 let data = if line.contains("/search/refactor") {
                     json!({"paths": files(5), "results": [], "total": 40, "has_more": false,
                            "project_index_state": "ready", "scope_valid": true})
+                } else if line.contains("/search/exhaustive") && request["query"] == "bar.*" {
+                    json!({"paths": files(6), "results": [], "total": request["limit"],
+                           "project_index_state": "ready", "scope_valid": true,
+                           "fallback_used": true, "fallback_reason": "bm25_primary"})
                 } else if line.contains("/search/exhaustive") && request["query"] == "foo.*" {
                     json!({"paths": files(2), "results": [], "total": 7, "has_more": false,
                            "project_index_state": "ready", "scope_valid": true,
@@ -18733,6 +18855,15 @@ mod scope_widening_tests {
         /// The count line of a `paths` answer of `mode` for `query`, asked
         /// twice (both answers), hosted.
         async fn paths_count_lines(mode: &str, query: &str, explain: bool) -> Vec<String> {
+            paths_answers(mode, query, explain)
+                .await
+                .into_iter()
+                .map(|(first, _)| first)
+                .collect()
+        }
+
+        /// [`paths_count_lines`] with each answer's structured half.
+        async fn paths_answers(mode: &str, query: &str, explain: bool) -> Vec<(String, Value)> {
             let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
             let server = RoutedServer::spawn(paths_lanes_route(project, workspace));
             let arguments = json!({"query": query, "mode": mode, "output_format": "paths",
@@ -18740,11 +18871,13 @@ mod scope_widening_tests {
             ask_twice(&server, workspace, project, &arguments, Seat::Hosted)
                 .await
                 .into_iter()
-                .map(|(text, _)| {
-                    text.lines()
+                .map(|(text, structured)| {
+                    let first = text
+                        .lines()
                         .find(|line| line.contains(&format!("for \"{query}\"")))
                         .unwrap_or_else(|| panic!("{mode}: {text}"))
-                        .to_string()
+                        .to_string();
+                    (first, structured)
                 })
                 .collect()
         }
@@ -18764,15 +18897,43 @@ mod scope_widening_tests {
             }
         }
 
-        /// A `paths` answer of the pattern lane (a one-token regex) counts its
-        /// files and, apart, the matching rows its total counts: 2 files are
-        /// not "2 of 7 files".
+        /// What a `paths` answer of the pattern lane must say, in its first
+        /// line and in its structured half: the files of the page, that the
+        /// pattern search returns at most one page of rows not all checked
+        /// against the pattern, and how to get every line; never that its
+        /// total is every match.
+        fn assert_pattern_page(first: &str, structured: &Value, files: usize, total: usize) {
+            assert!(first.contains(&format!("{files} files")), "{first}");
+            assert!(first.contains("not all checked"), "{first}");
+            assert!(first.contains("mode=\"exhaustive\""), "{first}");
+            for refused in ["in all", "matches", "results", &format!("of {total}")] {
+                assert!(!first.contains(refused), "{refused}: {first}");
+            }
+            let note = structured["paths_note"].as_str().unwrap_or_default();
+            assert!(note.contains("not all checked"), "{structured}");
+        }
+
+        /// A `paths` answer of the pattern lane (a one-token regex) whose page
+        /// is not full: 2 files of 7 rows are neither "2 of 7 files" nor every
+        /// match.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_pattern_lane_paths_answer_does_not_count_rows_as_files() {
-            for first in paths_count_lines("exhaustive", "foo.*", false).await {
-                assert!(first.contains("2 files"), "{first}");
-                assert!(first.contains("7 matches"), "{first}");
-                assert!(!first.contains("of 7"), "{first}");
+            for explain in [false, true] {
+                for (first, structured) in paths_answers("exhaustive", "foo.*", explain).await {
+                    assert_pattern_page(&first, &structured, 2, 7);
+                }
+            }
+        }
+
+        /// A full page of the pattern lane (as many rows as the limit, no next
+        /// page) is not called every match either.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_full_pattern_lane_paths_page_is_not_called_every_match() {
+            for explain in [false, true] {
+                for (first, structured) in paths_answers("exhaustive", "bar.*", explain).await {
+                    // The page holds as many rows as the request's limit (10).
+                    assert_pattern_page(&first, &structured, 6, 10);
+                }
             }
         }
 
@@ -18793,7 +18954,12 @@ mod scope_widening_tests {
                     ["5 of 12 files", "files"],
                     "12 results",
                 ),
-                ("exhaustive", "foo.*", ["2 files", "7 matches"], "7 results"),
+                (
+                    "exhaustive",
+                    "foo.*",
+                    ["2 files", "not all checked"],
+                    "7 results",
+                ),
             ] {
                 for first in paths_count_lines(mode, query, true).await {
                     for wanted in wanted {
@@ -19194,7 +19360,7 @@ mod scope_widening_tests {
                                     std::fs::write(root.join("src/disk_only.go"), "lockKey()\n")
                                         .unwrap();
                                 }
-                                bind_checkout(root, project, workspace);
+                                bind_checkout(root, project, workspace).await;
                             }
                             let seat = match checkout {
                                 "none" => Seat::Hosted,

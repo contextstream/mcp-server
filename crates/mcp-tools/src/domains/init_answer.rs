@@ -20,6 +20,13 @@ const TITLE_CHARS: usize = 120;
 const LESSON_CHARS: usize = 240;
 const ALERT_CHARS: usize = 400;
 const CONTEXT_CHARS: usize = 800;
+/// Tokens `relevant_context` may take on top of [`INIT_DEFAULT_TOKEN_BUDGET`]:
+/// room for three rows that answer the context hint, each an id, a kind, a
+/// title, a date, a flag and an excerpt of up to 300 characters. Three such
+/// rows are about 370 tokens, and about 500 by the three-bytes-a-token
+/// estimate used where the tokenizer is not loaded, so the allowance holds
+/// them by either. An answer with it is at most 1,150 tokens, one without 600.
+pub(crate) const RELEVANT_CONTEXT_TOKEN_BUDGET: usize = 550;
 /// Room kept for the `more` line, which names the fields left out.
 const MORE_LINE_TOKENS: usize = 100;
 
@@ -349,6 +356,37 @@ pub(crate) fn compact_structured_with(
         }
     }
 
+    // What answers the context hint is what the caller asked `init` for: it is
+    // kept as the API sent it, on its own allowance, so it takes no room from
+    // the lessons and decisions and they take none from it. Rows beyond the
+    // allowance are left to the full answer.
+    if let Some(relevant) = source.get("relevant_context").filter(|value| is_present(value)) {
+        let whole = estimate(&relevant.to_string()) <= RELEVANT_CONTEXT_TOKEN_BUDGET;
+        let shown = match relevant {
+            _ if whole => Some(relevant.clone()),
+            Value::Array(rows) => {
+                let mut fitting: Vec<Value> = Vec::new();
+                for row in rows {
+                    fitting.push(row.clone());
+                    if estimate(&Value::Array(fitting.clone()).to_string())
+                        > RELEVANT_CONTEXT_TOKEN_BUDGET
+                    {
+                        fitting.pop();
+                        break;
+                    }
+                }
+                (!fitting.is_empty()).then_some(Value::Array(fitting))
+            }
+            _ => None,
+        };
+        if let Some(shown) = shown {
+            kept.insert("relevant_context".to_string(), shown);
+        }
+        if !whole {
+            cut.push("relevant_context");
+        }
+    }
+
     let mut left_out: Vec<&str> = source
         .iter()
         .filter(|(key, value)| !kept.contains_key(key.as_str()) && is_present(value))
@@ -541,6 +579,55 @@ mod tests {
                 "primary": {"project_id": PROJECT, "project_name": "app"},
                 "related": [{"project_id": WORKSPACE, "project_name": "api"}],
             })
+        );
+    }
+
+    fn relevant_row(number: usize) -> Value {
+        json!({
+            "id": format!("c000000{number}-1111-4222-8333-444444444444"),
+            "kind": "decision",
+            "title": format!("Row {number}: the queue worker retries three times and then parks the job"),
+            "date": "2026-01-02",
+            "is_personal": false,
+            "excerpt": "The worker retries a failed job three times with a doubling delay and then parks it. ".repeat(4)[..300].to_string(),
+        })
+    }
+
+    #[test]
+    fn what_answers_the_context_hint_is_kept_whole_on_its_own_allowance() {
+        let mut full = full_answer();
+        let without = o200k(&compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, o200k).to_string());
+        let rows = json!([relevant_row(1), relevant_row(2), relevant_row(3)]);
+        full["relevant_context"] = rows.clone();
+        for (name, estimate) in [
+            ("proxy", proxy_tokens as fn(&str) -> usize),
+            ("exact", o200k as fn(&str) -> usize),
+        ] {
+            let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, estimate);
+            let tokens = o200k(&compact.to_string());
+            println!(
+                "init answer with three relevant_context rows ({name} estimate): {tokens} o200k tokens ({} for the rows); without them {without}",
+                o200k(&rows.to_string())
+            );
+            assert_eq!(compact["relevant_context"], rows, "{name}");
+            // The rows take no room from the lessons and decisions.
+            assert!(compact["lessons"].as_array().is_some_and(|lessons| !lessons.is_empty()));
+            assert!(compact["recent_decisions"].as_array().is_some_and(|rows| !rows.is_empty()));
+            assert!(!compact["more"].as_str().unwrap().contains("relevant_context"));
+            assert!(
+                tokens <= INIT_DEFAULT_TOKEN_BUDGET + RELEVANT_CONTEXT_TOKEN_BUDGET,
+                "{name}: {tokens} tokens"
+            );
+        }
+        // More than the allowance holds: the first rows, and `more` says so.
+        full["relevant_context"] = Value::Array((1..=9).map(relevant_row).collect());
+        let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, o200k);
+        let shown = compact["relevant_context"].as_array().expect("rows");
+        assert!(!shown.is_empty() && shown.len() < 9, "{}", shown.len());
+        assert_eq!(shown[0], relevant_row(1));
+        assert!(compact["more"].as_str().unwrap().contains("relevant_context"));
+        assert!(
+            o200k(&compact.to_string()) <= INIT_DEFAULT_TOKEN_BUDGET + RELEVANT_CONTEXT_TOKEN_BUDGET
         );
     }
 

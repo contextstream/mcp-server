@@ -733,8 +733,9 @@ pub async fn handle() -> Result<()> {
     // Everything this prompt would have carried is in the session already
     // (the session-start hook printed it a moment ago): nothing is added.
     // Only for Claude Code, whose session-start hook records what it printed;
-    // Codex and the other editors are written their text as before.
-    let may_be_empty = matches!(editor, EditorFormat::Claude) && !codex;
+    // Codex, the clients with hook names of their own and the other editors
+    // are written their text as before.
+    let may_be_empty = matches!(editor, EditorFormat::Claude) && !codex && named.is_none();
     let combined = Some(combined).filter(|text| !may_be_empty || !text.trim().is_empty());
     write_editor_output(
         editor,

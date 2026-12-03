@@ -4536,6 +4536,21 @@ fn prefers_hybrid_for_code_location_query(query: &str) -> bool {
     has_code_terms && (has_location_intent || has_bugfix_terms)
 }
 
+/// Whether the API's refactor lane takes `query` as a bare identifier: the
+/// API keeps a refactor search on that lane when the query, trimmed, starts
+/// with an ASCII letter or `_` and goes on with ASCII letters, digits or `_`,
+/// of any length (`x`, `save`, `lock_key`, `lockKey`); anything else (`123`,
+/// a phrase) it sends to a ranked search. This is the rule an explicit
+/// refactor search uses; auto mode keeps `is_identifier_query`, a stricter
+/// guess at what text names a symbol.
+fn is_api_bare_identifier(query: &str) -> bool {
+    let mut chars = query.trim().chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// Recommend a mode from query heuristics (aligned with API behavior).
 /// Note: `Crawl` mode is intentionally excluded — it is explicit-only and
 /// never auto-selected by the recommender.
@@ -4662,15 +4677,24 @@ fn suggest_output_format(query: &str, mode: SearchMode) -> Option<&'static str> 
         return Some("count");
     }
 
+    // Refactor: the API's own lane takes a bare identifier, and its usages
+    // are asked for as `minimal` rows (each carries its line), so the answer
+    // reads like grep (see `exact_text_line_rows`). Anything else the API
+    // sends to a ranked search, which keeps the request it had.
+    if mode == SearchMode::Refactor {
+        if is_api_bare_identifier(query) {
+            return Some("minimal");
+        }
+        return is_identifier_query(query).then_some("paths");
+    }
+
     if is_identifier_query(query) {
         return match mode {
             // Exhaustive promises every matching line with its true line
             // number; "paths" made the API answer one bare path per file
             // (#382). The API's "minimal" rows are small and carry each
-            // line's place and text (its first 100 characters); refactor's
-            // usages are asked for the same way, so both answer like grep
-            // (see `exact_text_line_rows`).
-            SearchMode::Refactor | SearchMode::Exhaustive => Some("minimal"),
+            // line's place and text (its first 100 characters).
+            SearchMode::Exhaustive => Some("minimal"),
             SearchMode::Keyword => Some("full"),
             _ => None,
         };
@@ -4787,25 +4811,18 @@ fn exact_rows_are_scanned_lines(
                         )
                     })
         }
-        SearchMode::Refactor => {
-            let mut chars = query.trim().chars();
-            result.literal_match.is_none()
-                && chars
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-        }
+        SearchMode::Refactor => result.literal_match.is_none() && is_api_bare_identifier(query),
         _ => false,
     }
 }
 
-/// Whether a row's line holds the searched text, ignoring case, `_` and `-`
-/// (refactor also finds `lock_key` for `lockKey`). A line the API cut before
-/// the text does not.
+/// Whether a row's line holds the searched text, ignoring case, white space,
+/// `_`, `-` and `.` (refactor also finds `lock_key` or `lock key` for
+/// `lockKey`). A line the API cut before the text does not.
 fn exact_line_holds_text(line: &str, needle: &str) -> bool {
     let fold = |text: &str| -> String {
         text.chars()
-            .filter(|c| !matches!(c, '_' | '-'))
+            .filter(|c| !(c.is_whitespace() || matches!(c, '_' | '-' | '.')))
             .flat_map(char::to_lowercase)
             .collect()
     };
@@ -4816,8 +4833,12 @@ fn exact_line_holds_text(line: &str, needle: &str) -> bool {
 /// Keep on each row of an exact-text answer only a text that is its line:
 /// one line, trimmed and cut to the bound, and only when the rows are
 /// scanned lines. A line must hold the searched text, with one exception: a
-/// refactor line the API sent whole is a usage it matched in another written
-/// form (`lock key` for `lockKey`) and is kept. Every other row is its place
+/// refactor line the API sent, whole, is a usage it matched in another
+/// written form and is kept. A line read from the local checkout (a file
+/// changed since it was indexed) gets no such exception: the API never saw
+/// it, so it is kept only when it holds the name, else the row is its place
+/// (the index still has the usage there; the checkout may not). Every other
+/// row is its place
 /// alone, in the text and in the structured answer. Returns how many rows
 /// lost a line that did not hold the text (the API sends a line's first 100
 /// characters, so on a long line the text can be past them).
@@ -4851,15 +4872,16 @@ fn keep_exact_line_texts(
             .filter(|_| from_content)
             .or(row.snippet.as_deref());
         // The API's `minimal` snippet of a longer line: 100 characters, then
-        // `...`.
-        let cut_by_api = raw.is_some_and(|raw| {
-            let raw = raw.trim_end_matches(['\n', '\r']);
-            raw.ends_with("...") && raw.chars().count() > 100
-        });
+        // `...`. Text read from the checkout (`content`) is whole.
+        let cut_by_api = !from_content
+            && raw.is_some_and(|raw| {
+                let raw = raw.trim_end_matches(['\n', '\r']);
+                raw.ends_with("...") && raw.chars().count() > 100
+            });
         let line = raw.filter(|_| scanned).and_then(exact_line_of);
         row.content = None;
         row.snippet = None;
-        let other_form = executed_mode == SearchMode::Refactor && !cut_by_api;
+        let other_form = executed_mode == SearchMode::Refactor && !from_content && !cut_by_api;
         match line {
             Some(line) if other_form || exact_line_holds_text(&line, &needle) => {
                 if from_content {
@@ -4868,6 +4890,9 @@ fn keep_exact_line_texts(
                     row.snippet = Some(line);
                 }
             }
+            // A line read from the checkout without the name: the file changed
+            // since it was indexed, which the cut clause does not describe.
+            Some(_) if from_content => {}
             Some(_) => cut += 1,
             None => {}
         }
@@ -18306,7 +18331,7 @@ impl ToolHandler for SearchTool {
             )
             .string_enum(
                 "output_format",
-                "Response format. Unset: compact rows with their content; exhaustive, and refactor of an identifier, answer with `path:line  <the line>` rows, and a question that asks how many with a count. minimal: path:line rows only. paths: file paths. count: the number of matches. full: complete rows and every diagnostic.",
+                "Response format. Unset: compact rows with their content; exhaustive, and refactor of a bare identifier, answer with `path:line  <the line>` rows, and a question that asks how many with a count. minimal: path:line rows only. paths: file paths. count: the number of matches. full: complete rows and every diagnostic.",
                 &["full", "paths", "minimal", "count"],
                 false,
             )

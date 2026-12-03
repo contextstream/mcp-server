@@ -16939,7 +16939,7 @@ mod scope_widening_tests {
         fn hit_text(query: &str, n: usize) -> String {
             // A usage in another written form, on a line the API cuts.
             if query == "lockKeyCut" && n == 1 {
-                return format!("\tlock key {}", "q".repeat(110));
+                return format!("\tlock key cut {}", "q".repeat(110));
             }
             // A usage refactor matched in another written form.
             if query == "lockKeyForms" && n == 1 {
@@ -17567,7 +17567,7 @@ mod scope_widening_tests {
                 .lines()
                 .find(|line| line.starts_with(&format!("2. {}:{}", hit_path(1), hit_line(1))))
                 .unwrap_or_else(|| panic!("{text}"));
-            assert!(row.contains("  lock key qqq"), "{text}");
+            assert!(row.contains("  lock key cut qqq"), "{text}");
             assert!(
                 !text
                     .lines()
@@ -17580,7 +17580,7 @@ mod scope_widening_tests {
                 structured["results"][1]["snippet"]
                     .as_str()
                     .unwrap_or_default()
-                    .starts_with("lock key qqq"),
+                    .starts_with("lock key cut qqq"),
                 "{structured}"
             );
         }

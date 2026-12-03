@@ -2458,6 +2458,7 @@ fn result_entity_rank(item: &Value) -> i64 {
 }
 
 fn build_hybrid_search_results(
+    _query: &str,
     memory_results: &[Value],
     docs: &[Value],
     limit: usize,
@@ -2746,6 +2747,7 @@ impl ToolHandler for MemorySearchTool {
 
         let memory_results = extract_memory_search_results(&response);
         let hybrid_results = build_hybrid_search_results(
+            &query,
             &memory_results,
             &docs,
             limit.unwrap_or(10).clamp(1, 25) as usize,

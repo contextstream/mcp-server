@@ -1467,7 +1467,7 @@ mod memory_result_normalization_tests {
             "exact_match": true
         })];
 
-        let results = build_hybrid_search_results(&memory_results, &docs, 10);
+        let results = build_hybrid_search_results("", &memory_results, &docs, 10);
         assert_eq!(results.len(), 2);
         assert_eq!(
             results[0].get("entity_type").and_then(|v| v.as_str()),
@@ -1477,6 +1477,94 @@ mod memory_result_normalization_tests {
         assert_eq!(
             results[1].get("entity_type").and_then(|v| v.as_str()),
             Some("memory")
+        );
+    }
+}
+
+/// A memory hit shows the record's own text, as the API returns it: an
+/// event's `metadata.content_preview`, a node's `metadata.details`. When the
+/// text is long, the part that answers the query: for a question that asks
+/// why, the sentence that gives the reason with the one before it.
+mod memory_search_excerpt_tests {
+    use super::{build_hybrid_search_results, format_hybrid_search_results};
+    use serde_json::{json, Value};
+
+    const QUESTION: &str = "When we added the \"Require signed commits\" option to branch protection, can an admin push get around it, and why did we decide that?";
+
+    /// A note written by a session's stop hook: its JSON with the session's
+    /// last message, longer than a preview, the reason far from the start.
+    fn checkpoint() -> Value {
+        let message = "Branch protection now has a \"Require signed commits\" option. When it is on, every commit pushed to that branch must carry a verified signature. All the new tests pass. Nothing is committed.\n\n**What it does**\n- **What is blocked:** unsigned commits and commits signed by an unknown key are rejected.\n- **Where it is enforced:** the check sits in the pre-receive hook, which every push goes through: web edits, API commits and merges.\n  - An admin push cannot get around it. I chose this because you said every way of writing to the branch must respect it.\n- **Settings page:** the option sits under the push rules, with a short help text.";
+        json!({
+            "id": "11111111-2222-4333-8444-555555555555",
+            "result_type": "Event",
+            "score": 0.24,
+            "metadata": {
+                "content_preview": json!({"hook": "stop", "last_assistant_message": message}).to_string(),
+                "event_type": "manual_note",
+                "title": "Stop checkpoint"
+            }
+        })
+    }
+
+    fn decision_node() -> Value {
+        json!({
+            "id": "66666666-6666-4666-8666-666666666666",
+            "result_type": "KnowledgeNode",
+            "score": 0.5,
+            "metadata": {
+                "node_type": "decision",
+                "summary": "Branch protection \"Require signed commits\" rejects unsigned pushes",
+                "details": "RequireSignedCommits rejects unsigned commits in the pre-receive hook. Config is stored as JSON, so no DB migration is needed."
+            }
+        })
+    }
+
+    fn decision_event() -> Value {
+        json!({
+            "id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "result_type": "Event",
+            "score": 0.6,
+            "metadata": {
+                "event_type": "decision",
+                "title": "Branch protection \"Require signed commits\" rejects unsigned pushes",
+                "content_preview": "RequireSignedCommits rejects unsigned commits in the pre-receive hook. Config is stored as JSON, so no DB migration is needed."
+            }
+        })
+    }
+
+    #[test]
+    fn a_why_question_shows_the_sentence_that_gives_the_reason() {
+        let results = build_hybrid_search_results(QUESTION, &[checkpoint()], &[], 10);
+        let text = format_hybrid_search_results(QUESTION, &results);
+        assert!(
+            text.contains("An admin push cannot get around it. I chose this because you said every way of writing to the branch must respect it."),
+            "{text}"
+        );
+        assert!(!text.contains("\"hook\""), "{text}");
+    }
+
+    #[test]
+    fn an_event_and_a_node_show_their_own_text_not_the_title_again() {
+        let results =
+            build_hybrid_search_results(QUESTION, &[decision_event(), decision_node()], &[], 10);
+        let text = format_hybrid_search_results(QUESTION, &results);
+        assert_eq!(
+            text.matches("Config is stored as JSON, so no DB migration is needed.")
+                .count(),
+            2,
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_question_that_does_not_ask_why_shows_the_part_with_its_words() {
+        let query = "where is the signed commits check enforced";
+        let results = build_hybrid_search_results(query, &[checkpoint()], &[], 10);
+        let text = format_hybrid_search_results(query, &results);
+        assert!(
+            text.contains("the check sits in the pre-receive hook"),
+            "{text}"
         );
     }
 }
@@ -3441,7 +3529,8 @@ mod linked_doc_label_tests {
                             "workspace_id": "11111111-1111-4111-8111-111111111111"});
         let own = json!({"id": "doc-2", "title": "own doc", "doc_type": "general",
                          "content": "The body says doctoken too."});
-        let results = build_hybrid_search_results(&[], &[linked.clone(), own.clone()], 10);
+        let results =
+            build_hybrid_search_results("doctoken", &[], &[linked.clone(), own.clone()], 10);
         let linked_row = results.iter().find(|row| row["id"] == "doc-1").unwrap();
         assert_eq!(
             linked_row["workspace_id"],
@@ -3641,7 +3730,7 @@ mod server_body_doc_tests {
         let memory: Vec<_> = (0..10)
             .map(|i| json!({"id": format!("m{i}"), "title": format!("memory {i}"), "score": 0.6}))
             .collect();
-        let results = build_hybrid_search_results(&memory, &ranked, 10);
+        let results = build_hybrid_search_results("", &memory, &ranked, 10);
         assert_eq!(results.len(), 10);
         assert_eq!(
             results[0]["id"], "11111111-1111-4111-8111-111111111111",

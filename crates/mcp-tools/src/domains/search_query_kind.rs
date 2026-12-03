@@ -755,6 +755,7 @@ mod tests {
         (
             QueryKind::Regex,
             &[
+                "^Error$",
                 "foo{2,4}",
                 "^https://example\\.com/\\d+$",
                 "func IsErr\\w+NotExist\\(",
@@ -817,6 +818,18 @@ mod tests {
         (
             QueryKind::Symbol,
             &[
+                "destroy$",
+                "users$",
+                "isLoading$",
+                "parse_config()?",
+                "[data-testid]",
+                "[aria-label]",
+                "dp[i-1]",
+                "app/[user-id]/page.tsx",
+                "*args",
+                "**kwargs",
+                "data?.json",
+                "App\\Services",
                 // A bar between two names in one word is a union type as often
                 // as an alternation (`string|number`): a name to find as it is.
                 "foo|bar",
@@ -982,6 +995,11 @@ mod tests {
         (
             QueryKind::CodePhrase,
             &[
+                "let x = foo()?;",
+                "const x: string|undefined",
+                "function foo(x: string|number)",
+                ".map_err(|e| e.to_string())?",
+                "return dp[n-1]",
                 "who calls CheckPullMergeable",
                 "who calls IsMergeStyleAllowed",
                 "who calls getPullWorkingLockKey",

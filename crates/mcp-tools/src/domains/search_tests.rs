@@ -2962,7 +2962,7 @@ mod auto_mode_tests {
             })
             .collect();
         let value = json!({
-            "query": "x", "total": 1, "linked_workspaces": workspaces,
+            "query": "x", "total": 1, "mode": "semantic", "linked_workspaces": workspaces,
             "results": [{"file_path": "src/a.rs", "start_line": 3, "project_id": "p-2",
                          "unverified": true, "content": "c".repeat(20_000)}],
         });
@@ -2972,6 +2972,9 @@ mod auto_mode_tests {
         assert_eq!(bounded["results"][0]["file_path"], "src/a.rs", "{bounded}");
         assert_eq!(bounded["results"][0]["project_id"], "p-2", "{bounded}");
         assert_eq!(bounded["results"][0]["unverified"], true, "{bounded}");
+        // And what the answer is: its mode and its total.
+        assert_eq!(bounded["mode"], "semantic", "{bounded}");
+        assert_eq!(bounded["total"], 1, "{bounded}");
     }
 
     #[test]
@@ -12317,6 +12320,309 @@ mod scope_widening_tests {
         assert_eq!(island, word, "island");
         let (question, _) = recommend_search_mode("is the upload size limit checked", None);
         assert_ne!(question, SearchMode::Keyword);
+    }
+
+    /// A client that has the text alone follows the text's own offsets
+    /// page by page and gets every row once, and an end: also when a row of
+    /// the head of the API's page is moved to the end of the answer (it
+    /// holds none of the query's words), and never with the text's last rows
+    /// or its offset line cut by the final size cut of the whole answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_texts_own_offsets_return_every_row_once_and_end() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        const ROWS: usize = 300;
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if !line.contains("/search/") {
+                return (404, json!({"error": "not found"}).to_string());
+            }
+            let request: Value = serde_json::from_str(body).unwrap_or_default();
+            let offset = request["offset"].as_u64().unwrap_or(0) as usize;
+            let limit = request["limit"].as_u64().unwrap_or(10) as usize;
+            let end = (offset + limit).min(ROWS);
+            let rows: Vec<Value> = (offset..end)
+                .map(|n| {
+                    let content = if n % 50 == 3 {
+                        format!("fn unrelated_helper_{n}() {{ {} }}", "z".repeat(260))
+                    } else {
+                        format!(
+                            "fn retry_budget_{n}() {{ /* retry budget */ {} }}",
+                            "y".repeat(240)
+                        )
+                    };
+                    json!({"id": format!("r{n}"), "file_path": format!("src/row_{n:03}.rs"),
+                           "start_line": 1, "score": 1.0 - n as f64 / 1_000.0, "content": content})
+                })
+                .collect();
+            let mut answer = json!({"results": rows, "total": ROWS});
+            if end < ROWS {
+                answer["next_offset"] = json!(end);
+                answer["has_more"] = json!(true);
+            }
+            (200, answer.to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let text_of_page = |arguments: Value| {
+            let tool = &tool;
+            async move {
+                let result =
+                    mcp_client::run_with_auth_override(key_only_auth(), || tool.execute(arguments))
+                        .await
+                        .expect("the search answers");
+                text_of(&result)
+            }
+        };
+        let listed = |text: &str| -> Vec<String> {
+            text.lines()
+                .filter_map(|line| {
+                    let (number, rest) = line.split_once(". ")?;
+                    number.trim().parse::<usize>().ok()?;
+                    let path = rest.split(':').next()?;
+                    path.starts_with("src/row_").then(|| path.to_string())
+                })
+                .collect()
+        };
+        let next_offset = |text: &str| -> Option<u64> {
+            text.lines().find_map(|line| {
+                let at = line.find("offset=")?;
+                line[at + "offset=".len()..]
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse()
+                    .ok()
+            })
+        };
+
+        // The header counts the rows the text lists, at every limit, and the
+        // final size cut never has to cut the text.
+        for limit in (10..=100).step_by(10) {
+            let text = text_of_page(json!({"query": "how is the retry budget spent per request",
+                "mode": "semantic", "limit": limit}))
+            .await;
+            assert!(
+                !text.contains("[WIRE_BUDGET]"),
+                "limit {limit}: {}",
+                &text[text.len().saturating_sub(300)..]
+            );
+            let rows = listed(&text).len();
+            let header = text
+                .lines()
+                .find(|line| line.contains(" results for "))
+                .unwrap_or_default();
+            if rows < ROWS {
+                assert!(
+                    header.starts_with(&format!("{rows} of ")),
+                    "limit {limit}: {header} ({rows} listed)"
+                );
+            }
+        }
+
+        for (mode, query) in [
+            ("hybrid", "retry budget"),
+            ("semantic", "how is the retry budget spent per request"),
+        ] {
+            let mut seen: Vec<String> = Vec::new();
+            let mut offset = 0u64;
+            let mut ended = false;
+            for _ in 0..200 {
+                let text = text_of_page(json!({"query": query, "mode": mode, "limit": 100,
+                    "offset": offset}))
+                .await;
+                assert!(!text.contains("[WIRE_BUDGET]"), "{mode} at {offset}");
+                let rows = listed(&text);
+                seen.extend(rows.iter().cloned());
+                match next_offset(&text) {
+                    Some(next) => {
+                        assert!(
+                            next > offset,
+                            "{mode}: no progress at {offset}: {} rows",
+                            rows.len()
+                        );
+                        offset = next;
+                    }
+                    None => {
+                        ended = true;
+                        break;
+                    }
+                }
+            }
+            assert!(ended, "{mode}: no end");
+            let mut unique = seen.clone();
+            unique.sort();
+            unique.dedup();
+            assert_eq!(unique.len(), seen.len(), "{mode}: a row came twice");
+            assert_eq!(seen.len(), ROWS, "{mode}: every row once");
+        }
+    }
+
+    /// Code that auto mode must not take for a pattern: a name ending in `$`
+    /// (an observable), Rust's `?` after a call, a bracket with a hyphen, a
+    /// star before a name, optional chaining before a property named like an
+    /// extension, a two-part namespace, a union type in a short query.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn code_with_the_marks_of_a_pattern_is_not_sent_to_pattern_mode() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({"results": [{"id": "", "file_path": "src/a.ts", "start_line": 1,
+                        "content": "x", "score": 0.5}], "total": 1})
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        for query in [
+            "destroy$",
+            "users$",
+            "isLoading$",
+            "parse_config()?",
+            "[data-testid]",
+            "dp[i-1]",
+            "*args",
+            "**kwargs",
+            "data?.json",
+            "App\\Services",
+            "const x: string|undefined",
+        ] {
+            let before = server.requests.lock().unwrap().len();
+            mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(json!({"query": query, "limit": 5}))
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{query}: {error:?}"));
+            let searches: Vec<String> = server.requests.lock().unwrap()[before..]
+                .iter()
+                .map(|(line, _)| line.clone())
+                .filter(|line| line.contains("/search/"))
+                .collect();
+            assert!(
+                searches
+                    .iter()
+                    .all(|line| !line.contains("/search/pattern")),
+                "{query}: {searches:?}"
+            );
+        }
+    }
+
+    /// An answer the API marks degraded (from a fallback ranking) says so
+    /// in one short line before its rows and in the structured answer, and
+    /// is never kept for a repeat; a normal answer says nothing of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_degraded_answer_says_so_and_is_not_kept() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                let mut answer = json!({"results": [
+                    {"id": "a", "file_path": "src/a.rs", "start_line": 3, "score": 0.9,
+                     "content": "fn degraded_probe_fn() {}"},
+                    {"id": "b", "file_path": "src/b.rs", "start_line": 9, "score": 0.8,
+                     "content": "degraded_probe_fn();"},
+                ], "total": 2, "project_index_state": "ready"});
+                if body.contains("degraded_") {
+                    answer["degraded"] = json!(true);
+                    answer["degradation_reason"] = json!("ranker_timeout");
+                }
+                return (200, answer.to_string());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let ask = |arguments: Value| {
+            let tool = &tool;
+            mcp_client::run_with_session_key(mcp_types::SessionKey::Local, move || async move {
+                let result = tool.execute(arguments).await.expect("the search answers");
+                (
+                    text_of(&result),
+                    result.structured_content.clone().expect("structured"),
+                )
+            })
+        };
+        let searches = || {
+            server
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(line, _)| line.contains("/search/"))
+                .count()
+        };
+        let unique = Uuid::new_v4().simple().to_string();
+        let query = format!("degraded_{unique}");
+        let before = searches();
+        let (text, structured) = ask(json!({"query": query, "mode": "keyword"})).await;
+        assert_eq!(structured["degraded"], true, "{structured}");
+        let notice = text.find("[DEGRADED]").unwrap_or_else(|| panic!("{text}"));
+        assert!(notice < text.find("src/a.rs").unwrap(), "{text}");
+        assert!(text.contains("ranker_timeout"), "{text}");
+        let (_, again) = ask(json!({"query": query, "mode": "keyword"})).await;
+        assert_eq!(again["degraded"], true, "{again}");
+        assert_eq!(searches() - before, 2, "a degraded answer was replayed");
+
+        let (text, structured) =
+            ask(json!({"query": format!("healthy_{unique}"), "mode": "keyword"})).await;
+        assert!(structured.get("degraded").is_none(), "{structured}");
+        assert!(!text.contains("[DEGRADED]"), "{text}");
+    }
+
+    /// Minimal is where a row is: a row without a path keeps its location
+    /// and no `title`, which can hold a line of source.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_minimal_row_without_a_path_carries_no_title() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({"results": [{"id": "x", "location": "parser:18",
+                        "title": "let secret = compute_token_body();"}], "total": 1})
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "compute_token", "mode": "keyword",
+                                "output_format": "minimal"}))
+        })
+        .await
+        .expect("the search answers");
+        let structured = result.structured_content.clone().expect("structured");
+        assert_eq!(
+            structured["results"][0]["location"], "parser:18",
+            "{structured}"
+        );
+        assert!(
+            structured["results"][0].get("title").is_none(),
+            "{structured}"
+        );
     }
 
     /// An exhaustive search of an identifier that names no format resolves

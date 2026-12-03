@@ -1243,25 +1243,19 @@ impl Sandbox {
         api: &Api,
         limit: std::time::Duration,
     ) -> Option<String> {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"))
-            .args(["hook", hook, "--contextstream-managed-hook=v1"])
-            .env_clear()
-            .env("HOME", self.home.path())
-            .env("CLAUDE_CONFIG_DIR", self.home.path().join(".claude"))
-            .env("CONTEXTSTREAM_API_URL", api.url.as_str())
-            .env("CONTEXTSTREAM_API_KEY", "loopback-test-key")
-            .current_dir(self.home.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.to_string().as_bytes())
-            .unwrap();
+        self.hook_within_at(hook, input, &api.url, &[], limit)
+    }
+
+    /// [`Sandbox::hook_within`] against the API at `url`, with `env` added.
+    fn hook_within_at(
+        &self,
+        hook: &str,
+        input: Value,
+        url: &str,
+        env: &[(&str, &str)],
+        limit: std::time::Duration,
+    ) -> Option<String> {
+        let mut child = self.spawn_hook(hook, input, url, env);
         let deadline = std::time::Instant::now() + limit;
         while child.try_wait().unwrap().is_none() {
             if std::time::Instant::now() >= deadline {
@@ -1278,6 +1272,39 @@ impl Sandbox {
             String::from_utf8_lossy(&output.stderr)
         );
         Some(String::from_utf8(output.stdout).unwrap())
+    }
+
+    /// One hook process, its input written, its output not read yet.
+    fn spawn_hook(
+        &self,
+        hook: &str,
+        input: Value,
+        url: &str,
+        env: &[(&str, &str)],
+    ) -> std::process::Child {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"));
+        command
+            .args(["hook", hook, "--contextstream-managed-hook=v1"])
+            .env_clear()
+            .env("HOME", self.home.path())
+            .env("CLAUDE_CONFIG_DIR", self.home.path().join(".claude"))
+            .env("CONTEXTSTREAM_API_URL", url)
+            .env("CONTEXTSTREAM_API_KEY", "loopback-test-key")
+            .current_dir(self.home.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let mut child = command.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        child
     }
 }
 
@@ -1505,4 +1532,246 @@ fn codex_session_start_and_first_prompt_are_unchanged() {
             "what Codex is sent at {name} changed"
         );
     }
+}
+
+/// An address that takes connections and never answers them: a hook that
+/// asks it anything waits until its own time limits.
+fn silent_api() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming().flatten() {
+            held.push(stream);
+        }
+    });
+    url
+}
+
+/// A session start on `source` for `session`, as Claude Code sends it.
+fn session_start_input(sandbox: &Sandbox, session: &str, source: &str) -> Value {
+    json!({
+        "hook_event_name": "SessionStart",
+        "session_id": session,
+        "source": source,
+        "cwd": sandbox.home.path(),
+    })
+}
+
+/// A session whose standing window is open: session start, then a prompt
+/// that printed its guidance.
+fn open_window(sandbox: &Sandbox, api: &Api, session: &str) {
+    sandbox.session_start(api, session);
+    sandbox.prompt_context(api, session);
+    let (_, state) = sandbox.only_state();
+    assert_ne!(
+        state["standing_window_started_unix_ms"],
+        json!(0),
+        "{state}"
+    );
+}
+
+/// The standing lines of [`HookText::new`], every one of which a prompt
+/// delivered in full carries.
+fn standing_lines() -> Vec<String> {
+    let text = HookText::new();
+    let mut lines = text.preferences.clone();
+    lines.push(COACHING_HEADER.to_string());
+    lines.extend(text.coaching.iter().cloned());
+    lines
+}
+
+/// A compaction's session start that is stopped before it prints anything
+/// (here: while it waits for an API that never answers) has still told the
+/// session that what the prompt hook showed before is gone: the next prompt
+/// carries its guidance in full, with no "shown earlier" line.
+#[test]
+fn compact_session_start_killed_before_printing_leaves_next_prompt_full() {
+    let api = Api::start(&HookText::new());
+    let sandbox = Sandbox::new();
+    sandbox.set_up_for_claude_code();
+    let session = "killed-before-print";
+    open_window(&sandbox, &api, session);
+
+    let started = sandbox.hook_within_at(
+        "session-start",
+        session_start_input(&sandbox, session, "compact"),
+        &silent_api(),
+        &[],
+        std::time::Duration::from_millis(2_000),
+    );
+    assert_eq!(started, None, "the session start was to be stopped first");
+
+    let next = sandbox.prompt_context(&api, session);
+    for line in standing_lines() {
+        assert!(next.contains(line.as_str()), "{line}: {next}");
+    }
+    assert!(!next.contains("Standing guidance ("), "{next}");
+}
+
+/// A compaction's session start that is stopped after it printed and before
+/// it recorded the new window (here: while it waits for the session's state,
+/// which another process holds) leaves the next prompt in full too.
+#[test]
+fn compact_session_start_killed_after_printing_leaves_next_prompt_full() {
+    use fs2::FileExt;
+    use std::io::BufRead;
+    let api = Api::start(&HookText::new());
+    let sandbox = Sandbox::new();
+    sandbox.set_up_for_claude_code();
+    let session = "killed-after-print";
+    open_window(&sandbox, &api, session);
+
+    let (state, _) = sandbox.only_state();
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(state.with_extension("lock"))
+        .unwrap();
+    lock.lock_exclusive().unwrap();
+    let mut child = sandbox.spawn_hook(
+        "session-start",
+        session_start_input(&sandbox, session, "compact"),
+        &api.url,
+        &[],
+    );
+    let mut printed = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut printed)
+        .unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    lock.unlock().unwrap();
+    let printed = context_of(&printed);
+    assert!(printed.contains(COACHING_HEADER), "{printed}");
+
+    let next = sandbox.prompt_context(&api, session);
+    for line in standing_lines() {
+        assert!(next.contains(line.as_str()), "{line}: {next}");
+    }
+    assert!(!next.contains("Standing guidance ("), "{next}");
+}
+
+/// The session-start hook's record that the session still has to call
+/// `init` waits no longer than the hook's one-second budget: a session start
+/// whose init gate another process holds still prints, and in time.
+#[test]
+fn session_start_prints_while_the_init_gate_is_held() {
+    use fs2::FileExt;
+    let text = HookText::new();
+    let api = Api::start(&text);
+    let sandbox = Sandbox::new();
+    sandbox.set_up_for_claude_code();
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(
+            sandbox
+                .home
+                .path()
+                .join(".contextstream/session-init-state.lock"),
+        )
+        .unwrap();
+    lock.lock_exclusive().unwrap();
+    let begun = std::time::Instant::now();
+    let started = sandbox.hook_within(
+        "session-start",
+        session_start_input(&sandbox, "gate-held", "startup"),
+        &api,
+        HOOK_LIMIT,
+    );
+    let took = begun.elapsed();
+    lock.unlock().unwrap();
+    let started = context_of(&started.unwrap_or_else(|| {
+        panic!("session start printed nothing within {HOOK_LIMIT:?} while the init gate was held")
+    }));
+    assert!(started.contains(text.preferences[0].as_str()), "{started}");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
+/// A prompt in a session with a live run open records the prompt on the
+/// run's state within the hook's one-second budget: a prompt whose run state
+/// another process holds still prints its guidance, and in time.
+#[test]
+fn a_prompt_prints_while_its_run_state_is_held() {
+    use fs2::FileExt;
+    use sha2::{Digest, Sha256};
+    let text = HookText::new();
+    let api = Api::start(&text);
+    let sandbox = Sandbox::new();
+    sandbox.set_up_for_claude_code();
+    let session = "run-held";
+    let digest = hex::encode(Sha256::digest(session.as_bytes()));
+    let runs = sandbox.home.path().join(".contextstream/run-progress");
+    std::fs::create_dir_all(&runs).unwrap();
+    let state = runs.join(format!("{}.json", &digest[..32]));
+    std::fs::write(
+        &state,
+        json!({
+            "cwd": sandbox.home.path(),
+            "runs": [{"workspace_id": WORKSPACE, "project_id": PROJECT, "started_ms": 1}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(state.with_extension("lock"))
+        .unwrap();
+    lock.lock_exclusive().unwrap();
+    let begun = std::time::Instant::now();
+    let prompt = sandbox.hook_within_at(
+        "user-prompt-submit",
+        json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": session,
+            "cwd": sandbox.home.path(),
+            "prompt": "Explain this module.",
+        }),
+        &api.url,
+        &[("CONTEXTSTREAM_RUN_PROGRESS_AUTO", "on")],
+        HOOK_LIMIT,
+    );
+    let took = begun.elapsed();
+    lock.unlock().unwrap();
+    let prompt = context_of(&prompt.unwrap_or_else(|| {
+        panic!("the prompt printed nothing within {HOOK_LIMIT:?} while its run state was held")
+    }));
+    assert!(prompt.contains(text.preferences[0].as_str()), "{prompt}");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
+/// What session start prints is taken as shown only while the hook has
+/// reason to believe a host shows it whole. A text longer than the
+/// 10,000 bytes a host is known to pass whole (a large restore, many
+/// standing rules) marks nothing as delivered: the first prompt carries the
+/// standing rules again.
+#[test]
+fn a_session_start_too_long_to_be_shown_whole_marks_nothing_delivered() {
+    let mut text = HookText::new();
+    text.preferences = (1..=60)
+        .map(|n| {
+            format!(
+                "[PREFERENCE] style: rule_{n}: {{\"value\":\"{}\"}}",
+                "choose the plain word ".repeat(8)
+            )
+        })
+        .collect();
+    let api = Api::start(&text);
+    let sandbox = Sandbox::new();
+    sandbox.set_up_for_claude_code();
+    let started = sandbox.session_start(&api, "long-start");
+    assert!(started.len() > 10_000, "{} bytes", started.len());
+    for line in &text.preferences {
+        assert!(started.contains(line.as_str()), "{line}");
+    }
+    let first = sandbox.prompt_context(&api, "long-start");
+    for line in &text.preferences {
+        assert!(first.contains(line.as_str()), "the prompt left out {line}");
+    }
+    assert!(!first.contains("Standing guidance ("), "{first}");
 }

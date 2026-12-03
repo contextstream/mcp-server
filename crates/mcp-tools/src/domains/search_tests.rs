@@ -15051,6 +15051,38 @@ mod scope_widening_tests {
         );
     }
 
+    /// A request that names no mode leaves the mode to the tool when the
+    /// workspace has no default mode, and as much when its default is
+    /// `auto`: both are asked of the graph. A workspace whose default is
+    /// another mode is not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_workspace_default_of_auto_is_served_as_no_default_is() {
+        for (default, served) in [
+            (None, true),
+            (Some("auto"), true),
+            (Some("Auto"), true),
+            (Some("keyword"), false),
+            (Some("hybrid"), false),
+        ] {
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let server = graph_server(project, workspace, Arc::new(graph_fixture()), "completed");
+            let (tool, session) = gateway_tool(&server.base_url);
+            session
+                .initialize(
+                    Some(workspace),
+                    Some(project),
+                    None,
+                    default.map(str::to_string),
+                )
+                .await;
+            let take = take(&tool, &server, json!({"query": "who calls handle_request"})).await;
+            assert_eq!(take.graph_answered(), served, "{default:?}: {}", take.text);
+            if !served {
+                assert_eq!(graph_requests(&server), Vec::new(), "{default:?}");
+            }
+        }
+    }
+
     /// N7: a status already known to say the graph is being built sends no
     /// usages request.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

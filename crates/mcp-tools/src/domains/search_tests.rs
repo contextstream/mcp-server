@@ -8867,7 +8867,9 @@ mod scope_widening_tests {
                     ],
                     "total":3, "project_index_state":"ready",
                     "fallback_used":false, "fallback_reason":"exact_literal",
-                    "literal_match":{"complete":true,"found":true,"statement":"3 indexed matching lines."}
+                    "literal_match":{"query":"quasarTune","text":"quasarTune","found":true,
+                        "whole_query":true,"case_sensitive":true,"files":2,"lines":3,
+                        "complete":true,"statement":"3 indexed matching lines."}
                 }).to_string());
             }
             if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
@@ -8899,7 +8901,8 @@ mod scope_widening_tests {
         let structured = result.structured_content.as_ref().unwrap();
         let rows = structured["results"].as_array().unwrap();
         assert_eq!(rows.len(), 3, "{}", text_of(&result));
-        assert_eq!(rows[0]["content"], "indexed quasarTune");
+        // An exact-text row's verified line is its `snippet`.
+        assert_eq!(rows[0]["snippet"], "indexed quasarTune");
         assert_eq!(rows[1]["start_line"], 3);
         assert!(rows[2]["file_path"]
             .as_str()
@@ -17731,7 +17734,7 @@ mod scope_widening_tests {
                 "function f() {\n  return false;\n}\nfunction g() {\n  save();\n}\n",
             )
             .await;
-            assert!(text.starts_with("2 results"), "{text}");
+            assert!(text.contains("2 results for \"save\" (refactor"), "{text}");
             let line2 = text
                 .lines()
                 .find(|line| line.contains("src/a.js:2"))
@@ -17742,9 +17745,12 @@ mod scope_widening_tests {
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            assert_eq!(rows.len(), 2, "{structured}");
-            assert_eq!(rows[0]["start_line"], 2, "{structured}");
-            assert_eq!(rows[1]["start_line"], 5, "{structured}");
+            let mut lines: Vec<i64> = rows
+                .iter()
+                .filter_map(|row| row["start_line"].as_i64())
+                .collect();
+            lines.sort_unstable();
+            assert_eq!(lines, vec![2, 5], "{structured}");
             assert_eq!(structured["total"], 2, "{structured}");
         }
 

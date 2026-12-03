@@ -1,4 +1,24 @@
 //! Search domain tools: semantic, hybrid, keyword, pattern, exhaustive, refactor, team.
+//!
+//! A line of text is shown beside a place (in the text answer, and as a
+//! row's `snippet` in the structured one) only when the tool itself has
+//! verified, on the text it is about to show, that the text holds the query
+//! the way the mode matches it; otherwise the row is its place only. No
+//! fold that "probably" matches stands in for that check:
+//!
+//! - exhaustive: the literal text the answer matched, as written, or
+//!   ignoring case only when the answer says the match ignored case;
+//! - refactor: the identifier at identifier boundaries, in one of the
+//!   written forms the API's refactor lane builds for it;
+//! - a text the API cut (its first 100 characters and `...`) is checked on
+//!   the part it sent; a match past the cut leaves the row its place only,
+//!   and the answer counts it;
+//! - a keyword row the API built as one matching line: the literal text,
+//!   as for exhaustive.
+//!
+//! Ranked rows (keyword chunks, hybrid, semantic, pattern) keep their
+//! preview of the chunk around their place; it is not presented as the
+//! matching line.
 
 use crate::domains::search_query_kind::{classify_query, quoted_literal, QueryKind};
 use async_trait::async_trait;
@@ -4536,13 +4556,14 @@ fn prefers_hybrid_for_code_location_query(query: &str) -> bool {
     has_code_terms && (has_location_intent || has_bugfix_terms)
 }
 
-/// Whether the API's refactor lane takes `query` as a bare identifier: the
-/// API keeps a refactor search on that lane when the query, trimmed, starts
-/// with an ASCII letter or `_` and goes on with ASCII letters, digits or `_`,
-/// of any length (`x`, `save`, `lock_key`, `lockKey`); anything else (`123`,
-/// a phrase) it sends to a ranked search. This is the rule an explicit
-/// refactor search uses; auto mode keeps `is_identifier_query`, a stricter
-/// guess at what text names a symbol.
+/// Whether `query` is a bare identifier in the API's refactor rule: trimmed,
+/// an ASCII letter or `_`, then ASCII letters, digits or `_`, of any length
+/// (`x`, `save`, `lock_key`, `lockKey`; not `123`). This is the bare-
+/// identifier part of the rule only: the API also keeps `$name`,
+/// `module.member` and `Type::member` on its refactor lane as symbols, and
+/// those are not in scope for line rows and the larger first page here. A
+/// refactor search the caller named uses it; a mode the tool chose keeps
+/// `is_identifier_query`, a stricter guess at what text names a symbol.
 fn is_api_bare_identifier(query: &str) -> bool {
     let mut chars = query.trim().chars();
     chars
@@ -4671,7 +4692,22 @@ fn recommend_search_mode(query: &str, default_mode: Option<&str>) -> (SearchMode
 }
 
 /// Suggest output format for token-efficient responses.
+/// For a mode the caller named (the tests' entry point).
+#[cfg(test)]
 fn suggest_output_format(query: &str, mode: SearchMode) -> Option<&'static str> {
+    suggest_output_format_for(query, mode, true)
+}
+
+/// [`suggest_output_format`] for a mode the caller named (`explicit`) or one
+/// the tool chose (auto, or a workspace or project default). Only a named
+/// refactor takes the API's bare-identifier rule; a chosen one keeps the
+/// request it had before (line rows only for what `is_identifier_query`
+/// calls an identifier).
+fn suggest_output_format_for(
+    query: &str,
+    mode: SearchMode,
+    explicit: bool,
+) -> Option<&'static str> {
     let lower = query.trim().to_lowercase();
     if is_count_query(&lower) {
         return Some("count");
@@ -4681,7 +4717,7 @@ fn suggest_output_format(query: &str, mode: SearchMode) -> Option<&'static str> 
     // are asked for as `minimal` rows (each carries its line), so the answer
     // reads like grep (see `exact_text_line_rows`). Anything else the API
     // sends to a ranked search, which keeps the request it had.
-    if mode == SearchMode::Refactor {
+    if mode == SearchMode::Refactor && explicit {
         if is_api_bare_identifier(query) {
             return Some("minimal");
         }
@@ -4690,6 +4726,7 @@ fn suggest_output_format(query: &str, mode: SearchMode) -> Option<&'static str> 
 
     if is_identifier_query(query) {
         return match mode {
+            SearchMode::Refactor => Some("minimal"),
             // Exhaustive promises every matching line with its true line
             // number; "paths" made the API answer one bare path per file
             // (#382). The API's "minimal" rows are small and carry each
@@ -4703,9 +4740,21 @@ fn suggest_output_format(query: &str, mode: SearchMode) -> Option<&'static str> 
     None
 }
 
+/// For a mode the caller named (the tests' entry point).
+#[cfg(test)]
 fn resolve_output_preferences(
     input: &SearchInput,
     requested_mode: SearchMode,
+) -> (Option<String>, Option<bool>) {
+    resolve_output_preferences_for(input, requested_mode, true)
+}
+
+/// [`resolve_output_preferences`] for a mode the caller named (`explicit`)
+/// or one the tool chose; see [`suggest_output_format_for`].
+fn resolve_output_preferences_for(
+    input: &SearchInput,
+    requested_mode: SearchMode,
+    explicit: bool,
 ) -> (Option<String>, Option<bool>) {
     let explicit_output = input.output_format.clone();
     let explicit_full = explicit_output
@@ -4738,7 +4787,8 @@ fn resolve_output_preferences(
         Some("full".to_string())
     } else {
         explicit_output.or_else(|| {
-            suggest_output_format(&input.query, requested_mode).map(|value| value.to_string())
+            suggest_output_format_for(&input.query, requested_mode, explicit)
+                .map(|value| value.to_string())
         })
     };
 
@@ -4816,85 +4866,225 @@ fn exact_rows_are_scanned_lines(
     }
 }
 
-/// Whether a row's line holds the searched text, ignoring case, white space,
-/// `_`, `-` and `.` (refactor also finds `lock_key` or `lock key` for
-/// `lockKey`). A line the API cut before the text does not.
-fn exact_line_holds_text(line: &str, needle: &str) -> bool {
-    let fold = |text: &str| -> String {
-        text.chars()
-            .filter(|c| !(c.is_whitespace() || matches!(c, '_' | '-' | '.')))
-            .flat_map(char::to_lowercase)
-            .collect()
-    };
-    let needle = fold(needle.trim());
-    needle.is_empty() || fold(line).contains(&needle)
+/// Whether `line` holds the literal text an exhaustive answer matched: as
+/// written, or ignoring case only when the answer says the match ignored
+/// case. An empty text verifies nothing.
+fn exhaustive_line_holds_text(line: &str, text: &str, ignoring_case: bool) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    if ignoring_case {
+        line.to_lowercase().contains(&text.to_lowercase())
+    } else {
+        line.contains(text)
+    }
 }
 
-/// Keep on each row of an exact-text answer only a text that is its line:
-/// one line, trimmed and cut to the bound, and only when the rows are
-/// scanned lines. A line must hold the searched text, with one exception: a
-/// refactor line the API sent, whole, is a usage it matched in another
-/// written form and is kept. A line read from the local checkout (a file
-/// changed since it was indexed) gets no such exception: the API never saw
-/// it, so it is kept only when it holds the name, else the row is its place
-/// (the index still has the usage there; the checkout may not). Every other
-/// row is its place
-/// alone, in the text and in the structured answer. Returns how many rows
-/// lost a line that did not hold the text (the API sends a line's first 100
-/// characters, so on a long line the text can be past them).
+/// The words of an identifier, lowercase, as the API's refactor lane splits
+/// them: at `_`, `-`, white space, `/`, `\`, `.` and `:`, before a capital
+/// that follows a lowercase letter or a digit, and before the last capital
+/// of a run that a lowercase letter follows (`HTTPServer` is `http`,
+/// `server`).
+fn identifier_words(identifier: &str) -> Vec<String> {
+    let chars: Vec<char> = identifier.chars().collect();
+    let mut words = Vec::new();
+    let mut current = String::new();
+    for (index, &ch) in chars.iter().enumerate() {
+        if matches!(ch, '_' | '-' | ' ' | '/' | '\\' | '.' | ':') || ch.is_whitespace() {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        let previous = index.checked_sub(1).map(|i| chars[i]);
+        let next = chars.get(index + 1).copied();
+        let after_lower_or_digit =
+            previous.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+        let after_upper = previous.is_some_and(|c| c.is_ascii_uppercase());
+        let before_lower = next.is_some_and(|c| c.is_ascii_lowercase());
+        if !current.is_empty()
+            && ch.is_ascii_uppercase()
+            && (after_lower_or_digit || (after_upper && before_lower))
+        {
+            words.push(std::mem::take(&mut current));
+        }
+        current.push(ch.to_ascii_lowercase());
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+/// The written forms the API's refactor lane looks for when it is given a
+/// bare identifier: the name as given, its words joined by `_`, by `-` and by
+/// nothing, in PascalCase and in camelCase, and the name with `_` and `-`
+/// swapped. The case of a form matters only when the name is all capitals
+/// (`MAX_SIZE`); otherwise the forms match ignoring case. A name with no
+/// words (`_`) has no forms.
+fn refactor_identifier_forms(identifier: &str) -> (Vec<String>, bool) {
+    let name = identifier.trim();
+    let words = identifier_words(name);
+    if words.is_empty() {
+        return (Vec::new(), false);
+    }
+    let case_sensitive = !name.chars().any(char::is_whitespace)
+        && name.chars().any(|c| c.is_ascii_uppercase())
+        && !name.chars().any(|c| c.is_ascii_lowercase());
+    let pascal: String = words
+        .iter()
+        .map(|word| {
+            let mut chars = word.chars();
+            chars
+                .next()
+                .map(|first| first.to_ascii_uppercase().to_string() + chars.as_str())
+                .unwrap_or_default()
+        })
+        .collect();
+    let camel = {
+        let mut chars = pascal.chars();
+        chars
+            .next()
+            .map(|first| first.to_ascii_lowercase().to_string() + chars.as_str())
+            .unwrap_or_default()
+    };
+    let mut forms = vec![
+        name.to_string(),
+        words.join("_"),
+        words.join("-"),
+        words.join(""),
+        pascal,
+        camel,
+        name.replace('_', "-"),
+        name.replace('-', "_"),
+    ];
+    let key = |form: &String| {
+        if case_sensitive {
+            form.clone()
+        } else {
+            form.to_ascii_lowercase()
+        }
+    };
+    let mut seen = HashSet::new();
+    forms.retain(|form| !form.is_empty() && seen.insert(key(form)));
+    (forms, case_sensitive)
+}
+
+/// Whether `line` holds a usage of the bare identifier `name` as the API's
+/// refactor lane matches one: one of its written forms
+/// ([`refactor_identifier_forms`]) at identifier boundaries, so the
+/// characters next to it are not letters, digits or `_` (`lock_key` and
+/// `LockKey` hold `lockKey`; `lock.key`, `unlockKeyring` and prose do not).
+fn refactor_line_holds_usage(line: &str, name: &str) -> bool {
+    let (forms, case_sensitive) = refactor_identifier_forms(name);
+    let word_char = |c: char| c.is_alphanumeric() || c == '_';
+    forms.iter().any(|form| {
+        let form = form.as_bytes();
+        line.char_indices().any(|(start, _)| {
+            let end = start + form.len();
+            let Some(candidate) = line.as_bytes().get(start..end) else {
+                return false;
+            };
+            let same = if case_sensitive {
+                candidate == form
+            } else {
+                candidate.eq_ignore_ascii_case(form)
+            };
+            same && line.is_char_boundary(end)
+                && !line[..start].chars().next_back().is_some_and(word_char)
+                && !line[end..].chars().next().is_some_and(word_char)
+        })
+    })
+}
+
+/// Where a row's text came from: the local checkout, or the index.
+fn row_text_is_local(row: &mcp_types::api::SearchResult) -> bool {
+    row.origin.as_deref() == Some("local_overlay_filesystem")
+        || row_local_source(row.metadata.as_ref()).is_some()
+        || row
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("source"))
+            .and_then(Value::as_str)
+            == Some("local_working_tree")
+}
+
+/// The part of a text the reader sees that the answer can vouch for: the
+/// text without the ellipsis the API (`...`, after the first 100 characters
+/// of a long line) or this tool (`…`, at its row bound) put after a cut.
+fn visible_part(text: &str, api_cut: bool) -> &str {
+    let text = text.strip_suffix('…').unwrap_or(text);
+    if api_cut {
+        text.strip_suffix("...").unwrap_or(text)
+    } else {
+        text
+    }
+}
+
+/// Keep on each row of an exact-text answer only a text the tool verified,
+/// on the very text it will show, as holding the query the way the mode
+/// matches it (see the module doc). Exhaustive: the literal text the answer
+/// matched, ignoring case only when the answer says so. Refactor: a usage of
+/// the identifier at identifier boundaries, in a written form the API's
+/// refactor lane builds. A text the API cut (its first 100 characters and
+/// `...`) is checked on that visible part only. A text read from the local
+/// checkout is checked as it stands, blank or empty included, and never
+/// falls back to the index's. Every other row is its place alone, in both
+/// halves of the answer; a verified text is kept in `snippet`. Returns how
+/// many rows with a text from the index lost it.
 fn keep_exact_line_texts(
     result: &mut SearchResponse,
     executed_mode: SearchMode,
     query: &str,
 ) -> usize {
     let scanned = exact_rows_are_scanned_lines(result, executed_mode, query);
-    let needle = result
-        .literal_match
-        .as_ref()
+    let literal = result.literal_match.as_ref();
+    let literal_text = literal
         .and_then(|literal| literal.get("text"))
         .and_then(Value::as_str)
-        .filter(|text| !text.trim().is_empty())
-        .unwrap_or(query)
+        .unwrap_or_default()
         .to_string();
+    let ignoring_case = literal
+        .and_then(|literal| literal.get("case_sensitive"))
+        .and_then(Value::as_bool)
+        == Some(false);
+    let verifies = |visible: &str| match executed_mode {
+        SearchMode::Exhaustive => exhaustive_line_holds_text(visible, &literal_text, ignoring_case),
+        SearchMode::Refactor => refactor_line_holds_usage(visible, query),
+        _ => false,
+    };
     let mut cut = 0usize;
     for row in result
         .results
         .iter_mut()
         .filter(|row| !is_memory_result(row))
     {
-        let from_content = row
-            .content
-            .as_deref()
-            .is_some_and(|content| !content.trim().is_empty());
-        let raw = row
-            .content
-            .as_deref()
-            .filter(|_| from_content)
-            .or(row.snippet.as_deref());
-        // The API's `minimal` snippet of a longer line: 100 characters, then
-        // `...`. Text read from the checkout (`content`) is whole.
-        let cut_by_api = !from_content
-            && raw.is_some_and(|raw| {
-                let raw = raw.trim_end_matches(['\n', '\r']);
-                raw.ends_with("...") && raw.chars().count() > 100
-            });
-        let line = raw.filter(|_| scanned).and_then(exact_line_of);
+        let local = row_text_is_local(row);
+        let raw = if local {
+            row.content.clone().unwrap_or_default()
+        } else {
+            row.content
+                .clone()
+                .filter(|content| !content.trim().is_empty())
+                .or_else(|| row.snippet.clone())
+                .unwrap_or_default()
+        };
         row.content = None;
         row.snippet = None;
-        let other_form = executed_mode == SearchMode::Refactor && !from_content && !cut_by_api;
-        match line {
-            Some(line) if other_form || exact_line_holds_text(&line, &needle) => {
-                if from_content {
-                    row.content = Some(line);
-                } else {
-                    row.snippet = Some(line);
-                }
-            }
-            // A line read from the checkout without the name: the file changed
-            // since it was indexed, which the cut clause does not describe.
-            Some(_) if from_content => {}
-            Some(_) => cut += 1,
-            None => {}
+        if !scanned {
+            continue;
+        }
+        let raw = raw.trim_end_matches(['\n', '\r']);
+        // The API's `minimal` snippet of a longer line: 100 characters, then
+        // `...`. Text read from the checkout is whole.
+        let api_cut = !local && raw.ends_with("...") && raw.chars().count() > 100;
+        let Some(shown) = exact_line_of(raw) else {
+            continue;
+        };
+        if verifies(visible_part(&shown, api_cut)) {
+            row.snippet = Some(shown);
+        } else if !local {
+            cut += 1;
         }
     }
     cut
@@ -8402,6 +8592,70 @@ fn format_exact_line_row(
     Some(format!("{}  {}{}", &head[..end], text, &head[end..]))
 }
 
+/// A keyword row the API built as one matching line keeps as its `content`
+/// only that line, trimmed and cut to the row bound, and only when the tool
+/// verifies on it the literal text the answer matched; otherwise it has no
+/// text, in either half of the answer. Ranked chunk rows are left as they are.
+fn keep_verified_keyword_line_texts(result: &mut SearchResponse) {
+    let literal = result.literal_match.as_ref();
+    let text = literal
+        .and_then(|literal| literal.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let answer_ignores_case = literal
+        .and_then(|literal| literal.get("case_sensitive"))
+        .and_then(Value::as_bool)
+        == Some(false);
+    for row in result
+        .results
+        .iter_mut()
+        .filter(|row| !is_memory_result(row) && is_literal_line_row(row))
+    {
+        let Some(content) = row.content.as_deref() else {
+            continue;
+        };
+        let ignoring_case = answer_ignores_case
+            || row
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("literal_match"))
+                .and_then(Value::as_str)
+                == Some("ignoring_case");
+        row.content = exact_line_of(content).filter(|shown| {
+            exhaustive_line_holds_text(visible_part(shown, false), &text, ignoring_case)
+        });
+    }
+}
+
+/// A keyword row the API built as one matching line, as a grep row, when
+/// the tool verifies on the line it shows the literal text the answer
+/// matched (ignoring case only when the answer or the row says so). `None`
+/// otherwise.
+fn format_verified_keyword_line_row(
+    index: usize,
+    item: &mcp_types::api::SearchResult,
+    result: &SearchResponse,
+) -> Option<String> {
+    let literal = result.literal_match.as_ref()?;
+    let text = literal.get("text").and_then(Value::as_str)?;
+    let ignoring_case = literal.get("case_sensitive").and_then(Value::as_bool) == Some(false)
+        || item
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("literal_match"))
+            .and_then(Value::as_str)
+            == Some("ignoring_case");
+    let shown = item.content.as_deref().and_then(exact_line_of)?;
+    if !exhaustive_line_holds_text(visible_part(&shown, false), text, ignoring_case) {
+        return None;
+    }
+    let mut verified = item.clone();
+    verified.content = Some(shown);
+    verified.snippet = None;
+    format_exact_line_row(index, &verified, false)
+}
+
 /// What the first line of an exact-text answer that does not hold every row
 /// adds: the offset and limit of the next call. It asks for no more than one
 /// answer carries ([`EXACT_TEXT_FIRST_PAGE_ROWS`]), so the rest comes in one
@@ -9395,6 +9649,16 @@ fn prune_deleted_file_results(response: &mut SearchResponse, folder_path: &Path)
     removed
 }
 
+/// Refresh the rows of an answer from the local checkout.
+///
+/// Ranked rows are pointers into a file: a row whose
+/// indexed line no longer holds a query word is moved to the first line that
+/// does, and rows of deleted files are dropped. That is safe there because a
+/// ranked row claims only "look here", its text is a preview of the chunk
+/// around the place, and the caller reads the file before acting on it.
+///
+/// Exact-text line rows claim a usage at a place, and are refreshed by
+/// [`refresh_line_rows_in_place`] instead.
 fn refresh_indexed_result_snippets_from_local_files(
     response: &mut SearchResponse,
     folder_path: &Path,
@@ -9461,6 +9725,59 @@ fn refresh_indexed_result_snippets_from_local_files(
         mark_local_overlay(item);
     }
 
+    refreshed
+}
+
+/// Refresh exact-text line rows from the local checkout. Their place and
+/// their number are the index's: no row moves, none is dropped and the total
+/// is untouched. Each row's `content` becomes the local line at that place
+/// exactly, blank or empty if that is what stands there (empty when the file
+/// is gone), and the row is marked local, so the answer shows it only if
+/// that line verifies (see `keep_exact_line_texts`) and never falls back to
+/// the index's text for a line the checkout changed.
+fn refresh_line_rows_in_place(response: &mut SearchResponse, folder_path: &Path) -> usize {
+    if !folder_path.is_dir() {
+        return 0;
+    }
+    let mut refreshed = 0usize;
+    for item in response.results.iter_mut() {
+        if is_memory_result(item) {
+            continue;
+        }
+        let Some(file_path) = item.file_path.as_deref() else {
+            continue;
+        };
+        let Some(local_path) = local_result_path(folder_path, file_path) else {
+            continue;
+        };
+        let relative = local_path.strip_prefix(folder_path).unwrap_or(&local_path);
+        if is_artifact_like_path(&relative.to_string_lossy()) {
+            continue;
+        }
+        let Some(index) = item
+            .start_line
+            .filter(|line| *line > 0)
+            .map(|line| (line - 1) as usize)
+        else {
+            continue;
+        };
+        let local_line = match std::fs::metadata(&local_path) {
+            // Gone from the checkout: nothing stands at the place.
+            Err(_) => String::new(),
+            Ok(metadata) if !metadata.is_file() || metadata.len() > LOCAL_KEYWORD_MAX_FILE_SIZE => {
+                continue;
+            }
+            Ok(_) => match std::fs::read_to_string(&local_path) {
+                Ok(content) => content.lines().nth(index).unwrap_or_default().to_string(),
+                Err(_) => continue,
+            },
+        };
+        if item.content.as_deref() != Some(local_line.as_str()) {
+            refreshed += 1;
+        }
+        item.content = Some(local_line);
+        mark_local_overlay(item);
+    }
     refreshed
 }
 
@@ -14790,7 +15107,7 @@ impl SearchTool {
         let include_memory = Some(memory_decision.enabled);
         let config = self.client.config().await;
         let (mut resolved_output_format, resolved_include_content) =
-            resolve_output_preferences(&input, requested_mode);
+            resolve_output_preferences_for(&input, requested_mode, !mode_auto_selected);
         // Exact-text rows read like grep's: the API is asked for `minimal`
         // rows (each carries its line) while the answer's format stays
         // unnamed, so the text and the structured answer keep each line.
@@ -16129,13 +16446,19 @@ impl SearchTool {
                 let content_max_chars = resolved_content_max_chars.max(50) as usize;
                 let mut local_enrichment_count = 0usize;
 
-                let refreshed_count = refresh_indexed_result_snippets_from_local_files(
-                    &mut result,
-                    &folder,
-                    &input.query,
-                    context_lines,
-                    content_max_chars,
-                );
+                let refreshed_count = if exact_line_rows
+                    && matches!(executed_mode, SearchMode::Exhaustive | SearchMode::Refactor)
+                {
+                    refresh_line_rows_in_place(&mut result, &folder)
+                } else {
+                    refresh_indexed_result_snippets_from_local_files(
+                        &mut result,
+                        &folder,
+                        &input.query,
+                        context_lines,
+                        content_max_chars,
+                    )
+                };
                 if refreshed_count > 0 {
                     mode_fallback_note = append_note(
                         mode_fallback_note,
@@ -16569,7 +16892,11 @@ impl SearchTool {
             );
         }
 
-        if local_files_allowed && !literal_page {
+        // Line rows keep the index's places: no refresh moved one, so none is
+        // a twin to remove (and the total stays the index's).
+        let keeps_index_places = exact_line_rows
+            && matches!(executed_mode, SearchMode::Exhaustive | SearchMode::Refactor);
+        if local_files_allowed && !literal_page && !keeps_index_places {
             if let Some(folder) = folder_path.as_deref() {
                 deduplicate_local_result_locations(&mut result, Path::new(folder));
             }
@@ -16679,6 +17006,9 @@ impl SearchTool {
         } else {
             0
         };
+        if executed_mode == SearchMode::Keyword {
+            keep_verified_keyword_line_texts(&mut result);
+        }
         let strict_literal_line = result
             .literal_match
             .as_ref()
@@ -17214,10 +17544,17 @@ impl SearchTool {
                     let exact_line = if exact_line_rows_text {
                         format_exact_line_row(position, &scored, true)
                     } else if show_content
-                        && matches!(executed_mode, SearchMode::Keyword | SearchMode::Pattern)
+                        && executed_mode == SearchMode::Keyword
                         && is_literal_line_row(item)
                     {
-                        format_exact_line_row(position, &scored, false)
+                        // A keyword row the API built as one matching line:
+                        // its line beside its place when the tool verifies
+                        // the literal text on the line it shows, else its
+                        // place only.
+                        Some(
+                            format_verified_keyword_line_row(position, &scored, &result)
+                                .unwrap_or_else(|| format_result_line(position, &scored, false)),
+                        )
                     } else {
                         None
                     };
@@ -17889,7 +18226,13 @@ impl SearchTool {
                 &mut structured,
                 &outcome.sections,
                 row_verifier.as_ref(),
-                input.output_format.as_deref().filter(|_| strict_answer),
+                // Rows of other sources are not verified line by line: in an
+                // exact-text answer they are places only.
+                if exact_line_rows_text {
+                    Some("minimal")
+                } else {
+                    input.output_format.as_deref().filter(|_| strict_answer)
+                },
             );
             if strict_answer {
                 // The projects that answered with no row and no count.
@@ -17918,7 +18261,11 @@ impl SearchTool {
                 &result.linked_results,
                 &result.linked_workspaces,
                 row_verifier.as_ref(),
-                input.output_format.as_deref().filter(|_| strict_answer),
+                if exact_line_rows_text {
+                    Some("minimal")
+                } else {
+                    input.output_format.as_deref().filter(|_| strict_answer)
+                },
             ),
         );
         // The other sources, as the answer shows them: rows it lists, and a
@@ -18248,7 +18595,7 @@ const SEARCH_MODE_DESCRIPTION: &str = "Search mode; omit for auto. exhaustive: e
 
 /// Complete tool reference, served by `help(action="reference", topic="search")`
 /// rather than on every tool listing.
-pub(crate) const SEARCH_TOOL_REFERENCE: &str = "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\nModes and what each guarantees:\n- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Each row is `path:line  <the line>`, the line trimmed and cut at 120 characters; up to 50 rows come in the first answer (a search_limit set to other than setup's default of 15 instead), and one that holds fewer than all says on its first line the offset and limit of the next call. A row whose line holds the text past what the index sends, or that a pattern search answered, is its place only. output_format='minimal' gives the places only, 'paths' lists the files, 'count' gives the line total. `literal_match.statement` says what was checked. Zero results there means no indexed file contains the text: grep on the same commit finds nothing more (only uncommitted local edits differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n- pattern: regex/glob over paths and content.\n- semantic: by meaning; hybrid: meaning plus words.\n- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment. Several plain words that are in the code as written lead the answer; words that describe a concept keep the ranking by meaning. To search text exactly as written, put it in quotes or use mode='exhaustive'.\n- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol, each with its line), team (cross-project), crawl (deep multi-source).\nConfidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; a row the server checked and found without the text carries `metadata.literal_match: 'none'` (marked in the text when another row holds the text); `confidence: 'low'` on an exact-text answer says the server found its top row does not hold the text, or did not check it; a low score alone does not set it. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\nCallers from the code graph: in auto mode, the questions \"who calls X\", \"what calls X\", \"callers of X\", \"find callers of X\", \"where is X called (from)\" and \"where do we call X\", with X written as code (`parse()`, `handle_request`, `CheckPullMergeable`, or a graph id such as `store/repo.go::Repo.Save`), are answered from the code graph of the session's own project when it can say for sure: each caller with its file and the line where the caller is defined (`source: 'code_graph'`), and the `offset` to ask for more. On a local checkout the graph is asked only when the checkout's own config binds its root to that project (linking the folder or indexing it writes that; a git worktree or a submodule inside another checkout is a checkout of its own), and the answer's paths are relative to that root. Everything else is the ordinary search, as is a request that names another project, a format other than 'minimal', `explain: true` or content.\n\nThe answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic.";
+pub(crate) const SEARCH_TOOL_REFERENCE: &str = "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\nModes and what each guarantees:\n- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Each row is `path:line  <the line>`, the line trimmed and cut at 120 characters; up to 50 rows come in the first answer (a search_limit set to other than setup's default of 15 instead), and one that holds fewer than all says on its first line the offset and limit of the next call. A row's line is shown only when the tool verified on it the text as asked (a line the index cut is checked on the part sent); any other row, and every row of a pattern search, is its place only. output_format='minimal' gives the places only, 'paths' lists the files, 'count' gives the line total. `literal_match.statement` says what was checked. Zero results there means no indexed file contains the text: grep on the same commit finds nothing more (only uncommitted local edits differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n- pattern: regex/glob over paths and content.\n- semantic: by meaning; hybrid: meaning plus words.\n- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment. Several plain words that are in the code as written lead the answer; words that describe a concept keep the ranking by meaning. To search text exactly as written, put it in quotes or use mode='exhaustive'.\n- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol, each with its line), team (cross-project), crawl (deep multi-source).\nConfidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; a row the server checked and found without the text carries `metadata.literal_match: 'none'` (marked in the text when another row holds the text); `confidence: 'low'` on an exact-text answer says the server found its top row does not hold the text, or did not check it; a low score alone does not set it. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\nCallers from the code graph: in auto mode, the questions \"who calls X\", \"what calls X\", \"callers of X\", \"find callers of X\", \"where is X called (from)\" and \"where do we call X\", with X written as code (`parse()`, `handle_request`, `CheckPullMergeable`, or a graph id such as `store/repo.go::Repo.Save`), are answered from the code graph of the session's own project when it can say for sure: each caller with its file and the line where the caller is defined (`source: 'code_graph'`), and the `offset` to ask for more. On a local checkout the graph is asked only when the checkout's own config binds its root to that project (linking the folder or indexing it writes that; a git worktree or a submodule inside another checkout is a checkout of its own), and the answer's paths are relative to that root. Everything else is the ordinary search, as is a request that names another project, a format other than 'minimal', `explain: true` or content.\n\nThe answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic.";
 
 #[async_trait]
 impl ToolHandler for SearchTool {

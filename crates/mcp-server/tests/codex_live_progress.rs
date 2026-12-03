@@ -6,147 +6,18 @@
 //! for approval, and takes them out again when it is off and on uninstall.
 //! A person's own hooks are never touched.
 
-use std::path::PathBuf;
-use std::process::{Command, Output};
+use serde_json::json;
 
-use mcp_server::setup::codex_hooks::{
-    codex_hook_identity_hash_for_event, codex_hook_identity_hash_for_platform,
-};
-use serde_json::{json, Value};
+#[path = "support/codex_home.rs"]
+mod codex_home;
+use codex_home::{approve, commands, managed, the_handler, Home, MARKER};
 
-const MARKER: &str = "--contextstream-managed-hook=v1";
 const EVENTS: [&str; 2] = ["PostToolUse", "Stop"];
-
-struct Home {
-    _temp: tempfile::TempDir,
-    home: PathBuf,
-    project: PathBuf,
-}
-
-impl Home {
-    fn new() -> Self {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let home = temp.path().join("home");
-        let project = temp.path().join("project");
-        std::fs::create_dir_all(home.join(".codex")).expect("codex dir");
-        std::fs::create_dir_all(&project).expect("project dir");
-        // The helper the hooks run, where setup expects it.
-        let helper = home
-            .join(".contextstream")
-            .join("bin")
-            .join(if cfg!(windows) {
-                "contextstream-mcp.exe"
-            } else {
-                "contextstream-mcp"
-            });
-        std::fs::create_dir_all(helper.parent().unwrap()).expect("bin dir");
-        std::fs::copy(env!("CARGO_BIN_EXE_contextstream-mcp"), &helper).expect("copy helper");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&helper).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&helper, perms).unwrap();
-        }
-        std::fs::write(
-            home.join(".contextstream").join("credentials.json"),
-            json!({"api_key": "a-made-up-key", "api_url": "http://127.0.0.1:9"}).to_string(),
-        )
-        .expect("credentials");
-        Self {
-            _temp: temp,
-            home,
-            project,
-        }
-    }
-
-    fn hooks_path(&self) -> PathBuf {
-        self.home.join(".codex").join("hooks.json")
-    }
-
-    fn hooks(&self) -> Value {
-        serde_json::from_str(&std::fs::read_to_string(self.hooks_path()).expect("hooks.json"))
-            .expect("hooks.json parses")
-    }
-
-    fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"));
-        for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("CONTEXTSTREAM_") {
-                cmd.env_remove(key);
-            }
-        }
-        cmd.args(args)
-            .current_dir(&self.project)
-            .env("HOME", &self.home)
-            .env("USERPROFILE", &self.home)
-            .env("XDG_CONFIG_HOME", self.home.join(".config"))
-            .env("CONTEXTSTREAM_API_URL", "http://127.0.0.1:9")
-            .env("CONTEXTSTREAM_WATCH", "0")
-            .env("NO_COLOR", "1");
-        for (key, value) in env {
-            cmd.env(key, value);
-        }
-        cmd.output().expect("run contextstream-mcp")
-    }
-
-    fn update_hooks(&self, env: &[(&str, &str)]) -> String {
-        let output = self.run(
-            &["update-hooks", "--scope", "global", "--editors", "codex"],
-            env,
-        );
-        assert!(
-            output.status.success(),
-            "update-hooks failed:\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )
-    }
-}
-
-/// The commands of ContextStream's own handlers under `event`.
-fn managed(doc: &Value, event: &str) -> Vec<String> {
-    commands(doc, event)
-        .into_iter()
-        .filter(|command| command.contains(MARKER))
-        .collect()
-}
-
-fn commands(doc: &Value, event: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    for group in doc["hooks"][event].as_array().into_iter().flatten() {
-        for handler in group["hooks"].as_array().into_iter().flatten() {
-            if let Some(command) = handler["command"].as_str() {
-                found.push(command.to_string());
-            }
-        }
-    }
-    found
-}
-
-fn the_handler<'a>(doc: &'a Value, event: &str) -> (&'a Value, &'a Value) {
-    for group in doc["hooks"][event].as_array().into_iter().flatten() {
-        for handler in group["hooks"].as_array().into_iter().flatten() {
-            if handler["command"]
-                .as_str()
-                .is_some_and(|command| command.contains(MARKER))
-            {
-                return (group, handler);
-            }
-        }
-    }
-    panic!("no managed {event} handler in {doc:#}");
-}
 
 const ON: [(&str, &str); 1] = [("CONTEXTSTREAM_RUN_PROGRESS_AUTO", "on")];
 
 #[test]
-fn as_shipped_codex_gets_the_one_hook_it_always_had() {
+fn as_shipped_codex_gets_no_live_progress_hooks() {
     let home = Home::new();
     home.update_hooks(&[]);
     let doc = home.hooks();
@@ -251,7 +122,10 @@ fn a_persons_own_hooks_stay_and_turning_it_off_takes_ours_out() {
         doc["hooks"]["PostToolUse"][0],
         own["hooks"]["PostToolUse"][0]
     );
-    assert_eq!(doc["hooks"]["SessionStart"], own["hooks"]["SessionStart"]);
+    assert_eq!(
+        doc["hooks"]["SessionStart"][0],
+        own["hooks"]["SessionStart"][0]
+    );
     assert_eq!(managed(&doc, "PostToolUse").len(), 1);
     assert_eq!(managed(&doc, "Stop").len(), 1);
 
@@ -260,7 +134,10 @@ fn a_persons_own_hooks_stay_and_turning_it_off_takes_ours_out() {
     home.update_hooks(&[]);
     let doc = home.hooks();
     assert_eq!(doc["hooks"]["PostToolUse"], own["hooks"]["PostToolUse"]);
-    assert_eq!(doc["hooks"]["SessionStart"], own["hooks"]["SessionStart"]);
+    assert_eq!(
+        doc["hooks"]["SessionStart"][0],
+        own["hooks"]["SessionStart"][0]
+    );
     assert!(doc["hooks"].get("Stop").is_none(), "{doc:#}");
     assert_eq!(managed(&doc, "PreToolUse").len(), 1);
 }
@@ -299,72 +176,26 @@ fn uninstall_takes_the_live_progress_hooks_out_too() {
     assert_eq!(commands(&doc, "Stop"), ["echo bye"]);
 }
 
-/// What Codex writes to `~/.codex/config.toml` when a person approves the
-/// hooks under `events` in `/hooks`: each handler's fingerprint, keyed by
-/// the hooks file, the event and the handler's place in it.
-fn approve(home: &Home, events: &[(&str, &str)]) {
-    let doc = home.hooks();
-    let mut config = String::new();
-    for (event, label) in events {
-        let groups = doc["hooks"][*event].as_array().expect("event groups");
-        for (group_index, group) in groups.iter().enumerate() {
-            for (handler_index, handler) in group["hooks"].as_array().unwrap().iter().enumerate() {
-                if !handler["command"]
-                    .as_str()
-                    .is_some_and(|command| command.contains(MARKER))
-                {
-                    continue;
-                }
-                let hash = if *event == "PreToolUse" {
-                    codex_hook_identity_hash_for_platform(group, handler, cfg!(windows))
-                } else {
-                    codex_hook_identity_hash_for_event(group, handler, cfg!(windows), event)
-                }
-                .expect("fingerprint");
-                config.push_str(&format!(
-                    "[hooks.state.\"{}:{label}:{group_index}:{handler_index}\"]\ntrusted_hash = \"{hash}\"\n\n",
-                    home.hooks_path().display()
-                ));
-            }
-        }
-    }
-    std::fs::write(home.home.join(".codex").join("config.toml"), config).unwrap();
-}
-
-fn doctor_hooks_check(home: &Home) -> Value {
-    let output = home.run(
-        &[
-            "doctor",
-            "--json",
-            "--scope",
-            "global",
-            "--editors",
-            "codex",
-        ],
-        &ON,
-    );
-    let report: Value = serde_json::from_slice(&output.stdout).expect("doctor JSON");
-    report["editors"][0]["checks"]
-        .as_array()
-        .expect("checks")
-        .iter()
-        .find(|check| check["surface"] == "hooks")
-        .expect("hooks check")
-        .clone()
-}
-
 #[test]
 fn approval_is_asked_for_until_codex_has_it_and_doctor_says_which_hooks_wait() {
     let home = Home::new();
     home.update_hooks(&ON);
 
-    // Only the hook Codex always had is approved: the two new ones are
-    // written and Codex does not run them. Setup and doctor both say so.
-    approve(&home, &[("PreToolUse", "pre_tool_use")]);
+    // The hooks Codex gets as shipped are approved: the two live-progress
+    // ones are written and Codex does not run them. Setup and doctor both
+    // say so.
+    approve(
+        &home,
+        &[
+            ("PreToolUse", "pre_tool_use"),
+            ("SessionStart", "session_start"),
+            ("UserPromptSubmit", "user_prompt_submit"),
+        ],
+    );
     let said = home.update_hooks(&ON);
     assert!(said.contains("/hooks"), "{said}");
     assert!(said.contains("PostToolUse and Stop"), "{said}");
-    let check = doctor_hooks_check(&home);
+    let check = codex_home::doctor_hooks_check(&home, &ON);
     assert_eq!(check["status"], "warn", "{check:#}");
     let detail = check.to_string();
     assert!(detail.contains("PostToolUse and Stop"), "{detail}");
@@ -375,6 +206,8 @@ fn approval_is_asked_for_until_codex_has_it_and_doctor_says_which_hooks_wait() {
         &home,
         &[
             ("PreToolUse", "pre_tool_use"),
+            ("SessionStart", "session_start"),
+            ("UserPromptSubmit", "user_prompt_submit"),
             ("PostToolUse", "post_tool_use"),
         ],
     );
@@ -382,17 +215,19 @@ fn approval_is_asked_for_until_codex_has_it_and_doctor_says_which_hooks_wait() {
     assert!(said.contains("under Stop"), "{said}");
     assert!(!said.contains("PostToolUse"), "{said}");
 
-    // All three approved: nothing more is asked, and doctor passes.
+    // All of them approved: nothing more is asked, and doctor passes.
     approve(
         &home,
         &[
             ("PreToolUse", "pre_tool_use"),
+            ("SessionStart", "session_start"),
+            ("UserPromptSubmit", "user_prompt_submit"),
             ("PostToolUse", "post_tool_use"),
             ("Stop", "stop"),
         ],
     );
     let said = home.update_hooks(&ON);
     assert!(!said.contains("/hooks"), "{said}");
-    let check = doctor_hooks_check(&home);
+    let check = codex_home::doctor_hooks_check(&home, &ON);
     assert_eq!(check["status"], "pass", "{check:#}");
 }

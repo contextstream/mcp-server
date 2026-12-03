@@ -8,12 +8,12 @@ use std::process::{Command, Output};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mcp_server::setup::codex_hooks::{
-    codex_hook_identity_hash_for_platform, codex_notice_hook_handler_for_platform,
-    codex_windows_hook_command, effective_codex_hook_command_for_platform,
-    parse_canonical_codex_windows_hook_command, run_codex_hook_command_in_shell,
-    sample_codex_pre_tool_use_input, update_codex_hooks_document_for_platform,
-    validate_codex_notice_hooks_for_platform, validate_codex_pre_tool_use_stdout,
-    CodexHookUpdateKind, CodexShellKind,
+    codex_hook_identity_hash_for_event, codex_hook_identity_hash_for_platform,
+    codex_notice_hook_handler_for_platform, codex_windows_hook_command,
+    effective_codex_hook_command_for_platform, parse_canonical_codex_windows_hook_command,
+    run_codex_hook_command_in_shell, sample_codex_pre_tool_use_input,
+    update_codex_hooks_document_for_platform, validate_codex_notice_hooks_for_platform,
+    validate_codex_pre_tool_use_stdout, CodexHookUpdateKind, CodexShellKind,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -662,13 +662,61 @@ fn cli_doctor_executes_codex_hook_migrates_broken_install_and_checks_trust_witho
     let current_hash = codex_hook_identity_hash_for_platform(group, handler, cfg!(windows))
         .expect("codex hook identity hash");
     let state_key = format!("{}:pre_tool_use:1:0", hooks_path.display());
-    std::fs::write(
-        &config_toml,
-        format!(
-            "[features]\ncodex_hooks = true\n\n[hooks.state.{state_key:?}]\nenabled = true\ntrusted_hash = {current_hash:?}\n"
-        ),
-    )
-    .unwrap();
+    let notice_approved = format!(
+        "[features]\ncodex_hooks = true\n\n[hooks.state.{state_key:?}]\nenabled = true\ntrusted_hash = {current_hash:?}\n"
+    );
+    std::fs::write(&config_toml, &notice_approved).unwrap();
+
+    // The notice hook alone approved: doctor says which hooks still wait.
+    let waiting_doctor = run_cli(
+        &home,
+        &workdir,
+        &[
+            "doctor",
+            "--json",
+            "--scope",
+            "global",
+            "--editors",
+            "codex",
+        ],
+    );
+    let waiting_report = parse_doctor_json("parse waiting doctor JSON", &waiting_doctor);
+    let waiting_hooks = waiting_report["editors"][0]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["surface"] == "hooks")
+        .expect("hooks surface check");
+    assert_eq!(waiting_hooks["status"], "warn", "{waiting_hooks:#}");
+    assert!(
+        waiting_hooks["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("under SessionStart and UserPromptSubmit are not approved in Codex"),
+        "{waiting_hooks:#}"
+    );
+
+    // Every ContextStream hook approved as written.
+    let mut all_approved = notice_approved;
+    for (event, label) in [
+        ("SessionStart", "session_start"),
+        ("UserPromptSubmit", "user_prompt_submit"),
+    ] {
+        let groups = migrated_doc["hooks"][event].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "{migrated_doc:#}");
+        let hash = codex_hook_identity_hash_for_event(
+            &groups[0],
+            &groups[0]["hooks"][0],
+            cfg!(windows),
+            event,
+        )
+        .expect("codex hook identity hash");
+        let key = format!("{}:{label}:0:0", hooks_path.display());
+        all_approved.push_str(&format!(
+            "\n[hooks.state.{key:?}]\nenabled = true\ntrusted_hash = {hash:?}\n"
+        ));
+    }
+    std::fs::write(&config_toml, all_approved).unwrap();
 
     let trusted_doctor = run_cli(
         &home,

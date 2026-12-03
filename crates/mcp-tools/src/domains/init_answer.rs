@@ -441,9 +441,9 @@ mod tests {
             .len()
     }
 
-    const WORKSPACE: &str = "3f2c9a51-7b64-4e0d-9a1f-5c8e2d7b6a40";
-    const PROJECT: &str = "9b1d4e72-0c35-4f8a-b6e1-2a7c5d90f314";
-    const SESSION: &str = "5e8a1c3f-2d47-4b90-8f6e-c1a2b3d4e5f6";
+    const WORKSPACE: &str = "17ab6543-59d3-4a97-a57e-6add460d98ae";
+    const PROJECT: &str = "fe106dc3-6903-4d62-b0b3-c33d33f19f71";
+    const SESSION: &str = "01234567-89ab-4cde-8fab-0123456789ab";
 
     fn products() -> Value {
         let names = [

@@ -9734,7 +9734,7 @@ fn init_api_answer_of_a_small_project(workspace_id: Uuid, project_id: Uuid) -> V
     json!({
         "workspace_id": workspace_id,
         "project_id": project_id,
-        "session_id": "5e8a1c3f-2d47-4b90-8f6e-c1a2b3d4e5f6",
+        "session_id": "01234567-89ab-4cde-8fab-0123456789ab",
         "workspace": {"id": workspace_id, "name": "Example Team", "description": "Engineering projects of the example team", "coordination_enabled": true},
         "project": {"id": project_id, "name": "app", "description": "Auto-created from /home/dev/app", "coordination_enabled": true},
         "acceleration_layer": products.clone(),
@@ -9746,7 +9746,7 @@ fn init_api_answer_of_a_small_project(workspace_id: Uuid, project_id: Uuid) -> V
         "project_routing": {"current_project_id": project_id, "current_project_name": "app", "current_workspace_id": workspace_id, "project_switch_signal": false, "reason": "folder_binding", "status": "confirmed", "suggested_action": "Continue with the current project scope."},
         "recent_decisions": (1..=3).map(|number| json!({"id": format!("d000000{number}-1111-4222-8333-444444444444"), "title": format!("Decision {number}: the queue worker retries three times and then parks the job"), "content": "Longer rationale for the decision. ".repeat(6), "created_at": "2026-01-02T03:04:05Z"})).collect::<Vec<_>>(),
         "recent_memory": [],
-        "lesson_warnings": [{"lesson": {"id": "00000001-1111-4222-8333-444444444444", "title": "Run the migration check before the deploy step", "trigger": "A deploy went out with a migration that had not been checked. ".repeat(4), "impact": "Forty minutes of failed writes. ".repeat(4), "prevention": "Run the migration check against the replica first; only then start the deploy step. ".repeat(3), "severity": "critical"}, "reason": "standing", "relevance": 0.97}],
+        "lesson_warnings": [{"lesson": {"id": "lesson-1", "title": "Run the migration check before the deploy step", "trigger": "A deploy went out with a migration that had not been checked. ".repeat(4), "impact": "Forty minutes of failed writes. ".repeat(4), "prevention": "Run the migration check against the replica first; only then start the deploy step. ".repeat(3), "severity": "critical"}, "reason": "standing", "relevance": 0.97}],
         "rules_reminder": "R:CS-first|Idx:project.index_status->project.index|NoLocalScanUnlessCSempty",
     })
 }
@@ -9822,7 +9822,7 @@ async fn init_answers_within_600_tokens_unless_the_whole_answer_is_asked_for() {
     assert_eq!(structured["session_id"], api_answer["session_id"]);
     assert!(structured["resume_hint"]
         .as_str()
-        .is_some_and(|hint| hint.contains("5e8a1c3f")));
+        .is_some_and(|hint| hint.contains("01234567")));
     assert_eq!(structured["project"]["name"], "app");
     assert_eq!(
         structured["lessons"][0]["title"],

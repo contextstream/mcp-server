@@ -17825,12 +17825,452 @@ mod scope_widening_tests {
             }
         }
 
-        /// The rows one API route answers in the table below: path, line,
-        /// the line as it is in the file. The fourth holds `lockKey` only as
-        /// the start of `lockKeyring` before the API's cut, and the usage
-        /// past it; the fifth is a usage in another written form (refactor
-        /// only, as the literal scan would not return it).
-        fn table_rows(refactor: bool) -> Vec<(&'static str, usize, String)> {
+        /// A row of a line-row answer as the index sends it: path, line, and
+        /// the line as the API sends it whole (indentation kept).
+        type IndexRow = (String, usize, String);
+
+        /// What the API's exhaustive or refactor route answers for `request`
+        /// with `rows` as its page: the format the request asks for (with no
+        /// content asked for, exhaustive answers `minimal` and refactor
+        /// `paths`), a total of `total`, and the next page at the offset after
+        /// the rows, or a cursor when the request carried one. A `minimal`
+        /// row's snippet is the line's first 100 characters, cut with `...`; a
+        /// `full` row's content is the line as given. Refactor rows carry the
+        /// refactor lane's metadata, exhaustive rows the literal scan's, and an
+        /// exhaustive answer its account of the scan (the text `lockKey`).
+        fn line_rows_data(
+            request: &Value,
+            refactor: bool,
+            rows: &[IndexRow],
+            total: usize,
+        ) -> Value {
+            let query = request["query"].as_str().unwrap_or_default().to_string();
+            let include_content = request["include_content"].as_bool() == Some(true);
+            let format = match request["output_format"].as_str().unwrap_or("full") {
+                _ if include_content => "full",
+                "full" if refactor => "paths",
+                "full" => "minimal",
+                other => other,
+            };
+            if format == "count" {
+                return json!({"count": total, "query_time_ms": 9,
+                              "project_index_state": "ready", "scope_valid": true});
+            }
+            let offset = request["offset"].as_u64().unwrap_or(0) as usize;
+            let mut answer = json!({
+                "total": total, "query_time_ms": 9, "has_more": true,
+                "project_index_state": "ready", "index_generation": 7,
+                "scope_valid": true, "fallback_used": false,
+            });
+            if request
+                .get("cursor")
+                .is_some_and(|cursor| !cursor.is_null())
+            {
+                answer["next_cursor"] = json!("rf1-next");
+            } else {
+                answer["next_offset"] = json!(offset + rows.len());
+            }
+            let metadata = if refactor {
+                json!({"search_mode": "refactor", "word_boundary": true,
+                       "variant_count": 6, "matches_on_line": 1})
+            } else {
+                json!({"match_type": "exact_literal", "literal_match": "exact",
+                       "literal_verified": true})
+            };
+            answer["results"] = match format {
+                "paths" => {
+                    let mut paths: Vec<&str> = rows.iter().map(|row| row.0.as_str()).collect();
+                    paths.dedup();
+                    answer["paths"] = json!(paths);
+                    json!([])
+                }
+                "minimal" => json!(rows
+                    .iter()
+                    .map(|(path, line, text)| json!({
+                        "location": format!("{path}:{line}"), "file_path": path,
+                        "start_line": line, "snippet": api_snippet(text), "score": 1.0}))
+                    .collect::<Vec<_>>()),
+                _ => json!(rows
+                    .iter()
+                    .map(|(path, line, text)| json!({
+                        "id": format!("{path}#L{line}"), "file_path": path,
+                        "location": format!("{path}:{line}"), "chunk_type": "line",
+                        "content": text, "highlights": null, "score": 1.0,
+                        "start_line": line, "end_line": line, "language": "go",
+                        "metadata": metadata.clone()}))
+                    .collect::<Vec<_>>()),
+            };
+            if !refactor {
+                let whole = query == "lockKey";
+                answer["fallback_reason"] = json!(if whole {
+                    "exact_literal"
+                } else {
+                    "literal_fragment"
+                });
+                answer["literal_match"] = json!({
+                    "query": query, "text": "lockKey", "found": true, "whole_query": whole,
+                    "case_sensitive": true, "files": rows.len(), "lines": total, "complete": true,
+                    "statement": format!("Every committed indexed file was checked. {total} line(s) contain the text exactly (case-sensitive)."),
+                });
+            }
+            answer
+        }
+
+        /// The API of one project: exhaustive answers `exhaustive_rows`,
+        /// refactor `refactor_rows`, each with a total of 137, for a query
+        /// that names `lockKey`; keyword, hybrid and anything else miss. An
+        /// answer to a later page (by offset or cursor) also carries a row of
+        /// a linked workspace, with no report of that workspace (such an
+        /// answer is never cached, so first pages do not carry it), and the
+        /// project's working set holds one related project whose every search
+        /// answers a row of its own (searched on first pages only). The text of those two rows (`LINKEDTEXT`, `RELATEDTEXT`)
+        /// is text no line-row answer may show.
+        fn line_rows_route(
+            project: Uuid,
+            workspace: Uuid,
+            related: Uuid,
+            exhaustive_rows: Vec<IndexRow>,
+            refactor_rows: Vec<IndexRow>,
+        ) -> Route {
+            Box::new(move |line, body| {
+                if line.contains(&format!("/projects/{project}/working-set")) {
+                    return (
+                        200,
+                        json!({"primary": {"project_id": project, "project_name": "p"},
+                               "related": [{"project_id": related, "project_name": "rel"}]})
+                        .to_string(),
+                    );
+                }
+                if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                    return (200, project_body(project, workspace));
+                }
+                if !line.contains("/search/") {
+                    return (404, json!({"error": "not found"}).to_string());
+                }
+                let request: Value = serde_json::from_str(body).unwrap_or_default();
+                if request["project_id"] == json!(related.to_string()) {
+                    let row = json!({"id": "r1", "file_path": "rel/x.go", "location": "rel/x.go:9",
+                        "start_line": 9, "end_line": 9, "chunk_type": "line",
+                        "content": "RELATEDTEXT lockKey()", "snippet": "RELATEDTEXT lockKey()",
+                        "score": 1.0});
+                    return (
+                        200,
+                        json!({"success": true, "data": {"results": [row], "total": 1,
+                               "project_index_state": "ready", "scope_valid": true}})
+                        .to_string(),
+                    );
+                }
+                let exhaustive = line.contains("/search/exhaustive");
+                let refactor = line.contains("/search/refactor");
+                let query = request["query"].as_str().unwrap_or_default();
+                if !(exhaustive || refactor)
+                    || !(query.contains("lockKey") || query.contains("lock_key"))
+                {
+                    return (
+                        200,
+                        json!({"success": true, "data": {"results": [], "total": 0,
+                               "project_index_state": "ready"}})
+                        .to_string(),
+                    );
+                }
+                let rows = if refactor {
+                    &refactor_rows
+                } else {
+                    &exhaustive_rows
+                };
+                let mut answer = line_rows_data(&request, refactor, rows, 137);
+                let later_page = request["offset"].as_u64().unwrap_or(0) > 0
+                    || request
+                        .get("cursor")
+                        .is_some_and(|cursor| !cursor.is_null());
+                if answer.get("count").is_none() && later_page {
+                    answer["linked_results"] = json!([{"id": "l1", "file_path": "lnk/y.go",
+                        "location": "lnk/y.go:5", "start_line": 5, "end_line": 5,
+                        "chunk_type": "line", "content": "LINKEDTEXT lockKey()",
+                        "snippet": "LINKEDTEXT lockKey()", "score": 0.9,
+                        "metadata": {"linked": true, "workspace_id": "w-linked",
+                                     "workspace_name": "Linked"}}]);
+                }
+                (200, json!({"success": true, "data": answer}).to_string())
+            })
+        }
+
+        /// One search asked twice in one session against `server`: hosted
+        /// (no checkout) when `checkout` is `None`, else in a local checkout
+        /// rooted there. The second answer is the cache's replay when the
+        /// cache serves it. Both answers, as (text, structured).
+        async fn ask_twice(
+            server: &RoutedServer,
+            workspace: Uuid,
+            project: Uuid,
+            arguments: &Value,
+            checkout: Option<&std::path::Path>,
+        ) -> Vec<(String, Value)> {
+            let mut arguments = arguments.clone();
+            let tool = match checkout {
+                None => {
+                    let (tool, session) = gateway_tool(&server.base_url);
+                    session
+                        .update_scope(Some(workspace), Some(project), None)
+                        .await;
+                    tool
+                }
+                Some(root) => {
+                    let mut config = TestFixtures::test_config();
+                    config.api_url = server.base_url.clone();
+                    config.default_workspace_id = Some(workspace);
+                    config.default_project_id = Some(project);
+                    let client = ContextStreamClient::new(config.clone());
+                    let session = Arc::new(SessionManager::new(client.clone(), config));
+                    session
+                        .update_scope(
+                            Some(workspace),
+                            Some(project),
+                            Some(root.to_string_lossy().into_owned()),
+                        )
+                        .await;
+                    let keeper = create_mock_index_keeper(&client, &session);
+                    arguments["project_id"] = json!(project);
+                    arguments["workspace_id"] = json!(workspace);
+                    SearchTool::new(
+                        client,
+                        session,
+                        keeper,
+                        mcp_types::atlas_layer::noop_layer(),
+                    )
+                }
+            };
+            let mut answers = Vec::new();
+            for _ in 0..2 {
+                let call = || {
+                    mcp_client::run_with_session_key(mcp_types::SessionKey::Local, || {
+                        tool.execute(arguments.clone())
+                    })
+                };
+                let result = if checkout.is_none() {
+                    mcp_client::run_with_auth_override(key_only_auth(), call).await
+                } else {
+                    call().await
+                };
+                let result = result.unwrap_or_else(|e| panic!("{arguments}: {e}"));
+                answers.push((
+                    text_of(&result),
+                    result.structured_content.clone().unwrap_or_default(),
+                ));
+            }
+            answers
+        }
+
+        /// The numbered rows of a text answer, in order: the number, the place
+        /// (`path:line`, or a path), and the text beside it.
+        fn text_rows(text: &str) -> Vec<(usize, String, Option<String>)> {
+            text.lines()
+                .filter_map(|line| {
+                    let (number, rest) = line.split_once(". ")?;
+                    let number = number.parse().ok()?;
+                    Some(match rest.split_once("  ") {
+                        Some((place, shown)) => {
+                            (number, place.to_string(), Some(shown.to_string()))
+                        }
+                        None => (number, rest.to_string(), None),
+                    })
+                })
+                .collect()
+        }
+
+        /// A line row's path is the index's: no pattern rewrites it (a leading
+        /// `contextstream/`, a `/projects/<name>/` segment), no two rows that
+        /// such a rewrite would make alike are merged, and the total and next
+        /// page are the API's, in every format, hosted and in a checkout. In a
+        /// checkout a path is shown absolute only when the index's own path,
+        /// joined to the checkout's root, is a file there: the fourth path,
+        /// rewritten, would name the checkout's `src/lib.rs`, another file.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn line_rows_keep_the_paths_and_twins_the_index_gave() {
+            let paths = [
+                "tests/fixtures/projects/alpha/src/lib.rs",
+                "src/lib.rs",
+                "contextstream/src/lib.rs",
+                "web/users/u1/projects/p1/src/lib.rs",
+            ];
+            let rows: Vec<IndexRow> = paths
+                .iter()
+                .map(|path| (path.to_string(), 3, "\tlet k = lockKey(1);".to_string()))
+                .collect();
+            let formats: [(&str, Value); 6] = [
+                ("default", json!({})),
+                ("minimal", json!({"output_format": "minimal"})),
+                ("full", json!({"output_format": "full"})),
+                ("include_content", json!({"include_content": true})),
+                ("paths", json!({"output_format": "paths"})),
+                ("count", json!({"output_format": "count"})),
+            ];
+            for mode in ["exhaustive", "refactor"] {
+                for (format, extra) in &formats {
+                    for local in [false, true] {
+                        let cell = format!(
+                            "{mode} / {format} / {}",
+                            if local { "checkout" } else { "hosted" }
+                        );
+                        let (workspace, project, related) =
+                            (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+                        let server = RoutedServer::spawn(line_rows_route(
+                            project,
+                            workspace,
+                            related,
+                            rows.clone(),
+                            rows.clone(),
+                        ));
+                        let temp = tempfile::tempdir().unwrap();
+                        let root = temp.path();
+                        for path in &paths[..3] {
+                            let file = root.join(path);
+                            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                            std::fs::write(&file, "// a\n// b\nlet k = lockKey(1);\n").unwrap();
+                        }
+                        // In a checkout each path may be shown absolute when
+                        // the index's own path is a file there (formats that
+                        // resolve paths do), else exactly as the index gave it.
+                        let shown_as = |shown: &str, path: &str| {
+                            shown == path
+                                || (local
+                                    && root.join(path).is_file()
+                                    && shown == root.join(path).to_string_lossy())
+                        };
+                        let mut arguments = json!({"query": "lockKey", "mode": mode});
+                        for (key, value) in extra.as_object().unwrap() {
+                            arguments[key] = value.clone();
+                        }
+                        let answers = ask_twice(
+                            &server,
+                            workspace,
+                            project,
+                            &arguments,
+                            local.then_some(root),
+                        )
+                        .await;
+                        for (text, structured) in &answers {
+                            if *format == "count" {
+                                assert_eq!(structured["count"], 137, "{cell}: {structured}");
+                                continue;
+                            }
+                            assert_eq!(structured["total"], 137, "{cell}: {structured}");
+                            let places: Vec<String> =
+                                text_rows(text).into_iter().map(|row| row.1).collect();
+                            // Both halves list the same places, one per index row.
+                            let listed: Vec<String> = if *format == "paths" {
+                                structured["paths"]
+                                    .as_array()
+                                    .cloned()
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .map(|path| path.as_str().unwrap_or_default().to_string())
+                                    .collect()
+                            } else {
+                                structured["results"]
+                                    .as_array()
+                                    .cloned()
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .map(|row| {
+                                        assert_eq!(row["start_line"], 3, "{cell}: {row}");
+                                        format!(
+                                            "{}:3",
+                                            row["file_path"].as_str().unwrap_or_default()
+                                        )
+                                    })
+                                    .collect()
+                            };
+                            assert_eq!(places, listed, "{cell}: {text}\n{structured}");
+                            assert_eq!(listed.len(), paths.len(), "{cell}: {structured}");
+                            for (shown, path) in listed.iter().zip(paths) {
+                                let shown = shown.strip_suffix(":3").unwrap_or(shown);
+                                assert!(shown_as(shown, path), "{cell}: {shown} for {path}");
+                            }
+                            if *format != "paths" {
+                                assert_eq!(structured["next_offset"], 4, "{cell}: {structured}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /// The answer of `mode` for `lockKey` with content asked for, against
+        /// rows the API sends whole (`rows`), hosted: (text, structured).
+        async fn ask_with_content(mode: &str, rows: Vec<IndexRow>) -> (String, Value) {
+            let (workspace, project, related) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+            let server = RoutedServer::spawn(line_rows_route(
+                project,
+                workspace,
+                related,
+                rows.clone(),
+                rows,
+            ));
+            let arguments = json!({"query": "lockKey", "mode": mode, "include_content": true});
+            let mut answers = ask_twice(&server, workspace, project, &arguments, None).await;
+            answers.remove(0)
+        }
+
+        /// A refactor line far longer than a row shows, in an answer whose
+        /// structured half is over its size budget: the row's content, cut for
+        /// size, still holds a usage (a name cut out of `lockKeyring` is none),
+        /// or the row is its place; both halves show the same text.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn refactor_full_content_cut_for_size_still_holds_the_usage() {
+            let mut rows: Vec<IndexRow> = vec![(
+                "src/r0.go".to_string(),
+                1,
+                format!("{}lockKeyring(); lockKey();", "x".repeat(694)),
+            )];
+            for n in 1..50 {
+                rows.push((
+                    format!("src/r{n}.go"),
+                    1,
+                    format!("{} lockKey();", "y".repeat(1150)),
+                ));
+            }
+            let (text, structured) = ask_with_content("refactor", rows).await;
+            let row = &structured["results"][0];
+            if let Some(content) = row["content"].as_str() {
+                assert!(content.contains(" lockKey();"), "{content:?}");
+                assert_eq!(row["snippet"].as_str(), Some(content), "{row}");
+                let shown = text_rows(&text)
+                    .into_iter()
+                    .find(|row| row.0 == 1)
+                    .and_then(|row| row.2)
+                    .unwrap_or_else(|| panic!("{text}"));
+                assert_eq!(shown, content, "{text}");
+            }
+        }
+
+        /// An exhaustive line the API cut around its match (`…` and 400
+        /// characters, the text at character 200), with content asked for:
+        /// the row shows the part around the match, the same in both halves.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn exhaustive_full_row_of_a_long_line_shows_the_part_around_the_match() {
+            let line = format!("…{}lockKey{}", "a".repeat(200), "b".repeat(193));
+            let (text, structured) =
+                ask_with_content("exhaustive", vec![("src/w.go".to_string(), 4, line)]).await;
+            let shown = text_rows(&text)
+                .into_iter()
+                .find(|row| row.1 == "src/w.go:4")
+                .and_then(|row| row.2)
+                .unwrap_or_else(|| panic!("the row shows its text: {text}"));
+            assert!(shown.contains("lockKey"), "{text}");
+            assert!(shown.starts_with('…'), "{text}");
+            let row = &structured["results"][0];
+            assert_eq!(row["snippet"].as_str(), Some(shown.as_str()), "{row}");
+            assert_eq!(row["content"].as_str(), Some(shown.as_str()), "{row}");
+        }
+
+        /// The rows every route answers in the table below, as the index
+        /// sends them. Some hold the text or a usage, some only seem to (the
+        /// long line whose first 100 characters hold `lockKey` only as the
+        /// start of `lockKeyring`, `lock.key`, `unlockKeyring`), and some hold
+        /// neither; the last is a usage in another written form (refactor
+        /// only).
+        fn table_rows(refactor: bool) -> Vec<IndexRow> {
             let mut rows = vec![
                 ("src/a.go", 12, "\t\tkey := lockKey(repoID)".to_string()),
                 ("src/gone.go", 20, "\tlockKey()".to_string()),
@@ -17844,111 +18284,51 @@ mod scope_widening_tests {
                         " ".repeat(20)
                     ),
                 ),
+                ("src/miss.go", 9, "\tunlock(repoID)".to_string()),
+                ("src/dot.go", 4, "\treturn lock.key()".to_string()),
+                ("src/ring.go", 6, "\tunlockKeyring()".to_string()),
             ];
             if refactor {
                 rows.push(("src/b.go", 5, "\tlock_key := 1".to_string()));
             }
-            rows
+            rows.into_iter()
+                .map(|(path, line, text)| (path.to_string(), line, text))
+                .collect()
         }
 
-        /// The API for the table: keyword and hybrid miss; exhaustive and
-        /// refactor answer `table_rows` in the shape the format asks for,
-        /// with a total of 137 and a next page.
-        fn table_route(project: Uuid, workspace: Uuid) -> Route {
-            Box::new(move |line, body| {
-                if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
-                    return (200, project_body(project, workspace));
-                }
-                if !line.contains("/search/") {
-                    return (404, json!({"error": "not found"}).to_string());
-                }
-                let exhaustive = line.contains("/search/exhaustive");
-                let refactor = line.contains("/search/refactor");
-                let request: Value = serde_json::from_str(body).unwrap_or_default();
-                let query = request["query"].as_str().unwrap_or_default().to_string();
-                if !(exhaustive || refactor)
-                    || !(query.contains("lockKey") || query.contains("lock_key"))
-                {
-                    return (
-                        200,
-                        json!({"success": true, "data": {"results": [], "total": 0,
-                               "project_index_state": "ready"}})
-                        .to_string(),
-                    );
-                }
-                let rows = table_rows(refactor);
-                let include_content = request["include_content"].as_bool() == Some(true);
-                let format = match request["output_format"].as_str().unwrap_or("full") {
-                    _ if include_content => "full",
-                    "full" if exhaustive => "minimal",
-                    "full" => "paths",
-                    other => other,
-                };
-                let mut answer = json!({
-                    "total": 137, "query_time_ms": 9, "has_more": true,
-                    "next_offset": rows.len(), "project_index_state": "ready",
-                    "index_generation": 7, "scope_valid": true, "fallback_used": false,
-                });
-                answer["results"] = match format {
-                    "paths" => {
-                        answer["paths"] = json!(rows.iter().map(|r| r.0).collect::<Vec<_>>());
-                        json!([])
-                    }
-                    "minimal" => json!(rows
-                        .iter()
-                        .map(|(path, line, text)| json!({
-                            "location": format!("{path}:{line}"), "file_path": path,
-                            "start_line": line, "snippet": api_snippet(text), "score": 1.0}))
-                        .collect::<Vec<_>>()),
-                    _ => json!(rows
-                        .iter()
-                        .map(|(path, line, text)| json!({
-                            "id": format!("{path}#L{line}"), "file_path": path,
-                            "location": format!("{path}:{line}"), "chunk_type": "line",
-                            "content": text, "highlights": null, "score": 1.0,
-                            "start_line": line, "end_line": line, "language": "go",
-                            "metadata": {"match_type": "exact_literal", "literal_match": "exact",
-                                         "literal_verified": true}}))
-                        .collect::<Vec<_>>()),
-                };
-                if exhaustive {
-                    let whole = query == "lockKey";
-                    answer["fallback_reason"] = json!(if whole {
-                        "exact_literal"
-                    } else {
-                        "literal_fragment"
-                    });
-                    answer["literal_match"] = json!({
-                        "query": query, "text": "lockKey", "found": true, "whole_query": whole,
-                        "case_sensitive": true, "files": 4, "lines": 137, "complete": true,
-                        "statement": "Every committed indexed file was checked. 137 line(s) in 4 file(s) contain the text exactly (case-sensitive).",
-                    });
-                }
-                (200, json!({"success": true, "data": answer}).to_string())
-            })
-        }
-
-        /// Whether a text an answer shows beside `path` verifies for the
-        /// mode that answered.
-        fn table_text_verifies(text: &str, refactor: bool) -> bool {
-            let text = text.trim().trim_start_matches('…').trim_end_matches('…');
-            if text.contains("return false") {
-                return false;
-            }
-            if refactor {
-                refactor_line_holds_usage(text, "lockKey")
-            } else {
-                text.contains("lockKey")
+        /// What a row of the table must show, written out by hand for each
+        /// row (not by the tool's matcher): `None` when the text the API sends
+        /// for it does not hold the match, else a part of the verified text
+        /// that the row shows. `snippet`: the API sent the line's first 100
+        /// characters (`minimal` rows), else the whole line.
+        fn table_row_shows(path: &str, refactor: bool, snippet: bool) -> Option<&'static str> {
+            match (path, refactor) {
+                ("src/a.go", true) => Some(" lockKey("),
+                ("src/gone.go", true) => Some("lockKey()"),
+                ("src/build/mod.go", true) => Some("lockKey(x)"),
+                ("src/long.go", true) => (!snippet).then_some(" lockKey();"),
+                ("src/b.go", true) => Some("lock_key :="),
+                (_, true) => None,
+                ("src/miss.go" | "src/dot.go", false) => None,
+                (_, false) => Some("lockKey"),
             }
         }
 
-        /// Every route to an exhaustive or refactor answer, in every format
-        /// and three checkout states, keeps the index's rows, total and next
-        /// page, and shows no text the mode's check would not verify. The
-        /// auto and hybrid routes reach such an answer only for these query
-        /// shapes (an all-occurrences question; a qualified snake-case name,
-        /// which is what hybrid takes for a symbol); the others use the bare
-        /// name.
+        /// Every route to an exhaustive or refactor answer, in every format,
+        /// on a first page, a page by offset and (refactor) a page by cursor,
+        /// hosted and in two checkout states, asked twice (a hosted first page
+        /// is replayed from the cache): both halves list
+        /// the index's rows in its order at its paths, with its total and next
+        /// page; a row shows a text only when the text the API sent holds the
+        /// match (`table_row_shows`), and then the same text in both halves,
+        /// a part of the API's line; and no text of a refused row, of the
+        /// checkout, of a linked workspace (later pages) or of a related
+        /// project (first pages) is shown anywhere. Every cell holds rows whose text the check refuses, so
+        /// showing an unchecked line fails it. The auto and hybrid routes
+        /// reach such an answer only for these query shapes (an
+        /// all-occurrences question; a qualified name, which hybrid takes for
+        /// a symbol and answers by refactor: a name that is not bare, so its
+        /// rows are places only); the others use the bare name.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn every_route_to_line_rows_keeps_the_index_answer_and_verified_text() {
             let routes: [(&str, Value); 5] = [
@@ -17979,156 +18359,239 @@ mod scope_widening_tests {
                 ("full", json!({"output_format": "full"})),
                 ("include_content", json!({"include_content": true})),
             ];
+            let pages: [(&str, Value); 3] = [
+                ("first page", json!({})),
+                ("offset", json!({"offset": 8})),
+                ("cursor", json!({"cursor": "rf1-page2"})),
+            ];
             let mut cells = 0;
             for (route, base) in &routes {
                 for (format, extra) in &formats {
-                    for checkout in ["none", "clean", "changed"] {
-                        let mut arguments = base.clone();
-                        for (key, value) in extra.as_object().unwrap() {
-                            arguments[key] = value.clone();
-                        }
-                        let cell = format!("{route} / {format} / {checkout}");
-                        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
-                        let server = RoutedServer::spawn(table_route(project, workspace));
-                        let temp = tempfile::tempdir().unwrap();
-                        let result = if checkout == "none" {
-                            let (tool, session) = gateway_tool(&server.base_url);
-                            session
-                                .update_scope(Some(workspace), Some(project), None)
-                                .await;
-                            mcp_client::run_with_auth_override(key_only_auth(), || {
-                                tool.execute(arguments.clone())
-                            })
-                            .await
-                        } else {
+                    for (page, paging) in &pages {
+                        for checkout in ["none", "clean", "changed"] {
+                            // The API pages by cursor only for refactor, and
+                            // the tool takes a cursor for refactor alone.
+                            if *page == "cursor" && *route != "named refactor" {
+                                continue;
+                            }
+                            let mut arguments = base.clone();
+                            for (key, value) in extra
+                                .as_object()
+                                .unwrap()
+                                .iter()
+                                .chain(paging.as_object().unwrap())
+                            {
+                                arguments[key] = value.clone();
+                            }
+                            let (workspace, project, related) =
+                                (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+                            let server = RoutedServer::spawn(line_rows_route(
+                                project,
+                                workspace,
+                                related,
+                                table_rows(false),
+                                table_rows(true),
+                            ));
+                            let temp = tempfile::tempdir().unwrap();
                             let root = temp.path();
-                            std::fs::create_dir_all(root.join("src/build")).unwrap();
-                            let file = |n: usize, line: &str| {
-                                let mut lines = vec![String::from("// filler"); n];
-                                lines[n - 1] = line.to_string();
-                                lines.join("\n") + "\n"
-                            };
-                            for (path, line, text) in table_rows(true) {
-                                if checkout == "changed" && path == "src/gone.go" {
-                                    continue;
-                                }
-                                let text = if checkout == "changed" && path == "src/a.go" {
-                                    "\t\treturn false".to_string()
-                                } else {
-                                    text
+                            if checkout != "none" {
+                                std::fs::create_dir_all(root.join("src/build")).unwrap();
+                                let file = |n: usize, line: &str| {
+                                    let mut lines = vec![String::from("// filler"); n];
+                                    lines[n - 1] = line.to_string();
+                                    lines.join("\n") + "\n"
                                 };
-                                std::fs::write(root.join(path), file(line, &text)).unwrap();
+                                for (path, line, text) in table_rows(true) {
+                                    if checkout == "changed" && path == "src/gone.go" {
+                                        continue;
+                                    }
+                                    let text = if checkout == "changed" && path == "src/a.go" {
+                                        "\t\treturn false".to_string()
+                                    } else {
+                                        text
+                                    };
+                                    std::fs::write(root.join(&path), file(line, &text)).unwrap();
+                                }
+                                if checkout == "changed" {
+                                    std::fs::write(root.join("src/disk_only.go"), "lockKey()\n")
+                                        .unwrap();
+                                }
                             }
-                            if checkout == "changed" {
-                                std::fs::write(root.join("src/disk_only.go"), "lockKey()\n")
-                                    .unwrap();
-                            }
-                            let mut config = TestFixtures::test_config();
-                            config.api_url = server.base_url.clone();
-                            config.default_workspace_id = Some(workspace);
-                            config.default_project_id = Some(project);
-                            let client = ContextStreamClient::new(config.clone());
-                            let session = Arc::new(SessionManager::new(client.clone(), config));
-                            session
-                                .update_scope(
-                                    Some(workspace),
-                                    Some(project),
-                                    Some(root.to_string_lossy().into_owned()),
-                                )
-                                .await;
-                            let keeper = create_mock_index_keeper(&client, &session);
-                            let tool = SearchTool::new(
-                                client,
-                                session,
-                                keeper,
-                                mcp_types::atlas_layer::noop_layer(),
-                            );
-                            arguments["project_id"] = json!(project);
-                            arguments["workspace_id"] = json!(workspace);
-                            tool.execute(arguments.clone()).await
-                        };
-                        let result = result.unwrap_or_else(|e| panic!("{cell}: {e}"));
-                        let text = text_of(&result);
-                        let structured = result.structured_content.clone().unwrap_or_default();
-                        // The endpoint that answered: the last exhaustive or
-                        // refactor request.
-                        let answered =
-                            server
+                            let answers = ask_twice(
+                                &server,
+                                workspace,
+                                project,
+                                &arguments,
+                                (checkout != "none").then_some(root),
+                            )
+                            .await;
+                            // The request that was answered: the last exhaustive
+                            // or refactor request of this project.
+                            let (refactor, request) = server
                                 .requests
                                 .lock()
                                 .unwrap()
                                 .iter()
                                 .rev()
-                                .find_map(|(line, _)| {
+                                .filter(|(_, body)| !body.contains(&related.to_string()))
+                                .find_map(|(line, body)| {
+                                    let body: Value = serde_json::from_str(body).ok()?;
                                     if line.contains("/search/refactor") {
-                                        Some(true)
+                                        Some((true, body))
                                     } else if line.contains("/search/exhaustive") {
-                                        Some(false)
+                                        Some((false, body))
                                     } else {
                                         None
                                     }
+                                })
+                                .unwrap_or_else(|| {
+                                    panic!("{route} / {format}: no line rows asked")
                                 });
-                        let refactor = answered.unwrap_or_else(|| {
-                            let asked: Vec<String> = server
-                                .requests
-                                .lock()
-                                .unwrap()
-                                .iter()
-                                .map(|(line, _)| line.clone())
-                                .collect();
-                            panic!("{cell}: no line rows asked ({asked:?}): {text}")
-                        });
-                        let rows = structured["results"]
-                            .as_array()
-                            .cloned()
-                            .unwrap_or_default();
-                        for (path, line, _) in table_rows(refactor) {
-                            assert!(
-                                rows.iter().any(|row| {
-                                    row["file_path"].as_str().is_some_and(|p| p.ends_with(path))
-                                        && row["start_line"] == line
-                                }),
-                                "{cell}: {path}:{line} missing: {structured}"
-                            );
-                        }
-                        assert_eq!(
-                            rows.len(),
-                            table_rows(refactor).len(),
-                            "{cell}: {structured}"
-                        );
-                        assert_eq!(structured["total"], 137, "{cell}: {structured}");
-                        assert_eq!(
-                            structured["next_offset"],
-                            table_rows(refactor).len(),
-                            "{cell}: {structured}"
-                        );
-                        assert!(!text.contains("disk_only"), "{cell}: {text}");
-                        for row in &rows {
-                            for key in ["snippet", "content"] {
-                                if let Some(shown) = row[key].as_str() {
-                                    assert!(*format != "minimal", "{cell}: {row}");
+                            let places_only =
+                                *route == "hybrid symbol fallback" || *format == "minimal";
+                            // The API sent each whole line when the tool asked
+                            // for content (`full`, `include_content`, and a
+                            // keyword search's own default), else `minimal`
+                            // rows with the first 100 characters; the rows
+                            // carry the text as `content` too when it did.
+                            let content_too = request["include_content"] == true;
+                            let snippet = !content_too;
+                            let offset = paging["offset"].as_u64().unwrap_or(0) as usize;
+                            let rows = table_rows(refactor);
+                            // In a checkout a path may be shown absolute when
+                            // the index's own path is a file there, else it is
+                            // exactly as the index gave it.
+                            let shown_as = |shown: &str, path: &str| {
+                                shown == path
+                                    || (checkout != "none"
+                                        && root.join(path).is_file()
+                                        && shown == root.join(path).to_string_lossy())
+                            };
+                            // The text the API sent for a row, as the row has it.
+                            let sent_text = |line: &str| {
+                                if snippet {
+                                    api_snippet(line)
+                                } else {
+                                    line.to_string()
+                                }
+                            };
+                            for (replay, (text, structured)) in answers.iter().enumerate() {
+                                let cell = format!(
+                                    "{route} / {format} / {page} / {checkout}{}",
+                                    if replay == 1 { " / replay" } else { "" }
+                                );
+                                let listed = structured["results"]
+                                    .as_array()
+                                    .cloned()
+                                    .unwrap_or_default();
+                                assert_eq!(listed.len(), rows.len(), "{cell}: {structured}");
+                                let text_listed: Vec<_> = text_rows(text)
+                                    .into_iter()
+                                    .filter(|row| row.1.contains(".go:"))
+                                    .collect();
+                                assert_eq!(text_listed.len(), rows.len(), "{cell}: {text}");
+                                for (index, (path, line, sent)) in rows.iter().enumerate() {
+                                    let row = &listed[index];
+                                    let place = row["file_path"].as_str().unwrap_or_default();
+                                    assert!(shown_as(place, path), "{cell}: {place} for {path}");
+                                    assert_eq!(row["start_line"], json!(line), "{cell}: {row}");
+                                    let (number, text_place, text_shown) = &text_listed[index];
+                                    assert_eq!(*number, offset + index + 1, "{cell}: {text}");
+                                    assert_eq!(
+                                        *text_place,
+                                        format!("{place}:{line}"),
+                                        "{cell}: {text}"
+                                    );
+                                    // One text per row, in both halves.
+                                    let shown = row["snippet"].as_str();
+                                    assert_eq!(
+                                        text_shown.as_deref(),
+                                        shown,
+                                        "{cell}: {text}\n{row}"
+                                    );
+                                    if content_too {
+                                        assert_eq!(row["content"].as_str(), shown, "{cell}: {row}");
+                                    } else {
+                                        assert!(row.get("content").is_none(), "{cell}: {row}");
+                                    }
+                                    let wanted = if places_only {
+                                        None
+                                    } else {
+                                        table_row_shows(path, refactor, snippet)
+                                    };
+                                    match (wanted, shown) {
+                                        (None, None) => {}
+                                        (None, Some(shown)) => {
+                                            panic!("{cell}: {path} shows a text the check refuses: {shown:?}")
+                                        }
+                                        (Some(wanted), None) => {
+                                            panic!("{cell}: {path} shows no text, but {wanted:?} verifies")
+                                        }
+                                        (Some(wanted), Some(shown)) => {
+                                            let visible =
+                                                shown.trim_start_matches('…').trim_end_matches('…');
+                                            assert!(visible.contains(wanted), "{cell}: {shown:?}");
+                                            assert!(
+                                                sent_text(sent).contains(visible),
+                                                "{cell}: {shown:?} is not the API's line"
+                                            );
+                                        }
+                                    }
+                                }
+                                assert_eq!(structured["total"], 137, "{cell}: {structured}");
+                                if *page == "cursor" {
+                                    assert_eq!(
+                                        structured["next_cursor"], "rf1-next",
+                                        "{cell}: {structured}"
+                                    );
+                                } else {
+                                    assert_eq!(
+                                        structured["next_offset"],
+                                        offset + rows.len(),
+                                        "{cell}: {structured}"
+                                    );
+                                }
+                                let mut refused: Vec<String> = rows
+                                    .iter()
+                                    .filter(|(path, _, _)| {
+                                        places_only
+                                            || table_row_shows(path, refactor, snippet).is_none()
+                                    })
+                                    .map(|(_, _, sent)| {
+                                        sent_text(sent).trim().trim_end_matches("...").to_string()
+                                    })
+                                    .collect();
+                                refused.extend(
+                                    ["return false", "disk_only", "LINKEDTEXT", "RELATEDTEXT"]
+                                        .map(String::from),
+                                );
+                                let whole = structured.to_string();
+                                for refused in &refused {
                                     assert!(
-                                        table_text_verifies(shown, refactor),
-                                        "{cell}: {key} {shown:?}"
+                                        !text.contains(refused.as_str()),
+                                        "{cell}: {refused:?} in {text}"
+                                    );
+                                    assert!(
+                                        !whole.contains(refused.as_str()),
+                                        "{cell}: {refused:?} in {whole}"
                                     );
                                 }
                             }
-                        }
-                        for line in text.lines() {
-                            let Some((place, shown)) = line.split_once("  ") else {
-                                continue;
-                            };
-                            if !place.contains(".go:") || place.trim_start().starts_with('[') {
-                                continue;
+                            // An answer with a linked workspace's row is not
+                            // cached; a hosted first page is replayed.
+                            if checkout == "none" && *page == "first page" {
+                                assert!(
+                                    answers[1].0.contains("[SEARCH_CACHED]"),
+                                    "{route} / {format} / {page}: no replay: {}",
+                                    answers[1].0
+                                );
                             }
-                            assert!(*format != "minimal", "{cell}: {line}");
-                            assert!(table_text_verifies(shown, refactor), "{cell}: {line}");
+                            cells += 1;
                         }
-                        cells += 1;
                     }
                 }
             }
-            assert_eq!(cells, 60);
+            assert_eq!(cells, 132);
         }
 
         /// The description says what is exactly true of the two modes: every

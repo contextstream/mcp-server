@@ -1194,6 +1194,34 @@ pub fn resolve_to_absolute_path(relative_path: &str, folder_path: &str) -> Optio
 
 /// Resolve all paths in a search response to absolute local paths.
 /// Drops paths that cannot be resolved and returns diagnostics about dropped paths.
+/// [`resolve_search_paths`] for rows that are the index's answer (exhaustive
+/// and refactor): each path that resolves under the folder becomes absolute,
+/// and every other row and path stays as the index gave it. No row is
+/// dropped and the total is untouched.
+pub fn resolve_search_paths_keeping_rows(response: &mut SearchResponse, folder_path: &str) {
+    if usable_folder_root(folder_path).is_none() {
+        return;
+    }
+    for result in &mut response.results {
+        let Some(file_path) = result.file_path.clone() else {
+            continue;
+        };
+        if let Some(absolute) = resolve_to_absolute_path(&file_path, folder_path) {
+            let absolute = absolute.to_string_lossy().to_string();
+            result.location = Some(match result.start_line {
+                Some(line) if line > 0 => format!("{absolute}:{line}"),
+                _ => absolute.clone(),
+            });
+            result.file_path = Some(absolute);
+        }
+    }
+    for path in &mut response.paths {
+        if let Some(absolute) = resolve_to_absolute_path(path, folder_path) {
+            *path = absolute.to_string_lossy().to_string();
+        }
+    }
+}
+
 pub fn resolve_search_paths(response: &mut SearchResponse, folder_path: &str) -> Vec<String> {
     let mut dropped_paths = Vec::new();
     let usable_root = usable_folder_root(folder_path);

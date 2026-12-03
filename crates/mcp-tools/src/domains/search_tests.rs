@@ -13030,13 +13030,13 @@ mod scope_widening_tests {
                 return (200, project_body(project, workspace));
             }
             if line.contains("/search/") {
+                // A refactor row's content is its one usage line; these are
+                // long, so the structured half is cut.
                 let rows: Vec<Value> = (0..30)
                     .map(|n| {
-                        let body: String =
-                            (0..20).map(|_| format!("{}\n", "q".repeat(58))).collect();
                         json!({"id": format!("r{n}"), "file_path": format!("src/use_{n:03}.rs"),
                                "start_line": 1, "score": 1.0,
-                               "content": format!("cursor_note_fn({n});\n{body}")})
+                               "content": format!("cursor_note_fn({n}); {}", "q".repeat(1_200))})
                     })
                     .collect();
                 return (
@@ -17672,107 +17672,6 @@ mod scope_widening_tests {
             )
         }
 
-        /// The usage at line 2 was replaced on disk and the name is gone from
-        /// the file: the line that stands there now is not a usage.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn local_refactor_does_not_print_a_replaced_usage() {
-            let (text, structured) = ask_local_refactor(
-                "lockKey",
-                "  lockKey()",
-                "function f() {\n  return false;\n}\n",
-            )
-            .await;
-            assert!(!text.contains("return false"), "{text}");
-            assert!(
-                !structured.to_string().contains("return false"),
-                "{structured}"
-            );
-        }
-
-        /// A complete local line that ends in real dots is not a line the API
-        /// cut: a usage in another written form on it is shown whole.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn whole_local_variant_ending_in_dots_is_kept() {
-            let line = format!("lock_key {}...", "d".repeat(89));
-            assert_eq!(line.chars().count(), 101);
-            let (text, _) =
-                ask_local_refactor("lockKey", &line, &format!("function f() {{\n{line}\n}}\n"))
-                    .await;
-            assert!(text.contains(&format!("src/a.js:2  {line}\n")), "{text}");
-        }
-
-        /// A replaced usage is not a usage, whatever stands there now: a dotted
-        /// name, a longer name holding the query, blanks, an empty line. The
-        /// row is its place, with neither the old line nor the new one.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn local_refactor_requires_a_current_usage() {
-            for replacement in ["  return lock.key;", "  unlockKeyring();", "     ", ""] {
-                let file = format!("function f() {{\n{replacement}\n}}\n");
-                let (text, structured) = ask_local_refactor("lockKey", "  lockKey()", &file).await;
-                let row = text
-                    .lines()
-                    .find(|line| line.contains("src/a.js:2"))
-                    .unwrap_or_else(|| panic!("{replacement:?}: {text}"));
-                assert!(row.ends_with("src/a.js:2"), "{replacement:?}: {text}");
-                assert!(!text.contains("lockKey()"), "{replacement:?}: {text}");
-                let first = &structured["results"][0];
-                assert!(
-                    first.get("snippet").is_none() && first.get("content").is_none(),
-                    "{replacement:?}: {structured}"
-                );
-                assert_eq!(first["start_line"], 2, "{replacement:?}: {structured}");
-            }
-        }
-
-        /// The place is what the index said: a refreshed row never moves to
-        /// another usage in the file, no row is dropped and the total stays.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn local_refactor_keeps_a_replaced_anchor_when_another_usage_survives() {
-            let (text, structured) = ask_local_refactor_rows(
-                "save",
-                &[(2, "  save()"), (5, "  save()")],
-                "function f() {\n  return false;\n}\nfunction g() {\n  save();\n}\n",
-            )
-            .await;
-            assert!(text.contains("2 results for \"save\" (refactor"), "{text}");
-            let line2 = text
-                .lines()
-                .find(|line| line.contains("src/a.js:2"))
-                .unwrap_or_else(|| panic!("{text}"));
-            assert!(line2.ends_with("src/a.js:2"), "{text}");
-            assert!(text.contains("src/a.js:5  save();\n"), "{text}");
-            let rows = structured["results"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            let mut lines: Vec<i64> = rows
-                .iter()
-                .filter_map(|row| row["start_line"].as_i64())
-                .collect();
-            lines.sort_unstable();
-            assert_eq!(lines, vec![2, 5], "{structured}");
-            assert_eq!(structured["total"], 2, "{structured}");
-        }
-
-        /// A verified local usage is in `snippet`, as the answer documents.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn local_refactor_exposes_the_documented_snippet() {
-            let (_, structured) = ask_local_refactor(
-                "lockKey",
-                "  lockKey()",
-                "function f() {\n    return lockKey();\n}\n",
-            )
-            .await;
-            assert_eq!(
-                structured["results"][0]["snippet"], "return lockKey();",
-                "{structured}"
-            );
-            assert!(
-                structured["results"][0].get("content").is_none(),
-                "{structured}"
-            );
-        }
-
         /// A cut snippet is checked on the part the API sent: the match must
         /// be there, in the mode's own terms. `lock.key` is no usage of
         /// `lockKey`, and the literal text is past the cut.
@@ -17837,6 +17736,43 @@ mod scope_widening_tests {
             let (_, _, bodies) =
                 ask_with_setup_limit(json!({"query": "save", "mode": "refactor"})).await;
             assert_eq!(bodies[0]["limit"], 50, "{}", bodies[0]);
+        }
+
+        /// In a local checkout, refactor rows are still the index's answer:
+        /// a line changed or blanked on disk is never shown, the index's own
+        /// line is shown when it verifies, and no row moves, merges or leaves
+        /// (the total is the index's).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_local_checkout_never_changes_line_rows() {
+            for replacement in ["  return lock.key;", "  unlockKeyring();", "     ", ""] {
+                let file = format!("function f() {{\n{replacement}\n}}\n");
+                let (text, structured) = ask_local_refactor("lockKey", "  lockKey()", &file).await;
+                assert!(
+                    text.contains("src/a.js:2  lockKey()\n"),
+                    "{replacement:?}: {text}"
+                );
+                if !replacement.trim().is_empty() {
+                    assert!(
+                        !text.contains(replacement.trim()),
+                        "{replacement:?}: {text}"
+                    );
+                }
+                assert_eq!(
+                    structured["results"][0]["snippet"], "lockKey()",
+                    "{replacement:?}: {structured}"
+                );
+            }
+            let (text, structured) = ask_local_refactor_rows(
+                "save",
+                &[(2, "  save()"), (5, "  save()")],
+                "function f() {\n  return false;\n}\nfunction g() {\n  save();\n}\n",
+            )
+            .await;
+            assert!(text.contains("2 results for \"save\" (refactor"), "{text}");
+            assert!(text.contains("src/a.js:2  save()\n"), "{text}");
+            assert!(text.contains("src/a.js:5  save()\n"), "{text}");
+            assert!(!text.contains("return false"), "{text}");
+            assert_eq!(structured["total"], 2, "{structured}");
         }
 
         /// The refactor matcher against the API's: for each bare name, lines
@@ -17930,7 +17866,9 @@ mod scope_widening_tests {
                 let refactor = line.contains("/search/refactor");
                 let request: Value = serde_json::from_str(body).unwrap_or_default();
                 let query = request["query"].as_str().unwrap_or_default().to_string();
-                if !(exhaustive || refactor) || !query.contains("lockKey") {
+                if !(exhaustive || refactor)
+                    || !(query.contains("lockKey") || query.contains("lock_key"))
+                {
                     return (
                         200,
                         json!({"success": true, "data": {"results": [], "total": 0,
@@ -18008,8 +17946,9 @@ mod scope_widening_tests {
         /// and three checkout states, keeps the index's rows, total and next
         /// page, and shows no text the mode's check would not verify. The
         /// auto and hybrid routes reach such an answer only for these query
-        /// shapes (an all-occurrences question; a call); the others use the
-        /// bare name.
+        /// shapes (an all-occurrences question; a qualified snake-case name,
+        /// which is what hybrid takes for a symbol); the others use the bare
+        /// name.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn every_route_to_line_rows_keeps_the_index_answer_and_verified_text() {
             let routes: [(&str, Value); 5] = [
@@ -18023,7 +17962,7 @@ mod scope_widening_tests {
                 ),
                 (
                     "hybrid symbol fallback",
-                    json!({"query": "lockKey()", "mode": "hybrid"}),
+                    json!({"query": "Lock::lock_key", "mode": "hybrid"}),
                 ),
                 (
                     "quoted keyword miss",
@@ -18129,8 +18068,16 @@ mod scope_widening_tests {
                                         None
                                     }
                                 });
-                        let refactor = answered
-                            .unwrap_or_else(|| panic!("{cell}: no line rows asked: {text}"));
+                        let refactor = answered.unwrap_or_else(|| {
+                            let asked: Vec<String> = server
+                                .requests
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .map(|(line, _)| line.clone())
+                                .collect();
+                            panic!("{cell}: no line rows asked ({asked:?}): {text}")
+                        });
                         let rows = structured["results"]
                             .as_array()
                             .cloned()

@@ -50,6 +50,7 @@ pub use cache::{Cache, CacheKey};
 pub use client::resolve_capsule_share_token_str;
 pub use client::SessionRefreshHook;
 pub use client::TaskListFilters;
+pub use client::GRAPH_USAGES_MAX_LIMIT;
 pub use client::MEDIA_INDEX_MAX_BYTES;
 pub use client::{
     answer_reads_linked_workspaces, get_task_auth_override, get_task_caller_cache_identity,

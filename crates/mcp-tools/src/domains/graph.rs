@@ -1360,6 +1360,37 @@ fn normalize_graph_target_type(target_type: Option<String>, target_id: &str) -> 
     }
 }
 
+/// One usage as a line of the callers answer: `path:line  Name`, the line
+/// being where the using element is defined, with its node type when it is
+/// not a function and the edge when it is not a call (`[module, IMPORTS]`).
+fn usage_row(usage: &Value) -> String {
+    let text = |key: &str| usage.get(key).and_then(Value::as_str).unwrap_or_default();
+    let file = Some(text("file_path"))
+        .filter(|f| !f.is_empty())
+        .unwrap_or("unknown");
+    let mut row = match usage.get("line_number").and_then(Value::as_i64) {
+        Some(line) => format!("{file}:{line}"),
+        None => file.to_string(),
+    };
+    if !text("name").is_empty() {
+        row.push_str("  ");
+        row.push_str(text("name"));
+    }
+    let mut kinds: Vec<String> = Vec::new();
+    let node_type = text("node_type").to_ascii_lowercase();
+    if !node_type.is_empty() && node_type != "function" {
+        kinds.push(node_type);
+    }
+    let edge = text("usage_type");
+    if !edge.is_empty() && !edge.eq_ignore_ascii_case("calls") {
+        kinds.push(edge.to_string());
+    }
+    if !kinds.is_empty() {
+        row.push_str(&format!(" [{}]", kinds.join(", ")));
+    }
+    row
+}
+
 /// The usages target type: as given, else read from the id's shape. A path
 /// is a module, and anything else is matched as any kind: the old default,
 /// "component", matched no Python function or module, so usages answered 0
@@ -2976,9 +3007,14 @@ impl GraphTool {
                 )
                 .await?;
 
+                // Up to the API's maximum unless the caller asks for fewer.
+                let limit = input
+                    .limit
+                    .unwrap_or(mcp_client::GRAPH_USAGES_MAX_LIMIT)
+                    .clamp(1, mcp_client::GRAPH_USAGES_MAX_LIMIT);
                 let result = self
                     .client
-                    .graph_usages(&target_id, &target_type, scope.project_id, input.limit)
+                    .graph_usages(&target_id, &target_type, scope.project_id, Some(limit))
                     .await?;
 
                 let usages_count = result
@@ -2987,42 +3023,33 @@ impl GraphTool {
                     .map(|a| a.len())
                     .unwrap_or(0);
 
-                let mut text = if target_type == "any" {
-                    format!("Found {usages_count} usages of \"{target_id}\".\n\n")
+                // The API's `total_count` is the number of rows it returned:
+                // a full page is no total, the list may be longer.
+                let full_page = usages_count as i64 >= limit;
+                let counted = if full_page {
+                    format!("at least {usages_count}")
                 } else {
-                    format!(
-                        "Found {} usages of {} \"{}\".\n\n",
-                        usages_count, target_type, target_id
-                    )
+                    usages_count.to_string()
                 };
+                let what = if target_type == "any" {
+                    format!("\"{target_id}\"")
+                } else {
+                    format!("{target_type} \"{target_id}\"")
+                };
+                let mut text = format!(
+                    "Found {counted} usages of {what}; each row is the element that uses it, at the line where that element is defined, not the line of the use."
+                );
+                if full_page {
+                    text.push_str(&format!(
+                        " The graph returns at most {limit} at a time, so the list may be longer."
+                    ));
+                }
+                text.push_str("\n\n");
 
+                // Every row returned is listed: what is fetched is shown.
                 if let Some(usages_arr) = result.get("usages").and_then(|v| v.as_array()) {
-                    for (i, usage) in usages_arr.iter().take(20).enumerate() {
-                        let file = usage
-                            .get("file_path")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("unknown");
-                        let usage_type = usage
-                            .get("usage_type")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("import");
-                        let line = usage
-                            .get("line_number")
-                            .and_then(|v| v.as_i64())
-                            .map(|l| format!(":{}", l))
-                            .unwrap_or_default();
-
-                        text.push_str(&format!(
-                            "{}. {} [{}]{}\n",
-                            i + 1, file, usage_type, line
-                        ));
-                    }
-
-                    if usages_arr.len() > 20 {
-                        text.push_str(&format!(
-                            "\n... and {} more usages\n",
-                            usages_arr.len() - 20
-                        ));
+                    for (i, usage) in usages_arr.iter().enumerate() {
+                        text.push_str(&format!("{}. {}\n", i + 1, usage_row(usage)));
                     }
                 }
 

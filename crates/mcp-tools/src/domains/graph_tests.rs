@@ -1639,3 +1639,187 @@ mod resolve_drift_status_tests {
     /// entity_upsert's `is_personal` (ticket 89a3964a).
     const GRAPH_TOKEN_BUDGET: usize = 1_860;
 }
+
+/// The callers (`usages`) action against an API that answers as the real
+/// route does: at most `limit` rows (25 when none is sent, clamped to
+/// 1..=100), and a `total_count` that is only the number of rows returned.
+/// Each row carries the using element's id, file, name and node type, the
+/// kind of edge, and the line where that element is defined (none for a
+/// module).
+mod usages_limit_tests {
+    use super::{json, GraphTool, TestFixtures, ToolHandler};
+    use crate::testing::within_real_time;
+    use mcp_client::ContextStreamClient;
+    use serde_json::Value;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const WORKSPACE: &str = "11111111-1111-4111-8111-111111111111";
+    const PROJECT: &str = "33333333-3333-4333-8333-333333333333";
+
+    /// Asks the graph tool for the usages of a function with `callers`
+    /// callers. Returns the answer's text, its structured content and the
+    /// bodies of the usages requests.
+    async fn usages(callers: usize, extra: Value) -> (String, Value, Vec<Value>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind usages listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let recorded = recorded.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let (head, body) = loop {
+                        let mut chunk = [0u8; 4096];
+                        let n = socket.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                        let len: usize = head
+                            .lines()
+                            .filter_map(|l| l.split_once(':'))
+                            .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, v)| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        if buf.len() >= end + 4 + len {
+                            break (head, buf[end + 4..end + 4 + len].to_vec());
+                        }
+                    };
+                    let request_line = head.lines().next().unwrap_or_default();
+                    let reply = if request_line.contains("/graph/usages") {
+                        let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        let limit = body["limit"].as_i64().unwrap_or(25).clamp(1, 100) as usize;
+                        recorded.lock().unwrap().push(body);
+                        let rows: Vec<Value> = (0..callers.min(limit))
+                            .map(|n| match n {
+                                // A module that calls it at top level: no line.
+                                0 => json!({"id": "cmd/main.go", "file_path": "cmd/main.go",
+                                            "name": "main.go", "usage_type": "CALLS",
+                                            "node_type": "module"}),
+                                // An edge that is no call.
+                                1 => json!({"id": "pkg/types.go", "file_path": "pkg/types.go",
+                                            "name": "types.go", "usage_type": "IMPORTS",
+                                            "node_type": "module", "line_number": 1}),
+                                _ => json!({"id": format!("pkg/c{n:03}.go::Use{n:03}"),
+                                            "file_path": format!("pkg/c{n:03}.go"),
+                                            "name": format!("Use{n:03}"), "usage_type": "CALLS",
+                                            "node_type": "function", "line_number": 10 + n}),
+                            })
+                            .collect();
+                        json!({"total_count": rows.len(), "usages": rows})
+                    } else if request_line.contains(&format!("/projects/{PROJECT}")) {
+                        json!({"id": PROJECT, "name": "p", "workspace_id": WORKSPACE})
+                    } else {
+                        json!({})
+                    }
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut config = TestFixtures::test_config();
+        config.api_url = format!("http://{addr}");
+        config.api_key = Some("test-key".to_string());
+        let tool = GraphTool::new(ContextStreamClient::new(config));
+        let mut args = json!({
+            "action": "usages",
+            "target_id": "ManyCallersFn",
+            "target_type": "function",
+            "workspace_id": WORKSPACE,
+            "project_id": PROJECT,
+        });
+        for (key, value) in extra.as_object().expect("extra arguments").clone() {
+            args[key] = value;
+        }
+        let outcome = within_real_time(Duration::from_secs(60), "graph usages", tool.execute(args))
+            .await
+            .expect("the usages answer");
+        server.abort();
+        let text = outcome
+            .content
+            .iter()
+            .filter_map(|item| match item {
+                mcp_types::tool::ContentItem::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let structured = outcome.structured_content.clone().unwrap_or(Value::Null);
+        let bodies = seen.lock().unwrap().clone();
+        (text, structured, bodies)
+    }
+
+    /// A function with 120 callers: the action asks for the API's maximum
+    /// (100), gets 100, and says the list may be longer instead of calling
+    /// 100 the count.
+    #[tokio::test]
+    async fn the_callers_action_asks_for_the_apis_maximum_and_says_when_the_page_is_full() {
+        let (text, structured, bodies) = usages(120, json!({})).await;
+        assert_eq!(bodies.len(), 1, "{bodies:?}");
+        assert_eq!(bodies[0]["limit"], 100, "{bodies:?}");
+        assert_eq!(structured["usages"].as_array().map(Vec::len), Some(100));
+        assert!(text.contains("at least 100"), "{text}");
+        assert!(text.contains("may be longer"), "{text}");
+    }
+
+    /// A limit the caller gives is sent; a page that is not full is the
+    /// whole list and its count says so plainly.
+    #[tokio::test]
+    async fn a_limit_given_is_sent_and_a_short_list_is_its_count() {
+        let (text, _, bodies) = usages(30, json!({"limit": 50})).await;
+        assert_eq!(bodies[0]["limit"], 50, "{bodies:?}");
+        assert!(text.contains("Found 30 usages"), "{text}");
+        assert!(!text.contains("may be longer"), "{text}");
+
+        let (text, _, bodies) = usages(80, json!({"limit": 40})).await;
+        assert_eq!(bodies[0]["limit"], 40, "{bodies:?}");
+        assert!(text.contains("at least 40"), "{text}");
+    }
+
+    /// Every row the API returned is in the text, one line each: the
+    /// using element at `path:line` and its name, its node type when it is
+    /// not a function, the edge when it is not a call. The first line says
+    /// once what a row is. The structured content is the API's answer.
+    #[tokio::test]
+    async fn every_row_returned_is_listed_with_the_users_name() {
+        let (text, structured, _) = usages(120, json!({})).await;
+        assert_eq!(structured["usages"].as_array().map(Vec::len), Some(100));
+        let rows: Vec<&str> = text
+            .lines()
+            .filter(|line| {
+                line.split_once(". ")
+                    .is_some_and(|(n, _)| n.parse::<usize>().is_ok())
+            })
+            .collect();
+        assert_eq!(rows.len(), 100, "{text}");
+        assert!(!text.contains("more usages"), "{text}");
+        assert_eq!(rows[0], "1. cmd/main.go  main.go [module]");
+        assert_eq!(rows[1], "2. pkg/types.go:1  types.go [module, IMPORTS]");
+        assert_eq!(rows[2], "3. pkg/c002.go:12  Use002");
+        assert_eq!(rows[99], "100. pkg/c099.go:109  Use099");
+        let first = text.lines().next().unwrap_or_default();
+        assert!(first.starts_with("Found at least 100 usages"), "{first}");
+        assert!(
+            first.contains("each row is the element that uses it, at the line where that element is defined, not the line of the use"),
+            "{first}"
+        );
+        assert!(!text.contains("the call"), "{text}");
+    }
+}

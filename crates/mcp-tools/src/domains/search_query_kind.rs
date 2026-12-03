@@ -875,6 +875,10 @@ mod tests {
         (
             QueryKind::Regex,
             &[
+                "\\bTODO",
+                "\\bfoo{2}",
+                "Error\\S",
+                "(,|;)",
                 "^Error$",
                 "foo{2,4}",
                 "^https://example\\.com/\\d+$",
@@ -938,6 +942,8 @@ mod tests {
         (
             QueryKind::Symbol,
             &[
+                "this.destroy$",
+                "store.user$",
                 // `?.` is optional chaining as often as a glob (`data?.json`).
                 "file?.rs",
                 "destroy$",
@@ -1117,6 +1123,7 @@ mod tests {
         (
             QueryKind::CodePhrase,
             &[
+                "private destroy$",
                 "let x = foo()?;",
                 "const x: string|undefined",
                 "function foo(x: string|number)",
@@ -1283,6 +1290,12 @@ mod tests {
             "check (a|b) flags in the request parser",
             "did foo\\.bar fail",
             "(see **/*.rs for details",
+            // Searched as names (each reads as code as often), with the way
+            // to ask for the pattern.
+            "get(_mut)?",
+            "[a-zA-Z]",
+            "src/mod?.rs",
+            "file?.rs",
         ] {
             assert!(searched_as_text_hint(query).is_some(), "{query}");
         }

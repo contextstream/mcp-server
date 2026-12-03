@@ -12498,6 +12498,8 @@ mod scope_widening_tests {
             "data?.json",
             "App\\Services",
             "const x: string|undefined",
+            "this.destroy$",
+            "private destroy$",
         ] {
             let before = server.requests.lock().unwrap().len();
             mcp_client::run_with_auth_override(key_only_auth(), || {
@@ -12622,6 +12624,139 @@ mod scope_widening_tests {
         assert!(
             structured["results"][0].get("title").is_none(),
             "{structured}"
+        );
+    }
+
+    /// A query the classifier searches as a name though it can be read as a
+    /// pattern says so in one line, with the way to ask for the pattern.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ambiguous_name_says_how_to_ask_for_the_pattern() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({"results": [{"id": "", "file_path": "src/a.rs", "start_line": 1,
+                        "content": "x", "score": 0.5}], "total": 1})
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        for query in ["get(_mut)?", "[a-zA-Z]", "src/mod?.rs", "file?.rs"] {
+            let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(json!({"query": query, "limit": 5}))
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{query}: {error:?}"));
+            let text = text_of(&result);
+            assert!(text.contains("mode=\"pattern\""), "{query}: {text}");
+        }
+    }
+
+    /// A `degraded` the API sends as anything but `true` is "not degraded",
+    /// and the answer keeps its rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_degraded_value_that_is_not_true_keeps_the_answer() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({"results": [{"id": "", "file_path": "src/a.rs", "start_line": 1,
+                        "content": "fn odd_degraded_fn() {}", "score": 0.5}], "total": 1,
+                        "degraded": "partial", "degradation_reason": 7})
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "odd_degraded_fn", "mode": "keyword"}))
+        })
+        .await
+        .expect("the search answers");
+        let text = text_of(&result);
+        let structured = result.structured_content.clone().expect("structured");
+        assert!(text.contains("src/a.rs"), "{text}");
+        assert!(!text.contains("[DEGRADED]"), "{text}");
+        assert!(structured.get("degraded").is_none(), "{structured}");
+    }
+
+    /// Refactor promises every usage: a page cut for size never hands on the
+    /// API's cursor, which starts after the API's whole page and would skip
+    /// the rows the cut left out; it points at the first row not shown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cut_refactor_page_points_at_its_first_row_not_shown() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                let rows: Vec<Value> = (0..100)
+                    .map(|n| {
+                        json!({"id": format!("r{n}"), "file_path": format!("src/use_{n:03}.rs"),
+                               "start_line": 1, "score": 1.0,
+                               "content": format!("cut_refactor_fn({}); {}", n, "q".repeat(1_500))})
+                    })
+                    .collect();
+                return (
+                    200,
+                    json!({"results": rows, "total": 400, "has_more": true,
+                           "next_cursor": "rf2.opaque.cursor"})
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "cut_refactor_fn", "mode": "refactor",
+                                "output_format": "full", "limit": 100}))
+        })
+        .await
+        .expect("the search answers");
+        let text = text_of(&result);
+        let structured = result.structured_content.clone().expect("structured");
+        let kept = structured["results"].as_array().map_or(0, Vec::len);
+        assert!(kept < 100, "the page is cut: {kept}");
+        assert!(
+            structured.get("next_cursor").is_none(),
+            "{}",
+            structured["structured_budget"]
+        );
+        assert_eq!(
+            structured["next_offset"], kept,
+            "{}",
+            structured["structured_budget"]
+        );
+        assert!(
+            !text.contains("rf2.opaque.cursor"),
+            "{}",
+            &text[text.len().saturating_sub(400)..]
+        );
+        assert!(
+            !text.contains("using the structured `next_cursor`"),
+            "{}",
+            &text[text.len().saturating_sub(400)..]
         );
     }
 

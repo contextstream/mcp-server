@@ -653,6 +653,7 @@ impl ToolHandler for GraphImpactTool {
             workspace_id: scope.workspace_id,
             project_id: scope.project_id,
             change_type: input.change_type.clone(),
+            max_depth: None,
         };
 
         // A8b: try the regional warm cache for this exact (workspace,

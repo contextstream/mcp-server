@@ -7,23 +7,33 @@
 //!
 //! - callers: the graph's usages of X (`/graph/usages`, limit 100, the
 //!   API's maximum). Each edge that is a call is a row: the calling function
-//!   (or module) at the graph's own line for it, with its id. Edges that are
-//!   no call (an import, a reference) are counted apart. The API matches a
-//!   bare name against every function of that name, so the answer says it
-//!   lists the calls to the functions named X; a target written as the
-//!   graph's id (`path/to/file.go::X`) addresses one function.
-//! - impact: the graph's impact analysis (`/graph/impact-analysis`): the
-//!   functions affected, callers up to ten calls away as that endpoint
-//!   counts them, one row per function (file and name; the endpoint gives
-//!   no line).
+//!   (or module) at the line where the graph says it is defined (the graph
+//!   keeps no line for the call itself), with its id. Edges that are no call
+//!   (an import, a reference) are counted apart. The API matches a bare name
+//!   against every function of that name, so the answer says it lists the
+//!   calls to the functions named X; a target written as the graph's id
+//!   (`path/to/file.go::X`) addresses one function.
+//! - impact: the graph's impact analysis (`/graph/impact-analysis`) asked
+//!   for a `modify` change, ten levels: every function on a path of callers
+//!   up to ten calls away, one row per function (file and name; the
+//!   endpoint gives no line), sorted, without X itself, and the modules on
+//!   those paths counted. (Its default change type, `modify_signature`,
+//!   returns the direct callers only.)
 //!
 //! One API request each, plus the graph's build status at most once a
 //! minute per project. The graph answers only what it can answer for sure;
 //! otherwise the ordinary search answers and the outcome is recorded: the
-//! graph does not hold the symbol, it is being built (stale), the question
-//! names a definition the graph cannot address (`Type.method`), or the
-//! request failed or timed out.
+//! graph does not hold the symbol, it holds it with no caller (the search
+//! answer says so in a line), it is being built (stale), the question names
+//! a definition the graph cannot address (`Type.method`), or the request
+//! failed or timed out. `graph_billed` records whether the request was
+//! charged: 1 when the API answered it (a 404 included: the charge comes
+//! before the lookup; an answer from the API's cache is not charged, which
+//! the client cannot see, so 1 is at most one charge), 0 when no request was
+//! sent or the API refused it before the charge (400, 401, 402, 403, 429),
+//! `unknown` when it failed otherwise or the wait ran out.
 
+use mcp_client::stage_timings::record_stage;
 use mcp_client::{ContextStreamClient, GraphImpactParams};
 use mcp_types::Error;
 use serde_json::{json, Value};
@@ -39,6 +49,9 @@ pub(crate) use crate::domains::search_query_kind::{
 /// The most rows the usages endpoint returns (it clamps to 1..=100).
 pub(crate) const GRAPH_USAGES_LIMIT: i64 = 100;
 
+/// How many levels of callers an impact answer walks (the API's maximum).
+pub(crate) const GRAPH_IMPACT_DEPTH: i64 = 10;
+
 /// How long a graph status read is trusted for one project.
 const GRAPH_STATUS_TTL: Duration = Duration::from_secs(60);
 
@@ -47,7 +60,8 @@ const GRAPH_STATUS_TTL: Duration = Duration::from_secs(60);
 pub(crate) struct GraphRow {
     pub(crate) id: Option<String>,
     pub(crate) file_path: String,
-    /// The graph's own line for the calling function, when it has one.
+    /// The line where the graph says the calling function is defined, when
+    /// it has one: not the line of the call.
     pub(crate) line: Option<i64>,
     /// The calling (or affected) function or module.
     pub(crate) name: String,
@@ -77,6 +91,8 @@ pub(crate) struct StructureAnswer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GraphFallback {
     UnknownSymbol,
+    /// The graph holds the name but lists no call into it.
+    NoCallers,
     Ambiguous,
     Stale,
     Error,
@@ -87,6 +103,7 @@ impl GraphFallback {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::UnknownSymbol => "unknown_symbol",
+            Self::NoCallers => "no_callers",
             Self::Ambiguous => "ambiguous",
             Self::Stale => "stale",
             Self::Error => "error",
@@ -165,20 +182,31 @@ pub(crate) fn usages_rows(usages: &Value) -> (Vec<GraphRow>, usize, usize) {
 }
 
 /// The rows of an impact answer: one per affected function id
-/// (`path::name`).
+/// (`path::name`), sorted by file and name (the API's set has no order),
+/// without the functions that were the target: the id asked for, or, for a
+/// bare name, every function of that name (the API answers for all of
+/// them, and a walk holds each target).
 pub(crate) fn impact_rows(
     impact: &Value,
-    _symbol: &str,
-    _target: &str,
+    symbol: &str,
+    target: &str,
 ) -> (Vec<GraphRow>, usize, String) {
     let impact = payload(impact);
-    let rows = impact
+    let is_target = |id: &str| {
+        if target != symbol {
+            return id == target;
+        }
+        let name = id.rsplit_once("::").map_or(id, |(_, name)| name);
+        name == symbol || name.ends_with(&format!(".{symbol}"))
+    };
+    let mut rows: Vec<GraphRow> = impact
         .get("affected_functions")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default()
         .iter()
         .filter_map(Value::as_str)
+        .filter(|id| !is_target(id))
         .map(|id| {
             let (file_path, name) = id.rsplit_once("::").unwrap_or(("", id));
             GraphRow {
@@ -190,6 +218,8 @@ pub(crate) fn impact_rows(
             }
         })
         .collect();
+    rows.sort_by(|a, b| (&a.file_path, &a.name, &a.id).cmp(&(&b.file_path, &b.name, &b.id)));
+    rows.dedup();
     let modules = impact
         .get("affected_modules")
         .and_then(Value::as_array)
@@ -231,6 +261,18 @@ async fn graph_is_current(client: &ContextStreamClient, project_id: Uuid) -> Res
     Ok(current)
 }
 
+/// What a graph request was charged, as `graph_billed` records it.
+fn billed(answer: &Result<Value, Error>) -> Value {
+    match answer {
+        Ok(_) | Err(Error::Http { status: 404, .. }) => Value::from(1),
+        Err(Error::Http {
+            status: 400 | 401 | 402 | 403 | 429,
+            ..
+        }) => Value::from(0),
+        Err(_) => Value::from("unknown"),
+    }
+}
+
 fn fallback_of(error: &Error) -> GraphFallback {
     if crate::domains::graph::error_says_target_not_in_graph(error)
         || matches!(error, Error::Http { status: 404, .. })
@@ -249,7 +291,10 @@ pub(crate) async fn answer_structure_question(
     project_id: Uuid,
     question: StructureQuestion,
 ) -> Result<StructureAnswer, GraphFallback> {
+    record_stage("graph_billed", Value::from(0));
     let target = graph_target(&question)?;
+    // Sent from here on; dropped by the wait, it may have been charged.
+    record_stage("graph_billed", Value::from("unknown"));
     let read = async {
         match question.ask {
             StructureAsk::Callers => {
@@ -270,18 +315,20 @@ pub(crate) async fn answer_structure_question(
                         target_type: Some("function".to_string()),
                         workspace_id,
                         project_id: Some(project_id),
-                        change_type: Some("modify_signature".to_string()),
+                        change_type: Some("modify".to_string()),
+                        max_depth: Some(GRAPH_IMPACT_DEPTH),
                     })
                     .await
             }
         }
     };
     let (current, answer) = tokio::join!(graph_is_current(client, project_id), read);
+    record_stage("graph_billed", billed(&answer));
     if !current.map_err(|_| GraphFallback::Error)? {
         return Err(GraphFallback::Stale);
     }
     let answer = answer.map_err(|error| fallback_of(&error))?;
-    Ok(match question.ask {
+    let answer = match question.ask {
         StructureAsk::Callers => {
             let (rows, other_uses, returned) = usages_rows(&answer);
             StructureAnswer {
@@ -309,7 +356,21 @@ pub(crate) async fn answer_structure_question(
                 shared_note,
             }
         }
-    })
+    };
+    // "0 callers" is no answer: the graph may miss calls (through an
+    // interface, a callback), which the ordinary search can find.
+    if answer.rows.is_empty() {
+        return Err(GraphFallback::NoCallers);
+    }
+    Ok(answer)
+}
+
+/// The line a search answer starts its rows with when the graph holds the
+/// symbol but lists no caller of it.
+pub(crate) fn no_callers_note(symbol: &str) -> String {
+    format!(
+        "The code graph lists no callers of `{symbol}`; the rows below are the ordinary search, which can find calls the graph does not record (through an interface, a callback, reflection)."
+    )
 }
 
 impl StructureAnswer {
@@ -333,23 +394,30 @@ impl StructureAnswer {
         match self.question.ask {
             StructureAsk::Callers => {
                 let callers = if count == 1 { "caller" } else { "callers" };
+                let lines = "each shown where it is defined (the graph keeps the calling function's line, not the call's)";
                 if self.capped {
                     format!(
-                        "From the code graph: at least {count} {callers} of {} (the graph lists at most {GRAPH_USAGES_LIMIT}; graph(action=\"usages\") reads the same list){more}.\n",
+                        "From the code graph: at least {count} {callers} of {}, {lines} (the graph lists at most {GRAPH_USAGES_LIMIT}; graph(action=\"usages\") reads the same list){more}.\n",
                         self.what()
                     )
                 } else {
                     format!(
-                        "From the code graph: {count} {callers} of {}{more}.\n",
+                        "From the code graph: {count} {callers} of {}, {lines}{more}.\n",
                         self.what()
                     )
                 }
             }
             StructureAsk::Impact => {
                 let functions = if count == 1 { "function" } else { "functions" };
+                let modules = if self.modules == 1 {
+                    "module"
+                } else {
+                    "modules"
+                };
                 format!(
-                    "From the code graph: changing `{}` affects {count} {functions} and {} module(s), by the graph's impact analysis (callers up to ten calls away){more}.\n",
-                    self.question.symbol, self.modules
+                    "From the code graph: changing {} affects {count} {functions} and {} {modules}: its callers and theirs, up to ten calls away, by the graph's impact analysis{more}.\n",
+                    self.what(),
+                    self.modules
                 )
             }
         }

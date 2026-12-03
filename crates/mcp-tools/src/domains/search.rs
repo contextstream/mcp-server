@@ -14692,9 +14692,10 @@ impl SearchTool {
             );
         // A question that asks by its form who calls a named symbol, or what
         // changing it breaks, is answered from the code graph when the caller
-        // left the mode to the tool: two API requests (the graph's usages and
-        // one literal scan), no ranked search. When the graph cannot answer
-        // for sure, the ordinary search answers and says nothing of it.
+        // left the mode to the tool: one API request (the graph's usages or
+        // its impact analysis), no ranked search. When the graph cannot
+        // answer for sure, the ordinary search answers; it says so in a line
+        // only when the graph holds the symbol and lists no caller of it.
         let graph_format = input
             .output_format
             .as_deref()
@@ -14722,10 +14723,12 @@ impl SearchTool {
                     && input.file_types.as_ref().is_none_or(Vec::is_empty)
                     && !folder_has_drift
             });
+        let mut graph_note: Option<String> = None;
         if let (Some(question), Some(project)) = (
             structure_question,
             candidate_project_ids.iter().flatten().next().copied(),
         ) {
+            let symbol = question.symbol.clone();
             let outcome = {
                 let _graph_stage = StageTimer::new("graph_wait_ms");
                 tokio::time::timeout(
@@ -14759,7 +14762,13 @@ impl SearchTool {
                         &wire_tokenizer_policy,
                     ));
                 }
-                Ok(Err(why)) => record_stage("graph_outcome", Value::from(why.as_str())),
+                Ok(Err(why)) => {
+                    record_stage("graph_outcome", Value::from(why.as_str()));
+                    if why == crate::domains::search_structure::GraphFallback::NoCallers {
+                        graph_note =
+                            Some(crate::domains::search_structure::no_callers_note(&symbol));
+                    }
+                }
                 Err(_) => record_stage(
                     "graph_outcome",
                     Value::from(crate::domains::search_structure::GraphFallback::Timeout.as_str()),
@@ -16165,6 +16174,10 @@ impl SearchTool {
             text.push_str(hint);
             text.push('\n');
         }
+        if let Some(note) = graph_note.as_deref() {
+            text.push_str(note);
+            text.push('\n');
+        }
         if let Some(banner) = literal_banner.as_deref().filter(|_| !strict_answer) {
             text.push_str(banner);
             text.push('\n');
@@ -16200,6 +16213,7 @@ impl SearchTool {
             || index_trust_warning.is_some()
             || (literal_banner.is_some() && (!strict_answer || strict_literal_first))
             || output_budget_note.is_some()
+            || graph_note.is_some()
         {
             text.push('\n');
         }

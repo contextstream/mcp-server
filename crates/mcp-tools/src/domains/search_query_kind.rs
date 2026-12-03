@@ -914,6 +914,23 @@ fn identifier_written_like_code(name: &str) -> bool {
             .any(|ch| ch.is_uppercase() || ch == '_' || ch.is_ascii_digit())
 }
 
+/// A relative path to a file as the graph's ids begin (`store/repo.go`):
+/// segments of letters, digits, `_`, `-` and `.`, the last with a lowercase
+/// extension.
+fn relative_file_path(path: &str) -> bool {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    path.split('/').all(|segment| {
+        !segment.is_empty()
+            && segment
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+    }) && file.rsplit_once('.').is_some_and(|(stem, extension)| {
+        !stem.is_empty()
+            && (1..=5).contains(&extension.len())
+            && extension.chars().all(|ch| ch.is_ascii_lowercase())
+    })
+}
+
 fn is_identifier_segment(name: &str) -> bool {
     name.chars()
         .next()
@@ -922,13 +939,20 @@ fn is_identifier_segment(name: &str) -> bool {
 }
 
 /// The symbol a structure question names, as (symbol, qualifier): an
-/// identifier written like code, `Type.method` or a path `a::b::symbol`
-/// (each segment an identifier, the type or a segment written like code or
+/// identifier written like code, the graph's id of one function
+/// (`path/to/file.go::Name`), `Type.method` or a path `a::b::symbol` (each
+/// segment an identifier, the type or a segment written like code or
 /// capitalised). `None` for anything else, a phrase of words among them.
 fn structure_symbol(written: &str) -> Option<(String, Option<String>)> {
     let written = written.trim().trim_matches('`').trim_end_matches("()");
     if identifier_written_like_code(written) {
         return Some((written.to_string(), None));
+    }
+    // The graph's id of one function: `path/to/file.go::Name`.
+    if let Some((path, symbol)) = written.rsplit_once("::") {
+        if path.contains('/') && relative_file_path(path) && is_identifier_segment(symbol) {
+            return Some((symbol.to_string(), Some(path.to_string())));
+        }
     }
     let (qualifier, symbol) = written
         .rsplit_once("::")

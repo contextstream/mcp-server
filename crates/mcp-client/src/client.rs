@@ -18801,7 +18801,7 @@ impl ContextStreamClient {
         drop(config);
 
         let target_id = params.target_id.clone();
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "change_type": params.change_type.unwrap_or_else(|| "modify_signature".to_string()),
             "target_id": target_id.clone(),
             "element_name": params.element_name,
@@ -18812,6 +18812,9 @@ impl ContextStreamClient {
                 "type": params.target_type,
             },
         });
+        if let Some(depth) = params.max_depth {
+            body["max_depth"] = serde_json::json!(depth.clamp(1, 10));
+        }
 
         self.post("/graph/impact-analysis", body).await
     }
@@ -25673,6 +25676,10 @@ pub struct GraphImpactParams {
     pub project_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change_type: Option<String>,
+    /// How many levels of callers a `modify` walk follows (the API clamps
+    /// it to 1..=10 and walks 10 when none is sent).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<i64>,
 }
 
 /// Graph related nodes parameters.

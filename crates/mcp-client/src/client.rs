@@ -17693,6 +17693,53 @@ impl ContextStreamClient {
         Ok(result)
     }
 
+    /// The workspace's memory events whose id starts with `id_prefix`, in any
+    /// project: the listing asked with `id_prefix`. An API that does not know
+    /// the parameter answers with its newest events instead, so the caller
+    /// checks the ids it gets.
+    pub async fn list_memory_events_by_id_prefix(
+        &self,
+        workspace_id: Option<Uuid>,
+        id_prefix: &str,
+    ) -> Result<serde_json::Value> {
+        let workspace = self
+            .workspace_for_id_prefix(workspace_id, "memory events")
+            .await?;
+        let id_prefix = id_prefix_param(id_prefix)?;
+        self.get(&format!(
+            "/memory/events/workspace/{workspace}?limit=100&id_prefix={id_prefix}"
+        ))
+        .await
+    }
+
+    /// The workspace's memory nodes whose id starts with `id_prefix`, in any
+    /// project. As [`Self::list_memory_events_by_id_prefix`].
+    pub async fn list_memory_nodes_by_id_prefix(
+        &self,
+        workspace_id: Option<Uuid>,
+        id_prefix: &str,
+    ) -> Result<serde_json::Value> {
+        let workspace = self
+            .workspace_for_id_prefix(workspace_id, "memory nodes")
+            .await?;
+        let id_prefix = id_prefix_param(id_prefix)?;
+        self.get(&format!(
+            "/memory/nodes/workspace/{workspace}?limit=100&id_prefix={id_prefix}"
+        ))
+        .await
+    }
+
+    async fn workspace_for_id_prefix(
+        &self,
+        workspace_id: Option<Uuid>,
+        listing: &str,
+    ) -> Result<Uuid> {
+        let config = self.config.read().await;
+        workspace_id_with_default(workspace_id, &config).ok_or_else(|| {
+            Error::Validation(format!("workspace_id is required for listing {listing}"))
+        })
+    }
+
     /// Get a memory event by ID.
     pub async fn get_memory_event(&self, event_id: Uuid) -> Result<serde_json::Value> {
         self.get(&format!("/memory/events/{}", event_id)).await
@@ -26530,6 +26577,22 @@ fn project_id_with_default(
             config.default_project_id
         }
     })
+}
+
+/// The start of an id as a query value: hex digits and dashes only, so it is
+/// sent as it is written.
+fn id_prefix_param(id_prefix: &str) -> Result<&str> {
+    let id_prefix = id_prefix.trim();
+    if id_prefix.is_empty()
+        || !id_prefix
+            .chars()
+            .all(|character| character.is_ascii_hexdigit() || character == '-')
+    {
+        return Err(Error::Validation(
+            "id_prefix takes the hex digits an id starts with".to_string(),
+        ));
+    }
+    Ok(id_prefix)
 }
 
 pub(crate) fn scope_ids_with_defaults(

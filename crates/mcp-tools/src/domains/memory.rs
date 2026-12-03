@@ -1730,6 +1730,69 @@ fn resolve_from_collection_lookup(
     )
 }
 
+/// The listing the API filtered by the start of an id: it holds a record, and
+/// every record in it starts with `prefix`. `None` when the API did not
+/// filter (it answered with its newest records, so an id does not start with
+/// the prefix), when nothing starts with it, and when the request failed: the
+/// caller then matches against its usual listing, as before.
+fn filtered_by_id_prefix(prefix: &str, listing: Result<Value>) -> Option<Value> {
+    let listing = listing.ok()?;
+    let items = listed_items(&listing);
+    let filtered = !items.is_empty()
+        && items.iter().all(|item| {
+            item.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| lookup::id_starts_with(id, prefix))
+        });
+    filtered.then_some(listing)
+}
+
+/// The events an `event_id` is matched against. The start of an id
+/// (`ed61c27e`) is asked of the API, which returns the workspace's events
+/// whose id starts with it wherever they sit in the listing and whichever
+/// project they are in; anything else, and an API that does not filter, gets
+/// the newest hundred of the caller's scope.
+async fn events_for_reference(
+    client: &ContextStreamClient,
+    workspace_id: Option<Uuid>,
+    project_id: Option<Uuid>,
+    event_type: Option<String>,
+    lookup: &str,
+) -> Result<Value> {
+    if let Some(prefix) = lookup::id_prefix(lookup) {
+        let asked = client
+            .list_memory_events_by_id_prefix(workspace_id, &lookup::canonical_id_prefix(&prefix))
+            .await;
+        if let Some(listing) = filtered_by_id_prefix(&prefix, asked) {
+            return Ok(listing);
+        }
+    }
+    client
+        .list_memory_events(workspace_id, project_id, event_type, Some(100))
+        .await
+}
+
+/// The nodes a `node_id` is matched against. As [`events_for_reference`].
+async fn nodes_for_reference(
+    client: &ContextStreamClient,
+    workspace_id: Option<Uuid>,
+    project_id: Option<Uuid>,
+    node_type: Option<String>,
+    lookup: &str,
+) -> Result<Value> {
+    if let Some(prefix) = lookup::id_prefix(lookup) {
+        let asked = client
+            .list_memory_nodes_by_id_prefix(workspace_id, &lookup::canonical_id_prefix(&prefix))
+            .await;
+        if let Some(listing) = filtered_by_id_prefix(&prefix, asked) {
+            return Ok(listing);
+        }
+    }
+    client
+        .list_memory_nodes(workspace_id, project_id, node_type, Some(100))
+        .await
+}
+
 fn resolve_memory_reference(
     record: &MemoryRecord,
     action: LookupAction,
@@ -4833,10 +4896,14 @@ impl MemoryTool {
                     .node_id
                     .ok_or_else(|| Error::Validation("node_id is required".to_string()))?;
                 let node_lookup = node_id.trim().to_string();
-                let node_listing = self
-                    .client
-                    .list_memory_nodes(workspace_id, project_id, input.node_type.clone(), Some(100))
-                    .await?;
+                let node_listing = nodes_for_reference(
+                    &self.client,
+                    workspace_id,
+                    project_id,
+                    input.node_type.clone(),
+                    &node_lookup,
+                )
+                .await?;
                 let found = match resolve_from_collection_lookup(
                     &NODE,
                     LookupAction::READ,
@@ -4867,10 +4934,14 @@ impl MemoryTool {
                     .node_id
                     .ok_or_else(|| Error::Validation("node_id is required".to_string()))?;
                 let node_lookup = node_id.trim().to_string();
-                let node_listing = self
-                    .client
-                    .list_memory_nodes(workspace_id, project_id, input.node_type.clone(), Some(100))
-                    .await?;
+                let node_listing = nodes_for_reference(
+                    &self.client,
+                    workspace_id,
+                    project_id,
+                    input.node_type.clone(),
+                    &node_lookup,
+                )
+                .await?;
                 let found = match resolve_from_collection_lookup(
                     &NODE,
                     LookupAction::UPDATE,
@@ -4928,10 +4999,14 @@ impl MemoryTool {
                     .node_id
                     .ok_or_else(|| Error::Validation("node_id is required".to_string()))?;
                 let node_lookup = node_id.trim().to_string();
-                let node_listing = self
-                    .client
-                    .list_memory_nodes(workspace_id, project_id, input.node_type.clone(), Some(100))
-                    .await?;
+                let node_listing = nodes_for_reference(
+                    &self.client,
+                    workspace_id,
+                    project_id,
+                    input.node_type.clone(),
+                    &node_lookup,
+                )
+                .await?;
                 if input.delete_all.unwrap_or(false) {
                     let matches = collect_bulk_delete_matches(
                         &node_listing,
@@ -5094,15 +5169,14 @@ impl MemoryTool {
                 let id = match Uuid::parse_str(&node_lookup) {
                     Ok(id) => id,
                     Err(_) => {
-                        let listing = self
-                            .client
-                            .list_memory_nodes(
-                                workspace_id,
-                                project_id,
-                                input.node_type.clone(),
-                                Some(100),
-                            )
-                            .await?;
+                        let listing = nodes_for_reference(
+                            &self.client,
+                            workspace_id,
+                            project_id,
+                            input.node_type.clone(),
+                            &node_lookup,
+                        )
+                        .await?;
                         match resolve_from_collection_lookup(
                             &NODE,
                             LookupAction::SUPERSEDE,
@@ -5306,15 +5380,14 @@ impl MemoryTool {
                 let workspace_id = read_scope.workspace_id;
                 let project_id = read_scope.project_id;
                 let event_lookup = event_id.trim().to_string();
-                let events_listing = self
-                    .client
-                    .list_memory_events(
-                        workspace_id,
-                        project_id,
-                        input.event_type.clone(),
-                        Some(100),
-                    )
-                    .await?;
+                let events_listing = events_for_reference(
+                    &self.client,
+                    workspace_id,
+                    project_id,
+                    input.event_type.clone(),
+                    &event_lookup,
+                )
+                .await?;
                 let found = match resolve_from_collection_lookup(
                     &EVENT,
                     LookupAction::READ,
@@ -5366,15 +5439,14 @@ impl MemoryTool {
                 let workspace_id = read_scope.workspace_id;
                 let project_id = read_scope.project_id;
                 let event_lookup = event_id.trim().to_string();
-                let events_listing = self
-                    .client
-                    .list_memory_events(
-                        workspace_id,
-                        project_id,
-                        input.event_type.clone(),
-                        Some(100),
-                    )
-                    .await?;
+                let events_listing = events_for_reference(
+                    &self.client,
+                    workspace_id,
+                    project_id,
+                    input.event_type.clone(),
+                    &event_lookup,
+                )
+                .await?;
                 let found = match resolve_from_collection_lookup(
                     &EVENT,
                     LookupAction::UPDATE,
@@ -5425,15 +5497,14 @@ impl MemoryTool {
                 let workspace_id = read_scope.workspace_id;
                 let project_id = read_scope.project_id;
                 let event_lookup = event_id.trim().to_string();
-                let events_listing = self
-                    .client
-                    .list_memory_events(
-                        workspace_id,
-                        project_id,
-                        input.event_type.clone(),
-                        Some(100),
-                    )
-                    .await?;
+                let events_listing = events_for_reference(
+                    &self.client,
+                    workspace_id,
+                    project_id,
+                    input.event_type.clone(),
+                    &event_lookup,
+                )
+                .await?;
                 if input.delete_all.unwrap_or(false) {
                     let matches = collect_bulk_delete_matches(
                         &events_listing,

@@ -941,14 +941,14 @@ fn an_argument_that_takes_only_ids_never_compares_titles() {
 /// letter case; both name the record, and the API is sent the written form.
 #[test]
 fn the_start_of_an_id_matches_with_or_without_its_dashes() {
-    let whole = "85dfc136-30a9-418d-8d5f-4782a78549cb";
+    let whole = "fe106dc3-6903-4d62-b0b3-c33d33f19f71";
     for prefix in [
-        "85dfc136",
-        "85DFC136",
-        "85dfc136-30a9",
-        "85dfc13630a9",
-        "85dfc136-30a9-418d-8d5f-4782a78549c",
-        "85dfc13630a9418d8d5f4782a78549c",
+        "fe106dc3",
+        "FE106DC3",
+        "fe106dc3-6903",
+        "fe106dc36903",
+        "fe106dc3-6903-4d62-b0b3-c33d33f19f7",
+        "fe106dc369034d62b0b3c33d33f19f7",
     ] {
         assert!(id_starts_with(whole, prefix), "{prefix}");
         assert!(id_prefix(prefix).is_some(), "{prefix}");
@@ -972,14 +972,14 @@ fn the_start_of_an_id_matches_with_or_without_its_dashes() {
             "{prefix}"
         );
     }
-    for prefix in ["85dfc137", "85dfc136-30aa", "85dfc13630a95"] {
+    for prefix in ["fe106dc4", "fe106dc3-6904", "fe106dc369035"] {
         assert!(!id_starts_with(whole, prefix), "{prefix}");
     }
-    assert_eq!(canonical_id_prefix("85DFC136"), "85dfc136");
-    assert_eq!(canonical_id_prefix("85dfc13630a9"), "85dfc136-30a9");
-    assert_eq!(canonical_id_prefix("85dfc136-30a9-4"), "85dfc136-30a9-4");
+    assert_eq!(canonical_id_prefix("FE106DC3"), "fe106dc3");
+    assert_eq!(canonical_id_prefix("fe106dc36903"), "fe106dc3-6903");
+    assert_eq!(canonical_id_prefix("fe106dc3-6903-4"), "fe106dc3-6903-4");
     assert_eq!(
-        canonical_id_prefix("85dfc13630a9418d8d5f4782a78549c"),
-        "85dfc136-30a9-418d-8d5f-4782a78549c"
+        canonical_id_prefix("fe106dc369034d62b0b3c33d33f19f7"),
+        "fe106dc3-6903-4d62-b0b3-c33d33f19f7"
     );
 }

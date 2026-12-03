@@ -13479,21 +13479,32 @@ mod scope_widening_tests {
     /// for all functions of that name with a first recommendation naming
     /// them. Status: the graph's build status and node count.
     ///
-    /// `exact` answers with the fields the API's next answers add (each
-    /// optional for the tool): usages gain the true total, the page
-    /// (`offset`, `limit`, `has_more`, `order`), the definitions matched
-    /// (`matched_targets`), `target_state` and `target_kinds`,
-    /// `line_number_refers_to` and each row's `target_id`, and honour
-    /// `offset`; impact gains `analysis`, `affected_function_details` and
-    /// `matched_targets`; the status gains `index_newer_than_graph`. `cut`,
-    /// `no_modules` and `index_newer` shape those fields.
+    /// `exact` answers as the live API's serializers do
+    /// (`FindUsagesResponse`, `ImpactAnalysisResponse`): usages rows one per
+    /// (user id, relationship, file, line), each with `target_ids` (every
+    /// matched definition the user uses, in code-point order) and
+    /// `target_id` only when there is one; the rows in `file_path,line,id`
+    /// order, paged by the requested `offset` (echoed as asked), `has_more`
+    /// as the API computes it, the true total, the definitions matched (at
+    /// most 50 listed), one of the six `target_state`s,
+    /// `line_number_refers_to` `user_definition_start`. Impact gains
+    /// `analysis` (`transitive_callers` or `direct_callers`, a nullable
+    /// `cut` and `depth_walked`), `affected_function_details` (possibly
+    /// partial) and `matched_targets` (at most 20 analysed). The status
+    /// gains `index_newer_than_graph`. `cut`, `cut_unknown`,
+    /// `partial_details`, `no_modules`, `index_newer` and `unordered` (the
+    /// other graph backend: no order, the first page only) shape those
+    /// fields.
     #[derive(Default)]
     struct GraphApi {
         refused: Arc<Mutex<Vec<String>>>,
         exact: bool,
         cut: bool,
+        cut_unknown: bool,
+        partial_details: bool,
         no_modules: bool,
         index_newer: bool,
+        unordered: bool,
     }
 
     impl GraphApi {
@@ -13551,39 +13562,18 @@ mod scope_widening_tests {
                     ));
                 }
                 if !self.exact {
+                    for row in &mut usages {
+                        if let Some(object) = row.as_object_mut() {
+                            object.remove("target_id");
+                        }
+                    }
                     usages.truncate(limit);
                     return Some((
                         200,
                         json!({"total_count": usages.len(), "usages": usages}).to_string(),
                     ));
                 }
-                let matched = graph_matched_of(target);
-                let total = usages.len();
-                let offset = (body["offset"].as_u64().unwrap_or(0) as usize).min(total);
-                let mut page: Vec<Value> = usages.drain(offset..).take(limit).collect();
-                for row in &mut page {
-                    row["target_id"] = graph_row_target(target, row, &matched);
-                }
-                let state = if total > 0 {
-                    "found_with_usages"
-                } else if target == "UserService" {
-                    "only_other_kinds"
-                } else {
-                    "found_without_usages"
-                };
-                let mut answer = json!({
-                    "total_count": page.len(), "usages": page,
-                    "total_usages": total, "total_usages_is_lower_bound": false,
-                    "offset": offset, "limit": limit, "has_more": offset + limit < total,
-                    "order": "file_path", "match_kind": if target.contains("::") { "id" } else { "name" },
-                    "matched_targets": matched, "matched_targets_truncated": false,
-                    "matched_targets_cap": 20, "target_state": state,
-                    "line_number_refers_to": "definition",
-                });
-                if state == "only_other_kinds" {
-                    answer["target_kinds"] = json!(["type"]);
-                }
-                return Some((200, answer.to_string()));
+                return Some((200, self.live_usages(target, &body, limit, usages)));
             }
             if line.contains("/graph/impact-analysis") {
                 let (code, answer) = impact_answer(&body, &refuse);
@@ -13595,7 +13585,129 @@ mod scope_widening_tests {
             None
         }
 
-        /// The fields the API's next impact answers add.
+        /// A usages answer as the live serializer writes it (see the type's
+        /// doc).
+        fn live_usages(
+            &self,
+            target: &str,
+            body: &Value,
+            limit: usize,
+            edges: Vec<Value>,
+        ) -> String {
+            let all_matched = graph_matched_of(target);
+            let mut rows: Vec<Value> = Vec::new();
+            for mut edge in edges {
+                let target_id = edge
+                    .get("target_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| {
+                        all_matched
+                            .first()
+                            .and_then(|known| known["id"].as_str())
+                            .map(str::to_string)
+                    });
+                if let Some(object) = edge.as_object_mut() {
+                    object.remove("target_id");
+                }
+                let key = |row: &Value| {
+                    (
+                        row["id"].clone(),
+                        row["usage_type"].clone(),
+                        row["file_path"].clone(),
+                        row["line_number"].clone(),
+                    )
+                };
+                if let Some(known) = rows.iter_mut().find(|row| key(row) == key(&edge)) {
+                    if let Some(id) = target_id {
+                        let ids = known["target_ids"].as_array_mut().unwrap();
+                        if !ids.contains(&json!(id)) {
+                            ids.push(json!(id));
+                        }
+                    }
+                    continue;
+                }
+                edge["target_ids"] = json!(target_id.into_iter().collect::<Vec<_>>());
+                rows.push(edge);
+            }
+            for row in &mut rows {
+                let mut ids = row["target_ids"].as_array().cloned().unwrap_or_default();
+                ids.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                if ids.len() == 1 {
+                    row["target_id"] = ids[0].clone();
+                }
+                if ids.is_empty() {
+                    row.as_object_mut().unwrap().remove("target_ids");
+                } else {
+                    row["target_ids"] = Value::Array(ids);
+                }
+            }
+            rows.sort_by(|a, b| {
+                (
+                    a["file_path"].as_str(),
+                    a["line_number"].as_i64(),
+                    a["id"].as_str(),
+                )
+                    .cmp(&(
+                        b["file_path"].as_str(),
+                        b["line_number"].as_i64(),
+                        b["id"].as_str(),
+                    ))
+            });
+            let offset = body["offset"].as_u64().unwrap_or(0) as usize;
+            let (page, total, lower, has_more, order): (Vec<Value>, usize, bool, bool, &str) =
+                if self.unordered {
+                    // The other backend: the first page only, in no order.
+                    let page: Vec<Value> = if offset > 0 {
+                        Vec::new()
+                    } else {
+                        rows.iter().rev().take(limit).cloned().collect()
+                    };
+                    let full = page.len() == limit;
+                    (page.clone(), page.len(), full, full, "")
+                } else {
+                    let page: Vec<Value> = rows.iter().skip(offset).take(limit).cloned().collect();
+                    let has_more = !page.is_empty() && offset + page.len() < rows.len();
+                    (page, rows.len(), false, has_more, "file_path,line,id")
+                };
+            let state = if total > 0 || (self.unordered && !rows.is_empty()) {
+                "found_with_usages"
+            } else {
+                match target {
+                    "UserService" => "only_other_kinds",
+                    "MaybeCalledFn" => "found_usages_unknown",
+                    "FlakyProbeFn" => "existence_unknown",
+                    loose if loose.starts_with("wrong/") => "matched_only_loosely",
+                    _ => "found_without_usages",
+                }
+            };
+            let listed: Vec<Value> = all_matched.iter().take(50).cloned().collect();
+            let match_kind = if all_matched.is_empty() {
+                "none"
+            } else if target.contains("::") {
+                "id"
+            } else {
+                "name"
+            };
+            let target_kinds = match state {
+                "only_other_kinds" => json!(["type"]),
+                _ if all_matched.is_empty() => json!([]),
+                _ => json!(["function"]),
+            };
+            json!({
+                "total_count": page.len(), "usages": page,
+                "total_usages": total, "total_usages_is_lower_bound": lower,
+                "offset": offset, "limit": limit, "has_more": has_more, "order": order,
+                "match_kind": match_kind, "matched_targets": listed,
+                "matched_targets_truncated": all_matched.len() > 50,
+                "definitions_read_truncated": false, "matched_targets_cap": 50,
+                "target_state": state, "target_kinds": target_kinds,
+                "line_number_refers_to": "user_definition_start",
+            })
+            .to_string()
+        }
+
+        /// The fields the live impact serializer adds.
         fn exact_impact(&self, body: &Value, answer: String) -> String {
             let mut answer: Value = serde_json::from_str(&answer).unwrap();
             let target = body["target_id"].as_str().unwrap_or_default();
@@ -13611,15 +13723,30 @@ mod scope_widening_tests {
             if !includes_modules {
                 answer["affected_modules"] = json!([]);
             }
-            answer["analysis"] = json!({"mode": change, "includes_modules": includes_modules,
+            let mode = if signature {
+                "direct_callers"
+            } else {
+                "transitive_callers"
+            };
+            let (cut, walked) = if self.cut_unknown {
+                (Value::Null, Value::Null)
+            } else {
+                (
+                    Value::Bool(self.cut),
+                    json!(if signature { 1 } else { depth.min(3) }),
+                )
+            };
+            answer["analysis"] = json!({"mode": mode, "includes_modules": includes_modules,
                                         "depth_limit": if signature { 1 } else { depth },
-                                        "depth_walked": if signature { 1 } else { depth.min(3) },
-                                        "cut": self.cut});
+                                        "depth_walked": walked, "cut": cut});
+            let partial = self.partial_details;
             let details: Vec<Value> = answer["affected_functions"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .filter_map(Value::as_str)
+                .filter(|id| !(partial && id.contains("runWeb")))
+                .take(200)
                 .map(|id| {
                     let (path, _) = id.rsplit_once("::").unwrap();
                     json!({"id": id, "file_path": path, "start_line": graph_line_of(id),
@@ -13627,7 +13754,7 @@ mod scope_widening_tests {
                 })
                 .collect();
             answer["affected_function_details"] = json!(details);
-            answer["affected_function_details_truncated"] = Value::Bool(false);
+            answer["affected_function_details_truncated"] = Value::Bool(partial);
             answer.to_string()
         }
     }
@@ -13649,6 +13776,20 @@ mod scope_widening_tests {
                 .map(|n| def(format!("pkg/n{n:02}.go::CommonName"), 3))
                 .collect(),
             "ManyCallersFn" => vec![def("pkg/many.go::ManyCallersFn".to_string(), 3)],
+            "PagedOthersFn" => vec![def("pkg/paged.go::PagedOthersFn".to_string(), 3)],
+            "TwinFn" => vec![
+                def("a.go::TwinFn".to_string(), 2),
+                def("b.go::TwinFn".to_string(), 4),
+            ],
+            "SameIdFn" => vec![def("lib/same.go::SameIdFn".to_string(), 1)],
+            "FiftyOneFn" => (0..51)
+                .map(|n| def(format!("pkg/f{n:02}.go::FiftyOneFn"), 2))
+                .collect(),
+            "LocalFn" => vec![def("pkg/local.go::LocalFn".to_string(), 1)],
+            "ModuleOnlyFn" => vec![def("pkg/mod.go::ModuleOnlyFn".to_string(), 1)],
+            "EmptyCutFn" => vec![def("pkg/empty.go::EmptyCutFn".to_string(), 1)],
+            "WideFn" => vec![def("w/wide.go::WideFn".to_string(), 1)],
+            "main.go::Repo.Save" => vec![def("main.go::Repo.Save".to_string(), 12)],
             "NoCallsFn" => vec![def("pkg/idle.go::NoCallsFn".to_string(), 4)],
             "UserService" => Vec::new(),
             _ => STRUCTURE_CASES
@@ -13657,21 +13798,6 @@ mod scope_widening_tests {
                 .map(|case| vec![def(format!("{}::{}", case.2 .0, case.1), case.2 .1)])
                 .unwrap_or_default(),
         }
-    }
-
-    /// Which matched definition a usage row calls.
-    fn graph_row_target(target: &str, row: &Value, matched: &[Value]) -> Value {
-        if target == "SharedHelper" {
-            let name = row["id"].as_str().unwrap_or_default();
-            return if name.ends_with("Repo.Save") || name.ends_with("types.go") {
-                json!("store/repo.go::SharedHelper")
-            } else {
-                json!("store/mirror.go::SharedHelper")
-            };
-        }
-        matched
-            .first()
-            .map_or(Value::Null, |known| known["id"].clone())
     }
 
     /// The line where the graph says a function is defined.
@@ -13691,7 +13817,29 @@ mod scope_widening_tests {
 
     /// Names the graph holds as no called function (a type, a constant):
     /// usages answers 200 with no rows for them, not 404.
-    const GRAPH_OTHER_NODES: &[&str] = &["UserService", "NoCallsFn"];
+    const GRAPH_OTHER_NODES: &[&str] = &[
+        "UserService",
+        "NoCallsFn",
+        "MaybeCalledFn",
+        "FlakyProbeFn",
+        "wrong/path.go::Save",
+    ];
+
+    /// Ordinary searches that read like a structure question: a file, a
+    /// setting, a dependency, a product. The fake graph holds a function of
+    /// each name with a caller, so asking it would answer.
+    const NOT_FUNCTION_QUESTIONS: &[(&str, &str)] = &[
+        ("who uses README", "README"),
+        ("what depends on DockerFile", "DockerFile"),
+        ("where is API_KEY used", "API_KEY"),
+        ("usages of HTTP_PROXY", "HTTP_PROXY"),
+        ("what depends on OpenSSL", "OpenSSL"),
+        ("who uses IPv6", "IPv6"),
+        ("what uses OAuth2", "OAuth2"),
+        ("impact of changing MAX_RETRIES", "MAX_RETRIES"),
+        ("what depends on App.test.ts", "App.test::ts"),
+        ("where is App.spec.js used", "App.spec::js"),
+    ];
 
     /// The impact route as its code answers: `target.type`, when given,
     /// must be one of the code graph's types (400 otherwise); no
@@ -13786,6 +13934,18 @@ mod scope_widening_tests {
                     ],
                 ),
             ]
+        } else if target == "ModuleOnlyFn" {
+            // Its one caller is a module's top level.
+            let id = "pkg/mod.go::ModuleOnlyFn".to_string();
+            vec![(id.clone(), vec![vec![id, "cmd/boot.go".to_string()]])]
+        } else if target == "EmptyCutFn" {
+            vec![("pkg/empty.go::EmptyCutFn".to_string(), Vec::new())]
+        } else if target == "WideFn" {
+            let id = "w/wide.go::WideFn".to_string();
+            let paths = (0..101)
+                .map(|n| vec![id.clone(), format!("w/f{n:03}.go::caller")])
+                .collect();
+            vec![(id, paths)]
         } else if target == "CommonName" {
             // 25 functions of that name; the API walks the first 20.
             (0..20)
@@ -13952,14 +14112,78 @@ mod scope_widening_tests {
         if target == "OnlyImported" {
             return vec![edge("store/types.go", "types.go", "IMPORTS", "module", 1)];
         }
+        if target == "PagedOthersFn" {
+            // A hundred references first, then the one call.
+            let mut edges: Vec<Value> = (0..100)
+                .map(|n| {
+                    edge(
+                        &format!("pkg/i{n:03}.go"),
+                        "imports",
+                        "IMPORTS",
+                        "module",
+                        1,
+                    )
+                })
+                .collect();
+            edges.push(edge("pkg/zz.go", "late", "CALLS", "function", 9));
+            return edges;
+        }
+        if target == "TwinFn" {
+            // One caller of both definitions of the name.
+            let mut first = edge("c.go", "useBoth", "CALLS", "function", 3);
+            first["target_id"] = json!("b.go::TwinFn");
+            let mut second = edge("c.go", "useBoth", "CALLS", "function", 3);
+            second["target_id"] = json!("a.go::TwinFn");
+            return vec![first, second];
+        }
+        if target == "SameIdFn" {
+            // Two callers with one id in one file, at two definition lines.
+            return vec![
+                json!({"id": "store/repo.go::Save", "file_path": "store/repo.go", "name": "Save",
+                       "usage_type": "CALLS", "node_type": "function", "line_number": 40}),
+                json!({"id": "store/repo.go::Save", "file_path": "store/repo.go", "name": "Save",
+                       "usage_type": "CALLS", "node_type": "function", "line_number": 8}),
+            ];
+        }
+        if target == "FiftyOneFn" {
+            // A caller of the 51st definition, which is not listed.
+            let mut call = edge("app/main.go", "run", "CALLS", "function", 5);
+            call["target_id"] = json!("pkg/f50.go::FiftyOneFn");
+            return vec![call];
+        }
+        if target == "LocalFn" {
+            return vec![
+                edge("pkg/kept.go", "Kept", "CALLS", "function", 3),
+                edge("pkg/gone.go", "Gone", "CALLS", "function", 5),
+            ];
+        }
+        if target == "main.go::Repo.Save" {
+            return vec![edge("cmd/run.go", "run", "CALLS", "function", 4)];
+        }
+        if NOT_FUNCTION_QUESTIONS
+            .iter()
+            .any(|(_, name)| *name == target)
+        {
+            return vec![edge("seed/x.go", "useIt", "CALLS", "function", 2)];
+        }
         if target == "SharedHelper" {
+            let (repo, mirror) = (
+                "store/repo.go::SharedHelper",
+                "store/mirror.go::SharedHelper",
+            );
+            let mut module = edge("cmd/main.go", "main.go", "CALLS", "module", 1);
+            module["target_id"] = json!(mirror);
+            let mut import = edge("store/types.go", "types.go", "IMPORTS", "module", 1);
+            import["target_id"] = json!(repo);
             return vec![
                 json!({"id": "store/repo.go::Repo.Save", "file_path": "store/repo.go", "name": "Save",
-                       "usage_type": "CALLS", "node_type": "function", "line_number": 12}),
+                       "usage_type": "CALLS", "node_type": "function", "line_number": 12,
+                       "target_id": repo}),
                 json!({"id": "store/repo.go::Mirror.Save", "file_path": "store/repo.go", "name": "Save",
-                       "usage_type": "CALLS", "node_type": "function", "line_number": 40}),
-                edge("cmd/main.go", "main.go", "CALLS", "module", 1),
-                edge("store/types.go", "types.go", "IMPORTS", "module", 1),
+                       "usage_type": "CALLS", "node_type": "function", "line_number": 40,
+                       "target_id": mirror}),
+                module,
+                import,
             ];
         }
         let Some(case) = STRUCTURE_CASES
@@ -14061,7 +14285,7 @@ mod scope_widening_tests {
             assert!(first.contains(&expected.len().to_string()), "{first}");
             assert!(first.contains("where it is defined"), "{first}");
             assert_eq!(stages["graph_outcome"], json!("answered"), "{stages:?}");
-            assert_eq!(stages["graph_billed"], json!(1), "{stages:?}");
+            assert_eq!(stages["graph_billed"], json!("possible"), "{stages:?}");
             let requests: Vec<(String, String)> = server.requests.lock().unwrap()[before..]
                 .iter()
                 .filter(|(line, _)| line.contains("/graph/") || line.contains("/search/"))
@@ -14183,20 +14407,21 @@ mod scope_widening_tests {
                     )
                 })
                 .collect();
+            // The module that calls at its top level is a row after the
+            // functions.
+            let functions = expected.len();
+            expected.push(("cmd/web.go".to_string(), "web.go".to_string()));
             assert_eq!(rows, expected, "{question}");
             assert_eq!(structured["kind"], "impact");
             let first = text.lines().next().unwrap_or_default();
             assert!(first.starts_with("From the code graph:"), "{text}");
             assert!(first.contains(&format!("named `{symbol}`")), "{first}");
-            assert!(
-                first.contains(&format!("{} functions", expected.len())),
-                "{first}"
-            );
+            assert!(first.contains(&format!("{functions} functions")), "{first}");
             assert!(first.contains("1 module"), "{first}");
             assert!(first.contains("up to three calls away"), "{first}");
             assert!(!first.contains("ten"), "{first}");
             assert_eq!(stages["graph_outcome"], json!("answered"), "{stages:?}");
-            assert_eq!(stages["graph_billed"], json!(1), "{stages:?}");
+            assert_eq!(stages["graph_billed"], json!("possible"), "{stages:?}");
             let requests: Vec<(String, String)> = server.requests.lock().unwrap()[before..]
                 .iter()
                 .filter(|(line, _)| line.contains("/graph/") || line.contains("/search/"))
@@ -14374,10 +14599,24 @@ mod scope_widening_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_name_with_no_calls_in_the_graph_is_searched_as_no_callers() {
         let workspace = Uuid::new_v4();
-        for (query, symbol) in [
-            ("who calls UserService", "UserService"),
-            ("who calls OnlyImported", "OnlyImported"),
-            ("what breaks if I change UserService", "UserService"),
+        // An answer without `target_state` cannot say the function is there
+        // and uncalled: it says what the answer holds.
+        for (query, said, outcome) in [
+            (
+                "who calls UserService",
+                "The code graph's answer holds no calls into `UserService`",
+                "no_call_rows",
+            ),
+            (
+                "who calls OnlyImported",
+                "The code graph's answer holds no calls into `OnlyImported`",
+                "no_call_rows",
+            ),
+            (
+                "what breaks if I change UserService",
+                "The code graph's impact analysis of `UserService` lists no functions or modules",
+                "no_impact",
+            ),
         ] {
             let project = Uuid::new_v4();
             let api = Arc::new(GraphApi::new());
@@ -14395,16 +14634,18 @@ mod scope_widening_tests {
             let text = text_of(&result.expect("the search answers"));
             assert!(text.contains("docs/ranked_one.md"), "{query}: {text}");
             assert!(!text.contains("0 callers"), "{query}: {text}");
-            assert!(
-                text.contains(&format!("The code graph lists no callers of `{symbol}`")),
-                "{query}: {text}"
-            );
+            assert!(!text.contains("lists no callers"), "{query}: {text}");
+            assert!(text.contains(said), "{query}: {text}");
             assert_eq!(
                 stages["graph_outcome"],
-                json!("no_callers"),
+                json!(outcome),
                 "{query}: {stages:?}"
             );
-            assert_eq!(stages["graph_billed"], json!(1), "{query}: {stages:?}");
+            assert_eq!(
+                stages["graph_billed"],
+                json!("possible"),
+                "{query}: {stages:?}"
+            );
             assert!(api.refused.lock().unwrap().is_empty(), "{query}");
         }
     }
@@ -14477,21 +14718,19 @@ mod scope_widening_tests {
             ],
         )
         .await;
+        // The continuation starts right after the last row shown.
         let first = first_line(&takes[0].text);
         assert!(first.contains("usages 1 to 100 of 120"), "{first}");
-        assert!(first.contains("offset=100"), "{first}");
+        assert!(first.contains("offset=10"), "{first}");
         assert!(!first.contains("at least"), "{first}");
         assert_eq!(takes[0].structured["total_usages"], 120);
-        assert_eq!(takes[0].structured["next_offset"], 100);
+        assert_eq!(takes[0].structured["next_offset"], 10);
         assert_eq!(takes[1].sent.len(), 1, "{:?}", takes[1].sent);
         assert_eq!(takes[1].sent[0]["offset"], 100);
         let first = first_line(&takes[1].text);
-        assert!(
-            first.contains("usages 101 to 120 of 120, the last"),
-            "{first}"
-        );
+        assert!(first.contains("usages 101 to 120 of 120"), "{first}");
         assert_eq!(takes[1].structured["results"].as_array().unwrap().len(), 10);
-        assert!(takes[1].structured.get("next_offset").is_none());
+        assert_eq!(takes[1].structured["next_offset"], 110);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -14538,8 +14777,14 @@ mod scope_widening_tests {
             text.contains("store/repo.go:40  Save (calls `store/mirror.go::SharedHelper`)"),
             "{text}"
         );
+        // The rows in the API's order (file, line, id): the module caller
+        // first.
         assert_eq!(
-            takes[0].structured["results"][0]["target_id"],
+            takes[0].structured["results"][0]["file_path"],
+            "cmd/main.go"
+        );
+        assert_eq!(
+            takes[0].structured["results"][1]["target_id"],
             "store/repo.go::SharedHelper"
         );
         assert_eq!(
@@ -14611,12 +14856,14 @@ mod scope_widening_tests {
         .await;
         for (take, symbol) in takes.iter().zip(["UserService", "NoCallsFn"]) {
             assert!(
-                take.text
-                    .contains(&format!("The code graph lists no callers of `{symbol}`")),
+                take.text.contains(&format!(
+                    "The code graph's answer holds no calls into `{symbol}`"
+                )),
                 "{}",
                 take.text
             );
-            assert_eq!(take.stages["graph_outcome"], json!("no_callers"));
+            assert!(!take.text.contains("lists no callers"), "{}", take.text);
+            assert_eq!(take.stages["graph_outcome"], json!("no_call_rows"));
         }
     }
 
@@ -14784,6 +15031,591 @@ mod scope_widening_tests {
         assert_eq!(takes[0].stages["graph_outcome"], json!("answered"));
     }
 
+    /// The usage and impact requests one take sent (status reads aside).
+    fn graph_posts(server: &RoutedServer) -> usize {
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(line, _)| {
+                line.contains("/graph/usages") || line.contains("/graph/impact-analysis")
+            })
+            .count()
+    }
+
+    /// Only `found_without_usages` may say the graph lists no callers. A
+    /// state that leaves it open (definitions left unread, a name matched
+    /// only loosely, existence not established) says so, naming what was
+    /// asked, and the ordinary search answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn uncertain_or_loose_target_is_not_no_callers() {
+        for (query, said, outcome) in [
+            (
+                "who calls MaybeCalledFn",
+                "read only some of the definitions of `MaybeCalledFn`",
+                "usages_unknown",
+            ),
+            (
+                "who calls wrong/path.go::Save",
+                "has no function with the id or name `wrong/path.go::Save`",
+                "loose_match",
+            ),
+            (
+                "who calls FlakyProbeFn",
+                "could not tell whether `FlakyProbeFn` is in it",
+                "existence_unknown",
+            ),
+        ] {
+            let takes = ask_the_graph(GraphApi::exact(), &[json!({"query": query})]).await;
+            let text = &takes[0].text;
+            assert!(!text.contains("lists no callers"), "{query}: {text}");
+            assert!(text.contains(said), "{query}: {text}");
+            assert!(text.contains("docs/ranked_one.md"), "{query}: {text}");
+            assert_eq!(takes[0].stages["graph_outcome"], json!(outcome), "{query}");
+        }
+    }
+
+    /// A page with no call is evidence about that page: it says so and
+    /// where the next page starts; an offset past the last usage says
+    /// there are no usages past it, with the count.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_calls_on_this_page() {
+        let takes = ask_the_graph(
+            GraphApi::exact(),
+            &[json!({"query": "who calls PagedOthersFn", "limit": 5})],
+        )
+        .await;
+        let text = &takes[0].text;
+        assert!(!text.contains("lists no callers"), "{text}");
+        assert!(
+            text.contains("no calls among usages 1 to 100 of 101"),
+            "{text}"
+        );
+        assert!(text.contains("offset=100"), "{text}");
+        assert_eq!(takes[0].stages["graph_outcome"], json!("no_calls_on_page"));
+
+        let takes = ask_the_graph(
+            GraphApi::exact(),
+            &[
+                json!({"query": "who calls CheckPullMergeable"}),
+                json!({"query": "who calls CheckPullMergeable", "offset": 50}),
+            ],
+        )
+        .await;
+        let text = &takes[1].text;
+        assert_eq!(takes[1].sent[0]["offset"], 50);
+        assert!(!text.contains("lists no callers"), "{text}");
+        assert!(
+            text.contains("no usages past offset 50 (it has 3)"),
+            "{text}"
+        );
+        assert_eq!(takes[1].stages["graph_outcome"], json!("empty_page"));
+    }
+
+    /// An impact answer whose only caller is a module's top level answers
+    /// with that module; an empty one keeps its cut warning.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn module_only_impact() {
+        let takes = ask_the_graph(
+            GraphApi::exact(),
+            &[json!({"query": "what breaks if I change ModuleOnlyFn"})],
+        )
+        .await;
+        let first = first_line(&takes[0].text);
+        assert_eq!(takes[0].stages["graph_outcome"], json!("answered"));
+        assert!(
+            first.contains("0 functions and 1 module-level caller"),
+            "{first}"
+        );
+        assert!(takes[0].text.contains("cmd/boot.go"), "{}", takes[0].text);
+
+        let cut = GraphApi {
+            cut: true,
+            ..GraphApi::exact()
+        };
+        let takes = ask_the_graph(
+            cut,
+            &[json!({"query": "what breaks if I change EmptyCutFn"})],
+        )
+        .await;
+        let text = &takes[0].text;
+        assert_eq!(takes[0].stages["graph_outcome"], json!("no_impact"));
+        assert!(text.contains("the walk was cut"), "{text}");
+    }
+
+    /// A caller that reaches several definitions of a name carries every
+    /// one of them (`target_ids`), in the text and the structured half.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn caller_reaches_two_definitions() {
+        let takes = ask_the_graph(GraphApi::exact(), &[json!({"query": "who calls TwinFn"})]).await;
+        let row = takes[0]
+            .text
+            .lines()
+            .find(|line| line.contains("useBoth"))
+            .unwrap_or_else(|| panic!("{}", takes[0].text));
+        assert!(
+            row.contains("`a.go::TwinFn`") && row.contains("`b.go::TwinFn`"),
+            "{row}"
+        );
+        assert_eq!(
+            takes[0].structured["results"][0]["target_ids"],
+            json!(["a.go::TwinFn", "b.go::TwinFn"])
+        );
+    }
+
+    /// Two callers with one id in one file but two definition lines are two
+    /// rows, as the API keys them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn same_caller_id_different_definition_lines() {
+        let takes =
+            ask_the_graph(GraphApi::exact(), &[json!({"query": "who calls SameIdFn"})]).await;
+        let text = &takes[0].text;
+        assert!(text.contains("store/repo.go:8"), "{text}");
+        assert!(text.contains("store/repo.go:40"), "{text}");
+        assert_eq!(takes[0].structured["total"], 2);
+    }
+
+    /// 50 definitions listed is not 50 analysed: usages are read for every
+    /// definition (up to 1,000), listed or not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn list_cap_is_not_analysis_cap() {
+        let takes = ask_the_graph(
+            GraphApi::exact(),
+            &[json!({"query": "who calls FiftyOneFn"})],
+        )
+        .await;
+        let text = &takes[0].text;
+        assert!(text.contains("50 are listed"), "{text}");
+        assert!(text.contains("usages were read for all of them"), "{text}");
+        assert!(!text.contains("analysed"), "{text}");
+        assert!(text.contains("app/main.go:5  run"), "{text}");
+    }
+
+    /// The advertised continuation starts right after the last row shown:
+    /// following it shows caller 6 after callers 1 to 5; a last API page
+    /// cut for display still says where to go on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn follow_graph_continuation_without_gaps() {
+        let takes = ask_the_graph(
+            GraphApi::exact(),
+            &[
+                json!({"query": "who calls ManyCallersFn", "limit": 5}),
+                json!({"query": "who calls ManyCallersFn", "limit": 5, "offset": 5}),
+                json!({"query": "who calls ManyCallersFn", "limit": 5, "offset": 100}),
+            ],
+        )
+        .await;
+        assert_eq!(takes[0].structured["next_offset"], 5);
+        assert!(takes[0].text.contains("offset=5"), "{}", takes[0].text);
+        let rows: Vec<&str> = takes[1]
+            .text
+            .lines()
+            .filter(|line| line.starts_with("1. "))
+            .collect();
+        assert!(rows[0].contains("pkg/c005.go"), "{}", takes[1].text);
+        assert_eq!(takes[2].structured["next_offset"], 105);
+        assert_eq!(takes[2].structured["has_more"], true);
+    }
+
+    /// An impact set larger than an answer can list says so and offers no
+    /// limit above the hard 100; `has_more` comes only with a next step.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn impact_over_one_hundred() {
+        let takes = ask_the_graph(
+            GraphApi::exact(),
+            &[json!({"query": "what breaks if I change WideFn", "limit": 100})],
+        )
+        .await;
+        let text = &takes[0].text;
+        assert!(!text.contains("limit=101"), "{text}");
+        assert!(text.contains("100 listed"), "{text}");
+        let structured = &takes[0].structured;
+        assert!(
+            structured.get("has_more").is_none()
+                || structured.get("next_offset").is_some()
+                || structured.get("next_limit").is_some(),
+            "{structured}"
+        );
+    }
+
+    /// The other graph backend answers the first page only, in no order: no
+    /// page after it is promised.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unordered_first_page_only() {
+        let unordered = GraphApi {
+            unordered: true,
+            ..GraphApi::exact()
+        };
+        let takes = ask_the_graph(
+            unordered,
+            &[json!({"query": "who calls ManyCallersFn", "limit": 10})],
+        )
+        .await;
+        assert!(
+            takes[0].structured.get("next_offset").is_none(),
+            "{}",
+            takes[0].structured
+        );
+        assert!(!takes[0].text.contains("offset="), "{}", takes[0].text);
+    }
+
+    /// An impact answer that analysed only some definitions of a name is
+    /// incomplete in both halves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn truncated_targets_set_structured_incomplete() {
+        let takes = ask_the_graph(
+            GraphApi::exact(),
+            &[json!({"query": "what breaks if I change CommonName"})],
+        )
+        .await;
+        assert_eq!(
+            takes[0].structured["incomplete"], true,
+            "{}",
+            takes[0].structured
+        );
+    }
+
+    /// A walk with some rows located and an unchecked boundary says the
+    /// lines are where the graph has them and that the boundary was not
+    /// checked; it does not read an unknown cut as no cut.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn partly_located_walk_with_unknown_cut() {
+        let api = GraphApi {
+            cut_unknown: true,
+            partial_details: true,
+            ..GraphApi::exact()
+        };
+        let takes = ask_the_graph(
+            api,
+            &[json!({"query": "what breaks if I change CheckPullMergeable"})],
+        )
+        .await;
+        let first = first_line(&takes[0].text);
+        assert!(!first.contains("each shown where it is defined"), "{first}");
+        assert!(first.contains("where the graph has the line"), "{first}");
+        assert!(first.contains("not checked"), "{first}");
+    }
+
+    /// A root file's method id is asked as written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn root_file_method_id() {
+        let takes = ask_the_graph(
+            GraphApi::exact(),
+            &[json!({"query": "who calls main.go::Repo.Save"})],
+        )
+        .await;
+        assert_eq!(takes[0].sent.len(), 1, "{}", takes[0].text);
+        assert_eq!(takes[0].sent[0]["target_id"], "main.go::Repo.Save");
+    }
+
+    /// Questions about files, settings, dependencies and products are no
+    /// function lookups: no graph request, the ordinary search answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ordinary_file_and_dependency_queries_do_not_bill_function_graph() {
+        let inputs: Vec<Value> = NOT_FUNCTION_QUESTIONS
+            .iter()
+            .map(|(query, _)| json!({"query": query}))
+            .collect();
+        let takes = ask_the_graph(GraphApi::exact(), &inputs).await;
+        for ((query, _), take) in NOT_FUNCTION_QUESTIONS.iter().zip(&takes) {
+            assert!(take.sent.is_empty(), "{query}: {:?}", take.sent);
+            assert!(!take.text.contains("code graph"), "{query}: {}", take.text);
+        }
+        // Addressed as code, "uses" and "depends on" still ask the graph.
+        let takes = ask_the_graph(
+            GraphApi::exact(),
+            &[
+                json!({"query": "who uses CheckPullMergeable()"}),
+                json!({"query": "what depends on services/pull/check.go::CheckPullMergeable"}),
+            ],
+        )
+        .await;
+        assert_eq!(takes[0].sent.len(), 1, "{}", takes[0].text);
+        assert_eq!(takes[1].sent.len(), 1, "{}", takes[1].text);
+    }
+
+    /// Options the graph answer cannot serve take the ordinary path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn explicit_search_options_survive_graph_hit() {
+        let inputs: Vec<Value> = [
+            json!({"context_lines": 2}),
+            json!({"include_content": true}),
+            json!({"include_memory": true}),
+            json!({"include_vcs": true}),
+            json!({"output_format": "full"}),
+            json!({"explain": true}),
+        ]
+        .into_iter()
+        .map(|mut input| {
+            input["query"] = json!("who calls CheckPullMergeable");
+            input
+        })
+        .collect();
+        let takes = ask_the_graph(GraphApi::exact(), &inputs).await;
+        for (input, take) in inputs.iter().zip(&takes) {
+            assert!(take.sent.is_empty(), "{input}: {:?}", take.sent);
+        }
+    }
+
+    /// With a working set the graph answer says it covers the primary
+    /// project only; with no primary project the graph is not asked (a
+    /// related project is never taken for the primary).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn graph_does_not_silently_narrow_project_scope() {
+        for primary in [true, false] {
+            let (workspace, project, related) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+            let api = Arc::new(GraphApi::exact());
+            let server = graph_server(project, workspace, api.clone(), "completed");
+            let (tool, session) = gateway_tool(&server.base_url);
+            session
+                .update_scope(Some(workspace), primary.then_some(project), None)
+                .await;
+            session
+                .set_project_relations(HashMap::from([(
+                    "r".to_string(),
+                    mcp_session::RelatedProjectInfo {
+                        project_id: related.to_string(),
+                        name: "r".to_string(),
+                        path: "/r".to_string(),
+                        relation: mcp_session::ProjectRelationKind::Sibling,
+                    },
+                )]))
+                .await;
+            let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(json!({"query": "who calls CheckPullMergeable"}))
+            })
+            .await
+            .expect("the search answers");
+            let text = text_of(&result);
+            if primary {
+                assert!(text.contains("From the code graph"), "{text}");
+                assert!(
+                    text.contains("covers this project only: 1 related project of the working set was not searched"),
+                    "{text}"
+                );
+            } else {
+                assert_eq!(graph_posts(&server), 0, "{text}");
+            }
+        }
+    }
+
+    /// Rows in paths this checkout ignores or no longer has are left out of
+    /// the graph answer, as the ordinary search leaves them out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn graph_respects_local_exclusions() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("pkg")).unwrap();
+        std::fs::write(temp.path().join("pkg/kept.go"), "package pkg\n").unwrap();
+        let folder = temp.path().to_string_lossy().into_owned();
+        let api = Arc::new(GraphApi::exact());
+        let server = graph_server(project, workspace, api.clone(), "completed");
+        let mut config = TestFixtures::test_config();
+        config.api_url = server.base_url.clone();
+        config.default_workspace_id = Some(workspace);
+        config.default_project_id = Some(project);
+        let client = ContextStreamClient::new(config.clone());
+        let session = Arc::new(SessionManager::new(client.clone(), config));
+        session
+            .update_scope(Some(workspace), Some(project), Some(folder))
+            .await;
+        let keeper = create_mock_index_keeper(&client, &session);
+        let tool = SearchTool::new(
+            client,
+            session,
+            keeper,
+            mcp_types::atlas_layer::noop_layer(),
+        );
+        let result = tool
+            .execute(json!({"query": "who calls LocalFn"}))
+            .await
+            .expect("the search answers");
+        let text = text_of(&result);
+        let structured = result.structured_content.clone().unwrap();
+        assert!(text.contains("pkg/kept.go"), "{text}");
+        assert!(!text.contains("pkg/gone.go"), "{text}");
+        assert!(
+            !structured.to_string().contains("pkg/gone.go"),
+            "{structured}"
+        );
+        assert_eq!(structured["total"], 1, "{structured}");
+    }
+
+    /// A status already known to say the graph is building sends no paid
+    /// request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn known_building_graph_skips_paid_lookup() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let api = Arc::new(GraphApi::exact());
+        let server = graph_server(project, workspace, api.clone(), "running");
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let ask = |query: &'static str| {
+            let tool = &tool;
+            async move {
+                mcp_client::stage_timings::run_collecting_stages(
+                    mcp_client::run_with_auth_override(key_only_auth(), || {
+                        tool.execute(json!({"query": query}))
+                    }),
+                )
+                .await
+            }
+        };
+        let (_, stages) = ask("who calls CheckPullMergeable").await;
+        assert_eq!(stages["graph_outcome"], json!("stale"));
+        let before = graph_posts(&server);
+        let (result, stages) = ask("who calls IsUserMergeWhitelisted").await;
+        assert!(text_of(&result.unwrap()).contains("docs/ranked_one.md"));
+        assert_eq!(stages["graph_outcome"], json!("stale"));
+        assert_eq!(stages["graph_billed"], json!(0), "{stages:?}");
+        assert_eq!(graph_posts(&server), before);
+    }
+
+    /// A paid graph request is sent once: a retryable failure is not
+    /// replayed, and the ordinary search answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn charged_graph_failure_is_not_replayed() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = posts.clone();
+        let api = GraphApi::exact();
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/graph/usages") {
+                if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return (500, json!({"error": "internal error"}).to_string());
+                }
+                return api.answer(line, body, "completed").unwrap();
+            }
+            if let Some(answer) = api.answer(line, body, "completed") {
+                return answer;
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({"results": [{"id": "a", "file_path": "docs/ranked_one.md", "start_line": 3,
+                                        "content": "a ranked row", "score": 0.9}], "total": 1})
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let (result, stages) = mcp_client::stage_timings::run_collecting_stages(
+            mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(json!({"query": "who calls CheckPullMergeable"}))
+            }),
+        )
+        .await;
+        assert!(text_of(&result.unwrap()).contains("docs/ranked_one.md"));
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        assert_eq!(stages["graph_outcome"], json!("error"), "{stages:?}");
+    }
+
+    /// What `graph_billed` records: an answer is a possible charge (one
+    /// from the API's cache is none), a project the caller may not read is
+    /// refused before the charge and is a project error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn billing_outcome_distinguishes_access_and_cache() {
+        let takes = ask_the_graph(
+            GraphApi::exact(),
+            &[json!({"query": "who calls CheckPullMergeable"})],
+        )
+        .await;
+        assert_eq!(takes[0].stages["graph_billed"], json!("possible"));
+
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let api = GraphApi::exact();
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/graph/usages") {
+                return (404, json!({"error": "Project not found"}).to_string());
+            }
+            if let Some(answer) = api.answer(line, body, "completed") {
+                return answer;
+            }
+            if line.contains("/search/") {
+                return (200, json!({"results": [], "total": 0}).to_string());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let (_, stages) = mcp_client::stage_timings::run_collecting_stages(
+            mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(json!({"query": "who calls CheckPullMergeable"}))
+            }),
+        )
+        .await;
+        assert_eq!(stages["graph_billed"], json!(0), "{stages:?}");
+        assert_eq!(
+            stages["graph_outcome"],
+            json!("project_error"),
+            "{stages:?}"
+        );
+    }
+
+    /// Ten questions about one new project at once read its graph status
+    /// once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_questions_share_cold_status() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let api = GraphApi::exact();
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/graph/") && line.contains("/status") {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if let Some(answer) = api.answer(line, body, "completed") {
+                return answer;
+            }
+            (200, json!({"results": [], "total": 0}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let questions: Vec<String> = STRUCTURE_CASES
+            .iter()
+            .filter(|case| case.0.starts_with("who calls"))
+            .map(|case| case.0.to_string())
+            .chain([
+                "who calls SharedHelper".to_string(),
+                "who calls TwinFn".to_string(),
+            ])
+            .collect();
+        assert_eq!(questions.len(), 10);
+        let tool = &tool;
+        futures::future::join_all(questions.iter().map(|query| {
+            mcp_client::run_with_auth_override(key_only_auth(), move || {
+                tool.execute(json!({"query": query}))
+            })
+        }))
+        .await;
+        let status_reads = server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(line, _)| line.contains("/graph/") && line.contains("/status"))
+            .count();
+        assert_eq!(status_reads, 1);
+    }
+
     /// Each way the graph does not answer is recorded where a measurement
     /// reads it, and the ordinary search answers: a symbol the graph does
     /// not hold, a graph that is being built, a qualified name the graph
@@ -14793,21 +15625,28 @@ mod scope_widening_tests {
     async fn every_way_the_graph_does_not_answer_is_recorded() {
         let workspace = Uuid::new_v4();
         // What was billed: the usages request is charged before its lookup
-        // (a 404 too), and is sent beside the status read (a stale graph's
-        // too); an unaddressable name sends none.
+        // (a 404 for the target too); a cold status read goes beside it, so a
+        // stale graph's first request is answered (a possible charge: an
+        // answer from the API's cache is none); an unaddressable name sends
+        // none.
         for (status, query, outcome, billed) in [
             (
                 "completed",
                 "who calls NoSuchFunctionAnywhere",
                 "unknown_symbol",
-                1,
+                json!(1),
             ),
-            ("running", "who calls CheckPullMergeable", "stale", 1),
+            (
+                "running",
+                "who calls CheckPullMergeable",
+                "stale",
+                json!("possible"),
+            ),
             (
                 "completed",
                 "who calls Repository.CheckPullMergeable",
                 "ambiguous",
-                0,
+                json!(0),
             ),
         ] {
             // A project of its own: the graph's status is kept a minute per project.
@@ -14832,7 +15671,7 @@ mod scope_widening_tests {
                 json!(outcome),
                 "{query}: {stages:?}"
             );
-            assert_eq!(stages["graph_billed"], json!(billed), "{query}: {stages:?}");
+            assert_eq!(stages["graph_billed"], billed, "{query}: {stages:?}");
         }
 
         let project = Uuid::new_v4();

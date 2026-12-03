@@ -1424,7 +1424,7 @@ mod tests {
                 "who calls IsMergeStyleAllowed",
                 "who calls getPullWorkingLockKey",
                 "callers of handleUpload",
-                "usages of parse_config",
+                "usages of parse_config()",
                 "who calls IsUserMergeWhitelisted",
                 "who calls MergeRequiredContextsCommitStatus",
                 "who calls SanitizeRefPattern",
@@ -1450,10 +1450,10 @@ mod tests {
                 "what breaks if I change GenerateRandomAvatar",
                 "what breaks if I change SetRepoDefaultBranch",
                 "impact of changing ComputeBlobHash",
-                "what depends on SetRepoDefaultBranch",
+                "what depends on SetRepoDefaultBranch()",
                 "what breaks if I change models::repo::get_branch",
                 "what would break if I change User.IsAdmin",
-                "what depends on `processAvatarImage`",
+                "what depends on models/repo/avatar.go::processAvatarImage",
                 "What breaks if I change the signature of CheckPullMergeable?",
                 "what breaks if I change models/repo/repo_unit.go::IsMergeStyleAllowed",
             ],
@@ -1529,6 +1529,23 @@ mod tests {
             "what calls handle_(upload|download) in the worker",
             "where is handle_upload called in src/api/routes.rs",
             "who calls Login",
+            // "Uses" and "depends on" ask about a function only when it is
+            // written as code: a qualified id, `name()` or `Type.method`.
+            "usages of parse_config",
+            "what depends on SetRepoDefaultBranch",
+            "what depends on `processAvatarImage`",
+            // Files, settings, dependencies and products are no functions.
+            "who uses README",
+            "what depends on DockerFile",
+            "where is API_KEY used",
+            "usages of HTTP_PROXY",
+            "what depends on OpenSSL",
+            "who uses IPv6",
+            "what uses OAuth2",
+            "impact of changing MAX_RETRIES",
+            "what depends on App.test.ts",
+            "where is App.spec.js used",
+            "who calls config.go",
         ] {
             assert!(
                 !matches!(query_kind(query), QueryKind::Callers | QueryKind::Impact),
@@ -1556,6 +1573,15 @@ mod tests {
                 ask: StructureAsk::Callers,
                 symbol: "Repo.Save".to_string(),
                 qualifier: Some("store/repo.go".to_string()),
+            })
+        );
+        // A root file's method id.
+        assert_eq!(
+            structure_question("who calls main.go::Repo.Save"),
+            Some(StructureQuestion {
+                ask: StructureAsk::Callers,
+                symbol: "Repo.Save".to_string(),
+                qualifier: Some("main.go".to_string()),
             })
         );
         for query in [

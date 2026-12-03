@@ -193,11 +193,17 @@ fn has_regex_class(word: &str) -> bool {
         };
         let inner = &rest[open + 1..open + 1 + length];
         let after = rest[open + 1 + length + 1..].chars().next();
+        // A range is `a-z`, `A-Z` or `0-9`: two single characters of one
+        // class. `[data-testid]` and `dp[i-1]` are an attribute and an index.
         let bytes = inner.as_bytes();
-        let range = bytes.windows(3).any(|window| {
-            window[1] == b'-'
-                && window[0].is_ascii_alphanumeric()
-                && window[2].is_ascii_alphanumeric()
+        let range = (0..bytes.len().saturating_sub(2)).any(|at| {
+            let (low, dash, high) = (bytes[at], bytes[at + 1], bytes[at + 2]);
+            let alone_before = at == 0 || !bytes[at - 1].is_ascii_alphanumeric();
+            let alone_after = at + 3 >= bytes.len() || !bytes[at + 3].is_ascii_alphanumeric();
+            let one_class = (low.is_ascii_lowercase() && high.is_ascii_lowercase())
+                || (low.is_ascii_uppercase() && high.is_ascii_uppercase())
+                || (low.is_ascii_digit() && high.is_ascii_digit());
+            dash == b'-' && one_class && low < high && alone_before && alone_after
         });
         if inner.starts_with('^')
             || range
@@ -239,6 +245,10 @@ fn has_alternation(word: &str, outside: bool) -> bool {
             '|' if (depth > 0) != outside => {
                 let before = if index > 0 { chars[index - 1] } else { ' ' };
                 let after = chars.get(index + 1).copied().unwrap_or(' ');
+                // `(|x| …)`, `, |e| …`: a closure's parameters, not a choice.
+                if matches!(before, '(' | ',') {
+                    continue;
+                }
                 if !matches!(before, ' ' | '|') && !matches!(after, ' ' | '|') {
                     return true;
                 }
@@ -264,7 +274,32 @@ fn has_weak_regex_marks(word: &str, last: bool, several_words: bool) -> bool {
     if last && word.len() > 1 && word.ends_with('$') && !word.ends_with("\\$") {
         return true;
     }
-    [")?", ")+", ")*"].iter().any(|mark| word.contains(mark))
+    [")?", ")+", ")*"].iter().any(|mark| {
+        word.match_indices(mark)
+            .any(|(at, _)| !(*mark == ")?" && closes_a_call(word, at)))
+    })
+}
+
+/// Whether the `)` at `at` closes a call (`parse_config()?`, `foo(x)?`):
+/// the `(` it matches follows a name. Rust's `?` after a call is code.
+fn closes_a_call(word: &str, at: usize) -> bool {
+    let bytes = word.as_bytes();
+    let mut depth = 0usize;
+    for index in (0..=at).rev() {
+        match bytes[index] {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    return index > 0
+                        && (bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_');
+                }
+            }
+            _ => {}
+        }
+    }
+    // The `(` it closes is in an earlier word: `e.to_string())?`.
+    depth > 0
 }
 
 /// A path with glob marks and nothing of a regex: `**/merge_*.go`.
@@ -480,6 +515,7 @@ const FILE_EXTENSIONS: &[&str] = &[
 fn is_question_mark_glob(word: &str) -> bool {
     word.contains('?')
         && !word.ends_with('?')
+        && !word.contains("?.")
         && word
             .rsplit_once('.')
             .is_some_and(|(_, extension)| FILE_EXTENSIONS.contains(&extension))
@@ -521,7 +557,68 @@ fn unspaced_script_chars(word: &str) -> usize {
         .count()
 }
 
+/// A name in code that carries a mark of a pattern: `destroy$` (an
+/// observable), `*args`, `**kwargs` (a splat), `char*` (a pointer type),
+/// `data?.json` (optional chaining), `App\Services` (a namespace),
+/// `\section{x}` (a markup command).
+fn is_marked_name(word: &str) -> bool {
+    let identifier = |text: &str| {
+        text.chars()
+            .next()
+            .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+            && text.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+    };
+    if let Some(name) = word.strip_suffix('$') {
+        if identifier(name) {
+            return true;
+        }
+    }
+    let unstarred = word.trim_start_matches('*');
+    if word.len() - unstarred.len() <= 2 && word.starts_with('*') && identifier(unstarred) {
+        return true;
+    }
+    if let Some(name) = word.strip_suffix('*') {
+        if identifier(name) && name.chars().last().is_some_and(char::is_alphabetic) {
+            return true;
+        }
+    }
+    if word.contains("?.") && !word.contains('*') && !word.contains('/') {
+        let parts: Vec<&str> = word.split("?.").collect();
+        if parts.len() >= 2
+            && parts
+                .iter()
+                .all(|part| identifier(part.trim_end_matches("()")))
+        {
+            return true;
+        }
+    }
+    if word.contains('\\') && !word.starts_with('\\') {
+        let parts: Vec<&str> = word.split('\\').collect();
+        if parts.len() >= 2
+            && parts
+                .iter()
+                .all(|part| identifier(part) && part.chars().next().is_some_and(char::is_uppercase))
+        {
+            return true;
+        }
+    }
+    if let Some(command) = word.strip_prefix('\\') {
+        let name: String = command
+            .chars()
+            .take_while(char::is_ascii_alphabetic)
+            .collect();
+        let rest = &command[name.len()..];
+        if name.len() >= 2 && (rest.is_empty() || (rest.starts_with('{') && rest.ends_with('}'))) {
+            return true;
+        }
+    }
+    false
+}
+
 fn single_word_kind(word: &str) -> QueryKind {
+    if is_marked_name(word) {
+        return QueryKind::Symbol;
+    }
     // A URL written as a regex: anchored, or with a regex escape.
     if is_url(word)
         && (word.starts_with('^') || STRONG_REGEX_MARKS.iter().any(|mark| word.contains(mark)))
@@ -659,11 +756,25 @@ pub(crate) fn classify_query(query: &str) -> QueryKind {
         .iter()
         .enumerate()
         .any(|(index, word)| has_strong_regex_marks(word, index == 0));
+    // A union type after an annotation (`x: string|undefined`) is code.
+    let is_type_union = |word: &str| {
+        let parts: Vec<&str> = word
+            .trim_end_matches([')', ',', ';', '>', '='])
+            .split('|')
+            .collect();
+        parts.len() >= 2
+            && parts.iter().all(|part| {
+                part.chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+                    && part.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+            })
+    };
     let weak = text.starts_with('^')
-        || words
-            .iter()
-            .enumerate()
-            .any(|(index, word)| has_weak_regex_marks(word, index + 1 == words.len(), true));
+        || words.iter().enumerate().any(|(index, word)| {
+            let annotated = index > 0 && words[index - 1].ends_with(':') && is_type_union(word);
+            !annotated && has_weak_regex_marks(word, index + 1 == words.len(), true)
+        });
     // Marks only a regex has, in a query that is not mostly prose.
     if strong && prose < 4 {
         return QueryKind::Regex;
@@ -731,7 +842,6 @@ mod tests {
         (
             QueryKind::Glob,
             &[
-                "file?.rs",
                 "**/merge_*.go",
                 "routers/api/v1/repo/*_test.go",
                 "web_src/js/**/*.vue",
@@ -818,6 +928,8 @@ mod tests {
         (
             QueryKind::Symbol,
             &[
+                // `?.` is optional chaining as often as a glob (`data?.json`).
+                "file?.rs",
                 "destroy$",
                 "users$",
                 "isLoading$",

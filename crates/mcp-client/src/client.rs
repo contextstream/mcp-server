@@ -16087,7 +16087,8 @@ impl ContextStreamClient {
         }
         let reply: serde_json::Value = self.post(endpoint, body).await?;
         let result: SearchResponse = search_answer_from_reply(reply)?;
-        if cacheable {
+        // A degraded answer (a fallback ranking) is not kept for a repeat.
+        if cacheable && result.degraded != Some(true) {
             if let Ok(serialized) = serde_json::to_value(&result) {
                 self.cache_response(cache_key, serialized, SEARCH_CACHE_TTL);
             }

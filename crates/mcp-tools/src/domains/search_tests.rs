@@ -14564,6 +14564,10 @@ mod strict_answer_tests {
                 "[FALLBACK] The server answered from a fallback (lexical_index_unavailable).",
             ),
             (
+                json!({"degraded": true, "degradation_reason": "ranker_timeout"}),
+                "[DEGRADED] The server answered from a fallback ranking (ranker_timeout): rows can be missing or out of order.",
+            ),
+            (
                 json!({"project_index_state": "stale"}),
                 "[INDEX] The project's index is stale: rows can be missing or behind the code.",
             ),

@@ -1432,6 +1432,25 @@ fn search_text_output_budget() -> usize {
         .unwrap_or(SEARCH_TEXT_OUTPUT_BUDGET_DEFAULT)
 }
 
+/// The room the text's rows and paths really have: the text budget, and no
+/// more than what the whole answer's size limit leaves beside the structured
+/// half at its cap and a reserve for the notices and sections that follow
+/// the rows and for the text's JSON escaping. Within it the text's own cut
+/// fires (with its header and offset) and the final size cut never has to
+/// cut text.
+fn search_text_row_budget() -> usize {
+    const TEXT_ENVELOPE_RESERVE: usize = 3_000;
+    let wire = search_tool_result_wire_budget();
+    let structured_cap =
+        search_structured_output_budget().min((wire / 2).max(SEARCH_STRUCTURED_OUTPUT_BUDGET_MIN));
+    search_text_output_budget()
+        .min(
+            wire.saturating_sub(structured_cap)
+                .saturating_sub(TEXT_ENVELOPE_RESERVE),
+        )
+        .max(2_000)
+}
+
 /// Structured content is billed to the same agent context window as text, so
 /// it needs its own hard envelope. Keep the default aligned with rendered text
 /// while capping the override below the historical 200k harness ceiling.
@@ -2737,6 +2756,9 @@ fn budget_search_structured_value_impl(
         .map(Value::Object);
     let mut absolute = serde_json::json!({
         "next_cursor": cursor.clone(),
+        // What the answer is: its mode and how many rows it has.
+        "mode": hard.get("mode").and_then(|value| bounded_scalar(value, 32)),
+        "total": hard.get("total").and_then(|value| bounded_scalar(value, 0)),
         "continuation_unavailable": continuation_unavailable.clone(),
         "continuation_protocol_violation": continuation_protocol_violation.clone(),
         "index_trust": essential_index_trust.clone(),
@@ -4378,7 +4400,8 @@ fn search_answer_is_cacheable(result: &SearchResponse) -> bool {
         .and_then(|summary| summary.get("complete"))
         .and_then(Value::as_bool)
         == Some(false);
-    has_rows && index_ready && !literal_partial
+    // A degraded answer (a fallback ranking) is not kept for a repeat.
+    has_rows && index_ready && !literal_partial && result.degraded != Some(true)
 }
 
 /// Whether the server's literal check read every indexed file and found the
@@ -10735,7 +10758,7 @@ fn strict_result_row(row: &Value, answer: &StrictAnswer<'_>, with_score: bool) -
             kept.remove("file_path");
         }
         if minimal && !memory {
-            for key in ["content", "snippet", "end_line"] {
+            for key in ["content", "snippet", "end_line", "title"] {
                 kept.remove(key);
             }
         }
@@ -10897,6 +10920,11 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
     if !json_is(object.get("fallback_used"), true) {
         object.remove("fallback_used");
         object.remove("fallback_reason");
+    }
+    // So is a degraded answer (a fallback ranking), and only then.
+    if !json_is(object.get("degraded"), true) {
+        object.remove("degraded");
+        object.remove("degradation_reason");
     }
     // Why a scope is not valid is said with it.
     if !json_is(object.get("scope_valid"), false) {
@@ -11156,6 +11184,12 @@ fn strict_trust_notices(compact: &Value) -> Vec<String> {
         notices.push(format!(
             "[FALLBACK] The server answered from a fallback ({}).",
             text_of("fallback_reason").unwrap_or("it gave no reason")
+        ));
+    }
+    if json_is(compact.get("degraded"), true) {
+        notices.push(format!(
+            "[DEGRADED] The server answered from a fallback ranking ({}): rows can be missing or out of order.",
+            text_of("degradation_reason").unwrap_or("it gave no reason")
         ));
     }
     if let Some(state) = text_of("project_index_state") {
@@ -16362,7 +16396,7 @@ impl SearchTool {
                     }
                     line.push('\n');
                     let Some(line) =
-                        fit_text_row(text.len(), line, search_text_output_budget(), idx == 0)
+                        fit_text_row(text.len(), line, search_text_row_budget(), idx == 0)
                     else {
                         // A client with the text alone is told where the
                         // paths left out are: after these on a page that
@@ -16433,11 +16467,8 @@ impl SearchTool {
                 // row cap above bounds count; this bounds rendered bytes so
                 // pathological rows (large snippets) still cannot blow the
                 // harness tool-result limit.
-                let output_budget = search_text_output_budget();
-                let mut idx = 0;
-                let mut omitted_rows = 0usize;
-                let mut printed: Vec<(String, Option<u64>)> = Vec::new();
-                let mut printed_len = 0usize;
+                let output_budget = search_text_row_budget();
+                let mut lines: Vec<(String, Option<u64>)> = Vec::new();
                 // Only the API's own scores are shown: a row the tool found
                 // itself in the checkout has none.
                 let api_scored: Vec<&mcp_types::api::SearchResult> = code_results
@@ -16446,8 +16477,8 @@ impl SearchTool {
                     .filter(|item| row_local_source(item.metadata.as_ref()).is_none())
                     .collect();
                 let show_scores = scores_follow_order(&api_scored);
-                for item in &code_results {
-                    let position = page_offset as usize + idx + 1;
+                for (display, item) in code_results.iter().enumerate() {
+                    let position = page_offset as usize + display + 1;
                     let line = if show_scores && row_local_source(item.metadata.as_ref()).is_none()
                     {
                         format_result_line(position, item, show_content)
@@ -16474,30 +16505,53 @@ impl SearchTool {
                         line,
                         (mark_lacking_rows && row_lacks_text(item)).then_some(LACKS_TEXT_ROW_LABEL),
                     );
-                    let Some(line) =
-                        fit_text_row(text.len() + printed_len, line, output_budget, idx == 0)
-                    else {
-                        omitted_rows = code_results.len().saturating_sub(idx);
-                        break;
-                    };
-                    printed_len += line.len();
-                    printed.push((line, api_row_of_result(item)));
-                    idx += 1;
+                    lines.push((line, api_row_of_result(item)));
                 }
-                // A page the text cuts lists the API's first rows of the page
-                // only, so the next page starts at the first row left out and
-                // no row comes twice.
+                // A page the text cuts for its budget lists the API's first
+                // rows of the page, as the structured cut does: the rows with
+                // the lowest places that fit, in the answer's order. The next
+                // page starts at the first place left out, so no row comes
+                // twice and every page moves on (the first place is always
+                // listed, cut to the room left when it alone does not fit).
+                let room = output_budget.saturating_sub(text.len());
                 let mut next_row_offset = None;
+                let printed: Vec<(String, Option<u64>)> =
+                    if lines.iter().map(|(line, _)| line.len()).sum::<usize>() <= room {
+                        std::mem::take(&mut lines)
+                    } else {
+                        let mut by_place: Vec<usize> = (0..lines.len()).collect();
+                        by_place.sort_by_key(|index| lines[*index].1.unwrap_or(u64::MAX));
+                        let mut chosen = vec![false; lines.len()];
+                        let mut used = 0usize;
+                        for (rank, index) in by_place.iter().copied().enumerate() {
+                            let line = std::mem::take(&mut lines[index].0);
+                            match fit_text_row(text.len() + used, line, output_budget, rank == 0) {
+                                Some(fitted) => {
+                                    used += fitted.len();
+                                    lines[index].0 = fitted;
+                                    chosen[index] = true;
+                                }
+                                None => break,
+                            }
+                        }
+                        let first_left_out = lines
+                            .iter()
+                            .zip(&chosen)
+                            .filter(|(_, chosen)| !**chosen)
+                            .filter_map(|((_, place), _)| *place)
+                            .min();
+                        next_row_offset =
+                            first_left_out.map(|first| page_offset as usize + first as usize);
+                        lines
+                            .into_iter()
+                            .zip(chosen)
+                            .filter(|(_, chosen)| *chosen)
+                            .map(|(line, _)| line)
+                            .collect()
+                    };
+                let omitted_rows = code_results.len() - printed.len();
+                let mut idx = printed.len();
                 if omitted_rows > 0 {
-                    if let Some(first_left_out) = code_results[idx..]
-                        .iter()
-                        .filter_map(|item| api_row_of_result(item))
-                        .min()
-                    {
-                        printed
-                            .retain(|(_, place)| place.is_none_or(|place| place < first_left_out));
-                        next_row_offset = Some(page_offset as usize + first_left_out as usize);
-                    }
                     text_listed = Some(printed.len());
                 }
                 for (line, _) in &printed {

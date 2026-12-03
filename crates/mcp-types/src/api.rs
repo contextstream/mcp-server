@@ -295,6 +295,13 @@ pub struct SearchResponse {
     pub fallback_used: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
+    /// Set when the server answered from a fallback ranking (a degraded
+    /// answer): rows can be missing or out of order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded: Option<bool>,
+    /// Why the answer is degraded, when the server says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degradation_reason: Option<String>,
     /// Present when the server rewrote a zero-result NL query via the fast
     /// generative tier and the results came from those rewrites.
     #[serde(skip_serializing_if = "Option::is_none")]

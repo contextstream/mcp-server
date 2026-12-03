@@ -467,11 +467,22 @@ fn has_file_extension(word: &str) -> bool {
     })
 }
 
+/// Extensions of source and config files, by which `file?.rs` reads as a
+/// file name with `?` for one character while `foo?.bar` reads as code
+/// (optional chaining).
+const FILE_EXTENSIONS: &[&str] = &[
+    "rs", "go", "ts", "tsx", "js", "jsx", "mjs", "py", "rb", "java", "kt", "c", "h", "cc", "cpp",
+    "hpp", "cs", "swift", "php", "scala", "sh", "sql", "md", "json", "yaml", "yml", "toml", "xml",
+    "html", "css", "scss", "vue", "txt", "proto", "tmpl",
+];
+
 /// A file name with `?` for one character: `file?.rs`.
 fn is_question_mark_glob(word: &str) -> bool {
     word.contains('?')
         && !word.ends_with('?')
-        && has_file_extension(word)
+        && word
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| FILE_EXTENSIONS.contains(&extension))
         && word
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '/' | '-' | '?'))
@@ -526,7 +537,6 @@ fn single_word_kind(word: &str) -> QueryKind {
     if has_strong_regex_marks(word, true)
         || has_weak_regex_marks(word, true, false)
         || has_counted_repeat(word)
-        || (has_alternation(word, true) && !word.contains("||"))
     {
         return QueryKind::Regex;
     }
@@ -746,7 +756,6 @@ mod tests {
             QueryKind::Regex,
             &[
                 "foo{2,4}",
-                "foo|bar",
                 "^https://example\\.com/\\d+$",
                 "func IsErr\\w+NotExist\\(",
                 "globallock\\.(Lock|TryLock)AndDo\\(",
@@ -808,6 +817,9 @@ mod tests {
         (
             QueryKind::Symbol,
             &[
+                // A bar between two names in one word is a union type as often
+                // as an alternation (`string|number`): a name to find as it is.
+                "foo|bar",
                 // A bracket of letters is a file name as often as a class:
                 // `[id].tsx`, `[slug].rs` (routes named by their parameter).
                 "[ab].rs",

@@ -2945,6 +2945,35 @@ mod auto_mode_tests {
         assert_eq!(bounded["mode"], "semantic", "{bounded}");
     }
 
+    /// The last resort of the structured cut keeps whose the surviving row
+    /// is and whether the server checked it.
+    #[test]
+    fn the_last_resort_keeps_the_rows_project_and_check() {
+        let workspaces: Vec<Value> = (0..20)
+            .map(|n| {
+                let mut report = serde_json::Map::new();
+                for key in 0..12 {
+                    report.insert(
+                        format!("k{key}"),
+                        Value::from(format!("{n}{}", "w".repeat(200))),
+                    );
+                }
+                Value::Object(report)
+            })
+            .collect();
+        let value = json!({
+            "query": "x", "total": 1, "linked_workspaces": workspaces,
+            "results": [{"file_path": "src/a.rs", "start_line": 3, "project_id": "p-2",
+                         "unverified": true, "content": "c".repeat(20_000)}],
+        });
+        let (bounded, _) =
+            budget_search_structured_value_with_stats(value, SEARCH_STRUCTURED_OUTPUT_BUDGET_MIN);
+        assert!(serde_json::to_vec(&bounded).unwrap().len() <= SEARCH_STRUCTURED_OUTPUT_BUDGET_MIN);
+        assert_eq!(bounded["results"][0]["file_path"], "src/a.rs", "{bounded}");
+        assert_eq!(bounded["results"][0]["project_id"], "p-2", "{bounded}");
+        assert_eq!(bounded["results"][0]["unverified"], true, "{bounded}");
+    }
+
     #[test]
     fn absolute_structured_envelope_keeps_cursor_and_all_scope_controls() {
         const RF2_SIGNATURE_BYTES: usize = 43;
@@ -14113,6 +14142,19 @@ mod strict_answer_tests {
         );
         assert!(compact.get("session_dirty_files").is_none());
         assert!(compact.get("hot_path_hint").is_none());
+        // A changed file recorded outside this checkout carries its absolute
+        // path as its display path: the sample never shows it.
+        let mut outside = complete_answer();
+        outside["session_dirty_files"] = json!({"count": 2, "files": [
+            {"absolute_path": "/home/someone/other/x.rs", "display_path": "/home/someone/other/x.rs", "exists": true},
+            {"absolute_path": "/home/someone/repo/src/a.rs", "display_path": "src/a.rs", "exists": true},
+        ]});
+        let compact = strict_search_structured(outside, &answer(SearchMode::Keyword, None));
+        assert_eq!(
+            compact["local_changes"]["files"],
+            json!(["src/a.rs"]),
+            "{compact}"
+        );
 
         // A repair that only left a note is said; a fallback of the tool to
         // another mode is said with its reason.

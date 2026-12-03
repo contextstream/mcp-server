@@ -1470,6 +1470,66 @@ mod tests {
         );
     }
 
+    /// Two records of one lesson: the one kept takes the more severe of the
+    /// two severities and the more complete text, whichever record carries
+    /// which and whichever comes first. A critical preview and a complete
+    /// record without a severity make one critical lesson with the whole
+    /// prevention, first, never shortened.
+    #[test]
+    fn a_merged_lesson_keeps_the_more_severe_severity_and_the_whole_text() {
+        let whole =
+            "Check the replica and read its whole output before the migration starts. ".repeat(5);
+        let preview = json!({"id": "lesson-1", "title": "Check the replica", "prevention": "Short.", "severity": "critical"});
+        let complete = json!({"id": "lesson-1", "prevention": whole});
+        let low_complete = json!({"id": "lesson-1", "prevention": whole, "severity": "low"});
+        let others: Vec<Value> = (1..=3)
+            .map(|number| json!({"lesson": {"id": format!("other-{number}"), "title": format!("Other lesson {number}"), "prevention": "Keep the change small.", "severity": "medium"}}))
+            .collect();
+        for (label, warnings, high) in [
+            (
+                "preview first",
+                json!([{"lesson": preview}]),
+                json!([complete]),
+            ),
+            (
+                "complete first",
+                json!([{"lesson": complete}]),
+                json!([preview]),
+            ),
+            (
+                "a complete record that says low",
+                json!([{"lesson": low_complete}]),
+                json!([preview]),
+            ),
+        ] {
+            let mut full = full_answer();
+            let mut warnings = warnings.as_array().cloned().unwrap();
+            warnings.extend(others.clone());
+            full["lesson_warnings"] = json!(warnings);
+            full["high_priority_lessons"] = high;
+            for (name, estimate) in [
+                ("proxy", proxy_tokens as fn(&str) -> usize),
+                ("exact", o200k as fn(&str) -> usize),
+            ] {
+                let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, estimate);
+                let lessons = compact["lessons"].as_array().expect("lessons");
+                assert_eq!(
+                    lessons[0],
+                    json!({"title": "Check the replica", "prevention": whole.trim(), "severity": "critical"}),
+                    "{label}, {name}: {compact}"
+                );
+                assert_eq!(
+                    lessons
+                        .iter()
+                        .filter(|lesson| lesson["title"] == "Check the replica")
+                        .count(),
+                    1,
+                    "{label}, {name}: {compact}"
+                );
+            }
+        }
+    }
+
     /// A record that is kept without its other fields is named in `more`,
     /// and the names and the grounding handle the API can send in other
     /// places are kept.

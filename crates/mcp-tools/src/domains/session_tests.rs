@@ -10459,6 +10459,155 @@ mod init_lean_answer_tests {
         );
     }
 
+    /// `init(detail="full")` is what `more` sends a reader to for
+    /// everything. A client that shows only the text gets at least what the
+    /// default text gave it: every list entry of the default text is in the
+    /// full text, whole, and no `more` line, since nothing is left out.
+    #[tokio::test]
+    async fn text_only_full_init_has_at_least_the_default_lists() {
+        let (workspace_id, project_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut answer = init_api_answer_of_a_small_project(workspace_id, project_id);
+        answer["user_preferences"] =
+            json!([{"key": "commit_style", "value": "small commits, imperative subject"}]);
+        answer["matched_skills"] = json!([{"name": "release-checklist", "priority": 90}]);
+        let long_prevention =
+            "Keep names short and say what the thing is, not how it is built. ".repeat(6);
+        answer["lesson_warnings"] = json!([
+            {"lesson": {"id": "lesson-low", "title": "Prefer short names", "prevention": long_prevention, "severity": "low"}},
+            {"lesson": {"id": "lesson-critical", "title": "Check the replica before a migration", "prevention": "Never run the migration on the primary, unless the replica check printed OK.", "severity": "critical"}},
+        ]);
+        answer["recent_memory"] = json!([{"id": "event-1", "event_type": "note", "title": "The staging database moved", "content": "It is on the second cluster now."}]);
+        answer["recent_decisions"] = json!([
+            {"id": "decision-1", "title": "Retry three times", "possible_conflicts": [{"summary": "Never retry a payment job"}]},
+            {"id": "decision-2", "title": "Park a job after three failures", "content": "The rationale, at length."},
+        ]);
+        let rows: Vec<Value> = (1..=3)
+            .map(|number| json!({"id": format!("row-{number}"), "kind": "decision", "title": format!("Row {number}: the worker parks the job"), "excerpt": "Three retries with a doubling delay, then parked."}))
+            .collect();
+        answer["relevant_context"] = json!(rows);
+        let sent = answer.clone();
+        let api = Api::spawn(workspace_id, move |_| sent.clone()).await;
+        let (tool, _) = api.tool();
+        let arguments = json!({
+            "workspace_id": workspace_id,
+            "project_id": project_id,
+            "context_hint": "what happens to a job that keeps failing",
+            "include_recent_memory": true,
+        });
+        let default = tool.execute(quiet(arguments.clone())).await.expect("init");
+        let mut full_arguments = arguments;
+        full_arguments["detail"] = json!("full");
+        let full = tool
+            .execute(quiet(full_arguments))
+            .await
+            .expect("init(detail=\"full\")");
+        let (default_text, full_text) = (result_text(&default), result_text(&full));
+        println!("{full_text}");
+        let entries: Vec<&str> = default_text
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .collect();
+        assert!(entries.len() >= 8, "{default_text}");
+        for heading in [
+            "Preferences (follow them):",
+            "Skills to run now:",
+            "Lessons (apply them before acting):",
+            "Recent decisions:",
+            "Recent memory:",
+            "Relevant to the context hint:",
+        ] {
+            assert!(full_text.contains(heading), "{heading}:\n{full_text}");
+        }
+        for entry in entries {
+            // A shortened entry ends with " …"; the full text has it whole.
+            let entry = entry.strip_suffix(" …").unwrap_or(entry);
+            assert!(
+                full_text.contains(entry),
+                "the full text lacks {entry:?}:\n{full_text}"
+            );
+        }
+        for whole in [long_prevention.trim(), "The rationale, at length."] {
+            assert!(full_text.contains(whole), "{whole}:\n{full_text}");
+        }
+        assert!(
+            !full_text.contains(crate::domains::init_answer::MORE_LINE_LEAD),
+            "{full_text}"
+        );
+        scope_line(&full);
+    }
+
+    /// A bare `init(detail="full")`, or an init that carries a message, is
+    /// sent the session's own workspace and project. When the API answers
+    /// for another project all the same, the session does not move: it keeps
+    /// its scope and its folder, what a hook reads names that scope, and the
+    /// answer says which scope it is for and which one the session stays on.
+    #[tokio::test]
+    async fn full_answered_for_another_project_keeps_the_session_scope() {
+        let (workspace_id, project_id, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let api = Api::spawn(workspace_id, move |_| {
+            let first = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            let (project, name) = if first { (project_id, "app") } else { (other, "web") };
+            json!({
+                "workspace_id": workspace_id,
+                "project_id": project,
+                "session_id": "api-session",
+                "project": {"id": project, "name": name},
+                "working_set": {"primary": {"project_id": project, "project_name": name}, "related": []},
+            })
+        })
+        .await;
+        let (tool, session) = api.tool();
+        tool.execute(quiet(
+            json!({"workspace_id": workspace_id, "project_id": project_id}),
+        ))
+        .await
+        .expect("init");
+        session
+            .replace_scope(
+                Some(workspace_id),
+                Some(project_id),
+                Some("/workspace/app".to_string()),
+            )
+            .await;
+        for arguments in [
+            json!({"detail": "full"}),
+            json!({"context_hint": "where does the worker park a job"}),
+        ] {
+            let result = tool.execute(quiet(arguments.clone())).await.expect("init");
+            let (text, json) = (result_text(&result), structured(&result));
+            let state = session.state().await;
+            assert_eq!(
+                (
+                    state.workspace_id,
+                    state.project_id,
+                    state.folder_path.as_deref()
+                ),
+                (Some(workspace_id), Some(project_id), Some("/workspace/app")),
+                "{arguments}: the session moved"
+            );
+            assert_eq!(json["project_id"], json!(project_id), "{arguments}: {json}");
+            assert!(json.get("working_set").is_none(), "{arguments}: {json}");
+            let line = scope_line(&result);
+            assert!(line.contains(&format!("project_id={project_id}")), "{line}");
+            assert!(!line.contains("related_project_ids"), "{line}");
+            let note = text
+                .lines()
+                .find(|line| line.contains(&other.to_string()) && line.contains("stays on"))
+                .unwrap_or_else(|| panic!("{arguments}: no note of the two scopes:\n{text}"));
+            assert!(note.contains(&project_id.to_string()), "{note}");
+            assert!(
+                json.to_string().contains(note.trim()),
+                "{arguments}: the structured answer lacks the note: {json}"
+            );
+        }
+        let bodies = api.init_bodies();
+        assert_eq!(bodies.len(), 3);
+        for body in &bodies[1..] {
+            assert_eq!(body["project_id"], json!(project_id), "{body}");
+        }
+    }
+
     /// The text of every `init` answer ends with one line of ids a hook can
     /// read without the structured content. `related_project_ids` is there
     /// whenever the API sent a working set, empty when no project is related:

@@ -166,7 +166,11 @@ pub(crate) fn usages_rows(usages: &Value) -> (Vec<GraphRow>, usize, usize) {
 
 /// The rows of an impact answer: one per affected function id
 /// (`path::name`).
-pub(crate) fn impact_rows(impact: &Value) -> (Vec<GraphRow>, usize, Option<String>, String) {
+pub(crate) fn impact_rows(
+    impact: &Value,
+    _symbol: &str,
+    _target: &str,
+) -> (Vec<GraphRow>, usize, String) {
     let impact = payload(impact);
     let rows = impact
         .get("affected_functions")
@@ -197,7 +201,7 @@ pub(crate) fn impact_rows(impact: &Value) -> (Vec<GraphRow>, usize, Option<Strin
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    (rows, modules, None, first_recommendation)
+    (rows, modules, first_recommendation)
 }
 
 fn graph_status_cache() -> &'static Mutex<HashMap<Uuid, (Instant, bool)>> {
@@ -291,7 +295,7 @@ pub(crate) async fn answer_structure_question(
             }
         }
         StructureAsk::Impact => {
-            let (rows, modules, _, first) = impact_rows(&answer);
+            let (rows, modules, first) = impact_rows(&answer, &question.symbol, &target);
             let shared_note = first
                 .starts_with(&format!("\"{}\" names ", question.symbol))
                 .then_some(first);
@@ -464,15 +468,36 @@ mod tests {
         assert_eq!(returned, 5);
     }
 
+    /// An impact row is an affected function id; the rows are sorted by
+    /// file and name and hold no function that was itself the target: the
+    /// id asked for, or, for a bare name, every function of that name.
     #[test]
-    fn an_impact_row_is_a_function_id() {
-        let (rows, modules, _, first) = impact_rows(&json!({
-            "affected_functions": ["svc/merge.go::Merge"], "affected_modules": ["svc/merge.go"],
+    fn impact_rows_are_sorted_callers_without_the_target() {
+        let answer = json!({
+            "affected_functions": ["svc/merge.go::Merge", "b.go::Save", "a.go::Repo.Save",
+                                   "a.go::Load", "a.go::Save"],
+            "affected_modules": ["svc/merge.go"],
             "recommendations": ["\"Save\" names 2 functions (a.go::Save, b.go::Save); this covers all of them."]
-        }));
-        assert_eq!(rows[0].file_path, "svc/merge.go");
-        assert_eq!(rows[0].name, "Merge");
+        });
+        let (rows, modules, first) = impact_rows(&answer, "Save", "Save");
+        let rows: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|row| (row.file_path.as_str(), row.name.as_str()))
+            .collect();
+        assert_eq!(rows, vec![("a.go", "Load"), ("svc/merge.go", "Merge")]);
         assert_eq!(modules, 1);
         assert!(first.starts_with("\"Save\" names 2 functions"));
+        // One function's id: only that one is the target.
+        let (rows, _, _) = impact_rows(&answer, "Save", "a.go::Save");
+        let names: Vec<&str> = rows.iter().map(|row| row.id.as_deref().unwrap()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "a.go::Load",
+                "a.go::Repo.Save",
+                "b.go::Save",
+                "svc/merge.go::Merge"
+            ]
+        );
     }
 }

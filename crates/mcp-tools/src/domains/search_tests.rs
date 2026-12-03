@@ -13522,7 +13522,10 @@ mod scope_widening_tests {
                 let limit = body["limit"].as_i64().unwrap_or(25).clamp(1, 100) as usize;
                 let target = body["target_id"].as_str().unwrap_or_default();
                 let mut usages = graph_usages_of(target);
-                if usages.is_empty() {
+                // As the real route: 404 only when no node of any kind has
+                // that id, path or name; a type or an uncalled function is
+                // 200 with no usages.
+                if usages.is_empty() && !GRAPH_OTHER_NODES.contains(&target) {
                     return Some((
                         404,
                         json!({"error": format!("\"{target}\" is not in this project's code graph: no function, type, module or file has that id, path or name. Check the spelling, or find its id with search.")}).to_string(),
@@ -13535,44 +13538,237 @@ mod scope_widening_tests {
                 ));
             }
             if line.contains("/graph/impact-analysis") {
-                if body["project_id"]
-                    .as_str()
-                    .and_then(|id| Uuid::parse_str(id).ok())
-                    .is_none()
-                {
-                    return refuse("impact: project_id is required".to_string());
-                }
-                let target = body["target_id"]
-                    .as_str()
-                    .or_else(|| body["target"]["id"].as_str())
-                    .unwrap_or_default();
-                let Some(case) = STRUCTURE_CASES.iter().find(|case| case.1 == target) else {
-                    return Some((404, json!({"error": format!("\"{target}\" is not in this project's code graph")}).to_string()));
-                };
-                let mut functions: Vec<String> = case
-                    .3
-                    .iter()
-                    .map(|(path, _, function, _)| format!("{path}::{function}"))
-                    .collect();
-                functions.sort();
-                functions.dedup();
-                let mut modules: Vec<String> = case
-                    .3
-                    .iter()
-                    .map(|(path, _, _, _)| path.to_string())
-                    .collect();
-                modules.sort();
-                modules.dedup();
-                return Some((
-                    200,
-                    json!({"directly_affected": functions.len() + modules.len(),
-                           "affected_functions": functions, "affected_modules": modules,
-                           "risk_level": "Medium", "recommendations": []})
-                    .to_string(),
-                ));
+                return Some(impact_answer(&body, &refuse));
             }
             None
         }
+    }
+
+    /// Names the graph holds as no called function (a type, a constant):
+    /// usages answers 200 with no rows for them, not 404.
+    const GRAPH_OTHER_NODES: &[&str] = &["UserService"];
+
+    /// The impact route as its code answers: `target.type`, when given,
+    /// must be one of the code graph's types (400 otherwise); no
+    /// `project_id` is a 500 (the engine refuses); a name no node has is a
+    /// 404. `change_type` defaults to `modify_signature`: the direct callers
+    /// only, no modules, `directly_affected` their count. Any other change
+    /// type but `delete` and `add_dependency` (here `modify`) walks callers
+    /// up to `max_depth` levels (10 when none is sent): every function on
+    /// every caller path, the target itself included, every module on them,
+    /// and `directly_affected` the number of paths. Both end with the
+    /// recommendations of the risk level the counts give (the signature
+    /// sentence is replaced by them). A name several functions share is
+    /// answered for all of them, the first recommendation naming them and
+    /// `directly_affected` the functions and modules together. Ids are
+    /// `path::name`; the sets come in no fixed order (hash sets). A name the
+    /// graph holds as no function is 200 with nothing affected.
+    ///
+    /// The recorded cases have callers one level deep; the walk here adds a
+    /// second level they do not hold: `cmd/web.go::runWeb` calls the first
+    /// caller, and the module `cmd/web.go` calls `runWeb`.
+    fn impact_answer(
+        body: &Value,
+        refuse: &dyn Fn(String) -> Option<(u16, String)>,
+    ) -> (u16, String) {
+        if let Some(kind) = body["target"]["type"].as_str() {
+            if !matches!(
+                kind,
+                "function"
+                    | "method"
+                    | "module"
+                    | "file"
+                    | "path"
+                    | "type"
+                    | "struct"
+                    | "enum"
+                    | "trait"
+                    | "class"
+                    | "variable"
+                    | "data"
+                    | "const"
+                    | "constant"
+            ) {
+                return refuse("impact: target.type is not a code graph type".to_string()).unwrap();
+            }
+        }
+        if body["project_id"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .is_none()
+        {
+            return (
+                500,
+                json!({"error": "Impact analysis failed: Impact analysis needs a project_id"})
+                    .to_string(),
+            );
+        }
+        let target = body["target_id"]
+            .as_str()
+            .or_else(|| body["target"]["id"].as_str())
+            .unwrap_or_default();
+        let signature =
+            body["change_type"].as_str().unwrap_or("modify_signature") == "modify_signature";
+        let depth = body["max_depth"].as_u64().unwrap_or(10).clamp(1, 10) as usize;
+        // Each target id with its caller paths (target first).
+        let walks: Vec<(String, Vec<Vec<String>>)> = if GRAPH_OTHER_NODES.contains(&target) {
+            Vec::new()
+        } else if target == "SharedHelper" {
+            vec![
+                (
+                    "store/repo.go::SharedHelper".to_string(),
+                    vec![vec![
+                        "store/repo.go::SharedHelper".to_string(),
+                        "store/repo.go::Repo.Save".to_string(),
+                    ]],
+                ),
+                (
+                    "store/mirror.go::SharedHelper".to_string(),
+                    vec![
+                        vec![
+                            "store/mirror.go::SharedHelper".to_string(),
+                            "store/repo.go::Mirror.Save".to_string(),
+                        ],
+                        vec![
+                            "store/mirror.go::SharedHelper".to_string(),
+                            "cmd/main.go::main".to_string(),
+                        ],
+                    ],
+                ),
+            ]
+        } else if let Some(case) = STRUCTURE_CASES
+            .iter()
+            .find(|case| case.1 == target || target == format!("{}::{}", case.2 .0, case.1))
+        {
+            let id = format!("{}::{}", case.2 .0, case.1);
+            let mut callers: Vec<String> = case
+                .3
+                .iter()
+                .map(|(path, _, function, _)| format!("{path}::{function}"))
+                .collect();
+            callers.sort();
+            callers.dedup();
+            let mut paths: Vec<Vec<String>> = callers
+                .iter()
+                .map(|caller| vec![id.clone(), caller.clone()])
+                .collect();
+            let second = vec![
+                id.clone(),
+                callers[0].clone(),
+                "cmd/web.go::runWeb".to_string(),
+            ];
+            let mut third = second.clone();
+            third.push("cmd/web.go".to_string());
+            paths.push(second);
+            paths.push(third);
+            vec![(id, paths)]
+        } else {
+            return (
+                404,
+                json!({"error": format!("\"{target}\" is not in this project's code graph")})
+                    .to_string(),
+            );
+        };
+        let is_module = |id: &str| !id.contains("::");
+        let recommendations = |functions: usize, modules: usize| -> Vec<String> {
+            if functions > 50 || modules > 10 {
+                vec![
+                    "CRITICAL: This change affects a large portion of the codebase.".to_string(),
+                    "Consider breaking this change into smaller, incremental updates.".to_string(),
+                    "Ensure comprehensive testing coverage before proceeding.".to_string(),
+                ]
+            } else if functions > 20 || modules > 5 {
+                vec![
+                    "HIGH RISK: This change has significant impact.".to_string(),
+                    format!(
+                        "Review all {functions} affected functions and {modules} affected modules."
+                    ),
+                ]
+            } else if functions > 5 || modules > 2 {
+                vec![
+                    "MEDIUM RISK: This change affects multiple components.".to_string(),
+                    "Test affected areas thoroughly.".to_string(),
+                ]
+            } else {
+                vec!["LOW RISK: This change has minimal impact.".to_string()]
+            }
+        };
+        // One target id's impact, as the engine computes it.
+        let one = |paths: &Vec<Vec<String>>| -> (Vec<String>, Vec<String>, usize) {
+            let mut functions: Vec<String> = Vec::new();
+            let mut modules: Vec<String> = Vec::new();
+            if signature {
+                for path in paths.iter().filter(|path| path.len() == 2) {
+                    if !is_module(&path[1]) && !functions.contains(&path[1]) {
+                        functions.push(path[1].clone());
+                    }
+                }
+                let count = functions.len();
+                return (functions, modules, count);
+            }
+            let walked: Vec<&Vec<String>> = paths
+                .iter()
+                .filter(|path| path.len() <= depth + 1)
+                .collect();
+            for node in walked.iter().flat_map(|path| path.iter()) {
+                let set = if is_module(node) {
+                    &mut modules
+                } else {
+                    &mut functions
+                };
+                if !set.contains(node) {
+                    set.push(node.clone());
+                }
+            }
+            (functions, modules, walked.len())
+        };
+        let (mut functions, modules, directly_affected, recommendations) = match walks.as_slice() {
+            [] => (Vec::new(), Vec::new(), 0, recommendations(0, 0)),
+            [(_, paths)] => {
+                let (functions, modules, count) = one(paths);
+                let advice = recommendations(functions.len(), modules.len());
+                (functions, modules, count, advice)
+            }
+            many => {
+                let ids: Vec<&str> = many.iter().map(|(id, _)| id.as_str()).collect();
+                let mut advice = vec![format!(
+                    "\"{target}\" names {} functions ({}); this covers all of them. Pass one full id to analyze just that one.",
+                    ids.len(),
+                    ids.join(", ")
+                )];
+                let (mut functions, mut modules) = (Vec::new(), Vec::new());
+                for (_, paths) in many {
+                    let (more_functions, more_modules, _) = one(paths);
+                    for line in recommendations(more_functions.len(), more_modules.len()) {
+                        if !advice.contains(&line) {
+                            advice.push(line);
+                        }
+                    }
+                    for id in more_functions {
+                        if !functions.contains(&id) {
+                            functions.push(id);
+                        }
+                    }
+                    for id in more_modules {
+                        if !modules.contains(&id) {
+                            modules.push(id);
+                        }
+                    }
+                }
+                let count = functions.len() + modules.len();
+                (functions, modules, count, advice)
+            }
+        };
+        // No fixed order (a hash set): here the ids in descending order.
+        functions.sort();
+        functions.reverse();
+        (
+            200,
+            json!({"directly_affected": directly_affected, "affected_functions": functions,
+                   "affected_modules": modules, "risk_level": "Low",
+                   "recommendations": recommendations})
+            .to_string(),
+        )
     }
 
     /// The graph's usages of a target as the API returns them: one row per
@@ -13590,6 +13786,9 @@ mod scope_widening_tests {
                 .map(|n| edge(&format!("pkg/c{n:03}.go"), "Use", "CALLS", "function", 10))
                 .collect();
         }
+        if target == "OnlyImported" {
+            return vec![edge("store/types.go", "types.go", "IMPORTS", "module", 1)];
+        }
         if target == "SharedHelper" {
             return vec![
                 json!({"id": "store/repo.go::Repo.Save", "file_path": "store/repo.go", "name": "Save",
@@ -13602,7 +13801,7 @@ mod scope_widening_tests {
         }
         let Some(case) = STRUCTURE_CASES
             .iter()
-            .find(|case| case.1 == target || target.ends_with(&format!("::{}", case.1)))
+            .find(|case| case.1 == target || target == format!("{}::{}", case.2 .0, case.1))
         else {
             return Vec::new();
         };
@@ -13697,7 +13896,9 @@ mod scope_widening_tests {
             assert!(first.starts_with("From the code graph:"), "{text}");
             assert!(first.contains(&format!("named `{symbol}`")), "{first}");
             assert!(first.contains(&expected.len().to_string()), "{first}");
+            assert!(first.contains("where it is defined"), "{first}");
             assert_eq!(stages["graph_outcome"], json!("answered"), "{stages:?}");
+            assert_eq!(stages["graph_billed"], json!(1), "{stages:?}");
             let requests: Vec<(String, String)> = server.requests.lock().unwrap()[before..]
                 .iter()
                 .filter(|(line, _)| line.contains("/graph/") || line.contains("/search/"))
@@ -13771,12 +13972,14 @@ mod scope_widening_tests {
         assert!(api.refused.lock().unwrap().is_empty());
     }
 
-    /// "What breaks if I change X" is answered by the graph's impact
-    /// analysis (callers up to ten calls away, as that endpoint counts
-    /// them): one request, one row per affected function, the first line
-    /// saying what the set is.
+    /// "What breaks if I change X" (cases M1 to M6) against the `modify`
+    /// shape of the impact route: the tool asks for that change type and
+    /// ten levels, and lists every function on the caller paths but X
+    /// itself (a second level included), sorted by file and name, with the
+    /// modules counted; the first line says the set is callers up to ten
+    /// calls away, which it is. One request.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_impact_question_is_answered_by_the_graphs_impact_analysis() {
+    async fn impact_m1_to_m6_modify_shape_lists_callers_up_to_ten_calls_away() {
         let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
         let api = Arc::new(GraphApi::new());
         let server = graph_server(project, workspace, api.clone(), "completed");
@@ -13789,20 +13992,23 @@ mod scope_widening_tests {
             .filter(|case| case.0.starts_with("what breaks"))
         {
             let before = server.requests.lock().unwrap().len();
-            let result = mcp_client::run_with_auth_override(key_only_auth(), || {
-                tool.execute(json!({"query": question, "limit": 50}))
-            })
-            .await
-            .unwrap_or_else(|error| panic!("{question}: {error:?}"));
+            let (result, stages) = mcp_client::stage_timings::run_collecting_stages(
+                mcp_client::run_with_auth_override(key_only_auth(), || {
+                    tool.execute(json!({"query": question, "limit": 50}))
+                }),
+            )
+            .await;
+            let result = result.unwrap_or_else(|error| panic!("{question}: {error:?}"));
             let text = text_of(&result);
             let structured = result.structured_content.clone().unwrap();
             let mut expected: Vec<(String, String)> = call_sites
                 .iter()
                 .map(|(path, _, function, _)| (path.to_string(), function.to_string()))
                 .collect();
+            expected.push(("cmd/web.go".to_string(), "runWeb".to_string()));
             expected.sort();
             expected.dedup();
-            let mut rows: Vec<(String, String)> = structured["results"]
+            let rows: Vec<(String, String)> = structured["results"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -13813,30 +14019,36 @@ mod scope_widening_tests {
                     )
                 })
                 .collect();
-            rows.sort();
             assert_eq!(rows, expected, "{question}");
             assert_eq!(structured["kind"], "impact");
             let first = text.lines().next().unwrap_or_default();
             assert!(first.starts_with("From the code graph:"), "{text}");
-            assert!(first.contains(&format!("`{symbol}`")), "{first}");
-            assert!(first.contains("impact analysis"), "{first}");
-            let requests: Vec<String> = server.requests.lock().unwrap()[before..]
-                .iter()
-                .map(|(line, _)| line.clone())
-                .filter(|line| line.contains("/graph/") || line.contains("/search/"))
-                .collect();
-            assert_eq!(
-                requests
-                    .iter()
-                    .filter(|line| line.contains("/graph/impact-analysis"))
-                    .count(),
-                1,
-                "{requests:?}"
+            assert!(first.contains(&format!("named `{symbol}`")), "{first}");
+            assert!(
+                first.contains(&format!("{} functions", expected.len())),
+                "{first}"
             );
+            assert!(first.contains("1 module"), "{first}");
+            assert!(first.contains("up to ten calls away"), "{first}");
+            assert_eq!(stages["graph_outcome"], json!("answered"), "{stages:?}");
+            assert_eq!(stages["graph_billed"], json!(1), "{stages:?}");
+            let requests: Vec<(String, String)> = server.requests.lock().unwrap()[before..]
+                .iter()
+                .filter(|(line, _)| line.contains("/graph/") || line.contains("/search/"))
+                .cloned()
+                .collect();
+            let impact: Vec<Value> = requests
+                .iter()
+                .filter(|(line, _)| line.contains("/graph/impact-analysis"))
+                .map(|(_, body)| serde_json::from_str(body).unwrap())
+                .collect();
+            assert_eq!(impact.len(), 1, "{requests:?}");
+            assert_eq!(impact[0]["change_type"], "modify", "{requests:?}");
+            assert_eq!(impact[0]["max_depth"], 10, "{requests:?}");
             assert!(
                 requests
                     .iter()
-                    .all(|line| !line.contains("/search/") && !line.contains("/graph/usages")),
+                    .all(|(line, _)| !line.contains("/search/") && !line.contains("/graph/usages")),
                 "{requests:?}"
             );
         }
@@ -13847,6 +14059,191 @@ mod scope_widening_tests {
         );
     }
 
+    /// Cases M1 to M6 against the `modify_signature` shape of the impact
+    /// route, its default: the direct callers only, no second level, no
+    /// module, and recommendations that do not name what was walked. Read
+    /// as the tool reads an impact answer, it holds one level, which is why
+    /// the tool does not ask for it.
+    #[test]
+    fn impact_m1_to_m6_modify_signature_shape_holds_the_direct_callers_only() {
+        let refuse = |why: String| Some((400u16, why));
+        for (question, symbol, (file, _), call_sites) in STRUCTURE_CASES
+            .iter()
+            .filter(|case| case.0.starts_with("what breaks"))
+        {
+            let project = Uuid::new_v4().to_string();
+            let (status, body) = impact_answer(
+                &json!({"target_id": symbol, "target": {"id": symbol, "type": "function"},
+                        "project_id": project}),
+                &refuse,
+            );
+            assert_eq!(status, 200, "{question}: {body}");
+            let answer: Value = serde_json::from_str(&body).unwrap();
+            let (rows, modules, _) = crate::domains::search_structure::impact_rows(
+                &answer,
+                symbol,
+                &format!("{file}::{symbol}"),
+            );
+            let mut expected: Vec<(String, String)> = call_sites
+                .iter()
+                .map(|(path, _, function, _)| (path.to_string(), function.to_string()))
+                .collect();
+            expected.sort();
+            expected.dedup();
+            let rows: Vec<(String, String)> = rows
+                .into_iter()
+                .map(|row| (row.file_path, row.name))
+                .collect();
+            assert_eq!(rows, expected, "{question}");
+            assert_eq!(modules, 0, "{question}");
+            assert_eq!(answer["directly_affected"], expected.len(), "{question}");
+            assert!(
+                answer["recommendations"][0]
+                    .as_str()
+                    .is_some_and(|line| line.contains("RISK")),
+                "{question}: {answer}"
+            );
+        }
+    }
+
+    /// A name several functions share: the impact rows are sorted by file
+    /// and name (the route's set has no order) and hold none of the
+    /// functions of that name, which are what was changed; the route's own
+    /// sentence naming them is shown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shared_names_impact_rows_are_sorted_without_the_targets() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let api = Arc::new(GraphApi::new());
+        let server = graph_server(project, workspace, api.clone(), "completed");
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "what breaks if I change SharedHelper", "limit": 10}))
+        })
+        .await
+        .expect("the search answers");
+        let text = text_of(&result);
+        let structured = result.structured_content.clone().unwrap();
+        let rows: Vec<(String, String)> = structured["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["file_path"].as_str().unwrap().to_string(),
+                    row["breadcrumb"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("cmd/main.go".to_string(), "main".to_string()),
+                ("store/repo.go".to_string(), "Mirror.Save".to_string()),
+                ("store/repo.go".to_string(), "Repo.Save".to_string()),
+            ],
+            "{structured}"
+        );
+        assert!(
+            text.contains("\"SharedHelper\" names 2 functions"),
+            "{text}"
+        );
+        assert!(api.refused.lock().unwrap().is_empty());
+    }
+
+    /// A callers question written as the graph's id of one function asks
+    /// the graph for that id, and says so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_question_written_as_the_graphs_id_asks_for_that_function() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let api = Arc::new(GraphApi::new());
+        let server = graph_server(project, workspace, api.clone(), "completed");
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let (result, stages) = mcp_client::stage_timings::run_collecting_stages(
+            mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(
+                    json!({"query": "who calls services/pull/check.go::CheckPullMergeable"}),
+                )
+            }),
+        )
+        .await;
+        let result = result.expect("the search answers");
+        let text = text_of(&result);
+        let structured = result.structured_content.clone().unwrap();
+        assert_eq!(stages["graph_outcome"], json!("answered"), "{stages:?}");
+        assert_eq!(
+            structured["target"], "services/pull/check.go::CheckPullMergeable",
+            "{structured}"
+        );
+        assert_eq!(structured["total"], 3, "{structured}");
+        let first = text.lines().next().unwrap_or_default();
+        assert!(
+            first.contains("`services/pull/check.go::CheckPullMergeable`"),
+            "{first}"
+        );
+        let usages: Vec<Value> = server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(line, _)| line.contains("/graph/usages"))
+            .map(|(_, body)| serde_json::from_str(body).unwrap())
+            .collect();
+        assert_eq!(usages.len(), 1);
+        assert_eq!(
+            usages[0]["target_id"],
+            "services/pull/check.go::CheckPullMergeable"
+        );
+    }
+
+    /// A name the graph holds with no call into it (a type; a function only
+    /// imported) is no answer of "0 callers": the ordinary search answers,
+    /// a line before its rows says the graph lists no callers, and the
+    /// outcome is `no_callers`. The same for an impact question whose walk
+    /// finds no caller.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_name_with_no_calls_in_the_graph_is_searched_as_no_callers() {
+        let workspace = Uuid::new_v4();
+        for (query, symbol) in [
+            ("who calls UserService", "UserService"),
+            ("who calls OnlyImported", "OnlyImported"),
+            ("what breaks if I change UserService", "UserService"),
+        ] {
+            let project = Uuid::new_v4();
+            let api = Arc::new(GraphApi::new());
+            let server = graph_server(project, workspace, api.clone(), "completed");
+            let (tool, session) = gateway_tool(&server.base_url);
+            session
+                .update_scope(Some(workspace), Some(project), None)
+                .await;
+            let (result, stages) = mcp_client::stage_timings::run_collecting_stages(
+                mcp_client::run_with_auth_override(key_only_auth(), || {
+                    tool.execute(json!({"query": query}))
+                }),
+            )
+            .await;
+            let text = text_of(&result.expect("the search answers"));
+            assert!(text.contains("docs/ranked_one.md"), "{query}: {text}");
+            assert!(!text.contains("0 callers"), "{query}: {text}");
+            assert!(
+                text.contains(&format!("The code graph lists no callers of `{symbol}`")),
+                "{query}: {text}"
+            );
+            assert_eq!(
+                stages["graph_outcome"],
+                json!("no_callers"),
+                "{query}: {stages:?}"
+            );
+            assert_eq!(stages["graph_billed"], json!(1), "{query}: {stages:?}");
+            assert!(api.refused.lock().unwrap().is_empty(), "{query}");
+        }
+    }
+
     /// Each way the graph does not answer is recorded where a measurement
     /// reads it, and the ordinary search answers: a symbol the graph does
     /// not hold, a graph that is being built, a qualified name the graph
@@ -13855,17 +14252,22 @@ mod scope_widening_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn every_way_the_graph_does_not_answer_is_recorded() {
         let workspace = Uuid::new_v4();
-        for (status, query, outcome) in [
+        // What was billed: the usages request is charged before its lookup
+        // (a 404 too), and is sent beside the status read (a stale graph's
+        // too); an unaddressable name sends none.
+        for (status, query, outcome, billed) in [
             (
                 "completed",
                 "who calls NoSuchFunctionAnywhere",
                 "unknown_symbol",
+                1,
             ),
-            ("running", "who calls CheckPullMergeable", "stale"),
+            ("running", "who calls CheckPullMergeable", "stale", 1),
             (
                 "completed",
                 "who calls Repository.CheckPullMergeable",
                 "ambiguous",
+                0,
             ),
         ] {
             // A project of its own: the graph's status is kept a minute per project.
@@ -13890,6 +14292,7 @@ mod scope_widening_tests {
                 json!(outcome),
                 "{query}: {stages:?}"
             );
+            assert_eq!(stages["graph_billed"], json!(billed), "{query}: {stages:?}");
         }
 
         let project = Uuid::new_v4();
@@ -13996,6 +14399,8 @@ mod scope_widening_tests {
         .await;
         assert!(text_of(&result.expect("the search answers")).contains("docs/ranked_one.md"));
         assert_eq!(stages["graph_outcome"], json!("error"), "{stages:?}");
+        // Refused before the charge.
+        assert_eq!(stages["graph_billed"], json!(0), "{stages:?}");
     }
 
     /// An exhaustive search of an identifier that names no format resolves

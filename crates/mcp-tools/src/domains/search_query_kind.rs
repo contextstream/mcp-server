@@ -1407,6 +1407,7 @@ mod tests {
                 "who calls scope::deduplicate_results",
                 "callers of PullRequest.LoadIssue",
                 "what calls Repository.GetBranch?",
+                "who calls services/pull/check.go::CheckPullMergeable",
             ],
         ),
         // Asks by its form what changing a named symbol breaks.
@@ -1425,6 +1426,7 @@ mod tests {
                 "what would break if I change User.IsAdmin",
                 "what depends on `processAvatarImage`",
                 "What breaks if I change the signature of CheckPullMergeable?",
+                "what breaks if I change models/repo/repo_unit.go::IsMergeStyleAllowed",
             ],
         ),
     ];
@@ -1509,6 +1511,23 @@ mod tests {
             query_kind("who calls Repository.GetBranch"),
             QueryKind::Callers
         );
+        // The graph's own id of one function, `path/to/file::name`, is a
+        // structure question about that function.
+        assert_eq!(
+            structure_question("who calls services/pull/check.go::CheckPullMergeable"),
+            Some(StructureQuestion {
+                ask: StructureAsk::Callers,
+                symbol: "CheckPullMergeable".to_string(),
+                qualifier: Some("services/pull/check.go".to_string()),
+            })
+        );
+        for query in [
+            "who calls /etc/passwd::Save",
+            "who calls src/api routes.rs::Save",
+            "who calls src/api/::Save",
+        ] {
+            assert_eq!(structure_question(query), None, "{query}");
+        }
     }
 
     #[test]

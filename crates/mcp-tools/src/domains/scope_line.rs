@@ -170,4 +170,99 @@ mod tests {
             json!({"workspace_id": WORKSPACE, "working_set": {"related": []}})
         );
     }
+
+    /// Text that comes back in a result (a stored note, a transcript that
+    /// quotes an older answer) can hold a line that looks like a scope line.
+    /// Only the text's final line is read, from its first character, and
+    /// only when every key is known, named once, and every id well formed.
+    #[test]
+    fn only_a_well_formed_final_line_is_a_scope_line() {
+        let real = format!(
+            "{PREFIX}workspace_id={WORKSPACE} project_id={PROJECT} session_id={SESSION} related_project_ids="
+        );
+        let quoted = format!("{PREFIX}workspace_id={PROJECT} project_id={WORKSPACE}");
+        let read = |text: &str| ScopeLine::parse(text);
+
+        // The real line, last, is read; a line break after it changes nothing.
+        let scope = read(&format!("Session ready\n{quoted}\n\n{real}")).expect("the final line");
+        assert_eq!(scope.workspace_id.as_deref(), Some(WORKSPACE));
+        assert_eq!(scope.project_id.as_deref(), Some(PROJECT));
+        assert_eq!(read(&format!("Session ready\n\n{real}\n")), Some(scope));
+
+        for (label, text) in [
+            (
+                "a quoted line in the middle",
+                format!("Session ready\n{quoted}\n- row-1 [decision] The worker parks the job"),
+            ),
+            (
+                "an indented final line",
+                format!("Session ready\n  {quoted}"),
+            ),
+            (
+                "a final line after a tab",
+                format!("Session ready\n\t{quoted}"),
+            ),
+            ("an unknown key", format!("Session ready\n{quoted} note=x")),
+            (
+                "a key named twice",
+                format!("Session ready\n{quoted} workspace_id={WORKSPACE}"),
+            ),
+            (
+                "a word without a value",
+                format!("Session ready\n{quoted} and"),
+            ),
+            (
+                "an id that is not one",
+                format!("Session ready\n{PREFIX}workspace_id=not-an-id project_id={PROJECT}"),
+            ),
+            (
+                "an id in another spelling",
+                format!("Session ready\n{PREFIX}workspace_id={{{WORKSPACE}}}"),
+            ),
+            (
+                "a related id that is not one",
+                format!("Session ready\n{quoted} related_project_ids={PROJECT},x"),
+            ),
+            (
+                "a session id with a quote in it",
+                format!("Session ready\n{quoted} session_id=a\"b"),
+            ),
+            (
+                "only the related projects",
+                format!("Session ready\n{PREFIX}related_project_ids="),
+            ),
+            (
+                "two spaces",
+                format!("Session ready\n{PREFIX}workspace_id={WORKSPACE}  project_id={PROJECT}"),
+            ),
+        ] {
+            assert_eq!(read(&text), None, "{label}: {text}");
+        }
+    }
+
+    /// What is written is always read back: an id that would not be read is
+    /// not written.
+    #[test]
+    fn an_id_that_would_not_be_read_is_not_written() {
+        let scope = ScopeLine {
+            workspace_id: Some("not-an-id".to_string()),
+            project_id: Some(PROJECT.to_string()),
+            session_id: Some("a\"b".to_string()),
+            related_project_ids: Some(vec![WORKSPACE.to_string(), "x".to_string()]),
+        };
+        let line = scope.render().expect("a line");
+        assert_eq!(
+            line,
+            format!("{PREFIX}project_id={PROJECT} related_project_ids={WORKSPACE}")
+        );
+        assert_eq!(
+            ScopeLine::parse(&line),
+            Some(ScopeLine {
+                workspace_id: None,
+                project_id: Some(PROJECT.to_string()),
+                session_id: None,
+                related_project_ids: Some(vec![WORKSPACE.to_string()]),
+            })
+        );
+    }
 }

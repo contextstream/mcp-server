@@ -12,6 +12,13 @@
 //! A key is left out when its value is not known. `related_project_ids` is
 //! there whenever the answer knows the working set, and empty when no project
 //! is related: that is how a reader learns a project left the set.
+//!
+//! The text of a result can quote other text (a stored note, a transcript of
+//! an earlier answer, a row's excerpt), so a line that looks like this one is
+//! not taken for it. [`ScopeLine::parse`] reads the text's final line only,
+//! from its first character, and only when every word is a known key named
+//! once with a well-formed id; anything else is no scope line. `init` writes
+//! the line itself, as the last thing of its text.
 
 use serde_json::{json, Map, Value};
 
@@ -29,67 +36,112 @@ pub struct ScopeLine {
     pub related_project_ids: Option<Vec<String>>,
 }
 
-/// An id as it can stand in the line: one word, with no separator in it.
-fn plain(value: &str) -> Option<&str> {
-    let value = value.trim();
-    (!value.is_empty()
-        && !value
+/// The keys of a scope line, in the order they are written.
+const KEYS: [&str; 4] = [
+    "workspace_id",
+    "project_id",
+    "session_id",
+    "related_project_ids",
+];
+
+/// A workspace or project id as the line carries it: a UUID in its
+/// hyphenated form.
+fn well_formed_id(value: &str) -> bool {
+    value.len() == 36 && uuid::Uuid::try_parse(value).is_ok()
+}
+
+/// A session id as the line carries it: up to 128 letters, digits, `-`,
+/// `_`, `.` or `:` (what the hooks accept as a session id).
+fn well_formed_session_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '=' || c == ','))
-    .then_some(value)
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
 }
 
 impl ScopeLine {
-    /// The line, or `None` when no id is known.
+    /// The line, or `None` when no id is known. An id the line would not be
+    /// read back with ([`ScopeLine::parse`]) is left out.
     pub fn render(&self) -> Option<String> {
-        let mut line = String::new();
-        for (key, value) in [
-            ("workspace_id", &self.workspace_id),
-            ("project_id", &self.project_id),
-            ("session_id", &self.session_id),
+        let mut words: Vec<String> = Vec::new();
+        for (key, value, well_formed) in [
+            (
+                KEYS[0],
+                &self.workspace_id,
+                well_formed_id as fn(&str) -> bool,
+            ),
+            (KEYS[1], &self.project_id, well_formed_id),
+            (KEYS[2], &self.session_id, well_formed_session_id),
         ] {
-            if let Some(value) = value.as_deref().and_then(plain) {
-                line.push_str(&format!(" {key}={value}"));
+            if let Some(value) = value.as_deref().map(str::trim).filter(|v| well_formed(v)) {
+                words.push(format!("{key}={value}"));
             }
         }
-        if line.is_empty() {
+        if words.is_empty() {
             return None;
         }
         if let Some(related) = self.related_project_ids.as_ref() {
-            let ids: Vec<&str> = related.iter().filter_map(|id| plain(id)).collect();
-            line.push_str(&format!(" related_project_ids={}", ids.join(",")));
+            let ids: Vec<&str> = related
+                .iter()
+                .map(|id| id.trim())
+                .filter(|id| well_formed_id(id))
+                .collect();
+            words.push(format!("{}={}", KEYS[3], ids.join(",")));
         }
-        Some(format!("{PREFIX}{}", line.trim_start()))
+        Some(format!("{PREFIX}{}", words.join(" ")))
     }
 
-    /// The last scope line of `text`, if it has one.
+    /// The scope line `text` ends with, if its final line is one. White
+    /// space after that line is allowed; before it, on the same line, it is
+    /// not. The line is `PREFIX` and then words separated by one space, each
+    /// `key=value` with a key of [`KEYS`] named at most once, every id well
+    /// formed and at least one of the three ids present. Any other final line
+    /// is no scope line, and nothing before it is read.
     pub fn parse(text: &str) -> Option<Self> {
-        let line = text
-            .lines()
-            .rev()
-            .find_map(|line| line.trim().strip_prefix(PREFIX))?;
+        let last = text.trim_end().rsplit('\n').next()?;
+        let words = last.strip_prefix(PREFIX)?;
         let mut scope = Self::default();
-        for (key, value) in line
-            .split_whitespace()
-            .filter_map(|word| word.split_once('='))
-        {
+        let mut seen: Vec<&str> = Vec::new();
+        for word in words.split(' ') {
+            let (key, value) = word.split_once('=')?;
+            if !KEYS.contains(&key) || seen.contains(&key) {
+                return None;
+            }
+            seen.push(key);
             match key {
-                "workspace_id" => scope.workspace_id = plain(value).map(str::to_string),
-                "project_id" => scope.project_id = plain(value).map(str::to_string),
-                "session_id" => scope.session_id = plain(value).map(str::to_string),
-                "related_project_ids" => {
-                    scope.related_project_ids = Some(
-                        value
-                            .split(',')
-                            .filter_map(plain)
-                            .map(str::to_string)
-                            .collect(),
-                    );
+                "workspace_id" | "project_id" => {
+                    if !well_formed_id(value) {
+                        return None;
+                    }
+                    let id = Some(value.to_string());
+                    if key == "workspace_id" {
+                        scope.workspace_id = id;
+                    } else {
+                        scope.project_id = id;
+                    }
                 }
-                _ => {}
+                "session_id" => {
+                    if !well_formed_session_id(value) {
+                        return None;
+                    }
+                    scope.session_id = Some(value.to_string());
+                }
+                _ => {
+                    let ids: Vec<String> = if value.is_empty() {
+                        Vec::new()
+                    } else {
+                        value.split(',').map(str::to_string).collect()
+                    };
+                    if !ids.iter().all(|id| well_formed_id(id)) {
+                        return None;
+                    }
+                    scope.related_project_ids = Some(ids);
+                }
             }
         }
-        (scope != Self::default()).then_some(scope)
+        (scope.workspace_id.is_some() || scope.project_id.is_some() || scope.session_id.is_some())
+            .then_some(scope)
     }
 
     /// The line as the fields an `init` answer carries them in: the ids at

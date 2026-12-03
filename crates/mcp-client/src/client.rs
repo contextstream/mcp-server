@@ -2411,6 +2411,9 @@ struct PreparedRequest {
     is_write: bool,
     resend_unsafe: bool,
     review_cred_only: bool,
+    /// A POST, PUT or PATCH to a memory event or decision route: with a body, it
+    /// carries captured text (see [`carries_capture`]).
+    capture_route: bool,
 }
 
 /// ContextStream API client.
@@ -5593,6 +5596,7 @@ impl ContextStreamClient {
         #[cfg(test)]
         automatic_ingest::request_prepared(path);
 
+        let capture_route = carries_capture(method, &api_path, true);
         Ok(PreparedRequest {
             builder: req,
             config,
@@ -5603,6 +5607,7 @@ impl ContextStreamClient {
             is_write,
             resend_unsafe,
             review_cred_only,
+            capture_route,
         })
     }
 
@@ -5622,13 +5627,24 @@ impl ContextStreamClient {
             is_write,
             resend_unsafe,
             review_cred_only,
+            capture_route,
         } = request;
+        // Captured text, the caller's own and personal ones included, is
+        // kept out of the logs: its size is logged, and an error the API
+        // answers it with by its status and code.
+        let capture = capture_route && body.is_some();
         let effective_auth = auth.as_ref();
 
         // Add body
         if let Some(ref b) = body {
             if review_cred_only {
                 debug!("{} (review-credential mode)", api_path);
+            } else if capture {
+                debug!(
+                    "{} body: {} bytes",
+                    url,
+                    serde_json::to_vec(b).map_or(0, |bytes| bytes.len())
+                );
             } else if let Ok(body_json) = serde_json::to_value(b) {
                 debug!("{} body: {}", url, body_json);
             }
@@ -5793,8 +5809,15 @@ impl ContextStreamClient {
             let response_is_replay = response_is_idempotent_replay(response.headers());
 
             // Handle error response
-            let error = self.parse_error_for_mode(response, review_cred_only).await;
-            debug!("Error response: {:?}", error);
+            let error = self
+                .parse_error_for_mode(response, review_cred_only, capture)
+                .await;
+            if capture {
+                // An API's refusal can repeat the captured text it refuses.
+                debug!("Error response for {}: {} {:?}", url, status, error.code());
+            } else {
+                debug!("Error response: {:?}", error);
+            }
 
             // A resend whose first attempt is still running is answered 409
             // after a short wait: ask again with the same key, and if it is
@@ -6002,7 +6025,13 @@ impl ContextStreamClient {
         }
 
         if !response.status().is_success() {
-            return Err(self.parse_error_for_mode(response, review_cred_only).await);
+            return Err(self
+                .parse_error_for_mode(
+                    response,
+                    review_cred_only,
+                    carries_capture(method, &api_path, body.is_some()),
+                )
+                .await);
         }
 
         response
@@ -6255,7 +6284,15 @@ impl ContextStreamClient {
         }
     }
 
-    async fn parse_error_for_mode(&self, response: Response, review_cred_only: bool) -> Error {
+    /// The API's error for `response`. `capture` says the request carried
+    /// captured text, which the API's message can repeat: it is then logged
+    /// by status and code only.
+    async fn parse_error_for_mode(
+        &self,
+        response: Response,
+        review_cred_only: bool,
+        capture: bool,
+    ) -> Error {
         let status = response.status().as_u16();
         let headers = response.headers().clone();
         let content_type = headers
@@ -6278,11 +6315,19 @@ impl ContextStreamClient {
         };
         let code = extract_error_code(&body);
         if mcp_types::is_non_blocking_parser_error_message(&message) {
-            warn!(
-                status,
-                error = %message,
-                "API returned non-blocking ParserError; preserving for logs while sanitizing client-facing error"
-            );
+            if capture {
+                warn!(
+                    status,
+                    code = ?code,
+                    "API returned non-blocking ParserError for a capture; its message can repeat the captured text and is not logged"
+                );
+            } else {
+                warn!(
+                    status,
+                    error = %message,
+                    "API returned non-blocking ParserError; preserving for logs while sanitizing client-facing error"
+                );
+            }
         }
 
         if review_cred_only && status == 401 {
@@ -15768,7 +15813,9 @@ impl ContextStreamClient {
             )
             .await?;
         if !response.status().is_success() {
-            return Err(self.parse_error_for_mode(response, review_cred_only).await);
+            return Err(self
+                .parse_error_for_mode(response, review_cred_only, false)
+                .await);
         }
         let header_str = |name: &str| {
             response
@@ -15851,7 +15898,9 @@ impl ContextStreamClient {
             ));
         }
         if !status.is_success() {
-            return Err(self.parse_error_for_mode(response, review_cred_only).await);
+            return Err(self
+                .parse_error_for_mode(response, review_cred_only, false)
+                .await);
         }
         let parsed: ReviewAnswerSuccess = self.parse_response(response).await?;
         Ok(ReviewAnswerOutcome::Accepted(parsed))
@@ -16421,6 +16470,18 @@ impl ContextStreamClient {
 
     /// Capture session state (creates a memory event).
     pub async fn session_capture(&self, params: SessionCaptureParams) -> Result<serde_json::Value> {
+        self.session_capture_with_reason(params, CaptureReason::default())
+            .await
+    }
+
+    /// [`Self::session_capture`] of an event that also carries the reason
+    /// for a decision. A reason that holds nothing sends the same request as
+    /// `session_capture`.
+    pub async fn session_capture_with_reason(
+        &self,
+        params: SessionCaptureParams,
+        reason: CaptureReason,
+    ) -> Result<serde_json::Value> {
         let config = self.config.read().await;
         let (ws_id, proj_id) =
             scope_ids_with_defaults(params.workspace_id, params.project_id, &config);
@@ -16465,6 +16526,9 @@ impl ContextStreamClient {
         // team became personal by default.
         if let Some(is_personal) = params.is_personal {
             body["is_personal"] = serde_json::json!(is_personal);
+        }
+        if let Some(decision) = reason.metadata_block() {
+            body["metadata"]["decision"] = decision;
         }
 
         let result = self.post("/memory/events", body).await?;
@@ -23500,6 +23564,58 @@ pub struct SessionCaptureParams {
     pub is_personal: Option<bool>,
 }
 
+/// True for a request that carries captured text: a POST, PUT or PATCH with
+/// a body to a memory event or decision route (an event update is a PUT).
+/// Reads, lists and deletes there carry none.
+fn carries_capture(method: &str, api_path: &str, has_body: bool) -> bool {
+    let path = api_path.split('?').next().unwrap_or(api_path);
+    has_body
+        && ["POST", "PUT", "PATCH"]
+            .iter()
+            .any(|write| method.eq_ignore_ascii_case(write))
+        && (path.contains("/memory/events") || path.contains("/memory/decisions"))
+}
+
+/// The reason a captured decision carries: why it was made and what was
+/// considered instead. It is sent in the event's `metadata.decision`, the
+/// key the API reads a decision's rationale and alternatives from.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct CaptureReason {
+    /// Sent as given. A missing or blank one is not sent.
+    pub rationale: Option<String>,
+    /// Sent as given. A missing or empty list is not sent.
+    pub alternatives: Option<Vec<serde_json::Value>>,
+}
+
+impl CaptureReason {
+    pub fn new(rationale: Option<String>, alternatives: Option<Vec<serde_json::Value>>) -> Self {
+        Self {
+            rationale,
+            alternatives,
+        }
+    }
+
+    /// The `metadata.decision` object of the request, when there is anything
+    /// to put in it.
+    fn metadata_block(self) -> Option<serde_json::Value> {
+        let mut block = serde_json::Map::new();
+        if let Some(rationale) = self.rationale.filter(|value| !value.trim().is_empty()) {
+            block.insert(
+                "rationale".to_string(),
+                serde_json::Value::String(rationale),
+            );
+        }
+        if let Some(alternatives) = self.alternatives.filter(|value| !value.is_empty()) {
+            block.insert(
+                "alternatives".to_string(),
+                serde_json::Value::Array(alternatives),
+            );
+        }
+        (!block.is_empty()).then_some(serde_json::Value::Object(block))
+    }
+}
+
 impl SessionCaptureParams {
     #[allow(dead_code)]
     fn with_defaults(self, config: &Config) -> serde_json::Value {
@@ -28159,6 +28275,29 @@ mod tests {
             let (key, value) = line.split_once(':')?;
             key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
         })
+    }
+
+    #[test]
+    fn an_event_update_carries_captured_text_and_a_read_or_delete_does_not() {
+        // update_memory_event sends title, content and metadata with PUT: its
+        // body and the API's answer to it are kept out of the log as a
+        // capture's are.
+        for (method, path) in [
+            ("POST", "/memory/events"),
+            ("POST", "/memory/decisions"),
+            ("PATCH", "/memory/decisions/5c1e"),
+            ("PUT", "/memory/events/5c1e"),
+        ] {
+            assert!(carries_capture(method, path, true), "{method} {path}");
+        }
+        for (method, path, has_body) in [
+            ("GET", "/memory/decisions?workspace_id=5c1e", false),
+            ("DELETE", "/memory/events/5c1e?hard=false", false),
+            ("PUT", "/memory/events/5c1e", false),
+            ("PUT", "/docs/5c1e", true),
+        ] {
+            assert!(!carries_capture(method, path, has_body), "{method} {path}");
+        }
     }
 
     #[test]

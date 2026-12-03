@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `memory(action="search")` shows in its text the part of each memory hit's own text that answers the query: an event's content and a decision node's details (an event showed its title only, a node its summary again). For a question that asks why, the sentence that gives the reason comes first, with the sentence before it when room remains; a cut is marked with "..." at both ends. A note written by a session's stop hook shows its message, also when it arrives cut, never its JSON; a note without a message shows its title. Each hit shows at most 400, 240 or 160 characters as the answer holds up to 3, 6 or more hits, and the whole answer at most 1,600 characters of them; the structured half is unchanged.
+
 ## 1.0.140
 
 - `graph(action="usages")` asks the graph for up to 100 callers (the API's maximum; it answered with 25 before, because the limit was not sent), sends a `limit` the caller gives, and says "at least N … the list may be longer" when the page is full instead of stating the page length as the count. Its text lists every row the graph returned (it showed the first 20 and "... and N more"), each as `path:line  Name` with the using element's name, its node type when it is not a function and the kind of edge when it is not a call, and its first line says that a row's line is where the using element is defined, not the line of the use.

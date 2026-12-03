@@ -578,6 +578,353 @@ fn extract_content_preview(item: &Value) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+// What `memory(action="search")` shows of each memory hit, in its text.
+//
+// The tool shows what the API returns and masks nothing: a token pasted
+// into a note is shown as stored, up to the bound below. Personal notes are
+// filtered by the API before the tool sees them; the tool has no visibility
+// rule of its own.
+
+/// The most characters of excerpt one hit shows, by how many memory hits the
+/// answer holds.
+fn memory_excerpt_bound(hits: usize) -> usize {
+    match hits {
+        0..=3 => 400,
+        4..=6 => 240,
+        _ => 160,
+    }
+}
+
+/// The most characters of excerpt the whole answer shows; the hits past it
+/// show their title, as before.
+const MEMORY_EXCERPT_BUDGET: usize = 1_600;
+
+/// A hit shows no excerpt shorter than this.
+const MEMORY_EXCERPT_MIN: usize = 80;
+
+/// The most characters of a hit's text that are read (a node's details have
+/// no limit at the API).
+const MEMORY_HIT_TEXT_READ: usize = 16 * 1024;
+
+/// A hit's own text, and whether it continues past what the hit holds.
+struct HitText {
+    text: String,
+    continues: bool,
+}
+
+/// The value of `key` in a JSON object written as text, read up to its end
+/// or, when the text was cut inside it, up to the cut: `(value, cut)`.
+/// `None` when the key is absent or its value is no string.
+fn json_string_value(text: &str, key: &str) -> Option<(String, bool)> {
+    let at = text.find(&format!("\"{key}\""))? + key.len() + 2;
+    let rest = text[at..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut value = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some((value, false)),
+            '\\' => match chars.next() {
+                Some('n') | Some('r') => value.push('\n'),
+                Some('t') => value.push('\t'),
+                Some('b') | Some('f') => {}
+                Some('u') => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    let Some(code) = (hex.len() == 4)
+                        .then(|| u32::from_str_radix(&hex, 16).ok())
+                        .flatten()
+                    else {
+                        return Some((value, true));
+                    };
+                    // Half of a surrogate pair decodes to nothing and is
+                    // not shown.
+                    if let Some(decoded) = char::from_u32(code) {
+                        value.push(decoded);
+                    }
+                }
+                Some(other) => value.push(other),
+                None => return Some((value, true)),
+            },
+            other => value.push(other),
+        }
+    }
+    Some((value, true))
+}
+
+/// The record's own text as the API returns it in a search hit: an event's
+/// content (`metadata.content_preview`, which the API cuts at 1,024 bytes
+/// with no mark), a node's `details`. A note written as JSON (a session's
+/// stop hook) shows its message, read from the cut JSON too; one without a
+/// message has no text. Raw JSON is never the text.
+fn memory_hit_text(item: &Value) -> Option<HitText> {
+    let fields = [
+        item.get("content"),
+        item.get("details"),
+        item.get("metadata").and_then(|m| m.get("content_preview")),
+        item.get("metadata").and_then(|m| m.get("details")),
+        item.get("metadata").and_then(|m| m.get("content")),
+    ];
+    let raw = fields
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|text| !text.is_empty())?;
+    let (raw, read_cut) = match raw.char_indices().nth(MEMORY_HIT_TEXT_READ) {
+        Some((end, _)) => (&raw[..end], true),
+        None => (raw, false),
+    };
+    if raw.starts_with('{') || raw.starts_with('[') {
+        let (message, cut) = match serde_json::from_str::<Value>(raw) {
+            Ok(value) => (
+                value
+                    .get("last_assistant_message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)?,
+                false,
+            ),
+            Err(_) => json_string_value(raw, "last_assistant_message")?,
+        };
+        if message.trim().is_empty() {
+            return None;
+        }
+        return Some(HitText {
+            text: message,
+            continues: cut || read_cut,
+        });
+    }
+    Some(HitText {
+        text: raw.to_string(),
+        continues: read_cut,
+    })
+}
+
+/// Words a full stop follows without ending a sentence.
+const NOT_A_SENTENCE_END: &[&str] = &[
+    "e.g", "i.e", "etc", "vs", "cf", "no", "nr", "approx", "incl", "esp", "al", "fig", "mr", "mrs",
+    "ms", "dr", "st",
+];
+
+/// Whether the full stop after `word` ends a sentence: not after an
+/// abbreviation, a single letter or a number of up to three digits (a list
+/// number).
+fn full_stop_ends_sentence(word: &str) -> bool {
+    let word = word.trim_start_matches(['(', '"', '\'']).to_lowercase();
+    !(NOT_A_SENTENCE_END.contains(&word.as_str())
+        || (word.chars().count() == 1 && word.chars().all(char::is_alphabetic))
+        || (!word.is_empty() && word.len() <= 3 && word.chars().all(|ch| ch.is_ascii_digit())))
+}
+
+/// The text's sentences, verbatim but for runs of whitespace made one space:
+/// a line ends one, as does `.`, `!` or `?` before a space (a full stop not
+/// after an abbreviation or a list number).
+fn hit_sentences(text: &str) -> Vec<String> {
+    let mut sentences = Vec::new();
+    for line in text.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let mut current: Vec<&str> = Vec::new();
+        for word in &words {
+            current.push(word);
+            let ends = match word.chars().last() {
+                Some('!') | Some('?') => true,
+                Some('.') => full_stop_ends_sentence(&word[..word.len() - 1]),
+                _ => false,
+            };
+            if ends {
+                sentences.push(current.join(" "));
+                current.clear();
+            }
+        }
+        if !current.is_empty() {
+            sentences.push(current.join(" "));
+        }
+    }
+    sentences
+}
+
+/// The query's words as a sentence is matched against them: words of four
+/// letters or more but the question's own, by their first four letters
+/// (`merge` matches `merging`).
+fn query_stems(text: &str) -> std::collections::HashSet<String> {
+    const SKIP: &[&str] = &[
+        "what", "when", "where", "which", "with", "that", "this", "from", "have", "does", "there",
+        "their", "they", "them", "then", "would", "could", "should", "about", "into", "your",
+        "were", "been", "will", "after", "before", "because", "need", "also",
+    ];
+    text.split(|ch: char| !ch.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|word| word.chars().count() >= 4 && !SKIP.contains(&word.as_str()))
+        .map(|word| word.chars().take(4).collect())
+        .collect()
+}
+
+/// Whether a sentence gives a reason: `because`, `therefore`, `reason`,
+/// `rationale`, `chose`, `decided`, `due to`, `in order to`, `so that`,
+/// `to avoid`, `Why:`, or `since` not before a year or a version.
+fn gives_a_reason(sentence: &str) -> bool {
+    let lower = sentence.to_lowercase();
+    if lower.contains("why:") {
+        return true;
+    }
+    let words: Vec<&str> = lower
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.iter().enumerate().any(|(index, word)| {
+        let next = words.get(index + 1).copied().unwrap_or_default();
+        let after = words.get(index + 2).copied().unwrap_or_default();
+        match *word {
+            "because" | "therefore" | "reason" | "reasons" | "rationale" | "chose" | "decided" => {
+                true
+            }
+            "due" | "so" => matches!((*word, next), ("due", "to") | ("so", "that")),
+            "in" => next == "order" && after == "to",
+            "to" => next == "avoid",
+            "since" => {
+                let year_or_version = next.starts_with(|ch: char| ch.is_ascii_digit())
+                    || (next.starts_with('v')
+                        && next[1..].starts_with(|ch: char| ch.is_ascii_digit()));
+                !next.is_empty() && !year_or_version
+            }
+            _ => false,
+        }
+    })
+}
+
+/// What a memory hit shows in the text, within `bound` characters (and the
+/// marks of a cut): its own text, whole when it fits. Otherwise, for a
+/// question that asks why, the sentence that gives a reason where it and the
+/// sentence before it hold most of the query's words, whole, and the
+/// sentence before it when room remains; for another question the sentence
+/// with most of the query's words, and the next one when room remains; with
+/// none of the query's words, the start. A cut is marked at both ends with
+/// `...`. `None` when the hit has no text of its own.
+fn memory_hit_excerpt(item: &Value, query: &str, bound: usize) -> Option<String> {
+    let hit = memory_hit_text(item)?;
+    let sentences = hit_sentences(&hit.text);
+    if sentences.is_empty() {
+        return None;
+    }
+    let chars = |text: &str| text.chars().count();
+    let whole = sentences.join(" ");
+    if chars(&whole) <= bound {
+        return Some(if hit.continues {
+            format!("{whole} ...")
+        } else {
+            whole
+        });
+    }
+    let wanted = query_stems(query);
+    let covered = |range: std::ops::RangeInclusive<usize>| {
+        let mut stems = std::collections::HashSet::new();
+        for index in range {
+            stems.extend(query_stems(&sentences[index]));
+        }
+        stems.intersection(&wanted).count()
+    };
+    let asks_why = query
+        .split(|ch: char| !ch.is_alphanumeric())
+        .any(|word| matches!(word.to_lowercase().as_str(), "why" | "reason" | "rationale"));
+    let mut anchor: Option<usize> = None;
+    let mut best = 0;
+    if asks_why {
+        for index in (0..sentences.len()).filter(|index| gives_a_reason(&sentences[*index])) {
+            let score = covered(index.saturating_sub(1)..=index);
+            if score > best {
+                best = score;
+                anchor = Some(index);
+            }
+        }
+    }
+    let reason_found = anchor.is_some();
+    if !reason_found {
+        for index in 0..sentences.len() {
+            let score = covered(index..=index);
+            if score > best {
+                best = score;
+                anchor = Some(index);
+            }
+        }
+    }
+    let anchor = anchor.unwrap_or(0);
+    let mut first = anchor;
+    let mut last = anchor;
+    let mut shown = sentences[anchor].clone();
+    let mut cut_inside = false;
+    if chars(&shown) > bound {
+        shown = shown
+            .chars()
+            .take(bound)
+            .collect::<String>()
+            .trim_end()
+            .to_string();
+        cut_inside = true;
+    } else {
+        // The sentence before a reason; else the sentences after.
+        if reason_found && anchor > 0 {
+            let before = &sentences[anchor - 1];
+            if chars(before) + 1 + chars(&shown) <= bound {
+                shown = format!("{before} {shown}");
+                first = anchor - 1;
+            }
+        }
+        while last + 1 < sentences.len() && chars(&shown) + 1 + chars(&sentences[last + 1]) <= bound
+        {
+            shown = format!("{shown} {}", sentences[last + 1]);
+            last += 1;
+        }
+    }
+    let starts_cut = first > 0;
+    let ends_cut = cut_inside || last + 1 < sentences.len() || hit.continues;
+    Some(format!(
+        "{}{shown}{}",
+        if starts_cut { "... " } else { "" },
+        if ends_cut { " ..." } else { "" }
+    ))
+}
+
+/// The excerpt each memory hit of an answer shows, by its id, in the
+/// answer's order: each within the bound its count gives, all within the
+/// answer's budget; the hits past the budget show none.
+fn memory_hit_excerpts(
+    query: &str,
+    memory_results: &[Value],
+    shown: &[Value],
+) -> std::collections::HashMap<String, String> {
+    let memory_ids: Vec<&str> = shown
+        .iter()
+        .filter(|row| row.get("entity_type").and_then(Value::as_str) == Some("memory"))
+        .filter_map(|row| row.get("id").and_then(Value::as_str))
+        .collect();
+    let per_hit = memory_excerpt_bound(memory_ids.len());
+    let mut remaining = MEMORY_EXCERPT_BUDGET;
+    let mut excerpts = std::collections::HashMap::new();
+    for id in memory_ids {
+        let bound = per_hit.min(remaining);
+        if bound < MEMORY_EXCERPT_MIN {
+            break;
+        }
+        let Some(item) = memory_results
+            .iter()
+            .find(|item| extract_memory_result_id(item) == id)
+        else {
+            continue;
+        };
+        if let Some(excerpt) = memory_hit_excerpt(item, query, bound) {
+            remaining = remaining.saturating_sub(
+                excerpt
+                    .trim_start_matches("... ")
+                    .trim_end_matches(" ...")
+                    .chars()
+                    .count(),
+            );
+            excerpts.insert(id.to_string(), excerpt);
+        }
+    }
+    excerpts
+}
+
 fn extract_memory_result_id(item: &Value) -> String {
     item.get("id")
         .or_else(|| item.get("node_id"))
@@ -2474,7 +2821,18 @@ fn build_hybrid_search_results(
     results
 }
 
+#[cfg(test)]
 fn format_hybrid_search_results(query: &str, results: &[Value]) -> String {
+    format_hybrid_search_results_with(query, results, &std::collections::HashMap::new())
+}
+
+/// The answer's text; a memory hit with an excerpt shows it in place of its
+/// preview (the structured half keeps the preview).
+fn format_hybrid_search_results_with(
+    query: &str,
+    results: &[Value],
+    excerpts: &std::collections::HashMap<String, String>,
+) -> String {
     if results.is_empty() {
         return format!("No memory or doc matches found for \"{}\".", query.trim());
     }
@@ -2514,7 +2872,13 @@ fn format_hybrid_search_results(query: &str, results: &[Value]) -> String {
             one_line(id)
         ));
 
-        if let Some(preview) = item.get("preview").and_then(|v| v.as_str()) {
+        let excerpt = (item.get("entity_type").and_then(|v| v.as_str()) == Some("memory"))
+            .then(|| excerpts.get(id))
+            .flatten();
+        if let Some(preview) = excerpt
+            .map(String::as_str)
+            .or_else(|| item.get("preview").and_then(|v| v.as_str()))
+        {
             if !preview.trim().is_empty() {
                 text.push_str(&format!("   {}\n", one_line(preview)));
             }
@@ -2792,8 +3156,10 @@ impl ToolHandler for MemorySearchTool {
             _ => None,
         };
 
+        let excerpts = memory_hit_excerpts(&query, &memory_results, &hybrid_results);
         let text = if let Some(doc) = resolved_doc.as_ref() {
-            let related_results = format_hybrid_search_results(&query, &hybrid_results);
+            let related_results =
+                format_hybrid_search_results_with(&query, &hybrid_results, &excerpts);
             format!(
                 "Resolved doc query \"{}\".\n\n{}\n\nRelated matches:\n\n{}",
                 query,
@@ -2801,7 +3167,7 @@ impl ToolHandler for MemorySearchTool {
                 related_results
             )
         } else {
-            format_hybrid_search_results(&query, &hybrid_results)
+            format_hybrid_search_results_with(&query, &hybrid_results, &excerpts)
         };
         let mut notices = Vec::new();
         let mut degraded_sources = Vec::new();

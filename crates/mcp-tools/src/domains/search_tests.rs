@@ -12760,6 +12760,174 @@ mod scope_widening_tests {
         );
     }
 
+    /// The API sends a degraded answer in two shapes: guided's boolean, and
+    /// on every other code search an object `{reasons, statement}` (flattened
+    /// into the top level in `minimal`, `paths` and `count`). Each is said in
+    /// one `[DEGRADED]` line before the rows, with the statement (or the
+    /// codes when there is none), in the structured answer, and is kept by
+    /// no answer cache. Anything else is not degraded and never fails the
+    /// search. A degraded five-row `minimal` answer with a long statement
+    /// stays near its bar.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_degraded_answer_is_read_in_every_shape_the_api_sends() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let long_statement = format!("The lexical lane timed out. {}", "x".repeat(2_000));
+        let statement = long_statement.clone();
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if !line.contains("/search/") {
+                return (404, json!({"error": "not found"}).to_string());
+            }
+            let rows: Vec<Value> = (1..=5)
+                .map(|n| {
+                    json!({"id": format!("r{n}"), "file_path": format!("src/upload/part_{n}.rs"),
+                           "start_line": n * 3, "score": 1.0 - n as f64 / 10.0,
+                           "content": "pub fn shape_probe_fn() {}",
+                           "metadata": {"literal_match": "exact", "literal_verified": true,
+                                        "lexical_sparse_fallback": "held"}})
+                })
+                .collect();
+            let mut answer = json!({"results": rows, "total": 5});
+            let shape = [
+                "shape_object_",
+                "shape_codes_",
+                "shape_flat_",
+                "shape_null_",
+                "shape_false_",
+                "shape_empty_",
+                "shape_noreasons_",
+                "shape_text_",
+                "shape_long_",
+            ]
+            .iter()
+            .find(|shape| body.contains(*shape))
+            .copied()
+            .unwrap_or_default();
+            match shape {
+                "shape_object_" => {
+                    answer["degraded"] = json!({"reasons": ["lexical_timed_out"],
+                    "statement": "The lexical lane timed out; rows come from the semantic lane only."})
+                }
+                "shape_codes_" => {
+                    answer["degraded"] =
+                        json!({"reasons": ["lexical_failed", "semantic_timed_out"]})
+                }
+                "shape_flat_" => {
+                    answer["reasons"] = json!(["lexical_sparse_fallback"]);
+                    answer["statement"] =
+                        json!("The lexical lane answered from its sparse fallback.");
+                }
+                "shape_null_" => answer["degraded"] = Value::Null,
+                "shape_false_" => answer["degraded"] = json!(false),
+                "shape_empty_" => answer["degraded"] = json!({}),
+                "shape_noreasons_" => {
+                    answer["degraded"] = json!({"reasons": [], "statement": "nothing"})
+                }
+                "shape_text_" => answer["degraded"] = json!("partial"),
+                "shape_long_" => {
+                    answer["reasons"] = json!(["lexical_timed_out"]);
+                    answer["statement"] = json!(statement.clone());
+                }
+                _ => {}
+            }
+            (200, answer.to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let ask = |arguments: Value| {
+            let tool = &tool;
+            mcp_client::run_with_session_key(mcp_types::SessionKey::Local, move || async move {
+                let result = tool.execute(arguments).await.expect("the search answers");
+                (
+                    text_of(&result),
+                    result.structured_content.clone().expect("structured"),
+                )
+            })
+        };
+        let searches = || {
+            server
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(line, _)| line.contains("/search/"))
+                .count()
+        };
+        let unique = Uuid::new_v4().simple().to_string();
+        for (shape, format, said) in [
+            (
+                "shape_object_",
+                None,
+                "rows come from the semantic lane only",
+            ),
+            ("shape_codes_", None, "lexical_failed, semantic_timed_out"),
+            (
+                "shape_flat_",
+                Some("minimal"),
+                "answered from its sparse fallback",
+            ),
+        ] {
+            let query = format!("{shape}{unique}");
+            let mut arguments = json!({"query": query, "mode": "keyword"});
+            if let Some(format) = format {
+                arguments["output_format"] = json!(format);
+            }
+            let before = searches();
+            let (text, structured) = ask(arguments.clone()).await;
+            assert_eq!(structured["degraded"], true, "{shape}: {structured}");
+            let line = text
+                .lines()
+                .find(|line| line.starts_with("[DEGRADED]"))
+                .unwrap_or_else(|| panic!("{shape}: {text}"));
+            assert!(line.contains(said), "{shape}: {line}");
+            assert_eq!(text.matches("[DEGRADED]").count(), 1, "{shape}: {text}");
+            assert!(
+                text.find("[DEGRADED]").unwrap() < text.find("src/upload/part_1.rs").unwrap(),
+                "{shape}: {text}"
+            );
+            // Kept by no answer cache.
+            ask(arguments).await;
+            assert_eq!(
+                searches() - before,
+                2,
+                "{shape}: a degraded answer was replayed"
+            );
+        }
+        for shape in [
+            "shape_null_",
+            "shape_false_",
+            "shape_empty_",
+            "shape_noreasons_",
+            "shape_text_",
+        ] {
+            let (text, structured) =
+                ask(json!({"query": format!("{shape}{unique}"), "mode": "keyword"})).await;
+            assert!(!text.contains("[DEGRADED]"), "{shape}: {text}");
+            assert!(
+                structured.get("degraded").is_none(),
+                "{shape}: {structured}"
+            );
+            assert!(text.contains("src/upload/part_1.rs"), "{shape}: {text}");
+        }
+        // A long statement is cut: the five-row minimal answer stays small.
+        let (text, structured) = ask(json!({"query": format!("shape_long_{unique}"),
+            "mode": "keyword", "output_format": "minimal", "limit": 5}))
+        .await;
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("[DEGRADED]"))
+            .unwrap_or_default();
+        assert!(line.len() <= 400, "{} bytes: {line}", line.len());
+        assert!(!text.contains(&long_statement), "{text}");
+        let bytes = serde_json::to_vec(&structured).unwrap().len();
+        assert!(text.len() <= 1_800, "{} bytes: {text}", text.len());
+        assert!(bytes <= 1_800, "{bytes} bytes: {structured}");
+    }
+
     /// An exhaustive search of an identifier that names no format resolves
     /// to `minimal`: the compact answer follows the format the search
     /// resolved to, so its rows carry no text.

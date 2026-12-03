@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.141
 
 - `memory(action="search")` shows in its text the part of each memory hit's own text that answers the query: an event's content and a decision node's details (an event showed its title only, a node its summary again). For a question that asks why, the sentence that gives the reason comes first, with the sentence before it when room remains; a cut is marked with "..." at both ends. A note written by a session's stop hook shows its message, also when it arrives cut, never its JSON; a note without a message shows its title. Each hit shows at most 400, 240 or 160 characters as the answer holds up to 3, 6 or more hits, and the whole answer at most 1,600 characters of them; the structured half is unchanged.
 

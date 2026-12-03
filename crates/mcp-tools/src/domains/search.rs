@@ -11,21 +11,29 @@
 //! - refactor: the identifier at identifier boundaries, in one of the
 //!   written forms the API's refactor lane builds for it;
 //! - a text the API cut (its first 100 characters and `...`) is checked on
-//!   the part it sent; a match past the cut leaves the row its place only,
-//!   and the answer counts it;
+//!   the part it sent; a match past the cut, or touching it, leaves the row
+//!   its place only, and the answer counts it;
 //! - a keyword row the API built as one matching line: the literal text,
 //!   as for exhaustive.
 //!
 //! Exhaustive and refactor rows are the index's answer in every format and
 //! however the answer came about (a named mode, auto, a fallback from
-//! keyword or hybrid): they all go through `settle_line_rows`, which checks
-//! the API's own text and nothing else. No local refresh, relocation, twin
-//! removal, pruning by checkout state or by path, re-sorting or disk scan
-//! touches them, and their total, counts, next offset and cursor are the
-//! API's. Rows of related projects and linked workspaces are places only in
-//! such an answer. Ranked rows (keyword chunks, hybrid, semantic, pattern)
-//! keep their preview of the chunk around their place; it is not presented
-//! as the matching line. Memory rows are not places in code.
+//! keyword or hybrid, an escalation): they all go through `settle_line_rows`,
+//! which checks the API's own text and nothing else. Nothing between the
+//! API's answer and the finished one changes a line row's path, adds,
+//! removes or reorders a row, or changes the total: no local refresh,
+//! relocation, rewrite of a path by pattern (mirror prefixes), twin removal,
+//! file-level fold, pruning by checkout state or by path, re-sorting or disk
+//! scan. A path is shown absolute only when the index's own path, joined to
+//! the checkout's root, is a file there (the same file); otherwise it stays
+//! as the index gave it. The total, counts, next offset and cursor are the
+//! API's. Each row shows one text, the same in both halves: the verified
+//! line, or a bounded window of it around the verified match, chosen once in
+//! `settle_line_rows`; a later cut for size shows the row's place instead of
+//! a shorter text. Rows of related projects and linked workspaces are places
+//! only in such an answer. Ranked rows (keyword chunks, hybrid, semantic,
+//! pattern) keep their preview of the chunk around their place; it is not
+//! presented as the matching line. Memory rows are not places in code.
 
 use crate::domains::search_query_kind::{classify_query, quoted_literal, QueryKind};
 use async_trait::async_trait;
@@ -4875,6 +4883,35 @@ fn exact_rows_are_scanned_lines(
     }
 }
 
+/// Where `line` holds the literal text an exhaustive answer matched, as a
+/// byte range of `line`: as written, or ignoring case only when the answer
+/// says the match ignored case (each character lowered on its own). `None`
+/// when it does not hold it; an empty text verifies nothing.
+fn exhaustive_match_at(line: &str, text: &str, ignoring_case: bool) -> Option<(usize, usize)> {
+    if text.is_empty() {
+        return None;
+    }
+    if !ignoring_case {
+        return line.find(text).map(|at| (at, at + text.len()));
+    }
+    // The lowered line, and for each of its bytes the character of `line`
+    // it came from.
+    let mut lowered = String::new();
+    let mut origin: Vec<(usize, usize)> = Vec::new();
+    for (at, ch) in line.char_indices() {
+        for lower in ch.to_lowercase() {
+            origin.extend(std::iter::repeat_n(
+                (at, at + ch.len_utf8()),
+                lower.len_utf8(),
+            ));
+            lowered.push(lower);
+        }
+    }
+    let needle: String = text.chars().flat_map(char::to_lowercase).collect();
+    let found = lowered.find(&needle)?;
+    Some((origin[found].0, origin[found + needle.len() - 1].1))
+}
+
 /// Whether `line` holds the literal text an exhaustive answer matched: as
 /// written, or ignoring case only when the answer says the match ignored
 /// case. An empty text verifies nothing.
@@ -4979,42 +5016,52 @@ fn refactor_identifier_forms(identifier: &str) -> (Vec<String>, bool) {
     (forms, case_sensitive)
 }
 
-/// Whether `text` holds a usage of the bare identifier `name` as the API's
+/// Where `text` holds a usage of the bare identifier `name` as the API's
 /// refactor lane matches one: one of its written forms
 /// ([`refactor_identifier_forms`]) at identifier boundaries, so the
 /// characters next to it are not letters, digits or `_` (`lock_key` and
 /// `LockKey` hold `lockKey`; `lock.key`, `unlockKeyring` and prose do not).
 /// Where the text was cut (`start_cut`, `end_cut`) the character past the
 /// edge is unknown, so a form touching that edge is no usage: `lockKey` cut
-/// out of `lockKeyring` does not count.
-fn refactor_text_holds_usage(text: &str, name: &str, start_cut: bool, end_cut: bool) -> bool {
+/// out of `lockKeyring` does not count. The first such usage, as a byte
+/// range of `text`; `None` when there is none.
+fn refactor_usage_at(
+    text: &str,
+    name: &str,
+    start_cut: bool,
+    end_cut: bool,
+) -> Option<(usize, usize)> {
     let (forms, case_sensitive) = refactor_identifier_forms(name);
     let word_char = |c: char| c.is_alphanumeric() || c == '_';
-    forms.iter().any(|form| {
-        let form = form.as_bytes();
-        text.char_indices().any(|(start, _)| {
-            let end = start + form.len();
-            let Some(candidate) = text.as_bytes().get(start..end) else {
-                return false;
-            };
-            let same = if case_sensitive {
-                candidate == form
-            } else {
-                candidate.eq_ignore_ascii_case(form)
-            };
-            same && text.is_char_boundary(end)
-                && !(start == 0 && start_cut)
-                && !(end == text.len() && end_cut)
-                && !text[..start].chars().next_back().is_some_and(word_char)
-                && !text[end..].chars().next().is_some_and(word_char)
+    forms
+        .iter()
+        .filter_map(|form| {
+            let form = form.as_bytes();
+            text.char_indices().find_map(|(start, _)| {
+                let end = start + form.len();
+                let candidate = text.as_bytes().get(start..end)?;
+                let same = if case_sensitive {
+                    candidate == form
+                } else {
+                    candidate.eq_ignore_ascii_case(form)
+                };
+                (same
+                    && text.is_char_boundary(end)
+                    && !(start == 0 && start_cut)
+                    && !(end == text.len() && end_cut)
+                    && !text[..start].chars().next_back().is_some_and(word_char)
+                    && !text[end..].chars().next().is_some_and(word_char))
+                .then_some((start, end))
+            })
         })
-    })
+        .min()
 }
 
-/// [`refactor_text_holds_usage`] on a whole line (the tests' entry point).
+/// Whether a whole line holds a usage ([`refactor_usage_at`]; the tests'
+/// entry point).
 #[cfg(test)]
 fn refactor_line_holds_usage(line: &str, name: &str) -> bool {
-    refactor_text_holds_usage(line, name, false, false)
+    refactor_usage_at(line, name, false, false).is_some()
 }
 
 /// The one line of text a row carries, as the API sent it: its visible part
@@ -5068,9 +5115,44 @@ enum LineRowDisplay {
     /// No format named: the line, cut to [`EXACT_LINE_TEXT_MAX_CHARS`], as
     /// `snippet` (what the text shows).
     Bounded,
-    /// `full` or `include_content`: the API's line as it sent it, as
-    /// `content`, beside the bounded `snippet` the text shows.
+    /// `full` or `include_content`: the same text as `content` too.
     Full,
+}
+
+/// The most of a line a line row shows when its match is wider than
+/// [`EXACT_LINE_TEXT_MAX_CHARS`]. A wider match (a literal longer than this)
+/// leaves the row its place only, so no later cut for size (the structured
+/// half keeps 700 characters of a text) can shorten a line row's text.
+const LINE_ROW_TEXT_MOST_CHARS: usize = 600;
+
+/// The part of a verified line a row shows: the whole line when it fits
+/// [`EXACT_LINE_TEXT_MAX_CHARS`] (or the match and a character on each side,
+/// when that is wider), else a window of that many characters around the
+/// match at `at` (a byte range of `line`). The window keeps at least one
+/// character on each side of the match it cuts, and is not trimmed there,
+/// so what stood next to the match stays visible. Returns the text and
+/// whether its start and end are cut, the API's cuts included.
+fn line_row_window(
+    line: &str,
+    at: (usize, usize),
+    start_cut: bool,
+    end_cut: bool,
+) -> (String, bool, bool) {
+    let chars: Vec<char> = line.chars().collect();
+    let first = line[..at.0].chars().count();
+    let width = line[at.0..at.1].chars().count();
+    let max = EXACT_LINE_TEXT_MAX_CHARS.max(width + 2);
+    if chars.len() <= max {
+        return (line.to_string(), start_cut, end_cut);
+    }
+    let before = (max - width) / 2;
+    let from = first.saturating_sub(before).min(chars.len() - max);
+    let to = from + max;
+    (
+        chars[from..to].iter().collect(),
+        start_cut || from > 0,
+        end_cut || to < chars.len(),
+    )
 }
 
 /// The one step every exhaustive and refactor answer goes through, whatever
@@ -5083,8 +5165,11 @@ enum LineRowDisplay {
 /// the answer says so); refactor, a usage of the identifier at identifier
 /// boundaries in a written form the API's refactor lane builds. A cut text
 /// is checked on its visible part, and a match touching a cut is no match.
-/// Every other row is its place alone. Returns how many rows lost the text
-/// the API sent because it did not verify.
+/// The text is chosen once, here, for both halves: the line, or a window of
+/// it around the verified match ([`line_row_window`]), checked again as it
+/// will be shown; it is the row's `snippet`, and its `content` too when the
+/// caller asked for content. Every other row is its place alone. Returns how
+/// many rows lost the text the API sent because it did not verify.
 fn settle_line_rows(
     result: &mut SearchResponse,
     executed_mode: SearchMode,
@@ -5102,10 +5187,10 @@ fn settle_line_rows(
         .and_then(|literal| literal.get("case_sensitive"))
         .and_then(Value::as_bool)
         == Some(false);
-    let verifies = |text: &str, start_cut: bool, end_cut: bool| match executed_mode {
-        SearchMode::Exhaustive => exhaustive_line_holds_text(text, &literal_text, ignoring_case),
-        SearchMode::Refactor => refactor_text_holds_usage(text, query, start_cut, end_cut),
-        _ => false,
+    let match_at = |text: &str, start_cut: bool, end_cut: bool| match executed_mode {
+        SearchMode::Exhaustive => exhaustive_match_at(text, &literal_text, ignoring_case),
+        SearchMode::Refactor => refactor_usage_at(text, query, start_cut, end_cut),
+        _ => None,
     };
     let mut cut = 0usize;
     for row in result
@@ -5126,25 +5211,23 @@ fn settle_line_rows(
         let Some((text, start_cut, end_cut)) = sent else {
             continue;
         };
-        if !verifies(&text, start_cut, end_cut) {
+        let Some(at) = match_at(&text, start_cut, end_cut) else {
+            cut += 1;
+            continue;
+        };
+        // The one text both halves show, checked again as it is shown.
+        let (window, start_cut, end_cut) = line_row_window(&text, at, start_cut, end_cut);
+        if window.chars().count() > LINE_ROW_TEXT_MOST_CHARS
+            || match_at(&window, start_cut, end_cut).is_none()
+        {
             cut += 1;
             continue;
         }
-        // The API's line in full, when the caller asked for content.
+        let shown = shown_line(&window, start_cut, end_cut);
         if display == LineRowDisplay::Full {
-            row.content = Some(shown_line(&text, start_cut, end_cut));
+            row.content = Some(shown.clone());
         }
-        // What the row shows in the text: the line cut to the row bound. The
-        // tool's own cut is checked like the API's.
-        let (text, end_cut) = if text.chars().count() > EXACT_LINE_TEXT_MAX_CHARS {
-            let kept: String = text.chars().take(EXACT_LINE_TEXT_MAX_CHARS).collect();
-            (kept.trim_end().to_string(), true)
-        } else {
-            (text, end_cut)
-        };
-        if verifies(&text, start_cut, end_cut) {
-            row.snippet = Some(shown_line(&text, start_cut, end_cut));
-        }
+        row.snippet = Some(shown);
     }
     cut
 }
@@ -8820,6 +8903,72 @@ fn normalize_paths_output(result: &mut SearchResponse) {
         .collect();
     result.total = Some(result.paths.len() as i64);
     result.count = Some(result.paths.len() as i64);
+}
+
+/// The linked workspaces' rows of an answer (`linked_results`) as places:
+/// each keeps where it is and whose it is, and no text.
+fn linked_rows_as_places(answer: &mut Value) {
+    const PLACE: &[&str] = &[
+        "id",
+        "file_path",
+        "location",
+        "start_line",
+        "end_line",
+        "project_id",
+        "workspace_id",
+        "workspace_name",
+        "project_name",
+        "score",
+        "language",
+    ];
+    const WHOSE: &[&str] = &[
+        "linked",
+        "workspace_id",
+        "workspace_name",
+        "project_id",
+        "project_name",
+        "literal_match",
+        "literal_verified",
+    ];
+    let Some(rows) = answer
+        .get_mut("linked_results")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for row in rows {
+        let Some(object) = row.as_object_mut() else {
+            continue;
+        };
+        let metadata = object.remove("metadata");
+        object.retain(|key, _| PLACE.contains(&key.as_str()));
+        if let Some(Value::Object(mut metadata)) = metadata {
+            metadata.retain(|key, _| WHOSE.contains(&key.as_str()));
+            object.insert("metadata".to_string(), Value::Object(metadata));
+        }
+    }
+}
+
+/// A `paths` answer of line rows: the API's paths as it sent them. When it
+/// sent rows instead, each row's path in their order (a file once where its
+/// rows follow each other); the rows, the total and the count stay the API's.
+fn line_rows_paths_output(result: &mut SearchResponse) {
+    if !result.paths.is_empty() {
+        return;
+    }
+    let mut paths: Vec<String> = Vec::new();
+    for path in result
+        .results
+        .iter()
+        .filter_map(|row| row.file_path.as_deref())
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        if paths.last().map(String::as_str) != Some(path) {
+            paths.push(path.to_string());
+        }
+    }
+    result.paths = paths;
 }
 
 /// What a path of a `paths` answer carries beyond its name: the project it
@@ -16106,13 +16255,20 @@ impl SearchTool {
         if let Some(note) = shared_scope.note.as_deref() {
             mode_fallback_note = append_note(mode_fallback_note, note);
         }
+        // Exhaustive and refactor rows are the index's answer: from here to
+        // the finished answer no step changes a line row's path, adds, drops
+        // or reorders one, or changes the total (see the module doc).
+        let line_rows = matches!(executed_mode, SearchMode::Exhaustive | SearchMode::Refactor);
         let include_memory = base_params.include_memory.unwrap_or(false);
         if !include_memory && !result.results.is_empty() {
             let before = result.results.len();
             result.results.retain(|item| !is_memory_result(item));
             let removed = before.saturating_sub(result.results.len());
             if removed > 0 {
-                result.total = Some(result.results.len() as i64);
+                // A memory row is no line: the lines' total stays the API's.
+                if !line_rows {
+                    result.total = Some(result.results.len() as i64);
+                }
                 mode_fallback_note = append_note(
                     mode_fallback_note,
                     &format!(
@@ -16124,7 +16280,7 @@ impl SearchTool {
         }
         // Exhaustive and refactor rows are the index's answer: a path that
         // looks like build output (`src/build/mod.rs`) is not taken out.
-        let removed = if matches!(executed_mode, SearchMode::Exhaustive | SearchMode::Refactor) {
+        let removed = if line_rows {
             0
         } else {
             suppress_artifact_rows(
@@ -16143,55 +16299,60 @@ impl SearchTool {
                 ),
             );
         }
-        // Duplicate suppression: collapse mirror-prefix duplicates (requirement #5)
-        // First, canonicalize file paths so internal storage paths
-        // (e.g. web/users/.../projects/.../apps/...) are resolved to
-        // repo-relative paths for all output formats, not just paths/minimal.
-        for item in &mut result.results {
-            if let Some(ref fp) = item.file_path {
-                let canonical = crate::domains::scope::canonicalize_repo_path(fp);
-                if canonical != *fp {
-                    item.file_path = Some(canonical);
+        // Mirror-prefix paths, the last-page clamp, twin removal and the
+        // file-level fold rewrite ranked rows only: a line row's path, its
+        // place among the rows and the total are the index's.
+        if !line_rows {
+            // Duplicate suppression: collapse mirror-prefix duplicates (requirement #5)
+            // First, canonicalize file paths so internal storage paths
+            // (e.g. web/users/.../projects/.../apps/...) are resolved to
+            // repo-relative paths for all output formats, not just paths/minimal.
+            for item in &mut result.results {
+                if let Some(ref fp) = item.file_path {
+                    let canonical = crate::domains::scope::canonicalize_repo_path(fp);
+                    if canonical != *fp {
+                        item.file_path = Some(canonical);
+                    }
                 }
             }
-        }
-        // Clamp before any row is folded: the last-page test compares the
-        // rows the server sent with the limit asked for.
-        crate::domains::scope::clamp_total_to_final_page(
-            &mut result,
-            resolved_limit,
-            resolved_offset,
-        );
-        crate::domains::scope::reconcile_total_with_rows(&mut result, resolved_offset);
-        let dedup_count = crate::domains::scope::deduplicate_results(&mut result);
-        let file_level_folds = crate::domains::scope::fold_file_level_twins(&mut result);
-        if file_level_folds > 0 {
-            mode_fallback_note = append_note(
-                mode_fallback_note,
-                &format!(
-                    "Folded {} file-level row(s) into a chunk row of the same file.",
-                    file_level_folds
-                ),
+            // Clamp before any row is folded: the last-page test compares the
+            // rows the server sent with the limit asked for.
+            crate::domains::scope::clamp_total_to_final_page(
+                &mut result,
+                resolved_limit,
+                resolved_offset,
             );
-        }
-        if dedup_count > 0 {
-            mode_fallback_note = append_note(
-                mode_fallback_note,
-                &format!(
-                    "Collapsed {} duplicate result(s) from mirror prefixes.",
-                    dedup_count
-                ),
-            );
-        }
-        let path_dedup_count = crate::domains::scope::deduplicate_paths(&mut result);
-        if path_dedup_count > 0 {
-            mode_fallback_note = append_note(
-                mode_fallback_note,
-                &format!(
-                    "Collapsed {} duplicate path(s) from mirror prefixes.",
-                    path_dedup_count
-                ),
-            );
+            crate::domains::scope::reconcile_total_with_rows(&mut result, resolved_offset);
+            let dedup_count = crate::domains::scope::deduplicate_results(&mut result);
+            let file_level_folds = crate::domains::scope::fold_file_level_twins(&mut result);
+            if file_level_folds > 0 {
+                mode_fallback_note = append_note(
+                    mode_fallback_note,
+                    &format!(
+                        "Folded {} file-level row(s) into a chunk row of the same file.",
+                        file_level_folds
+                    ),
+                );
+            }
+            if dedup_count > 0 {
+                mode_fallback_note = append_note(
+                    mode_fallback_note,
+                    &format!(
+                        "Collapsed {} duplicate result(s) from mirror prefixes.",
+                        dedup_count
+                    ),
+                );
+            }
+            let path_dedup_count = crate::domains::scope::deduplicate_paths(&mut result);
+            if path_dedup_count > 0 {
+                mode_fallback_note = append_note(
+                    mode_fallback_note,
+                    &format!(
+                        "Collapsed {} duplicate path(s) from mirror prefixes.",
+                        path_dedup_count
+                    ),
+                );
+            }
         }
 
         // Absolute path resolution for paths/minimal output (requirement #4)
@@ -16204,13 +16365,12 @@ impl SearchTool {
             if output_fmt == "paths" || output_fmt == "minimal" || !result.paths.is_empty() {
                 // Exhaustive and refactor rows keep every row and the total:
                 // a path that does not resolve stays as the index gave it.
-                let dropped =
-                    if matches!(executed_mode, SearchMode::Exhaustive | SearchMode::Refactor) {
-                        crate::domains::scope::resolve_search_paths_keeping_rows(&mut result, fp);
-                        Vec::new()
-                    } else {
-                        crate::domains::scope::resolve_search_paths(&mut result, fp)
-                    };
+                let dropped = if line_rows {
+                    crate::domains::scope::resolve_search_paths_keeping_rows(&mut result, fp);
+                    Vec::new()
+                } else {
+                    crate::domains::scope::resolve_search_paths(&mut result, fp)
+                };
                 if !dropped.is_empty() {
                     mode_fallback_note = append_note(
                         mode_fallback_note,
@@ -16700,8 +16860,11 @@ impl SearchTool {
         }
 
         // The headline counts the rows it shows: a total its own page
-        // contradicts is corrected to the rows.
-        crate::domains::scope::reconcile_total_with_rows(&mut result, resolved_offset);
+        // contradicts is corrected to the rows. A line-row answer's total is
+        // the API's.
+        if !literal_page {
+            crate::domains::scope::reconcile_total_with_rows(&mut result, resolved_offset);
+        }
 
         // Recalculate no_hits after local enrichment
         let mut no_hits = result.total.unwrap_or(result.results.len() as i64) == 0;
@@ -16929,7 +17092,11 @@ impl SearchTool {
             );
         }
 
-        if local_files_allowed && !literal_page {
+        // An escalation can end in exhaustive or refactor rows (keyword's
+        // quoted-literal and symbol fallbacks): those are the index's answer
+        // too, whatever mode the search started in.
+        let line_rows = matches!(executed_mode, SearchMode::Exhaustive | SearchMode::Refactor);
+        if local_files_allowed && !literal_page && !line_rows {
             if let Some(folder) = folder_path.as_deref() {
                 deduplicate_local_result_locations(&mut result, Path::new(folder));
             }
@@ -16941,7 +17108,11 @@ impl SearchTool {
             .map(|fmt| fmt.eq_ignore_ascii_case("paths"))
             .unwrap_or(false);
         if requested_paths_output {
-            normalize_paths_output(&mut result);
+            if line_rows {
+                line_rows_paths_output(&mut result);
+            } else {
+                normalize_paths_output(&mut result);
+            }
         }
 
         // Hard row cap: never render more rows than the resolved limit,
@@ -17570,6 +17741,8 @@ impl SearchTool {
                 // harness tool-result limit.
                 let output_budget = search_text_row_budget();
                 let mut lines: Vec<(String, Option<u64>)> = Vec::new();
+                // Each line row's place alone, for when its line does not fit.
+                let mut place_lines: Vec<Option<String>> = Vec::new();
                 // Only the API's own scores are shown: a row the tool found
                 // itself in the checkout has none.
                 let api_scored: Vec<&mcp_types::api::SearchResult> = code_results
@@ -17619,16 +17792,29 @@ impl SearchTool {
                         (strict_answer && !row_project.eq_ignore_ascii_case(&searched))
                             .then(|| format!("[project {}]", truncate_json_string(row_project, 64)))
                     });
-                    let line = label_widened_scope_row(line, project_label.as_deref());
-                    let line = label_widened_scope_row(
-                        line,
-                        row_is_regex_unchecked(item).then_some(unchecked_label),
-                    );
-                    let line = label_widened_scope_row(
-                        line,
-                        (mark_lacking_rows && row_lacks_text(item)).then_some(LACKS_TEXT_ROW_LABEL),
-                    );
-                    lines.push((line, api_row_of_result(item)));
+                    let label = |line: String| {
+                        let line = label_widened_scope_row(line, project_label.as_deref());
+                        let line = label_widened_scope_row(
+                            line,
+                            row_is_regex_unchecked(item).then_some(unchecked_label),
+                        );
+                        label_widened_scope_row(
+                            line,
+                            (mark_lacking_rows && row_lacks_text(item))
+                                .then_some(LACKS_TEXT_ROW_LABEL),
+                        )
+                    };
+                    let place_line = exact_line_rows_text
+                        .then(|| {
+                            let mut place = (*scored).clone();
+                            place.snippet = None;
+                            place.content = None;
+                            format_exact_line_row(position, &place, true)
+                        })
+                        .flatten()
+                        .map(&label);
+                    lines.push((label(line), api_row_of_result(item)));
+                    place_lines.push(place_line);
                 }
                 // A page the text cuts for its budget lists the API's first
                 // rows of the page, as the structured cut does: the rows with
@@ -17648,7 +17834,22 @@ impl SearchTool {
                         let mut used = 0usize;
                         for (rank, index) in by_place.iter().copied().enumerate() {
                             let line = std::mem::take(&mut lines[index].0);
-                            match fit_text_row(text.len() + used, line, output_budget, rank == 0) {
+                            let whole = line.len();
+                            let fitted =
+                                fit_text_row(text.len() + used, line, output_budget, rank == 0)
+                                    .map(|fitted| match place_lines[index].take() {
+                                        // A line row's text is never shortened
+                                        // for size: the row shows its place.
+                                        Some(place) if fitted.len() < whole => fit_text_row(
+                                            text.len() + used,
+                                            place,
+                                            output_budget,
+                                            true,
+                                        )
+                                        .unwrap_or(fitted),
+                                        _ => fitted,
+                                    });
+                            match fitted {
                                 Some(fitted) => {
                                     used += fitted.len();
                                     lines[index].0 = fitted;
@@ -17787,6 +17988,9 @@ impl SearchTool {
             if !concise_text && !requested_paths_output {
                 let dump = serde_json::to_value(&result).map(|mut value| {
                     strip_api_row_tags(&mut value);
+                    if exact_line_rows_text {
+                        linked_rows_as_places(&mut value);
+                    }
                     value.to_string()
                 });
                 if let Ok(json) = dump {
@@ -17859,6 +18063,12 @@ impl SearchTool {
 
         let fallback_depth = fallback_stages.len().saturating_sub(1);
         let mut structured = search_response_structured_value(&result);
+        // A line-row answer shows a linked workspace's rows as places, also
+        // when no report of the workspace lets the answer list them (the raw
+        // rows would stay in it, with their text).
+        if exact_line_rows_text {
+            linked_rows_as_places(&mut structured);
+        }
         if let (Some(hint), Some(object)) = (searched_as_text, structured.as_object_mut()) {
             object.insert("query_note".to_string(), Value::from(hint));
         }

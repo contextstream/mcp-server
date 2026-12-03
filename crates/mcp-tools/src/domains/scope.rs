@@ -1192,36 +1192,47 @@ pub fn resolve_to_absolute_path(relative_path: &str, folder_path: &str) -> Optio
     Some(absolute)
 }
 
-/// Resolve all paths in a search response to absolute local paths.
-/// Drops paths that cannot be resolved and returns diagnostics about dropped paths.
 /// [`resolve_search_paths`] for rows that are the index's answer (exhaustive
-/// and refactor): each path that resolves under the folder becomes absolute,
-/// and every other row and path stays as the index gave it. No row is
-/// dropped and the total is untouched.
+/// and refactor). A path is shown absolute only when it names the same file:
+/// the index's own path, as it gave it, joined to the folder, is a file there.
+/// Any other path (one the folder does not hold, an absolute one, one a
+/// mirror-prefix rewrite would send to another file) stays exactly as the
+/// index gave it, with its location. No row is dropped and the total is
+/// untouched.
 pub fn resolve_search_paths_keeping_rows(response: &mut SearchResponse, folder_path: &str) {
-    if usable_folder_root(folder_path).is_none() {
+    let Some(root) = usable_folder_root(folder_path) else {
         return;
-    }
+    };
+    let root = Path::new(root);
+    let same_file = |path: &str| -> Option<String> {
+        let relative = Path::new(path);
+        if path.trim().is_empty() || relative.is_absolute() || is_windows_absolute_path(path) {
+            return None;
+        }
+        let joined = root.join(relative);
+        joined
+            .is_file()
+            .then(|| joined.to_string_lossy().to_string())
+    };
     for result in &mut response.results {
-        let Some(file_path) = result.file_path.clone() else {
+        let Some(absolute) = result.file_path.as_deref().and_then(&same_file) else {
             continue;
         };
-        if let Some(absolute) = resolve_to_absolute_path(&file_path, folder_path) {
-            let absolute = absolute.to_string_lossy().to_string();
-            result.location = Some(match result.start_line {
-                Some(line) if line > 0 => format!("{absolute}:{line}"),
-                _ => absolute.clone(),
-            });
-            result.file_path = Some(absolute);
-        }
+        result.location = Some(match result.start_line {
+            Some(line) if line > 0 => format!("{absolute}:{line}"),
+            _ => absolute.clone(),
+        });
+        result.file_path = Some(absolute);
     }
     for path in &mut response.paths {
-        if let Some(absolute) = resolve_to_absolute_path(path, folder_path) {
-            *path = absolute.to_string_lossy().to_string();
+        if let Some(absolute) = same_file(path) {
+            *path = absolute;
         }
     }
 }
 
+/// Resolve all paths in a search response to absolute local paths.
+/// Drops paths that cannot be resolved and returns diagnostics about dropped paths.
 pub fn resolve_search_paths(response: &mut SearchResponse, folder_path: &str) -> Vec<String> {
     let mut dropped_paths = Vec::new();
     let usable_root = usable_folder_root(folder_path);

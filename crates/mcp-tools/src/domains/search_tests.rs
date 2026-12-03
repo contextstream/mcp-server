@@ -8904,10 +8904,13 @@ mod scope_widening_tests {
         // An exact-text row's verified line is its `snippet`.
         assert_eq!(rows[0]["snippet"], "indexed quasarTune");
         assert_eq!(rows[1]["start_line"], 3);
-        assert!(rows[2]["file_path"]
-            .as_str()
-            .unwrap()
-            .ends_with("/deleted.js"));
+        // A file the checkout does not hold keeps the index's path; one it
+        // holds is that same file, made absolute.
+        assert_eq!(rows[2]["file_path"], "deleted.js");
+        assert_eq!(
+            rows[0]["file_path"],
+            temp.path().join("quasar.js").to_string_lossy().as_ref()
+        );
         assert_eq!(structured["total"], 3);
     }
 
@@ -13030,13 +13033,18 @@ mod scope_widening_tests {
                 return (200, project_body(project, workspace));
             }
             if line.contains("/search/") {
-                // A refactor row's content is its one usage line; these are
-                // long, so the structured half is cut.
+                // A refactor row's content is its one usage line, shown as
+                // one bounded window; the rows' metadata is large, so the
+                // structured half is cut while the text half is not.
                 let rows: Vec<Value> = (0..30)
                     .map(|n| {
                         json!({"id": format!("r{n}"), "file_path": format!("src/use_{n:03}.rs"),
                                "start_line": 1, "score": 1.0,
-                               "content": format!("cursor_note_fn({n}); {}", "q".repeat(1_200))})
+                               "content": format!("cursor_note_fn({n}); {}", "q".repeat(1_200)),
+                               "metadata": {"search_mode": "refactor", "word_boundary": true,
+                                            "symbol": "s".repeat(500),
+                                            "path": "p".repeat(500),
+                                            "content_hash": "0".repeat(500)}})
                     })
                     .collect();
                 return (
@@ -17823,6 +17831,57 @@ mod scope_widening_tests {
             for name in ["lock-key", "Type::member", "$name", "naïveUser"] {
                 assert!(!is_api_bare_identifier(name), "{name}");
             }
+        }
+
+        /// The complete answer and the verbose dump of a line-row answer keep
+        /// a linked workspace's rows as places: where each is and whose, and
+        /// no text, also when no report of the workspace lists them.
+        #[test]
+        fn a_line_row_answer_keeps_linked_rows_as_places() {
+            let mut answer = json!({"linked_results": [{
+                "id": "l1", "file_path": "lnk/y.go", "start_line": 5,
+                "content": "LINKEDTEXT", "snippet": "LINKEDTEXT", "title": "LINKEDTEXT",
+                "highlights": ["LINKEDTEXT"],
+                "metadata": {"linked": true, "workspace_name": "Linked",
+                             "snippet": "LINKEDTEXT", "chunk_name": "LINKEDTEXT"}}]});
+            linked_rows_as_places(&mut answer);
+            assert_eq!(
+                answer,
+                json!({"linked_results": [{"id": "l1", "file_path": "lnk/y.go", "start_line": 5,
+                    "metadata": {"linked": true, "workspace_name": "Linked"}}]})
+            );
+        }
+
+        /// The window a long line row shows holds its match with a character
+        /// on each side it cuts, at most 120 characters (more only for a wider
+        /// match), and the match is found where it is in the line, ignoring
+        /// case only when asked.
+        #[test]
+        fn a_line_row_window_holds_its_match() {
+            let line = format!("{}lockKey(){}", "a".repeat(300), "b".repeat(300));
+            let at = exhaustive_match_at(&line, "lockKey", false).unwrap();
+            assert_eq!(&line[at.0..at.1], "lockKey");
+            let (window, start_cut, end_cut) = line_row_window(&line, at, false, false);
+            assert!(start_cut && end_cut);
+            assert_eq!(window.chars().count(), 120);
+            assert!(window.contains("alockKey()b"), "{window}");
+            // At the end of the line nothing is cut there.
+            let line = format!("{} lockKey();", "x".repeat(700));
+            let at = refactor_usage_at(&line, "lockKey", false, false).unwrap();
+            let (window, start_cut, end_cut) = line_row_window(&line, at, false, false);
+            assert!(start_cut && !end_cut);
+            assert!(window.ends_with(" lockKey();"), "{window}");
+            // A short line is whole, with the API's own cuts.
+            let (window, start_cut, end_cut) = line_row_window("lockKey()", (0, 7), true, false);
+            assert_eq!(
+                (window.as_str(), start_cut, end_cut),
+                ("lockKey()", true, false)
+            );
+            // Case is ignored only when the answer says so, on the line as written.
+            let line = "let ÉTAT = LockKey();";
+            assert_eq!(exhaustive_match_at(line, "lockkey", false), None);
+            let at = exhaustive_match_at(line, "lockkey", true).unwrap();
+            assert_eq!(&line[at.0..at.1], "LockKey");
         }
 
         /// A row of a line-row answer as the index sends it: path, line, and

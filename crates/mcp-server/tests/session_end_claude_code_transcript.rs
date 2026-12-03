@@ -1,14 +1,7 @@
-//! The `session-end` hook stores a Claude Code session file as it is written (mcp-server ticket
-//! 69d6f22d, found with contextstream ticket c218ccdd).
-//!
-//! Claude Code writes each line as `{"type": "user" | "assistant", "message": {"content": ...}}`,
-//! with text, thinking, `tool_use` and `tool_result` blocks inside `message.content`. The parser read
-//! a top-level `content` and top-level `tool_use` lines instead, found nothing in a real session
-//! file, and so stored no session-end transcript at all.
-//!
-//! `fixtures/claude_code_edit_session.jsonl` keeps the shape of a real one-prompt session that read
-//! and edited a file (every line type, block type, tool name and the order of a real file), with
-//! all of its text, inputs, results and paths replaced by placeholders.
+//! The session-end hook reads text, thinking, tool calls and tool results
+//! from nested `message.content` blocks in a Claude Code transcript.
+//! Reading only top-level content would silently discard the conversation.
+//! The fixture covers a turn that reads and edits a file.
 #![cfg(unix)]
 
 use axum::{body::Bytes, http::StatusCode, routing::any, Router};

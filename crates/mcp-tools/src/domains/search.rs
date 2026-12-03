@@ -14648,7 +14648,7 @@ impl SearchTool {
             project_id: None,
             // Durable session identity so the backend can rehydrate the
             // session's init-resolved scope when no project id survives the
-            // gateway's in-memory state (audit 2026-07-17).
+            // gateway's in-memory state.
             session_id: state
                 .session_id
                 .clone()

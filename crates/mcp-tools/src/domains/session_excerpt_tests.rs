@@ -3,7 +3,7 @@
 //! much is shown. `session(action="ground")` lists decisions and docs with
 //! the same code. No recalled row names a call.
 //!
-//! The rows are in the shape recorded from the API (`excerpt_test_support`).
+//! Shared fixtures exercise the API response format.
 
 use super::format_recall_augmented_text;
 use crate::domains::excerpt_test_support::{
@@ -13,7 +13,7 @@ use crate::domains::excerpt_test_support::{
 };
 use serde_json::{json, Value};
 
-/// 132 characters, as the recorded query was.
+/// A multi-word query to exercise the recall answer budget.
 const QUERY: &str = "When the option to require linear history was added to branch protection, can a forced merge get around it, and why was that decided";
 
 const EVENTS_NOTE: &str =
@@ -46,9 +46,8 @@ fn recalled(items: &[Value], decisions: &[Value], docs: &[Value]) -> String {
 
 #[test]
 fn the_recorded_recall_shows_the_decision_whole() {
-    // The recorded answer: the event and the node of one decision of 400
-    // characters, and the decision under "related decisions". It showed the
-    // first 200 characters twice, each cut inside a word: 1,092 characters.
+    // The event, node and related decision describe the same decision.
+    // Preserve its complete text when those rows fit in the answer.
     assert_eq!(QUERY.chars().count(), 132);
     let details = recorded_length_text();
     let text = format_recall_augmented_text(
@@ -58,7 +57,7 @@ fn the_recorded_recall_shows_the_decision_whole() {
         &[],
         &[],
     );
-    assert_eq!(text.chars().count(), 1_492, "1,092 before");
+    assert_eq!(text.chars().count(), 1_492, "full decision in recall");
     assert_eq!(
         text,
         format!(

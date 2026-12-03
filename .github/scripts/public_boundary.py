@@ -31,6 +31,7 @@ EXCLUDED_TOP_LEVEL = {
 }
 SOURCE_SUFFIXES = {
     ".json",
+    ".jsonl",
     ".js",
     ".lock",
     ".md",
@@ -46,6 +47,11 @@ SOURCE_SUFFIXES = {
 }
 FORBIDDEN_SOURCE_PATTERNS = {
     "private search/storage implementation": re.compile(r"\b(?:Voyage|Neo4j|Qdrant)\b", re.IGNORECASE),
+    "private recording": re.compile(
+        r"\bFilm\s+\d+\b|(?i:\b(?:scorecards?|take\s+r\d+|recorded\s+(?://[/!]?\s*)?sessions?)\b|"
+        r"\b(?:one session|sessions with these rules)\s+(?:made|spent|took|used|cost|needed)"
+        r"\s+\d[\d,.]*\s+(?:(?:tool )?calls?|seconds?|s|tokens?)\b)"
+    ),
     "private edge implementation": re.compile(r"Cloudflare\s+edge", re.IGNORECASE),
     "excluded Atlas crate": re.compile(r"mcp[-_]atlas[-_]products"),
     "excluded Atlas feature": re.compile(r"atlas-products"),
@@ -69,6 +75,25 @@ FORBIDDEN_SOURCE_PATTERNS = {
     "internal implementation plan id": re.compile(
         r"\b(?:plan|Plans?)\s+[0-9a-f]{8}\b", re.IGNORECASE
     ),
+}
+# Public studio copy describes what the recorder does and what it may spend.
+# Allow only those phrases so the surrounding source still gets checked.
+PRODUCT_RECORDING_PHRASES = {
+    "CHANGELOG.md": (
+        "the MCP their recorded session uses",
+        "a recorded session's go-ahead is typed by a script",
+        "a recorded session never emails anyone",
+    ),
+    "crates/mcp-tools/src/domains/studio/words.rs": ("Cutting the recorded sessions into the film",),
+    "crates/mcp-tools/src/go_ahead.rs": (
+        "the MCP their recorded session uses",
+        "a recorded session never emails anyone",
+    ),
+    "crates/mcp-tools/src/spend.rs": (
+        "recorded session uses (0 for every film",
+        "in a recorded session the person's go-ahead is typed by a script",
+    ),
+    "crates/mcp-types/src/config.rs": ("a recorded session can spend nothing above",),
 }
 UUID_LITERAL = re.compile(
     r"\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-"
@@ -207,6 +232,9 @@ def verify_paths_and_source(root: Path) -> None:
             if label == "private search/storage implementation":
                 # Negative disclosure assertions test API descriptions rather than publish copy.
                 inspected = re.sub(r'(?m)^\s*assert!\(!low\.contains\("(?:voyage|qdrant)"\).*\n?', "", contents)
+            if label == "private recording":
+                for phrase in PRODUCT_RECORDING_PHRASES.get(relative.as_posix(), ()):
+                    inspected = inspected.replace(phrase, "")
             if pattern.search(inspected):
                 violations.append(f"{relative}: {label}")
         unknown_uuids = sorted(

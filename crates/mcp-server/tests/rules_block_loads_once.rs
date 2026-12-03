@@ -1,12 +1,10 @@
-//! The managed ContextStream block reaches each session once (2026-11-03).
+//! The managed ContextStream block reaches each session once.
 //!
 //! In a set-up checkout Claude Code loads `~/.claude/CLAUDE.md` and the
 //! checkout's project block (`.claude/rules/contextstream.md`; a project
 //! `CLAUDE.md` until 1.0.131); Codex loads `~/.codex/AGENTS.md` and the
-//! checkout's `AGENTS.md`. `update-rules` wrote the whole block into both, so every session
-//! in the project carried it twice (about 45 KB for Claude Code, 58 KB for
-//! Codex, whose 32 KiB project-doc limit then also cut off the checkout's own
-//! instructions after it). Now the global file holds the block and the
+//! checkout's `AGENTS.md`. Duplicate rules can push contributor instructions past
+//! Codex's 32 KiB project-doc limit. The global file holds the block and the
 //! project's file only the project's identity, unless an editor would then miss
 //! the block.
 #![cfg(unix)]
@@ -104,12 +102,8 @@ fn a_claude_code_session_in_a_set_up_checkout_loads_the_block_once() {
     assert_eq!(read(&project.join(CLAUDE_PROJECT_RULES)), local);
 }
 
-/// Film 3, 2026-12-01: go-gitea/gitea keeps its contributor rules in
-/// `AGENTS.md`. Setup created a project `CLAUDE.md` holding only the
-/// ContextStream project block, and Claude Code, which reads `AGENTS.md` only
-/// in a project with no `CLAUDE.md`, stopped loading Gitea's rules: three
-/// sessions without ContextStream loaded them, six with it did not. A rules
-/// refresh now repairs such an install.
+/// A managed-only project `CLAUDE.md` hides the repository's `AGENTS.md` from Claude Code.
+/// Refreshing the rules must restore access to the contributor instructions.
 #[test]
 fn update_rules_gives_a_repository_its_agents_md_back() {
     let temp = tempfile::tempdir().unwrap();
@@ -354,11 +348,8 @@ fn machine_keeping_the_rules_in_project_files(
     (home, project)
 }
 
-/// The Mac, 2026-11-03: its global rules files were left without the block,
-/// so the checkout's files held it. 1.0.62's `update`, run outside the
-/// checkout, put the block back into the global files, and every session in
-/// the checkout loaded it twice again. Now each editor's block stays where it
-/// is.
+/// When project files supply the rules, a refresh outside the checkout must
+/// leave them there so each session loads the block only once.
 #[test]
 fn update_leaves_the_rules_in_project_files_when_the_global_files_hold_none() {
     let temp = tempfile::tempdir().unwrap();
@@ -438,11 +429,7 @@ fn the_header_choice_puts_the_block_back_in_the_global_file() {
     );
 }
 
-/// The Mac, 2026-11-04: `update` run in HOME took HOME for a set-up project,
-/// since the global files live there, and wrote HOME's project header into
-/// `~/.claude/CLAUDE.md`, which is also Claude Code's project path
-/// `.claude/CLAUDE.md` for a project at HOME. HOME is no project: its global
-/// files stay as they are and no `~/CLAUDE.md` appears.
+/// Refreshing from HOME must preserve global rules and avoid creating project rules there.
 #[test]
 fn a_rules_refresh_in_the_home_folder_writes_no_project_rules() {
     let temp = tempfile::tempdir().unwrap();

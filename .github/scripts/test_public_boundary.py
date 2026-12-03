@@ -18,6 +18,38 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 
 
 class PublicBoundaryTest(unittest.TestCase):
+    def test_private_recording_references_are_rejected(self) -> None:
+        cases = (
+            ("source.rs", "/// Film 42: an edit waits for upload."),
+            ("tests/example.rs", 'assert!(ok, "see take r42");'),
+            ("test/example.txt", "One session spent 42 seconds waiting."),
+            ("fixture.md", "Sessions with these rules used 42 tokens."),
+            ("wrapped.rs", "/// A recorded\n/// session took too long."),
+            ("fixture.txt", "search scorecard"),
+            ("fixture.jsonl", '{"note": "In recorded sessions this happened."}'),
+            ("CHANGELOG.md", "- A recorded session made 42 tool calls."),
+        )
+        for filename, contents in cases:
+            with self.subTest(filename=filename), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                path = root / filename
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(contents, encoding="utf-8")
+                with self.assertRaisesRegex(boundary.BoundaryError, "private recording"):
+                    boundary.verify_paths_and_source(root)
+
+    def test_product_film_wording_is_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "crates/mcp-tools/src/domains/studio/words.rs"
+            path.parent.mkdir(parents=True)
+            product_copy = "Make a film. Cutting the recorded sessions into the film."
+            path.write_text(product_copy, encoding="utf-8")
+            boundary.verify_paths_and_source(root)
+            path.write_text(product_copy + " See take r42.", encoding="utf-8")
+            with self.assertRaisesRegex(boundary.BoundaryError, "private recording"):
+                boundary.verify_paths_and_source(root)
+
     def test_private_search_names_are_rejected_in_public_comments_and_copy(self) -> None:
         for name in ("Voyage", "neo4j", "QDRANT"):
             with tempfile.TemporaryDirectory() as temporary:

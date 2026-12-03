@@ -1538,9 +1538,7 @@ const CODEX_EVENT_HOOK: &str = "run-progress";
 const CODEX_NOTICE_HOOK: &str = "mid-run-notices";
 
 /// A hook input as Codex 0.169 sends it: Claude Code's fields, and the pair
-/// of `turn_id` and `model` that tells Codex from Claude Code. The shapes in
-/// this section are the ones a real `codex exec` session handed these hooks
-/// (2026-11-18, Codex 0.169.0 against the hosted server): an MCP tool as
+/// of `turn_id` and `model` that identifies Codex. An MCP tool arrives as
 /// `mcp__contextstream__<tool>` with `_meta`, `content`, `isError` and
 /// `structuredContent` in its result, a shell command as `Bash` with its
 /// output as plain text, and `Stop` with `stop_hook_active` and

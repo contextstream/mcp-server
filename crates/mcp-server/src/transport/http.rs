@@ -3972,7 +3972,7 @@ pub async fn auth_middleware(
     // request-unique bucket that is discarded after the response. Without
     // legacy partitioning, two sessions of one user (an editor session and a
     // background agent) share one bucket and silently rescope each other's
-    // folder/workspace/project (audit 2026-07-17). The auth identity stays in
+    // folder/workspace/project. The auth identity stays in
     // the key, so one tenant can never reach another tenant's bucket even on
     // session-id collision.
     let stateless_transport = protocol_header_uses_stateless_contract(&headers);

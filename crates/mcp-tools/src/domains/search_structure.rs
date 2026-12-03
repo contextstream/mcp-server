@@ -721,6 +721,26 @@ mod tests {
                 false,
             ),
             ("who calls scope::dedup", "scope::dedup", false, false),
+            // After a file's path the name is code, whatever its letters.
+            (
+                "who calls store/repo.go::Repo.Save",
+                "store/repo.go::Repo.Save",
+                true,
+                true,
+            ),
+            (
+                "who calls src/app/api/items/route.ts::GET",
+                "src/app/api/items/route.ts::GET",
+                true,
+                true,
+            ),
+            (
+                "who calls render.py::Renderer.html",
+                "render.py::Renderer.html",
+                true,
+                true,
+            ),
+            ("who calls main.go::RUN()", "main.go::RUN", true, true),
         ] {
             assert_eq!(
                 asked(query),
@@ -736,10 +756,14 @@ mod tests {
             "who calls config.go",
             "who calls App.prod.ini",
             "who calls Repo.Save",
-            "who calls store/repo.go::Repo.Save",
+            "who calls Renderer.html",
             "who calls README",
             "who calls API_KEY()",
-            "who calls route.ts::GET",
+            "who calls GET",
+            "who calls src/api::GET",
+            "who calls ../route.ts::GET",
+            "who calls route.ts::",
+            "who calls route.ts::GET-items",
             "who calls src/api/routes",
             "who calls src/api::save_all",
             "who calls ../repo.go::save_all",
@@ -857,7 +881,11 @@ mod tests {
                 data.insert(key.to_string(), value.clone());
             }
             let miss = callers_page(&by_name("save"), &answer, 0).unwrap_err();
-            assert_eq!(miss, GraphFallback::NotCertain.into(), "{key}: {value}");
+            assert_eq!(
+                (miss.why, miss.note),
+                (GraphFallback::NotCertain, None),
+                "{key}: {value}"
+            );
         }
         for (field, value) in [
             ("file_path", json!("")),

@@ -11086,13 +11086,18 @@ mod scope_widening_tests {
             }
             if line.contains("/search/") {
                 let answer = if body.contains("quasar_tune") {
-                    // The API's `minimal` row: the line's text is its snippet.
+                    // The API's `minimal` row of a literal scan: the line's
+                    // text is its snippet.
                     json!({
                         "results": [
                             {"location": "src/a.rs:3", "file_path": "src/a.rs", "start_line": 3,
                              "snippet": "    let n = quasar_tune();", "score": 1.0},
                         ],
                         "total": 1,
+                        "fallback_used": false, "fallback_reason": "exact_literal",
+                        "literal_match": {"found": true, "complete": true, "lines": 1, "files": 1,
+                            "case_sensitive": true, "whole_query": true, "text": "quasar_tune",
+                            "statement": "Every committed indexed file was checked. 1 line(s) in 1 file(s) contain the text exactly (case-sensitive)."},
                     })
                 } else if body.contains("rows_only_fn") || body.contains("stray_row_fn") {
                     json!({"results": [{"id": "", "file_path": "src/a.rs", "start_line": 7}], "total": 1})
@@ -16305,6 +16310,7 @@ mod scope_widening_tests {
                              "snippet": "quasar_tune()", "score": 1.0},
                         ],
                         "total": 2,
+                        "fallback_used": false, "fallback_reason": "exact_literal",
                         "literal_match": {"found": true, "complete": true, "lines": 2, "files": 2,
                             "case_sensitive": true, "whole_query": true, "text": "quasar_tune",
                             "statement": "Every committed indexed file was checked. 2 line(s) in 2 file(s) contain the text exactly (case-sensitive)."},
@@ -16910,6 +16916,7 @@ mod scope_widening_tests {
                 "lockKeyNine" => 9,
                 "lockKeyTwentyFour" => 24,
                 "lockKeyMany" => 137,
+                "lockKeyLong" => 3,
                 _ => 0,
             }
         }
@@ -16922,8 +16929,12 @@ mod scope_widening_tests {
             12 + n * 7
         }
 
-        /// The line as it is in the file: indented with tabs.
+        /// The line as it is in the file: indented with tabs. The second
+        /// line of `lockKeyLong` holds the text past its 100th character.
         fn hit_text(query: &str, n: usize) -> String {
+            if query == "lockKeyLong" && n == 1 {
+                return format!("\tlog.Printf(\"{}\", {query}(repoID))", "y".repeat(110));
+            }
             format!("\t\tkey := {query}(repoID, {n})")
         }
 
@@ -16949,6 +16960,9 @@ mod scope_widening_tests {
                 }
                 let request: Value = serde_json::from_str(body).unwrap_or_default();
                 let query = request["query"].as_str().unwrap_or_default().to_string();
+                if exhaustive && query == "handle_.*" {
+                    return (200, pattern_lane_answer());
+                }
                 let total = hits_of(&query);
                 let files = total.div_ceil(3);
                 let include_content = request["include_content"].as_bool() == Some(true);
@@ -17040,6 +17054,31 @@ mod scope_widening_tests {
             })
         }
 
+        /// What the exhaustive route answers for a one-token regex: it goes
+        /// to the API's pattern path, not the literal scan. A content row's
+        /// `start_line` is the matching line and its content a window that
+        /// starts two lines above it; `minimal` keeps that window's first 100
+        /// characters. Here the line two above is longer than 100, so the
+        /// snippet is one line and it is not the matching line. The answer
+        /// carries no `literal_match`, and its `fallback_reason` is the
+        /// pattern path's own.
+        fn pattern_lane_answer() -> String {
+            let above = format!("    // {}", "w".repeat(120));
+            let window = format!(
+                "{above}\n    let routes = vec![];\n    handle_request(ctx)\n    handle_reply(ctx)\n}}"
+            );
+            json!({"success": true, "data": {
+                "results": [
+                    {"location": "src/router.rs:40", "file_path": "src/router.rs",
+                     "start_line": 40, "snippet": api_snippet(&window), "score": 0.5},
+                ],
+                "total": 1, "query_time_ms": 21, "has_more": false,
+                "project_index_state": "ready", "index_generation": 7, "scope_valid": true,
+                "fallback_used": true, "fallback_reason": "bm25_primary",
+            }})
+            .to_string()
+        }
+
         async fn ask(arguments: Value) -> (String, Value, Vec<Value>) {
             let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
             let server = RoutedServer::spawn(exact_route(project, workspace));
@@ -17124,11 +17163,92 @@ mod scope_widening_tests {
             assert!(first.contains("offset=15, limit=9"), "{text}");
             assert!(text.contains(&grep_row("lockKeyTwentyFour", 14)), "{text}");
 
-            // A set larger than the first answer.
+            // A set larger than the first answer: the next call asks for
+            // no more than one answer carries (50), and says so.
             let (text, _, _) = ask(json!({"query": "lockKeyMany", "mode": "exhaustive"})).await;
             let first = text.lines().next().unwrap_or_default();
             assert!(first.starts_with("50 of 137 results"), "{text}");
-            assert!(first.contains("offset=50, limit=87"), "{text}");
+            assert!(
+                first.contains("The next 50 of the other 87: offset=50, limit=50."),
+                "{text}"
+            );
+            let (text, _, _) =
+                ask(json!({"query": "lockKeyMany", "mode": "exhaustive", "limit": 20})).await;
+            let first = text.lines().next().unwrap_or_default();
+            assert!(first.starts_with("20 of 137 results"), "{text}");
+            assert!(
+                first.contains("The next 50 of the other 117: offset=20, limit=50."),
+                "{text}"
+            );
+        }
+
+        /// An exhaustive query the API answers on its pattern path (a
+        /// one-token regex) is not a literal scan: its rows are places only,
+        /// as before, never a neighbouring line shown as the match.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_pattern_routed_exhaustive_answer_shows_places_only() {
+            let (text, structured, _) =
+                ask(json!({"query": "handle_.*", "mode": "exhaustive"})).await;
+            let row = text
+                .lines()
+                .find(|line| line.contains("src/router.rs:40"))
+                .unwrap_or_else(|| panic!("{text}"));
+            assert!(!row.contains("www"), "{text}");
+            assert!(!text.contains("// www"), "{text}");
+            assert!(
+                structured["results"][0].get("snippet").is_none(),
+                "{structured}"
+            );
+        }
+
+        /// A line whose text is past the 100 characters the API sends shows
+        /// its place only, and the first line says why.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_row_cut_before_its_match_shows_its_place_only() {
+            let (text, structured, _) =
+                ask(json!({"query": "lockKeyLong", "mode": "exhaustive"})).await;
+            let first = text.lines().next().unwrap_or_default();
+            assert!(first.starts_with("3 results"), "{text}");
+            assert!(first.contains("1 row shows its place only"), "{text}");
+            assert!(
+                text.contains(&format!("\n2. {}:{}\n", hit_path(1), hit_line(1))),
+                "{text}"
+            );
+            assert!(text.contains(&grep_row("lockKeyLong", 0)), "{text}");
+            assert!(text.contains(&grep_row("lockKeyLong", 2)), "{text}");
+            assert!(!text.contains("yyyy"), "{text}");
+            assert!(
+                structured["results"][1].get("snippet").is_none(),
+                "{structured}"
+            );
+        }
+
+        /// A search_limit the client or workspace set wins over the first
+        /// page of 50; only the default becomes 50.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_configured_search_limit_bounds_the_first_page() {
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let server = RoutedServer::spawn(exact_route(project, workspace));
+            let (tool, session) = gateway_tool(&server.base_url);
+            session
+                .update_scope(Some(workspace), Some(project), None)
+                .await;
+            let configured = mcp_types::config::ConfigOverride {
+                search_limit: Some(5),
+                ..Default::default()
+            };
+            let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                mcp_client::run_with_config_override(configured, || {
+                    tool.execute(json!({"query": "lockKeyTwentyFour", "mode": "exhaustive"}))
+                })
+            })
+            .await
+            .expect("the search answers");
+            let bodies = server.search_bodies();
+            assert_eq!(bodies[0]["limit"], 5, "{}", bodies[0]);
+            let first = text_of(&result).lines().next().unwrap_or_default().to_string();
+            assert!(first.starts_with("5 of 24 results"), "{first}");
+            assert!(first.contains("The other 19: offset=5, limit=19."), "{first}");
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -17257,15 +17377,20 @@ mod scope_widening_tests {
             );
         }
 
+        /// The description says what is exactly true of the two modes: every
+        /// line that contains a text is exhaustive, every usage of an
+        /// identifier is refactor. It sends no callers question anywhere.
         #[test]
-        fn the_description_says_which_mode_answers_who_calls() {
+        fn the_description_names_the_mode_for_every_line_and_every_usage() {
             let description = SEARCH_TOOL_DESCRIPTION.to_lowercase();
+            assert!(!description.contains("who calls"), "{description}");
             let line = description
                 .split(". ")
-                .find(|sentence| sentence.contains("who calls"))
+                .find(|sentence| sentence.contains("every line that contains"))
                 .unwrap_or_else(|| panic!("{SEARCH_TOOL_DESCRIPTION}"));
-            assert!(line.contains("every place"), "{line}");
             assert!(line.contains("exhaustive"), "{line}");
+            assert!(line.contains("every usage of an identifier"), "{line}");
+            assert!(line.contains("refactor"), "{line}");
             assert!(SEARCH_TOOL_DESCRIPTION.chars().count() <= 1024);
         }
     }

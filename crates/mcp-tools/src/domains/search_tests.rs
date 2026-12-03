@@ -12928,6 +12928,64 @@ mod scope_widening_tests {
         assert!(bytes <= 1_800, "{bytes} bytes: {structured}");
     }
 
+    /// When only the structured half of a refactor page is cut (it drops the
+    /// API's cursor, which would skip the rows left out) while the text is
+    /// not, the text does not send the caller to that cursor: it says where
+    /// to continue instead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_text_never_points_at_a_cursor_the_structured_half_dropped() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                let rows: Vec<Value> = (0..30)
+                    .map(|n| {
+                        let body: String =
+                            (0..20).map(|_| format!("{}\n", "q".repeat(58))).collect();
+                        json!({"id": format!("r{n}"), "file_path": format!("src/use_{n:03}.rs"),
+                               "start_line": 1, "score": 1.0,
+                               "content": format!("cursor_note_fn({n});\n{body}")})
+                    })
+                    .collect();
+                return (
+                    200,
+                    json!({"results": rows, "total": 400, "has_more": true,
+                           "next_cursor": "rf2.opaque.cursor"})
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "cursor_note_fn", "mode": "refactor",
+                                "output_format": "full", "limit": 30}))
+        })
+        .await
+        .expect("the search answers");
+        let text = text_of(&result);
+        let structured = result.structured_content.clone().expect("structured");
+        let tail = &text[text.len().saturating_sub(500)..];
+        // The text listed its rows; the structured half was cut.
+        assert!(
+            !text.contains("omitted to stay within the output budget"),
+            "{tail}"
+        );
+        assert!(
+            structured.get("next_cursor").is_none(),
+            "{}",
+            structured["structured_budget"]
+        );
+        let next = structured["next_offset"].as_u64().expect("next offset");
+        assert!(!text.contains("structured `next_cursor`"), "{tail}");
+        assert!(text.contains(&format!("offset={next}")), "{tail}");
+    }
+
     /// An exhaustive search of an identifier that names no format resolves
     /// to `minimal`: the compact answer follows the format the search
     /// resolved to, so its rows carry no text.

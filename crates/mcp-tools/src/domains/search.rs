@@ -2920,6 +2920,7 @@ fn budget_search_tool_payload_at_limit(
     if let Some(page) = page.as_ref() {
         settle_cut_continuation(&mut structured, page, &rows_before, paths_before);
     }
+    let text = retarget_cursor_note(text, &structured);
     strip_api_row_tags(&mut structured);
     (text, structured)
 }
@@ -11958,10 +11959,27 @@ fn normalize_count_index_trust(result: &mut SearchResponse, output_format: Optio
     result.result_generation_max = None;
 }
 
+/// The text's line that sends the caller to the API's refactor cursor.
+const REFACTOR_CURSOR_NOTE: &str = "[CONTINUATION] More refactor matches are available. Repeat the same mode=\"refactor\" search using the structured `next_cursor` value as `cursor`.";
+
 fn refactor_cursor_continuation_note(result: &SearchResponse) -> Option<&'static str> {
-    result.next_cursor.as_ref().map(|_| {
-        "[CONTINUATION] More refactor matches are available. Repeat the same mode=\"refactor\" search using the structured `next_cursor` value as `cursor`."
-    })
+    result.next_cursor.as_ref().map(|_| REFACTOR_CURSOR_NOTE)
+}
+
+/// When the structured cut dropped the API's cursor (it would skip the rows
+/// the cut left out), the text no longer sends the caller to it: it says
+/// where to continue instead.
+fn retarget_cursor_note(text: String, structured: &Value) -> String {
+    if structured.get("next_cursor").is_some() || !text.contains(REFACTOR_CURSOR_NOTE) {
+        return text;
+    }
+    let instead = match structured.get("next_offset").and_then(Value::as_i64) {
+        Some(next) => format!(
+            "[CONTINUATION] This page was cut for size: repeat the same mode=\"refactor\" search with offset={next} for the rest (the API's cursor would skip the rows left out)."
+        ),
+        None => "[CONTINUATION] This page was cut for size: ask again with a smaller limit to page through the rest (the API's cursor would skip the rows left out).".to_string(),
+    };
+    text.replace(REFACTOR_CURSOR_NOTE, &instead)
 }
 
 fn result_symbol_text(item: &mcp_types::api::SearchResult) -> String {

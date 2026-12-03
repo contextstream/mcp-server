@@ -14,11 +14,14 @@
 //!   calls to the functions named X; a target written as the graph's id
 //!   (`path/to/file.go::X`) addresses one function.
 //! - impact: the graph's impact analysis (`/graph/impact-analysis`) asked
-//!   for a `modify` change, ten levels: every function on a path of callers
-//!   up to ten calls away, one row per function (file and name; the
-//!   endpoint gives no line), sorted, without X itself, and the modules on
-//!   those paths counted. (Its default change type, `modify_signature`,
-//!   returns the direct callers only.)
+//!   for a `modify` change, three levels: every function on a path of
+//!   callers up to three calls away, one row per function (file and name;
+//!   the endpoint gives no line), sorted, without X itself, and the modules
+//!   on those paths counted. (Its default change type, `modify_signature`,
+//!   returns the direct callers only. The walk enumerates caller paths,
+//!   every length up to the depth asked, so ten levels, the API's maximum,
+//!   has no known bound on a real project: not asked until the API bounds
+//!   it.)
 //!
 //! One API request each, plus the graph's build status at most once a
 //! minute per project. The graph answers only what it can answer for sure;
@@ -49,8 +52,9 @@ pub(crate) use crate::domains::search_query_kind::{
 /// The most rows the usages endpoint returns (it clamps to 1..=100).
 pub(crate) const GRAPH_USAGES_LIMIT: i64 = 100;
 
-/// How many levels of callers an impact answer walks (the API's maximum).
-pub(crate) const GRAPH_IMPACT_DEPTH: i64 = 10;
+/// How many levels of callers an impact answer walks. The API walks up to
+/// ten, enumerating every caller path, which has no known bound at ten.
+pub(crate) const GRAPH_IMPACT_DEPTH: i64 = 3;
 
 /// How long a graph status read is trusted for one project.
 const GRAPH_STATUS_TTL: Duration = Duration::from_secs(60);
@@ -415,7 +419,7 @@ impl StructureAnswer {
                     "modules"
                 };
                 format!(
-                    "From the code graph: changing {} affects {count} {functions} and {} {modules}: its callers and theirs, up to ten calls away, by the graph's impact analysis{more}.\n",
+                    "From the code graph: changing {} affects {count} {functions} and {} {modules}: its callers and theirs, up to three calls away, by the graph's impact analysis{more}.\n",
                     self.what(),
                     self.modules
                 )

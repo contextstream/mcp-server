@@ -1298,11 +1298,11 @@ async fn what_cannot_be_right_is_refused_before_anything_is_sent() {
         // one meant, and so is a field Jira lists do not take.
         (
             json!({"action": "run", "question_id": q, "source": {"kind": "Jira-Cloud"}}),
-            "source.kind \"Jira-Cloud\" is not one of: rows, csv, audience, sheet, excel, notion, linear, issues, jira, mail. Did you mean \"jira\"?",
+            "source.kind \"Jira-Cloud\" is not one of: rows, csv, audience, sheet, excel, notion, linear, issues, jira, mail, table. Did you mean \"jira\"?",
         ),
         (
             json!({"action": "run", "question_id": q, "source": {"kind": "Mailbox", "address": "ada@acme.dev"}}),
-            "source.kind \"Mailbox\" is not one of: rows, csv, audience, sheet, excel, notion, linear, issues, jira, mail. Did you mean \"mail\"?",
+            "source.kind \"Mailbox\" is not one of: rows, csv, audience, sheet, excel, notion, linear, issues, jira, mail, table. Did you mean \"mail\"?",
         ),
         (
             json!({"action": "describe", "question_id": q, "source": {"kind": "mail"}}),
@@ -2548,4 +2548,97 @@ async fn only_not_switched_on_takes_the_tool_out() {
             assert_eq!(gate.fresh(&key), known, "{arguments}");
         }
     }
+}
+
+// ============================================================================
+// Decision tables
+// ============================================================================
+
+#[tokio::test]
+async fn tables_lists_the_workspaces_decision_tables_and_how_to_run_over_one() {
+    let f = Fixture::new();
+    let table = Uuid::new_v4();
+    let api = Api::start(vec![(
+        "GET /api/v1/decision-tables",
+        200,
+        envelope(json!({"tables": [
+            {"id": table, "workspace_id": f.workspace, "name": "Leads", "row_count": 120,
+             "question_count": 2, "columns": ["company", "notes"], "archived": false},
+            {"id": Uuid::new_v4(), "workspace_id": f.workspace, "name": "Last year", "row_count": 3,
+             "question_count": 0, "columns": ["company"], "archived": true},
+        ]})),
+    )])
+    .await;
+    let result = f
+        .tool(&api)
+        .execute(json!({"action": "tables", "archived": true, "limit": 5}))
+        .await
+        .expect("tables");
+    let seen = only(&api);
+    assert_eq!(seen.method, "GET");
+    assert_eq!(
+        seen.target,
+        format!(
+            "/api/v1/decision-tables?workspace_id={}&archived=true&limit=5",
+            f.workspace
+        )
+    );
+    let text = text_of(&result);
+    assert!(text.starts_with("[DECISION_TABLES] 2 table(s)."), "{text}");
+    assert!(
+        text.contains(&format!(
+            "Leads (table_id {table}): 120 row(s), 2 question(s); columns: company, notes"
+        )),
+        "{text}"
+    );
+    assert!(text.contains("Last year"), "{text}");
+    assert!(text.contains(", put away"), "{text}");
+    assert!(text.contains(r#"source={"kind": "table""#), "{text}");
+    assert!(result.structured_content.is_some());
+
+    let empty = Api::start(vec![(
+        "GET /api/v1/decision-tables",
+        200,
+        envelope(json!({"tables": []})),
+    )])
+    .await;
+    let result = f
+        .tool(&empty)
+        .execute(json!({"action": "tables"}))
+        .await
+        .expect("tables");
+    assert_eq!(
+        only(&empty).target,
+        format!("/api/v1/decision-tables?workspace_id={}", f.workspace)
+    );
+    assert!(text_of(&result).starts_with("[DECISION_TABLES] No decision tables here."));
+}
+
+#[tokio::test]
+async fn a_run_over_a_decision_table_sends_the_table_and_its_mapping() {
+    let f = Fixture::new();
+    let (w, q) = (f.workspace, f.question);
+    let table = Uuid::new_v4();
+    check(
+        &f,
+        Case {
+            arguments: json!({
+                "action": "run", "question_id": q.to_string(),
+                "source": {"kind": "Table", "table_id": table.to_string()},
+                "mapping": {"company": "Company name"},
+            }),
+            method: "POST",
+            target: format!("/api/v1/questions/{q}/runs"),
+            body: json!({
+                "workspace_id": w,
+                "source": {"kind": "table", "table_id": table},
+                "mapping": {"company": "Company name"},
+                "surface": "mcp",
+            }),
+            status: 202,
+            answer: json!({"run": f.run_view("queued", "table"), "estimate": {"rows": 120}}),
+            says: vec!["started on 120 row(s)"],
+        },
+    )
+    .await;
 }

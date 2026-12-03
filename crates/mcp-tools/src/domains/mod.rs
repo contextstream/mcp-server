@@ -52,6 +52,8 @@ pub mod workspace;
 pub mod workspace_drift;
 
 #[cfg(test)]
+mod capture_reason_tests;
+#[cfg(test)]
 mod coached_rules_tests;
 #[cfg(test)]
 pub(crate) mod excerpt_test_support;

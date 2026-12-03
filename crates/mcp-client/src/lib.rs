@@ -88,6 +88,7 @@ pub use client::{
     // Compliance types
     // Plan params
     CapturePlanParams,
+    CaptureReason,
     // VCS params
     CaptureVcsLocalEventParams,
     CheckoutRoutingScope,

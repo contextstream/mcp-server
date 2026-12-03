@@ -11,9 +11,9 @@ use crate::domains::scope_resolution::{
 use async_trait::async_trait;
 use mcp_client::{
     format_linked_summary, get_task_auth_override, normalize_linked_items_with_allowed_kinds,
-    ContextParams, ContextStreamClient, IngestLocalParams, SearchParams, SearchTranscriptsParams,
-    SessionCaptureParams, SessionGetLessonsParams, SessionInitParams, SessionRecallParams,
-    SessionRestoreContextParams, PLAN_LINKED_ITEM_KINDS,
+    CaptureReason, ContextParams, ContextStreamClient, IngestLocalParams, SearchParams,
+    SearchTranscriptsParams, SessionCaptureParams, SessionGetLessonsParams, SessionInitParams,
+    SessionRecallParams, SessionRestoreContextParams, PLAN_LINKED_ITEM_KINDS,
 };
 use mcp_session::auto_init::{persist_folder_mapping, resolve_workspace};
 use mcp_session::grounding_state;
@@ -10920,6 +10920,76 @@ pub struct SessionCaptureInput {
     /// Passed to the API only when given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_personal: Option<bool>,
+    /// Why a decision was made. Sent with the event, as given, when it is
+    /// not blank.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+    /// What was considered instead. Sent with the event, as given, when the
+    /// list is not empty.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_alternatives",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub alternatives: Option<Vec<Value>>,
+}
+
+/// What kind of JSON value `value` is, for a refusal that must not repeat it.
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// `alternatives` as a list, or as a JSON-encoded string of one. An
+/// alternative is the caller's own text, so a refusal names the kind of
+/// value it got and never the value.
+pub(crate) fn deserialize_alternatives<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<Value>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as DeError;
+
+    let wrong = |got: &str| -> D::Error {
+        DeError::custom(format!(
+            "`alternatives` must be a list of strings (got {got})"
+        ))
+    };
+    match Option::<Value>::deserialize(deserializer)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => Ok(Some(items)),
+        Some(Value::String(text)) => match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Array(items)) => Ok(Some(items)),
+            _ => Err(wrong("a string that is not a JSON list")),
+        },
+        Some(other) => Err(wrong(json_kind(&other))),
+    }
+}
+
+/// Refuses an alternative that is neither a string nor an object with a
+/// string `option` (the two forms the API reads), by its place and kind.
+fn check_alternatives(alternatives: Option<&[Value]>) -> Result<()> {
+    for (at, entry) in alternatives.unwrap_or_default().iter().enumerate() {
+        let reads = match entry {
+            Value::String(_) => true,
+            Value::Object(fields) => fields.get("option").is_some_and(Value::is_string),
+            _ => false,
+        };
+        if !reads {
+            return Err(Error::Validation(format!(
+                "alternatives[{at}] must be a string, or an object with a string `option` (got {})",
+                json_kind(entry)
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// `event_type` as one of the event types memory advertises, `default` when
@@ -10983,6 +11053,7 @@ impl ToolHandler for SessionCaptureTool {
             input.event_type.take(),
             "uncategorized",
         )?);
+        check_alternatives(input.alternatives.as_deref())?;
 
         let mut scope = resolve_write_scope(
             &self.client,
@@ -11005,6 +11076,7 @@ impl ToolHandler for SessionCaptureTool {
             code_refs: input.code_refs,
             is_personal: input.is_personal,
         };
+        let reason = CaptureReason::new(input.rationale, input.alternatives);
         // A snapshot taken without a session_id belongs to the session init
         // started, so `resume` with that id finds it, as the rules describe
         // (#389: it answered "Nothing to resume").
@@ -11019,7 +11091,11 @@ impl ToolHandler for SessionCaptureTool {
         {
             params.session_id = self.session.state().await.session_id;
         }
-        let mut result = match self.client.session_capture(params.clone()).await {
+        let mut result = match self
+            .client
+            .session_capture_with_reason(params.clone(), reason.clone())
+            .await
+        {
             Ok(result) => result,
             Err(err) => {
                 scope = recover_write_scope_after_project_error(
@@ -11032,7 +11108,9 @@ impl ToolHandler for SessionCaptureTool {
                 .await?;
                 params.workspace_id = scope.workspace_id;
                 params.project_id = scope.project_id;
-                self.client.session_capture(params).await?
+                self.client
+                    .session_capture_with_reason(params, reason)
+                    .await?
             }
         };
         crate::domains::memory::ensure_write_answered(&result, "event")?;
@@ -11128,6 +11206,17 @@ impl ToolHandler for SessionCaptureTool {
             )
             .string("title", "Short descriptive title", true)
             .string("content", "Full content/body", true)
+            .string(
+                "rationale",
+                "For a decision: why it was made, as it was stated. Stored with the event. Leave out when no reason was stated.",
+                false,
+            )
+            .array(
+                "alternatives",
+                "For a decision: the options considered and not taken. Stored with the event.",
+                "string",
+                false,
+            )
             .string_enum(
                 "importance",
                 "Importance level",
@@ -17796,7 +17885,7 @@ pub struct SessionInput {
     // create when any of these is present.
     #[serde(default)]
     pub rationale: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    #[serde(default, deserialize_with = "deserialize_alternatives")]
     pub alternatives: Option<Vec<Value>>,
     #[serde(default)]
     pub scope: Option<String>,
@@ -18024,6 +18113,10 @@ impl ToolHandler for SessionTool {
                     provenance: input.provenance,
                     code_refs: input.code_refs,
                     is_personal: input.is_personal,
+                    // A decision that has either went to the typed create
+                    // above; any other capture keeps them on its event.
+                    rationale: input.rationale,
+                    alternatives: input.alternatives,
                 };
                 let tool = SessionCaptureTool::new(self.client.clone(), self.session.clone());
                 tool.execute(serde_json::to_value(&capture_input).unwrap())
@@ -18126,6 +18219,9 @@ impl ToolHandler for SessionTool {
                     provenance: Some(provenance),
                     code_refs: input.code_refs,
                     is_personal: input.is_personal,
+                    // As before: retro_capture does not take these.
+                    rationale: None,
+                    alternatives: None,
                 };
                 let tool = SessionCaptureTool::new(self.client.clone(), self.session.clone());
                 let mut result = tool

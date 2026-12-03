@@ -4010,11 +4010,12 @@ mod tests {
         (
             // New row for saved questions: the `questions` tool; `action` is
             // required. Advanced for `export`, write-back's `attribute`,
-            // `templates`, a trial's `model`, a run's `document` and the
-            // nightly watch (`watch`, `checks`, `take_check` with `check_id`);
-            // additive only (later_inputs_only_add_to_the_questions_schema).
+            // `templates`, a trial's `model`, a run's `document`, the
+            // nightly watch (`watch`, `checks`, `take_check` with `check_id`)
+            // and the decision tables (`tables`); additive only
+            // (later_inputs_only_add_to_the_questions_schema).
             "questions",
-            "add77908c899136a94180de8bccbfc7f5261bb48caf0fb0f392dbb3455742069",
+            "eeccc2818061d1d8d4673959446b61a9cd3feee8e249051ca13391e71e43d059",
         ),
         (
             "reminder",
@@ -4046,9 +4047,11 @@ mod tests {
             "8a4b30126d8332181735686dbcc1dd5e8d9b09395577b75a5f616f27e5315c12",
         ),
         (
-            // Advanced for `is_personal`, as for `session`.
+            // Advanced for `is_personal`, as for `session`, then for
+            // `rationale` and `alternatives`. Additive only
+            // (a_reason_only_adds_to_the_session_capture_schema).
             "session_capture",
-            "9a0a89688b0e4360483fc450c6c50df793d99344084e0f46bc76f662bbe74a88",
+            "997d0fbfde728875695e6c5a2a078ebab674ffaef15054bf93469de8cf47d381",
         ),
         (
             // Advanced for `is_personal`, as for `session`.
@@ -4467,6 +4470,40 @@ mod tests {
         tools
     }
 
+    /// The tool list as it was before `session_capture` took the reason for
+    /// a decision: without its optional `rationale` and `alternatives`.
+    fn before_capture_reason(mut tools: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+        for tool in &mut tools {
+            if tool["name"] != "session_capture" {
+                continue;
+            }
+            let properties = tool["inputSchema"]["properties"]
+                .as_object_mut()
+                .expect("schema properties");
+            let rationale = properties.remove("rationale").expect("rationale");
+            assert_eq!(rationale["type"], "string");
+            let alternatives = properties.remove("alternatives").expect("alternatives");
+            assert_eq!(alternatives["type"], "array");
+            assert_eq!(alternatives["items"]["type"], "string");
+        }
+        tools
+    }
+
+    #[test]
+    fn a_reason_only_adds_to_the_session_capture_schema() {
+        // `session_capture` had no field for why a decision was made.
+        // `rationale` and `alternatives` are optional; without them its
+        // schema is exactly the contract it had before.
+        let listed = contextstream_tools_list(&test_registry(Config::default()), None);
+        let required = tool_by_name(&listed, "session_capture")["inputSchema"]["required"].clone();
+        assert_eq!(required, serde_json::json!(["title", "content"]));
+        let tools = before_capture_reason(listed);
+        assert_eq!(
+            schema_contract_hash(&tool_by_name(&tools, "session_capture")["inputSchema"]),
+            "9a0a89688b0e4360483fc450c6c50df793d99344084e0f46bc76f662bbe74a88"
+        );
+    }
+
     #[test]
     fn a_team_assignee_only_adds_to_the_loop_ticket_schemas() {
         // The API takes entity_type team for a ticket's assignees, so a
@@ -4589,7 +4626,7 @@ mod tests {
         // an agent's is_personal although the API takes it. Advertising it
         // added one optional boolean; without it each schema is exactly the
         // contract it had before.
-        let tools = before_team_assignees(tools_before_remote_checks());
+        let tools = before_capture_reason(before_team_assignees(tools_before_remote_checks()));
         for (name, before) in [
             (
                 "session",
@@ -4725,17 +4762,24 @@ mod tests {
     fn later_inputs_only_add_to_the_questions_schema() {
         // A run as a CSV (`export`), the contact property an audience's
         // answers go under (`attribute`), the starter templates (`templates`),
-        // who answers a trial (`model`), a requirement check's `document` and
+        // who answers a trial (`model`), a requirement check's `document`,
         // the nightly watch (`watch`, `checks`, `take_check` and its
-        // `check_id`) came after the tool's first contract. Without them the
-        // schema is exactly that contract, so every other action and
-        // parameter is unchanged.
+        // `check_id`) and the decision tables (`tables`) came after the tool's
+        // first contract. Without them the schema is exactly that contract, so
+        // every other action and parameter is unchanged.
         let tools = tools_with_questions(&test_registry(Config::default()));
         assert_eq!(
             schema_contract_without(
                 &tools,
                 "questions",
-                &["export", "templates", "watch", "checks", "take_check"],
+                &[
+                    "export",
+                    "templates",
+                    "tables",
+                    "watch",
+                    "checks",
+                    "take_check"
+                ],
                 &["attribute", "model", "document", "check_id"]
             ),
             "ce91789331c82c91d5f63f43295062ed24121d308c7b19a68f3f1ad72feaa2b5"
@@ -4764,6 +4808,7 @@ mod tests {
             serde_json::json!([
                 "list",
                 "templates",
+                "tables",
                 "get",
                 "create",
                 "version",

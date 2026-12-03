@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.140
 
 - `graph(action="usages")` asks the graph for up to 100 callers (the API's maximum; it answered with 25 before, because the limit was not sent), sends a `limit` the caller gives, and says "at least N … the list may be longer" when the page is full instead of stating the page length as the count. Its text lists every row the graph returned (it showed the first 20 and "... and N more"), each as `path:line  Name` with the using element's name, its node type when it is not a function and the kind of edge when it is not a call, and its first line says that a row's line is where the using element is defined, not the line of the use.
 - A ticket, handoff, incident, release or other `entity` record is found by the start of its id (8 to 35 hex digits, with or without dashes) wherever it sits in the listing. The server read only the first 500 records, so in a workspace with more, a short id of an older record was answered "none of the tickets listed for you starts with it". It now asks the API for the ids that start with the reference (`id_prefix`), and against an API that does not filter it reads every page, eight at a time, up to 10,000 records. `progress(ticket_id=...)` finds its ticket the same way.

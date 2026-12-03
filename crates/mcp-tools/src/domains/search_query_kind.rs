@@ -838,9 +838,158 @@ pub(crate) fn classify_query(query: &str) -> QueryKind {
     }
 }
 
-/// What `query` is, a question about a named symbol included.
+/// What a question about a named symbol asks of the code graph, by its form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StructureAsk {
+    /// Who calls it: "who calls X", "callers of X", "where is X called".
+    Callers,
+    /// What changing it breaks: "what breaks if I change X", "impact of
+    /// changing X", "what depends on X".
+    Impact,
+}
+
+impl StructureAsk {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Callers => "callers",
+            Self::Impact => "impact",
+        }
+    }
+}
+
+/// A question about one named symbol: what it asks, the symbol as the
+/// graph knows it (the last segment), and what the question wrote before
+/// it (`Repo` of `Repo.Save`, `pull` of `pull::check`), if anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StructureQuestion {
+    pub(crate) ask: StructureAsk,
+    pub(crate) symbol: String,
+    pub(crate) qualifier: Option<String>,
+}
+
+/// The phrasings of a structure question: what comes before the symbol,
+/// what comes after it, and what is asked. Lowercase; the symbol keeps its
+/// own case.
+const STRUCTURE_PHRASINGS: &[(&str, &str, StructureAsk)] = &[
+    ("who calls ", "", StructureAsk::Callers),
+    ("what calls ", "", StructureAsk::Callers),
+    ("who uses ", "", StructureAsk::Callers),
+    ("what uses ", "", StructureAsk::Callers),
+    ("callers of ", "", StructureAsk::Callers),
+    ("usages of ", "", StructureAsk::Callers),
+    ("find callers of ", "", StructureAsk::Callers),
+    ("where do we call ", "", StructureAsk::Callers),
+    ("where is ", " called", StructureAsk::Callers),
+    ("where is ", " used", StructureAsk::Callers),
+    ("where is ", " called from", StructureAsk::Callers),
+    ("what depends on ", "", StructureAsk::Impact),
+    (
+        "what breaks if i change the signature of ",
+        "",
+        StructureAsk::Impact,
+    ),
+    ("what breaks if i change ", "", StructureAsk::Impact),
+    ("what breaks if we change ", "", StructureAsk::Impact),
+    ("what breaks if ", " changes", StructureAsk::Impact),
+    ("what would break if i change ", "", StructureAsk::Impact),
+    ("what would break if i changed ", "", StructureAsk::Impact),
+    ("what is affected by changing ", "", StructureAsk::Impact),
+    ("impact of changing ", "", StructureAsk::Impact),
+];
+
+/// A name written like code: an identifier with a capital inside it, an
+/// underscore or a digit (`CheckPullMergeable`, `processAvatarImage`,
+/// `parse_config`). A plain word (`upload`, `Login`) is not taken for a
+/// symbol: "who calls support" is a question for people.
+fn identifier_written_like_code(name: &str) -> bool {
+    let Some(first) = name.chars().next() else {
+        return false;
+    };
+    name.len() >= 3
+        && (first.is_alphabetic() || first == '_')
+        && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+        && name
+            .chars()
+            .skip(1)
+            .any(|ch| ch.is_uppercase() || ch == '_' || ch.is_ascii_digit())
+}
+
+fn is_identifier_segment(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+        && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+}
+
+/// The symbol a structure question names, as (symbol, qualifier): an
+/// identifier written like code, `Type.method` or a path `a::b::symbol`
+/// (each segment an identifier, the type or a segment written like code or
+/// capitalised). `None` for anything else, a phrase of words among them.
+fn structure_symbol(written: &str) -> Option<(String, Option<String>)> {
+    let written = written.trim().trim_matches('`').trim_end_matches("()");
+    if identifier_written_like_code(written) {
+        return Some((written.to_string(), None));
+    }
+    let (qualifier, symbol) = written
+        .rsplit_once("::")
+        .or_else(|| written.rsplit_once('.'))?;
+    let segments: Vec<&str> = qualifier
+        .split("::")
+        .flat_map(|part| part.split('.'))
+        .collect();
+    if !is_identifier_segment(symbol)
+        || !segments
+            .iter()
+            .all(|segment| is_identifier_segment(segment))
+    {
+        return None;
+    }
+    let code_like = identifier_written_like_code(symbol)
+        || segments.iter().any(|segment| {
+            identifier_written_like_code(segment)
+                || segment.chars().next().is_some_and(char::is_uppercase)
+        })
+        || written.contains("::");
+    code_like.then(|| (symbol.to_string(), Some(qualifier.to_string())))
+}
+
+/// The structure question a query asks by its form, if it is one: one of
+/// the phrasings around a single named symbol, which may be written in
+/// backticks or with `()`. Prose that holds the same words around anything
+/// but a symbol (`who calls the support line`) is not one.
+pub(crate) fn structure_question(query: &str) -> Option<StructureQuestion> {
+    let trimmed = query.trim().trim_end_matches(['?', '.']).trim();
+    let lower = trimmed.to_lowercase();
+    STRUCTURE_PHRASINGS.iter().find_map(|(before, after, ask)| {
+        if !lower.starts_with(before) || !lower.ends_with(after) {
+            return None;
+        }
+        // The phrasings are ASCII, so the same byte offsets hold in `trimmed`.
+        let end = trimmed.len().checked_sub(after.len())?;
+        let written = trimmed.get(before.len()..end)?;
+        if written.trim().contains(char::is_whitespace) {
+            return None;
+        }
+        let (symbol, qualifier) = structure_symbol(written)?;
+        Some(StructureQuestion {
+            ask: *ask,
+            symbol,
+            qualifier,
+        })
+    })
+}
+
+/// What `query` is, a question about a named symbol included: `Callers` or
+/// `Impact` when it asks by its form who calls a symbol or what changing it
+/// breaks, else [`classify_query`]. Routing, ordering and the row check read
+/// [`classify_query`], so a structure question that falls back to the
+/// ordinary search is searched as it always was.
 pub(crate) fn query_kind(query: &str) -> QueryKind {
-    classify_query(query)
+    match structure_question(query).map(|question| question.ask) {
+        Some(StructureAsk::Callers) => QueryKind::Callers,
+        Some(StructureAsk::Impact) => QueryKind::Impact,
+        None => classify_query(query),
+    }
 }
 
 /// How many words a query has, as the classifier counts them.
@@ -1278,6 +1427,7 @@ mod tests {
                 "what breaks if I change models::repo::get_branch",
                 "what would break if I change User.IsAdmin",
                 "what depends on `processAvatarImage`",
+                "What breaks if I change the signature of CheckPullMergeable?",
             ],
         ),
     ];

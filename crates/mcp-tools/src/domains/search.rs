@@ -9588,17 +9588,14 @@ const RELATED_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_mi
 /// slowest related project, so one slow related project held the whole answer.
 const RELATED_GRACE_AFTER_PRIMARY: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// How long the answer waits, once the primary result is ready, for the code
-/// graph's answer to a structure question. The graph read starts beside the
-/// primary search and takes about a tenth of a second, so it has usually
-/// finished by then.
-const STRUCTURE_GRACE_AFTER_PRIMARY: std::time::Duration = std::time::Duration::from_millis(300);
+/// How long a structure question waits for the code graph's answer before
+/// the ordinary search answers it. The graph and the literal scan take about
+/// a tenth of a second each, side by side; each request gives up at 900 ms.
+const STRUCTURE_GRACE_AFTER_PRIMARY: std::time::Duration = std::time::Duration::from_millis(1_000);
 
 /// The code graph's answer to a structure question about a named symbol
-/// ("who calls X"), read in a task of its own beside the primary search.
+/// ("who calls X"), read in a task of its own before the ordinary search.
 struct StructurePass {
-    /// The project the graph is asked about.
-    project: Uuid,
     answer:
         tokio::sync::oneshot::Receiver<Option<crate::domains::search_structure::StructureAnswer>>,
     _task: AbortOnDrop,
@@ -9613,13 +9610,20 @@ impl StructurePass {
     ) -> Self {
         let client = client.clone();
         Self::spawn(project, async move {
-            crate::domains::search_structure::answer_structure_question(
+            match crate::domains::search_structure::answer_structure_question(
                 &client,
                 workspace_id,
                 project,
                 question,
             )
             .await
+            {
+                Ok(answer) => Some(answer),
+                Err(why) => {
+                    record_stage("graph_fallback", Value::from(why.as_str()));
+                    None
+                }
+            }
         })
     }
 
@@ -9627,7 +9631,7 @@ impl StructurePass {
     /// hosted gateway the caller's credentials and cache identity live in
     /// task locals, which a bare `tokio::spawn` drops. Its API requests are
     /// recorded in the call's stages under `graph_`.
-    fn spawn<W>(project: Uuid, work: W) -> Self
+    fn spawn<W>(_project: Uuid, work: W) -> Self
     where
         W: std::future::Future<Output = Option<crate::domains::search_structure::StructureAnswer>>
             + Send
@@ -9641,7 +9645,6 @@ impl StructurePass {
             },
         ));
         Self {
-            project,
             answer,
             _task: AbortOnDrop(task),
         }
@@ -14713,6 +14716,51 @@ impl SearchTool {
                 requested_mode,
                 SearchMode::Team | SearchMode::Refactor | SearchMode::Crawl
             );
+        // A question that asks by its form who calls a named symbol, or what
+        // changing it breaks, is answered from the code graph when the caller
+        // left the mode to the tool: two API requests (the graph's usages and
+        // one literal scan), no ranked search. When the graph cannot answer
+        // for sure, the ordinary search answers and says nothing of it.
+        let graph_format = input
+            .output_format
+            .as_deref()
+            .is_none_or(|format| matches!(format, "minimal" | "full"));
+        let structure_question = mode_auto_selected
+            .then(|| crate::domains::search_structure::structure_question(&input.query))
+            .flatten()
+            .filter(|_| graph_format && input.cursor.is_none() && input.offset.unwrap_or(0) == 0);
+        let mut graph_fell_back = false;
+        if let (Some(question), Some(project)) = (
+            structure_question,
+            candidate_project_ids.iter().flatten().next().copied(),
+        ) {
+            let pass = StructurePass::start(&self.client, workspace_id, project, question);
+            let answer = {
+                let _graph_stage = StageTimer::new("graph_wait_ms");
+                pass.finish_within(STRUCTURE_GRACE_AFTER_PRIMARY).await
+            };
+            match answer {
+                Some(answer) => {
+                    record_stage("graph_answer", Value::from(answer.question.ask.as_str()));
+                    record_stage("graph_rows", Value::from(answer.rows.len() as u64));
+                    let limit = resolved_limit.unwrap_or(10).clamp(1, 100) as usize;
+                    let minimal = input
+                        .output_format
+                        .as_deref()
+                        .is_some_and(|format| format == "minimal");
+                    let (text, structured) = answer.render(&input.query, limit, minimal);
+                    let (text, structured) = budget_search_tool_payload(text, structured);
+                    record_stage_ms("handler_ms", handler_started.elapsed());
+                    return Ok(apply_search_wire_tokenizer(
+                        bounded_existing_search_tool_result(ToolResult::with_structured(
+                            text, structured,
+                        )),
+                        &wire_tokenizer_policy,
+                    ));
+                }
+                None => graph_fell_back = true,
+            }
+        }
         let mut related_pass = related_pass_allowed
             .then(|| candidate_project_ids.iter().flatten().next().copied())
             .flatten()
@@ -14725,22 +14773,14 @@ impl SearchTool {
                     primary,
                 )
             });
-        // A structure question about a named symbol ("who calls X", "what
-        // breaks if I change X") is also asked of the code graph, which
-        // knows the callers exactly, beside the primary search.
-        let mut structure_pass = mode_auto_selected
-            .then(|| crate::domains::search_structure::structure_question(&input.query))
-            .flatten()
-            .filter(|_| input.cursor.is_none() && input.offset.unwrap_or(0) == 0)
-            .zip(candidate_project_ids.iter().flatten().next().copied())
-            .map(|(question, project)| {
-                StructurePass::start(&self.client, workspace_id, project, question)
-            });
         let mut fallback_stages: Vec<String> = Vec::new();
         push_fallback_stage(
             &mut fallback_stages,
             format!("requested:{}", requested_mode.as_str()),
         );
+        if graph_fell_back {
+            push_fallback_stage(&mut fallback_stages, "graph_fallback".to_string());
+        }
 
         // Phase 3: For identifier queries, spawn local ripgrep in parallel with
         // the API call so we have local results ready without extra latency.
@@ -16222,27 +16262,6 @@ impl SearchTool {
         // API's refactor cursor, which starts after the API's whole page, is
         // not offered in the text either.
         let mut text_was_cut = false;
-        // The code graph's answer to a structure question is the first group
-        // of the answer; the ranked rows follow. When the graph does not know
-        // the symbol, did not answer in time, or the search resolved to
-        // another project than the one it was asked about, nothing is said.
-        let structure_answer = match structure_pass.take() {
-            Some(pass) if Some(pass.project) == resolved_project_id => {
-                let _graph_stage = StageTimer::new("graph_wait_ms");
-                let answer = pass.finish_within(STRUCTURE_GRACE_AFTER_PRIMARY).await;
-                record_stage(
-                    "graph_rows",
-                    Value::from(answer.as_ref().map_or(0, |answer| answer.rows.len()) as u64),
-                );
-                answer
-            }
-            _ => None,
-        };
-        if let Some(answer) = structure_answer.as_ref() {
-            record_stage("graph_answer", Value::from(answer.question.ask.as_str()));
-            text.push_str(&answer.text());
-            text.push('\n');
-        }
         if no_hits && !scope_invalid {
             if let Some(local_probe) = local_path_probe.as_ref() {
                 text.push_str(&format!(
@@ -16837,11 +16856,6 @@ impl SearchTool {
         let mut structured = search_response_structured_value(&result);
         if let (Some(hint), Some(object)) = (searched_as_text, structured.as_object_mut()) {
             object.insert("query_note".to_string(), Value::from(hint));
-        }
-        if let (Some(answer), Some(object)) =
-            (structure_answer.as_ref(), structured.as_object_mut())
-        {
-            object.insert("graph_results".to_string(), answer.structured());
         }
         // Index freshness diagnostics (`index_trust`, `index_health`) are for
         // CONTEXTSTREAM_DEBUG and `project(action="index_status")`, not the

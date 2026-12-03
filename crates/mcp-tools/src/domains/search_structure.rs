@@ -1,137 +1,53 @@
 //! Structure questions about a named symbol, answered from the code graph.
 //!
-//! "Who calls X", "where is X used", "what depends on X", "what breaks if I
-//! change X": the code graph knows the functions that call X exactly, and a
-//! ranked search can only guess at them. When `auto` is given such a
-//! question, the graph's callers are the first group of the answer, each at
-//! the line of its call, and the ordinary ranked rows follow.
+//! "Who calls X", "callers of X", "where is X called", "what breaks if I
+//! change X", "what depends on X": the code graph knows the functions that
+//! call X exactly, and a ranked search can only guess at them. When `auto`
+//! is given such a question (recognised by its form in
+//! [`crate::domains::search_query_kind::structure_question`]), the answer
+//! is the graph's: one row per calling function, in the shape of any search
+//! row. It costs two API requests, side by side: the graph's usages of the
+//! symbol and one literal scan of the index for it.
 //!
-//! The question is recognised conservatively: one of a small set of
-//! phrasings around one identifier that is written like code. When the graph
-//! does not know the symbol, or does not answer in time, the search answers
-//! as it always did and says nothing.
+//! Lines: the graph's line for a function can be one line early (the API's
+//! fix is not released yet), so no line of the answer is the graph's. A row
+//! is at the first line inside the calling function that holds the symbol,
+//! read from the literal scan with its true number; a line belongs to the
+//! calling function that starts last before it in the same file.
 //!
-//! Lines: the graph gives each calling function's own line, which for some
-//! functions is one line early. A row's line is therefore the line of the
-//! call itself, read from the index: one literal scan for the symbol gives
-//! every line that holds it with its true number, and a line belongs to the
-//! calling function that starts last before it in the same file. A caller
-//! with no such line keeps the graph's line and says so.
+//! The graph answers only what it can answer for sure; otherwise the
+//! ordinary search answers, and says nothing of the graph:
+//! - the graph does not hold the symbol (the API answers 404), or did not
+//!   answer in time;
+//! - the symbol is defined in more than one file and the question gives no
+//!   way to choose (`Type.method` or `path::symbol` can);
+//! - the graph is behind the index: a calling function whose file holds no
+//!   use of the symbol in the index, or, when the graph names no caller, a
+//!   use of the symbol in the index.
 
 use mcp_client::{ContextStreamClient, RequestOptions};
 use serde_json::{json, Value};
 use std::time::Duration;
 use uuid::Uuid;
 
+pub(crate) use crate::domains::search_query_kind::{
+    structure_question, StructureAsk, StructureQuestion,
+};
+
 /// How long the graph read and the literal scan may each take.
 const STRUCTURE_REQUEST_TIMEOUT: Duration = Duration::from_millis(900);
-/// Most lines asked of the literal scan, and most rows shown.
+/// Most lines asked of the literal scan.
 const MAX_SCAN_LINES: usize = 200;
-pub(crate) const MAX_GRAPH_ROWS: usize = 40;
 
-/// What a structure question asks about its symbol.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StructureAsk {
-    /// Who calls it, where it is used.
-    Callers,
-    /// What depends on it, what breaks if it changes.
-    Impact,
-}
-
-impl StructureAsk {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Callers => "callers",
-            Self::Impact => "impact",
-        }
-    }
-}
-
-/// A structure question about one named symbol.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StructureQuestion {
-    pub(crate) ask: StructureAsk,
-    pub(crate) symbol: String,
-}
-
-/// The phrasings recognised: what comes before the symbol, what comes after
-/// it, and what is asked. Lowercase; the symbol keeps its own case.
-const PHRASINGS: &[(&str, &str, StructureAsk)] = &[
-    ("who calls ", "", StructureAsk::Callers),
-    ("what calls ", "", StructureAsk::Callers),
-    ("who uses ", "", StructureAsk::Callers),
-    ("what uses ", "", StructureAsk::Callers),
-    ("callers of ", "", StructureAsk::Callers),
-    ("usages of ", "", StructureAsk::Callers),
-    ("find callers of ", "", StructureAsk::Callers),
-    ("where do we call ", "", StructureAsk::Callers),
-    ("where is ", " called", StructureAsk::Callers),
-    ("where is ", " used", StructureAsk::Callers),
-    ("where is ", " called from", StructureAsk::Callers),
-    ("what depends on ", "", StructureAsk::Impact),
-    ("what breaks if i change ", "", StructureAsk::Impact),
-    ("what breaks if we change ", "", StructureAsk::Impact),
-    ("what breaks if ", " changes", StructureAsk::Impact),
-    ("what would break if i change ", "", StructureAsk::Impact),
-    ("what would break if i changed ", "", StructureAsk::Impact),
-    ("what is affected by changing ", "", StructureAsk::Impact),
-    ("impact of changing ", "", StructureAsk::Impact),
-];
-
-/// A name written like code: an identifier with a capital inside it, an
-/// underscore or a digit (`CheckPullMergeable`, `processAvatarImage`,
-/// `parse_config`). A plain word (`upload`, `Login`) is not taken for a
-/// symbol: "who calls support" is a question for people.
-fn written_like_code(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if name.len() < 3 || !(first.is_alphabetic() || first == '_') {
-        return false;
-    }
-    if !name.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
-        return false;
-    }
-    name.chars()
-        .skip(1)
-        .any(|ch| ch.is_uppercase() || ch == '_' || ch.is_ascii_digit())
-}
-
-/// The structure question a query asks, if it is one: one of the phrasings
-/// around a single symbol, which may be written in backticks or with `()`.
-pub(crate) fn structure_question(query: &str) -> Option<StructureQuestion> {
-    let trimmed = query.trim().trim_end_matches(['?', '.']).trim();
-    let lower = trimmed.to_lowercase();
-    PHRASINGS.iter().find_map(|(before, after, ask)| {
-        if !lower.starts_with(before) || !lower.ends_with(after) {
-            return None;
-        }
-        // The phrasings are ASCII, so the same byte offsets hold in `trimmed`.
-        let end = trimmed.len().checked_sub(after.len())?;
-        let symbol = trimmed
-            .get(before.len()..end)?
-            .trim()
-            .trim_matches('`')
-            .trim_end_matches("()");
-        written_like_code(symbol).then(|| StructureQuestion {
-            ask: *ask,
-            symbol: symbol.to_string(),
-        })
-    })
-}
-
-/// One calling function, at the line of its call.
+/// One calling function, at the line of its first use of the symbol.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GraphRow {
     pub(crate) file_path: String,
-    pub(crate) line: Option<i64>,
+    /// The line's true number, from the index.
+    pub(crate) line: i64,
     /// The calling function.
     pub(crate) function: String,
-    /// The line is the call's own, read from the index. Otherwise it is the
-    /// graph's line for the calling function.
-    pub(crate) line_from_index: bool,
-    /// The text of the line, when the index gave it.
+    /// The text of the line.
     pub(crate) text: String,
 }
 
@@ -139,9 +55,29 @@ pub(crate) struct GraphRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StructureAnswer {
     pub(crate) question: StructureQuestion,
-    /// How many calling functions the graph knows.
-    pub(crate) callers: usize,
+    /// One row per calling function, in the graph's order.
     pub(crate) rows: Vec<GraphRow>,
+}
+
+/// Why the graph did not answer, for the call's stages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GraphFallback {
+    /// The graph does not hold the symbol, or did not answer.
+    NoAnswer,
+    /// More than one symbol of that name and no way to choose.
+    Ambiguous,
+    /// The graph is behind the index.
+    Stale,
+}
+
+impl GraphFallback {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::NoAnswer => "no_answer",
+            Self::Ambiguous => "ambiguous",
+            Self::Stale => "stale",
+        }
+    }
 }
 
 /// The answer's payload, with or without the API's `data` envelope.
@@ -155,6 +91,8 @@ fn payload(answer: &Value) -> &Value {
 struct Caller {
     file_path: String,
     name: String,
+    /// The graph's line for the function: used to tell callers of one file
+    /// apart, never shown.
     line: Option<i64>,
 }
 
@@ -194,22 +132,21 @@ fn callers_of(usages: &Value) -> Vec<Caller> {
     callers
 }
 
-/// Whether a line that holds the symbol is its definition or a comment
-/// rather than a use of it.
-fn defines_or_comments(text: &str, symbol: &str) -> bool {
+fn is_comment(text: &str) -> bool {
     let line = text.trim_start();
-    if ["//", "#", "*", "/*", "--", "\"\"\"", "'''"]
+    ["//", "#", "*", "/*", "--", "\"\"\"", "'''"]
         .iter()
         .any(|comment| line.starts_with(comment))
-    {
-        return true;
-    }
+}
+
+/// Whether a line defines the symbol: `func X(`, `fn X(`, `def X(`,
+/// `function X(`, `class X`, a Go method `func (r *Receiver) X(`.
+fn defines(text: &str, symbol: &str) -> bool {
+    let line = text.trim_start();
     let Some(at) = line.find(symbol) else {
         return false;
     };
     let before = line[..at].trim_end();
-    // `func X(`, `fn X(`, `def X(`, `function X(`, `class X`, and a Go
-    // method `func (r *Receiver) X(`.
     ["func", "fn", "def", "function", "class", "sub"]
         .iter()
         .any(|keyword| {
@@ -219,13 +156,11 @@ fn defines_or_comments(text: &str, symbol: &str) -> bool {
         })
 }
 
-/// The rows of an answer, in the graph's order of callers: every line of
-/// the literal scan that uses the symbol inside that calling function, or,
-/// for a caller the scan gave no line for, the graph's line for it. Also
-/// says how many calling functions the graph named.
-pub(crate) fn structure_rows(symbol: &str, usages: &Value, scan: &Value) -> (usize, Vec<GraphRow>) {
-    let callers = callers_of(usages);
-    let mut lines: Vec<(String, i64, String)> = payload(scan)
+/// One line of the literal scan: file, true line, text.
+type ScanLine = (String, i64, String);
+
+fn scan_lines(symbol: &str, scan: &Value) -> Vec<ScanLine> {
+    let mut lines: Vec<ScanLine> = payload(scan)
         .get("results")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
@@ -246,24 +181,70 @@ pub(crate) fn structure_rows(symbol: &str, usages: &Value, scan: &Value) -> (usi
                 .chars()
                 .take(140)
                 .collect::<String>();
-            (line > 0 && !defines_or_comments(&text, symbol))
-                .then(|| (file_path.to_string(), line, text))
+            (line > 0).then(|| (file_path.to_string(), line, text))
         })
         .collect();
     lines.sort();
     lines.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+    lines
+}
 
+/// The graph's answer, or why there is none: one row per calling function
+/// at its first use of the symbol in the index. `question` says whether the
+/// question can choose between two definitions of the name.
+pub(crate) fn structure_rows(
+    question: &StructureQuestion,
+    usages: &Value,
+    scan: &Value,
+) -> Result<Vec<GraphRow>, GraphFallback> {
+    let symbol = question.symbol.as_str();
+    let lines = scan_lines(symbol, scan);
+    // More than one definition: the question must say which.
+    let mut defined_in: Vec<&ScanLine> = lines
+        .iter()
+        .filter(|(_, _, text)| !is_comment(text) && defines(text, symbol))
+        .collect();
+    let files = |defined: &[&ScanLine]| {
+        let mut files: Vec<&str> = defined.iter().map(|line| line.0.as_str()).collect();
+        files.sort_unstable();
+        files.dedup();
+        files.len()
+    };
+    if files(&defined_in) > 1 {
+        let Some(qualifier) = question.qualifier.as_deref() else {
+            return Err(GraphFallback::Ambiguous);
+        };
+        let last = qualifier
+            .rsplit(['.', ':'])
+            .next()
+            .unwrap_or(qualifier)
+            .to_lowercase();
+        defined_in.retain(|(file_path, _, text)| {
+            text.to_lowercase().contains(&last) || file_path.to_lowercase().contains(&last)
+        });
+        if files(&defined_in) != 1 {
+            return Err(GraphFallback::Ambiguous);
+        }
+    }
+    let uses: Vec<&ScanLine> = lines
+        .iter()
+        .filter(|(_, _, text)| !is_comment(text) && !defines(text, symbol))
+        .collect();
+    let callers = callers_of(usages);
+    if callers.is_empty() {
+        // No caller in the graph while the index holds a use: the graph is
+        // behind. Neither: there is no caller to show, and the search says
+        // what it finds.
+        return Err(if uses.is_empty() {
+            GraphFallback::NoAnswer
+        } else {
+            GraphFallback::Stale
+        });
+    }
     let mut rows = Vec::new();
     for (index, caller) in callers.iter().enumerate() {
         let Some(start) = caller.line else {
-            rows.push(GraphRow {
-                file_path: caller.file_path.clone(),
-                line: None,
-                function: caller.name.clone(),
-                line_from_index: false,
-                text: String::new(),
-            });
-            continue;
+            return Err(GraphFallback::Stale);
         };
         // The lines of this file from this caller's start up to the next
         // caller that starts after it in the same file.
@@ -275,46 +256,35 @@ pub(crate) fn structure_rows(symbol: &str, usages: &Value, scan: &Value) -> (usi
             })
             .filter_map(|(_, known)| known.line)
             .min();
-        let mine: Vec<&(String, i64, String)> = lines
-            .iter()
-            .filter(|(file_path, line, _)| {
-                file_path == &caller.file_path
-                    && *line >= start
-                    && next_start.is_none_or(|next| *line < next)
-            })
-            .collect();
-        if mine.is_empty() {
-            rows.push(GraphRow {
-                file_path: caller.file_path.clone(),
-                line: Some(start),
-                function: caller.name.clone(),
-                line_from_index: false,
-                text: String::new(),
-            });
-        }
-        for (file_path, line, text) in mine {
-            rows.push(GraphRow {
-                file_path: file_path.clone(),
-                line: Some(*line),
-                function: caller.name.clone(),
-                line_from_index: true,
-                text: text.clone(),
-            });
-        }
+        let first = uses.iter().find(|(file_path, line, _)| {
+            file_path == &caller.file_path
+                && *line >= start
+                && next_start.is_none_or(|next| *line < next)
+        });
+        // A calling function with no use of the symbol in the index: the
+        // graph is behind the code.
+        let Some((file_path, line, text)) = first else {
+            return Err(GraphFallback::Stale);
+        };
+        rows.push(GraphRow {
+            file_path: file_path.clone(),
+            line: *line,
+            function: caller.name.clone(),
+            text: text.clone(),
+        });
     }
-    rows.truncate(MAX_GRAPH_ROWS);
-    (callers.len(), rows)
+    Ok(rows)
 }
 
 /// Ask the graph who calls the question's symbol, and the index for the
-/// lines that hold it, side by side. `None` when the graph does not know the
-/// symbol or did not answer: the search then answers as it always did.
+/// lines that hold it, side by side: two API requests. `Err` says why the
+/// graph does not answer; the search then answers as it always did.
 pub(crate) async fn answer_structure_question(
     client: &ContextStreamClient,
     workspace_id: Option<Uuid>,
     project_id: Uuid,
     question: StructureQuestion,
-) -> Option<StructureAnswer> {
+) -> Result<StructureAnswer, GraphFallback> {
     let options = RequestOptions {
         workspace_id,
         timeout: Some(STRUCTURE_REQUEST_TIMEOUT),
@@ -348,73 +318,77 @@ pub(crate) async fn answer_structure_question(
             client.post_with_options::<Value, _>("/search/exhaustive", scan_body, options.clone()),
         ),
     );
-    let usages = usages.ok()?.ok()?;
-    // Without the scan the graph's own lines still answer.
-    let scan = scan.ok().and_then(Result::ok).unwrap_or(Value::Null);
-    let (callers, rows) = structure_rows(&question.symbol, &usages, &scan);
-    (!rows.is_empty()).then_some(StructureAnswer {
-        question,
-        callers,
-        rows,
-    })
+    let usages = usages
+        .map_err(|_| GraphFallback::NoAnswer)?
+        .map_err(|_| GraphFallback::NoAnswer)?;
+    // Without the index no line can be confirmed.
+    let scan = scan
+        .map_err(|_| GraphFallback::NoAnswer)?
+        .map_err(|_| GraphFallback::NoAnswer)?;
+    let rows = structure_rows(&question, &usages, &scan)?;
+    Ok(StructureAnswer { question, rows })
 }
 
 impl StructureAnswer {
-    /// The answer's first lines, before the ranked rows.
-    pub(crate) fn text(&self) -> String {
+    /// The answer's first line: it came from the code graph, and how many
+    /// functions; how many are listed when not all are.
+    pub(crate) fn headline(&self, shown: usize) -> String {
         let symbol = &self.question.symbol;
-        let count = self.callers;
+        let count = self.rows.len();
         let functions = if count == 1 { "function" } else { "functions" };
-        let mut text = match self.question.ask {
+        let listed = if shown < count {
+            format!(" ({shown} listed)")
+        } else {
+            String::new()
+        };
+        match self.question.ask {
             StructureAsk::Callers => {
-                format!("[GRAPH] {count} {functions} call `{symbol}` (code graph):\n")
+                let verb = if count == 1 { "calls" } else { "call" };
+                format!("From the code graph: {count} {functions} {verb} `{symbol}`{listed}.\n")
             }
             StructureAsk::Impact => format!(
-                "[GRAPH] Changing `{symbol}` affects its direct callers, {count} {functions} (code graph):\n"
+                "From the code graph: changing `{symbol}` affects {count} {functions}, its direct callers{listed}.\n"
             ),
-        };
-        for row in &self.rows {
-            let location = match row.line {
-                Some(line) => format!("{}:{line}", row.file_path),
-                None => row.file_path.clone(),
-            };
-            let note = if row.line_from_index {
-                ""
-            } else {
-                "  (the function's line in the graph)"
-            };
-            if row.text.is_empty() {
-                text.push_str(&format!("  {location}  in {}{note}\n", row.function));
-            } else {
-                text.push_str(&format!(
-                    "  {location}  in {}  {}{note}\n",
-                    row.function, row.text
-                ));
-            }
         }
-        if self.question.ask == StructureAsk::Impact {
-            text.push_str(&format!(
-                "These are the direct callers only. What they reach in turn: graph(action=\"impact\", target_type=\"function\", target_id=\"{symbol}\").\n"
-            ));
-        }
-        text
     }
 
-    /// The answer as structured data: `graph_results`.
-    pub(crate) fn structured(&self) -> Value {
-        json!({
+    /// The answer in the shape of a search answer: the text, and the
+    /// structured answer with `results`. `minimal` rows carry no text.
+    pub(crate) fn render(&self, query: &str, limit: usize, minimal: bool) -> (String, Value) {
+        let shown = self.rows.len().min(limit.max(1));
+        let mut text = self.headline(shown);
+        let mut results = Vec::new();
+        for (index, row) in self.rows.iter().take(shown).enumerate() {
+            text.push_str(&format!(
+                "{}. {}:{}  in {}\n",
+                index + 1,
+                row.file_path,
+                row.line,
+                row.function
+            ));
+            let mut result = json!({
+                "file_path": row.file_path,
+                "start_line": row.line,
+                "breadcrumb": row.function,
+            });
+            if !minimal && !row.text.is_empty() {
+                text.push_str(&format!("   {}\n", row.text));
+                result["snippet"] = Value::from(row.text.clone());
+            }
+            results.push(result);
+        }
+        let mut structured = json!({
+            "query": query,
             "source": "code_graph",
             "kind": self.question.ask.as_str(),
             "symbol": self.question.symbol,
-            "callers": self.callers,
-            "rows": self.rows.iter().map(|row| json!({
-                "file_path": row.file_path,
-                "start_line": row.line,
-                "function": row.function,
-                "line_from": if row.line_from_index { "index" } else { "graph" },
-                "snippet": row.text,
-            })).collect::<Vec<_>>(),
-        })
+            "total": self.rows.len(),
+            "results": results,
+        });
+        if shown < self.rows.len() {
+            structured["has_more"] = Value::Bool(true);
+        }
+        (text, structured)
     }
 }
 
@@ -422,86 +396,11 @@ impl StructureAnswer {
 mod tests {
     use super::*;
 
-    fn asked(query: &str) -> Option<(StructureAsk, String)> {
-        structure_question(query).map(|question| (question.ask, question.symbol))
-    }
-
-    #[test]
-    fn a_structure_question_is_a_known_phrasing_around_one_symbol() {
-        for (query, ask, symbol) in [
-            (
-                "who calls CheckPullMergeable",
-                StructureAsk::Callers,
-                "CheckPullMergeable",
-            ),
-            (
-                "Who calls getPullWorkingLockKey?",
-                StructureAsk::Callers,
-                "getPullWorkingLockKey",
-            ),
-            (
-                "what calls `parse_config`",
-                StructureAsk::Callers,
-                "parse_config",
-            ),
-            (
-                "callers of handleUpload()",
-                StructureAsk::Callers,
-                "handleUpload",
-            ),
-            (
-                "where is IsUserMergeWhitelisted used?",
-                StructureAsk::Callers,
-                "IsUserMergeWhitelisted",
-            ),
-            (
-                "where is sha256_hex called",
-                StructureAsk::Callers,
-                "sha256_hex",
-            ),
-            (
-                "what breaks if I change CheckPullMergeable",
-                StructureAsk::Impact,
-                "CheckPullMergeable",
-            ),
-            (
-                "what breaks if processAvatarImage changes",
-                StructureAsk::Impact,
-                "processAvatarImage",
-            ),
-            (
-                "what depends on SetRepoDefaultBranch?",
-                StructureAsk::Impact,
-                "SetRepoDefaultBranch",
-            ),
-            (
-                "impact of changing ComputeBlobHash",
-                StructureAsk::Impact,
-                "ComputeBlobHash",
-            ),
-        ] {
-            assert_eq!(asked(query), Some((ask, symbol.to_string())), "{query}");
-        }
-    }
-
-    #[test]
-    fn a_question_that_is_not_about_one_symbol_is_left_to_the_search() {
-        for query in [
-            // A plain word is not taken for a symbol.
-            "who calls support",
-            "what depends on billing",
-            "where is the upload limit used",
-            // Several words where the symbol should be.
-            "who calls the merge check in pulls",
-            "what breaks if I change the retry budget",
-            // No known phrasing.
-            "CheckPullMergeable",
-            "how does CheckPullMergeable work",
-            "explain who calls CheckPullMergeable and why",
-            "who calls",
-            "",
-        ] {
-            assert_eq!(asked(query), None, "{query}");
+    fn question(symbol: &str, qualifier: Option<&str>) -> StructureQuestion {
+        StructureQuestion {
+            ask: StructureAsk::Callers,
+            symbol: symbol.to_string(),
+            qualifier: qualifier.map(str::to_string),
         }
     }
 
@@ -514,143 +413,117 @@ mod tests {
         json!({"file_path": path, "start_line": line, "content": text})
     }
 
-    fn places(rows: &[GraphRow]) -> Vec<(String, Option<i64>, String, bool)> {
-        rows.iter()
-            .map(|row| {
-                (
-                    row.file_path.clone(),
-                    row.line,
-                    row.function.clone(),
-                    row.line_from_index,
-                )
-            })
-            .collect()
-    }
-
     #[test]
-    fn a_callers_row_is_the_line_of_its_call() {
+    fn a_row_is_a_calling_function_at_its_first_use_in_the_index() {
         let usages = json!({"data": {"usages": [
             usage("svc/merge.go", "Merge", 99),
             usage("svc/merge.go", "retryMerge", 139),
             usage("web/pull.go", "MergePost", 20),
             // The same function named twice is one caller.
             usage("web/pull.go", "MergePost", 20),
-            usage("api/pull.go", "apiMerge", 7),
             // Not a function.
             json!({"name": "pull", "file_path": "web/pull.go", "node_type": "module"}),
         ]}});
         let scan = json!({"results": [
-            // Its definition and a comment about it are not calls.
+            // Its definition and a comment about it are not uses.
             scanned("svc/check.go", 11, "// CheckMergeable reports whether a pull can merge."),
             scanned("svc/check.go", 12, "func CheckMergeable(ctx context.Context) error {"),
-            scanned("svc/model.go", 30, "func (p *Pull) CheckMergeable() error {"),
-            // Two calls in one function, one in the next function of the file.
+            // Two uses in one function, one in the next function of the file.
             scanned("svc/merge.go", 104, "\tif err := CheckMergeable(ctx); err != nil {"),
             scanned("svc/merge.go", 121, "\treturn CheckMergeable(ctx)"),
             scanned("svc/merge.go", 150, "\terr = CheckMergeable(ctx)"),
-            // A line above every caller of its file belongs to none of them.
-            scanned("web/pull.go", 5, "var check = CheckMergeable"),
             scanned("web/pull.go", 44, "\tif CheckMergeable(ctx) != nil {"),
         ]});
-        let (callers, rows) = structure_rows("CheckMergeable", &usages, &scan);
-        assert_eq!(callers, 4);
+        let rows = structure_rows(&question("CheckMergeable", None), &usages, &scan).unwrap();
+        let places: Vec<(&str, i64, &str)> = rows
+            .iter()
+            .map(|row| (row.file_path.as_str(), row.line, row.function.as_str()))
+            .collect();
         assert_eq!(
-            places(&rows),
-            vec![
-                (
-                    "svc/merge.go".to_string(),
-                    Some(104),
-                    "Merge".to_string(),
-                    true
-                ),
-                (
-                    "svc/merge.go".to_string(),
-                    Some(121),
-                    "Merge".to_string(),
-                    true
-                ),
-                (
-                    "svc/merge.go".to_string(),
-                    Some(150),
-                    "retryMerge".to_string(),
-                    true
-                ),
-                (
-                    "web/pull.go".to_string(),
-                    Some(44),
-                    "MergePost".to_string(),
-                    true
-                ),
-                // The scan gave no line for this caller: the graph's line.
-                (
-                    "api/pull.go".to_string(),
-                    Some(7),
-                    "apiMerge".to_string(),
-                    false
-                ),
+            places,
+            [
+                ("svc/merge.go", 104, "Merge"),
+                ("svc/merge.go", 150, "retryMerge"),
+                ("web/pull.go", 44, "MergePost"),
             ]
         );
         assert_eq!(rows[0].text, "if err := CheckMergeable(ctx); err != nil {");
     }
 
     #[test]
-    fn without_the_scan_the_graphs_own_lines_answer_and_no_caller_is_no_answer() {
+    fn the_graph_answers_only_what_it_can_answer_for_sure() {
         let usages = json!({"usages": [usage("svc/merge.go", "Merge", 99)]});
-        let (callers, rows) = structure_rows("CheckMergeable", &usages, &Value::Null);
-        assert_eq!(callers, 1);
+        let two_definitions = json!({"results": [
+            scanned("svc/check.go", 12, "func CheckMergeable(ctx context.Context) error {"),
+            scanned("svc/model.go", 30, "func (p *Pull) CheckMergeable() error {"),
+            scanned("svc/merge.go", 104, "\tCheckMergeable(ctx)"),
+        ]});
         assert_eq!(
-            places(&rows),
-            vec![(
-                "svc/merge.go".to_string(),
-                Some(99),
-                "Merge".to_string(),
-                false
-            )]
+            structure_rows(&question("CheckMergeable", None), &usages, &two_definitions),
+            Err(GraphFallback::Ambiguous)
         );
-        let (callers, rows) =
-            structure_rows("CheckMergeable", &json!({"usages": []}), &Value::Null);
-        assert_eq!((callers, rows.len()), (0, 0));
+        // `Pull.CheckMergeable` chooses the method.
+        assert!(structure_rows(
+            &question("CheckMergeable", Some("Pull")),
+            &usages,
+            &two_definitions
+        )
+        .is_ok());
+        // A calling function whose file holds no use: the graph is behind.
+        let behind = json!({"results": [
+            scanned("svc/check.go", 12, "func CheckMergeable(ctx context.Context) error {"),
+        ]});
+        assert_eq!(
+            structure_rows(&question("CheckMergeable", None), &usages, &behind),
+            Err(GraphFallback::Stale)
+        );
+        // No caller in the graph while the index holds a use.
+        let used = json!({"results": [scanned("svc/merge.go", 104, "\tCheckMergeable(ctx)")]});
+        assert_eq!(
+            structure_rows(
+                &question("CheckMergeable", None),
+                &json!({"usages": []}),
+                &used
+            ),
+            Err(GraphFallback::Stale)
+        );
     }
 
     #[test]
-    fn the_answer_reads_as_a_labelled_group_of_rows() {
+    fn the_answer_reads_as_a_search_answer_from_the_code_graph() {
         let answer = StructureAnswer {
             question: StructureQuestion {
                 ask: StructureAsk::Impact,
                 symbol: "CheckMergeable".to_string(),
+                qualifier: None,
             },
-            callers: 2,
             rows: vec![
                 GraphRow {
                     file_path: "svc/merge.go".to_string(),
-                    line: Some(104),
+                    line: 104,
                     function: "Merge".to_string(),
-                    line_from_index: true,
                     text: "if err := CheckMergeable(ctx); err != nil {".to_string(),
                 },
                 GraphRow {
                     file_path: "api/pull.go".to_string(),
-                    line: Some(7),
+                    line: 8,
                     function: "apiMerge".to_string(),
-                    line_from_index: false,
-                    text: String::new(),
+                    text: "return CheckMergeable(ctx)".to_string(),
                 },
             ],
         };
-        let text = answer.text();
+        let (text, structured) = answer.render("what breaks if I change CheckMergeable", 1, false);
         assert!(text.starts_with(
-            "[GRAPH] Changing `CheckMergeable` affects its direct callers, 2 functions (code graph):\n"
+            "From the code graph: changing `CheckMergeable` affects 2 functions, its direct callers (1 listed).\n"
         ));
         assert!(text.contains(
-            "  svc/merge.go:104  in Merge  if err := CheckMergeable(ctx); err != nil {\n"
+            "1. svc/merge.go:104  in Merge\n   if err := CheckMergeable(ctx); err != nil {\n"
         ));
-        assert!(text.contains("  api/pull.go:7  in apiMerge  (the function's line in the graph)\n"));
-        assert!(text.contains("graph(action=\"impact\""));
-        let structured = answer.structured();
         assert_eq!(structured["kind"], "impact");
-        assert_eq!(structured["callers"], 2);
-        assert_eq!(structured["rows"][0]["line_from"], "index");
-        assert_eq!(structured["rows"][1]["line_from"], "graph");
-        assert_eq!(structured["rows"][0]["start_line"], 104);
+        assert_eq!(structured["total"], 2);
+        assert_eq!(structured["has_more"], true);
+        assert_eq!(structured["results"][0]["start_line"], 104);
+        let (_, minimal) = answer.render("x", 5, true);
+        assert!(minimal["results"][0].get("snippet").is_none());
     }
 }

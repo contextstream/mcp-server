@@ -19191,6 +19191,50 @@ impl ContextStreamClient {
         .await
     }
 
+    /// A fingerprint of the credential a request of the current caller
+    /// carries, chosen as every request chooses it: the caller's own before
+    /// the process's, an API key before a token, the capsule credential
+    /// when a request carries only that. Its SHA-256, never the credential
+    /// itself; `None` when a request carries none. For what is kept per
+    /// caller: callers with different credentials never share an entry.
+    pub async fn credential_fingerprint(&self) -> Option<[u8; 32]> {
+        let config = self.config().await;
+        let auth = get_task_auth_override();
+        let auth = auth.as_ref();
+        let (kind, credential) = if is_review_credential_only_request(auth, &config) {
+            ("capsule", effective_review_credential(auth, &config)?)
+        } else if let Some(key) = auth
+            .and_then(|a| a.api_key.as_deref())
+            .or(config.api_key.as_deref())
+        {
+            ("api_key", key)
+        } else {
+            (
+                "jwt",
+                auth.and_then(|a| a.jwt.as_deref())
+                    .or(config.jwt.as_deref())?,
+            )
+        };
+        let mut hasher = Sha256::new();
+        hasher.update(kind.as_bytes());
+        hasher.update([0]);
+        hasher.update(credential.as_bytes());
+        Some(hasher.finalize().into())
+    }
+
+    /// Runs the session refresh this client runs before it replays a
+    /// refused request (the hook [`Self::set_session_refresh_hook`]
+    /// registered), for a caller that sends its one more request itself.
+    /// True when the session was refreshed; false when there is no hook or
+    /// the refresh failed.
+    pub async fn refresh_session(&self) -> bool {
+        let hook = self.session_refresh_hook.read().await.clone();
+        match hook {
+            Some(hook) => hook().await,
+            None => false,
+        }
+    }
+
     /// Get freshness metadata for Code Health analyses.
     pub async fn graph_quality_freshness(
         &self,

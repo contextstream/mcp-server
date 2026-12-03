@@ -17,27 +17,31 @@
 //! asked.
 //!
 //! One usages request, sent once (no retry), and the graph's build status
-//! read once (no retry) at most once a minute per project; no request at
-//! all while the status read within the minute says the graph is not
-//! current or could not be read, or for a name the graph cannot address.
-//! The two are sent together and neither waits for the other: a status
-//! that is not current, and a request that fails, each end the wait at
-//! once. `graph_billed` records `0` when no request was sent and
-//! `possible` when one was (the client cannot see whether the API charged
-//! it).
+//! read once (no retry) at most once a minute per caller and project; no
+//! request at all while the caller's status read within the minute says
+//! the graph is not current or could not be read, or for a name the graph
+//! cannot address. The two are sent together and neither waits for the
+//! other: a status that is not current, and a request that fails, each end
+//! the wait at once. A status read the question stops waiting for is not
+//! dropped: it finishes by its own deadline and is kept, and a question
+//! that finds it on its way waits for it before sending anything.
+//! `graph_billed` records `0` when no request was sent and `possible` when
+//! one was (the client cannot see whether the API charged it).
 
+use futures::future::BoxFuture;
 use mcp_client::stage_timings::record_stage;
 use mcp_client::ContextStreamClient;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 /// What every graph answer says it covers.
 pub(crate) const GRAPH_SCOPE: &str = "this project's indexed graph only";
 
-/// How long a graph status read is trusted for one project.
+/// How long a graph status read is kept for one caller and project.
 const GRAPH_STATUS_TTL: Duration = Duration::from_secs(60);
 
 /// The order the usages endpoint pages by. The other graph backend answers
@@ -259,27 +263,27 @@ impl GraphMiss {
     ///   whether it was asked or not, with nothing about a page.
     /// - A graph that was asked and gave nothing the tool could use (a
     ///   failed or late request, an answer that is not certain or does not
-    ///   fit) is said to have given no answer, which is not the end of the
-    ///   callers.
+    ///   fit, a status that could not be read, a path the checkout hides)
+    ///   is said to have given no answer, which is not the end of the
+    ///   callers. The sentence names no path, and what the page says is
+    ///   not said when a path it rests on is hidden.
     ///
     /// The last two are said only past the first page, so that the rows
     /// of the ordinary search are not read as the continuation asked for.
-    /// Nothing is said of a path the checkout hides, of a question the
-    /// graph cannot be asked, or when the graph's status could not be
-    /// read.
+    /// Nothing is said of a question the graph cannot be asked.
     pub(crate) fn said(self, offset: usize) -> Option<String> {
+        let no_answer = || {
+            (offset > 0).then(|| {
+                format!(
+                    "No code graph answer at offset {offset}; this does not mean there are no more callers."
+                )
+            })
+        };
         match self.why {
-            GraphFallback::LocalPaths
-            | GraphFallback::Unaddressable
-            | GraphFallback::StatusUnread => None,
+            GraphFallback::Unaddressable => None,
             GraphFallback::Stale => (offset > 0).then(|| NOT_CURRENT.to_string()),
-            _ => self.note.or_else(|| {
-                (offset > 0).then(|| {
-                    format!(
-                        "No code graph answer at offset {offset}; this does not mean there are no more callers."
-                    )
-                })
-            }),
+            GraphFallback::StatusUnread | GraphFallback::LocalPaths => no_answer(),
+            _ => self.note.or_else(no_answer),
         }
     }
 }
@@ -542,67 +546,148 @@ impl GraphStatus {
     }
 }
 
-/// The last status read of each project, and when (`None`: longer ago
-/// than a read is trusted for).
-type GraphStatusCache = Mutex<HashMap<Uuid, (Option<Instant>, GraphStatus)>>;
+/// Whose status read it is: a fingerprint of the credential the read is
+/// sent with (never the credential itself), and the project. What one
+/// caller's read said is never used for another caller's question.
+type StatusKey = (Option<[u8; 32]>, Uuid);
 
-fn graph_status_cache() -> &'static GraphStatusCache {
-    static CACHE: OnceLock<GraphStatusCache> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// A status read: on its way since then (what it finds is sent on the
+/// channel), or what it said, and when.
+#[derive(Clone)]
+enum StatusRead {
+    Pending(Instant, watch::Receiver<Option<GraphStatus>>),
+    Done(Instant, GraphStatus),
 }
 
-/// What the last read of the project's graph status said, if there was
-/// one, and whether it was within the last minute.
-fn last_graph_status(project_id: Uuid) -> Option<(GraphStatus, bool)> {
-    graph_status_cache()
-        .lock()
-        .ok()
-        .and_then(|cache| cache.get(&project_id).copied())
-        .map(|(at, status)| (status, at.is_some_and(|at| at.elapsed() < GRAPH_STATUS_TTL)))
-}
+impl StatusRead {
+    fn at(&self) -> Instant {
+        match self {
+            Self::Pending(at, _) | Self::Done(at, _) => *at,
+        }
+    }
 
-/// Makes the last status read of the project older than a minute.
-#[cfg(test)]
-pub(crate) fn age_graph_status(project_id: Uuid) {
-    if let Some(read) = graph_status_cache().lock().unwrap().get_mut(&project_id) {
-        read.0 = None;
+    /// Within the minute and, when on its way, still running: a read
+    /// whose question stopped before it finished sends nothing.
+    fn live(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.at()) < GRAPH_STATUS_TTL
+            && match self {
+                Self::Pending(_, said) => said.has_changed().is_ok(),
+                Self::Done(..) => true,
+            }
     }
 }
 
-/// The project's graph status: built and not older than the code index, or
-/// not. Read at most once a minute per project, once for all the questions
-/// asking at the same time, and once per read: one request, no retry, that
-/// must answer by `until`. A read that fails or does not answer in time is
-/// remembered for the minute as one that says "not current" is, so no
-/// usages request is sent on the strength of a status nobody read.
+type StatusReads = HashMap<StatusKey, StatusRead>;
+
+fn status_reads() -> MutexGuard<'static, StatusReads> {
+    static READS: OnceLock<Mutex<StatusReads>> = OnceLock::new();
+    READS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The read of `key` within the minute among `reads`, if there is one.
+fn read_within_the_minute(reads: &mut StatusReads, key: &StatusKey) -> Option<StatusRead> {
+    let now = Instant::now();
+    reads.get(key).filter(|read| read.live(now)).cloned()
+}
+
+/// Keeps `read` as the read of `key` among `reads`.
+fn keep(reads: &mut StatusReads, key: StatusKey, read: StatusRead) {
+    reads.insert(key, read);
+}
+
+/// Makes every status read of the project older than a minute.
+#[cfg(test)]
+pub(crate) fn age_graph_status(project_id: Uuid) {
+    let old = Instant::now() - GRAPH_STATUS_TTL - Duration::from_secs(1);
+    for (key, read) in status_reads().iter_mut() {
+        if key.1 == project_id {
+            match read {
+                StatusRead::Pending(at, _) | StatusRead::Done(at, _) => *at = old,
+            }
+        }
+    }
+}
+
+/// What a question knows of the graph's status, or how it learns it.
+enum StatusNow {
+    /// What the caller's read within the minute said.
+    Known(GraphStatus),
+    /// Another question's read, on its way: what it finds comes on the
+    /// channel.
+    OnItsWay(watch::Receiver<Option<GraphStatus>>),
+    /// A read this question starts. It reads the status by the question's
+    /// deadline, keeps what it found for the caller and the project, and
+    /// sends it to the questions waiting for it.
+    Started(BoxFuture<'static, GraphStatus>),
+}
+
+/// The status of the graph of `key` for a question to be answered by
+/// `until`: the caller's read within the minute, the read on its way, or a
+/// read started now. One read at a time per caller and project.
+fn status_now(
+    client: &ContextStreamClient,
+    key: StatusKey,
+    until: tokio::time::Instant,
+) -> StatusNow {
+    let mut reads = status_reads();
+    match read_within_the_minute(&mut reads, &key) {
+        Some(StatusRead::Done(_, status)) => return StatusNow::Known(status),
+        Some(StatusRead::Pending(_, said)) => return StatusNow::OnItsWay(said),
+        None => {}
+    }
+    let (send, said) = watch::channel(None);
+    keep(&mut reads, key, StatusRead::Pending(Instant::now(), said));
+    drop(reads);
+    let client = client.clone();
+    StatusNow::Started(Box::pin(async move {
+        let status = read_graph_status(&client, key.1, until).await;
+        keep(
+            &mut status_reads(),
+            key,
+            StatusRead::Done(Instant::now(), status),
+        );
+        let _ = send.send(Some(status));
+        status
+    }))
+}
+
+/// What the read on its way finds, if it finds it by `until`; `Unread`
+/// when it does not, or stops first.
+async fn status_by(
+    mut said: watch::Receiver<Option<GraphStatus>>,
+    until: tokio::time::Instant,
+) -> GraphStatus {
+    match tokio::time::timeout_at(until, said.wait_for(Option::is_some)).await {
+        Ok(Ok(found)) => found.unwrap_or(GraphStatus::Unread),
+        _ => GraphStatus::Unread,
+    }
+}
+
+/// One read of the project's graph status, by `until`: built and not
+/// older than the code index, or not. One request, no retry; a credential
+/// the API refuses (401) gets the client's session refresh and, when that
+/// succeeds, one more request. A read that fails, is refused or does not
+/// answer in time is `Unread`, kept for the minute as one that says "not
+/// current" is, so no usages request is sent on the strength of a status
+/// nobody read.
 async fn read_graph_status(
     client: &ContextStreamClient,
     project_id: Uuid,
     until: tokio::time::Instant,
 ) -> GraphStatus {
-    static LOCKS: OnceLock<Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
-    let read_within_the_minute = || {
-        last_graph_status(project_id)
-            .filter(|(_, fresh)| *fresh)
-            .map(|(status, _)| status)
+    let read = async {
+        let first = client.graph_status_once(project_id).await;
+        if matches!(first, Err(mcp_types::Error::Http { status: 401, .. }))
+            && client.refresh_session().await
+        {
+            return client.graph_status_once(project_id).await;
+        }
+        first
     };
-    if let Some(status) = read_within_the_minute() {
-        return status;
-    }
-    let lock = LOCKS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .map(|mut locks| locks.entry(project_id).or_default().clone())
-        .unwrap_or_default();
-    // Another question's read is waited for no longer than this one's own
-    // would be; what that read finds is its to remember.
-    let Ok(_reading) = tokio::time::timeout_at(until, lock.lock()).await else {
-        return GraphStatus::Unread;
-    };
-    if let Some(status) = read_within_the_minute() {
-        return status;
-    }
-    let status = match tokio::time::timeout_at(until, client.graph_status_once(project_id)).await {
+    match tokio::time::timeout_at(until, read).await {
         Ok(Ok(status)) => {
             let current = crate::domains::graph::graph_not_ready(&status).is_none()
                 && payload(&status)
@@ -616,11 +701,7 @@ async fn read_graph_status(
             }
         }
         Ok(Err(_)) | Err(_) => GraphStatus::Unread,
-    };
-    if let Ok(mut cache) = graph_status_cache().lock() {
-        cache.insert(project_id, (Some(Instant::now()), status));
     }
-    status
 }
 
 /// The usages answer of a request that had to answer in time.
@@ -635,17 +716,18 @@ fn arrived<E>(
 }
 
 /// Ask the graph who calls the function: one usages request, sent once,
-/// and the graph's status when it was not read within the minute, both
-/// within `wait`. `offset` is the API row the page starts at.
+/// and the graph's status when the caller did not read it within the
+/// minute, both within `wait`. `offset` is the API row the page starts at.
 ///
-/// A status read within the minute decides alone: nothing is sent unless
-/// it says the graph is current. Otherwise the status is read beside the
-/// usages request, so that a current graph answers in one round trip, and
-/// neither waits for the other: a status that does not say "current" and
-/// a request that fails each end the wait at once, and the other is
-/// dropped. The one usages request this can waste is not repeated: when
-/// the last status read, however old, did not say "current", the status
-/// is read first and the request is sent only if it now does.
+/// A status the caller read within the minute decides alone: nothing is
+/// sent unless it says the graph is current. A read on its way (another
+/// question's) is waited for, and the request is sent only if it says
+/// "current". Otherwise the status is read beside the usages request, so
+/// that a current graph answers in one round trip, and neither waits for
+/// the other: a status that does not say "current" ends the wait at once
+/// and the request is dropped; a request that fails ends it at once and
+/// the status read finishes on its own, by its deadline, and is kept, so
+/// the next question knows.
 pub(crate) async fn answer_structure_question(
     client: &ContextStreamClient,
     project_id: Uuid,
@@ -658,51 +740,64 @@ pub(crate) async fn answer_structure_question(
         return Err(GraphFallback::Unaddressable.into());
     }
     let until = tokio::time::Instant::now() + wait;
-    let known = match last_graph_status(project_id) {
-        Some((status, true)) => Some(status),
-        Some((status, false)) if status != GraphStatus::Current => {
-            Some(read_graph_status(client, project_id, until).await)
-        }
-        _ => None,
+    let key = (client.credential_fingerprint().await, project_id);
+    let page = async {
+        record_stage("graph_billed", Value::from("possible"));
+        arrived(
+            tokio::time::timeout_at(
+                until,
+                client.graph_usages_page_once(&question.target, "function", project_id, offset),
+            )
+            .await,
+        )
     };
-    if let Some(why) = known.and_then(GraphStatus::miss) {
-        return Err(why.into());
-    }
-    record_stage("graph_billed", Value::from("possible"));
-    let page = tokio::time::timeout_at(
-        until,
-        client.graph_usages_page_once(&question.target, "function", project_id, offset),
-    );
-    let answer = if known.is_some() {
-        arrived(page.await)?
-    } else {
-        enum First {
-            Status(GraphStatus),
-            Page(Result<Value, GraphMiss>),
-        }
-        let status = read_graph_status(client, project_id, until);
-        tokio::pin!(status, page);
-        let first = tokio::select! {
-            biased;
-            status = &mut status => First::Status(status),
-            page = &mut page => First::Page(arrived(page)),
-        };
-        match first {
-            First::Status(read) => {
-                if let Some(why) = read.miss() {
-                    return Err(why.into());
-                }
-                arrived(page.await)?
+    let answer = match status_now(client, key, until) {
+        StatusNow::Known(status) => {
+            if let Some(why) = status.miss() {
+                return Err(why.into());
             }
-            First::Page(answer) => {
-                let answer = answer?;
-                // The page is used only under a status that says the
-                // graph is current. One that does not come in time leaves
-                // the page unused, and nothing is said of it.
-                if let Some(why) = status.await.miss() {
-                    return Err(why.into());
+            page.await?
+        }
+        StatusNow::OnItsWay(said) => {
+            if let Some(why) = status_by(said, until).await.miss() {
+                return Err(why.into());
+            }
+            page.await?
+        }
+        StatusNow::Started(mut read) => {
+            enum First {
+                Status(GraphStatus),
+                Page(Result<Value, GraphMiss>),
+            }
+            tokio::pin!(page);
+            let first = tokio::select! {
+                biased;
+                status = &mut read => First::Status(status),
+                page = &mut page => First::Page(page),
+            };
+            match first {
+                First::Status(status) => {
+                    if let Some(why) = status.miss() {
+                        return Err(why.into());
+                    }
+                    page.await?
                 }
-                answer
+                First::Page(Ok(answer)) => {
+                    // The page is used only under a status that says the
+                    // graph is current. One that does not come in time
+                    // leaves the page unused.
+                    if let Some(why) = read.await.miss() {
+                        return Err(why.into());
+                    }
+                    answer
+                }
+                First::Page(Err(miss)) => {
+                    // Nothing waits for the status read, and it is not
+                    // dropped: it finishes by its own deadline, with the
+                    // caller's credentials, and is kept for the caller.
+                    drop(mcp_client::spawn_with_task_context(read));
+                    return Err(miss);
+                }
             }
         }
     };

@@ -286,7 +286,7 @@ async fn legacy_hosted_api_falls_back_without_recommending_local_mcp() {
 }
 
 /// A Codex session on hosted MCP called
-/// `project(action="ingest_local", path="/home/ubuntu/dev/maker/cs-wt-...")`
+/// `project(action="ingest_local", path="/home/alice/src/example-worktree")`
 /// and was refused: "is disabled on the hosted MCP gateway because it would
 /// read the gateway host's own disk". The agent wants the folder indexed, and
 /// on hosted MCP the sync bridge does that.
@@ -302,7 +302,7 @@ async fn ingest_local_on_a_hosted_gateway_asks_the_sync_bridge_instead_of_refusi
     std::fs::create_dir_all(&here_path).expect("mkdir");
     std::fs::write(here_path.join("main.rs"), "fn main() {}").expect("write");
     for path in [
-        "/home/alice/dev/maker/example-worktree".to_string(),
+        "/home/alice/src/example-worktree".to_string(),
         here_path.to_string_lossy().to_string(),
     ] {
         for action in ["ingest_local", "index"] {
@@ -397,7 +397,7 @@ async fn ingest_local_on_a_hosted_gateway_without_a_project_names_init_and_index
     let error = tool
         .execute(json!({
             "action": "ingest_local",
-            "path": "/home/alice/dev/maker/example-worktree",
+            "path": "/home/alice/src/example-worktree",
             "workspace_id": workspace_id.to_string(),
         }))
         .await

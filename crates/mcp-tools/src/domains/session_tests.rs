@@ -10914,7 +10914,15 @@ mod init_lean_answer_tests {
                 if let Some(ids) = expected.as_deref() {
                     wanted.push_str(&format!(" related_project_ids={ids}"));
                 }
-                assert_eq!(line, wanted, "{name}, {detail}");
+                // The run identity closes the line (see `progress` below).
+                let (ids, progress) = line.split_once(" progress=").unwrap_or((&line, ""));
+                assert_eq!(ids, wanted, "{name}, {detail}");
+                assert_eq!(
+                    crate::domains::scope_line::ScopeLine::parse(&line)
+                        .and_then(|line| line.progress),
+                    structured(&result).get("run_progress").cloned(),
+                    "{name}, {detail}: {progress}"
+                );
                 // The structured content says the same of the related list.
                 if detail == "compact" {
                     let related_ids = structured(&result)
@@ -10980,8 +10988,9 @@ mod init_lean_answer_tests {
         let json = structured(&result);
         assert_eq!(json["workspace_id"], json!(workspace_id), "{json}");
         assert_eq!(json["project_id"], json!(project_id), "{json}");
+        let line = scope_line(&result);
         assert_eq!(
-            scope_line(&result),
+            line.split(" progress=").next().unwrap_or_default(),
             format!("contextstream-scope: workspace_id={workspace_id} project_id={project_id} session_id=api-session")
         );
     }

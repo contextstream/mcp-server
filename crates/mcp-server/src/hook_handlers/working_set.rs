@@ -138,6 +138,22 @@ fn record_at(
     .unwrap_or_default()
 }
 
+/// Forget the host session's primary project and related projects: an
+/// `init` said the server's session has no scope now.
+pub(crate) fn forget_scope(host_session_id: &str) {
+    let Some(path) = state_path() else {
+        return;
+    };
+    let key = sha256_hex(host_session_id.as_bytes());
+    let _ = with_locked_json(&path, |state: &mut WorkingSets| {
+        if let Some(entry) = state.sessions.get_mut(&key) {
+            entry.primary_project_id = None;
+            entry.related.clear();
+            entry.updated_at = chrono::Utc::now().to_rfc3339();
+        }
+    });
+}
+
 /// Read the working set an `init`/`context` result carries (full or compact
 /// form) and keep the host session's copy in line with it.
 pub(crate) fn observe_tool_response(host_session_id: &str, response: &Value) {
@@ -564,6 +580,7 @@ mod tests {
             project_id: Some(PRIMARY.to_string()),
             session_id: None,
             related_project_ids: Some(Vec::new()),
+            progress: None,
         };
         let from_text = mcp_tools::domains::scope_line::ScopeLine::parse(&format!(
             "Session ready\n\n{}",

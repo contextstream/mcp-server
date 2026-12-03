@@ -268,6 +268,25 @@ fn response_scope_json(normalized_tool_name: &str, tool_response: &Value) -> Opt
     })
 }
 
+/// Whether a text-only `init` result says, by the line its own text ends
+/// with, that the server's session has no scope now:
+/// `contextstream-scope: none`, or a scope line that names neither a
+/// workspace nor a project. A result with JSON is read as before.
+fn init_names_no_scope(tool_response: &Value) -> bool {
+    if response_json(tool_response).is_some() {
+        return false;
+    }
+    let Some(text) = response_text(tool_response_payload(tool_response))
+        .or_else(|| response_text(tool_response))
+    else {
+        return false;
+    };
+    let last = text.trim_end().rsplit('\n').next().unwrap_or_default();
+    last == mcp_tools::domains::scope_line::NONE_LINE
+        || mcp_tools::domains::scope_line::ScopeLine::parse(&text)
+            .is_some_and(|line| line.workspace_id.is_none() && line.project_id.is_none())
+}
+
 /// The ContextStream session id an `init` result names (its top-level
 /// `session_id`), if it is a plain token.
 fn session_id_from_init_response(tool_response: &Value) -> Option<String> {
@@ -1047,6 +1066,15 @@ pub async fn handle() -> Result<()> {
         // work, whose early returns must not lose this session's receipt.
         if completes_session_init(&normalized_tool_name, &tool_response) {
             super::prompt_state::clear_session_init_required(&cwd, &input);
+            // An `init` that left the server's session with no scope: the
+            // scope recorded for it goes (its session id stays), so nothing
+            // saved later goes to the scope the session left.
+            if normalized_tool_name == "init" && init_names_no_scope(&tool_response) {
+                if let Some(host_session) = super::common::host_session_key(&input) {
+                    super::durable_capture::clear_session_scope(&host_session, &cwd);
+                    super::working_set::forget_scope(&host_session);
+                }
+            }
             // Remember the scope the server resolved for this session, so
             // plans and docs saved later land where the agent's own calls go,
             // and the session id init returned, which a resume prompt names.

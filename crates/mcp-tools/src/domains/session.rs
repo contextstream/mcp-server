@@ -1510,6 +1510,7 @@ fn init_scope_line(
     project_id: Option<Uuid>,
     session_id: Option<String>,
     related_project_ids: Option<Vec<Uuid>>,
+    progress: Option<Value>,
 ) -> String {
     super::scope_line::ScopeLine {
         workspace_id: workspace_id.map(|id| id.to_string()),
@@ -1517,6 +1518,7 @@ fn init_scope_line(
         session_id,
         related_project_ids: related_project_ids
             .map(|ids| ids.iter().map(Uuid::to_string).collect()),
+        progress,
     }
     .render()
     .map(|line| format!("\n\n{line}"))
@@ -2660,6 +2662,7 @@ impl ToolHandler for InitTool {
                     state.project_id,
                     state.session_id.clone(),
                     None,
+                    None,
                 ));
                 let structured = serde_json::json!({
                     "workspace_id": ws_id,
@@ -2681,6 +2684,27 @@ impl ToolHandler for InitTool {
         // default scope and the call would move the session. A project is
         // carried only with its own workspace. `force` keeps meaning
         // "resolve from nothing", and so does a call that asks for nothing.
+        // A connection whose settings (headers) name other ids than the
+        // session's has an `init` without a folder sent those ids, and the
+        // session moves to what it resolves, as it always did: the scope the
+        // session had, so that the answer can say it moved.
+        let connection_moves_from: Option<(Option<Uuid>, Option<Uuid>)> = if !force
+            && !folder_path_provided
+            && already_initialized
+            && !explicit_workspace
+            && !explicit_project
+        {
+            let (pinned_workspace, pinned_project) = task_auth_scope();
+            let state = self.session.state().await;
+            let differs =
+                |pinned: Option<Uuid>, held: Option<Uuid>| pinned.is_some() && pinned != held;
+            ((state.workspace_id.is_some() || state.project_id.is_some())
+                && (differs(pinned_workspace, state.workspace_id)
+                    || differs(pinned_project, state.project_id)))
+            .then_some((state.workspace_id, state.project_id))
+        } else {
+            None
+        };
         let mut carried_folder_path: Option<String> = None;
         let mut carried_project_id: Option<Uuid> = None;
         // The session's scope, when this call is for it (it named no project):
@@ -2688,6 +2712,7 @@ impl ToolHandler for InitTool {
         let mut session_scope_sent: Option<(Option<Uuid>, Option<Uuid>)> = None;
         if !force && !folder_path_provided && already_initialized && !answerable_from_session {
             let state = self.session.state().await;
+            let session_has_scope = state.workspace_id.is_some() || state.project_id.is_some();
             if requested_workspace_id.is_none_or(|requested| state.workspace_id == Some(requested))
             {
                 if requested_workspace_id.is_none() {
@@ -2698,16 +2723,19 @@ impl ToolHandler for InitTool {
                     requested_project_id = state.project_id;
                 }
                 // The folder is the session's project's: a call that names
-                // another project does not keep it.
-                if requested_project_id == state.project_id {
+                // another project does not keep it, and a session with no
+                // scope has no project for it to belong to.
+                if requested_project_id == state.project_id && session_has_scope {
                     carried_folder_path = state.folder_path.clone();
                 }
             }
             // However the session's ids reached this call (carried, sent
             // again as arguments, or named by the connection's headers), a
             // call for the session's own scope keeps it, whatever the API
-            // answers.
-            if requested_workspace_id == state.workspace_id
+            // answers. A session with no scope has nothing to keep: it takes
+            // the scope this call resolves.
+            if session_has_scope
+                && requested_workspace_id == state.workspace_id
                 && requested_project_id == state.project_id
             {
                 session_scope_sent = Some((state.workspace_id, state.project_id));
@@ -3523,12 +3551,12 @@ impl ToolHandler for InitTool {
             result["resume_hint"] = Value::String(hint);
         }
         // Who this session's runs are reported as. ContextStream's hooks read
-        // it here, so the runs they keep alive (or start when a ticket is
-        // taken up) are the ones the `progress` tool reports on, under the
+        // it from the structured `run_progress`, or from the scope line that
+        // ends the text, so the runs they keep alive (or start when a ticket
+        // is taken up) are the ones the `progress` tool reports on, under the
         // same agent.
         if let Some(identity) = super::progress::session_identity(&self.client, &self.session).await
         {
-            text.push_str(&format!("\n{}: {identity}", super::progress::IDENTITY_LINE));
             result["run_progress"] = identity;
         }
         // Zero-touch auto-provisioning: surface the server's one-liner as a
@@ -3561,6 +3589,30 @@ impl ToolHandler for InitTool {
         if let Some(note) = scope_kept_note.as_deref() {
             text.push_str(&format!("\n\n{}", note));
             note_from(&mut notices, note);
+        }
+        let connection_note = connection_moves_from
+            .filter(|from| *from != (resolved_workspace_id, resolved_project_id))
+            .map(|_| {
+                let named = |id: Option<Uuid>| id.map_or("none".to_string(), |id| id.to_string());
+                format!(
+                    "The session now uses workspace {} and project {}, as this connection's settings name them.",
+                    named(resolved_workspace_id),
+                    named(resolved_project_id)
+                )
+            });
+        if let Some(note) = connection_note.as_deref() {
+            text.push_str(&format!("\n\n{}", note));
+            note_from(&mut notices, note);
+            // The full answer carries it too (the default one in `notices`).
+            if let Some(object) = result.as_object_mut() {
+                if let Some(list) = object
+                    .entry("notices")
+                    .or_insert_with(|| serde_json::json!([]))
+                    .as_array_mut()
+                {
+                    list.push(serde_json::json!(note));
+                }
+            }
         }
         if let Some(note) = repository_url_note {
             text.push_str(&format!("\n\n{}", note));
@@ -4114,6 +4166,7 @@ impl ToolHandler for InitTool {
             resolved_project_id,
             session_id.clone(),
             related_project_ids.clone(),
+            result.get("run_progress").cloned(),
         );
         if detail == super::init_answer::InitDetail::Full {
             // The lists of the default text, whole: a client that shows only
@@ -4283,7 +4336,7 @@ Parameters:
 - account_mode: Execution mode override: team, personal, or auto
 - detail: `compact` (default) or `full`. By default the answer is, in this order: (1) the ids and scope: workspace_id, project_id and session_id at the top level, the workspace's and project's id and name, resume_hint, run_progress, a version notice, a post-compaction restore, a project routing or scope that is not settled, was repaired or signals a switch, scope alerts whole, the working set's ids and names (its `related` list also when it is empty), whether the index is ready, account_learning, and `notices` (the notes of the text that no other field carries: the state of the index, an update, local changes, the account's context); (2) what to act on at once: user_preferences, matched_skills, the context pack, every critical or high lesson with its whole prevention (`lessons`: title, prevention, severity, most severe first; lessons are told apart by id, never by title), a decision flagged as conflicting; (3) what the call asked for: `relevant_context` (every row and field that answers `context_hint`; only excerpts are shortened, to 160 characters or less), recent_memory with include_recent_memory=true and whole recent_decisions with include_decisions=true; (4) while a settled answer stays within about 600 tokens: up to three other lessons and three recent decisions (id, title). Nothing in (1) to (3) is cut to meet that figure. The text says the same as the structured content: after the notes it lists the preferences, skills, lessons, decisions, requested memory and matching rows, and repeats `more`. `more` names the fields left out or shortened. `init(detail="full")` is a second initialization, not a read of the first: it asks the API again, for this session's scope unless the call names another, and returns everything (the project brief, whole lesson and decision records, reminders, integrations, the account's products). It uses that call's own arguments, so pass context_hint and any include_* argument again to get the same grounding. Nothing of an answer is kept between calls.
 - An `init` on a session that is already initialized is answered from the session ("cached": true, no API call) only when it carries no context_hint, no include_recent_memory=true or include_decisions=true, no folder_path, no force and no detail="full". With a context_hint or an include_* argument it initializes again for the session's scope and answers for that message.
-- The text of every answer ends with one line, `contextstream-scope: workspace_id=<id> project_id=<id> session_id=<id> related_project_ids=<id>,<id>`, which ContextStream's hooks read when a client gives them no structured content. A key whose value is not known is left out; related_project_ids is there, possibly empty, whenever the API sent a working set."#;
+- The text of every answer ends with one line, `contextstream-scope: workspace_id=<id> project_id=<id> session_id=<id> related_project_ids=<id>,<id> progress=<json>`, which ContextStream's hooks read when a client gives them no structured content (`progress` is the session's run identity). A key whose value is not known is left out; related_project_ids is there, possibly empty, whenever the API sent a working set; an answer with no usable id ends with `contextstream-scope: none`."#;
 
 /// Tool description for `context`; details are in [`CONTEXT_TOOL_REFERENCE`].
 const CONTEXT_TOOL_DESCRIPTION: &str = "Get relevant context, lessons, decisions and rules for the user's message. Call this at the start of every turn. Manual: help(action=\"reference\", topic=\"context\").";

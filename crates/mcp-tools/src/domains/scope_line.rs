@@ -6,8 +6,12 @@
 //! without guessing:
 //!
 //! ```text
-//! contextstream-scope: workspace_id=<id> project_id=<id> session_id=<id> related_project_ids=<id>,<id>
+//! contextstream-scope: workspace_id=<id> project_id=<id> session_id=<id> related_project_ids=<id>,<id> progress=<json>
 //! ```
+//!
+//! `progress` is who the session's runs are reported as (the answer's
+//! `run_progress`: its `session` and `agent`), as compact JSON whose spaces
+//! are written `\u0020`, so that it is one word.
 //!
 //! A key is left out when its value is not known. `related_project_ids` is
 //! there whenever the answer knows the working set, and empty when no project
@@ -28,8 +32,9 @@ use serde_json::{json, Map, Value};
 /// What every scope line starts with.
 pub const PREFIX: &str = "contextstream-scope: ";
 
-/// The line `init` ends its text with when it knows no usable id: it names no
-/// scope, and a reader keeps what it had.
+/// The line `init` ends its text with when it knows no usable id. It names no
+/// scope: the server's session has just been left with no workspace and no
+/// project, and a reader forgets the scope it had recorded.
 pub const NONE_LINE: &str = "contextstream-scope: none";
 
 /// Add `addition` to the end of a tool's text, but before the scope line the
@@ -55,15 +60,33 @@ pub struct ScopeLine {
     /// `None` when the answer says nothing of the working set; an empty list
     /// when it says no project is related.
     pub related_project_ids: Option<Vec<String>>,
+    /// Who the session's runs are reported as: `{"session": ..., "agent":
+    /// {...}}`.
+    pub progress: Option<Value>,
 }
 
 /// The keys of a scope line, in the order they are written.
-const KEYS: [&str; 4] = [
+const KEYS: [&str; 5] = [
     "workspace_id",
     "project_id",
     "session_id",
     "related_project_ids",
+    "progress",
 ];
+
+/// The most bytes the `progress` value may take.
+const MAX_PROGRESS_BYTES: usize = 1024;
+
+/// A run identity as the line carries it: an object with a `session` that is
+/// a well-formed session id and an `agent` object, small enough to be one.
+fn well_formed_progress(value: &Value) -> bool {
+    value
+        .get("session")
+        .and_then(Value::as_str)
+        .is_some_and(well_formed_session_id)
+        && value.get("agent").is_some_and(Value::is_object)
+        && value.to_string().len() <= MAX_PROGRESS_BYTES
+}
 
 /// A workspace or project id as the line carries it: a UUID in its
 /// hyphenated form.
@@ -110,6 +133,12 @@ impl ScopeLine {
                 .collect();
             words.push(format!("{}={}", KEYS[3], ids.join(",")));
         }
+        if let Some(progress) = self.progress.as_ref().filter(|v| well_formed_progress(v)) {
+            // Compact JSON has spaces only inside its strings, where `\u0020`
+            // means the same.
+            let word = progress.to_string().replace(' ', "\\u0020");
+            words.push(format!("{}={word}", KEYS[4]));
+        }
         Some(format!("{PREFIX}{}", words.join(" ")))
     }
 
@@ -148,6 +177,13 @@ impl ScopeLine {
                     }
                     scope.session_id = Some(value.to_string());
                 }
+                "progress" => {
+                    let progress: Value = serde_json::from_str(value).ok()?;
+                    if !well_formed_progress(&progress) {
+                        return None;
+                    }
+                    scope.progress = Some(progress);
+                }
                 _ => {
                     let ids: Vec<String> = if value.is_empty() {
                         Vec::new()
@@ -182,6 +218,9 @@ impl ScopeLine {
             let related: Vec<Value> = related.iter().map(|id| json!({"project_id": id})).collect();
             fields.insert("working_set".to_string(), json!({"related": related}));
         }
+        if let Some(progress) = self.progress.as_ref() {
+            fields.insert("run_progress".to_string(), progress.clone());
+        }
         Value::Object(fields)
     }
 }
@@ -206,6 +245,7 @@ mod tests {
                 project_id: Some(PROJECT.to_string()),
                 session_id: Some(SESSION.to_string()),
                 related_project_ids: related,
+                progress: None,
             };
             let line = scope.render().expect("a line");
             assert!(line.starts_with(PREFIX) && !line.contains('\n'), "{line}");
@@ -322,6 +362,7 @@ mod tests {
             project_id: Some(PROJECT.to_string()),
             session_id: Some("a\"b".to_string()),
             related_project_ids: Some(vec![WORKSPACE.to_string(), "x".to_string()]),
+            progress: None,
         };
         let line = scope.render().expect("a line");
         assert_eq!(
@@ -335,7 +376,37 @@ mod tests {
                 project_id: Some(PROJECT.to_string()),
                 session_id: None,
                 related_project_ids: Some(vec![WORKSPACE.to_string()]),
+                progress: None,
             })
         );
+    }
+
+    /// The run identity is one word of the line and is read back as it was
+    /// written, spaces in the agent's name included; a value that is not one
+    /// makes the line no scope line.
+    #[test]
+    fn the_run_identity_is_read_back_and_a_bad_one_is_no_line() {
+        let progress = json!({"session": "s-0a1b2c3d", "agent": {"id": "claude-code:0a1b2c3d", "name": "Claude Code 0a1b", "runtime": "mcp"}});
+        let scope = ScopeLine {
+            workspace_id: Some(WORKSPACE.to_string()),
+            progress: Some(progress.clone()),
+            ..Default::default()
+        };
+        let line = scope.render().expect("a line");
+        assert!(!line.contains("Code 0a1b"), "{line}");
+        assert_eq!(ScopeLine::parse(&line), Some(scope));
+        assert_eq!(
+            ScopeLine::parse(&line).unwrap().to_value()["run_progress"],
+            progress
+        );
+        for bad in [
+            "progress={\"session\":\"has space\",\"agent\":{}}",
+            "progress={\"session\":\"s-1\"}",
+            "progress=[1]",
+            "progress=not-json",
+        ] {
+            let text = format!("{PREFIX}workspace_id={WORKSPACE} {bad}");
+            assert_eq!(ScopeLine::parse(&text), None, "{bad}");
+        }
     }
 }

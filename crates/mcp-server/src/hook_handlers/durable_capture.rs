@@ -402,7 +402,10 @@ impl CaptureScope {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SessionScope {
     cwd: String,
-    workspace_id: Uuid,
+    /// `None` once an `init` said the session has no scope now (its scope
+    /// line was `contextstream-scope: none`); the session id stays.
+    #[serde(default)]
+    workspace_id: Option<Uuid>,
     project_id: Option<Uuid>,
     /// The ContextStream session id `init` returned for this host session
     /// (not the host's own id). The hosted server keeps no state between
@@ -451,6 +454,16 @@ pub(crate) fn record_session_scope(
     );
 }
 
+/// Forget the workspace and project recorded for this host session, and keep
+/// its ContextStream session id: an `init` said the server's session has no
+/// scope now, so nothing saved later may go to the one it left.
+pub(crate) fn clear_session_scope(host_session_id: &str, cwd: &str) {
+    let Some(path) = session_scopes_path() else {
+        return;
+    };
+    write_session_scope_at(&path, host_session_id, cwd, None, None, None);
+}
+
 /// A session id is stored and quoted into prompt text only if it is a plain
 /// token: letters, digits and `-_.:`, at most 128 characters.
 pub(crate) fn plain_session_id(raw: &str) -> Option<String> {
@@ -489,6 +502,26 @@ fn record_session_scope_at(
     host_session_id: &str,
     cwd: &str,
     workspace_id: Uuid,
+    project_id: Option<Uuid>,
+    api_session_id: Option<&str>,
+) {
+    write_session_scope_at(
+        path,
+        host_session_id,
+        cwd,
+        Some(workspace_id),
+        project_id,
+        api_session_id,
+    );
+}
+
+/// The host session's entry at `path`: `api_session_id` `None` keeps the one
+/// recorded.
+fn write_session_scope_at(
+    path: &Path,
+    host_session_id: &str,
+    cwd: &str,
+    workspace_id: Option<Uuid>,
     project_id: Option<Uuid>,
     api_session_id: Option<&str>,
 ) {
@@ -556,7 +589,8 @@ fn session_primary_scope_at(path: &Path, host_session_id: &str) -> Option<(Uuid,
     fresh
         .then_some(entry.project_id)
         .flatten()
-        .map(|project_id| (entry.workspace_id, project_id))
+        .zip(entry.workspace_id)
+        .map(|(project_id, workspace_id)| (workspace_id, project_id))
 }
 
 fn session_scope_at(
@@ -573,7 +607,10 @@ fn session_scope_at(
         chrono::Utc::now().signed_duration_since(updated)
             <= chrono::Duration::hours(SESSION_SCOPE_MAX_AGE_HOURS)
     });
-    (fresh && folders_related(&entry.cwd, folder)).then_some((entry.workspace_id, entry.project_id))
+    (fresh && folders_related(&entry.cwd, folder))
+        .then_some(entry.workspace_id)
+        .flatten()
+        .map(|workspace_id| (workspace_id, entry.project_id))
 }
 
 /// Repository docs written before the session had a resolved scope (the

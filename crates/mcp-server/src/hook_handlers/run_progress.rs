@@ -1844,39 +1844,15 @@ enum Finding {
     Ticket(Value),
 }
 
-/// The `run_progress` object on `init`'s identity line.
-fn identity_in_text(text: &str) -> Option<Value> {
-    let line = text
-        .lines()
-        .find(|line| line.starts_with(mcp_tools::domains::progress::IDENTITY_LINE))?;
-    serde_json::from_str(line.get(line.find('{')?..)?).ok()
-}
-
-/// Where the session works, as `init` says it in words (a local server): the
-/// ids on its "Resolved workspace_id:" and "Resolved project_id:" lines, and
-/// the project's name after ", project: " on its first line.
-fn place_in_text(text: &str) -> (Scope, Option<String>) {
-    let id_on = |label: &str| {
-        text.lines()
-            .find_map(|line| line.strip_prefix(label))
-            .map(str::trim)
-            .filter(|id| uuid::Uuid::parse_str(id).is_ok())
-            .map(str::to_string)
-    };
-    let name = text
-        .lines()
+/// The project's name on the first line of `init`'s text (after
+/// ", project: "), which `init` writes before anything else.
+fn project_name_in_text(text: &str) -> Option<String> {
+    text.lines()
         .next()
         .filter(|line| line.starts_with("Session ready for workspace: "))
         .and_then(|line| line.rsplit_once(", project: "))
         .map(|(_, name)| name.trim().to_string())
-        .filter(|name| !name.is_empty());
-    (
-        Scope {
-            workspace_id: id_on("Resolved workspace_id:"),
-            project_id: id_on("Resolved project_id:"),
-        },
-        name,
-    )
+        .filter(|name| !name.is_empty())
 }
 
 /// The word after `mark` in a tool's text (`run_id=...`, `state=...`).
@@ -1911,11 +1887,25 @@ fn classify(tool: &str, tool_input: &Value, answer: &Answer) -> Option<Finding> 
     let action = text(tool_input, "action").unwrap_or_default();
     match tool {
         "init" => {
+            // A local server answers in words. Who the session is and where
+            // it works are then read only from the scope line `init` writes
+            // last, by the parser the PostToolUse hook uses: the rest of the
+            // text carries stored text (rows, notes, transcripts) that can
+            // quote any line.
+            let line = answer
+                .json
+                .is_none()
+                .then(|| {
+                    answer
+                        .text
+                        .and_then(mcp_tools::domains::scope_line::ScopeLine::parse)
+                })
+                .flatten();
             let identity = answer
                 .json
                 .and_then(|json| json.get("run_progress"))
                 .cloned()
-                .or_else(|| answer.text.and_then(identity_in_text))?;
+                .or_else(|| line.as_ref().and_then(|line| line.progress.clone()))?;
             let (scope, project_name) = match answer.json {
                 Some(json) => (
                     Scope {
@@ -1925,7 +1915,13 @@ fn classify(tool: &str, tool_input: &Value, answer: &Answer) -> Option<Finding> 
                     json.get("project")
                         .and_then(|project| text(project, "name")),
                 ),
-                None => answer.text.map(place_in_text).unwrap_or_default(),
+                None => (
+                    Scope {
+                        workspace_id: line.as_ref().and_then(|line| line.workspace_id.clone()),
+                        project_id: line.as_ref().and_then(|line| line.project_id.clone()),
+                    },
+                    answer.text.and_then(project_name_in_text),
+                ),
             };
             Some(Finding::Identity {
                 session: text(&identity, "session")?,

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.142
 
 - A session capsule made for someone else (an `audience` other than `self`) no longer asks for your personal decisions, events and docs. `capsule(action="create", scope="session")` sent `include_personal: true` whenever the call did not set it, whatever the audience, which the API could read as your choice to share them with that audience. A capsule for yourself (no audience, or `self`) still asks for them, and a call that sets `include_personal` sends its own value.
 - **Factory Droid, Qwen Code, Gemini CLI, GitHub Copilot CLI and Kimi Code get their ContextStream context from hooks.** A session in one of them had only its rules file until now. Setup now writes each of them two hooks, one when a session starts and one with each message, which hand the session what a Claude Code, Cursor or Codex session gets from its hooks: the workflow, your lessons, preferences and decisions, open work, and notices from other sessions. Each client was checked with its own program and a local stand-in for the model (Droid 1.26.0, Qwen Code 0.29.3, Gemini CLI 0.72.0, Copilot CLI 1.0.119, Kimi Code 2.9.0).

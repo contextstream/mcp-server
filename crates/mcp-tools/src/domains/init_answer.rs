@@ -20,13 +20,17 @@ const TITLE_CHARS: usize = 120;
 const LESSON_CHARS: usize = 240;
 const ALERT_CHARS: usize = 400;
 const CONTEXT_CHARS: usize = 800;
-/// Tokens `relevant_context` may take on top of [`INIT_DEFAULT_TOKEN_BUDGET`]:
-/// room for three rows that answer the context hint, each an id, a kind, a
-/// title, a date, a flag and an excerpt of up to 300 characters. Three such
-/// rows are about 370 tokens, and about 500 by the three-bytes-a-token
-/// estimate used where the tokenizer is not loaded, so the allowance holds
-/// them by either. An answer with it is at most 1,150 tokens, one without 600.
-pub(crate) const RELEVANT_CONTEXT_TOKEN_BUDGET: usize = 550;
+/// Tokens `relevant_context` may take on top of [`INIT_DEFAULT_TOKEN_BUDGET`].
+/// The API sends up to three rows that answer the context hint: an id, a
+/// kind, a title of at most 80 characters, a date, a personal flag and an
+/// excerpt of at most 300. Each excerpt is cut to
+/// [`RELEVANT_EXCERPT_CHARS`] here, which makes three rows about 290 tokens
+/// (up to 380 by the three-bytes-a-token estimate used where the tokenizer is
+/// not loaded, which the allowance must also hold). An answer with the field
+/// is at most 1,000 tokens and in practice about 850; one without, 600.
+pub(crate) const RELEVANT_CONTEXT_TOKEN_BUDGET: usize = 400;
+/// Characters of a `relevant_context` row's excerpt in the default answer.
+const RELEVANT_EXCERPT_CHARS: usize = 160;
 /// Room kept for the `more` line, which names the fields left out.
 const MORE_LINE_TOKENS: usize = 100;
 
@@ -356,33 +360,53 @@ pub(crate) fn compact_structured_with(
         }
     }
 
-    // What answers the context hint is what the caller asked `init` for: it is
-    // kept as the API sent it, on its own allowance, so it takes no room from
-    // the lessons and decisions and they take none from it. Rows beyond the
-    // allowance are left to the full answer.
-    if let Some(relevant) = source.get("relevant_context").filter(|value| is_present(value)) {
-        let whole = estimate(&relevant.to_string()) <= RELEVANT_CONTEXT_TOKEN_BUDGET;
+    // What answers the context hint is what the caller asked `init` for: its
+    // rows are kept, each excerpt cut short, on an allowance of their own, so
+    // they take no room from the lessons and decisions and those take none
+    // from them. Rows beyond the allowance are left to the full answer.
+    if let Some(relevant) = source
+        .get("relevant_context")
+        .filter(|value| is_present(value))
+    {
+        let mut shortened = false;
+        let row = |row: &Value, shortened: &mut bool| {
+            let mut row = row.clone();
+            if let Some(excerpt) = row.get("excerpt").and_then(Value::as_str) {
+                let cut = short(excerpt, RELEVANT_EXCERPT_CHARS);
+                if cut != excerpt.trim() {
+                    *shortened = true;
+                }
+                row["excerpt"] = json!(cut);
+            }
+            row
+        };
         let shown = match relevant {
-            _ if whole => Some(relevant.clone()),
             Value::Array(rows) => {
                 let mut fitting: Vec<Value> = Vec::new();
-                for row in rows {
-                    fitting.push(row.clone());
+                for entry in rows {
+                    fitting.push(row(entry, &mut shortened));
                     if estimate(&Value::Array(fitting.clone()).to_string())
                         > RELEVANT_CONTEXT_TOKEN_BUDGET
                     {
                         fitting.pop();
+                        shortened = true;
                         break;
                     }
                 }
                 (!fitting.is_empty()).then_some(Value::Array(fitting))
             }
-            _ => None,
+            other if estimate(&other.to_string()) <= RELEVANT_CONTEXT_TOKEN_BUDGET => {
+                Some(other.clone())
+            }
+            _ => {
+                shortened = true;
+                None
+            }
         };
         if let Some(shown) = shown {
             kept.insert("relevant_context".to_string(), shown);
         }
-        if !whole {
+        if shortened {
             cut.push("relevant_context");
         }
     }
@@ -423,7 +447,14 @@ mod tests {
 
     fn products() -> Value {
         let names = [
-            "search", "vector", "stream", "triggers", "charts", "archive", "federation", "functions",
+            "search",
+            "vector",
+            "stream",
+            "triggers",
+            "charts",
+            "archive",
+            "federation",
+            "functions",
         ];
         let list: Vec<Value> = names
             .iter()
@@ -511,7 +542,13 @@ mod tests {
     fn it_keeps_what_the_next_calls_and_the_hooks_read() {
         let full = full_answer();
         let compact = compact_structured(&full);
-        for key in ["workspace_id", "project_id", "session_id", "resume_hint", "run_progress"] {
+        for key in [
+            "workspace_id",
+            "project_id",
+            "session_id",
+            "resume_hint",
+            "run_progress",
+        ] {
             assert_eq!(compact[key], full[key], "{key}");
         }
         // The ids are said once, at the top level.
@@ -531,7 +568,10 @@ mod tests {
         let lessons = compact["lessons"].as_array().expect("lessons");
         assert!(!lessons.is_empty() && lessons.len() <= MAX_LESSONS);
         assert_eq!(lessons[0]["severity"], json!("critical"));
-        assert!(lessons[0]["title"].as_str().unwrap().starts_with("Lesson 1:"));
+        assert!(lessons[0]["title"]
+            .as_str()
+            .unwrap()
+            .starts_with("Lesson 1:"));
         assert!(lessons[0]["prevention"].as_str().unwrap().chars().count() <= LESSON_CHARS);
         assert!(lessons[0].get("trigger").is_none());
         let decisions = compact["recent_decisions"].as_array().expect("decisions");
@@ -540,7 +580,10 @@ mod tests {
         assert!(decisions[0].get("content").is_none());
         // What was left out is named, with the call that returns it.
         let more = compact["more"].as_str().expect("more");
-        assert!(more.starts_with("init(detail=\"full\") returns the whole answer: "), "{more}");
+        assert!(
+            more.starts_with("init(detail=\"full\") returns the whole answer: "),
+            "{more}"
+        );
         for key in [
             "acceleration_layer",
             "active_reminders",
@@ -562,7 +605,10 @@ mod tests {
         let mut full = full_answer();
         full["project_routing"]["status"] = json!("needs_project_selection");
         full["resolved_scope"]["project_scope_status"] = json!("ambiguous");
-        full["scope_alerts"] = json!([format!("[SCOPE_MISMATCH] {}", "the folder belongs to another project. ".repeat(30))]);
+        full["scope_alerts"] = json!([format!(
+            "[SCOPE_MISMATCH] {}",
+            "the folder belongs to another project. ".repeat(30)
+        )]);
         full["working_set"] = json!({
             "primary": {"project_id": PROJECT, "project_name": "app"},
             "related": [{"project_id": WORKSPACE, "project_name": "api", "sources": ["message"], "path": "/home/dev/api"}],
@@ -586,18 +632,20 @@ mod tests {
         json!({
             "id": format!("c000000{number}-1111-4222-8333-444444444444"),
             "kind": "decision",
-            "title": format!("Row {number}: the queue worker retries three times and then parks the job"),
+            "title": format!("Row {number}: the queue worker retries three times and then parks the job in the queue for a person").chars().take(80).collect::<String>(),
             "date": "2026-01-02",
-            "is_personal": false,
+            "personal": false,
             "excerpt": "The worker retries a failed job three times with a doubling delay and then parks it. ".repeat(4)[..300].to_string(),
         })
     }
 
     #[test]
-    fn what_answers_the_context_hint_is_kept_whole_on_its_own_allowance() {
+    fn what_answers_the_context_hint_is_kept_with_short_excerpts_on_its_own_allowance() {
         let mut full = full_answer();
-        let without = o200k(&compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, o200k).to_string());
+        let without =
+            o200k(&compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, o200k).to_string());
         let rows = json!([relevant_row(1), relevant_row(2), relevant_row(3)]);
+        assert_eq!(rows[0]["excerpt"].as_str().unwrap().chars().count(), 300);
         full["relevant_context"] = rows.clone();
         for (name, estimate) in [
             ("proxy", proxy_tokens as fn(&str) -> usize),
@@ -605,29 +653,62 @@ mod tests {
         ] {
             let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, estimate);
             let tokens = o200k(&compact.to_string());
+            let shown = compact["relevant_context"].as_array().expect("rows");
             println!(
-                "init answer with three relevant_context rows ({name} estimate): {tokens} o200k tokens ({} for the rows); without them {without}",
+                "init answer with three relevant_context rows ({name} estimate): {tokens} o200k tokens ({} for the rows as shown, {} as sent); without them {without}",
+                o200k(&compact["relevant_context"].to_string()),
                 o200k(&rows.to_string())
             );
-            assert_eq!(compact["relevant_context"], rows, "{name}");
+            // Every row, with every field but the excerpt as it was sent.
+            assert_eq!(shown.len(), 3, "{name}");
+            for (shown, sent) in shown.iter().zip(rows.as_array().unwrap()) {
+                for key in ["id", "kind", "title", "date", "personal"] {
+                    assert_eq!(shown[key], sent[key], "{name} {key}");
+                }
+                let excerpt = shown["excerpt"].as_str().unwrap();
+                assert_eq!(excerpt.chars().count(), RELEVANT_EXCERPT_CHARS, "{name}");
+                assert!(excerpt.ends_with('…'));
+                assert!(sent["excerpt"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(excerpt.trim_end_matches('…')));
+            }
             // The rows take no room from the lessons and decisions.
-            assert!(compact["lessons"].as_array().is_some_and(|lessons| !lessons.is_empty()));
-            assert!(compact["recent_decisions"].as_array().is_some_and(|rows| !rows.is_empty()));
-            assert!(!compact["more"].as_str().unwrap().contains("relevant_context"));
+            assert!(compact["lessons"]
+                .as_array()
+                .is_some_and(|lessons| !lessons.is_empty()));
+            assert!(compact["recent_decisions"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty()));
+            // The whole excerpts are in the full answer, and `more` says so.
+            assert!(compact["more"]
+                .as_str()
+                .unwrap()
+                .contains("relevant_context"));
             assert!(
                 tokens <= INIT_DEFAULT_TOKEN_BUDGET + RELEVANT_CONTEXT_TOKEN_BUDGET,
                 "{name}: {tokens} tokens"
             );
         }
-        // More than the allowance holds: the first rows, and `more` says so.
+        // A short excerpt is not touched, and then nothing is said of more.
+        let mut brief = relevant_row(1);
+        brief["excerpt"] = json!("Three retries, then parked.");
+        full["relevant_context"] = json!([brief.clone()]);
+        let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, o200k);
+        assert_eq!(compact["relevant_context"], json!([brief]));
+        assert!(!compact["more"]
+            .as_str()
+            .unwrap()
+            .contains("relevant_context"));
+        // More rows than the allowance holds: the first ones.
         full["relevant_context"] = Value::Array((1..=9).map(relevant_row).collect());
         let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, o200k);
         let shown = compact["relevant_context"].as_array().expect("rows");
-        assert!(!shown.is_empty() && shown.len() < 9, "{}", shown.len());
-        assert_eq!(shown[0], relevant_row(1));
-        assert!(compact["more"].as_str().unwrap().contains("relevant_context"));
+        assert!(shown.len() >= 3 && shown.len() < 9, "{}", shown.len());
+        assert_eq!(shown[0]["id"], relevant_row(1)["id"]);
         assert!(
-            o200k(&compact.to_string()) <= INIT_DEFAULT_TOKEN_BUDGET + RELEVANT_CONTEXT_TOKEN_BUDGET
+            o200k(&compact.to_string())
+                <= INIT_DEFAULT_TOKEN_BUDGET + RELEVANT_CONTEXT_TOKEN_BUDGET
         );
     }
 
@@ -656,7 +737,9 @@ mod tests {
         assert_eq!(InitDetail::parse(Some(" ")), Ok(InitDetail::Compact));
         assert_eq!(InitDetail::parse(Some("compact")), Ok(InitDetail::Compact));
         assert_eq!(InitDetail::parse(Some("FULL")), Ok(InitDetail::Full));
-        assert!(InitDetail::parse(Some("everything")).unwrap_err().contains("\"full\""));
+        assert!(InitDetail::parse(Some("everything"))
+            .unwrap_err()
+            .contains("\"full\""));
     }
 
     #[test]

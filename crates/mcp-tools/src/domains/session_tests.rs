@@ -9717,7 +9717,14 @@ mod is_personal_passthrough_tests {
 /// project brief its largest field, the account's products listed twice.
 fn init_api_answer_of_a_small_project(workspace_id: Uuid, project_id: Uuid) -> Value {
     let product_names = [
-        "search", "vector", "stream", "triggers", "charts", "archive", "federation", "functions",
+        "search",
+        "vector",
+        "stream",
+        "triggers",
+        "charts",
+        "archive",
+        "federation",
+        "functions",
     ];
     let product_list: Vec<Value> = product_names
         .iter()
@@ -9793,32 +9800,57 @@ async fn init_answers_within_600_tokens_unless_the_whole_answer_is_asked_for() {
     );
 
     // The whole answer, for a caller that asks for it.
-    for key in ["project_brief", "acceleration_layer", "lesson_warnings", "project_routing"] {
-        assert_eq!(full_structured[key], api_answer[key], "detail=full lost {key}");
+    for key in [
+        "project_brief",
+        "acceleration_layer",
+        "lesson_warnings",
+        "project_routing",
+    ] {
+        assert_eq!(
+            full_structured[key], api_answer[key],
+            "detail=full lost {key}"
+        );
     }
-    assert!(full_text.contains("Repository reference data"), "{full_text}");
+    assert!(
+        full_text.contains("Repository reference data"),
+        "{full_text}"
+    );
 
     // The default: what the next calls use.
     assert_eq!(structured["workspace_id"], json!(workspace_id));
     assert_eq!(structured["project_id"], json!(project_id));
     assert_eq!(structured["session_id"], api_answer["session_id"]);
-    assert!(structured["resume_hint"].as_str().is_some_and(|hint| hint.contains("5e8a1c3f")));
+    assert!(structured["resume_hint"]
+        .as_str()
+        .is_some_and(|hint| hint.contains("5e8a1c3f")));
     assert_eq!(structured["project"]["name"], "app");
     assert_eq!(
         structured["lessons"][0]["title"],
         "Run the migration check before the deploy step"
     );
     assert_eq!(structured["recent_decisions"][0]["id"], "d0000001");
-    assert!(text.contains(&format!("Resolved workspace_id: {workspace_id}")), "{text}");
-    assert!(text.contains(&format!("Resolved project_id: {project_id}")), "{text}");
+    assert!(
+        text.contains(&format!("Resolved workspace_id: {workspace_id}")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("Resolved project_id: {project_id}")),
+        "{text}"
+    );
     assert!(
         tokens(&rendered) <= BUDGET,
         "the structured answer is {} tokens",
         tokens(&rendered)
     );
-    assert!(tokens(text) <= BUDGET, "the text is {} tokens", tokens(text));
     assert!(
-        structured["more"].as_str().is_some_and(|more| more.contains("detail=\"full\"") && more.contains("project_brief")),
+        tokens(text) <= BUDGET,
+        "the text is {} tokens",
+        tokens(text)
+    );
+    assert!(
+        structured["more"]
+            .as_str()
+            .is_some_and(|more| more.contains("detail=\"full\"") && more.contains("project_brief")),
         "{structured}"
     );
 }

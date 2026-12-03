@@ -1337,7 +1337,14 @@ mod metadata_tests {
             .as_str()
             .expect("mode description")
             .to_string();
-        for named in ["auto", "semantic", "guided", "exhaustive", "refactor", "pattern"] {
+        for named in [
+            "auto",
+            "semantic",
+            "guided",
+            "exhaustive",
+            "refactor",
+            "pattern",
+        ] {
             assert!(mode.contains(named), "the mode description lacks {named}");
         }
         // Disambiguation: must clarify this is the ONLY tool for codebase/file search

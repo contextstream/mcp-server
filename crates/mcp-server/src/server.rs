@@ -3907,7 +3907,7 @@ mod tests {
         ),
         (
             "init",
-            "78c147fd2ee34c808a5beae712d98750bb50ea2a00e04bdf407076464b78c5fc",
+            "1e39a5f053c429effeece07a41e269d3915c3944d7480636c3b126ca53732bb3",
         ),
         (
             "instruct",

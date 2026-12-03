@@ -15880,6 +15880,97 @@ mod scope_widening_tests {
         }
     }
 
+    /// A status read whose question stopped waiting for it (the usages
+    /// request failed first) carries on alone. Refused for its credential
+    /// (401) after that, it runs no session refresh: it is kept as an
+    /// unread status for the caller, and nothing else happens. The
+    /// request's session bucket, dropped when its answer was sent (as the
+    /// stateless transport drops it), is not made again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_status_read_that_carries_on_alone_runs_no_session_refresh() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = slow_graph_server(project, workspace, (300, Err(401)), (10, 404));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session.register_session_refresh_hook().await;
+        // Each question is a request of its own, with a session bucket of
+        // its own, as on the stateless transport.
+        let ask = |input: Value| {
+            let request =
+                mcp_types::config::SessionKey::ApiKey(format!("one-request-{}", Uuid::new_v4()));
+            let (tool, server, session) = (&tool, &server, session.clone());
+            let in_request = request.clone();
+            async move {
+                let take = mcp_client::run_with_session_key(in_request, || async {
+                    session
+                        .update_scope(Some(workspace), Some(project), None)
+                        .await;
+                    take(tool, server, input).await
+                })
+                .await;
+                (take, request)
+            }
+        };
+        let (first, request) = ask(json!({"query": "who calls handle_request"})).await;
+        assert!(first.ordinary(), "{}", first.text);
+        assert_eq!(first.stages["graph_outcome"], json!("error"));
+        // The answer is sent: the request's bucket is dropped.
+        assert!(session.discard_transient_state(&request));
+        // The status read is refused after that.
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert!(
+            !session.discard_transient_state(&request),
+            "the finished request's session bucket was made again"
+        );
+        // What the read found is kept for the caller: the next question
+        // sends nothing.
+        let (next, _) = ask(json!({"query": "who calls route_all", "offset": 100})).await;
+        assert!(next.ordinary(), "{}", next.text);
+        assert_eq!(next.sent.len(), 0);
+        assert_eq!(next.stages["graph_outcome"], json!("status_unread"));
+        let status_reads = graph_requests(&server).len() - graph_posts(&server);
+        assert_eq!(status_reads, 1, "{:?}", graph_requests(&server));
+    }
+
+    /// A question that waited for another question's status read sends no
+    /// usages request when less than 200 ms of its 800 ms are left: the
+    /// request could not answer in time, and it would be charged. Two
+    /// questions asked together while the status takes 700 ms: the one
+    /// that started the read is answered from the graph, and the one that
+    /// waited is the ordinary search with nothing sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_question_left_with_too_little_time_after_waiting_sends_nothing() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = slow_graph_server(project, workspace, (700, Ok("completed")), (300, 200));
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        let (first, second) = futures::future::join(
+            take(&tool, &server, json!({"query": "who calls handle_request"})),
+            take(&tool, &server, json!({"query": "who calls parse()"})),
+        )
+        .await;
+        let (answered, waited) = if first.graph_answered() {
+            (&first, &second)
+        } else {
+            (&second, &first)
+        };
+        assert!(
+            answered.graph_answered(),
+            "{}\n---\n{}",
+            first.text,
+            second.text
+        );
+        assert!(waited.ordinary(), "{}", waited.text);
+        assert_eq!(
+            waited.stages["graph_billed"],
+            json!(0),
+            "{:?}",
+            waited.stages
+        );
+        assert_eq!(waited.stages["graph_outcome"], json!("timeout"));
+        assert_eq!(graph_posts(&server), 1, "{:?}", graph_requests(&server));
+        let status_reads = graph_requests(&server).len() - graph_posts(&server);
+        assert_eq!(status_reads, 1, "{:?}", graph_requests(&server));
+    }
+
     /// The structured half says by itself what a row's `start_line` is: the
     /// line where the caller is defined, not the line of the call. (Some
     /// clients show the model the structured half only.)
@@ -15966,7 +16057,8 @@ mod scope_widening_tests {
     /// A checkout that no config binds to the session's project has no
     /// known indexed root, opened at its top or in a folder inside it: the
     /// graph is not asked (no usages request, no status read), and the
-    /// ordinary search answers.
+    /// ordinary search answers. Nothing is said of the graph on a first
+    /// page; past it, only that it gave no answer at that offset.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_checkout_whose_indexed_root_is_not_known_is_not_asked() {
         let files = [
@@ -15984,14 +16076,98 @@ mod scope_widening_tests {
             let temp = tempfile::tempdir().unwrap();
             let (server, tool, _) =
                 checkout_graph_tool(temp.path(), opened_in, &files, graph_fixture(), false).await;
-            let take = take(&tool, &server, json!({"query": "who calls handle_request"})).await;
-            assert!(take.ordinary(), "{opened_in:?}: {}", take.text);
+            let first_page =
+                take(&tool, &server, json!({"query": "who calls handle_request"})).await;
+            let later_page = take(
+                &tool,
+                &server,
+                json!({"query": "who calls route_all", "offset": 100}),
+            )
+            .await;
             assert_eq!(graph_requests(&server), Vec::new(), "{opened_in:?}");
-            assert_eq!(
-                take.stages["graph_outcome"],
-                json!("root_unknown"),
-                "{opened_in:?}"
+            assert!(
+                later_page.text.contains(NO_ANSWER_AT_100),
+                "{opened_in:?}: {}",
+                later_page.text
             );
+            assert_eq!(
+                later_page.structured["code_graph_note"],
+                "No code graph answer at offset 100; this does not mean there are no more callers."
+            );
+            assert!(
+                !first_page.text.to_lowercase().contains("code graph"),
+                "{opened_in:?}: {}",
+                first_page.text
+            );
+            for take in [&first_page, &later_page] {
+                assert!(take.ordinary(), "{opened_in:?}: {}", take.text);
+                assert_eq!(
+                    take.stages["graph_outcome"],
+                    json!("root_unknown"),
+                    "{opened_in:?}"
+                );
+            }
+        }
+    }
+
+    /// A checkout with edits the index has not seen is not asked: the
+    /// graph would answer for code the checkout may no longer hold. Nothing
+    /// is said of the graph on a first page; past it, only that it gave no
+    /// answer at that offset, which is not the end of the callers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_checkout_with_unindexed_edits_is_not_asked() {
+        let temp = tempfile::tempdir().unwrap();
+        let files = [
+            "svc/server.go",
+            "cmd/main.go",
+            "svc/router.go",
+            "svc/worker.go",
+        ];
+        let (server, tool, _) =
+            checkout_graph_tool(temp.path(), "", &files, graph_fixture(), false).await;
+        let initialized = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(temp.path())
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !initialized {
+            return;
+        }
+        // The checkout's changed files (all of them: nothing is committed)
+        // are read in the background: wait until they are known.
+        let folder = temp.path().canonicalize().unwrap();
+        for _ in 0..100 {
+            if !read_git_dirty_file_hints(&folder.to_string_lossy()).is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let first_page = take(&tool, &server, json!({"query": "who calls handle_request"})).await;
+        let later_page = take(
+            &tool,
+            &server,
+            json!({"query": "who calls route_all", "offset": 100}),
+        )
+        .await;
+        assert_eq!(graph_requests(&server), Vec::new());
+        assert!(
+            later_page.text.contains(NO_ANSWER_AT_100),
+            "{}",
+            later_page.text
+        );
+        assert_eq!(
+            later_page.structured["code_graph_note"],
+            "No code graph answer at offset 100; this does not mean there are no more callers."
+        );
+        assert!(
+            !first_page.text.to_lowercase().contains("code graph"),
+            "{}",
+            first_page.text
+        );
+        for take in [&first_page, &later_page] {
+            assert!(take.ordinary(), "{}", take.text);
+            assert_eq!(take.stages["graph_outcome"], json!("local_edits"));
+            assert_eq!(take.stages["graph_billed"], json!(0));
         }
     }
 
@@ -16049,6 +16225,21 @@ mod scope_widening_tests {
                 "{opened_in}: {}",
                 take.wire
             );
+            // Past the first page: only that the graph gave no answer there.
+            let later_page = take_as(
+                &tool,
+                &server,
+                "test-key",
+                json!({"query": "who calls gone_fn", "offset": 100}),
+            )
+            .await;
+            assert_eq!(graph_requests(&server), Vec::new(), "{opened_in}");
+            assert!(
+                later_page.text.contains(NO_ANSWER_AT_100),
+                "{opened_in}: {}",
+                later_page.text
+            );
+            assert!(!later_page.wire.contains("pkg/"), "{}", later_page.wire);
         }
         let (server, tool, _) = checkout_graph_tool(
             &home.join("plain-host"),

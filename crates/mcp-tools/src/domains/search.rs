@@ -3875,6 +3875,26 @@ fn unlinked_folder_notice(
     )
 }
 
+/// A hosted search from a session with no project ran across the whole
+/// workspace. An agent in a checkout that searched before `init` took other
+/// projects' rows for its own (2026-12-03): say so, and name the call that
+/// sets the checkout's project. A search that asked for several projects
+/// (team mode, another workspace) is not told.
+fn hosted_no_project_notice(
+    local_files_allowed: bool,
+    expected_project_id: Option<Uuid>,
+    resolved_project_id: Option<Uuid>,
+    asked_across_projects: bool,
+) -> Option<&'static str> {
+    (!local_files_allowed
+        && !asked_across_projects
+        && expected_project_id.is_none()
+        && resolved_project_id.is_none())
+    .then_some(
+        "[NO_PROJECT] No project is set for this session, so this search covered every project in the workspace; each row names its project. In a code checkout, call init(folder_path=\"<the checkout's path>\") once and search again: it sets the checkout's project for every later call. To search one project without that, pass project_id.",
+    )
+}
+
 fn widened_scope_notice(
     expected_project_id: Option<Uuid>,
     resolved_project_id: Option<Uuid>,
@@ -7483,10 +7503,14 @@ async fn exhaustive_project_fallback(
              init(folder_path=\"...\") first, or search with mode=\"keyword\"."
         ))),
         projects => {
+            // The call that sets the checkout's project comes first: given
+            // the list first, an agent took its first project for its own.
             let mut message = format!(
-                "{EXHAUSTIVE_NEEDS_PROJECT} Pass project_id, as in search(mode=\"exhaustive\", \
-                 query=\"...\", project_id=\"<id>\"), or call init(folder_path=\"...\") in the \
-                 checkout. Projects in this workspace:"
+                "{EXHAUSTIVE_NEEDS_PROJECT} In a code checkout, call \
+                 init(folder_path=\"<the checkout's path>\") once and search again: it sets \
+                 the checkout's project. To search another project, pass project_id, as in \
+                 search(mode=\"exhaustive\", query=\"...\", project_id=\"<id>\"). Projects in \
+                 this workspace, in no order:"
             );
             for project in projects.iter().take(SHOWN) {
                 message.push_str(&format!("\n- {} ({})", project.name, project.id));
@@ -15979,6 +16003,14 @@ impl SearchTool {
         let scope_widened_notice =
             widened_scope_notice(project_id, resolved_project_id, requested_mode).or_else(|| {
                 unlinked_folder_notice(local_files_allowed, project_id, resolved_project_id)
+                    .or_else(|| {
+                        hosted_no_project_notice(
+                            local_files_allowed,
+                            project_id,
+                            resolved_project_id,
+                            requested_mode == SearchMode::Team || names_other_workspace,
+                        )
+                    })
                     .map(str::to_string)
             });
         let widened_row_label = |item: &mcp_types::api::SearchResult| {

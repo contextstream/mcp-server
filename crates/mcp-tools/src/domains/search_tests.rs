@@ -9498,6 +9498,21 @@ mod scope_widening_tests {
         assert_eq!(notice(false, None, None), None, "hosted: no folder to link");
         assert_eq!(notice(true, None, Some(expected)), None);
         assert_eq!(notice(true, Some(expected), None), None);
+        // Hosted has no folder to link, and says what sets the project instead.
+        let hosted = crate::domains::search::hosted_no_project_notice;
+        let told = hosted(false, None, None, false).expect("a hosted session with no project");
+        assert!(told.starts_with("[NO_PROJECT]"), "{told}");
+        assert!(told.contains("init(folder_path="), "{told}");
+        assert!(told.contains("project_id"), "{told}");
+        assert!(!told.contains("contextstream-mcp setup"), "{told}");
+        assert_eq!(hosted(true, None, None, false), None, "local has its own");
+        assert_eq!(hosted(false, None, Some(expected), false), None);
+        assert_eq!(hosted(false, Some(expected), None, false), None);
+        assert_eq!(
+            hosted(false, None, None, true),
+            None,
+            "a search that asked for several projects"
+        );
         assert_eq!(
             widened_scope_row_label(&unattributed, Some(expected)).as_deref(),
             Some("[project not reported]")
@@ -13526,6 +13541,68 @@ mod scope_widening_tests {
         );
         assert!(structured["scope_widened"].is_string());
     }
+
+    /// An agent in a client without hooks searched before `init`: the hosted
+    /// session had a workspace and no project, and the API answered from every
+    /// project. Nothing said so, and the agent took other projects' rows, and
+    /// then another project's id, for its own checkout (2026-12-03). Both
+    /// bodies say what was searched and name the call that sets the project.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hosted_search_with_no_project_says_so_and_names_init() {
+        let (workspace, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, _| {
+            if line.contains("/search/") {
+                return (200, workspace_rows(other));
+            }
+            if line.contains(&format!("/projects/{other}")) && !line.contains("/index") {
+                return (200, project_body(other, workspace));
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session.update_scope(Some(workspace), None, None).await;
+
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "hi", "limit": 5, "mode": "keyword"}))
+        })
+        .await
+        .expect("a workspace search answers");
+
+        let text = text_of(&result);
+        let structured = result.structured_content.as_ref().unwrap();
+        let in_structured = structured["scope_widened"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the notice is in the structured body: {structured}"));
+        for body in [text.as_str(), in_structured] {
+            assert!(body.contains("[NO_PROJECT]"), "{body}");
+            assert!(body.contains("every project in the workspace"), "{body}");
+            assert!(body.contains("init(folder_path="), "{body}");
+            assert!(!body.contains("contextstream-mcp setup"), "{body}");
+        }
+        // Each row names its project, as the notice says.
+        assert!(text.contains(&format!("[project {other}]")), "{text}");
+        assert_eq!(
+            structured["results"][0]["project_id"],
+            json!(other.to_string())
+        );
+
+        // The call it names is one `init` takes.
+        let init: crate::domains::session::InitInput =
+            serde_json::from_value(json!({"folder_path": "/work/checkout"})).unwrap();
+        assert_eq!(init.folder_path.as_deref(), Some("/work/checkout"));
+
+        // A search that names its project is not told.
+        let scoped = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "hi", "limit": 5, "mode": "keyword", "project_id": other}))
+        })
+        .await
+        .expect("a project search answers");
+        assert!(
+            !text_of(&scoped).contains("[NO_PROJECT]"),
+            "{}",
+            text_of(&scoped)
+        );
+    }
 }
 
 // ============================================================================
@@ -13935,6 +14012,16 @@ mod exhaustive_without_a_project {
             "{message}"
         );
         assert!(message.contains("project_id=\"<id>\""), "{message}");
+        // An agent given this list took its first project for the checkout's,
+        // and was told the text is nowhere (2026-12-03): the call that sets
+        // the checkout's project comes before the list and before project_id.
+        let init_at = message.find("init(folder_path=").expect("names init");
+        assert!(
+            init_at < message.find("project_id=\"<id>\"").unwrap(),
+            "{message}"
+        );
+        assert!(init_at < message.find("- fleet").unwrap(), "{message}");
+        assert!(message.contains("in no order"), "{message}");
         assert!(message.contains(&format!("- fleet ({a})")), "{message}");
         assert!(message.contains(&format!("- docs ({b})")), "{message}");
         assert!(message.contains("and 10 more"), "{message}");

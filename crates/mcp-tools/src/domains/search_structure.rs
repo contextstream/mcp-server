@@ -17,11 +17,14 @@
 //! asked.
 //!
 //! One usages request, sent once (no retry), and the graph's build status
-//! at most once a minute per project; no request at all while the status
-//! read within the minute says the graph is not current, or for a name the
-//! graph cannot address. `graph_billed` records `0` when no request was
-//! sent and `possible` when one was (the client cannot see whether the API
-//! charged it).
+//! read once (no retry) at most once a minute per project; no request at
+//! all while the status read within the minute says the graph is not
+//! current or could not be read, or for a name the graph cannot address.
+//! The two are sent together and neither waits for the other: a status
+//! that is not current, and a request that fails, each end the wait at
+//! once. `graph_billed` records `0` when no request was sent and
+//! `possible` when one was (the client cannot see whether the API charged
+//! it).
 
 use mcp_client::stage_timings::record_stage;
 use mcp_client::ContextStreamClient;
@@ -43,6 +46,10 @@ const PAGED_ORDER: &str = "file_path,line,id";
 
 /// What `line_number` must be for a row to be shown at it.
 const CALLER_DEFINITION_LINE: &str = "user_definition_start";
+
+/// What a row's `start_line` is, said in the structured half too: a client
+/// may show the model that half only.
+const START_LINE_IS: &str = "the line where the caller is defined, not the line of the call";
 
 /// The most matched definitions an answer lists beside its rows.
 pub(crate) const MATCHED_LISTED_MAX: usize = 10;
@@ -172,13 +179,19 @@ pub(crate) fn structure_question(query: &str) -> Option<StructureQuestion> {
 pub(crate) enum GraphFallback {
     /// The question names a member without its file.
     Unaddressable,
-    /// The graph is being built, older than the code index, or its status
-    /// could not be read.
+    /// The graph's status says it is being built, or older than the code
+    /// index.
     Stale,
+    /// The graph's status could not be read: the read failed, or did not
+    /// answer in time.
+    StatusUnread,
     Error,
     Timeout,
     /// `found_without_usages`: the function is there and nothing uses it.
     NoCallers,
+    /// A page past the first with no call on it and no row after it: the
+    /// graph lists no more callers.
+    End,
     /// The answer does not say for sure who calls the function.
     NotCertain,
     /// A path of the answer is not in the session's checkout.
@@ -192,9 +205,11 @@ impl GraphFallback {
         match self {
             Self::Unaddressable => "unaddressable",
             Self::Stale => "stale",
+            Self::StatusUnread => "status_unread",
             Self::Error => "error",
             Self::Timeout => "timeout",
             Self::NoCallers => "no_callers",
+            Self::End => "end",
             Self::NotCertain => "not_certain",
             Self::LocalPaths => "local_paths",
             Self::DoesNotFit => "does_not_fit",
@@ -202,18 +217,19 @@ impl GraphFallback {
     }
 }
 
-/// The graph gave no answer: why, and the one sentence the ordinary search
-/// answer says about it, if any.
+/// The graph gave no answer: why, and what its page says for sure instead
+/// of an answer, if anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GraphMiss {
     pub(crate) why: GraphFallback,
+    /// What the graph's page says for sure: the function has no callers,
+    /// the page holds other uses and more rows follow, or the graph lists
+    /// no more callers.
     pub(crate) note: Option<String>,
     /// The paths the note rests on: every matched definition's file, and
     /// the file its id names. The note is said only when each of them is
     /// in the session's checkout.
     pub(crate) note_paths: Vec<String>,
-    /// The graph gave a page, and it was not used.
-    pub(crate) paged: bool,
 }
 
 impl From<GraphFallback> for GraphMiss {
@@ -222,17 +238,48 @@ impl From<GraphFallback> for GraphMiss {
             why,
             note: None,
             note_paths: Vec::new(),
-            paged: false,
         }
     }
 }
 
+/// What an ordinary answer says when the graph is not current for the
+/// project and a page was asked for by its offset.
+const NOT_CURRENT: &str = "The code graph is not current for this project.";
+
 impl GraphMiss {
-    /// The miss of a page the graph gave.
-    pub(crate) fn of_page(why: GraphFallback) -> Self {
-        Self {
-            paged: true,
-            ..why.into()
+    /// The one sentence the ordinary answer says of the graph after this
+    /// miss, if any, for a question that asked for the page at `offset`.
+    /// Three different facts have three different texts:
+    ///
+    /// - What the graph's page says for sure (`note`) is said on any page:
+    ///   no callers at all; a page of other uses with rows after it (the
+    ///   one sentence that says to ask again); and the end, the graph
+    ///   lists no more callers.
+    /// - A graph whose status says it is not current is said to be that,
+    ///   whether it was asked or not, with nothing about a page.
+    /// - A graph that was asked and gave nothing the tool could use (a
+    ///   failed or late request, an answer that is not certain or does not
+    ///   fit) is said to have given no answer, which is not the end of the
+    ///   callers.
+    ///
+    /// The last two are said only past the first page, so that the rows
+    /// of the ordinary search are not read as the continuation asked for.
+    /// Nothing is said of a path the checkout hides, of a question the
+    /// graph cannot be asked, or when the graph's status could not be
+    /// read.
+    pub(crate) fn said(self, offset: usize) -> Option<String> {
+        match self.why {
+            GraphFallback::LocalPaths
+            | GraphFallback::Unaddressable
+            | GraphFallback::StatusUnread => None,
+            GraphFallback::Stale => (offset > 0).then(|| NOT_CURRENT.to_string()),
+            _ => self.note.or_else(|| {
+                (offset > 0).then(|| {
+                    format!(
+                        "No code graph answer at offset {offset}; this does not mean there are no more callers."
+                    )
+                })
+            }),
         }
     }
 }
@@ -315,10 +362,6 @@ pub(crate) fn callers_page(
 ) -> Result<CallersPage, GraphMiss> {
     read_callers_page(question, payload(answer), offset)
         .unwrap_or_else(|| Err(GraphFallback::NotCertain.into()))
-        .map_err(|miss| GraphMiss {
-            paged: true,
-            ..miss
-        })
 }
 
 fn read_callers_page(
@@ -377,7 +420,6 @@ fn read_callers_page(
                     named(&matched, &question.target)
                 )),
                 note_paths: definition_paths(&matched),
-                paged: true,
             }));
         }
         "found_with_usages" => {}
@@ -426,22 +468,44 @@ fn read_callers_page(
         callers.push(caller);
     }
     if callers.is_empty() {
-        // A page of other uses with more rows after it: said, so that the
-        // callers after it can be reached.
-        let note = (!usages.is_empty() && has_more).then(|| {
-            format!(
-                "The code graph's usage rows {} to {} of {} are other uses, not calls; ask again with offset={} for the next rows.",
-                offset + 1,
-                offset + usages.len(),
-                named(&matched, &question.target),
-                offset + usages.len()
+        let named = named(&matched, &question.target);
+        let (first, last) = (offset + 1, offset + usages.len());
+        let (why, note) = if !usages.is_empty() && has_more {
+            // A page of other uses with more rows after it: said, so that
+            // the callers after it can be reached.
+            (
+                GraphFallback::NotCertain,
+                Some(format!(
+                    "The code graph's usage rows {first} to {last} of {named} are other uses, not calls ({GRAPH_SCOPE}); ask again with offset={last} for the next rows."
+                )),
             )
-        });
+        } else if offset > 0 && !has_more && !lower_bound && last as u64 >= total {
+            // The end: a page past the first with no call on it and no row
+            // after it, of a total that is exact. Said plainly, so that
+            // the page is not asked for again.
+            let rows = match usages.len() {
+                0 => format!(
+                    "it has {total} usage row{} (calls and other uses) in all",
+                    if total == 1 { "" } else { "s" }
+                ),
+                1 => format!("usage row {first} is another use, not a call, and is the last"),
+                _ => format!(
+                    "usage rows {first} to {last} are other uses, not calls, and are the last"
+                ),
+            };
+            (
+                GraphFallback::End,
+                Some(format!(
+                    "The code graph lists no more callers of {named} after usage row {offset}: {rows} ({GRAPH_SCOPE})."
+                )),
+            )
+        } else {
+            (GraphFallback::NotCertain, None)
+        };
         return Some(Err(GraphMiss {
-            why: GraphFallback::NotCertain,
+            why,
             note,
             note_paths: definition_paths(&matched),
-            paged: true,
         }));
     }
     Some(Ok(CallersPage {
@@ -456,86 +520,192 @@ fn read_callers_page(
     }))
 }
 
-fn graph_status_cache() -> &'static Mutex<HashMap<Uuid, (Instant, bool)>> {
-    static CACHE: OnceLock<Mutex<HashMap<Uuid, (Instant, bool)>>> = OnceLock::new();
+/// What a read of a project's graph status said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GraphStatus {
+    /// The graph is built and not older than the code index.
+    Current,
+    /// The graph is being built, or is older than the code index.
+    NotCurrent,
+    /// The read failed, or did not answer in time.
+    Unread,
+}
+
+impl GraphStatus {
+    /// Why a question is not answered from a graph with this status.
+    fn miss(self) -> Option<GraphFallback> {
+        match self {
+            Self::Current => None,
+            Self::NotCurrent => Some(GraphFallback::Stale),
+            Self::Unread => Some(GraphFallback::StatusUnread),
+        }
+    }
+}
+
+/// The last status read of each project, and when (`None`: longer ago
+/// than a read is trusted for).
+type GraphStatusCache = Mutex<HashMap<Uuid, (Option<Instant>, GraphStatus)>>;
+
+fn graph_status_cache() -> &'static GraphStatusCache {
+    static CACHE: OnceLock<GraphStatusCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Whether the project's graph is current, as read within the last minute,
-/// if it was read.
-fn cached_graph_current(project_id: Uuid) -> Option<bool> {
+/// What the last read of the project's graph status said, if there was
+/// one, and whether it was within the last minute.
+fn last_graph_status(project_id: Uuid) -> Option<(GraphStatus, bool)> {
     graph_status_cache()
         .lock()
         .ok()
         .and_then(|cache| cache.get(&project_id).copied())
-        .filter(|(at, _)| at.elapsed() < GRAPH_STATUS_TTL)
-        .map(|(_, current)| current)
+        .map(|(at, status)| (status, at.is_some_and(|at| at.elapsed() < GRAPH_STATUS_TTL)))
 }
 
-/// Whether the project's graph is built and not older than the code index,
-/// by its status. Read at most once a minute per project, and once for all
-/// the questions asking at the same time; a read that fails counts as not
-/// current for that minute.
-async fn graph_current(client: &ContextStreamClient, project_id: Uuid) -> bool {
+/// Makes the last status read of the project older than a minute.
+#[cfg(test)]
+pub(crate) fn age_graph_status(project_id: Uuid) {
+    if let Some(read) = graph_status_cache().lock().unwrap().get_mut(&project_id) {
+        read.0 = None;
+    }
+}
+
+/// The project's graph status: built and not older than the code index, or
+/// not. Read at most once a minute per project, once for all the questions
+/// asking at the same time, and once per read: one request, no retry, that
+/// must answer by `until`. A read that fails or does not answer in time is
+/// remembered for the minute as one that says "not current" is, so no
+/// usages request is sent on the strength of a status nobody read.
+async fn read_graph_status(
+    client: &ContextStreamClient,
+    project_id: Uuid,
+    until: tokio::time::Instant,
+) -> GraphStatus {
     static LOCKS: OnceLock<Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
-    if let Some(current) = cached_graph_current(project_id) {
-        return current;
+    let read_within_the_minute = || {
+        last_graph_status(project_id)
+            .filter(|(_, fresh)| *fresh)
+            .map(|(status, _)| status)
+    };
+    if let Some(status) = read_within_the_minute() {
+        return status;
     }
     let lock = LOCKS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .map(|mut locks| locks.entry(project_id).or_default().clone())
         .unwrap_or_default();
-    let _reading = lock.lock().await;
-    if let Some(current) = cached_graph_current(project_id) {
-        return current;
+    // Another question's read is waited for no longer than this one's own
+    // would be; what that read finds is its to remember.
+    let Ok(_reading) = tokio::time::timeout_at(until, lock.lock()).await else {
+        return GraphStatus::Unread;
+    };
+    if let Some(status) = read_within_the_minute() {
+        return status;
     }
-    let current = client
-        .graph_status(Some(project_id))
-        .await
-        .is_ok_and(|status| {
-            crate::domains::graph::graph_not_ready(&status).is_none()
+    let status = match tokio::time::timeout_at(until, client.graph_status_once(project_id)).await {
+        Ok(Ok(status)) => {
+            let current = crate::domains::graph::graph_not_ready(&status).is_none()
                 && payload(&status)
                     .get("index_newer_than_graph")
                     .and_then(Value::as_bool)
-                    != Some(true)
-        });
+                    != Some(true);
+            if current {
+                GraphStatus::Current
+            } else {
+                GraphStatus::NotCurrent
+            }
+        }
+        Ok(Err(_)) | Err(_) => GraphStatus::Unread,
+    };
     if let Ok(mut cache) = graph_status_cache().lock() {
-        cache.insert(project_id, (Instant::now(), current));
+        cache.insert(project_id, (Some(Instant::now()), status));
     }
-    current
+    status
+}
+
+/// The usages answer of a request that had to answer in time.
+fn arrived<E>(
+    page: Result<Result<Value, E>, tokio::time::error::Elapsed>,
+) -> Result<Value, GraphMiss> {
+    match page {
+        Ok(Ok(answer)) => Ok(answer),
+        Ok(Err(_)) => Err(GraphFallback::Error.into()),
+        Err(_) => Err(GraphFallback::Timeout.into()),
+    }
 }
 
 /// Ask the graph who calls the function: one usages request, sent once,
-/// and the graph's status when it was not read within the minute. `offset`
-/// is the API row the page starts at.
+/// and the graph's status when it was not read within the minute, both
+/// within `wait`. `offset` is the API row the page starts at.
+///
+/// A status read within the minute decides alone: nothing is sent unless
+/// it says the graph is current. Otherwise the status is read beside the
+/// usages request, so that a current graph answers in one round trip, and
+/// neither waits for the other: a status that does not say "current" and
+/// a request that fails each end the wait at once, and the other is
+/// dropped. The one usages request this can waste is not repeated: when
+/// the last status read, however old, did not say "current", the status
+/// is read first and the request is sent only if it now does.
 pub(crate) async fn answer_structure_question(
     client: &ContextStreamClient,
     project_id: Uuid,
     question: &StructureQuestion,
     offset: usize,
+    wait: Duration,
 ) -> Result<CallersPage, GraphMiss> {
     record_stage("graph_billed", Value::from(0));
     if !question.addressable {
         return Err(GraphFallback::Unaddressable.into());
     }
-    let known = cached_graph_current(project_id);
-    if known == Some(false) {
-        return Err(GraphFallback::Stale.into());
+    let until = tokio::time::Instant::now() + wait;
+    let known = match last_graph_status(project_id) {
+        Some((status, true)) => Some(status),
+        Some((status, false)) if status != GraphStatus::Current => {
+            Some(read_graph_status(client, project_id, until).await)
+        }
+        _ => None,
+    };
+    if let Some(why) = known.and_then(GraphStatus::miss) {
+        return Err(why.into());
     }
     record_stage("graph_billed", Value::from("possible"));
-    let read = client.graph_usages_page_once(&question.target, "function", project_id, offset);
-    let (current, answer) = match known {
-        Some(current) => (current, read.await),
-        None => tokio::join!(graph_current(client, project_id), read),
+    let page = tokio::time::timeout_at(
+        until,
+        client.graph_usages_page_once(&question.target, "function", project_id, offset),
+    );
+    let answer = if known.is_some() {
+        arrived(page.await)?
+    } else {
+        enum First {
+            Status(GraphStatus),
+            Page(Result<Value, GraphMiss>),
+        }
+        let status = read_graph_status(client, project_id, until);
+        tokio::pin!(status, page);
+        let first = tokio::select! {
+            biased;
+            status = &mut status => First::Status(status),
+            page = &mut page => First::Page(arrived(page)),
+        };
+        match first {
+            First::Status(read) => {
+                if let Some(why) = read.miss() {
+                    return Err(why.into());
+                }
+                arrived(page.await)?
+            }
+            First::Page(answer) => {
+                let answer = answer?;
+                // The page is used only under a status that says the
+                // graph is current. One that does not come in time leaves
+                // the page unused, and nothing is said of it.
+                if let Some(why) = status.await.miss() {
+                    return Err(why.into());
+                }
+                answer
+            }
+        }
     };
-    if !current {
-        return Err(GraphMiss {
-            paged: answer.is_ok(),
-            ..GraphFallback::Stale.into()
-        });
-    }
-    let answer = answer.map_err(|_| GraphFallback::Error)?;
     callers_page(question, &answer, offset)
 }
 
@@ -686,6 +856,7 @@ impl CallersPage {
             "source": "code_graph",
             "scope": GRAPH_SCOPE,
             "relationship": "calls",
+            "start_line_is": START_LINE_IS,
             "target": self.target,
             "matched_targets": matched,
             "results": results,
@@ -900,6 +1071,116 @@ mod tests {
         assert_eq!(structured["complete"], true);
         assert!(text.contains("all 2 callers of `s.go::save`"), "{text}");
         assert_eq!(structured["results"][0]["id"], "a.go::A.run");
+    }
+
+    /// A page past the first with no call on it and no row after it, of a
+    /// total that is exact, is the end of the callers and says so. The
+    /// first page, a total that is a floor and rows the total says follow
+    /// are not; a page with rows after it says to ask for them.
+    #[test]
+    fn a_later_page_with_no_call_and_no_row_after_it_is_the_end() {
+        let import = json!({"id": "m.go", "file_path": "m.go", "name": "m.go",
+            "usage_type": "IMPORTS", "node_type": "module", "target_id": "s.go::save",
+            "target_ids": ["s.go::save"]});
+        let miss = |usages: Value, offset: usize, total: u64, changes: &[(&str, Value)]| {
+            let mut answer = usages_answer();
+            let data = answer["data"].as_object_mut().unwrap();
+            data.insert("usages".to_string(), usages);
+            data.insert("offset".to_string(), json!(offset));
+            data.insert("total_usages".to_string(), json!(total));
+            for (key, value) in changes {
+                data.insert(key.to_string(), value.clone());
+            }
+            callers_page(&by_name("save"), &answer, offset).unwrap_err()
+        };
+        let end = miss(json!([import]), 3, 4, &[]);
+        assert_eq!(end.why, GraphFallback::End);
+        assert_eq!(
+            end.note.as_deref(),
+            Some("The code graph lists no more callers of `s.go::save` after usage row 3: usage row 4 is another use, not a call, and is the last (this project's indexed graph only).")
+        );
+        assert_eq!(end.note_paths, ["s.go", "s.go"]);
+        let empty = miss(json!([]), 4, 4, &[]);
+        assert_eq!(empty.why, GraphFallback::End);
+        assert_eq!(
+            empty.note.as_deref(),
+            Some("The code graph lists no more callers of `s.go::save` after usage row 4: it has 4 usage rows (calls and other uses) in all (this project's indexed graph only).")
+        );
+        for (name, usages, offset, total, changes) in [
+            ("the first page", json!([import]), 0, 1, vec![]),
+            (
+                "a total that is a floor",
+                json!([import]),
+                3,
+                4,
+                vec![("total_usages_is_lower_bound", json!(true))],
+            ),
+            (
+                "an empty page of a floor",
+                json!([]),
+                4,
+                4,
+                vec![("total_usages_is_lower_bound", json!(true))],
+            ),
+            ("rows the total says follow", json!([import]), 3, 9, vec![]),
+        ] {
+            let miss = miss(usages, offset, total, &changes);
+            assert_eq!(
+                (miss.why, miss.note),
+                (GraphFallback::NotCertain, None),
+                "{name}"
+            );
+        }
+        let more = miss(json!([import]), 3, 9, &[("has_more", json!(true))]);
+        assert_eq!(more.why, GraphFallback::NotCertain);
+        assert_eq!(
+            more.note.as_deref(),
+            Some("The code graph's usage rows 4 to 4 of `s.go::save` are other uses, not calls (this project's indexed graph only); ask again with offset=4 for the next rows.")
+        );
+    }
+
+    /// What the ordinary answer says of the graph after each miss: what
+    /// the page says for sure on any page; past the first page, that the
+    /// graph is not current, or that it gave no answer (not the end of the
+    /// callers); and nothing for a hidden path, a question the graph cannot
+    /// be asked, or a status that could not be read.
+    #[test]
+    fn each_miss_says_its_own_fact_or_nothing() {
+        use GraphFallback::*;
+        let noted = |why: GraphFallback| GraphMiss {
+            note: Some("what the page says".to_string()),
+            ..why.into()
+        };
+        for why in [Error, Timeout, NotCertain, DoesNotFit] {
+            assert_eq!(GraphMiss::from(why).said(0), None, "{why:?}");
+            assert_eq!(
+                GraphMiss::from(why).said(100).as_deref(),
+                Some("No code graph answer at offset 100; this does not mean there are no more callers."),
+                "{why:?}"
+            );
+        }
+        assert_eq!(GraphMiss::from(Stale).said(0), None);
+        for miss in [GraphMiss::from(Stale), noted(Stale)] {
+            assert_eq!(
+                miss.said(100).as_deref(),
+                Some("The code graph is not current for this project.")
+            );
+        }
+        for why in [StatusUnread, LocalPaths, Unaddressable] {
+            for offset in [0, 100] {
+                assert_eq!(GraphMiss::from(why).said(offset), None, "{why:?}");
+                assert_eq!(noted(why).said(offset), None, "{why:?}");
+            }
+        }
+        for why in [NoCallers, End, NotCertain] {
+            for offset in [0, 100] {
+                assert_eq!(
+                    noted(why).said(offset).as_deref(),
+                    Some("what the page says"),
+                    "{why:?}"
+                );
+            }
+        }
     }
 
     /// Each field the answer rests on, missing or saying otherwise, makes

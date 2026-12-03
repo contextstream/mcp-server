@@ -19181,6 +19181,16 @@ impl ContextStreamClient {
             .await
     }
 
+    /// The same read of one project's graph status, sent once: no retry and
+    /// no replay, for a caller that waits a short time for it and takes a
+    /// failure as its answer.
+    pub async fn graph_status_once(&self, project_id: Uuid) -> Result<serde_json::Value> {
+        self.get_once(&format!(
+            "/graph/{project_id}/status?project_id={project_id}"
+        ))
+        .await
+    }
+
     /// Get freshness metadata for Code Health analyses.
     pub async fn graph_quality_freshness(
         &self,

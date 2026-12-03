@@ -14183,9 +14183,9 @@ mod scope_widening_tests {
     }
 
     /// A search tool on a local checkout of the project, bound to it as
-    /// `init` binds it and opened at its root: `files` exist, `secret/` is
-    /// ignored. The checkout is in the home directory, and binding it
-    /// writes there: the test runs `in_a_child_process`.
+    /// linking the folder binds it and opened at its root: `files` exist,
+    /// `secret/` is ignored. The checkout is in the home directory, and
+    /// binding it writes there: the test runs `in_a_child_process`.
     #[cfg(unix)]
     async fn local_graph_tool(files: &[&str]) -> (RoutedServer, SearchTool) {
         let root = dirs::home_dir().unwrap().join("checkout");
@@ -14197,8 +14197,8 @@ mod scope_widening_tests {
     /// project whose graph is `api`: `files` exist, `secret/` is ignored.
     /// The session is opened in the folder `opened_in` of the checkout
     /// (`""`: its root). `pinned`: the checkout's own config binds its root
-    /// to the project, as `init` writes it (this writes the home
-    /// directory's mappings too).
+    /// to the project, as linking the folder writes it (this writes the
+    /// home directory's mappings too).
     async fn checkout_graph_tool(
         root: &std::path::Path,
         opened_in: &str,
@@ -14626,6 +14626,8 @@ mod scope_widening_tests {
             "from the code graph",
             "the session's own project",
             "store/repo.go::Repo.Save",
+            "only when the checkout's own config binds its root to that project",
+            "relative to that root",
             "Everything else is the ordinary search",
         ] {
             assert!(SEARCH_TOOL_REFERENCE.contains(words), "{words}");
@@ -15558,6 +15560,71 @@ mod scope_widening_tests {
         assert!(graph_posts(&server) <= 1, "{:?}", graph_requests(&server));
         let status_reads = graph_requests(&server).len() - graph_posts(&server);
         assert_eq!(status_reads, 1, "{:?}", graph_requests(&server));
+    }
+
+    /// The one usages request sent beside a status read is not sent again
+    /// while the graph stays not current: when the last status read,
+    /// however old, did not say "current", the status is read first, and
+    /// the usages request is sent only once the status says "current".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_graph_last_seen_not_current_is_asked_only_after_its_status() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let built = Arc::new(AtomicBool::new(false));
+        let (api, is_built) = (graph_fixture(), built.clone());
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/graph/") && line.contains("/status") {
+                let state = if is_built.load(Ordering::SeqCst) {
+                    "completed"
+                } else {
+                    "running"
+                };
+                return (200, api.status(state));
+            }
+            if line.contains("/graph/usages") {
+                return api.usages(body);
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({"results": [{"id": "a", "file_path": "docs/ranked_one.md", "start_line": 3,
+                                        "content": "a ranked row", "score": 0.9}], "total": 1})
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        let requests = |server: &RoutedServer| {
+            let posts = graph_posts(server);
+            (graph_requests(server).len() - posts, posts)
+        };
+        // The first question: the status is read beside the usages request.
+        let first = take(&tool, &server, json!({"query": "who calls handle_request"})).await;
+        assert!(first.ordinary(), "{}", first.text);
+        assert_eq!(first.stages["graph_outcome"], json!("stale"));
+        assert_eq!(requests(&server), (1, 1));
+        // More than a minute later, still being built: the status is read
+        // again, and nothing else is sent.
+        crate::domains::search_structure::age_graph_status(project);
+        let second = take(&tool, &server, json!({"query": "who calls route_all"})).await;
+        assert!(second.ordinary(), "{}", second.text);
+        assert_eq!(second.stages["graph_outcome"], json!("stale"));
+        assert_eq!(second.stages["graph_billed"], json!(0));
+        assert_eq!(requests(&server), (2, 1));
+        // Built: the status says so, and then the graph is asked.
+        built.store(true, Ordering::SeqCst);
+        crate::domains::search_structure::age_graph_status(project);
+        let third = take(&tool, &server, json!({"query": "who calls parse()"})).await;
+        assert!(third.graph_answered(), "{}", third.text);
+        assert_eq!(requests(&server), (3, 2));
+        // Within the minute of a status that says "current", only the
+        // usages request is sent.
+        let fourth = take(&tool, &server, json!({"query": "who calls SameIdFn"})).await;
+        assert!(fourth.graph_answered(), "{}", fourth.text);
+        assert_eq!(requests(&server), (3, 3));
     }
 
     /// The structured half says by itself what a row's `start_line` is: the

@@ -290,6 +290,40 @@ mod validation_tests {
         assert!(result_text(&unknown).starts_with("Unknown reference topic: nope."));
     }
 
+    /// Over HTTP a client is sent both bodies, and Claude Code shows the model
+    /// the structured one. It held only `{found, topic, topics}`, so the guide
+    /// the short rules point at reached the model as a list of topic names:
+    /// measured on the hosted gateway 1.0.140, `topic="rules"` was 45,160
+    /// bytes of text beside 197 bytes of structured content.
+    #[tokio::test]
+    async fn reference_puts_its_text_in_the_structured_answer_too() {
+        let tool = HelpTool::new(create_mock_client());
+        for (topic, needle) in [
+            (Some("past_sessions"), "Continuation-retrieval ladder"),
+            (Some("context"), "save_exchange"),
+            (
+                Some("search"),
+                "Zero results there means no indexed file contains the text",
+            ),
+            (None, "- handoffs:"),
+            (Some("nope"), "Unknown reference topic: nope."),
+        ] {
+            let mut arguments = json!({ "action": "reference" });
+            if let Some(topic) = topic {
+                arguments["topic"] = json!(topic);
+            }
+            let result = tool.execute(arguments).await.expect("reference");
+            let structured = result
+                .structured_content
+                .as_ref()
+                .unwrap_or_else(|| panic!("{topic:?}: no structured answer"));
+            let text = structured["text"].as_str().unwrap_or_default();
+            assert_eq!(text, result_text(&result), "{topic:?}");
+            assert!(text.contains(needle), "{topic:?} lacks {needle}");
+            assert!(structured["topics"].is_array(), "{topic:?}");
+        }
+    }
+
     #[tokio::test]
     async fn test_help_unknown_action() {
         let client = create_mock_client();

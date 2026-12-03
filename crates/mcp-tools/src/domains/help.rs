@@ -616,18 +616,19 @@ impl ToolHandler for HelpTool {
 
             "reference" => {
                 let (text, found) = reference_text(input.topic.as_deref());
-                Ok(ToolResult::with_structured(
-                    text,
-                    json!({
-                        "topic": input.topic,
-                        "found": found,
-                        "topics": mcp_types::rules_reference::RULES_REFERENCE_TOPICS
-                            .iter()
-                            .chain(TOOL_REFERENCE_TOPICS)
-                            .map(|(topic, _)| *topic)
-                            .collect::<Vec<_>>(),
-                    }),
-                ))
+                // The text is in both bodies: an HTTP client may show the
+                // model only the structured one.
+                let structured = json!({
+                    "topic": input.topic,
+                    "found": found,
+                    "topics": mcp_types::rules_reference::RULES_REFERENCE_TOPICS
+                        .iter()
+                        .chain(TOOL_REFERENCE_TOPICS)
+                        .map(|(topic, _)| *topic)
+                        .collect::<Vec<_>>(),
+                    "text": text,
+                });
+                Ok(ToolResult::with_structured(text, structured))
             }
 
             "editor_rules" => {

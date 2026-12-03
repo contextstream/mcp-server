@@ -10021,3 +10021,672 @@ async fn first_init_keeps_actionable_grounding_and_explicit_memory() {
         .as_str()
         .is_some_and(|more| more.contains("recent_memory")));
 }
+
+// ============================================================================
+// The default init answer: one value in two renderings, nothing kept between
+// calls, and a scope line a hook can read from the text alone
+// ============================================================================
+
+mod init_lean_answer_tests {
+    use super::*;
+    use mcp_client::{run_with_mcp_session_id, run_with_session_key};
+    use mcp_types::SessionKey;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    type Requests = Arc<Mutex<Vec<(String, Value)>>>;
+
+    /// A mock API: `init(body)` answers `POST /session/init`, a workspace and
+    /// a project (of `workspace_id`) are found by id, everything else is a 404. Every
+    /// request is recorded. Stops when dropped.
+    struct Api {
+        address: std::net::SocketAddr,
+        requests: Requests,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Api {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl Api {
+        async fn spawn(
+            workspace_id: Uuid,
+            init: impl Fn(&Value) -> Value + Send + Sync + 'static,
+        ) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let requests: Requests = Arc::default();
+            let recorded = requests.clone();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let mut request = Vec::new();
+                    let (line, body) = loop {
+                        let mut chunk = [0u8; 4096];
+                        let count = socket.read(&mut chunk).await.unwrap_or(0);
+                        if count == 0 {
+                            break (String::new(), Value::Null);
+                        }
+                        request.extend_from_slice(&chunk[..count]);
+                        let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&request[..end]).to_string();
+                        let length: usize = head
+                            .lines()
+                            .filter_map(|line| line.split_once(':'))
+                            .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, value)| value.trim().parse().ok())
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            let mut words = head.lines().next().unwrap_or_default().split(' ');
+                            let line = format!(
+                                "{} {}",
+                                words.next().unwrap_or_default(),
+                                words.next().unwrap_or_default()
+                            );
+                            let body = serde_json::from_slice(&request[end + 4..end + 4 + length])
+                                .unwrap_or(Value::Null);
+                            break (line, body);
+                        }
+                    };
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let id_of = |prefix: &str| {
+                        line.strip_prefix(prefix)
+                            .map(|rest| rest.split(['?', '/']).next().unwrap_or_default())
+                            .and_then(|id| Uuid::parse_str(id).ok())
+                    };
+                    let (status, payload) = if line.starts_with("POST /api/v1/session/init") {
+                        (200, init(&body))
+                    } else if let Some(id) = id_of("GET /api/v1/workspaces/") {
+                        (200, json!({"id": id, "name": "Example Team", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"}))
+                    } else if let Some(id) = id_of("GET /api/v1/projects/") {
+                        (200, json!({"id": id, "name": "app", "workspace_id": workspace_id}))
+                    } else {
+                        (404, json!({"error": "Not found"}))
+                    };
+                    recorded.lock().unwrap().push((line, body));
+                    let reason = if status == 200 { "OK" } else { "Not Found" };
+                    let payload = payload.to_string();
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                                payload.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+            });
+            Self {
+                address,
+                requests,
+                task,
+            }
+        }
+
+        fn tool(&self) -> (InitTool, Arc<SessionManager>) {
+            let mut config = TestFixtures::test_config();
+            config.api_url = format!("http://{}", self.address);
+            let client = ContextStreamClient::new(config.clone());
+            let session = Arc::new(SessionManager::new(client.clone(), config));
+            (InitTool::new(client, session.clone()), session)
+        }
+
+        fn init_bodies(&self) -> Vec<Value> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(line, _)| line.starts_with("POST /api/v1/session/init"))
+                .map(|(_, body)| body.clone())
+                .collect()
+        }
+    }
+
+    const QUIET: [(&str, bool); 2] = [("auto_update", false), ("auto_index", false)];
+
+    /// `arguments` plus the two switches that keep a test init off the
+    /// network and the disk.
+    fn quiet(mut arguments: Value) -> Value {
+        for (key, value) in QUIET {
+            arguments[key] = json!(value);
+        }
+        arguments
+    }
+
+    fn structured(result: &mcp_types::tool::ToolResult) -> &Value {
+        result.structured_content.as_ref().expect("structured")
+    }
+
+    /// The scope line of an answer's text: its last line.
+    fn scope_line(result: &mcp_types::tool::ToolResult) -> String {
+        let text = result_text(result);
+        let line = text.lines().last().unwrap_or_default().to_string();
+        assert!(line.starts_with("contextstream-scope: "), "{text}");
+        assert_eq!(
+            text.matches("contextstream-scope: ").count(),
+            1,
+            "one scope line: {text}"
+        );
+        line
+    }
+
+    /// One handler serves every caller of a hosted gateway. Each caller's
+    /// `init(detail="full")` returns its own session's answer, in the text
+    /// and in the structured content, whoever initialized last.
+    #[tokio::test]
+    async fn full_init_isolated_between_authenticated_sessions() {
+        let (workspace_id, project_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let api = Api::spawn(workspace_id, move |body| {
+            let session = body["session_id"].as_str().unwrap_or("none").to_string();
+            json!({
+                "workspace_id": workspace_id,
+                "project_id": project_id,
+                "session_id": session,
+                "project": {"id": project_id, "name": "app"},
+                "project_brief": {"status": "ready", "version": 1, "text": format!("The brief of {session}.")},
+            })
+        })
+        .await;
+        let (tool, _) = api.tool();
+        let callers = ["caller-a", "caller-b"];
+        let call = |caller: &'static str, arguments: Value| {
+            let tool = &tool;
+            async move {
+                run_with_session_key(SessionKey::ApiKey(caller.to_string()), || {
+                    run_with_mcp_session_id(format!("mcp-{caller}"), || tool.execute(arguments))
+                })
+                .await
+                .expect("init")
+            }
+        };
+        for caller in callers {
+            call(caller, quiet(json!({}))).await;
+        }
+        for (caller, other) in [(callers[0], callers[1]), (callers[1], callers[0])] {
+            let full = call(caller, quiet(json!({"detail": "full"}))).await;
+            let (text, json) = (result_text(&full), structured(&full).to_string());
+            for rendering in [&text, &json] {
+                assert!(
+                    rendering.contains(&format!("The brief of mcp-{caller}.")),
+                    "{caller}: {rendering}"
+                );
+                assert!(
+                    !rendering.contains(&format!("mcp-{other}")),
+                    "{caller} was given the answer of {other}: {rendering}"
+                );
+            }
+        }
+    }
+
+    /// `project(action="forget_local")` leaves a session with its workspace
+    /// and no project (`SessionManager::replace_scope`). A full answer asked
+    /// for afterwards is that scope's, not the forgotten project's.
+    #[tokio::test]
+    async fn full_init_after_forget_local_does_not_restore_old_scope() {
+        let (workspace_id, project_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let api = Api::spawn(workspace_id, move |body| {
+            let mut answer = json!({"workspace_id": workspace_id, "session_id": "api-session"});
+            if let Some(project) = body.get("project_id").filter(|id| !id.is_null()) {
+                answer["project_id"] = project.clone();
+                answer["project"] = json!({"id": project, "name": "app"});
+                answer["project_brief"] =
+                    json!({"status": "ready", "version": 1, "text": "The brief of the old project."});
+            }
+            answer
+        })
+        .await;
+        let (tool, session) = api.tool();
+        let first = tool
+            .execute(quiet(json!({"workspace_id": workspace_id, "project_id": project_id})))
+            .await
+            .expect("init");
+        assert_eq!(structured(&first)["project_id"], json!(project_id));
+
+        session
+            .replace_scope(Some(workspace_id), None, Some("/workspace/app".to_string()))
+            .await;
+        let full = tool
+            .execute(quiet(json!({"detail": "full"})))
+            .await
+            .expect("init(detail=\"full\")");
+        let (text, json) = (result_text(&full), structured(&full));
+        assert_eq!(json["workspace_id"], json!(workspace_id), "{json}");
+        assert!(json.get("project_id").is_none_or(Value::is_null), "{json}");
+        assert!(json.get("project_brief").is_none(), "{json}");
+        assert!(!text.contains(&project_id.to_string()), "{text}");
+        assert!(!text.contains("The brief of the old project."), "{text}");
+        let state = session.state().await;
+        assert_eq!(
+            (state.workspace_id, state.project_id),
+            (Some(workspace_id), None)
+        );
+        let bodies = api.init_bodies();
+        let last = bodies.last().expect("a second initialization");
+        assert_eq!(last["workspace_id"], json!(workspace_id), "{last}");
+        assert!(last.get("project_id").is_none_or(Value::is_null), "{last}");
+    }
+
+    /// The default answer says how to get everything: `init(detail="full")`
+    /// initializes again, for this session's scope and with that call's own
+    /// arguments. With the same `context_hint` it returns that hint's rows
+    /// whole; without it there are none, because nothing of the first call
+    /// was kept. Each call is one more `POST /session/init`.
+    #[tokio::test]
+    async fn full_followup_preserves_first_hint_and_init_call_count() {
+        let (workspace_id, project_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let excerpt = "The worker retries a failed job three times and then parks it. ".repeat(5);
+        let sent_excerpt = excerpt.clone();
+        let api = Api::spawn(workspace_id, move |body| {
+            let mut answer = json!({
+                "workspace_id": workspace_id,
+                "project_id": project_id,
+                "session_id": body["session_id"].as_str().unwrap_or("api-session"),
+                "project": {"id": project_id, "name": "app", "description": "The storefront"},
+            });
+            if let Some(hint) = body["context_hint"].as_str() {
+                answer["relevant_context"] = json!([{"id": "row-1", "kind": "decision", "title": format!("Answers: {hint}"), "excerpt": sent_excerpt}]);
+            }
+            answer
+        })
+        .await;
+        let (tool, _) = api.tool();
+        let hint = "why does the worker retry three times";
+        let first = tool
+            .execute(quiet(json!({"workspace_id": workspace_id, "project_id": project_id, "context_hint": hint})))
+            .await
+            .expect("init");
+        let more = structured(&first)["more"].as_str().expect("more");
+        assert!(more.contains("init(detail=\"full\")"), "{more}");
+        assert!(
+            more.contains("initializes again") && more.contains("context_hint"),
+            "the follow-up is a second initialization and takes the hint again: {more}"
+        );
+        assert_ne!(structured(&first)["relevant_context"][0]["excerpt"], json!(excerpt));
+
+        let full = tool
+            .execute(quiet(json!({"detail": "full", "context_hint": hint})))
+            .await
+            .expect("init(detail=\"full\")");
+        assert_eq!(
+            structured(&full)["relevant_context"][0]["title"],
+            format!("Answers: {hint}")
+        );
+        assert_eq!(structured(&full)["relevant_context"][0]["excerpt"], json!(excerpt));
+        assert_eq!(structured(&full)["project"]["description"], "The storefront");
+        let bodies = api.init_bodies();
+        assert_eq!(bodies.len(), 2, "one initialization for each call");
+        // The second one is for the scope and the session of the first.
+        assert_eq!(bodies[1]["workspace_id"], json!(workspace_id), "{}", bodies[1]);
+        assert_eq!(bodies[1]["project_id"], json!(project_id), "{}", bodies[1]);
+        assert_eq!(bodies[1]["context_hint"], hint);
+        assert_eq!(
+            structured(&full)["session_id"],
+            structured(&first)["session_id"]
+        );
+
+        let bare = tool
+            .execute(quiet(json!({"detail": "full"})))
+            .await
+            .expect("init(detail=\"full\")");
+        assert!(structured(&bare).get("relevant_context").is_none());
+        assert_eq!(api.init_bodies().len(), 3);
+    }
+
+    /// A workspace id that does not exist is set aside and said so, in the
+    /// text and in the structured content, of the default answer and of the
+    /// full one alike.
+    #[tokio::test]
+    async fn full_after_repaired_workspace_keeps_repair() {
+        let (missing, workspace_id, project_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        // An API that finds no workspace by id: every lookup is a 404.
+        let (found, server) = spawn_restore_mock(json!({
+            "workspace_id": workspace_id,
+            "project_id": project_id,
+            "session_id": "api-session",
+            "project": {"id": project_id, "name": "app"},
+        }))
+        .await;
+        let mut config = TestFixtures::test_config();
+        config.api_url = format!("http://{found}");
+        let client = ContextStreamClient::new(config.clone());
+        let session = Arc::new(SessionManager::new(client.clone(), config));
+        let tool = InitTool::new(client, session);
+        for detail in ["compact", "full"] {
+            let result = tool
+                .execute(quiet(json!({"workspace_id": missing, "detail": detail})))
+                .await
+                .expect("a workspace that does not exist is repaired");
+            let text = result_text(&result);
+            assert!(
+                text.starts_with(&format!("Ignored workspace_id `{missing}`")),
+                "{detail}: {text}"
+            );
+            let repairs = &structured(&result)["scope_repairs"];
+            assert_eq!(repairs[0]["reason"], "workspace_not_found", "{detail}");
+            assert_eq!(repairs[0]["ignored"]["workspace_id"], json!(missing));
+            assert!(
+                scope_line(&result).contains(&format!("workspace_id={workspace_id}")),
+                "{detail}: the line names the workspace in use"
+            );
+        }
+        server.abort();
+    }
+
+    /// A client that reads only the text of the first `init` gets what a
+    /// reader of the structured content gets: the instruction to its last
+    /// clause, the skill, the preference, the memory it asked for, the rows
+    /// that answer its message, and the same `more` line.
+    #[tokio::test]
+    async fn text_only_first_init_delivers_instruction_and_matches() {
+        let (workspace_id, project_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let prevention = format!(
+            "{}Never run the migration on the primary, unless the replica check printed OK in this same session.",
+            "Check the replica first and read its whole output before anything else. ".repeat(6)
+        );
+        let mut answer = init_api_answer_of_a_small_project(workspace_id, project_id);
+        answer["user_preferences"] =
+            json!([{"key": "commit_style", "value": "small commits, imperative subject"}]);
+        answer["matched_skills"] = json!([{"name": "release-checklist", "priority": 90}]);
+        answer["lesson_warnings"] = json!([
+            {"lesson": {"id": "lesson-low", "title": "Prefer short names", "prevention": "Keep names short.", "severity": "low"}},
+            {"lesson": {"id": "lesson-critical", "title": "Check the replica before a migration", "prevention": prevention, "severity": "critical"}},
+        ]);
+        answer["recent_memory"] = json!([{"id": "event-1", "event_type": "note", "title": "The staging database moved", "content": "It is on the second cluster now."}]);
+        answer["recent_decisions"] = json!([
+            {"id": "decision-1", "title": "Retry three times", "possible_conflicts": [{"summary": "Never retry a payment job"}]},
+        ]);
+        let rows: Vec<Value> = (1..=3)
+            .map(|number| json!({"id": format!("row-{number}"), "kind": "decision", "title": format!("Row {number}: the worker parks the job"), "excerpt": "Three retries with a doubling delay, then parked."}))
+            .collect();
+        answer["relevant_context"] = json!(rows);
+        let sent = answer.clone();
+        let api = Api::spawn(workspace_id, move |_| sent.clone()).await;
+        let (tool, _) = api.tool();
+        let result = tool
+            .execute(quiet(json!({
+                "workspace_id": workspace_id,
+                "project_id": project_id,
+                "context_hint": "what happens to a job that keeps failing",
+                "include_recent_memory": true,
+            })))
+            .await
+            .expect("init");
+        let (text, json) = (result_text(&result), structured(&result));
+        println!("{text}");
+        for expected in [
+            "unless the replica check printed OK in this same session.",
+            "Check the replica before a migration",
+            "release-checklist",
+            "small commits, imperative subject",
+            "The staging database moved",
+            "It is on the second cluster now.",
+            "row-1",
+            "row-2",
+            "row-3",
+            "Row 3: the worker parks the job",
+            "Three retries with a doubling delay, then parked.",
+            "decision-1",
+            "Never retry a payment job",
+        ] {
+            assert!(text.contains(expected), "the text lacks {expected:?}:\n{text}");
+            assert!(
+                json.to_string().contains(expected),
+                "the structured answer lacks {expected:?}: {json}"
+            );
+        }
+        // The same `more` line, and the same ids, in both.
+        let more = json["more"].as_str().expect("more");
+        assert!(text.contains(more), "{text}");
+        let line = scope_line(&result);
+        assert!(line.contains(&format!("workspace_id={workspace_id}")), "{line}");
+        assert!(line.contains(&format!("project_id={project_id}")), "{line}");
+        assert!(
+            line.contains(&format!("session_id={}", json["session_id"].as_str().unwrap())),
+            "{line}"
+        );
+    }
+
+    /// The text of every `init` answer ends with one line of ids a hook can
+    /// read without the structured content. `related_project_ids` is there
+    /// whenever the API sent a working set, empty when no project is related:
+    /// that is how a project that left the set is forgotten.
+    #[tokio::test]
+    async fn stdio_text_ends_with_one_scope_line() {
+        let (workspace_id, project_id, related, suggested) =
+            (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        for (name, working_set, expected) in [
+            (
+                "a related project",
+                json!({"primary": {"project_id": project_id, "project_name": "app"}, "related": [{"project_id": related, "project_name": "api"}]}),
+                Some(related.to_string()),
+            ),
+            (
+                "a suggestion only",
+                json!({"primary": {"project_id": project_id, "project_name": "app"}, "related": [], "suggested": [{"project_id": suggested, "project_name": "web"}]}),
+                Some(String::new()),
+            ),
+            (
+                "nothing related, nothing suggested",
+                json!({"primary": {"project_id": project_id, "project_name": "app"}, "related": []}),
+                Some(String::new()),
+            ),
+            ("no working set from the API", Value::Null, None),
+        ] {
+            let api = Api::spawn(workspace_id, move |_| {
+                let mut answer = json!({
+                    "workspace_id": workspace_id,
+                    "project_id": project_id,
+                    "session_id": "01234567-89ab-4cde-8fab-0123456789ab",
+                    "project": {"id": project_id, "name": "app"},
+                });
+                if !working_set.is_null() {
+                    answer["working_set"] = working_set.clone();
+                }
+                answer
+            })
+            .await;
+            for detail in ["compact", "full"] {
+                let (tool, _) = api.tool();
+                let result = tool
+                    .execute(quiet(json!({"workspace_id": workspace_id, "project_id": project_id, "detail": detail})))
+                    .await
+                    .expect("init");
+                let line = scope_line(&result);
+                let mut wanted = format!(
+                    "contextstream-scope: workspace_id={workspace_id} project_id={project_id} session_id=01234567-89ab-4cde-8fab-0123456789ab"
+                );
+                if let Some(ids) = expected.as_deref() {
+                    wanted.push_str(&format!(" related_project_ids={ids}"));
+                }
+                assert_eq!(line, wanted, "{name}, {detail}");
+                // The structured content says the same of the related list.
+                if detail == "compact" {
+                    let related_ids = structured(&result)
+                        .get("working_set")
+                        .and_then(|view| view.get("related"))
+                        .and_then(Value::as_array)
+                        .map(|entries| {
+                            entries
+                                .iter()
+                                .filter_map(|entry| entry["project_id"].as_str())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        });
+                    assert_eq!(related_ids, expected, "{name}: {}", structured(&result));
+                }
+            }
+            // A repeated init answers from the session, with its line.
+            let (tool, _) = api.tool();
+            tool.execute(quiet(json!({"workspace_id": workspace_id, "project_id": project_id})))
+                .await
+                .expect("init");
+            let again = tool.execute(json!({})).await.expect("a repeated init");
+            assert_eq!(structured(&again)["cached"], true);
+            assert!(
+                scope_line(&again).starts_with(&format!(
+                    "contextstream-scope: workspace_id={workspace_id} project_id={project_id} session_id="
+                )),
+                "{name}"
+            );
+        }
+    }
+
+    /// The API can name the workspace only inside its `workspace` record.
+    /// The session, the text, the structured content and the scope line then
+    /// all name that workspace.
+    #[tokio::test]
+    async fn embedded_only_workspace_agrees_across_state_text_and_hook() {
+        let (workspace_id, project_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let api = Api::spawn(workspace_id, move |_| {
+            json!({
+                "session_id": "api-session",
+                "workspace": {"id": workspace_id, "name": "Example Team"},
+                "project": {"id": project_id, "name": "app"},
+            })
+        })
+        .await;
+        let (tool, session) = api.tool();
+        let result = tool.execute(quiet(json!({}))).await.expect("init");
+        let state = session.state().await;
+        assert_eq!(
+            (state.workspace_id, state.project_id),
+            (Some(workspace_id), Some(project_id)),
+            "the session"
+        );
+        let text = result_text(&result);
+        assert!(
+            text.contains(&format!("Resolved workspace_id: {workspace_id}")),
+            "{text}"
+        );
+        assert!(!text.contains("No usable workspace_id"), "{text}");
+        let json = structured(&result);
+        assert_eq!(json["workspace_id"], json!(workspace_id), "{json}");
+        assert_eq!(json["project_id"], json!(project_id), "{json}");
+        assert_eq!(
+            scope_line(&result),
+            format!("contextstream-scope: workspace_id={workspace_id} project_id={project_id} session_id=api-session")
+        );
+    }
+
+    /// A server that initialized by itself at startup has a scope and has
+    /// grounded nothing. An `init` that then carries the first message, or
+    /// asks for memory by name, is answered for that message: one
+    /// `POST /session/init` for the session's own scope. Only an `init` that
+    /// carries nothing is answered from the session.
+    #[tokio::test]
+    async fn hinted_init_after_auto_init_actually_grounds_the_message() {
+        let (workspace_id, project_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let api = Api::spawn(workspace_id, move |body| {
+            let mut answer = json!({
+                "workspace_id": workspace_id,
+                "project_id": project_id,
+                "session_id": body["session_id"].as_str().unwrap_or("api-session"),
+                "project": {"id": project_id, "name": "app"},
+                "recent_memory": [{"id": "event-1", "title": "The staging database moved"}],
+            });
+            if let Some(hint) = body["context_hint"].as_str() {
+                answer["relevant_context"] = json!([{"id": "row-1", "kind": "decision", "title": format!("Answers: {hint}"), "excerpt": "Three retries, then parked."}]);
+            }
+            answer
+        })
+        .await;
+        let (tool, session) = api.tool();
+        // What the server's own startup initialization leaves.
+        session
+            .initialize(
+                Some(workspace_id),
+                Some(project_id),
+                Some("/workspace/app".to_string()),
+                None,
+            )
+            .await;
+        let started_as = session.state().await.session_id;
+
+        let plain = tool.execute(json!({})).await.expect("init");
+        assert_eq!(structured(&plain)["cached"], true);
+        assert!(api.init_bodies().is_empty(), "nothing was asked for");
+
+        let hint = "what happens to a job that keeps failing";
+        let hinted = tool
+            .execute(quiet(json!({"context_hint": hint})))
+            .await
+            .expect("init");
+        let json = structured(&hinted);
+        assert_eq!(
+            json["relevant_context"][0]["title"],
+            format!("Answers: {hint}"),
+            "{json}"
+        );
+        let bodies = api.init_bodies();
+        assert_eq!(bodies.len(), 1, "one initialization grounds the message");
+        assert_eq!(bodies[0]["context_hint"], hint);
+        assert_eq!(bodies[0]["workspace_id"], json!(workspace_id), "{}", bodies[0]);
+        assert_eq!(bodies[0]["project_id"], json!(project_id), "{}", bodies[0]);
+        assert_eq!(bodies[0]["session_id"], json!(started_as), "{}", bodies[0]);
+        let state = session.state().await;
+        assert_eq!(
+            (state.workspace_id, state.project_id, state.folder_path.as_deref()),
+            (Some(workspace_id), Some(project_id), Some("/workspace/app")),
+            "the session keeps its scope and its folder"
+        );
+
+        let asked = tool
+            .execute(quiet(json!({"include_recent_memory": true})))
+            .await
+            .expect("init");
+        assert_eq!(
+            structured(&asked)["recent_memory"][0]["title"],
+            "The staging database moved"
+        );
+        assert_eq!(api.init_bodies().len(), 2);
+    }
+
+    /// What the schema says of `include_recent_memory` and
+    /// `include_decisions` is what the answer does: asked for by name they
+    /// are in it as sent, an empty list included; left out they are not.
+    #[tokio::test]
+    async fn init_schema_and_explicit_empty_lists_match_the_wire() {
+        let (workspace_id, project_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let api = Api::spawn(workspace_id, move |_| {
+            json!({
+                "workspace_id": workspace_id,
+                "project_id": project_id,
+                "session_id": "api-session",
+                "recent_memory": [{"id": "event-1", "title": "The staging database moved"}],
+                "recent_decisions": [],
+            })
+        })
+        .await;
+        let (tool, _) = api.tool();
+        let schema = tool.input_schema();
+        for key in ["include_recent_memory", "include_decisions"] {
+            let description = schema["properties"][key]["description"]
+                .as_str()
+                .expect("a description")
+                .to_ascii_lowercase();
+            assert!(
+                !description.contains("default true") && !description.contains("default: true"),
+                "{key} is not in the answer by default: {description}"
+            );
+            assert!(description.contains("true"), "{key}: {description}");
+        }
+        let result = tool
+            .execute(quiet(json!({"workspace_id": workspace_id, "project_id": project_id, "include_decisions": true})))
+            .await
+            .expect("init");
+        let json = structured(&result);
+        assert_eq!(json["recent_decisions"], json!([]), "{json}");
+        assert!(json.get("recent_memory").is_none(), "{json}");
+        assert!(json["more"].as_str().is_some_and(|more| more.contains("recent_memory")));
+    }
+}

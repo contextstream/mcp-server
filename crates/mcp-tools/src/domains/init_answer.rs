@@ -1156,4 +1156,113 @@ mod tests {
             .unwrap()
             .contains("recent_decisions"));
     }
+
+    /// Two lessons can share a title and ask for different things, and a
+    /// lesson can have no title at all: each prevention is kept, the most
+    /// severe first.
+    #[test]
+    fn same_title_does_not_discard_a_distinct_critical_prevention() {
+        let mut full = full_answer();
+        full["lesson_warnings"] = json!([
+            {"lesson": {"title": "Before deploy", "prevention": "Run the replica check first.", "severity": "high"}},
+            {"lesson": {"title": "Before deploy", "prevention": "Ask for approval in the release channel.", "severity": "critical"}},
+            {"lesson": {"prevention": "Never tag a release without a second reviewer.", "severity": "critical"}},
+        ]);
+        for (name, estimate) in [
+            ("proxy", proxy_tokens as fn(&str) -> usize),
+            ("exact", o200k as fn(&str) -> usize),
+        ] {
+            let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, estimate);
+            let preventions: Vec<&str> = compact["lessons"]
+                .as_array()
+                .expect("lessons")
+                .iter()
+                .filter_map(|lesson| lesson["prevention"].as_str())
+                .collect();
+            assert_eq!(
+                preventions,
+                [
+                    "Ask for approval in the release channel.",
+                    "Never tag a release without a second reviewer.",
+                    "Run the replica check first.",
+                ],
+                "{name}: {compact}"
+            );
+        }
+    }
+
+    /// The API can send a lesson twice: a short record with its warning and
+    /// the whole record among the high-priority lessons. The whole one is
+    /// shown, once, whichever came first.
+    #[test]
+    fn a_complete_lesson_replaces_its_preview() {
+        let whole = "Check the replica and read its whole output. Only then run the migration.";
+        let preview = json!({"lesson": {"id": "lesson-1", "title": "Check the replica"}, "reason": "standing"});
+        let complete = json!({"id": "lesson-1", "title": "Check the replica", "prevention": whole, "severity": "critical"});
+        let mut full = full_answer();
+        full["lesson_warnings"] = json!([preview]);
+        full["high_priority_lessons"] = json!([complete]);
+        let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, o200k);
+        assert_eq!(
+            compact["lessons"],
+            json!([{"title": "Check the replica", "prevention": whole, "severity": "critical"}]),
+            "{compact}"
+        );
+        // Two different lessons with two ids stay two, whatever their titles.
+        full["lesson_warnings"] = json!([
+            {"lesson": {"id": "lesson-1", "title": "Check the replica", "prevention": "First.", "severity": "high"}},
+            {"lesson": {"id": "lesson-2", "title": "Check the replica", "prevention": "Second.", "severity": "high"}},
+        ]);
+        full["high_priority_lessons"] = json!([]);
+        let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, o200k);
+        assert_eq!(compact["lessons"].as_array().map(Vec::len), Some(2), "{compact}");
+    }
+
+    /// A record that is kept without its other fields is named in `more`,
+    /// and the names and the grounding handle the API can send in other
+    /// places are kept.
+    #[test]
+    fn compact_inventory_names_nested_omissions() {
+        let full = json!({
+            "workspace_id": WORKSPACE,
+            "project": {"id": PROJECT, "name": "app", "description": "The storefront"},
+            "workspace_name": "Example Team",
+            "project_name": "app",
+            "data": {"grounding_handle": "handle-1"},
+        });
+        let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, o200k);
+        assert_eq!(compact["project"], json!({"id": PROJECT, "name": "app"}));
+        let more = compact["more"].as_str().expect("more");
+        assert!(more.contains("project"), "{more}");
+        assert_eq!(compact["workspace_name"], "Example Team", "{compact}");
+        assert_eq!(compact["project_name"], "app", "{compact}");
+        assert_eq!(compact["grounding_handle"], "handle-1", "{compact}");
+        // A record that is only its id and name is whole: nothing to name.
+        let whole = json!({"workspace_id": WORKSPACE, "project": {"id": PROJECT, "name": "app"}});
+        assert_eq!(compact_structured(&whole, InitAsk::default()), whole);
+    }
+
+    /// A list the call asked for by name is in the answer even when it is
+    /// empty: "asked for, none" is not "not asked for".
+    #[test]
+    fn an_explicitly_requested_empty_list_is_in_the_answer() {
+        let mut full = full_answer();
+        full["recent_decisions"] = json!([]);
+        full["recent_memory"] = json!([{"id": "event-1", "title": "The staging database moved"}]);
+        let ask = InitAsk {
+            recent_memory: false,
+            decisions: true,
+        };
+        let compact = compact_structured_asked(&full, ask, INIT_DEFAULT_TOKEN_BUDGET, o200k);
+        assert_eq!(compact["recent_decisions"], json!([]), "{compact}");
+        assert!(compact.get("recent_memory").is_none(), "{compact}");
+        assert!(compact["more"].as_str().unwrap().contains("recent_memory"));
+        let ask = InitAsk {
+            recent_memory: true,
+            decisions: false,
+        };
+        full["recent_memory"] = json!([]);
+        let compact = compact_structured_asked(&full, ask, INIT_DEFAULT_TOKEN_BUDGET, o200k);
+        assert_eq!(compact["recent_memory"], json!([]), "{compact}");
+    }
 }

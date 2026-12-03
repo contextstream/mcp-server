@@ -2965,6 +2965,71 @@ mod init_session_id_tests {
         assert_eq!(resolved_scope_from_response(&serde_json::json!({})), None);
     }
 
+    /// A stdio server answers `init` with text only. Its last line names the
+    /// scope, and that is enough for the receipt and for the working set: a
+    /// line with an empty related list is a view with no related project.
+    #[test]
+    fn stdio_suggestion_only_init_updates_post_tool_scope() {
+        let (ws, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let text = format!(
+            "Session ready for workspace: Example Team, project: app\nResolved workspace_id: {ws}\nResolved project_id: {project}\n\n[WORKING_SET] primary=app; suggested=web\n\ncontextstream-scope: workspace_id={ws} project_id={project} session_id={ID} related_project_ids="
+        );
+        for (label, response) in [
+            (
+                "content object",
+                serde_json::json!({"content": [{"type": "text", "text": text}]}),
+            ),
+            (
+                "content array",
+                serde_json::json!([{"type": "text", "text": text}]),
+            ),
+            ("string", serde_json::Value::String(text.clone())),
+        ] {
+            assert_eq!(
+                resolved_scope_from_response(&response),
+                Some((ws, Some(project))),
+                "{label}"
+            );
+            assert_eq!(
+                session_id_from_init_response(&response).as_deref(),
+                Some(ID),
+                "{label}"
+            );
+            let view = response_json(&response).expect("the scope as an object");
+            assert_eq!(
+                view["working_set"]["related"],
+                serde_json::json!([]),
+                "{label}: {view}"
+            );
+        }
+        // A line without the list says nothing of the working set.
+        let unknown = serde_json::Value::String(format!(
+            "Session already initialized.\ncontextstream-scope: workspace_id={ws} project_id={project} session_id={ID}"
+        ));
+        assert_eq!(
+            resolved_scope_from_response(&unknown),
+            Some((ws, Some(project)))
+        );
+        assert!(response_json(&unknown)
+            .expect("the scope as an object")
+            .get("working_set")
+            .is_none());
+        // Structured content, where there is any, is what is read.
+        let related = Uuid::new_v4();
+        let both = serde_json::json!({
+            "structuredContent": {
+                "workspace_id": ws.to_string(),
+                "project_id": project.to_string(),
+                "working_set": {"related": [{"project_id": related.to_string()}]},
+            },
+            "content": [{"type": "text", "text": text}],
+        });
+        assert_eq!(
+            response_json(&both).expect("structured")["working_set"]["related"][0]["project_id"],
+            related.to_string()
+        );
+    }
+
     #[test]
     fn edited_paths_affect_prewarm_only_for_manifests_and_lockfiles() {
         assert!(!edited_paths_affect_prewarm(&[

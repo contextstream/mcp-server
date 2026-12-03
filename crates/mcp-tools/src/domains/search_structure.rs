@@ -1286,6 +1286,73 @@ mod tests {
         }
     }
 
+    fn caller_and_project(n: u128) -> StatusKey {
+        (None, Uuid::from_u128(n))
+    }
+
+    /// At most 10,000 status reads are kept: past that, the oldest go
+    /// first, and the reads never grow past the cap.
+    #[test]
+    fn the_status_reads_kept_never_pass_the_cap_and_the_oldest_go_first() {
+        const CAP: usize = 10_000;
+        let start = Instant::now() - Duration::from_secs(30);
+        let mut reads: StatusReads = (0..CAP as u128)
+            .map(|n| {
+                let at = start + Duration::from_micros(n as u64);
+                (
+                    caller_and_project(n),
+                    StatusRead::Done(at, GraphStatus::Current),
+                )
+            })
+            .collect();
+        for n in CAP as u128..CAP as u128 + 50 {
+            let read = StatusRead::Done(Instant::now(), GraphStatus::NotCurrent);
+            keep(&mut reads, caller_and_project(n), read);
+            assert!(reads.len() <= CAP, "{} reads kept", reads.len());
+        }
+        assert_eq!(reads.len(), CAP);
+        assert!((0..50).all(|n| !reads.contains_key(&caller_and_project(n))));
+        assert!((50..CAP as u128 + 50).all(|n| reads.contains_key(&caller_and_project(n))));
+    }
+
+    /// A status read older than a minute is gone: not used, and removed
+    /// the next time the reads are looked at or one is kept. So is a read
+    /// on its way that stopped before it found anything.
+    #[test]
+    fn a_status_read_older_than_a_minute_is_gone() {
+        let old = Instant::now() - GRAPH_STATUS_TTL - Duration::from_secs(1);
+        let (stopped, said) = watch::channel(None);
+        drop(stopped);
+        let mut reads: StatusReads = HashMap::new();
+        reads.insert(
+            caller_and_project(1),
+            StatusRead::Done(old, GraphStatus::Current),
+        );
+        reads.insert(
+            caller_and_project(2),
+            StatusRead::Done(Instant::now(), GraphStatus::NotCurrent),
+        );
+        reads.insert(
+            caller_and_project(3),
+            StatusRead::Pending(Instant::now(), said),
+        );
+        assert!(read_within_the_minute(&mut reads, &caller_and_project(1)).is_none());
+        assert!(!reads.contains_key(&caller_and_project(1)));
+        assert!(!reads.contains_key(&caller_and_project(3)));
+        assert!(matches!(
+            read_within_the_minute(&mut reads, &caller_and_project(2)),
+            Some(StatusRead::Done(_, GraphStatus::NotCurrent))
+        ));
+        reads.insert(
+            caller_and_project(4),
+            StatusRead::Done(old, GraphStatus::Current),
+        );
+        let read = StatusRead::Done(Instant::now(), GraphStatus::Current);
+        keep(&mut reads, caller_and_project(5), read);
+        assert!(!reads.contains_key(&caller_and_project(4)));
+        assert_eq!(reads.len(), 2);
+    }
+
     /// Each field the answer rests on, missing or saying otherwise, makes
     /// the answer not certain.
     #[test]

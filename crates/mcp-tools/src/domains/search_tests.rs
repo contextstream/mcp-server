@@ -13974,12 +13974,13 @@ mod scope_widening_tests {
 
     /// "What breaks if I change X" (cases M1 to M6) against the `modify`
     /// shape of the impact route: the tool asks for that change type and
-    /// ten levels, and lists every function on the caller paths but X
-    /// itself (a second level included), sorted by file and name, with the
-    /// modules counted; the first line says the set is callers up to ten
-    /// calls away, which it is. One request.
+    /// three levels (the route enumerates caller paths, so ten levels has no
+    /// known bound on a real project), and lists every function on the
+    /// caller paths but X itself (a second level included), sorted by file
+    /// and name, with the modules counted; the first line says the set is
+    /// callers up to three calls away, which it is. One request.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn impact_m1_to_m6_modify_shape_lists_callers_up_to_ten_calls_away() {
+    async fn impact_m1_to_m6_modify_shape_lists_callers_up_to_three_calls_away() {
         let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
         let api = Arc::new(GraphApi::new());
         let server = graph_server(project, workspace, api.clone(), "completed");
@@ -14029,7 +14030,8 @@ mod scope_widening_tests {
                 "{first}"
             );
             assert!(first.contains("1 module"), "{first}");
-            assert!(first.contains("up to ten calls away"), "{first}");
+            assert!(first.contains("up to three calls away"), "{first}");
+            assert!(!first.contains("ten"), "{first}");
             assert_eq!(stages["graph_outcome"], json!("answered"), "{stages:?}");
             assert_eq!(stages["graph_billed"], json!(1), "{stages:?}");
             let requests: Vec<(String, String)> = server.requests.lock().unwrap()[before..]
@@ -14044,7 +14046,7 @@ mod scope_widening_tests {
                 .collect();
             assert_eq!(impact.len(), 1, "{requests:?}");
             assert_eq!(impact[0]["change_type"], "modify", "{requests:?}");
-            assert_eq!(impact[0]["max_depth"], 10, "{requests:?}");
+            assert_eq!(impact[0]["max_depth"], 3, "{requests:?}");
             assert!(
                 requests
                     .iter()

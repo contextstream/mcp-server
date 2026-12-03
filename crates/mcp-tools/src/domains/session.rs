@@ -75,6 +75,7 @@ use crate::domains::account_mode::{
     format_account_context_block, format_team_priority_block, format_transcript_topic_block,
     parse_account_mode_override, refresh_account_execution_state,
 };
+use crate::domains::excerpt::{AnswerText, OneLine, ReadCall, Shown};
 use crate::domains::grounding::looks_like_historical_status_claim;
 use crate::domains::lookup::{
     self, Lookup, LookupAction, LookupCandidate, LookupContext, RecordKind,
@@ -11762,7 +11763,25 @@ async fn search_recall_project_sources(
     Ok(dedupe_recall_project_results(results, limit))
 }
 
-fn format_recall_doc_matches(docs: &[Value]) -> String {
+/// A recalled row's text under its title line, and the line that says how
+/// much of it is shown when it is cut or left out. That line names no call
+/// for any recalled row: none has a reader that is shown to return the
+/// row's whole text from where a recall is answered.
+fn push_recall_text(text: &mut String, shown: Shown) {
+    if let Some(body) = shown.text {
+        text.push_str(&format!("   {body}\n"));
+    }
+    if let Some(marker) = shown.marker {
+        text.push_str(&format!("   {marker}\n"));
+    }
+}
+
+/// A row's own `id`, for a row whose title line shows none.
+fn recall_row_id(row: &Value) -> Option<&str> {
+    row.get("id").and_then(Value::as_str)
+}
+
+fn format_recall_doc_matches(docs: &[Value], answer: &mut AnswerText) -> String {
     let mut text = format!("Found {} related docs:\n\n", docs.len());
 
     for (index, doc) in docs.iter().enumerate() {
@@ -11787,8 +11806,13 @@ fn format_recall_doc_matches(docs: &[Value]) -> String {
             .or_else(|| doc.get("summary"))
             .and_then(|value| value.as_str())
         {
-            let preview: String = preview.chars().take(200).collect();
-            text.push_str(&format!("   {}\n", preview.replace('\n', " ")));
+            let shown = answer.show(
+                preview,
+                OneLine::LineFeedsAsSpaces,
+                ReadCall::None,
+                recall_row_id(doc),
+            );
+            push_recall_text(&mut text, shown);
         }
 
         text.push('\n');
@@ -11797,7 +11821,7 @@ fn format_recall_doc_matches(docs: &[Value]) -> String {
     text
 }
 
-fn format_recall_decision_matches(decisions: &[Value]) -> String {
+fn format_recall_decision_matches(decisions: &[Value], answer: &mut AnswerText) -> String {
     let mut text = format!("Found {} related decisions:\n\n", decisions.len());
 
     for (index, decision) in decisions.iter().enumerate() {
@@ -11822,8 +11846,13 @@ fn format_recall_decision_matches(decisions: &[Value]) -> String {
             .or_else(|| decision.get("description"))
             .and_then(|value| value.as_str())
         {
-            let preview: String = preview.chars().take(200).collect();
-            text.push_str(&format!("   {}\n", preview.replace('\n', " ")));
+            let shown = answer.show(
+                preview,
+                OneLine::LineFeedsAsSpaces,
+                ReadCall::None,
+                recall_row_id(decision),
+            );
+            push_recall_text(&mut text, shown);
         }
 
         if let Some(created_at) = decision.get("created_at").and_then(|value| value.as_str()) {
@@ -11886,7 +11915,7 @@ fn recall_item_str<'a>(item: &'a Value, keys: &[&str]) -> Option<&'a str> {
         })
 }
 
-fn format_recall_memory_items(items: &[Value], limit: usize) -> String {
+fn format_recall_memory_items(items: &[Value], limit: usize, answer: &mut AnswerText) -> String {
     let mut text = String::new();
     for (index, item) in items.iter().take(limit).enumerate() {
         let title = recall_item_str(item, &["title"]).unwrap_or("Untitled");
@@ -11914,8 +11943,13 @@ fn format_recall_memory_items(items: &[Value], limit: usize) -> String {
             .or_else(|| item.get("content"))
             .and_then(|value| value.as_str())
         {
-            let preview: String = preview.chars().take(200).collect();
-            text.push_str(&format!("   {}\n", preview.replace('\n', " ")));
+            let shown = answer.show(
+                preview,
+                OneLine::LineFeedsAsSpaces,
+                ReadCall::None,
+                recall_row_id(item),
+            );
+            push_recall_text(&mut text, shown);
         }
 
         text.push('\n');
@@ -11932,6 +11966,9 @@ fn format_recall_augmented_text(
 ) -> String {
     let memory_count = memory_items.len();
     let mut text = format!("Recalled {} items for query: {}", memory_count, query);
+    // One allowance of row text for the whole answer, spent in the order
+    // the rows are listed.
+    let mut answer = AnswerText::new();
 
     if memory_count > 0 {
         if memory_items.iter().any(|item| {
@@ -11943,17 +11980,17 @@ fn format_recall_augmented_text(
             );
         }
         text.push_str("\n\n");
-        text.push_str(&format_recall_memory_items(memory_items, 5));
+        text.push_str(&format_recall_memory_items(memory_items, 5, &mut answer));
     }
 
     if !decisions.is_empty() {
         text.push_str("\n\n");
-        text.push_str(&format_recall_decision_matches(decisions));
+        text.push_str(&format_recall_decision_matches(decisions, &mut answer));
     }
 
     if !docs.is_empty() {
         text.push_str("\n\n");
-        text.push_str(&format_recall_doc_matches(docs));
+        text.push_str(&format_recall_doc_matches(docs, &mut answer));
     }
 
     if !project_matches.is_empty() {
@@ -17678,13 +17715,14 @@ async fn execute_session_ground(
     text.push_str(&crate::domains::grounding::format_grounding_block(
         hits, false,
     ));
+    let mut answer = AnswerText::new();
     if grounding_recall.selection_mode == "shadow" && !decisions.is_empty() {
         text.push('\n');
-        text.push_str(&format_recall_decision_matches(&decisions));
+        text.push_str(&format_recall_decision_matches(&decisions, &mut answer));
     }
     if grounding_recall.selection_mode == "shadow" && !docs.is_empty() {
         text.push('\n');
-        text.push_str(&format_recall_doc_matches(&docs));
+        text.push_str(&format_recall_doc_matches(&docs, &mut answer));
     }
     let recent_media_count = recent_media
         .as_array()
@@ -19763,6 +19801,10 @@ pub fn register_session_tools(
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "session_excerpt_tests.rs"]
+mod excerpt_tests;
 
 #[cfg(test)]
 mod context_threshold_tests {

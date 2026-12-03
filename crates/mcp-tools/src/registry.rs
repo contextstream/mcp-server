@@ -939,7 +939,7 @@ fn drop_control_characters_in_value(value: &mut Value) {
 /// Answers carry stored text as stored, and terminal control bytes in it
 /// (ESC, BEL, a bare carriage return) must not reach a client (#419). Line
 /// breaks and tabs stay.
-fn drop_control_characters(mut result: ToolResult) -> ToolResult {
+pub(crate) fn drop_control_characters(mut result: ToolResult) -> ToolResult {
     let unwanted = |c: char| c.is_control() && c != '\n' && c != '\t';
     for item in &mut result.content {
         if let mcp_types::tool::ContentItem::Text { text } = item {

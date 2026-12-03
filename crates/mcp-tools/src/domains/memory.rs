@@ -21,6 +21,7 @@ use tracing;
 use uuid::Uuid;
 
 use crate::domains::display_title::{one_line, quoted_body};
+use crate::domains::excerpt::{AnswerText, OneLine, ReadCall};
 use crate::domains::lookup::{
     self, Lookup, LookupAction, LookupCandidate, LookupContext, RecordKind,
 };
@@ -3169,7 +3170,16 @@ pub(crate) fn render_decisions_envelope(
             "[DECISIONS] {} of {total_text} decision(s) (sort={sort}, status={status_filter}):\n\n",
             items.len()
         ));
+        // One allowance of row text for the whole answer, spent in the
+        // order the decisions are listed.
+        let mut answer = AnswerText::new();
+        // The workspace the API read the list in, which a named call carries.
+        let list_workspace = envelope
+            .get("scope")
+            .and_then(|scope| scope.get("workspace_id"));
         for (index, node) in items.iter().enumerate() {
+            // The `offset` at which the list starts with this row.
+            let row_offset = usize::try_from(offset.unwrap_or(0).max(0)).unwrap_or(0) + index;
             let title = extract_display_title(node);
             let status = one_line(decision_str(node, &["status"]).unwrap_or("unknown"));
             let freshness = one_line(decision_str(node, &["freshness"]).unwrap_or("unknown"));
@@ -3188,8 +3198,23 @@ pub(crate) fn render_decisions_envelope(
                 .or_else(|| node.get("description"))
                 .and_then(Value::as_str)
             {
-                let preview: String = content.chars().take(200).collect();
-                text.push_str(&format!("   {}\n", one_line(&preview)));
+                // `get_node` prints a node's `details`: its call is named
+                // only when that is the field shown here.
+                let text_is_details =
+                    node.get("content").is_none() && node.get("details").is_some();
+                let shown = answer.show_row(
+                    content,
+                    OneLine::Collapsed,
+                    ReadCall::for_decision_row(node, list_workspace, text_is_details),
+                    None,
+                    Some(row_offset),
+                );
+                if let Some(body) = shown.text {
+                    text.push_str(&format!("   {body}\n"));
+                }
+                if let Some(marker) = shown.marker {
+                    text.push_str(&format!("   {marker}\n"));
+                }
             }
             if let Some(rationale) = node
                 .get("structured")
@@ -3197,8 +3222,24 @@ pub(crate) fn render_decisions_envelope(
                 .and_then(Value::as_str)
                 .filter(|value| !value.trim().is_empty())
             {
-                let preview: String = rationale.chars().take(160).collect();
-                text.push_str(&format!("   rationale: {}\n", preview.replace('\n', " ")));
+                // No call returns a rationale, so its line names none.
+                let shown = answer.show_row(
+                    rationale,
+                    OneLine::LineFeedsAsSpaces,
+                    ReadCall::None,
+                    None,
+                    Some(row_offset),
+                );
+                match (shown.text, shown.marker) {
+                    (Some(body), marker) => {
+                        text.push_str(&format!("   rationale: {body}\n"));
+                        if let Some(marker) = marker {
+                            text.push_str(&format!("   {marker}\n"));
+                        }
+                    }
+                    (None, Some(marker)) => text.push_str(&format!("   rationale: {marker}\n")),
+                    (None, None) => {}
+                }
             }
             let mut links = Vec::new();
             if let Some(value) = decision_str(node, &["superseded_by"]) {
@@ -8440,3 +8481,7 @@ pub fn register_memory_tools(
 #[cfg(test)]
 #[path = "memory_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "memory_excerpt_tests.rs"]
+mod excerpt_tests;

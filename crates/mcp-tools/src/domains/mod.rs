@@ -13,6 +13,7 @@ pub mod destructive;
 pub mod display_title;
 pub mod doc_ops;
 pub mod entity;
+pub(crate) mod excerpt;
 pub mod feed;
 pub mod flash;
 pub mod graph;
@@ -54,6 +55,8 @@ pub mod workspace_drift;
 mod capture_reason_tests;
 #[cfg(test)]
 mod coached_rules_tests;
+#[cfg(test)]
+pub(crate) mod excerpt_test_support;
 #[cfg(test)]
 mod hosted_tools_contract_tests;
 #[cfg(test)]

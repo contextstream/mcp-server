@@ -18795,6 +18795,18 @@ impl ContextStreamClient {
 
     /// Get graph impact analysis.
     pub async fn graph_impact(&self, params: GraphImpactParams) -> Result<serde_json::Value> {
+        let body = self.graph_impact_body(params).await;
+        self.post("/graph/impact-analysis", body).await
+    }
+
+    /// As [`Self::graph_impact`], sent once: no retry and no replay (the
+    /// route charges before it answers, so a replay can charge twice).
+    pub async fn graph_impact_once(&self, params: GraphImpactParams) -> Result<serde_json::Value> {
+        let body = self.graph_impact_body(params).await;
+        self.post_once("/graph/impact-analysis", body).await
+    }
+
+    async fn graph_impact_body(&self, params: GraphImpactParams) -> serde_json::Value {
         let config = self.config.read().await;
         let ws_id = params.workspace_id.or(config.default_workspace_id);
         let proj_id = params.project_id.or(config.default_project_id);
@@ -18815,8 +18827,7 @@ impl ContextStreamClient {
         if let Some(depth) = params.max_depth {
             body["max_depth"] = serde_json::json!(depth.clamp(1, 10));
         }
-
-        self.post("/graph/impact-analysis", body).await
+        body
     }
 
     /// Get related graph nodes.
@@ -19249,6 +19260,36 @@ impl ContextStreamClient {
         limit: Option<i64>,
         offset: Option<i64>,
     ) -> Result<serde_json::Value> {
+        let body = self
+            .graph_usages_body(target_id, target_type, project_id, limit, offset)
+            .await?;
+        self.post("/graph/usages", body).await
+    }
+
+    /// As [`Self::graph_usages_page`], sent once: no retry and no replay
+    /// (the route charges before it answers, so a replay can charge twice).
+    pub async fn graph_usages_page_once(
+        &self,
+        target_id: &str,
+        target_type: &str,
+        project_id: Option<Uuid>,
+        limit: Option<i64>,
+        offset: Option<i64>,
+    ) -> Result<serde_json::Value> {
+        let body = self
+            .graph_usages_body(target_id, target_type, project_id, limit, offset)
+            .await?;
+        self.post_once("/graph/usages", body).await
+    }
+
+    async fn graph_usages_body(
+        &self,
+        target_id: &str,
+        target_type: &str,
+        project_id: Option<Uuid>,
+        limit: Option<i64>,
+        offset: Option<i64>,
+    ) -> Result<serde_json::Value> {
         let config = self.config.read().await;
         let proj_id = project_id.or(config.default_project_id).ok_or_else(|| {
             Error::Validation("project_id is required for usages query".to_string())
@@ -19267,7 +19308,7 @@ impl ContextStreamClient {
         if let Some(offset) = offset.filter(|offset| *offset > 0) {
             body["offset"] = serde_json::json!(offset);
         }
-        self.post("/graph/usages", body).await
+        Ok(body)
     }
 
     /// Find contradictions in decisions.

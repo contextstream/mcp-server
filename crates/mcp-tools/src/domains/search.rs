@@ -9048,6 +9048,18 @@ fn mark_local_overlay(item: &mut mcp_types::api::SearchResult) {
 /// can't be resolved locally, e.g. remote/hosted searches) are always kept so
 /// this never prunes legitimately-remote hits. Returns the number removed and
 /// refreshes `response.total`/`paths` to match.
+/// Whether a row's path is one this checkout still has and does not
+/// ignore. A path that does not resolve under the folder is kept: no
+/// trustworthy judgement can be made of it.
+fn local_result_path_kept(folder_path: &Path, file_path: &str) -> bool {
+    let Some(local_path) = local_result_path(folder_path, file_path) else {
+        return true;
+    };
+    let relative = local_path.strip_prefix(folder_path).unwrap_or(&local_path);
+    !ContextStreamClient::ingest_ignores_relative_path(folder_path, &relative.to_string_lossy())
+        && (local_path.exists() || is_artifact_like_path(&relative.to_string_lossy()))
+}
+
 fn prune_deleted_file_results(response: &mut SearchResponse, folder_path: &Path) -> usize {
     let before = response.results.len();
     let mut removed_paths: HashSet<String> = HashSet::new();
@@ -9059,17 +9071,7 @@ fn prune_deleted_file_results(response: &mut SearchResponse, folder_path: &Path)
         let Some(file_path) = item.file_path.as_deref() else {
             return true;
         };
-        // Only prune when the path resolves under the local folder; otherwise
-        // we can't make a trustworthy existence judgement (keep it).
-        let Some(local_path) = local_result_path(folder_path, file_path) else {
-            return true;
-        };
-        let relative = local_path.strip_prefix(folder_path).unwrap_or(&local_path);
-        if !ContextStreamClient::ingest_ignores_relative_path(
-            folder_path,
-            &relative.to_string_lossy(),
-        ) && (local_path.exists() || is_artifact_like_path(&relative.to_string_lossy()))
-        {
+        if local_result_path_kept(folder_path, file_path) {
             return true;
         }
         removed_paths.insert(file_path.to_string());
@@ -14696,10 +14698,24 @@ impl SearchTool {
         // its impact analysis), no ranked search. When the graph cannot
         // answer for sure, the ordinary search answers; it says so in a line
         // only when the graph holds the symbol and lists no caller of it.
+        // The graph answer holds names and locations: a request for more
+        // (the full or explained answer, content, context lines, memory or
+        // VCS rows) takes the ordinary path.
         let graph_format = input
             .output_format
             .as_deref()
-            .is_none_or(|format| matches!(format, "minimal" | "full"));
+            .is_none_or(|format| format == "minimal");
+        let graph_can_serve = graph_format
+            && input.explain != Some(true)
+            && input.include_content != Some(true)
+            && input.include_memory != Some(true)
+            && input.include_vcs != Some(true)
+            && input.context_lines.is_none_or(|lines| lines <= 0)
+            && input.content_max_chars.is_none()
+            && input.query_vector.is_none();
+        // The graph is asked about the search's own project only: never a
+        // related project in its place.
+        let graph_project = candidate_project_ids.first().copied().flatten();
         // Only a call that leaves the mode to the tool: no mode (and no mode
         // configured for the workspace), or `auto`.
         let caller_left_mode = match input.mode.as_deref().map(str::trim) {
@@ -14719,26 +14735,19 @@ impl SearchTool {
             .then(|| crate::domains::search_structure::structure_question(&input.query))
             .flatten()
             .filter(|question| {
-                graph_format
+                graph_can_serve
                     && input.cursor.is_none()
                     && (graph_offset == 0
                         || (question.ask
                             == crate::domains::search_structure::StructureAsk::Callers
-                            && candidate_project_ids.iter().flatten().next().is_some_and(
-                                |project| {
-                                    crate::domains::search_structure::usages_endpoint_pages(
-                                        *project,
-                                    )
-                                },
+                            && graph_project.is_some_and(
+                                crate::domains::search_structure::usages_endpoint_pages,
                             )))
                     && input.file_types.as_ref().is_none_or(Vec::is_empty)
                     && !folder_has_drift
             });
         let mut graph_note: Option<String> = None;
-        if let (Some(question), Some(project)) = (
-            structure_question,
-            candidate_project_ids.iter().flatten().next().copied(),
-        ) {
+        if let (Some(question), Some(project)) = (structure_question, graph_project) {
             let outcome = {
                 let _graph_stage = StageTimer::new("graph_wait_ms");
                 tokio::time::timeout(
@@ -14752,6 +14761,42 @@ impl SearchTool {
                     ),
                 )
                 .await
+            };
+            // Rows in paths this checkout ignores or no longer has are left
+            // out, as the ordinary search leaves them out.
+            let local_folder = session_folder_path
+                .as_deref()
+                .map(Path::new)
+                .filter(|folder| local_files_allowed && folder.is_dir());
+            let outcome = match outcome {
+                Ok(Ok(mut answer)) => {
+                    if let Some(folder) = local_folder {
+                        answer.keep_rows(|file_path| local_result_path_kept(folder, file_path));
+                    }
+                    if answer.rows.is_empty() {
+                        Ok(Err(crate::domains::search_structure::GraphMiss::from(
+                            crate::domains::search_structure::GraphFallback::LocallyExcluded,
+                        )))
+                    } else {
+                        // The working set's related projects are not in a
+                        // graph answer.
+                        let related = candidate_project_ids
+                            .iter()
+                            .skip(1)
+                            .flatten()
+                            .filter(|id| shared_scope.related_project_ids.contains(id))
+                            .count();
+                        if related > 0 {
+                            answer.scope_note = Some(format!(
+                                "This answer covers this project only: {related} related project{} of the working set {} not searched (search with mode=\"hybrid\" to include them).",
+                                if related == 1 { "" } else { "s" },
+                                if related == 1 { "was" } else { "were" },
+                            ));
+                        }
+                        Ok(Ok(answer))
+                    }
+                }
+                other => other,
             };
             match outcome {
                 Ok(Ok(answer)) => {

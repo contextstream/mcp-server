@@ -29,12 +29,17 @@
 //! graph does not hold the symbol, it holds it with no caller (the search
 //! answer says so in a line), it is being built (stale), the question names
 //! a definition the graph cannot address (`Type.method`), or the request
-//! failed or timed out. `graph_billed` records whether the request was
-//! charged: 1 when the API answered it (a 404 included: the charge comes
-//! before the lookup; an answer from the API's cache is not charged, which
-//! the client cannot see, so 1 is at most one charge), 0 when no request was
-//! sent or the API refused it before the charge (400, 401, 402, 403, 429),
-//! `unknown` when it failed otherwise or the wait ran out.
+//! failed or timed out. Only an answer that says the graph holds the
+//! function and nothing calls it (`found_without_usages`) says the graph
+//! lists no callers; every other empty answer says what it holds.
+//! `graph_billed` records what the request was charged: `possible` when the
+//! API answered it (an answer from the API's cache is no charge, which the
+//! client cannot see), 1 for a 404 that says the target is not in the graph
+//! (the charge comes before the lookup), 0 when no request was sent or the
+//! API refused it before the charge (a project the caller may not read,
+//! 400, 401, 402, 403, 429), `unknown` when it failed otherwise or the wait
+//! ran out. The request is sent once (no retry), and not at all when the
+//! status read within the minute says the graph is being built.
 //!
 //! The API's next answers add fields that make these answers exact; each is
 //! read when present ([`graph_exactness`], the one place that reads them)
@@ -84,9 +89,12 @@ pub(crate) struct GraphRow {
     pub(crate) name: String,
     /// `function`, or what else the caller is (`module`).
     pub(crate) node_type: String,
-    /// Which matched definition this row calls, when the API says
-    /// (`target_id`).
-    pub(crate) target_id: Option<String>,
+    /// The matched definitions this row uses, when the API says
+    /// (`target_ids`, or a singular `target_id`).
+    pub(crate) target_ids: Vec<String>,
+    /// Where the row sits in the API's page (usages): the continuation
+    /// starts right after the last row shown.
+    pub(crate) page_index: usize,
 }
 
 /// A definition the API matched for the target (`matched_targets`).
@@ -96,6 +104,10 @@ pub(crate) struct MatchedTarget {
     pub(crate) file_path: String,
     pub(crate) start_line: Option<i64>,
 }
+
+/// The order rows and pages are in when the usages endpoint can page them
+/// (the other graph backend answers in no order, the first page only).
+const PAGED_ORDER: &str = "file_path,line,id";
 
 /// What the API's newer answers add beside the rows. Every field is
 /// optional: an answer without them is read exactly as before. This is the
@@ -108,24 +120,41 @@ pub(crate) struct GraphExactness {
     pub(crate) offset: Option<u64>,
     /// `has_more`.
     pub(crate) has_more: Option<bool>,
+    /// `order`.
+    pub(crate) order: Option<String>,
     /// `matched_targets`.
     pub(crate) matched: Option<Vec<MatchedTarget>>,
-    /// `matched_targets_truncated`.
+    /// `matched_targets_truncated`: for usages, more definitions matched
+    /// than are listed (all are read, up to 1,000); for impact, more than
+    /// the 20 analysed.
     pub(crate) matched_truncated: bool,
     /// `matched_targets_cap`.
     pub(crate) matched_cap: Option<u64>,
+    /// `definitions_read_truncated`: more than 1,000 definitions matched,
+    /// usages were read for 1,000.
+    pub(crate) definitions_read_truncated: bool,
     /// `target_state`.
     pub(crate) target_state: Option<String>,
     /// `target_kinds`.
     pub(crate) target_kinds: Vec<String>,
+    /// Whether the answer says what its impact walk was (`analysis`).
+    pub(crate) analysis: bool,
     /// `analysis.includes_modules`.
     pub(crate) includes_modules: Option<bool>,
     /// `analysis.depth_limit`.
     pub(crate) depth_limit: Option<u64>,
-    /// `analysis.cut`.
-    pub(crate) cut: bool,
+    /// `analysis.cut`: `None` when not checked (or not said).
+    pub(crate) cut: Option<bool>,
     /// `affected_function_details`: each id's file and line.
     pub(crate) details: HashMap<String, (String, Option<i64>)>,
+}
+
+impl GraphExactness {
+    /// Whether a page after this one can be asked by `offset`: the answer
+    /// says where it starts and its rows are in the paged order.
+    pub(crate) fn pages(&self) -> bool {
+        self.offset.is_some() && self.order.as_deref() == Some(PAGED_ORDER)
+    }
 }
 
 fn matched_target(value: &Value) -> Option<MatchedTarget> {
@@ -158,12 +187,17 @@ pub(crate) fn graph_exactness(answer: &Value) -> GraphExactness {
             .map(|total| (total, flag("total_usages_is_lower_bound").unwrap_or(false))),
         offset: answer.get("offset").and_then(Value::as_u64),
         has_more: flag("has_more"),
+        order: answer
+            .get("order")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         matched: answer
             .get("matched_targets")
             .and_then(Value::as_array)
             .map(|list| list.iter().filter_map(matched_target).collect()),
         matched_truncated: flag("matched_targets_truncated").unwrap_or(false),
         matched_cap: answer.get("matched_targets_cap").and_then(Value::as_u64),
+        definitions_read_truncated: flag("definitions_read_truncated").unwrap_or(false),
         target_state: answer
             .get("target_state")
             .and_then(Value::as_str)
@@ -179,6 +213,7 @@ pub(crate) fn graph_exactness(answer: &Value) -> GraphExactness {
                     .collect()
             })
             .unwrap_or_default(),
+        analysis: analysis.is_some(),
         includes_modules: analysis
             .and_then(|analysis| analysis.get("includes_modules"))
             .and_then(Value::as_bool),
@@ -187,8 +222,7 @@ pub(crate) fn graph_exactness(answer: &Value) -> GraphExactness {
             .and_then(Value::as_u64),
         cut: analysis
             .and_then(|analysis| analysis.get("cut"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+            .and_then(Value::as_bool),
         details: answer
             .get("affected_function_details")
             .and_then(Value::as_array)
@@ -208,6 +242,8 @@ pub(crate) struct StructureAnswer {
     pub(crate) question: StructureQuestion,
     /// What the graph was asked for: the bare name, or one function's id.
     pub(crate) target: String,
+    /// Callers: the calls on this page. Impact: the affected functions, then
+    /// the modules that call from their top level.
     pub(crate) rows: Vec<GraphRow>,
     /// The graph returned as many rows as it returns at most: the list can
     /// be longer.
@@ -224,18 +260,43 @@ pub(crate) struct StructureAnswer {
     pub(crate) exact: GraphExactness,
     /// The graph's status says the code index is newer than the graph.
     pub(crate) index_newer: bool,
+    /// Rows left out because their path is one this checkout ignores or no
+    /// longer has.
+    pub(crate) excluded: usize,
+    /// What the answer does not cover of the search's scope (the working
+    /// set's related projects).
+    pub(crate) scope_note: Option<String>,
 }
 
 /// Why the graph did not answer, as a measurement reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GraphFallback {
     UnknownSymbol,
-    /// The graph holds the name but lists no call into it.
+    /// `found_without_usages`: the graph holds the function and lists no
+    /// call into it.
     NoCallers,
     /// The graph holds the name only as something other than a function.
     NotAFunction,
+    /// `found_usages_unknown`: not every definition was read.
+    UsagesUnknown,
+    /// `matched_only_loosely`: nothing has the target as id or name.
+    LooseMatch,
+    /// `existence_unknown`: the graph's check did not answer.
+    ExistenceUnknown,
+    /// A page past the last usage.
+    EmptyPage,
+    /// A page whose usages are none of them calls.
+    NoCallsOnPage,
+    /// An answer without `target_state` that holds no call.
+    NoCallRows,
+    /// An impact analysis that lists no function or module.
+    NoImpact,
     /// A page past the first was asked and the answer did not say which.
     NoPaging,
+    /// The project was refused (not found, or not the caller's).
+    ProjectError,
+    /// Every row is in a path this checkout ignores or no longer has.
+    LocallyExcluded,
     Ambiguous,
     Stale,
     Error,
@@ -248,7 +309,16 @@ impl GraphFallback {
             Self::UnknownSymbol => "unknown_symbol",
             Self::NoCallers => "no_callers",
             Self::NotAFunction => "not_a_function",
+            Self::UsagesUnknown => "usages_unknown",
+            Self::LooseMatch => "loose_match",
+            Self::ExistenceUnknown => "existence_unknown",
+            Self::EmptyPage => "empty_page",
+            Self::NoCallsOnPage => "no_calls_on_page",
+            Self::NoCallRows => "no_call_rows",
+            Self::NoImpact => "no_impact",
             Self::NoPaging => "no_paging",
+            Self::ProjectError => "project_error",
+            Self::LocallyExcluded => "locally_excluded",
             Self::Ambiguous => "ambiguous",
             Self::Stale => "stale",
             Self::Error => "error",
@@ -302,8 +372,9 @@ fn payload(answer: &Value) -> &Value {
         .unwrap_or(answer)
 }
 
-/// The rows of a usages answer: every edge that is a call, once per caller
-/// id (and matched definition); the other edges counted.
+/// The rows of a usages answer: every edge that is a call, one per caller
+/// as the API keys it (id, file and line), with every definition it uses;
+/// the other edges counted.
 pub(crate) fn usages_rows(usages: &Value) -> (Vec<GraphRow>, usize, usize) {
     let all = payload(usages)
         .get("usages")
@@ -312,11 +383,25 @@ pub(crate) fn usages_rows(usages: &Value) -> (Vec<GraphRow>, usize, usize) {
         .unwrap_or_default();
     let mut rows: Vec<GraphRow> = Vec::new();
     let mut other_uses = 0usize;
-    for usage in all {
+    for (page_index, usage) in all.iter().enumerate() {
         let text = |key: &str| usage.get(key).and_then(Value::as_str).unwrap_or_default();
         if !text("usage_type").eq_ignore_ascii_case("calls") {
             other_uses += 1;
             continue;
+        }
+        let mut target_ids: Vec<String> = usage
+            .get("target_ids")
+            .and_then(Value::as_array)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if target_ids.is_empty() && !text("target_id").is_empty() {
+            target_ids.push(text("target_id").to_string());
         }
         let row = GraphRow {
             id: Some(text("id").to_string()).filter(|id| !id.is_empty()),
@@ -326,23 +411,23 @@ pub(crate) fn usages_rows(usages: &Value) -> (Vec<GraphRow>, usize, usize) {
             node_type: Some(text("node_type").to_ascii_lowercase())
                 .filter(|kind| !kind.is_empty())
                 .unwrap_or_else(|| "function".to_string()),
-            target_id: Some(text("target_id").to_string()).filter(|id| !id.is_empty()),
+            target_ids,
+            page_index,
         };
-        // One row per caller: by its id, else by where and what it is.
-        let known = rows.iter().any(|known| {
-            known.target_id == row.target_id
-                && match (&known.id, &row.id) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => {
-                        known.file_path == row.file_path
-                            && known.name == row.name
-                            && known.line == row.line
-                    }
+        // One row per caller as the API keys it: id, file and line.
+        if let Some(known) = rows.iter_mut().find(|known| {
+            known.id == row.id && known.file_path == row.file_path && known.line == row.line
+        }) {
+            for id in row.target_ids {
+                if !known.target_ids.contains(&id) {
+                    known.target_ids.push(id);
                 }
-        });
-        if !known {
-            rows.push(row);
+            }
+            known.target_ids.sort();
+            known.page_index = row.page_index;
+            continue;
         }
+        rows.push(row);
     }
     (rows, other_uses, all.len())
 }
@@ -392,7 +477,8 @@ pub(crate) fn impact_rows(
                 line,
                 name: name.to_string(),
                 node_type: "function".to_string(),
-                target_id: None,
+                target_ids: Vec::new(),
+                page_index: 0,
             }
         })
         .collect();
@@ -412,6 +498,31 @@ pub(crate) fn impact_rows(
     (rows, modules, first_recommendation)
 }
 
+/// The modules an impact answer lists as callers from their top level, as
+/// rows (a module's id is its path).
+fn impact_module_rows(impact: &Value) -> Vec<GraphRow> {
+    let mut rows: Vec<GraphRow> = payload(impact)
+        .get("affected_modules")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|path| GraphRow {
+            id: Some(path.to_string()),
+            file_path: path.to_string(),
+            line: None,
+            name: path.rsplit('/').next().unwrap_or(path).to_string(),
+            node_type: "module".to_string(),
+            target_ids: Vec::new(),
+            page_index: 0,
+        })
+        .collect();
+    rows.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+    rows.dedup();
+    rows
+}
+
 /// A project's graph status as read: whether it is current, and whether
 /// the status says the code index is newer than the graph (when it says).
 #[derive(Debug, Clone, Copy)]
@@ -426,21 +537,43 @@ fn graph_status_cache() -> &'static Mutex<HashMap<Uuid, (Instant, GraphStatus)>>
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// One lock per project, so that concurrent questions share one status
+/// read.
+fn graph_status_locks() -> &'static Mutex<HashMap<Uuid, std::sync::Arc<tokio::sync::Mutex<()>>>> {
+    static LOCKS: std::sync::OnceLock<
+        Mutex<HashMap<Uuid, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The project's status as read within the last minute, if it was.
+fn cached_graph_status(project_id: Uuid) -> Option<GraphStatus> {
+    graph_status_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&project_id).copied())
+        .filter(|(at, _)| at.elapsed() < GRAPH_STATUS_TTL)
+        .map(|(_, status)| status)
+}
+
 /// Whether the project's graph is built and current, as the `graph` tool
 /// reads it (its build status and node count), and `index_newer_than_graph`
-/// when the status has it. Read at most once a minute per project.
+/// when the status has it. Read at most once a minute per project, once for
+/// all the questions asking at the same time.
 async fn graph_status(
     client: &ContextStreamClient,
     project_id: Uuid,
 ) -> Result<GraphStatus, Error> {
-    if let Some((at, status)) = graph_status_cache()
+    if let Some(status) = cached_graph_status(project_id) {
+        return Ok(status);
+    }
+    let lock = graph_status_locks()
         .lock()
-        .ok()
-        .and_then(|cache| cache.get(&project_id).copied())
-    {
-        if at.elapsed() < GRAPH_STATUS_TTL {
-            return Ok(status);
-        }
+        .map(|mut locks| locks.entry(project_id).or_default().clone())
+        .unwrap_or_default();
+    let _reading = lock.lock().await;
+    if let Some(status) = cached_graph_status(project_id) {
+        return Ok(status);
     }
     let answer = client.graph_status(Some(project_id)).await?;
     let status = GraphStatus {
@@ -462,21 +595,35 @@ fn usages_paging_seen() -> &'static Mutex<HashSet<Uuid>> {
 }
 
 /// Whether the usages endpoint has been seen to page for this project (its
-/// answer says which `offset` it starts at). Until then a page past the
-/// first is not asked of it: an API that ignores `offset` would answer the
-/// first page again.
+/// answer says which `offset` it starts at, in the paged order). Until then
+/// a page past the first is not asked of it: an API that ignores `offset`,
+/// or answers the first page only, would answer it wrong.
 pub(crate) fn usages_endpoint_pages(project_id: Uuid) -> bool {
     usages_paging_seen()
         .lock()
         .is_ok_and(|seen| seen.contains(&project_id))
 }
 
-/// What a graph request was charged, as `graph_billed` records it.
+/// A 404 that says the target is not in the graph: answered after the
+/// charge. Any other 404 (the project) is refused before it.
+fn says_target_not_in_graph(error: &Error) -> bool {
+    crate::domains::graph::error_says_target_not_in_graph(error)
+}
+
+/// What a graph request was charged, as `graph_billed` records it: an
+/// answer is a `possible` charge (one from the API's cache is none, which
+/// the client cannot see); a 404 for the target is one (the charge comes
+/// before the lookup); a refusal before the charge (a project the caller
+/// may not read, 400, 401, 402, 403, 429) is none; anything else is
+/// `unknown`.
 fn billed(answer: &Result<Value, Error>) -> Value {
     match answer {
-        Ok(_) | Err(Error::Http { status: 404, .. }) => Value::from(1),
+        Ok(_) => Value::from("possible"),
+        Err(error @ Error::Http { status: 404, .. }) if says_target_not_in_graph(error) => {
+            Value::from(1)
+        }
         Err(Error::Http {
-            status: 400 | 401 | 402 | 403 | 429,
+            status: 400 | 401 | 402 | 403 | 404 | 429,
             ..
         }) => Value::from(0),
         Err(_) => Value::from("unknown"),
@@ -484,18 +631,18 @@ fn billed(answer: &Result<Value, Error>) -> Value {
 }
 
 fn fallback_of(error: &Error) -> GraphFallback {
-    if crate::domains::graph::error_says_target_not_in_graph(error)
-        || matches!(error, Error::Http { status: 404, .. })
-    {
-        GraphFallback::UnknownSymbol
-    } else {
-        GraphFallback::Error
+    match error {
+        error if says_target_not_in_graph(error) => GraphFallback::UnknownSymbol,
+        Error::Http { status: 404, .. } => GraphFallback::ProjectError,
+        _ => GraphFallback::Error,
     }
 }
 
-/// Ask the graph the question: one request (and the build status at most
-/// once a minute). `offset` is the first usage asked for (0 but for a page
-/// of a callers answer). `Err` says why the graph does not answer.
+/// Ask the graph the question: one request, sent once (and the build
+/// status at most once a minute). A status already known to say the graph
+/// is building sends no request. `offset` is the first usage asked for (0
+/// but for a page of a callers answer). `Err` says why the graph does not
+/// answer.
 pub(crate) async fn answer_structure_question(
     client: &ContextStreamClient,
     workspace_id: Option<Uuid>,
@@ -505,13 +652,17 @@ pub(crate) async fn answer_structure_question(
 ) -> Result<StructureAnswer, GraphMiss> {
     record_stage("graph_billed", Value::from(0));
     let target = graph_target(&question)?;
+    let known = cached_graph_status(project_id);
+    if known.is_some_and(|status| !status.current) {
+        return Err(GraphFallback::Stale.into());
+    }
     // Sent from here on; dropped by the wait, it may have been charged.
     record_stage("graph_billed", Value::from("unknown"));
     let read = async {
         match question.ask {
             StructureAsk::Callers => {
                 client
-                    .graph_usages_page(
+                    .graph_usages_page_once(
                         &target,
                         "function",
                         Some(project_id),
@@ -522,7 +673,7 @@ pub(crate) async fn answer_structure_question(
             }
             StructureAsk::Impact => {
                 client
-                    .graph_impact(GraphImpactParams {
+                    .graph_impact_once(GraphImpactParams {
                         target_id: target.clone(),
                         element_name: question.symbol.clone(),
                         target_type: Some("function".to_string()),
@@ -535,14 +686,17 @@ pub(crate) async fn answer_structure_question(
             }
         }
     };
-    let (status, answer) = tokio::join!(graph_status(client, project_id), read);
+    let (status, answer) = match known {
+        Some(status) => (Ok(status), read.await),
+        None => tokio::join!(graph_status(client, project_id), read),
+    };
     record_stage("graph_billed", billed(&answer));
     let status = status.map_err(|_| GraphFallback::Error)?;
     if !status.current {
         return Err(GraphFallback::Stale.into());
     }
     let answer = answer.map_err(|error| fallback_of(&error))?;
-    if question.ask == StructureAsk::Callers && payload(&answer).get("offset").is_some() {
+    if question.ask == StructureAsk::Callers && graph_exactness(&answer).pages() {
         if let Ok(mut seen) = usages_paging_seen().lock() {
             seen.insert(project_id);
         }
@@ -561,7 +715,7 @@ pub(crate) fn structure_answer(
     let exact = graph_exactness(answer);
     let answer = match question.ask {
         StructureAsk::Callers => {
-            if offset > 0 && exact.offset != Some(offset as u64) {
+            if offset > 0 && !(exact.pages() && exact.offset == Some(offset as u64)) {
                 return Err(GraphFallback::NoPaging.into());
             }
             let (rows, other_uses, returned) = usages_rows(answer);
@@ -576,10 +730,17 @@ pub(crate) fn structure_answer(
                 shared_note: None,
                 exact,
                 index_newer,
+                excluded: 0,
+                scope_note: None,
             }
         }
         StructureAsk::Impact => {
-            let (rows, modules, first) = impact_rows(answer, &question.symbol, &target);
+            let (mut rows, modules, first) = impact_rows(answer, &question.symbol, &target);
+            // Modules that call from their top level are callers too, when
+            // the walk took them.
+            if exact.includes_modules != Some(false) {
+                rows.extend(impact_module_rows(answer));
+            }
             // A sentence that says it covers all of them is not passed on
             // when the API says it analysed only some.
             let shared_note = first
@@ -597,23 +758,15 @@ pub(crate) fn structure_answer(
                 shared_note,
                 exact,
                 index_newer,
+                excluded: 0,
+                scope_note: None,
             }
         }
     };
-    // "0 callers" is no answer: the graph may miss calls (through an
-    // interface, a callback), which the ordinary search can find.
     if answer.rows.is_empty() {
         return Err(answer.no_rows());
     }
     Ok(answer)
-}
-
-/// The line a search answer starts its rows with when the graph holds the
-/// symbol but lists no caller of it.
-pub(crate) fn no_callers_note(symbol: &str) -> String {
-    format!(
-        "The code graph lists no callers of `{symbol}`; the rows below are the ordinary search, which can find calls the graph does not record (through an interface, a callback, reflection)."
-    )
 }
 
 /// A number of levels in words, as the first line says it.
@@ -633,6 +786,20 @@ fn levels_in_words(levels: u64) -> String {
     }
 }
 
+/// The most rows a search answer lists.
+const ANSWER_ROWS_MAX: usize = 100;
+
+/// Where an answer that does not show everything goes on from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Continuation {
+    /// The next page starts at this usages offset.
+    Offset(u64),
+    /// Asking again with this limit shows every row.
+    Limit(usize),
+    /// More rows than an answer lists.
+    Ceiling,
+}
+
 impl StructureAnswer {
     fn what(&self) -> String {
         if self.target == self.question.symbol {
@@ -647,10 +814,78 @@ impl StructureAnswer {
         format!("`{}`", self.target)
     }
 
+    /// The impact walk's depth, in words.
+    fn depth(&self) -> String {
+        levels_in_words(self.exact.depth_limit.unwrap_or(GRAPH_IMPACT_DEPTH as u64))
+    }
+
+    /// The first usage of this page, the last, and the total, when the
+    /// answer says them.
+    fn page_span(&self) -> Option<(u64, u64, String)> {
+        let (total, lower_bound) = self.exact.total?;
+        let offset = self.exact.offset.unwrap_or(0);
+        let total = if lower_bound {
+            format!("at least {total}")
+        } else {
+            total.to_string()
+        };
+        Some((offset + 1, offset + self.returned as u64, total))
+    }
+
+    /// Where the answer goes on from when `shown` rows are shown: right
+    /// after the last row shown, by `offset`, when the endpoint pages;
+    /// else by a larger limit up to the most an answer lists. `None` when
+    /// nothing follows that the tool can reach.
+    fn continuation(&self, shown: usize) -> Option<Continuation> {
+        let count = self.rows.len();
+        match self.question.ask {
+            StructureAsk::Callers if self.exact.pages() => {
+                let offset = self.exact.offset.unwrap_or(0);
+                if shown < count {
+                    Some(Continuation::Offset(
+                        offset + self.rows[shown.max(1) - 1].page_index as u64 + 1,
+                    ))
+                } else if self.exact.has_more == Some(true) {
+                    Some(Continuation::Offset(offset + self.returned as u64))
+                } else {
+                    None
+                }
+            }
+            _ if shown >= count => None,
+            _ if count <= ANSWER_ROWS_MAX => Some(Continuation::Limit(count)),
+            _ => Some(Continuation::Ceiling),
+        }
+    }
+
     /// Why an answer with no rows is no answer, with the line the ordinary
-    /// search starts its rows with.
+    /// search starts its rows with. Only `found_without_usages` says the
+    /// graph lists no callers; every other answer says what it holds.
     fn no_rows(&self) -> GraphMiss {
-        match self.exact.target_state.as_deref() {
+        let ordinary = "the rows below are the ordinary search.";
+        if self.question.ask == StructureAsk::Impact {
+            let mut warnings = String::new();
+            if self.exact.cut == Some(true) {
+                warnings.push_str("; the walk was cut, so callers past it are not known");
+            }
+            if self.exact.matched_truncated {
+                warnings.push_str(&format!(
+                    "; only the first {} functions of that name were analysed",
+                    self.exact.matched.as_ref().map_or(20, Vec::len)
+                ));
+            }
+            if self.index_newer {
+                warnings.push_str("; the code index is newer than the graph");
+            }
+            return GraphMiss {
+                why: GraphFallback::NoImpact,
+                note: Some(format!(
+                    "The code graph's impact analysis of {} lists no functions or modules up to {} calls away{warnings}; {ordinary}",
+                    self.named(),
+                    self.depth()
+                )),
+            };
+        }
+        let (why, note) = match self.exact.target_state.as_deref() {
             Some("only_other_kinds") => {
                 let kinds = if self.exact.target_kinds.is_empty() {
                     "something else".to_string()
@@ -663,82 +898,151 @@ impl StructureAnswer {
                         .collect();
                     kinds.join(" and ")
                 };
-                GraphMiss {
-                    why: GraphFallback::NotAFunction,
-                    note: Some(format!(
+                (
+                    GraphFallback::NotAFunction,
+                    format!(
                         "{} is {kinds}, not a function; the graph lists callers of functions only. The rows below are the ordinary search.",
                         self.named()
-                    )),
-                }
+                    ),
+                )
             }
-            Some("found_without_usages") => GraphMiss {
-                why: GraphFallback::NoCallers,
-                note: Some(format!(
-                    "The code graph holds function {} and lists no callers of it; the rows below are the ordinary search.",
+            Some("found_without_usages") => (
+                GraphFallback::NoCallers,
+                format!(
+                    "The code graph holds function {} and lists no callers of it; {ordinary}",
                     self.named()
-                )),
-            },
-            _ => GraphMiss {
-                why: GraphFallback::NoCallers,
-                note: Some(no_callers_note(&self.question.symbol)),
-            },
+                ),
+            ),
+            Some("found_usages_unknown") => (
+                GraphFallback::UsagesUnknown,
+                format!(
+                    "The code graph read only some of the definitions of {} (more matched than it reads) and found no call into those; it cannot say there are none. The rows below are the ordinary search.",
+                    self.named()
+                ),
+            ),
+            Some("matched_only_loosely") => (
+                GraphFallback::LooseMatch,
+                format!(
+                    "The code graph has no function with the id or name {} (only something by part of it matches); {ordinary}",
+                    self.named()
+                ),
+            ),
+            Some("existence_unknown") => (
+                GraphFallback::ExistenceUnknown,
+                format!(
+                    "The code graph could not tell whether {} is in it (its check did not answer); {ordinary}",
+                    self.named()
+                ),
+            ),
+            Some(_) if self.returned == 0 => {
+                let total = self.page_span().map_or_else(String::new, |(_, _, total)| {
+                    format!(" (it has {total})")
+                });
+                (
+                    GraphFallback::EmptyPage,
+                    format!(
+                        "The code graph has no usages past offset {}{total} of {}; {ordinary}",
+                        self.exact.offset.unwrap_or(0),
+                        self.named()
+                    ),
+                )
+            }
+            Some(_) => {
+                let span = self.page_span().map_or_else(
+                    || format!("its {} usages", self.returned),
+                    |(from, to, total)| format!("usages {from} to {to} of {total}"),
+                );
+                let next = match self.continuation(0) {
+                    Some(Continuation::Offset(next)) => {
+                        format!("; ask again with offset={next} for the next page")
+                    }
+                    _ => String::new(),
+                };
+                (
+                    GraphFallback::NoCallsOnPage,
+                    format!(
+                        "The code graph found no calls among {span} of {} (only other uses: imports, references){next}; {ordinary}",
+                        self.named()
+                    ),
+                )
+            }
+            None => {
+                let others = if self.other_uses > 0 {
+                    format!(
+                        ", only {} other use(s) (imports, references)",
+                        self.other_uses
+                    )
+                } else {
+                    String::new()
+                };
+                (
+                    GraphFallback::NoCallRows,
+                    format!(
+                        "The code graph's answer holds no calls into {}{others}; it does not say whether the function is there. The rows below are the ordinary search.",
+                        self.named()
+                    ),
+                )
+            }
+        };
+        GraphMiss {
+            why,
+            note: Some(note),
         }
     }
 
     /// The answer's first line: it came from the code graph, what the set
-    /// is, and how many.
+    /// is, how many, and where it goes on.
     pub(crate) fn headline(&self, shown: usize) -> String {
         let count = self.rows.len();
-        let more = if shown < count {
-            format!(" ({shown} listed; ask again with limit={count} for all)")
+        let continuation = self.continuation(shown);
+        let listed = if shown < count {
+            format!(" ({shown} listed)")
         } else {
             String::new()
+        };
+        let next = match continuation {
+            Some(Continuation::Offset(next)) => {
+                format!("; ask again with offset={next} for the next")
+            }
+            Some(Continuation::Limit(limit)) => format!("; ask again with limit={limit} for all"),
+            Some(Continuation::Ceiling) => format!(
+                "; a search answer lists at most {ANSWER_ROWS_MAX}: graph(action=\"impact\") returns the whole set"
+            ),
+            None => String::new(),
         };
         match self.question.ask {
             StructureAsk::Callers => {
                 let callers = if count == 1 { "caller" } else { "callers" };
                 let lines = "each shown where it is defined (the graph keeps the calling function's line, not the call's)";
-                if let Some((total, lower_bound)) = self.exact.total {
-                    // The true count and where this page sits in it.
-                    let offset = self.exact.offset.unwrap_or(0);
-                    let total = if lower_bound {
-                        format!("at least {total}")
-                    } else {
-                        total.to_string()
-                    };
-                    let page = if self.exact.has_more == Some(true) {
-                        let next = offset + self.returned as u64;
-                        format!(
-                            "; this page holds usages {} to {next} of {total} (calls and other uses); ask again with offset={next} for the next",
-                            offset + 1
-                        )
-                    } else if offset > 0 {
-                        format!(
-                            "; this page holds usages {} to {} of {total}, the last",
-                            offset + 1,
-                            offset + self.returned as u64
-                        )
-                    } else {
-                        format!("; {total} usages in all (calls and other uses)")
-                    };
+                if let Some((from, to, total)) = self.page_span() {
                     format!(
-                        "From the code graph: {count} {callers} of {}, {lines}{page}{more}.\n",
+                        "From the code graph: {count} {callers} of {} in usages {from} to {to} of {total} (calls and other uses), {lines}{listed}{next}.\n",
                         self.what()
                     )
                 } else if self.capped {
                     format!(
-                        "From the code graph: at least {count} {callers} of {}, {lines} (the graph lists at most {GRAPH_USAGES_LIMIT}; graph(action=\"usages\") reads the same list){more}.\n",
+                        "From the code graph: at least {count} {callers} of {}, {lines} (the graph lists at most {GRAPH_USAGES_LIMIT}; graph(action=\"usages\") reads the same list){listed}{next}.\n",
                         self.what()
                     )
                 } else {
                     format!(
-                        "From the code graph: {count} {callers} of {}, {lines}{more}.\n",
+                        "From the code graph: {count} {callers} of {}, {lines}{listed}{next}.\n",
                         self.what()
                     )
                 }
             }
             StructureAsk::Impact => {
-                let functions = if count == 1 { "function" } else { "functions" };
+                let function_rows: Vec<&GraphRow> = self
+                    .rows
+                    .iter()
+                    .filter(|row| row.node_type == "function")
+                    .collect();
+                let functions = function_rows.len();
+                let function_word = if functions == 1 {
+                    "function"
+                } else {
+                    "functions"
+                };
                 let modules = match self.exact.includes_modules {
                     // Modules not walked: no count of them.
                     Some(false) => String::new(),
@@ -761,66 +1065,130 @@ impl StructureAnswer {
                         }
                     ),
                 };
-                let depth =
-                    levels_in_words(self.exact.depth_limit.unwrap_or(GRAPH_IMPACT_DEPTH as u64));
-                let lines = if self.rows.iter().any(|row| row.line.is_some()) {
+                let located = function_rows
+                    .iter()
+                    .filter(|row| row.line.is_some())
+                    .count();
+                let lines = if functions > 0 && located == functions {
                     ", each shown where it is defined"
+                } else if located > 0 {
+                    ", shown where it is defined where the graph has the line"
                 } else {
                     ""
                 };
-                let cut = if self.exact.cut {
-                    " The walk was cut before it finished: the set is incomplete."
-                } else {
-                    ""
+                let boundary = match self.exact.cut {
+                    Some(true) => {
+                        " The walk was cut before it finished: the set is incomplete.".to_string()
+                    }
+                    None if self.exact.analysis => format!(
+                        " Whether callers lie past {} calls was not checked.",
+                        self.depth()
+                    ),
+                    _ => String::new(),
                 };
                 format!(
-                    "From the code graph: changing {} affects {count} {functions}{modules}: its callers and theirs, up to {depth} calls away, by the graph's impact analysis{lines}{more}.{cut}\n",
+                    "From the code graph: changing {} affects {functions} {function_word}{modules}: its callers and theirs, up to {} calls away, by the graph's impact analysis{lines}{listed}{next}.{boundary}\n",
                     self.what(),
+                    self.depth(),
                 )
             }
         }
     }
 
     /// The definitions the name matched, when the API says and there is
-    /// more than one, or when it analysed only some of them.
+    /// more than one, or when it read or analysed only some of them.
     fn matched_lines(&self) -> String {
         let Some(matched) = &self.exact.matched else {
             return String::new();
         };
-        let mut text = String::new();
-        if matched.len() > 1 {
-            let named: Vec<String> = matched
-                .iter()
-                .map(|known| match known.start_line {
-                    Some(line) => format!("`{}` ({}:{line})", known.id, known.file_path),
-                    None => format!("`{}` ({})", known.id, known.file_path),
-                })
-                .collect();
-            text.push_str(&format!(
-                "`{}` matches {} definitions: {}.\n",
-                self.question.symbol,
+        const NAMED: usize = 5;
+        let named: Vec<String> = matched
+            .iter()
+            .take(NAMED)
+            .map(|known| match known.start_line {
+                Some(line) => format!("`{}` ({}:{line})", known.id, known.file_path),
+                None => format!("`{}` ({})", known.id, known.file_path),
+            })
+            .collect();
+        let more = if matched.len() > NAMED {
+            format!(", and {} more", matched.len() - NAMED)
+        } else {
+            String::new()
+        };
+        let symbol = &self.question.symbol;
+        match self.question.ask {
+            StructureAsk::Callers if self.exact.matched_truncated => {
+                let cap = self.exact.matched_cap.unwrap_or(matched.len() as u64);
+                let read = if self.exact.definitions_read_truncated {
+                    "usages were read for 1,000 of them, so the set is incomplete"
+                } else {
+                    "usages were read for all of them"
+                };
+                format!(
+                    "`{symbol}` matches more than {cap} definitions; {cap} are listed ({}{more}), and {read}.\n",
+                    named.join(", ")
+                )
+            }
+            StructureAsk::Callers if matched.len() > 1 => format!(
+                "`{symbol}` matches {} definitions: {}{more}.\n",
                 matched.len(),
                 named.join(", ")
-            ));
+            ),
+            StructureAsk::Impact => {
+                let mut text = String::new();
+                if matched.len() > 1 {
+                    text.push_str(&format!(
+                        "`{symbol}` matches {} definitions: {}{more}.\n",
+                        matched.len(),
+                        named.join(", ")
+                    ));
+                }
+                if self.exact.matched_truncated {
+                    text.push_str(&format!(
+                        "More functions are named `{symbol}` than the graph analyses at once: only the first {} were analysed, so the set is incomplete.\n",
+                        matched.len()
+                    ));
+                }
+                text
+            }
+            _ => String::new(),
         }
-        if self.exact.matched_truncated {
-            let cap = self.exact.matched_cap.unwrap_or(matched.len() as u64);
-            text.push_str(&format!(
-                "More functions are named `{}` than the graph takes at once: only the first {cap} were analysed, so the set is incomplete.\n",
-                self.question.symbol
-            ));
-        }
-        text
+    }
+
+    /// Whether the set is incomplete: a cut walk, or impact definitions
+    /// left unanalysed.
+    fn incomplete(&self) -> bool {
+        self.exact.cut == Some(true)
+            || (self.question.ask == StructureAsk::Impact && self.exact.matched_truncated)
+            || (self.question.ask == StructureAsk::Callers && self.exact.definitions_read_truncated)
+    }
+
+    /// Leave out the rows whose path `keep` refuses (a path this checkout
+    /// ignores or no longer has).
+    pub(crate) fn keep_rows(&mut self, keep: impl Fn(&str) -> bool) {
+        let before = self.rows.len();
+        self.rows.retain(|row| keep(&row.file_path));
+        self.excluded += before - self.rows.len();
     }
 
     /// The answer in the shape of a search answer.
     pub(crate) fn render(&self, query: &str, limit: usize, minimal: bool) -> (String, Value) {
-        let shown = self.rows.len().min(limit.max(1));
+        let shown = self.rows.len().min(limit.clamp(1, ANSWER_ROWS_MAX));
         let mut text = self.headline(shown);
         text.push_str(&self.matched_lines());
         if let Some(note) = &self.shared_note {
             text.push_str(note);
             text.push('\n');
+        }
+        if let Some(note) = &self.scope_note {
+            text.push_str(note);
+            text.push('\n');
+        }
+        if self.excluded > 0 {
+            text.push_str(&format!(
+                "{} row(s) in paths this checkout ignores or no longer has are left out.\n",
+                self.excluded
+            ));
         }
         if self.index_newer {
             text.push_str(
@@ -833,12 +1201,12 @@ impl StructureAnswer {
                 self.other_uses, self.question.symbol
             ));
         }
-        // Rows say which definition they call when more than one matched.
+        // Rows say which definitions they call when more than one matched.
         let mark_targets = self
             .exact
             .matched
             .as_ref()
-            .is_some_and(|matched| matched.len() > 1);
+            .is_some_and(|matched| matched.len() > 1 || self.exact.matched_truncated);
         let mut results = Vec::new();
         for (index, row) in self.rows.iter().take(shown).enumerate() {
             let location = match row.line {
@@ -850,9 +1218,11 @@ impl StructureAnswer {
             } else {
                 format!(" [{}]", row.node_type)
             };
-            let calls = match (&row.target_id, mark_targets) {
-                (Some(target), true) => format!(" (calls `{target}`)"),
-                _ => String::new(),
+            let calls = if mark_targets && !row.target_ids.is_empty() {
+                let ids: Vec<String> = row.target_ids.iter().map(|id| format!("`{id}`")).collect();
+                format!(" (calls {})", ids.join(", "))
+            } else {
+                String::new()
             };
             text.push_str(&format!(
                 "{}. {location}  {}{kind}{calls}\n",
@@ -871,8 +1241,10 @@ impl StructureAnswer {
             if row.node_type != "function" {
                 result["node_type"] = Value::from(row.node_type.clone());
             }
-            if let Some(target) = &row.target_id {
-                result["target_id"] = Value::from(target.clone());
+            match row.target_ids.as_slice() {
+                [] => {}
+                [one] => result["target_id"] = Value::from(one.clone()),
+                many => result["target_ids"] = json!(many),
             }
             results.push(result);
         }
@@ -890,12 +1262,20 @@ impl StructureAnswer {
         if self.other_uses > 0 {
             structured["other_uses"] = Value::from(self.other_uses);
         }
-        let more_pages = match self.exact.has_more {
-            Some(more) => more,
-            None => self.capped,
-        };
-        if more_pages || shown < self.rows.len() {
-            structured["has_more"] = Value::Bool(true);
+        // `has_more` only with the step that reaches the rest.
+        match self.continuation(shown) {
+            Some(Continuation::Offset(next)) => {
+                structured["has_more"] = Value::Bool(true);
+                structured["next_offset"] = Value::from(next);
+            }
+            Some(Continuation::Limit(limit)) => {
+                structured["has_more"] = Value::Bool(true);
+                structured["next_limit"] = Value::from(limit);
+            }
+            Some(Continuation::Ceiling) => {
+                structured["display_limit"] = Value::from(ANSWER_ROWS_MAX);
+            }
+            None => {}
         }
         if let Some((total, lower_bound)) = self.exact.total {
             structured["total_usages"] = Value::from(total);
@@ -903,18 +1283,20 @@ impl StructureAnswer {
                 structured["total_usages_is_lower_bound"] = Value::Bool(true);
             }
         }
-        if self.exact.has_more == Some(true) {
-            structured["next_offset"] =
-                Value::from(self.exact.offset.unwrap_or(0) + self.returned as u64);
-        }
         if let Some(matched) = self.exact.matched.as_ref().filter(|list| list.len() > 1) {
             structured["matched_targets"] = matched
                 .iter()
                 .map(|known| json!({"id": known.id, "file_path": known.file_path, "start_line": known.start_line}))
                 .collect();
         }
-        if self.exact.cut {
+        if self.incomplete() {
             structured["incomplete"] = Value::Bool(true);
+        }
+        if self.exact.analysis && self.exact.cut.is_none() {
+            structured["walk_cut"] = Value::from("unknown");
+        }
+        if self.excluded > 0 {
+            structured["excluded_local_paths"] = Value::from(self.excluded);
         }
         if let Some(note) = &self.shared_note {
             structured["shared_name"] = Value::from(note.clone());
@@ -1040,7 +1422,7 @@ mod tests {
         assert_eq!(exact.target_kinds, vec!["type", "constant"]);
         assert_eq!(exact.includes_modules, Some(false));
         assert_eq!(exact.depth_limit, Some(3));
-        assert!(exact.cut);
+        assert_eq!(exact.cut, Some(true));
         assert_eq!(
             exact.details.get("b.go::Load"),
             Some(&("b.go".to_string(), Some(9)))

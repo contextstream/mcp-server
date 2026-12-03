@@ -868,34 +868,71 @@ pub(crate) struct StructureQuestion {
 }
 
 /// The phrasings of a structure question: what comes before the symbol,
-/// what comes after it, and what is asked. Lowercase; the symbol keeps its
-/// own case.
-const STRUCTURE_PHRASINGS: &[(&str, &str, StructureAsk)] = &[
-    ("who calls ", "", StructureAsk::Callers),
-    ("what calls ", "", StructureAsk::Callers),
-    ("who uses ", "", StructureAsk::Callers),
-    ("what uses ", "", StructureAsk::Callers),
-    ("callers of ", "", StructureAsk::Callers),
-    ("usages of ", "", StructureAsk::Callers),
-    ("find callers of ", "", StructureAsk::Callers),
-    ("where do we call ", "", StructureAsk::Callers),
-    ("where is ", " called", StructureAsk::Callers),
-    ("where is ", " used", StructureAsk::Callers),
-    ("where is ", " called from", StructureAsk::Callers),
-    ("what depends on ", "", StructureAsk::Impact),
+/// what comes after it, what is asked, and whether the symbol must be
+/// written as code. Lowercase; the symbol keeps its own case. "Calls",
+/// "callers", "called" and "what breaks if I change" ask about a function;
+/// "uses", "used", "usages of" and "depends on" are said of files,
+/// settings and dependencies as much as of functions, so they ask the graph
+/// only about a symbol written as code: a qualified id (`path::name`,
+/// `a::b`), `Type.method`, or `name()`.
+const STRUCTURE_PHRASINGS: &[(&str, &str, StructureAsk, bool)] = &[
+    ("who calls ", "", StructureAsk::Callers, false),
+    ("what calls ", "", StructureAsk::Callers, false),
+    ("who uses ", "", StructureAsk::Callers, true),
+    ("what uses ", "", StructureAsk::Callers, true),
+    ("callers of ", "", StructureAsk::Callers, false),
+    ("usages of ", "", StructureAsk::Callers, true),
+    ("find callers of ", "", StructureAsk::Callers, false),
+    ("where do we call ", "", StructureAsk::Callers, false),
+    ("where is ", " called", StructureAsk::Callers, false),
+    ("where is ", " used", StructureAsk::Callers, true),
+    ("where is ", " called from", StructureAsk::Callers, false),
+    ("what depends on ", "", StructureAsk::Impact, true),
     (
         "what breaks if i change the signature of ",
         "",
         StructureAsk::Impact,
+        false,
     ),
-    ("what breaks if i change ", "", StructureAsk::Impact),
-    ("what breaks if we change ", "", StructureAsk::Impact),
-    ("what breaks if ", " changes", StructureAsk::Impact),
-    ("what would break if i change ", "", StructureAsk::Impact),
-    ("what would break if i changed ", "", StructureAsk::Impact),
-    ("what is affected by changing ", "", StructureAsk::Impact),
-    ("impact of changing ", "", StructureAsk::Impact),
+    ("what breaks if i change ", "", StructureAsk::Impact, false),
+    ("what breaks if we change ", "", StructureAsk::Impact, false),
+    ("what breaks if ", " changes", StructureAsk::Impact, false),
+    (
+        "what would break if i change ",
+        "",
+        StructureAsk::Impact,
+        false,
+    ),
+    (
+        "what would break if i changed ",
+        "",
+        StructureAsk::Impact,
+        false,
+    ),
+    (
+        "what is affected by changing ",
+        "",
+        StructureAsk::Impact,
+        false,
+    ),
+    ("impact of changing ", "", StructureAsk::Impact, false),
 ];
+
+/// Whether a written name is a file name: its last dotted part is a file
+/// extension.
+fn names_a_file(written: &str) -> bool {
+    written
+        .rsplit_once('.')
+        .is_some_and(|(stem, extension)| !stem.is_empty() && FILE_EXTENSIONS.contains(&extension))
+}
+
+/// Whether a name is written in capitals only (`API_KEY`, `README`,
+/// `MAX_RETRIES`): a setting, a constant or a file, not a function.
+fn written_in_capitals(name: &str) -> bool {
+    let last = name.rsplit('.').next().unwrap_or(name);
+    let letters: Vec<char> = last.chars().filter(|ch| ch.is_alphabetic()).collect();
+    letters.len() >= 2 && letters.iter().all(|ch| ch.is_uppercase())
+}
 
 /// A name written like code: an identifier with a capital inside it, an
 /// underscore or a digit (`CheckPullMergeable`, `processAvatarImage`,
@@ -949,10 +986,10 @@ fn structure_symbol(written: &str) -> Option<(String, Option<String>)> {
         return Some((written.to_string(), None));
     }
     // The graph's id of one function: `path/to/file.go::Name`, or of a
-    // method, `path/to/file.go::Type.method` (Python, Go, Java, C#).
+    // method, `path/to/file.go::Type.method` (Python, Go, Java, C#), the
+    // file at the root (`main.go::Repo.Save`) or under a folder.
     if let Some((path, symbol)) = written.rsplit_once("::") {
-        if path.contains('/')
-            && relative_file_path(path)
+        if relative_file_path(path)
             && symbol.split('.').count() <= 2
             && symbol.split('.').all(is_identifier_segment)
         {
@@ -989,23 +1026,35 @@ fn structure_symbol(written: &str) -> Option<(String, Option<String>)> {
 pub(crate) fn structure_question(query: &str) -> Option<StructureQuestion> {
     let trimmed = query.trim().trim_end_matches(['?', '.']).trim();
     let lower = trimmed.to_lowercase();
-    STRUCTURE_PHRASINGS.iter().find_map(|(before, after, ask)| {
-        if !lower.starts_with(before) || !lower.ends_with(after) {
-            return None;
-        }
-        // The phrasings are ASCII, so the same byte offsets hold in `trimmed`.
-        let end = trimmed.len().checked_sub(after.len())?;
-        let written = trimmed.get(before.len()..end)?;
-        if written.trim().contains(char::is_whitespace) {
-            return None;
-        }
-        let (symbol, qualifier) = structure_symbol(written)?;
-        Some(StructureQuestion {
-            ask: *ask,
-            symbol,
-            qualifier,
+    STRUCTURE_PHRASINGS
+        .iter()
+        .find_map(|(before, after, ask, needs_code)| {
+            if !lower.starts_with(before) || !lower.ends_with(after) {
+                return None;
+            }
+            // The phrasings are ASCII, so the same byte offsets hold in `trimmed`.
+            let end = trimmed.len().checked_sub(after.len())?;
+            let written = trimmed.get(before.len()..end)?;
+            if written.trim().contains(char::is_whitespace) {
+                return None;
+            }
+            let bare = written.trim().trim_matches('`');
+            let called_as_code = bare.ends_with("()");
+            if names_a_file(bare.trim_end_matches("()")) {
+                return None;
+            }
+            let (symbol, qualifier) = structure_symbol(written)?;
+            if written_in_capitals(&symbol)
+                || (*needs_code && !called_as_code && qualifier.is_none())
+            {
+                return None;
+            }
+            Some(StructureQuestion {
+                ask: *ask,
+                symbol,
+                qualifier,
+            })
         })
-    })
 }
 
 /// What `query` is, a question about a named symbol included: `Callers` or

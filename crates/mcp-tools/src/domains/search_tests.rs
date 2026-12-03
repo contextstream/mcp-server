@@ -15616,6 +15616,36 @@ mod scope_widening_tests {
         assert_eq!(status_reads, 1);
     }
 
+    /// A five-row callers answer in the minimal format, as sent: its text,
+    /// its structured half and the whole result stay small.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_five_row_minimal_graph_answer_is_small() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let api = Arc::new(GraphApi::exact());
+        let server = graph_server(project, workspace, api.clone(), "completed");
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "who calls ManyCallersFn", "limit": 5,
+                                "output_format": "minimal"}))
+        })
+        .await
+        .expect("the search answers");
+        let text = text_of(&result);
+        let structured = result.structured_content.clone().unwrap();
+        let whole = serde_json::to_string(&result).unwrap();
+        assert_eq!(structured["results"].as_array().unwrap().len(), 5);
+        eprintln!(
+            "five-row minimal graph answer: text {} bytes, structured {} bytes, whole result {} bytes",
+            text.len(),
+            structured.to_string().len(),
+            whole.len()
+        );
+        assert!(whole.len() <= 2_000, "{} bytes: {whole}", whole.len());
+    }
+
     /// Each way the graph does not answer is recorded where a measurement
     /// reads it, and the ordinary search answers: a symbol the graph does
     /// not hold, a graph that is being built, a qualified name the graph

@@ -1467,7 +1467,7 @@ mod memory_result_normalization_tests {
             "exact_match": true
         })];
 
-        let results = build_hybrid_search_results("", &memory_results, &docs, 10);
+        let results = build_hybrid_search_results(&memory_results, &docs, 10);
         assert_eq!(results.len(), 2);
         assert_eq!(
             results[0].get("entity_type").and_then(|v| v.as_str()),
@@ -3720,8 +3720,7 @@ mod linked_doc_label_tests {
                             "workspace_id": "11111111-1111-4111-8111-111111111111"});
         let own = json!({"id": "doc-2", "title": "own doc", "doc_type": "general",
                          "content": "The body says doctoken too."});
-        let results =
-            build_hybrid_search_results("doctoken", &[], &[linked.clone(), own.clone()], 10);
+        let results = build_hybrid_search_results(&[], &[linked.clone(), own.clone()], 10);
         let linked_row = results.iter().find(|row| row["id"] == "doc-1").unwrap();
         assert_eq!(
             linked_row["workspace_id"],
@@ -3921,7 +3920,7 @@ mod server_body_doc_tests {
         let memory: Vec<_> = (0..10)
             .map(|i| json!({"id": format!("m{i}"), "title": format!("memory {i}"), "score": 0.6}))
             .collect();
-        let results = build_hybrid_search_results("", &memory, &ranked, 10);
+        let results = build_hybrid_search_results(&memory, &ranked, 10);
         assert_eq!(results.len(), 10);
         assert_eq!(
             results[0]["id"], "11111111-1111-4111-8111-111111111111",

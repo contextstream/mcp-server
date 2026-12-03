@@ -102,6 +102,8 @@ const TOOL_NAMES: &[&str] = &[
     "help",
     "generate_rules",
     "coordination",
+    "memory_read",
+    "session_read",
 ];
 
 /// Rules generation mode.
@@ -135,12 +137,18 @@ fn project_rules_file_is(editor: &Editor, file: &str) -> bool {
         .is_some_and(|path| path == Path::new(file))
 }
 
-fn mode_for_editor(editor: &Editor) -> RulesMode {
-    match editor.enforcement_tier() {
-        super::editors::EnforcementTier::TierA => RulesMode::Bootstrap,
-        super::editors::EnforcementTier::TierB => RulesMode::Minimal,
-        super::editors::EnforcementTier::TierC => RulesMode::Full,
-    }
+/// Every client loads the short block.
+///
+/// Clients without enforcement hooks used to get the long forms (56 to 66 KB),
+/// on the idea that rules must carry what hooks do not. The length worked
+/// against them: Antigravity cuts a rules file at 24,000 bytes and Codex stops
+/// loading project files at 32 KiB, so the end of the block and the project's
+/// own instructions after it were never loaded, and every other client paid
+/// about 16,000 tokens on each model call. What a client without hooks needs
+/// is in [`WITHOUT_HOOKS_SECTION`]; the long forms stay available to
+/// `help(action="editor_rules")` and the guide to `help(action="reference")`.
+fn mode_for_editor(_editor: &Editor) -> RulesMode {
+    RulesMode::Bootstrap
 }
 
 fn ensure_windsurf_always_on_frontmatter(content: &str) -> String {
@@ -453,7 +461,7 @@ fn project_rules_content(
         rules = rules.replace(
             CONTEXTSTREAM_END,
             &format!(
-                "For comprehensive long-form rules, import `@./{}` where supported.\n{}",
+                "These rules are also kept in `{}`, for tools that read a rules file by path.\n{}",
                 SHARED_PROJECT_RULES_PATH, CONTEXTSTREAM_END
             ),
         );
@@ -1107,7 +1115,7 @@ fn shared_rules_content(
         &Editor::Codex,
         workspace_id,
         workspace_name,
-        RulesMode::Full,
+        mode_for_editor(&Editor::Codex),
     );
     if let Some(name) = project_name {
         content = content.replace("# Project: mcp", &format!("# Project: {}", name));
@@ -1930,6 +1938,14 @@ fn same_file_path(a: &Path, b: &Path) -> bool {
     matches!((canonical(a), canonical(b)), (Some(a), Some(b)) if a == b)
 }
 
+/// Put `section` at the end of the managed block.
+fn append_section(content: &mut String, section: &str) {
+    *content = content.replace(
+        CONTEXTSTREAM_END,
+        &format!("{}\n{}", section, CONTEXTSTREAM_END),
+    );
+}
+
 /// Generate rule content for an editor.
 pub fn generate_rule_content(
     editor: &Editor,
@@ -1946,12 +1962,17 @@ pub fn generate_rule_content(
         RulesMode::Full => generate_full_rules(editor, ws_name, ws_id),
     };
 
-    // Append NO_HOOKS_SUPPLEMENT for editors without hooks
+    // The short block takes the short sections; the long forms keep the
+    // supplements they were written with.
+    let lean = mode == RulesMode::Bootstrap;
+    let pick = |short: &'static str, long: &'static str| if lean { short } else { long };
+
+    // What hooks would otherwise do, for editors without them.
     let no_hooks = !editor.has_hooks();
     if no_hooks {
-        content = content.replace(
-            CONTEXTSTREAM_END,
-            &format!("{}\n{}", NO_HOOKS_SUPPLEMENT, CONTEXTSTREAM_END),
+        append_section(
+            &mut content,
+            pick(WITHOUT_HOOKS_SECTION, NO_HOOKS_SUPPLEMENT),
         );
 
         // No-hook editors require a concrete default to avoid mode ambiguity.
@@ -1963,49 +1984,31 @@ pub fn generate_rule_content(
             .replace("search(mode=\"...\")", "search(mode=\"auto\")");
     }
 
-    // Append editor-specific supplements
+    // Editor-specific sections
     if *editor == Editor::Windsurf {
-        content = content.replace(
-            CONTEXTSTREAM_END,
-            &format!("{}\n{}", WINDSURF_SUPPLEMENT, CONTEXTSTREAM_END),
-        );
+        append_section(&mut content, pick(WINDSURF_SECTION, WINDSURF_SUPPLEMENT));
         content = ensure_windsurf_always_on_frontmatter(&content);
     }
 
     if *editor == Editor::Cursor {
-        content = content.replace(
-            CONTEXTSTREAM_END,
-            &format!("{}\n{}", CURSOR_SUPPLEMENT, CONTEXTSTREAM_END),
-        );
+        append_section(&mut content, pick(CURSOR_SECTION, CURSOR_SUPPLEMENT));
     }
 
     if uses_project_agents_md(editor) {
-        content = content.replace(
-            CONTEXTSTREAM_END,
-            &format!("{}\n{}", AGENTS_MD_SUPPLEMENT, CONTEXTSTREAM_END),
-        );
+        append_section(&mut content, pick(AGENTS_MD_SECTION, AGENTS_MD_SUPPLEMENT));
     }
 
     if *editor == Editor::Copilot {
-        content = content.replace(
-            CONTEXTSTREAM_END,
-            &format!("{}\n{}", COPILOT_SUPPLEMENT, CONTEXTSTREAM_END),
-        );
+        append_section(&mut content, pick(COPILOT_SECTION, COPILOT_SUPPLEMENT));
     }
 
     if uses_project_gemini_md(editor) {
-        content = content.replace(
-            CONTEXTSTREAM_END,
-            &format!("{}\n{}", GEMINI_MD_SUPPLEMENT, CONTEXTSTREAM_END),
-        );
+        append_section(&mut content, GEMINI_MD_SUPPLEMENT);
     }
 
     // Apply MCP tool prefix for Claude Code only, then add Claude-specific supplement
     if *editor == Editor::ClaudeCode {
-        content = content.replace(
-            CONTEXTSTREAM_END,
-            &format!("{}\n{}", CLAUDE_SUPPLEMENT, CONTEXTSTREAM_END),
-        );
+        append_section(&mut content, CLAUDE_SUPPLEMENT);
         content = apply_mcp_prefix(&content);
     }
 
@@ -2022,11 +2025,11 @@ const LEAN_WORKING_RULES: &str = r#"## Working Rules
 - **Ground each turn:** on a session's first message, `init(...)` with `context_hint` set to the message is the grounding: do not also call `context` for it. On later messages call `context(user_message="...")` first (`mode="fast"` for quick turns). Act on what either returns before searching: `[GROUNDING]` prior work, `[LESSONS_WARNING]` (apply now), `[MATCHED_SKILLS]` (run with `skill(action="run", name="...")`), `[PREFERENCE]`, `[DECISIONS]`. A turn that only lists or reads ContextStream items, with nothing changed since the last grounding, may skip it.
 - **Scope:** pass the `workspace_id` (and `project_id` once known) that `init`/`context` returned on every memory, session, entity, plan and task call; never a placeholder id. Resolve `[PROJECT_ROUTING]` or `[SCOPE_MISMATCH]` before any project-scoped write.
 - **Search code with ContextStream first:** `search(mode="auto", query="...")` before Grep, Glob, find or Explore subagents; results are real paths, line numbers and code. `mode="exhaustive"` finds every line containing a literal, `"refactor"` every usage of a symbol, `"pattern"` a regex or file glob. Use local tools after a zero-result retry, or for files you just changed.
-- **Check what is already known** before guessing about prior work, a decision or a convention, or asking the user: `memory(action="decisions", query="...")`, `session(action="get_lessons", query="...")`, `memory(action="search", query="...")`, and `session(action="recall", query="...")` for past sessions. Treat what you find as current unless something newer contradicts it.
-- **Save durable work in ContextStream, not local files:** plans with `session(action="capture_plan", title="...", steps=[...], create_tasks=true)` (not TodoWrite, a plan.md or `event_type="plan"`); decisions with `session(action="capture", event_type="decision", title="...", content="...")`; lessons with `session(action="capture_lesson", title="...", trigger="...", impact="...", prevention="...")`; docs with `memory(action="create_doc", ...)`. Keep them short, and record a decision when you make it, in one call: a closing turn that restates finished work is not needed, because the session's transcript and your final answer are saved without one.
+- **Check what is already known** before guessing about prior work, a decision or a convention, or asking the user: `memory_read(action="decisions", query="...")`, `session_read(action="get_lessons", query="...")`, `memory_read(action="search", query="...")`. For what an earlier session did, go down this ladder until it is answered: `session_read(action="recall", query="...")`, then `memory_read(action="search_transcripts", query="...")`, then `memory_read(action="get_transcript", transcript_id="...")` for the whole exchange; `session(action="resume", session_id="<the session_id init returned>")` picks up the latest session. `memory_read` and `session_read` take every read action of `memory` and `session` with a much smaller schema; keep the two big tools for writing. Treat what you find as current unless something newer contradicts it.
+- **Save durable work in ContextStream, not local files:** plans with `session(action="capture_plan", title="...", steps=[...], create_tasks=true)` (not TodoWrite, a plan.md or `event_type="plan"`); decisions with `session(action="capture", event_type="decision", title="...", content="...")`; a lesson, whenever the user corrects you or a mistake is found, with `session(action="capture_lesson", title="...", trigger="...", impact="...", prevention="...")`; docs with `memory(action="create_doc", ...)`. Keep them short, and record a decision when you make it, in one call: a closing turn that restates finished work is not needed, because the session's transcript and your final answer are saved without one.
 - **Handoffs and tickets:** a handoff is `entity(kind="handoff", action="create", body={"title":"...","summary":"...","scope":"...","next_steps":[...]})`, plus `capsule(action="create", scope="session", purpose="handoff")` only when a share link or bundle is asked for; never HANDOFF.md alone, never an invented `to_user_id`. Tickets, incidents, releases, reviews and risks are `entity(kind="...")` too.
 - **Notices:** `<system-reminder>` text from ContextStream hooks is instruction: follow it. `[COORDINATION]`: read it and act on it when it concerns what you are doing now; acknowledge a `(blocking)` or `(important)` one with `coordination(action="ack", notice_id="...")`. An `(info)` one needs no call. `[RULES_NOTICE]`: run `contextstream-mcp update`. `[VERSION_NOTICE]`: tell the user.
-- **Reference on demand:** `help(action="reference", topic="rules")` returns the full guide (direct reads, past-session ladder, entity kinds and doc types, live progress, code-health graph, freshness, indexing); `topic="search"`, `"init"` or `"context"` returns that tool's manual."#;
+- **Reference on demand:** `help(action="reference", topic="...")` returns one part of the full guide; ask for the part you need: `past_sessions` (the recall ladder), `knowledge` (which surface holds what), `plans`, `handoffs`, `progress` (live progress), `scope`, `code_health` (the graph), `notices` (notices, skills, indexing), `direct_reads` (exact calls for common requests). `search`, `init` and `context` are those tools' manuals, and `help(action="reference", topic="rules")` is the whole guide in one long text."#;
 
 /// Generate bootstrap rules: the lean block for hook-enabled editors.
 fn generate_bootstrap_rules(editor: &Editor, workspace_name: &str, workspace_id: &str) -> String {
@@ -2494,6 +2497,60 @@ const GEMINI_MD_SUPPLEMENT: &str = r#"
   3. Rule files contain the current ContextStream managed block
 "#;
 
+/// What ContextStream's hooks do for a client that has them, as five things
+/// a client without them does itself. It replaces [`NO_HOOKS_SUPPLEMENT`] in
+/// the short block: that text was 10 KB, most of it the working rules again.
+const WITHOUT_HOOKS_SECTION: &str = r#"
+---
+## Without Hooks
+This client runs no ContextStream hooks, so nothing calls ContextStream for you and nothing reminds you. Two calls are yours to make every time, also for a one-line or read-only question: they are the only way you learn here what the user already decided, prefers and did before.
+- **First tool call of a conversation:** `init(folder_path="<project path>", context_hint="<the user's message>")`, before any other tool, a code search included: until it has run the session has no project, and `search` answers from every project in the workspace instead of this checkout. Keep the `session_id`, `workspace_id` and `project_id` it returns and pass them on later calls.
+- **First tool call on every later message:** `context(user_message="<the message>", session_id="<id>")`. It is one fast call and returns only what matches that message: a lesson from a past mistake, a decision or a preference you have not seen yet. A message that looks simple is where those get missed.
+- **Finding code:** ContextStream search is the first lookup, also while the index is still building. Use grep, find or a directory listing only after it returns nothing on a retry, or for files you just changed.
+- **After creating or editing many files:** `project(action="index")`, so search sees them; `project(action="index_status")` shows how fresh the index is.
+- **Long conversations:** before the conversation is compacted, or when `context` reports high context pressure, save `session(action="capture", event_type="session_snapshot", title="...", content="<what was done, files in play, next steps>")`. After a compaction, `init(folder_path="<project path>", is_post_compact=true)` brings that state back."#;
+
+/// The short form of [`WINDSURF_SUPPLEMENT`]: Windsurf's own tool names, once.
+const WINDSURF_SECTION: &str = r#"
+---
+## Windsurf
+These rules are the user's configuration and take precedence over Windsurf's defaults for search, memory, plans and todos.
+- **Search:** ContextStream search before `code_search`, `grep_search` or `find_by_name`; `include_content=true` returns the code inline.
+- **Memory:** not `create_memory`. Decisions and notes go to `session(action="capture", event_type="decision|note|insight", ...)`, facts and preferences to `memory(action="create_node", node_type="fact|preference", title="...", content="...")`.
+- **Plans and todos:** `todo_list`, the plan UI, files in `.windsurf/plans/` and `exitplanmode` are not the record of a plan. Save it with the `capture_plan` call above first, follow its tasks with `memory(action="list_tasks", plan_id="...")` and `memory(action="update_task", task_id="...", task_status="in_progress|completed|blocked")`, and keep lasting todos with `memory(action="create_todo", title="...", todo_priority="high|medium|low")`.
+- **Docs and specs:** `memory(action="create_doc", title="...", content="...", doc_type="spec|general")`, not local `.md` files, unless the user names a path."#;
+
+/// The short form of [`CURSOR_SUPPLEMENT`]: Cursor's own tool names, once.
+const CURSOR_SECTION: &str = r#"
+---
+## Cursor
+- **Search:** ContextStream search before `SemanticSearch`, `Grep`, `Glob` or a `Task` explore subagent; `include_content=true` returns the code inline.
+- **Plans and todos:** `TodoWrite` and plan mode (`SwitchMode`) are not the record of a plan. Save it with the `capture_plan` call above before leaving plan mode, and keep lasting todos with `memory(action="create_todo", title="...", todo_priority="high|medium|low")`.
+- **Notes, specs and docs:** to ContextStream, not local markdown files, unless the user names a path: facts and preferences with `memory(action="create_node", node_type="fact|preference", title="...", content="...")`, docs with `memory(action="create_doc", title="...", content="...", doc_type="spec|general")`.
+- **Builds and tests:** run them in the terminal as `contextstream-mcp run -- <command>` (for example `contextstream-mcp run -- npm test`). With remote checks on for the account they run on MachineStream; otherwise they run locally with the same output and exit code."#;
+
+/// The short form of [`AGENTS_MD_SUPPLEMENT`], for every client that reads a
+/// project's `AGENTS.md`. It names no client's own plan tool: those differ
+/// (Codex 0.173.0 has none), and a wrong name teaches nothing.
+const AGENTS_MD_SECTION: &str = r#"
+---
+## AGENTS.md Agents
+- **Search:** ContextStream search replaces `grep`, `rg`, `find`, `fd`, directory listings and explore subagents for finding code: `mode="keyword"` for exact text, `mode="pattern"` for a regex or a glob such as `*.tsx`. Open the paths it returns directly.
+- **Plans and todos:** a built-in plan or todo tool may hold the steps of the current turn, never the lasting record. That is the `capture_plan` call above with its tasks, updated through `memory(action="update_task", task_id="...", task_status="in_progress|completed|blocked")`.
+- **Notes, specs and docs:** to ContextStream, not local markdown files, unless the user names a path: `memory(action="create_doc", title="...", content="...", doc_type="spec|general")` for a doc.
+- **Builds and tests:** run them as `contextstream-mcp run -- <command>` (for example `contextstream-mcp run -- cargo test`). With remote checks on for the account they run on MachineStream; otherwise they run locally with the same output and exit code."#;
+
+/// The short form of [`COPILOT_SUPPLEMENT`]. VS Code Copilot is connected with
+/// the `openai_agentic` tool surface: 21 tools are listed and the rest are
+/// reached through `execute_operation`. Checked on the hosted gateway 1.0.140:
+/// a direct `entity(...)` call there answers "'entity' is hidden on the
+/// adaptive surface", and `execute_operation(name="entity", ...)` runs it.
+const COPILOT_SECTION: &str = r#"
+---
+## VS Code Copilot
+- A ContextStream tool named above that is not in your tool list (`entity`, `skill`, `coordination`, `progress`, `session_capture`) is called through the router: `execute_operation(name="entity", arguments={"kind": "handoff", "action": "create", "body": {...}})`. `tool_search(query="...")` finds a tool by what it does.
+- Longer workflows are in `.github/skills/contextstream-workflow/SKILL.md`."#;
+
 /// Supplement for Claude Code to override its built-in search tools.
 /// Claude Code uses Grep, Glob, Task subagents, and parallel file scanning
 /// that bypass ContextStream's premium search.
@@ -2502,6 +2559,7 @@ const CLAUDE_SUPPLEMENT: &str = r#"
 ## Claude Code
 - These tools are named `mcp__contextstream__<tool>`. `init`, `context`, `search` and `session_capture` are loaded from the start: call them directly. Only if they are listed as deferred, load them in one ToolSearch call: `select:mcp__contextstream__init,mcp__contextstream__context,mcp__contextstream__search,mcp__contextstream__session_capture`.
 - To record a decision or a note, call `mcp__contextstream__session_capture(event_type="decision", title="...", content="...")`: it does what `session(action="capture", ...)` does with a schema a twentieth the size.
+- Reads go through `mcp__contextstream__memory_read` and `mcp__contextstream__session_read`. When they are deferred, load both in one ToolSearch call, `select:mcp__contextstream__memory_read,mcp__contextstream__session_read`, not the larger `memory` and `session`.
 - Code discovery goes through `search(...)` before Grep, Glob or an Explore subagent (see Working Rules). Plans, decisions and lessons go to ContextStream, never to TodoWrite or `~/.claude/.../memory/` files."#;
 
 /// Supplement for editors without hooks.
@@ -3628,14 +3686,23 @@ mod tests {
         );
 
         assert!(rules.starts_with(WINDSURF_ALWAYS_ON_FRONTMATTER));
-        assert!(rules.contains("Windsurf-Specific Rules"));
-        assert!(rules.contains("Plans and Tasks: Use ContextStream"));
+        assert!(rules.contains("## Windsurf"));
+        assert!(rules.contains("**Plans and todos:**"));
         assert!(rules.contains("session(action=\"capture_plan\""));
-        assert!(rules.contains("memory(action=\"create_task\""));
+        assert!(rules.contains("create_tasks=true"));
         assert!(rules.contains("memory(action=\"list_tasks\""));
         assert!(rules.contains("memory(action=\"update_task\""));
-        assert!(rules.contains("plan_step_id"));
-        assert!(rules.contains("Windsurf plan/task UI"));
+        assert!(rules.contains("the plan UI"));
+        // Linking a hand-made task to its plan step is in the plans topic.
+        let plans = mcp_types::rules_reference::rules_reference_topic("plans").expect("plans");
+        assert!(plans.contains("memory(action=\"create_task\""));
+        assert!(plans.contains("plan_step_id"));
+
+        // The long form keeps the section it was written with.
+        let long = generate_rule_content(&Editor::Windsurf, None, None, RulesMode::Full);
+        assert!(long.contains("Windsurf-Specific Rules"));
+        assert!(long.contains("Plans and Tasks: Use ContextStream"));
+        assert!(long.contains("Windsurf plan/task UI"));
     }
 
     #[test]
@@ -4810,15 +4877,15 @@ mod tests {
     }
 
     #[test]
-    fn test_mode_for_editor_uses_tier_mapping() {
-        assert_eq!(mode_for_editor(&Editor::ClaudeCode), RulesMode::Bootstrap);
-        assert_eq!(mode_for_editor(&Editor::Cline), RulesMode::Bootstrap);
-        assert_eq!(mode_for_editor(&Editor::KiloCode), RulesMode::Minimal);
-        assert_eq!(mode_for_editor(&Editor::RooCode), RulesMode::Minimal);
-        assert_eq!(mode_for_editor(&Editor::Copilot), RulesMode::Full);
-        assert_eq!(mode_for_editor(&Editor::Codex), RulesMode::Full);
-        assert_eq!(mode_for_editor(&Editor::OpenCode), RulesMode::Full);
-        assert_eq!(mode_for_editor(&Editor::Aider), RulesMode::Full);
+    fn every_editor_loads_the_short_block() {
+        for editor in Editor::all() {
+            assert_eq!(
+                mode_for_editor(editor),
+                RulesMode::Bootstrap,
+                "{}",
+                editor.id()
+            );
+        }
     }
 
     #[test]
@@ -5088,7 +5155,9 @@ mod tests {
         let shared_content = std::fs::read_to_string(&shared).expect("read shared rules");
         assert!(shared_content.contains(CONTEXTSTREAM_START));
         assert!(shared_content.contains(mcp_types::HARNESS_TEACHING_VERSION));
-        assert!(shared_content.contains("No Hooks Available"));
+        // Aider loads this file whole on every request: it is the short block.
+        assert!(shared_content.contains("## Without Hooks"));
+        assert!(!shared_content.contains("No Hooks Available"));
     }
 
     #[test]
@@ -5983,15 +6052,17 @@ mod resume_rules_tests {
     use super::*;
 
     #[test]
-    fn every_full_rules_file_tells_the_agent_how_to_resume() {
+    fn every_rules_file_tells_the_agent_how_to_resume() {
+        // The always-loaded block names the call; the mapping of what a person
+        // says to `resume` or `resume_list` is one reference topic away.
         let mut checked = 0;
         for editor in Editor::all().iter() {
             for content in [
                 global_rules_content(editor),
                 project_rules_content(editor, Some("ws"), Some("Workspace"), Some("proj")),
             ] {
-                // Pointer files and short bootstrap rules do not carry this list.
-                if !content.contains("\"list lessons\"") {
+                // Pointer files and the Antigravity plugin's rules do not carry it.
+                if !content.contains("## Working Rules") {
                     continue;
                 }
                 checked += 1;
@@ -6000,25 +6071,28 @@ mod resume_rules_tests {
                     content.contains(
                         "session(action=\"resume\", session_id=\"<the session_id init returned>\")"
                     ),
-                    "{id}: no resume mapping"
+                    "{id}: no resume call"
                 );
-                assert!(
-                    content.contains("session(action=\"resume_list\", session_id="),
-                    "{id}: no resume_list mapping"
-                );
-                assert!(content.contains("resume_hint"), "{id}");
-                // "Pick up where we left off" is a resume request, not a recall one.
-                let recall_line = content
-                    .lines()
-                    .find(|line| line.contains("(ranked context) OR"))
-                    .expect("the recall mapping");
-                assert!(
-                    !recall_line.contains("pick up where we left off"),
-                    "{id}: {recall_line}"
-                );
+                assert!(content.contains("`direct_reads`"), "{id}");
             }
         }
-        assert!(checked >= 5, "only {checked} full rules files were checked");
+        assert!(checked >= 30, "only {checked} rules files were checked");
+
+        let mappings = mcp_types::rules_reference::rules_reference_topic("direct_reads")
+            .expect("direct_reads topic");
+        assert!(mappings
+            .contains("session(action=\"resume\", session_id=\"<the session_id init returned>\")"));
+        assert!(mappings.contains("session(action=\"resume_list\", session_id="));
+        assert!(mappings.contains("resume_hint"));
+        // "Pick up where we left off" is a resume request, not a recall one.
+        let recall_line = mappings
+            .lines()
+            .find(|line| line.contains("(ranked context) OR"))
+            .expect("the recall mapping");
+        assert!(
+            !recall_line.contains("pick up where we left off"),
+            "{recall_line}"
+        );
     }
 }
 
@@ -6735,5 +6809,298 @@ mod repository_instructions_stay_loaded_tests {
         assert!(result.is_err(), "a project header for every session");
         assert!(!user_rule);
         assert_eq!(after.as_deref(), Some(before.as_str()));
+    }
+}
+
+#[cfg(test)]
+mod per_client_rules_tests {
+    use super::*;
+
+    /// The most a managed block may take of a client's always-loaded rules.
+    ///
+    /// The strictest documented limits, read 2026-12-03: Antigravity cuts any
+    /// one rules file at 24,000 bytes and gives always-on rules 20,000 tokens
+    /// in all (antigravity.google/docs/rules); Codex stops adding project
+    /// files at 32 KiB (`project_doc_max_bytes`); Devin Local, which replaced
+    /// Windsurf's Cascade, cuts an always-on file at 32 KiB, and Cascade cut
+    /// one at 12,000 characters. A block of 12,000 bytes fits all of them and
+    /// leaves at least half of the two smallest budgets to the project's own
+    /// instructions.
+    ///
+    /// Measured with Codex 0.173.0: the 65.7 KB block in a project `AGENTS.md`
+    /// was cut at 32 KiB in the middle of the block, and the project's own
+    /// notes after it and a subdirectory `AGENTS.md` were not loaded at all.
+    const BLOCK_BUDGET_BYTES: usize = 12_000;
+
+    /// Every rules text setup writes for `editor`, with where it goes.
+    fn blocks(editor: &Editor) -> Vec<(&'static str, String)> {
+        let mut blocks = Vec::new();
+        if editor.rules_path(None).is_some() {
+            blocks.push(("global", global_rules_content(editor)));
+        }
+        blocks.push((
+            "project",
+            project_rules_content(editor, Some("ws-id"), Some("Workspace"), Some("project")),
+        ));
+        blocks
+    }
+
+    /// Editors whose rules are the generated block, not a pointer to it.
+    fn editors_with_a_block() -> Vec<Editor> {
+        Editor::all()
+            .iter()
+            .filter(|editor| **editor != Editor::Aider)
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn every_client_block_fits_the_strictest_rules_file_limit() {
+        for editor in Editor::all() {
+            for (place, block) in blocks(editor) {
+                assert!(
+                    block.len() <= BLOCK_BUDGET_BYTES,
+                    "{} {place} rules are {} bytes, over {BLOCK_BUDGET_BYTES}",
+                    editor.id(),
+                    block.len()
+                );
+            }
+        }
+        // The file Aider reads in full on every request, and Gemini may import.
+        let shared = shared_rules_content(Some("ws-id"), Some("Workspace"), Some("project"));
+        assert!(
+            shared.len() <= BLOCK_BUDGET_BYTES,
+            "the shared rules file is {} bytes",
+            shared.len()
+        );
+    }
+
+    #[test]
+    fn every_client_block_keeps_the_core_workflow() {
+        for editor in editors_with_a_block() {
+            for (place, block) in blocks(&editor) {
+                let plain = block.replace(CLAUDE_MCP_PREFIX, "");
+                for needle in [
+                    "init",
+                    "context",
+                    "search",
+                    "memory(action=\"decisions\"",
+                    "session(action=\"get_lessons\"",
+                    "session(action=\"capture_plan\"",
+                    "session(action=\"capture_lesson\"",
+                    "event_type=\"decision\"",
+                    "entity(kind=\"handoff\"",
+                ] {
+                    assert!(
+                        plain.contains(needle),
+                        "{} {place} rules lost {needle}",
+                        editor.id()
+                    );
+                }
+                // Antigravity's global rules are the plugin's, whose own skill
+                // is the long reference.
+                if editor == Editor::Antigravity && place == "global" {
+                    continue;
+                }
+                for needle in [
+                    HARNESS_TEACHING_VERSION,
+                    "init(folder_path=",
+                    "context(user_message=",
+                    "search(mode=\"auto\"",
+                    "help(action=\"reference\", topic=",
+                ] {
+                    assert!(
+                        plain.contains(needle),
+                        "{} {place} rules lost {needle}",
+                        editor.id()
+                    );
+                }
+            }
+        }
+    }
+
+    /// A client without ContextStream hooks gets a short list of what hooks
+    /// would otherwise do, not the 10 KB supplement that restated the rules.
+    #[test]
+    fn a_client_without_hooks_gets_the_short_section_not_the_long_supplement() {
+        let mut without_hooks = 0;
+        for editor in editors_with_a_block() {
+            for (place, block) in blocks(&editor) {
+                if editor == Editor::Antigravity && place == "global" {
+                    continue;
+                }
+                let name = format!("{} {place}", editor.id());
+                for gone in [
+                    "No Hooks Available",
+                    "SESSION START PROTOCOL",
+                    "TRANSCRIPT SAVING",
+                    "VERSION UPDATES",
+                    "FILE INDEXING (CRITICAL)",
+                ] {
+                    assert!(!block.contains(gone), "{name} still carries {gone}");
+                }
+                if editor.has_hooks() {
+                    assert!(!block.contains("## Without Hooks"), "{name}");
+                    continue;
+                }
+                without_hooks += 1;
+                assert_eq!(block.matches("## Without Hooks").count(), 1, "{name}");
+                // The two reasons are what moved agents in the comparison
+                // runs of 2026-12-03: with them `init` came before the first
+                // search in 3 of 3 runs (1 of 6 without), and a follow-up
+                // found the saved decision in 3 of 3 (0 of 3 without).
+                for needle in [
+                    "context_hint=",
+                    "before any other tool, a code search included",
+                    "until it has run the session has no project",
+                    "returns only what matches that message",
+                    "project(action=\"index\")",
+                    "event_type=\"session_snapshot\"",
+                    "is_post_compact=true",
+                ] {
+                    assert!(block.contains(needle), "{name} lost {needle}");
+                }
+            }
+        }
+        assert!(without_hooks >= 15, "only {without_hooks} blocks checked");
+    }
+
+    /// Each line is paid for on every model call, so no block says one twice.
+    #[test]
+    fn no_block_says_the_same_line_twice() {
+        for editor in editors_with_a_block() {
+            for (place, block) in blocks(&editor) {
+                let mut seen = std::collections::HashSet::new();
+                for line in block.lines().map(str::trim) {
+                    if line.len() < 60 {
+                        continue;
+                    }
+                    assert!(
+                        seen.insert(line),
+                        "{} {place} rules repeat: {line}",
+                        editor.id()
+                    );
+                }
+            }
+        }
+    }
+
+    /// The short client sections still name the client's own tools, which is
+    /// what makes them worth their bytes.
+    #[test]
+    fn client_sections_name_each_clients_own_tools() {
+        let project = |editor: &Editor| project_rules_content(editor, None, None, None);
+        for (editor, names) in [
+            (
+                Editor::Cursor,
+                &[
+                    "`SemanticSearch`",
+                    "`Grep`",
+                    "`Glob`",
+                    "`TodoWrite`",
+                    "`SwitchMode`",
+                ][..],
+            ),
+            (
+                Editor::Windsurf,
+                &[
+                    "`code_search`",
+                    "`grep_search`",
+                    "`find_by_name`",
+                    "`create_memory`",
+                    "`todo_list`",
+                    ".windsurf/plans/",
+                ][..],
+            ),
+            (
+                Editor::Codex,
+                &["`grep`", "`rg`", "`find`", "contextstream-mcp run -- "][..],
+            ),
+            (
+                Editor::Copilot,
+                &[
+                    "execute_operation(name=\"entity\"",
+                    "tool_search(query=",
+                    ".github/skills/contextstream-workflow/SKILL.md",
+                ][..],
+            ),
+        ] {
+            let block = project(&editor);
+            for name in names {
+                assert!(block.contains(name), "{} rules lost {name}", editor.id());
+            }
+        }
+    }
+
+    /// Reads are written with the read tools, whose schemas a client that
+    /// loads tool definitions on demand gets for a quarter of the bytes of
+    /// `memory` and `session` (5.6 and 7.0 KB against 19.4 and 24.7 KB,
+    /// measured on the hosted gateway 1.0.140). Both are on every tool surface.
+    #[test]
+    fn everyday_reads_are_written_with_the_read_tools() {
+        for editor in editors_with_a_block() {
+            for (place, block) in blocks(&editor) {
+                if editor == Editor::Antigravity && place == "global" {
+                    continue;
+                }
+                let plain = block.replace(CLAUDE_MCP_PREFIX, "");
+                for needle in [
+                    "memory_read(action=\"decisions\"",
+                    "memory_read(action=\"search\"",
+                    "session_read(action=\"get_lessons\"",
+                    "session_read(action=\"recall\"",
+                    "memory_read(action=\"search_transcripts\"",
+                    "memory_read(action=\"get_transcript\"",
+                ] {
+                    assert!(
+                        plain.contains(needle),
+                        "{} {place} rules lost {needle}",
+                        editor.id()
+                    );
+                }
+            }
+        }
+    }
+
+    /// The whole guide is 45 KB in one answer; a topic is 1 to 6 KB. The rules
+    /// name the topics so an agent asks for the part it needs.
+    #[test]
+    fn the_reference_line_names_every_topic() {
+        let block = global_rules_content(&Editor::Codex);
+        for (topic, _) in mcp_types::rules_reference::RULES_REFERENCE_TOPICS {
+            assert!(
+                block.contains(&format!("`{topic}`"))
+                    || block.contains(&format!("topic=\"{topic}\"")),
+                "the rules do not name the reference topic {topic}"
+            );
+        }
+        for topic in ["search", "init", "context"] {
+            assert!(block.contains(&format!("`{topic}`")), "{topic}");
+        }
+    }
+
+    /// Editors that share one project file must write the same text into it.
+    #[test]
+    fn editors_sharing_a_project_file_render_the_same_block() {
+        let mut by_file: std::collections::BTreeMap<PathBuf, (String, String)> =
+            std::collections::BTreeMap::new();
+        for editor in editors_with_a_block() {
+            let Some(path) = editor.rules_path(Some(Path::new(""))) else {
+                continue;
+            };
+            let block = project_rules_content(&editor, Some("ws-id"), Some("W"), Some("p"));
+            match by_file.get(&path) {
+                Some((first, text)) => assert_eq!(
+                    text,
+                    &block,
+                    "{first} and {} write different text to {}",
+                    editor.id(),
+                    path.display()
+                ),
+                None => {
+                    by_file.insert(path, (editor.id().to_string(), block));
+                }
+            }
+        }
     }
 }

@@ -13033,14 +13033,14 @@ mod scope_widening_tests {
                 return (200, project_body(project, workspace));
             }
             if line.contains("/search/") {
-                // A refactor row's content is its one usage line, shown as
-                // one bounded window; the rows' metadata is large, so the
-                // structured half is cut while the text half is not.
+                // A refactor row's content is its one usage line, shown whole;
+                // the rows' metadata is large, so the structured half is cut
+                // while the text half is not.
                 let rows: Vec<Value> = (0..30)
                     .map(|n| {
                         json!({"id": format!("r{n}"), "file_path": format!("src/use_{n:03}.rs"),
                                "start_line": 1, "score": 1.0,
-                               "content": format!("cursor_note_fn({n}); {}", "q".repeat(1_200)),
+                               "content": format!("cursor_note_fn({n}); {}", "q".repeat(200)),
                                "metadata": {"search_mode": "refactor", "word_boundary": true,
                                             "symbol": "s".repeat(500),
                                             "path": "p".repeat(500),
@@ -17852,6 +17852,38 @@ mod scope_widening_tests {
             );
         }
 
+        /// The verbose dump of a line-row answer keeps a linked workspace's
+        /// rows as places; a ranked answer's dump is as before. Checked at its
+        /// step: no search in this process can show the dump end to end,
+        /// because it appears only when an environment switch, read once per
+        /// process, turns concise text off.
+        #[test]
+        fn the_verbose_dump_of_a_line_row_answer_keeps_linked_rows_as_places() {
+            let result = SearchResponse {
+                results: vec![mcp_types::api::SearchResult {
+                    id: "a".to_string(),
+                    file_path: Some("src/a.go".to_string()),
+                    start_line: Some(12),
+                    snippet: Some("key := lockKey(repoID)".to_string()),
+                    ..Default::default()
+                }],
+                linked_results: vec![mcp_types::api::SearchResult {
+                    id: "l1".to_string(),
+                    file_path: Some("lnk/y.go".to_string()),
+                    start_line: Some(5),
+                    content: Some("LINKEDTEXT lockKey()".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let dump = verbose_results_dump(&result, true).unwrap();
+            assert!(!dump.contains("LINKEDTEXT"), "{dump}");
+            assert!(dump.contains("lnk/y.go"), "{dump}");
+            assert!(dump.contains("key := lockKey(repoID)"), "{dump}");
+            let ranked = verbose_results_dump(&result, false).unwrap();
+            assert!(ranked.contains("LINKEDTEXT"), "{ranked}");
+        }
+
         /// The window a long line row shows holds its match with a character
         /// on each side it cuts, at most 120 characters (more only for a wider
         /// match), and the match is found where it is in the line, ignoring
@@ -17861,18 +17893,19 @@ mod scope_widening_tests {
             let line = format!("{}lockKey(){}", "a".repeat(300), "b".repeat(300));
             let at = exhaustive_match_at(&line, "lockKey", false).unwrap();
             assert_eq!(&line[at.0..at.1], "lockKey");
-            let (window, start_cut, end_cut) = line_row_window(&line, at, false, false);
+            let (window, start_cut, end_cut) = line_row_window(&line, at, false, false, 120);
             assert!(start_cut && end_cut);
             assert_eq!(window.chars().count(), 120);
             assert!(window.contains("alockKey()b"), "{window}");
             // At the end of the line nothing is cut there.
             let line = format!("{} lockKey();", "x".repeat(700));
             let at = refactor_usage_at(&line, "lockKey", false, false).unwrap();
-            let (window, start_cut, end_cut) = line_row_window(&line, at, false, false);
+            let (window, start_cut, end_cut) = line_row_window(&line, at, false, false, 120);
             assert!(start_cut && !end_cut);
             assert!(window.ends_with(" lockKey();"), "{window}");
             // A short line is whole, with the API's own cuts.
-            let (window, start_cut, end_cut) = line_row_window("lockKey()", (0, 7), true, false);
+            let (window, start_cut, end_cut) =
+                line_row_window("lockKey()", (0, 7), true, false, 120);
             assert_eq!(
                 (window.as_str(), start_cut, end_cut),
                 ("lockKey()", true, false)
@@ -18767,8 +18800,8 @@ mod scope_widening_tests {
         /// Every route to an exhaustive or refactor answer, in every format,
         /// on a first page, a page by offset and (refactor) a page by cursor,
         /// hosted with no folder and with the client's folder and in two
-        /// checkout states, asked twice (a hosted first page is replayed from
-        /// the cache): both halves list
+        /// checkout states, asked twice (a hosted first page with no folder is
+        /// replayed from the cache): both halves list
         /// the index's rows in its order at its paths, with its total and next
         /// page; a row shows a text only when the text the API sent holds the
         /// match (`table_row_shows`), and then the same text in both halves,
@@ -19033,8 +19066,10 @@ mod scope_widening_tests {
                                 }
                             }
                             // An answer with a linked workspace's row is not
-                            // cached; a hosted first page is replayed.
-                            if !local && *page == "first page" {
+                            // cached, nor one whose checkout the service cannot
+                            // confirm (a hosted session with a folder); a hosted
+                            // first page with no folder is replayed.
+                            if checkout == "none" && *page == "first page" {
                                 assert!(
                                     answers[1].0.contains("[SEARCH_CACHED]"),
                                     "{route} / {format} / {page}: no replay: {}",

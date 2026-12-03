@@ -118,8 +118,10 @@ fn note_undeclared_arguments(
         let note = format!(
             "\n\nNot read: {names} {verb} of {tool}, so the call ran without {them} (tools/list gives its arguments)."
         );
+        // The note goes before a scope line the text ends with (`init`'s),
+        // which a hook reads as the text's last line.
         if let Some(mcp_types::tool::ContentItem::Text { text }) = result.content.first_mut() {
-            text.push_str(&note);
+            crate::domains::scope_line::append_before_scope_line(text, &note);
         }
         result
     })

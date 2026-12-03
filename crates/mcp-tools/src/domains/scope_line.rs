@@ -18,12 +18,33 @@
 //! not taken for it. [`ScopeLine::parse`] reads the text's final line only,
 //! from its first character, and only when every word is a known key named
 //! once with a well-formed id; anything else is no scope line. `init` writes
-//! the line itself, as the last thing of its text.
+//! the line itself, as the last line of its first text block, always: when it
+//! knows no usable id it writes [`NONE_LINE`], which names no scope, so stored
+//! text is never that line. A note added to the text after the tool ran goes
+//! before it ([`append_before_scope_line`]).
 
 use serde_json::{json, Map, Value};
 
 /// What every scope line starts with.
 pub const PREFIX: &str = "contextstream-scope: ";
+
+/// The line `init` ends its text with when it knows no usable id: it names no
+/// scope, and a reader keeps what it had.
+pub const NONE_LINE: &str = "contextstream-scope: none";
+
+/// Add `addition` to the end of a tool's text, but before the scope line the
+/// text ends with, if it ends with one: the scope line stays the last line.
+pub fn append_before_scope_line(text: &mut String, addition: &str) {
+    let end = text.trim_end().len();
+    let start = text[..end].rfind('\n').map_or(0, |index| index + 1);
+    if !text[start..end].starts_with(PREFIX) {
+        text.push_str(addition);
+        return;
+    }
+    let line = text[start..end].to_string();
+    let head = text[..start].trim_end().to_string();
+    *text = format!("{head}{addition}\n\n{line}");
+}
 
 /// The ids of one scope line.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

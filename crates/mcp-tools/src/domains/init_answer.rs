@@ -58,7 +58,7 @@ const RELEVANT_EXCERPT_STEPS: [usize; 5] = [160, 120, 80, 60, 40];
 const MORE_LINE_TOKENS: usize = 100;
 /// How the `more` line starts: what `init(detail="full")` does. It is a new
 /// initialization, so what the first call was given has to be given again.
-pub(crate) const MORE_LINE_LEAD: &str = "init(detail=\"full\") initializes again and returns everything; pass context_hint and include_* again for the same grounding. Left out or shortened: ";
+pub(crate) const MORE_LINE_LEAD: &str = "init(detail=\"full\") initializes again and returns everything; pass context_hint and include_* again for the same grounding, and folder_path or the ids too on a connection without a session. Left out or shortened: ";
 
 /// How much of its answer an `init` call asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,28 +266,42 @@ fn merged_lesson(kept: &Value, other: &Value) -> Value {
 /// with the same id, never one with the same title: two lessons can share a
 /// title and ask for different things. Two records with one id are one
 /// lesson ([`merged_lesson`]): the more complete text with the more severe
-/// severity. A record with a prevention and no title is a lesson too.
+/// severity. A record with a prevention and no title is a lesson too, and a
+/// `high_priority_lessons` record that names no severity is a high one.
 fn lessons_of(source: &Map<String, Value>) -> Vec<Cow<'_, Value>> {
-    let mut records: Vec<&Value> = ["lesson_warnings", "high_priority_lessons"]
+    let mut records: Vec<Cow<'_, Value>> = ["lesson_warnings", "high_priority_lessons"]
         .iter()
-        .filter_map(|key| source.get(*key).and_then(Value::as_array))
-        .flatten()
-        .map(|record| record.get("lesson").unwrap_or(record))
-        .filter(|lesson| text_of(lesson, &["title", "prevention"]).is_some())
+        .filter_map(|key| Some((*key, source.get(*key).and_then(Value::as_array)?)))
+        .flat_map(|(key, records)| records.iter().map(move |record| (key, record)))
+        .map(|(key, record)| (key, record.get("lesson").unwrap_or(record)))
+        .filter(|(_, lesson)| text_of(lesson, &["title", "prevention"]).is_some())
+        .map(|(key, lesson)| {
+            // A record the API lists as high priority and gives no severity
+            // is a high lesson.
+            if key == "high_priority_lessons" && text_of(lesson, &["severity"]).is_none() {
+                let mut high = lesson.clone();
+                if let Some(fields) = high.as_object_mut() {
+                    fields.insert("severity".to_string(), json!("high"));
+                }
+                Cow::Owned(high)
+            } else {
+                Cow::Borrowed(lesson)
+            }
+        })
         .collect();
     records.sort_by_key(|lesson| severity_rank(lesson));
     let mut lessons: Vec<Cow<'_, Value>> = Vec::with_capacity(records.len());
-    let mut place_of: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut place_of: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for lesson in records {
-        match lesson_id(lesson).map(|id| (id, place_of.get(id).copied())) {
+        match lesson_id(&lesson).map(|id| (id.to_string(), place_of.get(id).copied())) {
             Some((_, Some(place))) => {
-                lessons[place] = Cow::Owned(merged_lesson(&lessons[place], lesson));
+                lessons[place] = Cow::Owned(merged_lesson(&lessons[place], &lesson));
             }
             Some((id, None)) => {
                 place_of.insert(id, lessons.len());
-                lessons.push(Cow::Borrowed(lesson));
+                lessons.push(lesson);
             }
-            None => lessons.push(Cow::Borrowed(lesson)),
+            None => lessons.push(lesson),
         }
     }
     // A merged record that took the place of a more severe one keeps the
@@ -433,6 +447,9 @@ pub(crate) fn compact_structured_asked(
         // What init found wrong with the scope it was given, and what it did.
         "scope_resolution",
         "scope_repairs",
+        // The scope an answer is for when it is not the session's (the
+        // session keeps its own; see `session`).
+        "answered_scope",
         "repository_url_ignored",
         "project_relations",
         "scope_alerts",

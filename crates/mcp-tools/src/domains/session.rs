@@ -1502,8 +1502,9 @@ fn effective_scope_ids(
 }
 
 /// The scope line that ends the text of an `init` answer (see
-/// `super::scope_line`), with a blank line before it; nothing when no id is
-/// known.
+/// `super::scope_line`), with a blank line before it; the line that names no
+/// scope when no id is usable, so the text always ends with a line `init`
+/// wrote.
 fn init_scope_line(
     workspace_id: Option<Uuid>,
     project_id: Option<Uuid>,
@@ -1519,7 +1520,7 @@ fn init_scope_line(
     }
     .render()
     .map(|line| format!("\n\n{line}"))
-    .unwrap_or_default()
+    .unwrap_or_else(|| format!("\n\n{}", super::scope_line::NONE_LINE))
 }
 
 /// Universal search-first reminder injected into init/context tool responses for ALL clients.
@@ -2695,13 +2696,21 @@ impl ToolHandler for InitTool {
                 if requested_project_id.is_none() && requested_workspace_id.is_some() {
                     carried_project_id = state.project_id;
                     requested_project_id = state.project_id;
-                    session_scope_sent = Some((state.workspace_id, state.project_id));
                 }
                 // The folder is the session's project's: a call that names
                 // another project does not keep it.
                 if requested_project_id == state.project_id {
-                    carried_folder_path = state.folder_path;
+                    carried_folder_path = state.folder_path.clone();
                 }
+            }
+            // However the session's ids reached this call (carried, sent
+            // again as arguments, or named by the connection's headers), a
+            // call for the session's own scope keeps it, whatever the API
+            // answers.
+            if requested_workspace_id == state.workspace_id
+                && requested_project_id == state.project_id
+            {
+                session_scope_sent = Some((state.workspace_id, state.project_id));
             }
             if init_session_id.is_none() {
                 init_session_id = state.session_id;
@@ -2877,7 +2886,10 @@ impl ToolHandler for InitTool {
             if !valid_for_workspace {
                 if project_arg.valid() == Some(candidate_project_id) {
                     project_repair = Some(ScopeRepair::project_not_found(candidate_project_id));
-                } else if carried_project_id == Some(candidate_project_id) {
+                } else if carried_project_id == Some(candidate_project_id)
+                    || session_scope_sent
+                        .is_some_and(|(_, project)| project == Some(candidate_project_id))
+                {
                     scope_repair_note = Some(format!(
                         "The session's project {} was not found in its workspace; this initialization was sent without it.",
                         candidate_project_id
@@ -3177,10 +3189,19 @@ impl ToolHandler for InitTool {
                 "project_id".to_string(),
                 serde_json::json!(answered_project_id),
             );
-            for key in [
+            // Everything that names the other scope moves with it, so the
+            // top level names the session's scope or nothing: never a mix.
+            let mut moved = vec![
                 "resolved_scope",
                 crate::domains::working_set::WORKING_SET_FIELD,
-            ] {
+                "project",
+                "project_name",
+                "project_routing",
+            ];
+            if answered_workspace_id != resolved_workspace_id {
+                moved.extend(["workspace", "workspace_name"]);
+            }
+            for key in moved {
                 if let Some(value) = object.remove(key) {
                     answered.insert(key.to_string(), value);
                 }

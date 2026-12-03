@@ -3541,14 +3541,15 @@ mod auto_mode_tests {
 
     #[test]
     fn test_suggest_output_format_for_identifier_exhaustive_keeps_line_numbers() {
-        // #382: "paths" gave one bare path per file, no line.
+        // #382: "paths" gave one bare path per file, no line. Both modes ask
+        // the API for `minimal` rows, which carry each line's text.
         assert_eq!(
             suggest_output_format("gnumark_py", SearchMode::Exhaustive),
             Some("minimal")
         );
         assert_eq!(
             suggest_output_format("gnumark_py", SearchMode::Refactor),
-            Some("paths")
+            Some("minimal")
         );
     }
 
@@ -11085,10 +11086,11 @@ mod scope_widening_tests {
             }
             if line.contains("/search/") {
                 let answer = if body.contains("quasar_tune") {
+                    // The API's `minimal` row: the line's text is its snippet.
                     json!({
                         "results": [
-                            {"id": "", "file_path": "src/a.rs", "start_line": 3, "end_line": 3,
-                             "content": "let n = quasar_tune();", "score": 1.0},
+                            {"location": "src/a.rs:3", "file_path": "src/a.rs", "start_line": 3,
+                             "snippet": "    let n = quasar_tune();", "score": 1.0},
                         ],
                         "total": 1,
                     })
@@ -11126,9 +11128,20 @@ mod scope_widening_tests {
             }
         };
 
-        // An exhaustive search of an identifier resolves to `minimal`: no
-        // line of code in the rows, in either half.
+        // An exhaustive search of an identifier lists each line with its
+        // text, in both halves; named `minimal`, the rows are where the
+        // lines are and no more, in both halves.
         let (text, structured) = ask(json!({"query": "quasar_tune", "mode": "exhaustive"})).await;
+        assert_eq!(
+            structured["results"],
+            json!([{"file_path": "src/a.rs", "start_line": 3, "snippet": "let n = quasar_tune();"}]),
+            "{structured}"
+        );
+        assert!(text.contains("src/a.rs:3  let n = quasar_tune();\n"), "{text}");
+        let (text, structured) = ask(
+            json!({"query": "quasar_tune", "mode": "exhaustive", "output_format": "minimal"}),
+        )
+        .await;
         assert_eq!(
             structured["results"],
             json!([{"file_path": "src/a.rs", "start_line": 3}]),
@@ -11137,9 +11150,12 @@ mod scope_widening_tests {
         assert!(text.contains("src/a.rs:3"), "{text}");
         assert!(!text.contains("let n ="), "{text}");
 
-        // A refactor search of an identifier resolves to `paths`: a row the
-        // API sent in place of a path is a path, in both halves.
-        let (text, structured) = ask(json!({"query": "rows_only_fn", "mode": "refactor"})).await;
+        // A refactor search named `paths`: a row the API sent in place of a
+        // path is a path, in both halves.
+        let (text, structured) = ask(
+            json!({"query": "rows_only_fn", "mode": "refactor", "output_format": "paths"}),
+        )
+        .await;
         assert_eq!(structured["paths"], json!(["src/a.rs"]), "{structured}");
         assert!(structured.get("results").is_none(), "{structured}");
         assert!(text.contains("1. src/a.rs\n"), "{text}");
@@ -16267,9 +16283,9 @@ mod scope_widening_tests {
         assert!(take.text.contains("pkg/kept.go:2  keeps"), "{}", take.text);
     }
 
-    /// An exhaustive search of an identifier that names no format resolves
-    /// to `minimal`: the compact answer follows the format the search
-    /// resolved to, so its rows carry no text.
+    /// An exhaustive search of an identifier that names no format asks the
+    /// API for `minimal` rows and lists each line with its text: the rows of
+    /// both halves carry the line, without its indent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_compact_answer_follows_the_format_the_search_resolved_to() {
         let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
@@ -16282,10 +16298,10 @@ mod scope_widening_tests {
                     200,
                     json!({
                         "results": [
-                            {"id": "", "file_path": "src/a.rs", "start_line": 3, "end_line": 3,
-                             "content": "let n = quasar_tune();", "score": 1.0},
-                            {"id": "", "file_path": "src/b.rs", "start_line": 9, "end_line": 9,
-                             "content": "quasar_tune()", "score": 1.0},
+                            {"location": "src/a.rs:3", "file_path": "src/a.rs", "start_line": 3,
+                             "snippet": "\tlet n = quasar_tune();", "score": 1.0},
+                            {"location": "src/b.rs:9", "file_path": "src/b.rs", "start_line": 9,
+                             "snippet": "quasar_tune()", "score": 1.0},
                         ],
                         "total": 2,
                         "literal_match": {"found": true, "complete": true, "lines": 2, "files": 2,
@@ -16310,8 +16326,8 @@ mod scope_widening_tests {
         assert_eq!(
             structured["results"],
             json!([
-                {"file_path": "src/a.rs", "start_line": 3},
-                {"file_path": "src/b.rs", "start_line": 9},
+                {"file_path": "src/a.rs", "start_line": 3, "snippet": "let n = quasar_tune();"},
+                {"file_path": "src/b.rs", "start_line": 9, "snippet": "quasar_tune()"},
             ]),
             "{structured}"
         );
@@ -16322,7 +16338,10 @@ mod scope_widening_tests {
             text.starts_with("2 results for \"quasar_tune\" (exhaustive"),
             "{text}"
         );
-        let rows_at = text.find("src/b.rs:9").unwrap_or_else(|| panic!("{text}"));
+        assert!(text.contains("1. src/a.rs:3  let n = quasar_tune();\n"), "{text}");
+        let rows_at = text
+            .find("2. src/b.rs:9  quasar_tune()\n")
+            .unwrap_or_else(|| panic!("{text}"));
         let literal_at = text
             .find("[LITERAL] Every committed")
             .unwrap_or_else(|| panic!("{text}"));
@@ -16868,6 +16887,378 @@ mod scope_widening_tests {
             "{}",
             text_of(&scoped)
         );
+    }
+
+    /// An exact-text answer (exhaustive, and refactor's usages) reads like
+    /// `git grep -n`: each row is the file, the line number and the line
+    /// itself, so the caller has no reason to grep again for the text. The
+    /// fake answers as the real routes do: the line text arrives as the
+    /// `snippet` of a `minimal` row (the line's first 100 characters, cut with
+    /// `...`, indentation kept), a `full` exhaustive row only when the caller
+    /// asked for content, `paths` and `count` as their own shapes, and the
+    /// page follows `limit` and `offset`.
+    mod exact_text_rows {
+        use super::*;
+
+        /// How many lines hold each test symbol.
+        fn hits_of(query: &str) -> usize {
+            match query {
+                "lockKeyNine" => 9,
+                "lockKeyTwentyFour" => 24,
+                "lockKeyMany" => 137,
+                _ => 0,
+            }
+        }
+
+        fn hit_path(n: usize) -> String {
+            format!("internal/lock/keys_{:03}.go", n / 3)
+        }
+
+        fn hit_line(n: usize) -> usize {
+            12 + n * 7
+        }
+
+        /// The line as it is in the file: indented with tabs.
+        fn hit_text(query: &str, n: usize) -> String {
+            format!("\t\tkey := {query}(repoID, {n})")
+        }
+
+        /// The API's `minimal` snippet: the first 100 characters, then `...`.
+        fn api_snippet(line: &str) -> String {
+            let cut: String = line.chars().take(100).collect();
+            if line.chars().count() > 100 {
+                format!("{cut}...")
+            } else {
+                cut
+            }
+        }
+
+        fn exact_route(project: Uuid, workspace: Uuid) -> Route {
+            Box::new(move |line, body| {
+                if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                    return (200, project_body(project, workspace));
+                }
+                let exhaustive = line.contains("/search/exhaustive");
+                let refactor = line.contains("/search/refactor");
+                if !exhaustive && !refactor {
+                    return (404, json!({"error": "not found"}).to_string());
+                }
+                let request: Value = serde_json::from_str(body).unwrap_or_default();
+                let query = request["query"].as_str().unwrap_or_default().to_string();
+                let total = hits_of(&query);
+                let files = total.div_ceil(3);
+                let include_content = request["include_content"].as_bool() == Some(true);
+                let format = match request["output_format"].as_str().unwrap_or("full") {
+                    _ if include_content => "full",
+                    // Exhaustive answers `minimal` unless content was asked
+                    // for; refactor answers `paths`.
+                    "full" if exhaustive => "minimal",
+                    "full" => "paths",
+                    other => other,
+                }
+                .to_string();
+                let offset = request["offset"].as_u64().unwrap_or(0) as usize;
+                let limit = request["limit"].as_u64().unwrap_or(10).clamp(1, 300) as usize;
+                let page: Vec<usize> = (offset..total).take(limit).collect();
+                let more = offset + page.len() < total;
+                let mut answer = json!({
+                    "total": total,
+                    "query_time_ms": 12,
+                    "project_index_state": "ready",
+                    "index_generation": 7,
+                    "scope_valid": true,
+                    "fallback_used": false,
+                });
+                if more {
+                    answer["has_more"] = json!(true);
+                    answer["next_offset"] = json!(offset + page.len());
+                } else {
+                    answer["has_more"] = json!(false);
+                }
+                match format.as_str() {
+                    "minimal" => {
+                        answer["results"] = page
+                            .iter()
+                            .map(|n| {
+                                json!({
+                                    "location": format!("{}:{}", hit_path(*n), hit_line(*n)),
+                                    "file_path": hit_path(*n),
+                                    "start_line": hit_line(*n),
+                                    "snippet": api_snippet(&hit_text(&query, *n)),
+                                    "score": 1.0,
+                                })
+                            })
+                            .collect();
+                    }
+                    "paths" => {
+                        let mut paths: Vec<String> = page.iter().map(|n| hit_path(*n)).collect();
+                        paths.dedup();
+                        answer["paths"] = json!(paths);
+                    }
+                    "count" => {
+                        answer = json!({"count": total, "query_time_ms": 12,
+                                        "project_index_state": "ready", "scope_valid": true});
+                    }
+                    _ => {
+                        answer["results"] = page
+                            .iter()
+                            .map(|n| {
+                                json!({
+                                    "id": format!("f{n}#L{}", hit_line(*n)),
+                                    "file_path": hit_path(*n),
+                                    "location": format!("{}:{}", hit_path(*n), hit_line(*n)),
+                                    "chunk_type": "line",
+                                    "content": hit_text(&query, *n),
+                                    "highlights": null,
+                                    "score": 1.0,
+                                    "start_line": hit_line(*n),
+                                    "end_line": hit_line(*n),
+                                    "language": "go",
+                                    "metadata": {"match_type": "exact_literal",
+                                                 "literal_match": "exact",
+                                                 "literal_verified": true},
+                                })
+                            })
+                            .collect();
+                    }
+                }
+                if exhaustive {
+                    answer["fallback_reason"] = json!("exact_literal");
+                    answer["literal_match"] = json!({
+                        "query": query, "text": query, "found": total > 0,
+                        "whole_query": true, "case_sensitive": true,
+                        "files": files, "lines": total, "complete": true,
+                        "statement": format!("Every committed indexed file was checked. {total} line(s) in {files} file(s) contain the text exactly (case-sensitive)."),
+                        "scan_ms": 4,
+                    });
+                }
+                (200, json!({"success": true, "data": answer}).to_string())
+            })
+        }
+
+        async fn ask(arguments: Value) -> (String, Value, Vec<Value>) {
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let server = RoutedServer::spawn(exact_route(project, workspace));
+            let (tool, session) = gateway_tool(&server.base_url);
+            session
+                .update_scope(Some(workspace), Some(project), None)
+                .await;
+            let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(arguments)
+            })
+            .await
+            .expect("the search answers");
+            (
+                text_of(&result),
+                result.structured_content.clone().expect("structured answer"),
+                server.search_bodies(),
+            )
+        }
+
+        /// The row a grep would print, numbered as the answer numbers rows.
+        fn grep_row(query: &str, n: usize) -> String {
+            format!(
+                "{}. {}:{}  key := {query}(repoID, {n})\n",
+                n + 1,
+                hit_path(n),
+                hit_line(n)
+            )
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_exhaustive_answer_lists_each_line_with_its_text() {
+            let (text, structured, bodies) =
+                ask(json!({"query": "lockKeyNine", "mode": "exhaustive"})).await;
+            assert_eq!(bodies[0]["output_format"], "minimal", "{}", bodies[0]);
+            assert!(
+                text.starts_with("9 results for \"lockKeyNine\" (exhaustive"),
+                "{text}"
+            );
+            for n in 0..9 {
+                assert!(text.contains(&grep_row("lockKeyNine", n)), "{text}");
+            }
+            assert!(!text.contains('\t'), "{text}");
+            // The structured row carries the same line, without its indent.
+            assert_eq!(
+                structured["results"][0],
+                json!({"file_path": hit_path(0), "start_line": hit_line(0),
+                       "snippet": "key := lockKeyNine(repoID, 0)"}),
+                "{structured}"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_set_of_24_lines_comes_whole_in_the_first_answer() {
+            let (text, structured, bodies) =
+                ask(json!({"query": "lockKeyTwentyFour", "mode": "exhaustive"})).await;
+            assert_eq!(bodies[0]["limit"], 50, "{}", bodies[0]);
+            assert!(
+                text.starts_with("24 results for \"lockKeyTwentyFour\" (exhaustive"),
+                "{text}"
+            );
+            for n in 0..24 {
+                assert!(text.contains(&grep_row("lockKeyTwentyFour", n)), "{text}");
+            }
+            assert!(!text.contains("offset="), "{text}");
+            assert_eq!(
+                structured["results"].as_array().map_or(0, Vec::len),
+                24,
+                "{structured}"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_cut_exact_text_answer_says_so_on_its_first_line() {
+            // The caller's own page size cuts the set: the first line says
+            // how many there are and the one call that returns the rest.
+            let (text, _, _) = ask(
+                json!({"query": "lockKeyTwentyFour", "mode": "exhaustive", "limit": 15}),
+            )
+            .await;
+            let first = text.lines().next().unwrap_or_default();
+            assert!(first.starts_with("15 of 24 results"), "{text}");
+            assert!(first.contains("offset=15, limit=9"), "{text}");
+            assert!(text.contains(&grep_row("lockKeyTwentyFour", 14)), "{text}");
+
+            // A set larger than the first answer.
+            let (text, _, _) = ask(json!({"query": "lockKeyMany", "mode": "exhaustive"})).await;
+            let first = text.lines().next().unwrap_or_default();
+            assert!(first.starts_with("50 of 137 results"), "{text}");
+            assert!(first.contains("offset=50, limit=87"), "{text}");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_refactor_answer_lists_each_usage_with_its_line() {
+            let (text, structured, bodies) =
+                ask(json!({"query": "lockKeyNine", "mode": "refactor"})).await;
+            assert_eq!(bodies[0]["output_format"], "minimal", "{}", bodies[0]);
+            assert_eq!(bodies[0]["limit"], 50, "{}", bodies[0]);
+            assert!(text.starts_with("9 results for \"lockKeyNine\" (refactor"), "{text}");
+            for n in 0..9 {
+                assert!(text.contains(&grep_row("lockKeyNine", n)), "{text}");
+            }
+            assert_eq!(
+                structured["results"][8]["snippet"], "key := lockKeyNine(repoID, 8)",
+                "{structured}"
+            );
+        }
+
+        /// `minimal`, `paths` and `count` named by the caller keep their
+        /// meaning: where the rows are, the files, the number.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_compact_formats_named_by_the_caller_keep_their_meaning() {
+            let (text, structured, _) = ask(
+                json!({"query": "lockKeyNine", "mode": "exhaustive", "output_format": "minimal"}),
+            )
+            .await;
+            assert!(
+                text.contains(&format!("1. {}:{}", hit_path(0), hit_line(0))),
+                "{text}"
+            );
+            assert!(!text.contains("key :="), "{text}");
+            assert_eq!(
+                structured["results"][0],
+                json!({"file_path": hit_path(0), "start_line": hit_line(0)}),
+                "{structured}"
+            );
+
+            let (text, structured, _) = ask(
+                json!({"query": "lockKeyNine", "mode": "refactor", "output_format": "paths"}),
+            )
+            .await;
+            assert!(!text.contains("key :="), "{text}");
+            assert_eq!(structured["paths"][0], hit_path(0), "{structured}");
+
+            let (text, structured, _) = ask(
+                json!({"query": "lockKeyNine", "mode": "exhaustive", "output_format": "count"}),
+            )
+            .await;
+            assert!(text.starts_with("9 matches"), "{text}");
+            assert_eq!(structured["count"], 9, "{structured}");
+        }
+
+        /// A keyword row the API built as one matching line (its literal
+        /// check adds the files the ranking missed) reads like a grep row
+        /// too, cut to a bound; a ranked row of a whole function keeps its
+        /// shape.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_keyword_row_that_is_one_matching_line_reads_like_grep() {
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let long_line = format!(
+                "        let key = lockKeyNine(repoID, \"{}\");",
+                "z".repeat(300)
+            );
+            let line_for_route = long_line.clone();
+            let server = RoutedServer::spawn(Box::new(move |line, _body| {
+                if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                    return (200, project_body(project, workspace));
+                }
+                if line.contains("/search/") {
+                    let answer = json!({
+                        "results": [
+                            {"id": "c1", "file_path": "internal/lock/keys.go",
+                             "location": "internal/lock/keys.go:30", "chunk_type": "function",
+                             "content": "func lockKeyNine(repoID string) string {\n\treturn \"lock:\" + repoID\n}",
+                             "highlights": null, "score": 0.92, "start_line": 30, "end_line": 32,
+                             "language": "go",
+                             "metadata": {"chunk_type": "function", "chunk_name": "lockKeyNine",
+                                          "start_line": 30, "end_line": 32, "language": "go",
+                                          "literal_match": "exact", "literal_verified": true}},
+                            {"id": "f9#L88", "file_path": "src/late.rs",
+                             "location": "src/late.rs:88", "chunk_type": "line",
+                             "content": line_for_route.clone(),
+                             "highlights": null, "score": 0.92, "start_line": 88, "end_line": 88,
+                             "language": "rust",
+                             "metadata": {"match_type": "exact_literal", "literal_match": "exact",
+                                          "literal_verified": true}},
+                        ],
+                        "total": 2, "query_time_ms": 9, "project_index_state": "ready",
+                        "scope_valid": true,
+                        "literal_match": {"query": "lockKeyNine", "text": "lockKeyNine",
+                            "found": true, "whole_query": true, "case_sensitive": true,
+                            "files": 2, "lines": 2, "complete": true,
+                            "statement": "Every committed indexed file was checked. 2 line(s) in 2 file(s) contain the text exactly (case-sensitive)."},
+                    });
+                    return (200, json!({"success": true, "data": answer}).to_string());
+                }
+                (404, json!({"error": "not found"}).to_string())
+            }));
+            let (tool, session) = gateway_tool(&server.base_url);
+            session
+                .update_scope(Some(workspace), Some(project), None)
+                .await;
+            let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(json!({"query": "lockKeyNine", "mode": "keyword"}))
+            })
+            .await
+            .expect("the search answers");
+            let text = text_of(&result);
+            let row = text
+                .lines()
+                .find(|line| line.contains(". src/late.rs:88"))
+                .unwrap_or_else(|| panic!("{text}"));
+            let (_, shown) = row
+                .split_once("  let key = ")
+                .unwrap_or_else(|| panic!("the line is on the row: {text}"));
+            let shown = format!("let key = {shown}");
+            assert!(shown.ends_with('…'), "{row}");
+            assert!(shown.chars().count() <= 121, "{row}");
+            // The ranked function keeps its content under its row.
+            assert!(text.contains(". internal/lock/keys.go:30 [go]"), "{text}");
+            assert!(text.contains("\n   func lockKeyNine(repoID string) string {"), "{text}");
+        }
+
+        #[test]
+        fn the_description_says_which_mode_answers_who_calls() {
+            let description = SEARCH_TOOL_DESCRIPTION.to_lowercase();
+            let line = description
+                .split(". ")
+                .find(|sentence| sentence.contains("who calls"))
+                .unwrap_or_else(|| panic!("{SEARCH_TOOL_DESCRIPTION}"));
+            assert!(line.contains("every place"), "{line}");
+            assert!(line.contains("exhaustive"), "{line}");
+            assert!(SEARCH_TOOL_DESCRIPTION.chars().count() <= 1024);
+        }
     }
 }
 

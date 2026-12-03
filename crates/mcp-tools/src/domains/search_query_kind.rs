@@ -948,9 +948,14 @@ fn structure_symbol(written: &str) -> Option<(String, Option<String>)> {
     if identifier_written_like_code(written) {
         return Some((written.to_string(), None));
     }
-    // The graph's id of one function: `path/to/file.go::Name`.
+    // The graph's id of one function: `path/to/file.go::Name`, or of a
+    // method, `path/to/file.go::Type.method` (Python, Go, Java, C#).
     if let Some((path, symbol)) = written.rsplit_once("::") {
-        if path.contains('/') && relative_file_path(path) && is_identifier_segment(symbol) {
+        if path.contains('/')
+            && relative_file_path(path)
+            && symbol.split('.').count() <= 2
+            && symbol.split('.').all(is_identifier_segment)
+        {
             return Some((symbol.to_string(), Some(path.to_string())));
         }
     }
@@ -1545,7 +1550,17 @@ mod tests {
                 qualifier: Some("services/pull/check.go".to_string()),
             })
         );
+        assert_eq!(
+            structure_question("who calls store/repo.go::Repo.Save"),
+            Some(StructureQuestion {
+                ask: StructureAsk::Callers,
+                symbol: "Repo.Save".to_string(),
+                qualifier: Some("store/repo.go".to_string()),
+            })
+        );
         for query in [
+            "who calls store/repo.go::a.b.c",
+            "who calls store/repo.go::.Save",
             "who calls /etc/passwd::Save",
             "who calls src/api routes.rs::Save",
             "who calls src/api/::Save",

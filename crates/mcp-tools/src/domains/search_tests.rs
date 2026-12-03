@@ -14628,7 +14628,7 @@ mod scope_widening_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn impact_analysis_and_details_present_shape_the_first_line() {
         let question = json!({"query": "what breaks if I change CheckPullMergeable", "limit": 10});
-        let takes = ask_the_graph(GraphApi::exact(), &[question.clone()]).await;
+        let takes = ask_the_graph(GraphApi::exact(), std::slice::from_ref(&question)).await;
         let first = first_line(&takes[0].text);
         assert!(first.contains("1 module-level caller"), "{first}");
         assert!(first.contains("up to three calls away"), "{first}");
@@ -14647,7 +14647,7 @@ mod scope_widening_tests {
             cut: true,
             ..GraphApi::exact()
         };
-        let takes = ask_the_graph(cut, &[question.clone()]).await;
+        let takes = ask_the_graph(cut, std::slice::from_ref(&question)).await;
         let first = first_line(&takes[0].text);
         assert!(
             first.contains("The walk was cut before it finished: the set is incomplete."),

@@ -19235,6 +19235,20 @@ impl ContextStreamClient {
         project_id: Option<Uuid>,
         limit: Option<i64>,
     ) -> Result<serde_json::Value> {
+        self.graph_usages_page(target_id, target_type, project_id, limit, None)
+            .await
+    }
+
+    /// One page of a target's usages: `offset` is the first row asked for,
+    /// sent only when given (an API that does not page ignores it).
+    pub async fn graph_usages_page(
+        &self,
+        target_id: &str,
+        target_type: &str,
+        project_id: Option<Uuid>,
+        limit: Option<i64>,
+        offset: Option<i64>,
+    ) -> Result<serde_json::Value> {
         let config = self.config.read().await;
         let proj_id = project_id.or(config.default_project_id).ok_or_else(|| {
             Error::Validation("project_id is required for usages query".to_string())
@@ -19249,6 +19263,9 @@ impl ContextStreamClient {
         // The API returns 25 rows unless asked for more, and at most 100.
         if let Some(limit) = limit {
             body["limit"] = serde_json::json!(limit.clamp(1, GRAPH_USAGES_MAX_LIMIT));
+        }
+        if let Some(offset) = offset.filter(|offset| *offset > 0) {
+            body["offset"] = serde_json::json!(offset);
         }
         self.post("/graph/usages", body).await
     }

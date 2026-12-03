@@ -14711,15 +14711,26 @@ impl SearchTool {
             QueryKind::Callers | QueryKind::Impact
         );
         // What the graph cannot honour is left to the ordinary search: a
-        // file type filter, a page past the first, a cursor, local edits the
-        // graph does not hold.
+        // file type filter, a cursor, local edits the graph does not hold, a
+        // page past the first unless it is of callers and the usages
+        // endpoint has been seen to page.
+        let graph_offset = input.offset.unwrap_or(0).max(0) as usize;
         let structure_question = (caller_left_mode && asks_the_graph)
             .then(|| crate::domains::search_structure::structure_question(&input.query))
             .flatten()
-            .filter(|_| {
+            .filter(|question| {
                 graph_format
                     && input.cursor.is_none()
-                    && input.offset.unwrap_or(0) == 0
+                    && (graph_offset == 0
+                        || (question.ask
+                            == crate::domains::search_structure::StructureAsk::Callers
+                            && candidate_project_ids.iter().flatten().next().is_some_and(
+                                |project| {
+                                    crate::domains::search_structure::usages_endpoint_pages(
+                                        *project,
+                                    )
+                                },
+                            )))
                     && input.file_types.as_ref().is_none_or(Vec::is_empty)
                     && !folder_has_drift
             });
@@ -14728,7 +14739,6 @@ impl SearchTool {
             structure_question,
             candidate_project_ids.iter().flatten().next().copied(),
         ) {
-            let symbol = question.symbol.clone();
             let outcome = {
                 let _graph_stage = StageTimer::new("graph_wait_ms");
                 tokio::time::timeout(
@@ -14738,6 +14748,7 @@ impl SearchTool {
                         workspace_id,
                         project,
                         question,
+                        graph_offset,
                     ),
                 )
                 .await
@@ -14762,12 +14773,9 @@ impl SearchTool {
                         &wire_tokenizer_policy,
                     ));
                 }
-                Ok(Err(why)) => {
-                    record_stage("graph_outcome", Value::from(why.as_str()));
-                    if why == crate::domains::search_structure::GraphFallback::NoCallers {
-                        graph_note =
-                            Some(crate::domains::search_structure::no_callers_note(&symbol));
-                    }
+                Ok(Err(miss)) => {
+                    record_stage("graph_outcome", Value::from(miss.why.as_str()));
+                    graph_note = miss.note;
                 }
                 Err(_) => record_stage(
                     "graph_outcome",

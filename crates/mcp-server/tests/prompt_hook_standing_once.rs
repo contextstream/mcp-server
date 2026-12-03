@@ -1453,22 +1453,22 @@ fn startup_only_decisions_survive_a_missing_prompt_copy() {
 /// is based on writes for the same input, with the test's folder replaced by
 /// `<home>`. Printed with `--nocapture`.
 //
-// The digests are a snapshot, not a comparison run in this test. To
-// recompute them from the base commit (BASE below), from the repository
-// root, run the base's three hook files with this test file and put back
-// the current ones:
+// The digests are a snapshot, not a comparison run in this test. The base
+// commit is 74e55b6bad4258a19af55156415b80add55f5c69. To recompute them, from
+// the repository root, build the base's crates with this test file, run it,
+// and put the current crates back (files the base does not have stay in place
+// and are not built):
 //
-//   H=crates/mcp-server/src/hook_handlers
-//   git checkout BASE -- $H/session_start.rs $H/user_prompt_submit.rs $H/mid_run_notices.rs
+//   git checkout 74e55b6bad4258a19af55156415b80add55f5c69 -- crates
+//   git checkout HEAD -- crates/mcp-server/tests/prompt_hook_standing_once.rs
 //   cargo test --locked -p mcp-server --test prompt_hook_standing_once \
 //       codex_session_start_and_first_prompt_are_unchanged -- --nocapture
-//   git checkout HEAD -- $H/session_start.rs $H/user_prompt_submit.rs $H/mid_run_notices.rs
+//   git checkout HEAD -- crates
 //
 // The run prints `codex session start: <bytes> bytes, sha256 <digest>` and
-// the same for the first prompt; those are the two constants. If the rest of
-// the tree no longer builds with the base's hook files, use a checkout of
-// BASE instead (`git worktree add <dir> BASE`), copy this file into its
-// `crates/mcp-server/tests/` and run the same `cargo test` there.
+// the same for the first prompt; those are the two constants. A checkout of
+// the base (`git worktree add <dir> 74e55b6b`) with this file copied into its
+// `crates/mcp-server/tests/` gives the same values.
 #[test]
 fn codex_session_start_and_first_prompt_are_unchanged() {
     use sha2::{Digest, Sha256};

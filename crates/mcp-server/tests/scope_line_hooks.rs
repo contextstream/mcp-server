@@ -118,7 +118,7 @@ impl Sandbox {
     }
 }
 
-/// The review's cases: a scope line in a `context` result, in a working-set
+/// The cases: a scope line in a `context` result, in a working-set
 /// result, quoted in the middle of `init`'s text, indented, or with a key or
 /// an id the hook does not take. None of them changes the recorded scope or
 /// the related projects. The real line, last in `init`'s text, still does,

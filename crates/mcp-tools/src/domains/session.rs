@@ -1465,11 +1465,19 @@ pub struct InitInput {
 pub struct InitTool {
     client: ContextStreamClient,
     session: Arc<SessionManager>,
+    /// The whole answer of this session's last full initialization: what
+    /// `init(detail="full")` returns after a default answer named it, without
+    /// asking the API again.
+    whole_answer: std::sync::Mutex<Option<ToolResult>>,
 }
 
 impl InitTool {
     pub fn new(client: ContextStreamClient, session: Arc<SessionManager>) -> Self {
-        Self { client, session }
+        Self {
+            client,
+            session,
+            whole_answer: std::sync::Mutex::new(None),
+        }
     }
 }
 
@@ -2556,7 +2564,28 @@ impl ToolHandler for InitTool {
         // — agents calling init(folder_path=…) should never silently inherit
         // a previous session's binding.
         let folder_path_provided = input.folder_path.is_some();
-        if !force && !folder_path_provided && self.session.is_initialized().await {
+        // `init(detail="full")` on an initialized session is the follow-up a
+        // default answer names: it returns that initialization's whole
+        // answer. With none kept (another process initialized the session),
+        // it initializes again rather than answer "already initialized".
+        let wants_whole = detail == super::init_answer::InitDetail::Full;
+        if wants_whole
+            && !force
+            && !folder_path_provided
+            && requested_workspace_id.is_none()
+            && requested_project_id.is_none()
+            && self.session.is_initialized().await
+        {
+            let kept = self
+                .whole_answer
+                .lock()
+                .ok()
+                .and_then(|answer| answer.clone());
+            if let Some(answer) = kept {
+                return Ok(answer);
+            }
+        }
+        if !force && !folder_path_provided && !wants_whole && self.session.is_initialized().await {
             let state = self.session.state().await;
             let scope_matches_request = requested_workspace_id
                 .map(|requested| state.workspace_id == Some(requested))
@@ -3790,15 +3819,15 @@ impl ToolHandler for InitTool {
         // model call would carry): it is shown when the whole answer is asked
         // for, and `project(action="brief")` returns it at any time. A brief
         // that is missing asks this session to write one, so it is always shown.
-        if let Some(block) = super::project_brief::ProjectBriefInit::from_init_response(&result)
-            .as_ref()
-            .filter(|brief| {
-                detail == super::init_answer::InitDetail::Full || brief.status != "ready"
-            })
-            .and_then(super::project_brief::render_init_block)
-        {
-            text.push_str("\n\n");
-            text.push_str(&block);
+        let mut ready_brief_block: Option<String> = None;
+        if let Some(brief) = super::project_brief::ProjectBriefInit::from_init_response(&result) {
+            if let Some(block) = super::project_brief::render_init_block(&brief) {
+                let block = format!("\n\n{block}");
+                text.push_str(&block);
+                if brief.status == "ready" {
+                    ready_brief_block = Some(block);
+                }
+            }
         }
 
         if let Some(delta) = local_delta.as_ref() {
@@ -3902,13 +3931,34 @@ impl ToolHandler for InitTool {
             }
         }
 
-        let result = match detail {
-            super::init_answer::InitDetail::Full => result,
-            super::init_answer::InitDetail::Compact => {
-                super::init_answer::compact_structured(&result)
-            }
+        let whole = ToolResult::with_structured(text.clone(), result.clone());
+        if let Ok(mut kept) = self.whole_answer.lock() {
+            *kept = Some(whole.clone());
+        }
+        if detail == super::init_answer::InitDetail::Full {
+            return Ok(whole);
+        }
+        let ask = super::init_answer::InitAsk {
+            recent_memory: input.include_recent_memory == Some(true),
+            decisions: input.include_decisions == Some(true),
         };
-        Ok(ToolResult::with_structured(text, result))
+        let mut answer = super::init_answer::compact_structured(&result, ask);
+        let state = self.session.state().await;
+        super::init_answer::with_resolved_ids(
+            &mut answer,
+            &result,
+            resolved_workspace_id
+                .or(state.workspace_id)
+                .map(|id| id.to_string()),
+            resolved_project_id
+                .or(state.project_id)
+                .map(|id| id.to_string()),
+            state.session_id,
+        );
+        if let Some(block) = ready_brief_block {
+            text = text.replacen(&block, "", 1);
+        }
+        Ok(ToolResult::with_structured(text, answer))
     }
 
     fn metadata(&self) -> &ToolMetadata {
@@ -4033,7 +4083,7 @@ Parameters:
 - is_post_compact: Set true immediately after context compaction to restore snapshots/transcripts when hooks are unavailable.
 - force: Force a full API call even if session is already initialized (default: false)
 - account_mode: Execution mode override: team, personal, or auto
-- detail: `compact` (default) or `full`. By default the answer is what the next calls use, within about 600 tokens: workspace_id, project_id, session_id, the workspace's and project's names, resume_hint, run_progress, a version notice, a project routing or scope that is not settled, scope alerts and the working set's ids, then up to three lessons (title, prevention, severity) and three recent decisions (the first eight characters of the id, title) while they fit, `relevant_context` (the rows that answer `context_hint`, each excerpt cut to 160 characters) on its own allowance of 400 tokens (three rows are about 290), so a default answer is at most about 1,000 tokens with it and 600 without, and `more`, which names the fields left out. `detail="full"` returns everything: the project brief, whole lesson and decision records, reminders, integrations, the account's products, and the brief in the text."#;
+- detail: `compact` (default) or `full`. By default the answer is, in this order: (1) the ids and scope: workspace_id, project_id and session_id at the top level, the workspace's and project's id and name, resume_hint, run_progress, a version notice, a post-compaction restore, a project routing or scope that is not settled, was repaired or signals a switch, scope alerts whole, the working set's ids and names, whether the index is ready, account_learning; (2) what to act on at once: user_preferences, matched_skills, the context pack, every critical or high lesson with its whole prevention (`lessons`: title, prevention, severity, most severe first), a decision flagged as conflicting; (3) what the call asked for: `relevant_context` (every row and field that answers `context_hint`; only excerpts are shortened, to 160 characters or less), recent_memory with include_recent_memory=true and whole recent_decisions with include_decisions=true; (4) while a settled answer stays within about 600 tokens: up to three other lessons and three recent decisions (id, title). Nothing in (1) to (3) is cut to meet that figure. `more` names the fields left out or shortened; `init(detail="full")` then returns the whole answer of that same initialization: the project brief (also in the text), whole lesson and decision records, reminders, integrations, the account's products."#;
 
 /// Tool description for `context`; details are in [`CONTEXT_TOOL_REFERENCE`].
 const CONTEXT_TOOL_DESCRIPTION: &str = "Get relevant context, lessons, decisions and rules for the user's message. Call this at the start of every turn. Manual: help(action=\"reference\", topic=\"context\").";

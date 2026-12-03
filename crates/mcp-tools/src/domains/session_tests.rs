@@ -9828,7 +9828,10 @@ async fn init_answers_within_600_tokens_unless_the_whole_answer_is_asked_for() {
         structured["lessons"][0]["title"],
         "Run the migration check before the deploy step"
     );
-    assert_eq!(structured["recent_decisions"][0]["id"], "d0000001");
+    assert_eq!(
+        structured["recent_decisions"][0]["id"],
+        "d0000001-1111-4222-8333-444444444444"
+    );
     assert!(
         text.contains(&format!("Resolved workspace_id: {workspace_id}")),
         "{text}"

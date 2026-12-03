@@ -1,43 +1,56 @@
 //! What `init` answers by default.
 //!
 //! An `init` answer stays in the conversation for every later model call, so
-//! by default it holds what a session's next calls use: the resolved ids and
-//! scope, the resume hint, anything wrong with the scope, and the newest
-//! lessons and decisions, each cut short, within [`INIT_DEFAULT_TOKEN_BUDGET`].
-//! Everything else the API sent (the project brief, the products of the
-//! account, reminders, whole lesson records, integrations) is returned when
-//! the caller passes `detail="full"`, which gives the answer exactly as it was
-//! before this module.
+//! by default it is not everything the API sent. It is, in this order:
+//!
+//! 1. the ids and the scope: `workspace_id`, `project_id` and `session_id` at
+//!    the top level, and anything about a scope that is not settled;
+//! 2. what the rules tell an agent to act on at the first turn: preferences,
+//!    matched skills, the context pack, every critical or high lesson with
+//!    its whole prevention, a decision the API flags as conflicting;
+//! 3. what the caller asked for: the rows that answer `context_hint`
+//!    (`relevant_context`), and recent memory or decisions when the call
+//!    named them;
+//! 4. the rest that is cheap and useful: the other lessons and the newest
+//!    decisions, each short, while the answer stays within
+//!    [`INIT_DEFAULT_TOKEN_BUDGET`].
+//!
+//! That budget is the size of a settled first turn with nothing to say. It is
+//! not a cap: nothing in 1 to 3 is dropped or cut to meet it. Everything else
+//! (the ready project brief, the account's products, reminders, whole lesson
+//! and decision records, integrations) is in the full answer, which
+//! `detail="full"` returns as `init` gave it before this module existed.
 
 use serde_json::{json, Map, Value};
+use unicode_segmentation::UnicodeSegmentation;
 
-/// Tokens the structured default answer may take, by this module's estimate.
+/// Tokens of a default answer for a settled first turn with nothing to say,
+/// and the room the lessons and decisions of step 4 are added within.
 pub(crate) const INIT_DEFAULT_TOKEN_BUDGET: usize = 600;
 
-const MAX_LESSONS: usize = 3;
+/// Lessons that are not critical or high, at most.
+const MAX_OTHER_LESSONS: usize = 3;
+/// Decisions without a conflict flag, at most.
 const MAX_DECISIONS: usize = 3;
 const TITLE_CHARS: usize = 120;
+/// Characters of the prevention of a lesson that is not critical or high.
 const LESSON_CHARS: usize = 240;
-const ALERT_CHARS: usize = 400;
-const CONTEXT_CHARS: usize = 800;
-/// Tokens `relevant_context` may take on top of [`INIT_DEFAULT_TOKEN_BUDGET`].
-/// The API sends up to three rows that answer the context hint: an id, a
-/// kind, a title of at most 80 characters, a date, a personal flag and an
-/// excerpt of at most 300. Each excerpt is cut to
-/// [`RELEVANT_EXCERPT_CHARS`] here, which makes three rows about 290 tokens
-/// (up to 380 by the three-bytes-a-token estimate used where the tokenizer is
-/// not loaded, which the allowance must also hold). An answer with the field
-/// is at most 1,000 tokens and in practice about 850; one without, 600.
+/// Tokens the `relevant_context` rows aim for: the API sends up to three rows
+/// with excerpts of up to 300 characters (about 370 tokens). Every row and
+/// every field is kept; each excerpt is cut to 160 characters (about 290
+/// tokens for three rows), and further down [`RELEVANT_EXCERPT_STEPS`] only
+/// while the rows are over this figure, so the rows are never fewer than the
+/// API sent.
 pub(crate) const RELEVANT_CONTEXT_TOKEN_BUDGET: usize = 400;
-/// Characters of a `relevant_context` row's excerpt in the default answer.
-const RELEVANT_EXCERPT_CHARS: usize = 160;
+/// Lengths an excerpt is cut to, in characters as a reader sees them.
+const RELEVANT_EXCERPT_STEPS: [usize; 5] = [160, 120, 80, 60, 40];
 /// Room kept for the `more` line, which names the fields left out.
 const MORE_LINE_TOKENS: usize = 100;
 
 /// How much of its answer an `init` call asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InitDetail {
-    /// The default: ids, scope, resume hint, short lessons and decisions.
+    /// The default: see the module's list.
     Compact,
     /// The whole answer.
     Full,
@@ -57,6 +70,16 @@ impl InitDetail {
     }
 }
 
+/// What the call named, beyond the defaults: a field asked for by name is
+/// returned as the API sent it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct InitAsk {
+    /// `include_recent_memory=true` was passed.
+    pub recent_memory: bool,
+    /// `include_decisions=true` was passed.
+    pub decisions: bool,
+}
+
 /// Tokens of `text` when the exact tokenizer is not loaded (it is loaded only
 /// where the wire budget is enforced exactly). An answer of ids and short
 /// sentences is about 3 bytes a token: a UUID is 36 bytes and some 22 tokens,
@@ -71,17 +94,44 @@ fn estimated_tokens(text: &str) -> usize {
         .unwrap_or_else(|| proxy_tokens(text))
 }
 
-/// `text` cut to `max` characters on a character boundary, with an ellipsis
-/// when something was cut.
+/// `text` cut to `max` characters as a reader sees them (a letter with its
+/// accent, a joined emoji), the last of them an ellipsis; `None` when it
+/// already fits, and is then to be used as it is.
+fn cut_graphemes(text: &str, max: usize) -> Option<String> {
+    let mut graphemes = text.grapheme_indices(true);
+    let (end, _) = graphemes.nth(max)?;
+    let keep = text
+        .grapheme_indices(true)
+        .nth(max.saturating_sub(1))
+        .map_or(end, |(start, _)| start);
+    Some(format!("{}…", &text[..keep]))
+}
+
+/// `text` cut to `max` characters, as [`cut_graphemes`] cuts.
 fn short(text: &str, max: usize) -> String {
     let text = text.trim();
-    if text.chars().count() <= max {
+    cut_graphemes(text, max).unwrap_or_else(|| text.to_string())
+}
+
+/// The whole sentences of `text` that fit `max` characters; the first
+/// sentence alone, cut, when even that is longer.
+fn short_sentences(text: &str, max: usize) -> String {
+    let text = text.trim();
+    if text.graphemes(true).count() <= max {
         return text.to_string();
     }
-    let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
-    cut.truncate(cut.trim_end().len());
-    cut.push('…');
-    cut
+    let mut end = 0;
+    for (index, sentence) in text.split_sentence_bound_indices() {
+        let next = index + sentence.len();
+        if text[..next].trim_end().graphemes(true).count() > max {
+            break;
+        }
+        end = next;
+    }
+    match text[..end].trim_end() {
+        "" => short(text, max),
+        whole => format!("{whole} …"),
+    }
 }
 
 fn text_of<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -91,23 +141,21 @@ fn text_of<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
         .filter(|text| !text.is_empty())
 }
 
-/// The name of a workspace or project record, and its id unless the answer
-/// already carries that id as `resolved_id` (its `workspace_id` or
-/// `project_id`).
-fn name_of(record: &Value, resolved_id: Option<&Value>) -> Option<Value> {
+/// The id and the name of a workspace or project record.
+fn id_and_name(record: &Value) -> Option<Value> {
     let mut kept = Map::new();
-    if let Some(id) = record.get("id").filter(|id| !id.is_null()) {
-        if resolved_id != Some(id) {
-            kept.insert("id".to_string(), id.clone());
+    for key in ["id", "name"] {
+        if let Some(value) = record.get(key).filter(|value| !value.is_null()) {
+            kept.insert(key.to_string(), value.clone());
         }
-    }
-    if let Some(name) = record.get("name").filter(|name| !name.is_null()) {
-        kept.insert("name".to_string(), name.clone());
     }
     (!kept.is_empty()).then_some(Value::Object(kept))
 }
 
-/// The working set as the hooks read it: each project's id and name.
+/// The working set as the hooks and an agent read it: the id and name of the
+/// primary project, of each related one and of each suggested one. A view
+/// with a suggestion and no related project is a view too: the hook replaces
+/// its list with it, and so forgets a project that left the set.
 fn working_set_ids(view: &Value) -> Option<Value> {
     let entry = |record: &Value| {
         let mut kept = Map::new();
@@ -118,52 +166,141 @@ fn working_set_ids(view: &Value) -> Option<Value> {
         }
         Value::Object(kept)
     };
-    let related: Vec<Value> = view
-        .get("related")
-        .and_then(Value::as_array)
-        .map(|entries| entries.iter().map(entry).collect())
-        .unwrap_or_default();
-    if related.is_empty() {
+    let list = |key: &str| -> Vec<Value> {
+        view.get(key)
+            .and_then(Value::as_array)
+            .map(|entries| entries.iter().map(entry).collect())
+            .unwrap_or_default()
+    };
+    let (related, suggested) = (list("related"), list("suggested"));
+    if related.is_empty() && suggested.is_empty() {
         return None;
     }
-    Some(json!({
-        "primary": view.get("primary").map(entry).unwrap_or(Value::Null),
-        "related": related,
-    }))
+    let mut kept = Map::new();
+    kept.insert(
+        "primary".to_string(),
+        view.get("primary").map(entry).unwrap_or(Value::Null),
+    );
+    kept.insert("related".to_string(), Value::Array(related));
+    if !suggested.is_empty() {
+        kept.insert("suggested".to_string(), Value::Array(suggested));
+    }
+    Some(Value::Object(kept))
 }
 
-/// A lesson as one short record. The API sends lessons as
-/// `lesson_warnings[].lesson` or as `high_priority_lessons[]`.
-fn lesson_entry(record: &Value) -> Option<Value> {
-    let lesson = record.get("lesson").unwrap_or(record);
-    let title = text_of(lesson, &["title"])?;
+/// 0 for critical, 1 for high: the lessons whose prevention is never cut.
+fn severity_rank(lesson: &Value) -> usize {
+    match text_of(lesson, &["severity"])
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "critical" => 0,
+        "high" => 1,
+        "medium" => 2,
+        "low" => 3,
+        _ => 4,
+    }
+}
+
+/// The lessons of an answer, most severe first, each once. The API sends
+/// them as `lesson_warnings[].lesson` and as `high_priority_lessons[]`.
+fn lessons_of(source: &Map<String, Value>) -> Vec<&Value> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut lessons: Vec<&Value> = ["lesson_warnings", "high_priority_lessons"]
+        .iter()
+        .filter_map(|key| source.get(*key).and_then(Value::as_array))
+        .flatten()
+        .map(|record| record.get("lesson").unwrap_or(record))
+        .filter(|lesson| {
+            let Some(key) = text_of(lesson, &["id", "title"]) else {
+                return false;
+            };
+            let new = !seen.iter().any(|known| known == key);
+            if new {
+                seen.push(key.to_string());
+            }
+            new && text_of(lesson, &["title"]).is_some()
+        })
+        .collect();
+    lessons.sort_by_key(|lesson| severity_rank(lesson));
+    lessons
+}
+
+/// A lesson as one record: its title, its prevention and its severity. The
+/// prevention of a critical or high lesson is whole; another one's is the
+/// sentences that fit [`LESSON_CHARS`].
+fn lesson_entry(lesson: &Value) -> Value {
+    let urgent = severity_rank(lesson) <= 1;
     let mut entry = Map::new();
-    entry.insert("title".to_string(), json!(short(title, TITLE_CHARS)));
+    if let Some(title) = text_of(lesson, &["title"]) {
+        let title = if urgent {
+            title.to_string()
+        } else {
+            short(title, TITLE_CHARS)
+        };
+        entry.insert("title".to_string(), json!(title));
+    }
     if let Some(prevention) = text_of(lesson, &["prevention"]) {
-        entry.insert(
-            "prevention".to_string(),
-            json!(short(prevention, LESSON_CHARS)),
-        );
+        let prevention = if urgent {
+            prevention.to_string()
+        } else {
+            short_sentences(prevention, LESSON_CHARS)
+        };
+        entry.insert("prevention".to_string(), json!(prevention));
     }
     if let Some(severity) = text_of(lesson, &["severity"]) {
         entry.insert("severity".to_string(), json!(severity));
     }
-    Some(Value::Object(entry))
+    Value::Object(entry)
 }
 
-/// A decision as its title and the start of its id (a record is found again
-/// by the first eight characters of its id).
+/// What the API flagged a decision as conflicting with, if anything.
+fn conflicts_of(decision: &Value) -> Option<&Value> {
+    decision
+        .get("possible_conflicts")
+        .or_else(|| {
+            decision
+                .get("metadata")
+                .and_then(|metadata| metadata.get("possible_conflicts"))
+        })
+        .filter(|conflicts| is_present(conflicts))
+}
+
+/// A decision as its whole id, its title and its conflict flag.
 fn decision_entry(record: &Value) -> Option<Value> {
     let title = text_of(record, &["title", "summary"])?;
     let mut entry = Map::new();
-    if let Some(id) = text_of(record, &["id"]) {
-        entry.insert(
-            "id".to_string(),
-            json!(id.chars().take(8).collect::<String>()),
-        );
+    if let Some(id) = record.get("id").filter(|id| !id.is_null()) {
+        entry.insert("id".to_string(), id.clone());
     }
     entry.insert("title".to_string(), json!(short(title, TITLE_CHARS)));
+    if let Some(conflicts) = conflicts_of(record) {
+        entry.insert("possible_conflicts".to_string(), conflicts.clone());
+    }
     Some(Value::Object(entry))
+}
+
+/// The rows that answer the context hint: every row and every field, each
+/// excerpt cut to `chars`. The flag says whether an excerpt was cut.
+fn relevant_rows(rows: &[Value], chars: usize) -> (Vec<Value>, bool) {
+    let mut shortened = false;
+    let rows = rows
+        .iter()
+        .map(|row| {
+            let mut row = row.clone();
+            let cut = row
+                .get("excerpt")
+                .and_then(Value::as_str)
+                .and_then(|excerpt| cut_graphemes(excerpt, chars));
+            if let Some(cut) = cut {
+                row["excerpt"] = json!(cut);
+                shortened = true;
+            }
+            row
+        })
+        .collect();
+    (rows, shortened)
 }
 
 fn is_present(value: &Value) -> bool {
@@ -177,21 +314,26 @@ fn is_present(value: &Value) -> bool {
 }
 
 /// The default structured answer for `full`, the answer `init` assembled.
-pub(crate) fn compact_structured(full: &Value) -> Value {
-    compact_structured_with(full, INIT_DEFAULT_TOKEN_BUDGET, estimated_tokens)
+pub(crate) fn compact_structured(full: &Value, ask: InitAsk) -> Value {
+    compact_structured_asked(full, ask, INIT_DEFAULT_TOKEN_BUDGET, estimated_tokens)
 }
 
-/// [`compact_structured`] with the budget and the token estimate given.
-///
-/// What a session's next calls and ContextStream's hooks read is always kept:
-/// the ids, the session id and resume hint, the run identity, a version
-/// notice, a post-compaction restore, a project routing or scope that is not
-/// settled or was repaired, whether the index is ready, the scope alerts and
-/// the working set's ids. Lessons and decisions, in turn, then the start of a
-/// context pack are added while they fit `budget`. `more` names every field
-/// of `full` that was left out or cut.
+/// [`compact_structured_asked`] for a call that named nothing.
+#[cfg(test)]
 pub(crate) fn compact_structured_with(
     full: &Value,
+    budget: usize,
+    estimate: fn(&str) -> usize,
+) -> Value {
+    compact_structured_asked(full, InitAsk::default(), budget, estimate)
+}
+
+/// [`compact_structured`] with the budget and the token estimate given. See
+/// the module's list for what is kept whole and what is added within
+/// `budget`. `more` names every field of `full` that was left out or cut.
+pub(crate) fn compact_structured_asked(
+    full: &Value,
+    ask: InitAsk,
     budget: usize,
     estimate: fn(&str) -> usize,
 ) -> Value {
@@ -201,6 +343,7 @@ pub(crate) fn compact_structured_with(
     let mut kept = Map::new();
     let mut cut: Vec<&str> = Vec::new();
 
+    // 1. The ids and the scope, as they are.
     for key in [
         "workspace_id",
         "project_id",
@@ -209,7 +352,9 @@ pub(crate) fn compact_structured_with(
         "cached",
         "resume_hint",
         "run_progress",
+        "grounding_handle",
         "version_notice",
+        "rules_notice",
         "post_compact_restore",
         "post_compact_restore_error",
         // What init found wrong with the scope it was given, and what it did.
@@ -217,55 +362,74 @@ pub(crate) fn compact_structured_with(
         "scope_repairs",
         "repository_url_ignored",
         "project_relations",
+        "scope_alerts",
         // Whether search can be relied on for this checkout.
         "canonical_index_ready",
         "checkout_scope_confirmed",
+        "indexing_status",
+        // The person's choice about account learning, as a repeated init
+        // reports it.
+        "account_learning",
+        // 2. What the agent acts on at the first turn.
+        "user_preferences",
+        "matched_skills",
+        "matched_skills_typed",
+        "instructions",
+        "remember_items",
+        "context",
     ] {
         if let Some(value) = source.get(key).filter(|value| is_present(value)) {
             kept.insert(key.to_string(), value.clone());
         }
     }
-    for (key, id_key) in [("workspace", "workspace_id"), ("project", "project_id")] {
-        if let Some(record) = source
-            .get(key)
-            .and_then(|record| name_of(record, source.get(id_key)))
-        {
+    for key in ["workspace", "project"] {
+        if let Some(record) = source.get(key).and_then(id_and_name) {
             kept.insert(key.to_string(), record);
         }
     }
-    // A scope that resolved cleanly says nothing the ids do not.
-    if let Some(routing) = source.get("project_routing") {
-        if routing.get("status").and_then(Value::as_str) != Some("confirmed") && is_present(routing)
-        {
+    // A scope that resolved cleanly says nothing the ids do not, unless it
+    // signals a switch of project, which comes with an action.
+    if let Some(routing) = source
+        .get("project_routing")
+        .filter(|value| is_present(value))
+    {
+        let settled = routing.get("status").and_then(Value::as_str) == Some("confirmed")
+            && routing
+                .get("project_switch_signal")
+                .and_then(Value::as_bool)
+                != Some(true);
+        if !settled {
             kept.insert("project_routing".to_string(), routing.clone());
         }
     }
-    if let Some(scope) = source.get("resolved_scope") {
-        if scope.get("project_scope_status").and_then(Value::as_str) != Some("resolved")
-            && is_present(scope)
-        {
+    if let Some(scope) = source
+        .get("resolved_scope")
+        .filter(|value| is_present(value))
+    {
+        if scope.get("project_scope_status").and_then(Value::as_str) != Some("resolved") {
             kept.insert("resolved_scope".to_string(), scope.clone());
         }
     }
     // A brief that is ready is reference data; one that is missing asks this
     // session to write it.
-    if let Some(brief) = source.get("project_brief") {
-        if brief.get("status").and_then(Value::as_str) != Some("ready") && is_present(brief) {
+    if let Some(brief) = source
+        .get("project_brief")
+        .filter(|value| is_present(value))
+    {
+        if brief.get("status").and_then(Value::as_str) != Some("ready") {
             kept.insert("project_brief".to_string(), brief.clone());
         }
     }
-    if let Some(alerts) = source.get("scope_alerts").and_then(Value::as_array) {
-        let alerts: Vec<Value> = alerts
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|alert| json!(short(alert, ALERT_CHARS)))
-            .collect();
-        if !alerts.is_empty() {
-            kept.insert("scope_alerts".to_string(), Value::Array(alerts));
+    if let Some(view) = source.get("working_set") {
+        match working_set_ids(view) {
+            Some(ids) => {
+                if ids != *view {
+                    cut.push("working_set");
+                }
+                kept.insert("working_set".to_string(), ids);
+            }
+            None => {}
         }
-    }
-    if let Some(view) = source.get("working_set").and_then(working_set_ids) {
-        kept.insert("working_set".to_string(), view);
     }
     if let Some(count) = source
         .get("overdue_reminders_count")
@@ -275,140 +439,130 @@ pub(crate) fn compact_structured_with(
         kept.insert("overdue_reminders_count".to_string(), json!(count));
     }
 
-    // What is added while it fits, an item at a time. The closing `more`
-    // line is written last, so its room is set aside here.
-    let fits = |kept: &Map<String, Value>| {
-        estimate(&Value::Object(kept.clone()).to_string()) + MORE_LINE_TOKENS <= budget
-    };
-    let lessons: Vec<Value> = ["lesson_warnings", "high_priority_lessons"]
+    // 2, continued: every critical or high lesson, whole, and every decision
+    // that is flagged as conflicting.
+    let lessons = lessons_of(source);
+    let urgent = lessons
         .iter()
-        .filter_map(|key| source.get(*key).and_then(Value::as_array))
-        .flatten()
-        .filter_map(lesson_entry)
+        .take_while(|lesson| severity_rank(lesson) <= 1)
+        .count();
+    let mut shown_lessons: Vec<Value> = lessons[..urgent]
+        .iter()
+        .map(|lesson| lesson_entry(lesson))
         .collect();
-    let decisions: Vec<Value> = source
+    let decisions: Vec<&Value> = source
         .get("recent_decisions")
         .and_then(Value::as_array)
-        .map(|records| records.iter().filter_map(decision_entry).collect())
+        .map(|records| records.iter().collect())
         .unwrap_or_default();
-    // A lesson, then a decision, then the next lesson: neither list takes the
-    // room of the other. A list stops at its first entry that does not fit.
-    let lists = [
-        (
-            "lessons",
-            &["lesson_warnings", "high_priority_lessons"][..],
-            lessons,
-            MAX_LESSONS,
-        ),
-        (
-            "recent_decisions",
-            &["recent_decisions"][..],
-            decisions,
-            MAX_DECISIONS,
-        ),
-    ];
-    let mut full_lists = [false; 2];
-    for round in 0..MAX_LESSONS.max(MAX_DECISIONS) {
-        for (index, (key, _, entries, limit)) in lists.iter().enumerate() {
-            let Some(entry) = entries.get(round).filter(|_| round < *limit) else {
-                continue;
-            };
-            if full_lists[index] {
-                continue;
-            }
-            let before = kept.get(*key).cloned();
-            let mut shown = before
-                .as_ref()
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            shown.push(entry.clone());
-            kept.insert(key.to_string(), Value::Array(shown));
-            if !fits(&kept) {
-                full_lists[index] = true;
-                match before {
-                    Some(before) => kept.insert(key.to_string(), before),
-                    None => kept.remove(*key),
-                };
-            }
-        }
-    }
-    // Left out, or cut to a title and a sentence: the whole records are in the
-    // full answer.
-    for (_, sources, entries, _) in &lists {
-        if !entries.is_empty() {
-            cut.extend(
-                sources
-                    .iter()
-                    .copied()
-                    .filter(|name| source.contains_key(*name)),
-            );
-        }
-    }
-    if let Some(context) = source.get("context").and_then(Value::as_str) {
-        let context = context.trim();
-        if !context.is_empty() {
-            let shown = short(context, CONTEXT_CHARS);
-            let whole = shown == context;
-            kept.insert("context".to_string(), json!(shown));
-            if !fits(&kept) {
-                kept.remove("context");
-            }
-            if !whole || !kept.contains_key("context") {
-                cut.push("context");
-            }
-        }
-    }
+    let mut shown_decisions: Vec<Value> = if ask.decisions {
+        decisions.iter().map(|record| (*record).clone()).collect()
+    } else {
+        decisions
+            .iter()
+            .filter(|record| conflicts_of(record).is_some())
+            .filter_map(|record| decision_entry(record))
+            .collect()
+    };
 
-    // What answers the context hint is what the caller asked `init` for: its
-    // rows are kept, each excerpt cut short, on an allowance of their own, so
-    // they take no room from the lessons and decisions and those take none
-    // from them. Rows beyond the allowance are left to the full answer.
+    // 3. What the caller asked for.
+    if ask.recent_memory {
+        if let Some(memory) = source
+            .get("recent_memory")
+            .filter(|value| is_present(value))
+        {
+            kept.insert("recent_memory".to_string(), memory.clone());
+        }
+    }
     if let Some(relevant) = source
         .get("relevant_context")
         .filter(|value| is_present(value))
     {
-        let mut shortened = false;
-        let row = |row: &Value, shortened: &mut bool| {
-            let mut row = row.clone();
-            if let Some(excerpt) = row.get("excerpt").and_then(Value::as_str) {
-                let cut = short(excerpt, RELEVANT_EXCERPT_CHARS);
-                if cut != excerpt.trim() {
-                    *shortened = true;
-                }
-                row["excerpt"] = json!(cut);
-            }
-            row
-        };
-        let shown = match relevant {
-            Value::Array(rows) => {
-                let mut fitting: Vec<Value> = Vec::new();
-                for entry in rows {
-                    fitting.push(row(entry, &mut shortened));
-                    if estimate(&Value::Array(fitting.clone()).to_string())
-                        > RELEVANT_CONTEXT_TOKEN_BUDGET
+        match relevant.as_array() {
+            Some(rows) => {
+                let mut shown = (rows.clone(), false);
+                for chars in RELEVANT_EXCERPT_STEPS {
+                    shown = relevant_rows(rows, chars);
+                    if estimate(&Value::Array(shown.0.clone()).to_string())
+                        <= RELEVANT_CONTEXT_TOKEN_BUDGET
                     {
-                        fitting.pop();
-                        shortened = true;
                         break;
                     }
                 }
-                (!fitting.is_empty()).then_some(Value::Array(fitting))
+                if shown.1 {
+                    cut.push("relevant_context");
+                }
+                kept.insert("relevant_context".to_string(), Value::Array(shown.0));
             }
-            other if estimate(&other.to_string()) <= RELEVANT_CONTEXT_TOKEN_BUDGET => {
-                Some(other.clone())
+            None => {
+                kept.insert("relevant_context".to_string(), relevant.clone());
             }
-            _ => {
-                shortened = true;
-                None
-            }
-        };
-        if let Some(shown) = shown {
-            kept.insert("relevant_context".to_string(), shown);
         }
-        if shortened {
-            cut.push("relevant_context");
+    }
+
+    // 4. The other lessons and the newest decisions, while they fit: a
+    // lesson, then a decision, then the next lesson, so neither list takes
+    // the room of the other. A list stops at its first entry that does not
+    // fit. The closing `more` line is written last, so its room is set aside.
+    let place = |kept: &mut Map<String, Value>, lessons: &[Value], decisions: &[Value]| {
+        for (key, list) in [("lessons", lessons), ("recent_decisions", decisions)] {
+            if list.is_empty() {
+                kept.remove(key);
+            } else {
+                kept.insert(key.to_string(), Value::Array(list.to_vec()));
+            }
         }
+    };
+    place(&mut kept, &shown_lessons, &shown_decisions);
+    let fits = |kept: &Map<String, Value>| {
+        estimate(&Value::Object(kept.clone()).to_string()) + MORE_LINE_TOKENS <= budget
+    };
+    let other_lessons: Vec<Value> = lessons[urgent..]
+        .iter()
+        .take(MAX_OTHER_LESSONS)
+        .map(|lesson| lesson_entry(lesson))
+        .collect();
+    let other_decisions: Vec<Value> = if ask.decisions {
+        Vec::new()
+    } else {
+        decisions
+            .iter()
+            .filter(|record| conflicts_of(record).is_none())
+            .take(MAX_DECISIONS)
+            .filter_map(|record| decision_entry(record))
+            .collect()
+    };
+    let (mut lessons_open, mut decisions_open) = (true, true);
+    for round in 0..MAX_OTHER_LESSONS.max(MAX_DECISIONS) {
+        if let Some(entry) = other_lessons.get(round).filter(|_| lessons_open) {
+            shown_lessons.push(entry.clone());
+            place(&mut kept, &shown_lessons, &shown_decisions);
+            if !fits(&kept) {
+                shown_lessons.pop();
+                lessons_open = false;
+            }
+        }
+        if let Some(entry) = other_decisions.get(round).filter(|_| decisions_open) {
+            shown_decisions.push(entry.clone());
+            place(&mut kept, &shown_lessons, &shown_decisions);
+            if !fits(&kept) {
+                shown_decisions.pop();
+                decisions_open = false;
+            }
+        }
+    }
+    place(&mut kept, &shown_lessons, &shown_decisions);
+    // Lesson and decision records are abridged even when all of them are
+    // shown: the whole records are in the full answer.
+    if !lessons.is_empty() {
+        cut.extend(
+            ["lesson_warnings", "high_priority_lessons"]
+                .into_iter()
+                .filter(|name| source.get(*name).is_some_and(is_present)),
+        );
+    }
+    if !decisions.is_empty() && !ask.decisions {
+        cut.push("recent_decisions");
     }
 
     let mut left_out: Vec<&str> = source
@@ -429,6 +583,48 @@ pub(crate) fn compact_structured_with(
         );
     }
     Value::Object(kept)
+}
+
+/// Put the ids `init` resolved at the top level of `answer`, whatever the API
+/// echoed there: the hooks and the next calls read them from there. An id
+/// not given is taken from `full`: its `resolved_scope`, then the record of
+/// the workspace or project.
+pub(crate) fn with_resolved_ids(
+    answer: &mut Value,
+    full: &Value,
+    workspace_id: Option<String>,
+    project_id: Option<String>,
+    session_id: Option<String>,
+) {
+    let Some(fields) = answer.as_object_mut() else {
+        return;
+    };
+    for (key, record, id) in [
+        ("workspace_id", "workspace", workspace_id),
+        ("project_id", "project", project_id),
+    ] {
+        let found = id.map(Value::String).or_else(|| {
+            if fields.get(key).is_some_and(is_present) {
+                return None;
+            }
+            [
+                full.get("resolved_scope").and_then(|scope| scope.get(key)),
+                full.get(record).and_then(|record| record.get("id")),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|id| is_present(id))
+            .cloned()
+        });
+        if let Some(id) = found {
+            fields.insert(key.to_string(), id);
+        }
+    }
+    if let Some(id) = session_id {
+        if !fields.get("session_id").is_some_and(is_present) {
+            fields.insert("session_id".to_string(), Value::String(id));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -470,8 +666,12 @@ mod tests {
                 "title": format!("Lesson {number}: run the migration check before the deploy step, not after it"),
                 "trigger": "A deploy went out with a migration that had not been checked against the replica. ".repeat(4),
                 "impact": "Forty minutes of failed writes on the replica while the migration was rolled back. ".repeat(3),
-                "prevention": "Run the migration check against the replica first and read its whole output; only then start the deploy step, and stop at the first warning it prints. ".repeat(3),
-                "severity": "critical",
+                "prevention": if number == 1 {
+                    "Run the migration check against the replica first; only then start the deploy step.".to_string()
+                } else {
+                    "Run the migration check against the replica first and read its whole output. Only then start the deploy step, and stop at the first warning it prints. ".repeat(3)
+                },
+                "severity": if number == 1 { "critical" } else { "medium" },
                 "keywords": ["deploy", "migration", "replica"],
                 "created_at": "2026-01-02T03:04:05Z",
             },
@@ -541,7 +741,7 @@ mod tests {
     #[test]
     fn it_keeps_what_the_next_calls_and_the_hooks_read() {
         let full = full_answer();
-        let compact = compact_structured(&full);
+        let compact = compact_structured(&full, InitAsk::default());
         for key in [
             "workspace_id",
             "project_id",
@@ -551,32 +751,37 @@ mod tests {
         ] {
             assert_eq!(compact[key], full[key], "{key}");
         }
-        // The ids are said once, at the top level.
-        assert_eq!(compact["workspace"], json!({"name": "Example Team"}));
-        assert_eq!(compact["project"], json!({"name": "app"}));
-        let mut unresolved = full.clone();
-        unresolved.as_object_mut().unwrap().remove("project_id");
+        // A reader of the nested records still finds the id and the name.
         assert_eq!(
-            compact_structured(&unresolved)["project"],
-            json!({"id": PROJECT, "name": "app"})
+            compact["workspace"],
+            json!({"id": WORKSPACE, "name": "Example Team"})
         );
+        assert_eq!(compact["project"], json!({"id": PROJECT, "name": "app"}));
         assert_eq!(compact["overdue_reminders_count"], json!(1));
         // A settled scope is the ids themselves.
         assert!(compact.get("project_routing").is_none());
         assert!(compact.get("resolved_scope").is_none());
-        // Lessons and decisions: the newest, each short.
+        // Lessons, most severe first, and the newest decisions, each short.
         let lessons = compact["lessons"].as_array().expect("lessons");
-        assert!(!lessons.is_empty() && lessons.len() <= MAX_LESSONS);
+        assert!(!lessons.is_empty() && lessons.len() <= 1 + MAX_OTHER_LESSONS);
         assert_eq!(lessons[0]["severity"], json!("critical"));
+        for lesson in &lessons[1..] {
+            let prevention = lesson["prevention"].as_str().unwrap();
+            // Whole sentences only.
+            assert!(
+                prevention.chars().count() <= LESSON_CHARS + 2,
+                "{prevention}"
+            );
+            assert!(prevention.ends_with(". …"), "{prevention}");
+        }
         assert!(lessons[0]["title"]
             .as_str()
             .unwrap()
             .starts_with("Lesson 1:"));
-        assert!(lessons[0]["prevention"].as_str().unwrap().chars().count() <= LESSON_CHARS);
         assert!(lessons[0].get("trigger").is_none());
         let decisions = compact["recent_decisions"].as_array().expect("decisions");
         assert!(!decisions.is_empty() && decisions.len() <= MAX_DECISIONS);
-        assert_eq!(decisions[0]["id"], json!("d0000001"));
+        assert_eq!(decisions[0]["id"], full["recent_decisions"][0]["id"]);
         assert!(decisions[0].get("content").is_none());
         // What was left out is named, with the call that returns it.
         let more = compact["more"].as_str().expect("more");
@@ -614,18 +819,21 @@ mod tests {
             "related": [{"project_id": WORKSPACE, "project_name": "api", "sources": ["message"], "path": "/home/dev/api"}],
             "suggested": [{"project_id": SESSION, "project_name": "web"}],
         });
-        let compact = compact_structured(&full);
+        let compact = compact_structured(&full, InitAsk::default());
         assert_eq!(compact["project_routing"], full["project_routing"]);
         assert_eq!(compact["resolved_scope"], full["resolved_scope"]);
-        let alert = compact["scope_alerts"][0].as_str().unwrap();
-        assert!(alert.starts_with("[SCOPE_MISMATCH]") && alert.chars().count() <= ALERT_CHARS);
+        // An alert is never cut: its remedy is at its end.
+        assert_eq!(compact["scope_alerts"], full["scope_alerts"]);
         assert_eq!(
             compact["working_set"],
             json!({
                 "primary": {"project_id": PROJECT, "project_name": "app"},
                 "related": [{"project_id": WORKSPACE, "project_name": "api"}],
+                "suggested": [{"project_id": SESSION, "project_name": "web"}],
             })
         );
+        // Its paths and sources are in the full answer, and `more` says so.
+        assert!(compact["more"].as_str().unwrap().contains("working_set"));
     }
 
     fn relevant_row(number: usize) -> Value {
@@ -666,20 +874,16 @@ mod tests {
                     assert_eq!(shown[key], sent[key], "{name} {key}");
                 }
                 let excerpt = shown["excerpt"].as_str().unwrap();
-                assert_eq!(excerpt.chars().count(), RELEVANT_EXCERPT_CHARS, "{name}");
+                assert_eq!(excerpt.chars().count(), RELEVANT_EXCERPT_STEPS[0], "{name}");
                 assert!(excerpt.ends_with('…'));
                 assert!(sent["excerpt"]
                     .as_str()
                     .unwrap()
                     .starts_with(excerpt.trim_end_matches('…')));
             }
-            // The rows take no room from the lessons and decisions.
-            assert!(compact["lessons"]
-                .as_array()
-                .is_some_and(|lessons| !lessons.is_empty()));
-            assert!(compact["recent_decisions"]
-                .as_array()
-                .is_some_and(|rows| !rows.is_empty()));
+            // The rows come before the lessons and decisions that are not
+            // urgent; the critical lesson is there with them.
+            assert_eq!(compact["lessons"][0]["severity"], "critical", "{name}");
             // The whole excerpts are in the full answer, and `more` says so.
             assert!(compact["more"]
                 .as_str()
@@ -704,11 +908,12 @@ mod tests {
         full["relevant_context"] = Value::Array((1..=9).map(relevant_row).collect());
         let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, o200k);
         let shown = compact["relevant_context"].as_array().expect("rows");
-        assert!(shown.len() >= 3 && shown.len() < 9, "{}", shown.len());
-        assert_eq!(shown[0]["id"], relevant_row(1)["id"]);
-        assert!(
-            o200k(&compact.to_string())
-                <= INIT_DEFAULT_TOKEN_BUDGET + RELEVANT_CONTEXT_TOKEN_BUDGET
+        // Rows are never dropped: the excerpts go down to their shortest.
+        assert_eq!(shown.len(), 9);
+        assert_eq!(shown[8]["id"], relevant_row(9)["id"]);
+        assert_eq!(
+            shown[0]["excerpt"].as_str().unwrap().chars().count(),
+            RELEVANT_EXCERPT_STEPS[RELEVANT_EXCERPT_STEPS.len() - 1]
         );
     }
 
@@ -719,7 +924,12 @@ mod tests {
         for key in ["workspace_id", "project_id", "session_id", "resume_hint"] {
             assert_eq!(compact[key], full[key], "{key}");
         }
-        assert!(compact.get("lessons").is_none(), "{compact}");
+        // The critical lesson stays; the others and the decisions give way.
+        assert_eq!(
+            compact["lessons"].as_array().map(Vec::len),
+            Some(1),
+            "{compact}"
+        );
         assert!(compact.get("recent_decisions").is_none(), "{compact}");
         let more = compact["more"].as_str().unwrap();
         assert!(more.contains("lesson_warnings") && more.contains("recent_decisions"));
@@ -728,7 +938,7 @@ mod tests {
     #[test]
     fn a_small_answer_is_returned_whole_and_says_nothing_of_more() {
         let small = json!({"workspace_id": WORKSPACE, "project_id": PROJECT, "session_id": SESSION, "cached": true});
-        assert_eq!(compact_structured(&small), small);
+        assert_eq!(compact_structured(&small, InitAsk::default()), small);
     }
 
     #[test]
@@ -748,7 +958,11 @@ mod tests {
         let cut = short("ünïcödé text that goes on", 8);
         assert_eq!(cut.chars().count(), 8);
         assert!(cut.ends_with('…'));
+        assert_eq!(cut_graphemes("fits", 4), None);
+        assert_eq!(short_sentences("One. Two is longer. Three.", 12), "One. …");
+        assert_eq!(short_sentences("One. Two.", 20), "One. Two.");
     }
+
     /// A working set with a suggestion and no related project is still sent:
     /// the hook replaces its list with it, and so forgets a project that left.
     #[test]
@@ -825,9 +1039,18 @@ mod tests {
     fn excerpt_cut_keeps_combining_and_zwj_clusters() {
         let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
         for cluster in ["e\u{0301}", family] {
+            // The cluster is the last character kept, or the first one left out.
+            let kept = cut_graphemes(&format!("{}{cluster}bbb", "a".repeat(158)), 160).unwrap();
+            assert_eq!(kept, format!("{}{cluster}…", "a".repeat(158)));
+            let left = cut_graphemes(&format!("{}{cluster}bbb", "a".repeat(159)), 160).unwrap();
+            assert_eq!(left, format!("{}…", "a".repeat(159)));
             let excerpt = format!("{}{cluster}{}", "a".repeat(158), "b".repeat(100));
             let mut full = full_answer();
-            full["relevant_context"] = json!([multilingual_row(1, excerpt)]);
+            full["relevant_context"] = json!([
+                multilingual_row(1, excerpt.repeat(3)),
+                multilingual_row(2, excerpt.repeat(3)),
+                multilingual_row(3, excerpt.repeat(3)),
+            ]);
             let compact = compact_structured_with(&full, INIT_DEFAULT_TOKEN_BUDGET, o200k);
             let shown = compact["relevant_context"][0]["excerpt"].as_str().unwrap();
             let body = shown.strip_suffix('…').expect("an ellipsis");

@@ -2197,20 +2197,24 @@ mod tests {
             "the checkout is linked"
         );
 
-        let started = std::time::Instant::now();
-        let recorded = record_written_files(cwd, &paths).await;
-        let mut jobs = Vec::new();
-        send_recorded_edits(cwd, recorded, |job| {
-            jobs.push(job.clone());
-            true
+        // Whether the hook went to the network is told by the API, not by the
+        // clock: a connection to it is completed by the system and waits to
+        // be accepted, so a hook that called it leaves one behind, and one
+        // that waited for its answer would wait forever. The bound only
+        // catches that hang; a busy host takes far less.
+        let jobs = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            let recorded = record_written_files(cwd, &paths).await;
+            let mut jobs = Vec::new();
+            send_recorded_edits(cwd, recorded, |job| {
+                jobs.push(job.clone());
+                true
+            })
+            .await;
+            jobs
         })
-        .await;
-        let took = started.elapsed();
+        .await
+        .expect("the edit hook waited on the API, which never answers");
 
-        assert!(
-            took < std::time::Duration::from_millis(750),
-            "the edit waited {took:?}"
-        );
         assert!(
             matches!(api.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
             "the edit hook called the API"

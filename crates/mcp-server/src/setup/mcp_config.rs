@@ -19,7 +19,7 @@ use super::editors::Editor;
 
 const DEFAULT_TOOLSET: &str = "complete";
 const DEFAULT_OUTPUT_FORMAT: &str = "compact";
-const DEFAULT_SEARCH_LIMIT: &str = "15";
+const DEFAULT_SEARCH_LIMIT: &str = mcp_types::config::SETUP_SEARCH_LIMIT;
 const DEFAULT_SEARCH_MAX_CHARS: &str = "2400";
 const DEFAULT_REMOTE_MCP_URL: &str = "https://mcp.contextstream.io/mcp";
 const DEFAULT_REMOTE_CONTEXT_MODE: &str = "fast";

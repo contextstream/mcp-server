@@ -6706,6 +6706,24 @@ mod tests {
             );
         }
 
+        /// The header setup writes into a hosted client reaches the search as
+        /// setup's own limit, which the search reads as the default.
+        #[test]
+        fn the_search_limit_header_setup_writes_reaches_the_search() {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-contextstream-search-limit",
+                mcp_types::config::SETUP_SEARCH_LIMIT.parse().unwrap(),
+            );
+            let override_config = extract_config_override(&headers).expect("config override");
+            let effective = mcp_types::Config::default().apply_override(&override_config);
+            assert_eq!(
+                effective.search_limit.to_string(),
+                mcp_types::config::SETUP_SEARCH_LIMIT
+            );
+            assert!(effective.search_limit_configured);
+        }
+
         #[test]
         fn test_extract_config_override_reads_the_go_ahead_header_to_the_safe_side() {
             let mut headers = HeaderMap::new();

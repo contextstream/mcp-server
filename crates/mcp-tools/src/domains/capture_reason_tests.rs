@@ -646,10 +646,44 @@ fn secret_decision() -> Value {
            "rationale": SECRET_RATIONALE, "alternatives": [SECRET_ALTERNATIVE]})
 }
 
+/// Runs the test `test` (of this module) again in a child process of its
+/// own, and checks that it passed: for a test that reads what is logged.
+/// Whether a log site is on is decided for the whole process, so a test
+/// running beside it in the same process can switch off the lines it
+/// captures. True in the child, which runs the test's body.
+fn in_a_process_of_its_own(test: &str) -> bool {
+    const CHILD: &str = "CONTEXTSTREAM_CAPTURE_LOG_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            &format!("domains::capture_reason_tests::{test}"),
+            "--test-threads",
+            "1",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .expect("the child process runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{test}:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 #[tokio::test]
 async fn a_capture_is_logged_by_its_route_and_size_never_by_its_text() {
     // With debug logging on, the whole request body was logged: a personal
     // decision's rationale and alternatives went to stderr.
+    // What is logged is read in a process where no other test runs.
+    if !in_a_process_of_its_own("a_capture_is_logged_by_its_route_and_size_never_by_its_text") {
+        return;
+    }
     for (through, route, api) in [
         (
             Through::CaptureTool,

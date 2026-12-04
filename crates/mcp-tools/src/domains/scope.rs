@@ -1192,6 +1192,74 @@ pub fn resolve_to_absolute_path(relative_path: &str, folder_path: &str) -> Optio
     Some(absolute)
 }
 
+/// [`resolve_search_paths`] for rows that are the index's answer (exhaustive
+/// and refactor): the folder joined to the index's own path, as it gave it,
+/// with no rewrite. A row that names a project other than `searched_project`
+/// keeps the index's path: it is another project's file. With
+/// `look_on_disk` (a process that may read the folder, which is then the
+/// searched project's indexed root) a path is joined only when the joined
+/// path is a file there that stays inside the folder once `..` and symbolic
+/// links are resolved; without it (the hosted server, where the folder is the
+/// client's) the path is joined as it is and the disk is never read. An absolute path,
+/// and any path not joined, stays exactly as the index gave it, with its
+/// location. No row is dropped and the total is untouched.
+pub fn resolve_search_paths_keeping_rows(
+    response: &mut SearchResponse,
+    folder_path: &str,
+    searched_project: Option<&str>,
+    look_on_disk: bool,
+) {
+    let Some(root) = usable_folder_root(folder_path) else {
+        return;
+    };
+    let root = Path::new(root);
+    let canonical_root = look_on_disk
+        .then(|| std::fs::canonicalize(root).ok())
+        .flatten();
+    let joined = |path: &str| -> Option<String> {
+        let relative = Path::new(path);
+        if path.trim().is_empty() || relative.is_absolute() || is_windows_absolute_path(path) {
+            return None;
+        }
+        let joined = root.join(relative);
+        let inside = || {
+            canonical_root.as_deref().is_some_and(|canonical_root| {
+                std::fs::canonicalize(&joined)
+                    .is_ok_and(|canonical| canonical.starts_with(canonical_root))
+            })
+        };
+        (!look_on_disk || (joined.is_file() && inside()))
+            .then(|| joined.to_string_lossy().to_string())
+    };
+    for result in &mut response.results {
+        let row_project = result.project_id.as_deref().or_else(|| {
+            result
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("project_id"))
+                .and_then(serde_json::Value::as_str)
+        });
+        if row_project.is_some_and(|project| {
+            searched_project.is_none_or(|searched| !project.trim().eq_ignore_ascii_case(searched))
+        }) {
+            continue;
+        }
+        let Some(absolute) = result.file_path.as_deref().and_then(&joined) else {
+            continue;
+        };
+        result.location = Some(match result.start_line {
+            Some(line) if line > 0 => format!("{absolute}:{line}"),
+            _ => absolute.clone(),
+        });
+        result.file_path = Some(absolute);
+    }
+    for path in &mut response.paths {
+        if let Some(absolute) = joined(path) {
+            *path = absolute;
+        }
+    }
+}
+
 /// Resolve all paths in a search response to absolute local paths.
 /// Drops paths that cannot be resolved and returns diagnostics about dropped paths.
 pub fn resolve_search_paths(response: &mut SearchResponse, folder_path: &str) -> Vec<String> {

@@ -269,6 +269,7 @@ impl TestFixtures {
             auto_hide_integrations: false,
             capsule_enabled: false,
             search_limit: 10,
+            search_limit_configured: false,
             search_max_chars: 500,
             transcripts_enabled: false,
             hook_transcripts_enabled: false,

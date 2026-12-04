@@ -11,6 +11,12 @@ pub const DEFAULT_API_URL: &str = "https://api.contextstream.io";
 /// MCP server version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The search limit setup writes into every client it configures: into a
+/// local server's `CONTEXTSTREAM_SEARCH_LIMIT` and a hosted client's
+/// `X-ContextStream-Search-Limit` header. A search that sees this value
+/// cannot tell it from a limit a person chose to be the same.
+pub const SETUP_SEARCH_LIMIT: &str = "15";
+
 /// Server configuration loaded from environment variables or config file.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -89,6 +95,13 @@ pub struct Config {
     /// Default search result limit
     #[serde(default = "default_search_limit")]
     pub search_limit: usize,
+
+    /// Whether `search_limit` was set (by the environment or a request-scoped
+    /// override) rather than left at its default. A limit set to a value
+    /// other than [`SETUP_SEARCH_LIMIT`] bounds every search's first page;
+    /// otherwise exact-text searches ask for more.
+    #[serde(default)]
+    pub search_limit_configured: bool,
 
     /// Maximum characters per search result
     #[serde(default = "default_search_max_chars")]
@@ -177,6 +190,7 @@ impl std::fmt::Debug for Config {
             .field("auto_hide_integrations", &self.auto_hide_integrations)
             .field("capsule_enabled", &self.capsule_enabled)
             .field("search_limit", &self.search_limit)
+            .field("search_limit_configured", &self.search_limit_configured)
             .field("search_max_chars", &self.search_max_chars)
             .field("transcripts_enabled", &self.transcripts_enabled)
             .field("hook_transcripts_enabled", &self.hook_transcripts_enabled)
@@ -221,6 +235,7 @@ impl Default for Config {
                 .map(|value| !matches!(value.as_str(), "0" | "false" | "FALSE" | "no" | "off"))
                 .unwrap_or(true),
             search_limit: 10,
+            search_limit_configured: false,
             search_max_chars: 800,
             transcripts_enabled: false,
             hook_transcripts_enabled: false,
@@ -304,6 +319,7 @@ impl Config {
         }
         if let Some(value) = override_config.search_limit {
             next.search_limit = value;
+            next.search_limit_configured = true;
         }
         if let Some(value) = override_config.search_max_chars {
             next.search_max_chars = value;

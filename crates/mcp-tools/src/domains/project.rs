@@ -2193,6 +2193,8 @@ impl ProjectTool {
                     .as_deref()
                     .or(mapping_workspace_name.as_deref())
                     .unwrap_or("Workspace");
+                #[cfg(test)]
+                assert_a_test_home();
                 mcp_session::auto_init::establish_folder_binding(
                     &path,
                     ws,
@@ -2687,6 +2689,26 @@ fn handled_as_index(mut result: ToolResult) -> ToolResult {
     result
 }
 
+/// In the mcp-tools test binary a checkout is bound, or a mapping written or
+/// removed, only in a child process whose home is a temporary folder: a test
+/// that gets here otherwise fails at once, before it writes the real home.
+#[cfg(test)]
+fn assert_a_test_home() {
+    let home = if cfg!(windows) {
+        std::env::var_os("USERPROFILE")
+    } else {
+        std::env::var_os("HOME")
+    };
+    let canonical =
+        |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let temp = canonical(&std::env::temp_dir());
+    assert!(
+        home.map(std::path::PathBuf::from)
+            .is_some_and(|home| canonical(&home).starts_with(&temp)),
+        "a test bound a checkout or wrote a mapping outside a child process whose home is a temporary folder"
+    );
+}
+
 /// Routing summary advertised as the tool description (<= 1024 chars).
 const PROJECT_TOOL_DESCRIPTION: &str = "Project management. Actions: list, get, create, update, index (preferred hosted workflow via the managed sync bridge; requires_sync_bridge means repair the bridge while keeping hosted MCP), ingest_local (direct indexing only when this process can read the folder; on hosted MCP it is handled as index), index_status, index_history, overview, statistics, files, recent_changes, brief / brief_update / brief_refresh (the project brief every session starts with), working_set (related projects for cross-project work), team_projects. forget_local (stop this machine re-indexing a folder; server data untouched). To delete or purge a project, merge or combine two, or de-index paths, use the `delete` tool (action=\"project.delete\", \"project.purge\", \"project.merge\", \"project.combine\" or \"project.remove_paths\"). Full action reference: the `action` parameter.";
 
@@ -2891,6 +2913,8 @@ impl ToolHandler for ProjectTool {
                 let ingest_state_pruned = retirement.as_ref().is_some_and(|state| state.state_pruned);
                 // Both local writes run before any cancellation point. The lease
                 // spans pruning and binding removal so ingest cannot intervene.
+                #[cfg(test)]
+                assert_a_test_home();
                 let local_config_cleared =
                     mcp_session::auto_init::clear_local_config_project(&target).await;
                 if retirement.is_some() && !local_config_cleared {

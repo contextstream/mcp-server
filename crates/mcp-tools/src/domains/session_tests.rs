@@ -8006,6 +8006,7 @@ mod init_scope_resolution_tests {
             let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
             cmd.args(["--exact", TEST, "--nocapture"])
                 .env("HOME", home)
+                .env("USERPROFILE", home)
                 .env(CHILD, fixture.to_string())
                 .env("CONTEXTSTREAM_GIT_CAPTURE", "off")
                 .kill_on_drop(true);

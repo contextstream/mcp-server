@@ -54,7 +54,7 @@ GITHUB_UPLOADS = "https://uploads.github.com"
 NPM_PACKAGE = "@contextstream/mcp-server"
 NPM_REGISTRY = "https://registry.npmjs.org"
 MCP_REGISTRY = "https://registry.modelcontextprotocol.io"
-R2_PUBLIC = "https://pub-68429b9f7857416c9484b75bf1887b96.r2.dev/mcp"
+R2_PUBLIC = "https://cs.contextstream.io/mcp"
 HOSTED_HEALTH = "https://mcp.contextstream.io/health"
 TAGGER = ("ContextStream MCP release", "noreply@contextstream.io")
 

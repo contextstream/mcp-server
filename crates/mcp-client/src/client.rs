@@ -2476,8 +2476,7 @@ const DOCS_LIST_CACHE_PREFIX: &str = "docs:list:";
 const DOCS_GET_CACHE_PREFIX: &str = "docs:get:";
 const SEARCH_CACHE_PREFIX: &str = "search:";
 const INTEGRATION_STATUS_CACHE_PREFIX: &str = "integration_status:";
-const PUBLIC_MCP_RELEASE_MANIFEST_URL: &str =
-    "https://pub-68429b9f7857416c9484b75bf1887b96.r2.dev/mcp/latest/version.json";
+const PUBLIC_MCP_RELEASE_MANIFEST_URL: &str = "https://cs.contextstream.io/mcp/latest/version.json";
 
 fn nonempty_metadata_string(
     metadata: &serde_json::Map<String, serde_json::Value>,

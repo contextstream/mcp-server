@@ -51,8 +51,7 @@ const VALID_CATEGORIES: &[&str] = &[
 
 /// Valid output formats.
 const VALID_FORMATS: &[&str] = &["grouped", "minimal", "full"];
-const PUBLIC_MCP_RELEASE_MANIFEST_URL: &str =
-    "https://pub-68429b9f7857416c9484b75bf1887b96.r2.dev/mcp/latest/version.json";
+const PUBLIC_MCP_RELEASE_MANIFEST_URL: &str = "https://cs.contextstream.io/mcp/latest/version.json";
 
 /// Valid rule modes.
 const VALID_MODES: &[&str] = &["minimal", "full", "bootstrap"];

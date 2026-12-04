@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Release downloads come from `https://cs.contextstream.io/mcp`, the release bucket's own domain, not its rate-limited `r2.dev` address.** That address is Cloudflare's development address for a bucket, and downloads from it often crawled: from one host, 10 of 25 downloads of the 44.8 MB 1.0.142 binary ran at 0.1 to 1 MB/s, taking from 44 s to over two minutes. The npm launcher gives up on a download after 30 s and `contextstream-mcp update` on Windows after 120 s, so both could fail. The same file from the bucket's own domain took 0.3 to 0.9 s each time. This covers `update`'s version check and its Windows download, the npm launcher, the version checks of `help` and `session`, `release-install.sh` and the release's own check of the published files. On Linux and macOS, `update` runs the installer from contextstream.io, which changes separately.
+
 ## 1.0.143
 
 - `search` in auto mode answers who calls a function from the code graph: the questions "who calls X", "what calls X", "callers of X", "find callers of X", "where is X called (from)" and "where do we call X", with X written as code (`parse()`, `handle_request`, `CheckPullMergeable`, or a graph id such as `store/repo.go::Repo.Save`). The answer lists each caller with its file and the line where the caller is defined, covers the session's own project only and says so, and its structured half carries `source: "code_graph"`. On a local checkout the graph is asked only when the checkout's own config binds its root to that project (linking the folder or indexing it writes that; a git worktree or a submodule inside another checkout is a checkout of its own), and the answer's paths are relative to that root. Everything else is the ordinary search, as before: any other question, a request that names another project or a mode other than `auto`, a format other than `minimal`, `explain: true`, and every answer the graph cannot give for sure.

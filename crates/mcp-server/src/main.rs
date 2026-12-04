@@ -3750,8 +3750,7 @@ fn unknown_latest_version(check_only: bool) -> &'static str {
 }
 
 async fn run_update(check_only: bool, force: bool, remote: bool) -> Result<()> {
-    const LATEST_VERSION_URL: &str =
-        "https://pub-68429b9f7857416c9484b75bf1887b96.r2.dev/mcp/latest/version.json";
+    const LATEST_VERSION_URL: &str = "https://cs.contextstream.io/mcp/latest/version.json";
     const SETUP_URL: &str = "https://contextstream.io/scripts/mcp.sh";
 
     let launcher_managed = std::env::var("CONTEXTSTREAM_DISABLE_SELF_UPDATE")
@@ -3996,10 +3995,13 @@ fn post_update_refresh_skipped_note(latest: &str) -> String {
 
 /// Download and install binary directly from CDN (used on Windows).
 ///
-/// Downloads the platform-appropriate binary from the R2 CDN and installs it
+/// Downloads the platform-appropriate binary from the release bucket and installs it
 /// to the expected location. On Windows, handles the case where the target
 /// binary may be locked by renaming it first.
-const MCP_RELEASE_BASE_URL: &str = "https://pub-68429b9f7857416c9484b75bf1887b96.r2.dev/mcp";
+///
+/// The bucket is read through its own domain: its r2.dev address is rate-limited, and a
+/// download from it often ran at 0.1 to 1 MB/s, slower than this download's 120 s allow.
+const MCP_RELEASE_BASE_URL: &str = "https://cs.contextstream.io/mcp";
 
 fn release_binary_url(version: &str, file_name: &str) -> String {
     let channel = if version.is_empty() {

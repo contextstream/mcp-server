@@ -20,8 +20,9 @@ const packagePath = fileURLToPath(new URL("../package.json", import.meta.url));
 const packageMetadata = JSON.parse(await readFile(packagePath, "utf8"));
 
 export const PACKAGE_VERSION = packageMetadata.version;
-export const RELEASE_ROOT =
-  "https://pub-68429b9f7857416c9484b75bf1887b96.r2.dev/";
+// The release bucket through its own domain: its r2.dev address is rate-limited, and a download
+// from it often ran at 0.1 to 1 MB/s, slower than FETCH_TIMEOUT_MS allows.
+export const RELEASE_ROOT = "https://cs.contextstream.io/";
 
 const MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 30_000;

@@ -1854,8 +1854,7 @@ fn expected_install_path_bg() -> String {
 /// Background version check against the version manifest.
 /// If a newer version is available, triggers auto-update.
 async fn check_version_manifest() {
-    const LATEST_VERSION_URL: &str =
-        "https://pub-68429b9f7857416c9484b75bf1887b96.r2.dev/mcp/latest/version.json";
+    const LATEST_VERSION_URL: &str = "https://cs.contextstream.io/mcp/latest/version.json";
 
     let client = match mcp_client::http::update_client_builder()
         .timeout(Duration::from_secs(10))

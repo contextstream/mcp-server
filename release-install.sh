@@ -3,7 +3,7 @@
 set -euo pipefail
 
 SETUP_URL="https://contextstream.io/scripts/mcp.sh"
-LATEST_VERSION_URL="https://pub-68429b9f7857416c9484b75bf1887b96.r2.dev/mcp/latest/version.json"
+LATEST_VERSION_URL="https://cs.contextstream.io/mcp/latest/version.json"
 EXPECTED_PATH="/usr/local/bin/contextstream-mcp"
 BINARY_NAME="contextstream-mcp"
 INSTALL_BIN_DIR="/usr/local/bin"

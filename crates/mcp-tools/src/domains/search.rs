@@ -13733,6 +13733,11 @@ fn should_retry_keyword_with_symbol_modes(query: &str) -> bool {
 /// Send the file at `target_path` of the checkout at `path_for_log` again,
 /// in the background, once its binding to the project and workspace is
 /// checked again.
+///
+/// The repair reads git and waits for local index state another process may
+/// hold (up to 10 s), and such a wait blocks the thread it runs on. It runs
+/// on a blocking thread, so the server's async workers stay free for the
+/// other tool calls.
 fn spawn_targeted_reingest(
     client: ContextStreamClient,
     project_id: Uuid,
@@ -13740,60 +13745,63 @@ fn spawn_targeted_reingest(
     path_for_log: String,
     target_path: String,
 ) {
-    tokio::spawn(async move {
-        let Some(_) = validated_checkout_content_workspace(
-            &client,
-            &path_for_log,
-            Some(bound_workspace_id),
-            project_id,
-            "targeted_reingest",
-        )
-        .await
-        else {
-            return;
-        };
-        let (files, deleted_paths) =
-            match ContextStreamClient::targeted_text_file_decision(&path_for_log, &target_path) {
-                TargetedFileDecision::Upload(payload) => (vec![payload], Vec::new()),
-                TargetedFileDecision::Delete(path) => (Vec::new(), vec![path]),
-                TargetedFileDecision::Reject => return,
-            };
-        if mcp_session::auto_init::checkout_binding_workspace(&path_for_log, project_id)
-            != Some(bound_workspace_id)
-        {
-            tracing::warn!(
-                path = %path_for_log,
-                project_id = %project_id,
-                "targeted search repair skipped because checkout identity changed while reading the payload"
-            );
-            return;
-        }
-        match client
-            .ingest_files_from_hook(
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        runtime.block_on(async move {
+            let Some(_) = validated_checkout_content_workspace(
+                &client,
+                &path_for_log,
+                Some(bound_workspace_id),
                 project_id,
-                bound_workspace_id,
-                files,
-                deleted_paths,
-                true,
-                Some("targeted_reingest"),
-                Some(&path_for_log),
-                false,
-                false,
+                "targeted_reingest",
             )
             .await
-        {
-            Ok(result) => {
-                let files = result.files_indexed;
-                tracing::debug!(
-                    "targeted re-index completed: {} files indexed from {}",
-                    files,
-                    path_for_log
+            else {
+                return;
+            };
+            let (files, deleted_paths) =
+                match ContextStreamClient::targeted_text_file_decision(&path_for_log, &target_path) {
+                    TargetedFileDecision::Upload(payload) => (vec![payload], Vec::new()),
+                    TargetedFileDecision::Delete(path) => (Vec::new(), vec![path]),
+                    TargetedFileDecision::Reject => return,
+                };
+            if mcp_session::auto_init::checkout_binding_workspace(&path_for_log, project_id)
+                != Some(bound_workspace_id)
+            {
+                tracing::warn!(
+                    path = %path_for_log,
+                    project_id = %project_id,
+                    "targeted search repair skipped because checkout identity changed while reading the payload"
                 );
+                return;
             }
-            Err(err) => {
-                tracing::debug!("targeted re-index failed for {}: {}", path_for_log, err);
+            match client
+                .ingest_files_from_hook(
+                    project_id,
+                    bound_workspace_id,
+                    files,
+                    deleted_paths,
+                    true,
+                    Some("targeted_reingest"),
+                    Some(&path_for_log),
+                    false,
+                    false,
+                )
+                .await
+            {
+                Ok(result) => {
+                    let files = result.files_indexed;
+                    tracing::debug!(
+                        "targeted re-index completed: {} files indexed from {}",
+                        files,
+                        path_for_log
+                    );
+                }
+                Err(err) => {
+                    tracing::debug!("targeted re-index failed for {}: {}", path_for_log, err);
+                }
             }
-        }
+        })
     });
 }
 

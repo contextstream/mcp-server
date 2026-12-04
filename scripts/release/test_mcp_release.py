@@ -4,13 +4,16 @@ binaries and the time on every line."""
 from __future__ import annotations
 
 import contextlib
+import datetime
 import hashlib
+import importlib.util
 import io
 import json
 import struct
 import sys
 import tempfile
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -706,6 +709,104 @@ class CompiledInFilesAreTracked(unittest.TestCase):
             real_builds[0],
             "real gateway build must remove any cached dummy binary before compiling",
         )
+
+
+class LatestFilesAreNeverCached(unittest.TestCase):
+    """The public route to the bucket, https://cs.contextstream.io/mcp, is a Cloudflare zone, and Cloudflare keeps an .exe
+    for an hour unless the object says otherwise. mcp/latest/ is replaced at every release, so its objects carry
+    Cache-Control: no-cache, no-store, must-revalidate, as ContextCode's cs/latest/ objects do (they answer
+    cf-cache-status BYPASS). Without it latest/contextstream-mcp-win-x64.exe stayed the previous release's for up to an
+    hour, and 1.0.145's verify failed twice (coordination 1a748837). The files under v<version>/ never change and keep
+    the default."""
+
+    NO_STORE = "no-cache, no-store, must-revalidate"
+    BASE = "https://bucket.example.invalid/releases"
+    PLAIN = "host;x-amz-content-sha256;x-amz-date"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dist = Path(self._tmp.name)
+        for name in release.PAYLOAD:
+            (self.dist / name).write_bytes(b"1.0.31 " + name.encode())
+        (self.dist / "version.json").write_bytes(json.dumps({"version": "1.0.31"}).encode())
+        self.objects = {"mcp/latest/" + name: b"1.0.30 " + name.encode() for name in release.PAYLOAD}
+        self.objects["mcp/latest/version.json"] = json.dumps({"version": "1.0.30"}).encode()
+        self.requests = []
+        environment = {"MCP_RELEASE_R2_BUCKET_URL": self.BASE, "MCP_RELEASE_R2_ACCESS_KEY_ID": "AKIDEXAMPLE",
+                       "MCP_RELEASE_R2_SECRET_ACCESS_KEY": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"}
+        for patch in (mock.patch.dict(release.os.environ, environment),
+                      mock.patch.object(release, "http", self.http),
+                      mock.patch.object(release, "r2_public", lambda path: (self.dist / Path(path).name).read_bytes()),
+                      mock.patch.object(release.time, "sleep", lambda seconds: None)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def http(self, method, url, data=None, headers=None, attempts=4, timeout=120):
+        key = urllib.parse.unquote(urllib.parse.urlsplit(url).path)[len("/releases/"):]
+        self.requests.append((method, key, dict(headers or {})))
+        if method == "PUT":
+            self.objects[key] = data
+            return 200, b""
+        body = self.objects.get(key)
+        return (200, body) if body is not None else (404, b"")
+
+    @staticmethod
+    def signed_headers(headers):
+        return headers["Authorization"].split("SignedHeaders=", 1)[1].split(",", 1)[0]
+
+    def test_every_latest_upload_says_no_store_and_signs_it(self):
+        printed(release.publish_r2, self.dist, "1.0.31", False)
+        puts = [(key, headers) for method, key, headers in self.requests if method == "PUT"]
+        latest = [(key, headers) for key, headers in puts if key.startswith("mcp/latest/")]
+        self.assertEqual(sorted(key for key, _ in latest), sorted("mcp/latest/" + name for name in release.PAYLOAD))
+        for key, headers in latest:
+            with self.subTest(key=key):
+                self.assertEqual(headers.get("Cache-Control"), self.NO_STORE)
+                self.assertEqual(self.signed_headers(headers), "cache-control;" + self.PLAIN)
+
+    def test_versioned_uploads_and_reads_are_as_before(self):
+        printed(release.publish_r2, self.dist, "1.0.31", False)
+        versioned = [(key, headers) for method, key, headers in self.requests if method == "PUT" and key.startswith("mcp/v1.0.31/")]
+        self.assertEqual(len(versioned), len(release.PAYLOAD))
+        for method, key, headers in [("PUT", key, headers) for key, headers in versioned] + \
+                [request for request in self.requests if request[0] == "GET"]:
+            with self.subTest(method=method, key=key):
+                self.assertNotIn("Cache-Control", headers)
+                self.assertEqual(self.signed_headers(headers), self.PLAIN)
+
+    @unittest.skipUnless(importlib.util.find_spec("botocore"), "botocore is not installed")
+    def test_the_signature_is_the_one_aws_sigv4_computes(self):
+        from botocore.auth import S3SigV4Auth
+        from botocore.awsrequest import AWSRequest
+        from botocore.credentials import Credentials
+
+        real = datetime.datetime
+
+        class Fixed(real):
+            @classmethod
+            def now(cls, tz=None):
+                return real(2026, 12, 4, 5, 30, 0, tzinfo=tz)
+
+            @classmethod
+            def utcnow(cls):
+                return real(2026, 12, 4, 5, 30, 0)
+
+        key, body = "mcp/latest/contextstream-mcp-win-x64.exe", b"MZ 1.0.31"
+        for method, extra in (("PUT", {"Cache-Control": self.NO_STORE}), ("GET", {})):
+            with self.subTest(method=method), mock.patch.object(release.datetime, "datetime", Fixed):
+                self.requests.clear()
+                bucket = release.Bucket()
+                if method == "PUT":
+                    bucket.put(key, body, cache_control=self.NO_STORE)
+                else:
+                    bucket.get(key)
+                ours = next(headers for verb, path, headers in self.requests if verb == method and path == key)
+                reference = AWSRequest(method=method, url=self.BASE + "/" + key, data=body if method == "PUT" else b"",
+                                       headers=dict(extra))
+                S3SigV4Auth(Credentials("AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"), "s3", "auto").add_auth(reference)
+                self.assertEqual(ours["x-amz-date"], reference.headers["X-Amz-Date"])
+                self.assertEqual(ours["Authorization"], reference.headers["Authorization"])
 
 
 if __name__ == "__main__":

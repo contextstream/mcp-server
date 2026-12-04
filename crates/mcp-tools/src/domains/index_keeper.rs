@@ -1458,9 +1458,11 @@ pub fn spawn_keep_warm_daemon(client: ContextStreamClient) {
 }
 
 /// Whether the keeper takes the folder's local index as ready, for its
-/// incremental refresh and its seed.
+/// incremental refresh and its seed: by its age, whatever file selection
+/// wrote it. An index awaiting its selection catch-up is caught up by the
+/// scans that wait for a ready index, not by the keeper.
 fn keeper_sees_index_ready(path: &str) -> bool {
-    ContextStreamClient::is_project_indexed(path)
+    ContextStreamClient::local_index_is_fresh(path)
 }
 
 #[cfg(test)]

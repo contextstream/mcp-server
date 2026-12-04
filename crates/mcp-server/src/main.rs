@@ -4426,6 +4426,8 @@ async fn run_index_or_ingest(
                 resolved_project_id,
                 include_media,
                 force,
+                // The worker inherits the hook's variable, if it set one.
+                false,
             )
             .map_err(|error| anyhow::anyhow!("Could not start background indexing: {error}"))?;
             setup::ui::say(

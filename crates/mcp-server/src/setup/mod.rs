@@ -6485,15 +6485,18 @@ fn spawn_warmup(client: &ContextStreamClient, workspace_id: Option<&String>) {
 }
 
 /// Whether the background index `setup` starts for `path` runs as the
-/// selection catch-up.
+/// selection catch-up: for an index awaiting it, which `setup` (with `--yes`
+/// too) waits for as it waits for a ready index.
 pub fn setup_index_selection_catch_up(path: &Path) -> bool {
-    let _ = path;
-    false
+    ContextStreamClient::local_index_awaits_selection_catch_up(&path.to_string_lossy())
 }
 
-/// The ingest origin the background index worker runs with.
+/// The ingest origin the background index worker runs with: the selection
+/// catch-up when the process that started it (the hook for hosted MCP, or
+/// `setup`) set [`crate::SELECTION_CATCH_UP_ENV`], else the ordinary refresh.
 pub fn background_worker_origin() -> Option<String> {
-    None
+    std::env::var_os(crate::SELECTION_CATCH_UP_ENV)
+        .map(|_| mcp_client::client::SELECTION_CATCH_UP_ORIGIN.to_string())
 }
 
 /// Start the first index in a detached worker process so it keeps running
@@ -6520,6 +6523,7 @@ fn spawn_background_index(
         project_id,
         include_media,
         false,
+        setup_index_selection_catch_up(&path),
     ) {
         Ok(()) => ui::say(
             ui::Mark::Step,
@@ -6557,12 +6561,16 @@ pub fn index_worker_args(path: &Path, include_media: bool, force: bool) -> Vec<s
 /// Spawn this binary as a detached index worker: no stdio, its own process
 /// group (so Ctrl+C and terminal hangup in the parent do not reach it), and
 /// the workspace/project hints the caller resolved.
+/// `selection_catch_up`: the worker catches up a working index an older file
+/// selection wrote (see [`crate::SELECTION_CATCH_UP_ENV`]); a worker that
+/// inherits the variable is one too.
 pub fn spawn_detached_index_worker(
     path: &Path,
     workspace_id: Option<&str>,
     project_id: Option<uuid::Uuid>,
     include_media: bool,
     force: bool,
+    selection_catch_up: bool,
 ) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
     // A binary replaced while running reports "<path> (deleted)" on Linux.
@@ -6585,6 +6593,9 @@ pub fn spawn_detached_index_worker(
     }
     if let Some(project_id) = project_id {
         command.env("CONTEXTSTREAM_PROJECT_ID", project_id.to_string());
+    }
+    if selection_catch_up {
+        command.env(crate::SELECTION_CATCH_UP_ENV, "1");
     }
     #[cfg(unix)]
     {

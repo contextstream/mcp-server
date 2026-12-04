@@ -13034,6 +13034,14 @@ impl ContextStreamClient {
             .is_some_and(|epoch| epoch >= LOCAL_INDEX_SELECTION_EPOCH)
     }
 
+    /// Whether a folder's local index is fresh (committed less than 48 hours
+    /// ago), whatever file selection wrote it: the readiness the index keeper
+    /// uses, as every caller did before the selection was recorded.
+    pub fn local_index_is_fresh(folder_path: &str) -> bool {
+        Self::best_local_index_entry(folder_path)
+            .is_some_and(|(_, info)| Self::index_entry_is_ready(&info))
+    }
+
     /// Whether a folder's local index is fresh but was written under an older
     /// file selection: the index works, and one scan is due to send the files
     /// the current selection adds. Read-only.

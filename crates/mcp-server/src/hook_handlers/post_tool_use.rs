@@ -771,10 +771,12 @@ fn should_start_local_init_index(tool_input: &Value, scope: &LocalIndexScope) ->
 }
 
 /// Whether the background worker a hook branch starts for the tool
-/// `normalized_tool_name` runs as the selection catch-up.
+/// `normalized_tool_name` runs as the selection catch-up: only the `init`
+/// branch, which waits for a ready index, and only for an index awaiting its
+/// catch-up. An explicit index keeps the ordinary refresh, with its repair.
 fn hook_index_selection_catch_up(normalized_tool_name: &str, scope: &LocalIndexScope) -> bool {
-    let _ = normalized_tool_name;
-    ContextStreamClient::local_index_awaits_selection_catch_up(&scope.folder_path)
+    normalized_tool_name == "init"
+        && ContextStreamClient::local_index_awaits_selection_catch_up(&scope.folder_path)
 }
 
 fn start_local_background_index(scope: &LocalIndexScope, cwd: &str, selection_catch_up: bool) {

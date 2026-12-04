@@ -599,12 +599,15 @@ fn extract_backend_indexed_count(status: &Value) -> Option<i64> {
         .and_then(|v| v.as_i64())
 }
 
+/// `selection_catch_up`: the scan catches up a working index an older file
+/// selection wrote ([`mcp_client::client::SELECTION_CATCH_UP_ORIGIN`]).
 fn spawn_init_background_ingest(
     client: ContextStreamClient,
     folder_path: String,
     workspace_id: Option<Uuid>,
     project_id: Uuid,
     max_files: usize,
+    selection_catch_up: bool,
 ) -> bool {
     if mcp_client::local_files_denied() {
         return false;
@@ -654,7 +657,8 @@ fn spawn_init_background_ingest(
         include_media: None,
         max_files: Some(max_files),
         background: Some(true),
-        origin: None,
+        origin: selection_catch_up
+            .then(|| mcp_client::client::SELECTION_CATCH_UP_ORIGIN.to_string()),
         reroot: None,
     };
     let path_for_log = folder_path.clone();
@@ -3517,6 +3521,7 @@ impl ToolHandler for InitTool {
                             resolved_workspace_id,
                             pid,
                             AUTO_INDEX_MAX_FILES,
+                            reason == "selection",
                         );
                         if ingest_triggered {
                             ingest_reason = Some(reason);
@@ -3937,6 +3942,7 @@ impl ToolHandler for InitTool {
                                         resolved_workspace_id,
                                         pid,
                                         AUTO_INDEX_MAX_FILES,
+                                        false,
                                     )
                                 } else {
                                     false
@@ -4001,6 +4007,7 @@ impl ToolHandler for InitTool {
                                 resolved_workspace_id,
                                 pid,
                                 AUTO_INDEX_MAX_FILES,
+                                false,
                             );
                             if started {
                                 text.push_str(

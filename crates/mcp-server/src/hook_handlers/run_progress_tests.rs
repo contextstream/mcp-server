@@ -762,8 +762,9 @@ fn one_keep_alive_a_session_and_never_one_for_two() {
     drop(held);
     // The lock is a flock on the open file. A child process that another
     // test starts at this moment holds a copy of the descriptor from its
-    // fork until its exec, so the lock can outlive the drop by that much.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    // fork until its exec, so the lock can outlive the drop by that much,
+    // which a busy host can stretch; the wait ends as soon as it is gone.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while beater_running(&first) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }

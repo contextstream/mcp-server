@@ -4719,7 +4719,9 @@ mod tests {
     #[tokio::test]
     async fn the_edge_routers_deadline_is_classed_verified_absent_or_invalid() {
         let (method, path) = ("POST", "/mcp");
-        let edge = std::time::SystemTime::now() + Duration::from_secs(5);
+        // Ten minutes ahead, inside the 16 minutes a deadline may be ahead:
+        // a busy host cannot let it pass before it is read.
+        let edge = std::time::SystemTime::now() + Duration::from_secs(600);
         let signed = |key: &str, path: &str| -> axum::http::HeaderValue {
             mcp_client::edge_deadline::edge_deadline_header(
                 key.as_bytes(),
@@ -4794,17 +4796,26 @@ mod tests {
     /// be read by the API as a client's cancel, and nothing else would show it.
     #[tokio::test]
     async fn the_edge_routers_deadline_on_a_request_is_stated_on_its_api_calls() {
-        let edge = std::time::SystemTime::now() + Duration::from_secs(5);
+        // An API call states the edge's deadline when it comes before the
+        // call's own timeout (10 s for a write, 30 s for a read) and is still
+        // more than a second ahead. So the deadline is made as the request is
+        // built, not before the gateway is set up, and 9 s ahead: it always
+        // comes first, and a busy host has 8 s to send the request's calls
+        // while it is still more than a second ahead.
+        let edge = std::cell::Cell::new(None);
         let stated = deadlines_stated_to_the_api(|method, path| {
+            let deadline = std::time::SystemTime::now() + Duration::from_secs(9);
+            edge.set(Some(deadline));
             vec![mcp_client::edge_deadline::edge_deadline_header(
                 EDGE_SECRET.as_bytes(),
-                unix_ms(edge),
+                unix_ms(deadline),
                 false,
                 method,
                 path,
             )]
         })
         .await;
+        let edge = edge.get().expect("the request carried the edge's deadline");
         for deadline in stated {
             assert_eq!(
                 unix_ms(deadline),

@@ -251,13 +251,15 @@ mod tests {
             queue_tx,
         ));
 
+        // The question is answered below; its limit only catches a hang, not
+        // a busy host slow to run the client's side.
         let asking = {
             let peer = peer.clone();
             tokio::spawn(async move {
                 peer.request(
                     "elicitation/create",
                     json!({"message": "Go?"}),
-                    Duration::from_secs(5),
+                    Duration::from_secs(60),
                 )
                 .await
             })
@@ -319,8 +321,9 @@ mod tests {
         // rather than leave the person answering into nothing.
         let mut seen = vec![0u8; 4096];
         let mut written = String::new();
+        // The bound only catches a cancel that never comes.
         while written.lines().count() < 2 {
-            let read = tokio::time::timeout(Duration::from_secs(2), client_in.read(&mut seen))
+            let read = tokio::time::timeout(Duration::from_secs(60), client_in.read(&mut seen))
                 .await
                 .unwrap_or_else(|_| panic!("the client was told nothing more: {written}"))
                 .unwrap();

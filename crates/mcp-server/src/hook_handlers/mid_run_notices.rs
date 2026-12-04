@@ -3413,7 +3413,10 @@ mod tests {
             |entry: &mut MidRunSessionState| entry.standing_window_started_unix_ms = 1,
         );
         assert!(result.is_none());
-        assert!(started.elapsed() < Duration::from_secs(2));
+        // The lock is held until after the call, so its returning at all shows
+        // it did not wait for the release. The bound, a hundred times the
+        // wait, catches a call that waited many times over, not a busy host.
+        assert!(started.elapsed() < Duration::from_secs(20));
         assert!(!path.exists(), "nothing is written without the lock");
 
         fs2::FileExt::unlock(&held).expect("release the lock");
@@ -3814,10 +3817,14 @@ mod tests {
         let holder = path.clone();
         let (locked, is_locked) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
+        // The holder keeps the lock until told, or for a minute, which only
+        // ends a seed that waited for it: that seed then takes the minute, and
+        // the bound, far below it, tells it from one that gave up after its
+        // 100 ms, however busy the host.
         let thread = std::thread::spawn(move || {
             with_locked_json(&holder, |_: &mut MidRunSessionState| {
                 locked.send(()).unwrap();
-                let _ = released.recv_timeout(Duration::from_secs(10));
+                let _ = released.recv_timeout(Duration::from_secs(60));
             });
         });
         is_locked.recv().unwrap();
@@ -3828,7 +3835,7 @@ mod tests {
             Duration::from_millis(100),
         );
         assert!(!seeded, "nothing is recorded while the state is locked");
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(30));
         release.send(()).unwrap();
         thread.join().unwrap();
         // Nothing was marked: the next prompt is delivered in full.

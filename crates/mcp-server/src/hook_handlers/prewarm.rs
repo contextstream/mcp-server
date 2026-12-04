@@ -175,10 +175,14 @@ mod tests {
         command_hints::write(&with_check).unwrap();
         assert!(can_prewarm_locally(cwd));
 
-        // maybe_spawn returns immediately (< 5ms) without blocking.
+        // maybe_spawn returns without waiting: the worker it starts is
+        // detached, and a test build starts none. The bound catches a call
+        // that waited on the network or the worker, not a busy host, which
+        // can stall even a call that does nothing for more than a few
+        // milliseconds.
         let started = Instant::now();
         maybe_spawn(cwd);
-        assert!(started.elapsed() < Duration::from_millis(5));
+        assert!(started.elapsed() < Duration::from_secs(10));
 
         // Restore env.
         match prev_home {

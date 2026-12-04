@@ -2715,3 +2715,75 @@ async fn a_catch_up_whose_upload_fails_keeps_its_entry() {
     })
     .await;
 }
+
+/// A catch-up whose server job fails after its receipt was saved drops its
+/// own failed receipt: the keeper's refresh that follows (an ordinary run)
+/// does not settle it into a Reset that removes the entry and sends every
+/// file again. That refresh sends only the file the failed job did not
+/// index, and the entry and the manifest survive.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_catch_up_whose_server_job_fails_leaves_the_next_refresh_only_changed_files() {
+    with_test_clock(async {
+        let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+        let sent_before = files_an_older_release_sent();
+        let f = CatchUpFixture::new(true, &sent_before);
+        let server = FakeServer::start(
+            f.project,
+            f.workspace,
+            FakeIndex {
+                files: sent_before
+                    .iter()
+                    .map(|(path, content)| (path.to_string(), content.to_string()))
+                    .collect(),
+                next_job: Some(Uuid::new_v4()),
+                job_failed: true,
+                ..FakeIndex::default()
+            },
+        )
+        .await;
+
+        let _ = server
+            .client
+            .ingest_local(scan_params(
+                &f.root,
+                f.project,
+                f.workspace,
+                Some(SELECTION_CATCH_UP_ORIGIN),
+                SESSION_INIT_CAP,
+            ))
+            .await;
+        let first = uploaded_paths(&server);
+        assert!(first.iter().any(|path| path == "custom/conf/app.example.ini"), "{first:?}");
+        assert_ne!(f.entry(), Value::Null, "the failed catch-up keeps the entry");
+
+        // The keeper's active refresh, an ordinary run with its cap.
+        server
+            .client
+            .ingest_local(scan_params(
+                &f.root,
+                f.project,
+                f.workspace,
+                Some("active_hot_tick"),
+                SESSION_INIT_CAP,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            uploaded_paths(&server)[first.len()..],
+            ["custom/conf/app.example.ini".to_string()],
+            "the refresh sends only the file the failed job did not index"
+        );
+        assert_ne!(f.entry(), Value::Null, "the entry survives");
+        let manifest = f.manifest_hashes();
+        for (path, content) in &sent_before {
+            assert_eq!(
+                manifest.get(*path),
+                Some(&ContextStreamClient::sha256_hex(content)),
+                "the manifest keeps {path}"
+            );
+        }
+    })
+    .await;
+}

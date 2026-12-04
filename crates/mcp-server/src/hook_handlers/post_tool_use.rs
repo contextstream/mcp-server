@@ -2111,29 +2111,35 @@ mod tests {
             &serde_json::json!({"command": patch}),
         );
         assert_eq!(paths.len(), 34);
+        // The ledger is held throughout, so the recording waits its 300 ms for
+        // it and then writes a retry record, with fsyncs a busy host can make
+        // slow. The bound only catches a hang. That the patch was recorded
+        // within one lock wait, not one wait per file, is told by the retry
+        // records below: one recording packs the whole patch into one record,
+        // where a recording per file would leave one record per file.
         tokio::time::timeout(
-            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(60),
             index_written_files(cwd, &paths),
         )
         .await
         .expect("the entire patch must be recorded within one lock wait");
 
-        let recorded: std::collections::HashSet<_> =
-            std::fs::read_dir(state.join("dirty-hook-retries"))
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .filter(|path| path.extension().is_none())
-                .flat_map(|path| {
-                    let record: Value =
-                        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-                    record["paths"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|path| path.as_str().unwrap().to_owned())
-                        .collect::<Vec<_>>()
-                })
-                .collect();
+        let records: Vec<Vec<String>> = std::fs::read_dir(state.join("dirty-hook-retries"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_none())
+            .map(|path| {
+                let record: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                record["paths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|path| path.as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(records.len(), 1, "one recording, one record: {records:?}");
+        let recorded: std::collections::HashSet<_> = records.into_iter().flatten().collect();
         assert_eq!(recorded, paths.into_iter().collect());
         fs2::FileExt::unlock(&lock).unwrap();
     }

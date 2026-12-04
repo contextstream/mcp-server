@@ -3,7 +3,7 @@
 //! Codex writes when a person approves a hook.
 #![allow(dead_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use mcp_server::setup::codex_hooks::{
@@ -36,7 +36,7 @@ impl Home {
                 "contextstream-mcp"
             });
         std::fs::create_dir_all(helper.parent().unwrap()).expect("bin dir");
-        std::fs::copy(env!("CARGO_BIN_EXE_contextstream-mcp"), &helper).expect("copy helper");
+        copy_outside_this_process(Path::new(env!("CARGO_BIN_EXE_contextstream-mcp")), &helper);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -103,6 +103,32 @@ impl Home {
             String::from_utf8_lossy(&output.stderr)
         )
     }
+}
+
+/// Copy the built binary to `dest` in a child process (`cp`), so no
+/// descriptor writing the copy is ever open in this test process, where
+/// another test's fork could inherit it until that child runs its own
+/// program, and running the copy (doctor runs the hooks setup wrote) would
+/// fail with "Text file busy" (ETXTBSY) meanwhile: for longer the busier
+/// the host.
+#[cfg(unix)]
+fn copy_outside_this_process(src: &Path, dest: &Path) {
+    let status = Command::new("cp")
+        .arg(src)
+        .arg(dest)
+        .status()
+        .expect("run cp");
+    assert!(
+        status.success(),
+        "cp {} {}: {status}",
+        src.display(),
+        dest.display()
+    );
+}
+
+#[cfg(not(unix))]
+fn copy_outside_this_process(src: &Path, dest: &Path) {
+    std::fs::copy(src, dest).expect("copy helper");
 }
 
 /// The commands of ContextStream's own handlers under `event`.

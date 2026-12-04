@@ -503,8 +503,10 @@ async fn stdio_check_surfaces_downstream_ts_rust_go_contract_breakages() {
 
     let _ = child.kill();
     let _ = child.wait();
+    // The workers finish once their exchange is over; the bound only catches
+    // one that hangs.
     for task in [h_primary, h_ts, h_rs, h_go] {
-        tokio::time::timeout(Duration::from_secs(5), task)
+        tokio::time::timeout(Duration::from_secs(60), task)
             .await
             .expect("worker finished")
             .expect("worker assertions passed");

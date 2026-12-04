@@ -132,12 +132,14 @@ impl Machine {
         // The binary was copied in a moment ago. A child that another test
         // thread forked while that copy's write handle was open holds the
         // handle until it execs, and exec of the binary fails with "text file
-        // busy" (ETXTBSY) until then. That clears within milliseconds.
+        // busy" (ETXTBSY) until then. That clears within milliseconds, or
+        // within seconds when a busy host is slow to run that child: it is
+        // retried for up to a minute.
         let mut tries = 0;
         let child = loop {
             match command.spawn() {
                 Err(error)
-                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 =>
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 1200 =>
                 {
                     tries += 1;
                     std::thread::sleep(Duration::from_millis(50));

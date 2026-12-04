@@ -13,8 +13,10 @@ async fn create_link_request(fields: Value) -> (String, Value) {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    // The bound only catches a request that never comes; a busy host sends it
+    // far sooner.
     let server = tokio::spawn(async move {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();

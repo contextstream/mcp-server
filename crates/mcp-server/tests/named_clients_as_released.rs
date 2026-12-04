@@ -179,8 +179,12 @@ fn each_named_client_waits_for_a_held_session_state_as_released() {
             client.name
         );
 
-        let holder = hold_lock(&state, HOLD);
+        // Timed from before the lock is taken: the lock is let go no sooner
+        // than `HOLD` after that, so a hook that waited for it took at least
+        // that long, however late a busy host runs this thread after it took
+        // the lock.
         let begun = Instant::now();
+        let holder = hold_lock(&state, HOLD);
         run_hook(
             &home,
             client.session_start,
@@ -209,8 +213,8 @@ fn each_named_client_waits_for_a_held_session_state_as_released() {
             client.name
         );
 
-        let holder = hold_lock(&state, HOLD);
         let begun = Instant::now();
+        let holder = hold_lock(&state, HOLD);
         run_hook(&home, client.prompt, &(client.prompt_input)(&home), &env);
         let waited = begun.elapsed();
         holder.join().unwrap();

@@ -295,7 +295,11 @@ async fn hosted_run_respects_off_and_remembers_timed_out_and_failed_catalog_read
                 .set_modified(SystemTime::now() - Duration::from_secs(31))
                 .unwrap();
         }
-        let output = tokio::time::timeout(Duration::from_secs(4), cli.run(&[]).output())
+        // The catalog is waited for a second and a half at most; a run that
+        // waited on the read that never answers would wait for the API
+        // client's own thirty seconds, or for ever. The bound sits between
+        // the two, with room for a busy host to start the process.
+        let output = tokio::time::timeout(Duration::from_secs(20), cli.run(&[]).output())
             .await
             .expect("the catalog wait was bounded")
             .unwrap();
@@ -391,6 +395,24 @@ struct Opened {
     hello: Value,
     /// The code and word of the closing frame the client ended the socket with.
     closed: Option<(u16, String)>,
+    /// The worker read the end of the socket: what it saw of it is complete.
+    ended: bool,
+}
+
+/// Wait, a minute at most, until the worker read the end of socket `index`,
+/// if it was opened. The worker notes how the client closed it on a task of
+/// its own, which a busy host may run after the client process is gone.
+async fn wait_until_ended(opened: &Mutex<Vec<Opened>>, index: usize) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while opened
+        .lock()
+        .unwrap()
+        .get(index)
+        .is_some_and(|seen| !seen.ended)
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// A worker whose sockets each get their own acts, in the order they are opened. A socket past
@@ -427,6 +449,7 @@ async fn scripted_worker(scripts: Vec<Vec<Act>>) -> (String, Arc<Mutex<Vec<Opene
                     log.push(Opened {
                         hello: hello.clone(),
                         closed: None,
+                        ended: false,
                     });
                     log.len() - 1
                 };
@@ -455,6 +478,7 @@ async fn scripted_worker(scripts: Vec<Vec<Act>>) -> (String, Arc<Mutex<Vec<Opene
                         });
                     }
                 }
+                log.lock().unwrap()[index].ended = true;
             });
         }
     });
@@ -587,6 +611,7 @@ async fn hosted_run_says_why_a_run_ended_without_a_result() {
             "{lines:?}"
         );
         assert_eq!(calls.load(Ordering::SeqCst), expect_calls);
+        wait_until_ended(&opened, 1).await;
         let opened = opened.lock().unwrap().clone();
         assert_eq!(opened.len(), expect_calls);
         if expect_calls == 2 {
@@ -622,6 +647,35 @@ fn send_signal(name: &str, pid: u32) {
         .success());
 }
 
+/// Wait, a minute at most, until process `pid` handles signal `number`
+/// itself. The CLI watches for signals on a thread of its own and opens its
+/// stream once that thread watches, or after half a second when a busy host
+/// has not run the thread yet; a signal sent before it watches ends the
+/// process as the system ends it, with no closing exchange. Linux shows the
+/// signals a process handles in `/proc`; elsewhere this returns at once.
+async fn wait_until_handled(pid: u32, number: i32) {
+    let status = format!("/proc/{pid}/status");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let Ok(text) = std::fs::read_to_string(&status) else {
+            return;
+        };
+        let handled = text
+            .lines()
+            .find_map(|line| line.strip_prefix("SigCgt:"))
+            .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+            .unwrap_or(0);
+        if handled & (1_u64 << (number - 1)) != 0 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the process never handled signal {number}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
 async fn hosted_run_stopped_by_a_signal_closes_its_stream_and_no_call_comes_back() {
     use std::os::unix::process::ExitStatusExt;
@@ -639,6 +693,7 @@ async fn hosted_run_stopped_by_a_signal_closes_its_stream_and_no_call_comes_back
             .unwrap();
         let mut stdout = child.stdout.take().unwrap();
         read_until(&mut stdout, "one\n").await;
+        wait_until_handled(child.id().unwrap(), number).await;
         send_signal(name, child.id().unwrap());
         let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
             .await
@@ -647,6 +702,7 @@ async fn hosted_run_stopped_by_a_signal_closes_its_stream_and_no_call_comes_back
         // It ends as that signal ends a process, after closing its stream with a normal close:
         // the worker reads that as a stop, never as a stream that broke, and keeps no run.
         assert_eq!(status.signal(), Some(number), "{name}: {status:?}");
+        wait_until_ended(&opened, 0).await;
         let opened = opened.lock().unwrap().clone();
         assert_eq!(opened.len(), 1, "{name}");
         assert_eq!(
@@ -666,8 +722,11 @@ async fn a_signal_while_the_command_runs_here_ends_the_process_at_once_as_before
     let (worker_url, _) = scripted_worker(vec![vec![declined]]).await;
     let (api, _) = calls_api(worker_url).await;
     let cli = Cli::new(api);
+    // The command runs for a minute: a process that waited for it would end
+    // a minute after the signal, one that ends at once takes a moment even
+    // on a busy host. The bound sits well between the two.
     let mut child = cli
-        .run_command(&["--tool", "check"], "printf started && sleep 5")
+        .run_command(&["--tool", "check"], "printf started && sleep 60")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -676,13 +735,13 @@ async fn a_signal_while_the_command_runs_here_ends_the_process_at_once_as_before
     read_until(&mut stdout, "started").await;
     let asked = Instant::now();
     send_signal("TERM", child.id().unwrap());
-    let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
+    let status = tokio::time::timeout(Duration::from_secs(40), child.wait())
         .await
         .expect("it ended")
         .unwrap();
     assert_eq!(status.signal(), Some(15), "{status:?}");
     assert!(
-        asked.elapsed() < Duration::from_secs(2),
+        asked.elapsed() < Duration::from_secs(30),
         "it did not wait for the command"
     );
 }

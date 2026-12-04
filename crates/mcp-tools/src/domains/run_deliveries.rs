@@ -528,9 +528,13 @@ impl Ledger {
         let mem = owners.by_key.get_mut(&owner.key).unwrap();
         let entry = mem.shown.get_mut(&id).expect("claim receipt");
         assert!(entry.pending.is_some());
-        entry.held_at -= Duration::from_secs(299);
+        // Half a minute short of the five, not a second: the receipt's age
+        // also holds the time since its claim came back, which a busy host
+        // can stretch. The next step takes it past the five minutes whatever
+        // that time was.
+        entry.held_at -= Duration::from_secs(270);
         assert!(mem.pinned(), "frame must survive short interruptions");
-        mem.shown.get_mut(&id).unwrap().held_at -= Duration::from_secs(1);
+        mem.shown.get_mut(&id).unwrap().held_at -= Duration::from_secs(30);
         assert!(
             !mem.pinned(),
             "five-minute-old receipt must be evictable without a sweep"
@@ -2251,7 +2255,9 @@ mod tests {
         let idle = quota_owner(0, 0);
         let recent = quota_owner(0, 1);
         let run = Uuid::new_v4();
-        for (owner, seconds) in [(&idle, 600), (&recent, 590)] {
+        // The recent owner is half a minute short of the ten, which is how
+        // long a busy host may keep this test from the sweep.
+        for (owner, seconds) in [(&idle, 600), (&recent, 570)] {
             ledger.note_report(owner, run);
             ledger.with(&owner.key, |mem| {
                 let at = Instant::now() - Duration::from_secs(seconds);

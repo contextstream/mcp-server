@@ -336,7 +336,10 @@ mod tests {
         let own = deadline_of(attempt_header(KEY, thirty, false, "POST", PATH).unwrap());
         assert!(own >= before + thirty - Duration::from_millis(1));
 
-        let caller = SystemTime::now() + Duration::from_secs(5);
+        // Earlier than the attempt's own timeout, and still more than a second
+        // ahead of it (see `attempt_deadline`) however long a busy host takes
+        // to get there.
+        let caller = SystemTime::now() + Duration::from_secs(25);
         let stated = run_with_caller_deadline(caller, || async {
             deadline_of(attempt_header(KEY, thirty, true, "POST", PATH).unwrap())
         })

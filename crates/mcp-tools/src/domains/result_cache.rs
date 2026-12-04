@@ -163,9 +163,14 @@ mod tests {
     use super::*;
     use std::thread::sleep;
 
+    /// A TTL no test outlives, however busy the host: an entry a test reads
+    /// back after storing it is still fresh. Five seconds was a bound on how
+    /// long the host may keep the test from its next step.
+    const FRESH: Duration = Duration::from_secs(3600);
+
     #[test]
     fn returns_cached_value_within_ttl() {
-        let cache: ResultCache<String> = ResultCache::new(Duration::from_secs(5), 4);
+        let cache: ResultCache<String> = ResultCache::new(FRESH, 4);
         cache.put("k".to_string(), "v".to_string());
         assert_eq!(cache.get("k"), Some("v".to_string()));
     }
@@ -180,7 +185,7 @@ mod tests {
 
     #[test]
     fn evicts_oldest_when_over_capacity() {
-        let cache: ResultCache<String> = ResultCache::new(Duration::from_secs(5), 2);
+        let cache: ResultCache<String> = ResultCache::new(FRESH, 2);
         cache.put("a".to_string(), "1".to_string());
         sleep(Duration::from_millis(2));
         cache.put("b".to_string(), "2".to_string());
@@ -195,7 +200,7 @@ mod tests {
 
     #[test]
     fn replacing_an_existing_key_does_not_grow_past_budget() {
-        let cache: ResultCache<String> = ResultCache::new(Duration::from_secs(5), 2);
+        let cache: ResultCache<String> = ResultCache::new(FRESH, 2);
         cache.put("a".to_string(), "1".to_string());
         cache.put("a".to_string(), "1'".to_string());
         assert_eq!(cache.len(), 1);
@@ -204,7 +209,7 @@ mod tests {
 
     #[test]
     fn clear_drops_all_entries() {
-        let cache: ResultCache<String> = ResultCache::new(Duration::from_secs(5), 4);
+        let cache: ResultCache<String> = ResultCache::new(FRESH, 4);
         cache.put("a".to_string(), "1".to_string());
         cache.put("b".to_string(), "2".to_string());
         cache.clear();
@@ -213,7 +218,7 @@ mod tests {
 
     #[test]
     fn partition_quota_prevents_noisy_neighbor_eviction() {
-        let cache: ResultCache<String> = ResultCache::new(Duration::from_secs(5), 4);
+        let cache: ResultCache<String> = ResultCache::new(FRESH, 4);
         cache.put_partitioned("caller-a", "a1".to_string(), "1".to_string(), 2);
         sleep(Duration::from_millis(2));
         cache.put_partitioned("caller-a", "a2".to_string(), "2".to_string(), 2);

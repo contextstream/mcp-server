@@ -1418,6 +1418,8 @@ mod tests {
             .await;
         assert_eq!(rejected, CredentialCheck::Rejected);
 
+        // A refused connection is answered at once; the bound only catches a
+        // check that hung on it.
         let started = Instant::now();
         let offline = full_tool("http://127.0.0.1:9".to_string())
             .check_credentials()
@@ -1426,7 +1428,22 @@ mod tests {
             matches!(offline, CredentialCheck::Unverified(_)),
             "{offline:?}"
         );
-        assert!(started.elapsed() < CREDENTIAL_CHECK_TIMEOUT + Duration::from_secs(1));
+        assert!(started.elapsed() < CREDENTIAL_CHECK_TIMEOUT + Duration::from_secs(30));
+
+        // An API that takes the connection and never answers: the check gives
+        // up at its own limit. Without it the request would wait for the
+        // client's 30 s request timeout, so the bound, well under that, tells
+        // the two apart and leaves a busy host the rest.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let started = Instant::now();
+        let unanswered = full_tool(format!("http://{}", silent.local_addr().unwrap()))
+            .check_credentials()
+            .await;
+        assert!(
+            matches!(&unanswered, CredentialCheck::Unverified(why) if why.contains("did not answer")),
+            "{unanswered:?}"
+        );
+        assert!(started.elapsed() < CREDENTIAL_CHECK_TIMEOUT + Duration::from_secs(20));
     }
 
     #[test]

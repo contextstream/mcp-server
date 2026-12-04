@@ -97,6 +97,19 @@ impl FakeApi {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+
+    /// Wait up to `within` until at least `count` reports fit. A keep-alive
+    /// signals once a beat, and a busy host may run it later than that: the
+    /// tests wait for the signals they count rather than count what came in
+    /// a fixed time.
+    fn wait_for_count(&self, count: usize, within: Duration, fits: impl Fn(&Report) -> bool) {
+        let deadline = Instant::now() + within;
+        while self.reports().iter().filter(|&report| fits(report)).count() < count
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
 }
 
 fn serve(mut stream: TcpStream, reports: &Mutex<Vec<Report>>) {
@@ -485,6 +498,9 @@ fn a_silent_working_session_stays_live_and_a_dead_one_ends() {
     // The session now works without a word: no hook fires for eight seconds
     // (one long tool call). Its process is alive, so the run is signalled.
     std::thread::sleep(Duration::from_secs(8));
+    api.wait_for_count(3, LEAVES_WITHIN, |report| {
+        is_for(&report.body, &key) && is_heartbeat(&report.body)
+    });
     let signals: Vec<Report> = api
         .reports()
         .into_iter()
@@ -496,7 +512,7 @@ fn a_silent_working_session_stays_live_and_a_dead_one_ends() {
         .collect();
     assert!(
         beats.len() >= 3,
-        "{} heartbeats in eight seconds",
+        "{} heartbeats while the session said nothing",
         beats.len()
     );
     for beat in &beats {
@@ -628,14 +644,17 @@ fn two_sessions_have_a_keep_alive_each_and_report_only_for_themselves() {
     assert!(resumed.at > waits.at);
     assert!(!resumed.body.to_string().contains("carry on"));
 
-    // The first session ends: its run ends at once, by the hook itself.
+    // The first session ends: its run ends at once, by the hook itself (the
+    // summary says which; a keep-alive that noticed would say the process
+    // ended). The hook sends it before it exits, so the wait is only there
+    // for a host too busy to deliver it in time.
     sandbox.hook(
         &first,
         "session-end",
         json!({"hook_event_name": "SessionEnd", "reason": "other"}),
     );
     let ended = api
-        .wait_for(Duration::from_secs(2), |body| {
+        .wait_for(SOON, |body| {
             is_for(body, &key_a) && body["status"] == "stopped"
         })
         .expect("a session that ends ends its run");
@@ -654,6 +673,9 @@ fn two_sessions_have_a_keep_alive_each_and_report_only_for_themselves() {
         .wait_for(SOON, |body| is_for(body, &key_b) && is_heartbeat(body))
         .is_some());
     std::thread::sleep(Duration::from_secs(3));
+    api.wait_for_count(1, SOON, |report| {
+        report.at > after && is_for(&report.body, &key_b) && is_heartbeat(&report.body)
+    });
     assert!(api.reports().iter().any(|report| report.at > after
         && is_for(&report.body, &key_b)
         && is_heartbeat(&report.body)));
@@ -851,8 +873,9 @@ fn a_local_servers_words_are_enough_to_start_keep_alive_and_end_a_run() {
         "session-end",
         json!({"hook_event_name": "SessionEnd", "reason": "other"}),
     );
+    // Sent by the hook before it exits; the wait is for a busy host only.
     let ended = api
-        .wait_for(Duration::from_secs(2), |body| body["status"] == "stopped")
+        .wait_for(SOON, |body| body["status"] == "stopped")
         .expect("the session's end ends the run");
     assert_eq!(
         ended.body["summary"],
@@ -1274,12 +1297,18 @@ fn a_session_that_never_reports_is_shown_with_its_agent_and_project() {
 
     // It works on without a word (one long tool call): the run is kept alive.
     std::thread::sleep(Duration::from_secs(6));
+    api.wait_for_count(2, LEAVES_WITHIN, |report| {
+        is_for(&report.body, &key) && is_heartbeat(&report.body)
+    });
     let beats = api
         .reports()
         .into_iter()
         .filter(|report| is_for(&report.body, &key) && is_heartbeat(&report.body))
         .count();
-    assert!(beats >= 2, "{beats} heartbeats in six seconds");
+    assert!(
+        beats >= 2,
+        "{beats} heartbeats while the session said nothing"
+    );
     assert_eq!(
         api.reports()
             .iter()
@@ -1390,6 +1419,7 @@ fn a_session_whose_model_reports_keeps_its_own_run_and_title() {
     sandbox.works(&session, "Read");
     sandbox.works(&session, "Bash");
     std::thread::sleep(Duration::from_secs(5));
+    api.wait_for_count(1, LEAVES_WITHIN, |_| true);
 
     // The hooks keep that run alive and say nothing of their own about it.
     let reports = api.reports();
@@ -1507,6 +1537,9 @@ fn a_project_the_key_may_not_write_is_offered_once_and_the_run_stays_alive() {
     // The refusal is about the project, not about the run: it is offered
     // once, and the run is kept alive as the model reported it.
     std::thread::sleep(Duration::from_secs(6));
+    api.wait_for_count(2, LEAVES_WITHIN, |report| {
+        report.at > offered.at && report.body["run_id"] == run_id
+    });
     let reports = api.reports();
     assert_eq!(
         reports
@@ -1672,6 +1705,7 @@ fn a_codex_session_stays_live_through_local_work_and_ends_with_its_process() {
     // call to ContextStream for the whole of it. The run is kept alive.
     sandbox.codex_runs(&session, "cargo test --workspace");
     std::thread::sleep(Duration::from_secs(7));
+    api.wait_for_count(3, LEAVES_WITHIN, |report| report.body["run_id"] == run_id);
     let signals: Vec<Report> = api
         .reports()
         .into_iter()
@@ -1679,7 +1713,7 @@ fn a_codex_session_stays_live_through_local_work_and_ends_with_its_process() {
         .collect();
     assert!(
         signals.len() >= 3,
-        "{} signals in seven seconds of local work",
+        "{} signals during the local work",
         signals.len()
     );
     for signal in &signals {

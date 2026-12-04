@@ -2525,36 +2525,52 @@ mod tests {
 
     #[test]
     fn explicit_establishment_waits_for_an_inflight_marker_write() {
-        let checkout = tempdir().expect("checkout");
-        create_git_checkout(checkout.path());
-        let marker_dir = checkout.path().join(".git/contextstream");
-        fs::create_dir_all(&marker_dir).expect("marker directory");
-        let marker_path = marker_dir.join(MARKER_FILE);
-        let marker_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&marker_path)
-            .expect("empty in-flight marker");
-        assert!(matches!(
-            read_repository_marker(&marker_path),
-            Err(CheckoutIdentityError::InvalidRepositoryFingerprint { .. })
-        ));
+        // The writer finishes the marker 100 ms after it starts, well inside
+        // the 2 s a reader gives a marker that is being written. A busy host
+        // can stall the writer past those 2 s; the reader then fails, as it
+        // must for a marker that stays invalid, and the case is tried again
+        // on a checkout of its own. A host does not stall the writer that
+        // long every time, while a reader that never waited would fail on
+        // every attempt.
+        for _ in 0..5 {
+            let checkout = tempdir().expect("checkout");
+            create_git_checkout(checkout.path());
+            let marker_dir = checkout.path().join(".git/contextstream");
+            fs::create_dir_all(&marker_dir).expect("marker directory");
+            let marker_path = marker_dir.join(MARKER_FILE);
+            let marker_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&marker_path)
+                .expect("empty in-flight marker");
+            assert!(matches!(
+                read_repository_marker(&marker_path),
+                Err(CheckoutIdentityError::InvalidRepositoryFingerprint { .. })
+            ));
 
-        let expected = RepositoryFingerprint::generate();
-        let expected_for_writer = expected.clone();
-        let writer = std::thread::spawn(move || {
-            let mut marker_file = marker_file;
-            std::thread::sleep(Duration::from_millis(100));
-            marker_file
-                .write_all(format!("{expected_for_writer}\n").as_bytes())
-                .and_then(|_| marker_file.sync_all())
-                .expect("finish marker publication");
-        });
+            let expected = RepositoryFingerprint::generate();
+            let expected_for_writer = expected.clone();
+            let writer = std::thread::spawn(move || {
+                let mut marker_file = marker_file;
+                std::thread::sleep(Duration::from_millis(100));
+                marker_file
+                    .write_all(format!("{expected_for_writer}\n").as_bytes())
+                    .and_then(|_| marker_file.sync_all())
+                    .expect("finish marker publication");
+            });
 
-        let observed =
-            ensure_repository_fingerprint(checkout.path()).expect("wait for marker publication");
-        writer.join().expect("writer");
-        assert_eq!(observed, expected);
+            let observed = ensure_repository_fingerprint(checkout.path());
+            writer.join().expect("writer");
+            match observed {
+                Ok(observed) => {
+                    assert_eq!(observed, expected);
+                    return;
+                }
+                Err(CheckoutIdentityError::InvalidRepositoryFingerprint { .. }) => continue,
+                Err(error) => panic!("wait for marker publication: {error:?}"),
+            }
+        }
+        panic!("the reader never waited out a marker that was being written");
     }
 
     #[cfg(unix)]

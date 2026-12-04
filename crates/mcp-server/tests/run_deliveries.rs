@@ -414,6 +414,9 @@ impl Sandbox {
     }
 
     /// Call a tool until the hook shows something, for at most `within`.
+    /// After a call that showed nothing, the poll it may have started is
+    /// waited for: the next call then shows what that poll found, and no
+    /// call is made only because a busy host ran the poll late.
     fn shown_within(&self, within: Duration) -> String {
         let deadline = Instant::now() + within;
         loop {
@@ -421,7 +424,48 @@ impl Sandbox {
             if !shown.is_empty() || Instant::now() >= deadline {
                 return shown;
             }
+            self.wait_for_polls();
             std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Wait, a minute at most, until no mid-run poll a hook of this sandbox
+    /// started still runs. The poll is a detached process: when it asks the
+    /// API and when it is done is up to the host, and a busy host may run it
+    /// seconds late, after the test's next step. Linux shows the processes
+    /// in `/proc`; elsewhere this returns at once.
+    fn wait_for_polls(&self) {
+        use std::os::unix::ffi::OsStrExt;
+        let home = [b"HOME=".as_slice(), self.home.path().as_os_str().as_bytes()].concat();
+        let running = || {
+            let Ok(entries) = std::fs::read_dir("/proc") else {
+                return false;
+            };
+            entries.flatten().any(|entry| {
+                let process = entry.path();
+                let Ok(command) = std::fs::read(process.join("cmdline")) else {
+                    return false;
+                };
+                let mut args = command.split(|byte| *byte == 0).skip(1);
+                if args.next() != Some(b"hook".as_slice())
+                    || args.next() != Some(b"mid-run-poll".as_slice())
+                {
+                    return false;
+                }
+                std::fs::read(process.join("environ")).is_ok_and(|environ| {
+                    environ
+                        .split(|byte| *byte == 0)
+                        .any(|pair| pair == home.as_slice())
+                })
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while running() {
+            assert!(
+                Instant::now() < deadline,
+                "a mid-run poll still runs after a minute"
+            );
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
@@ -598,9 +642,12 @@ fn the_waiter_says_in_one_line_that_nothing_arrived_and_exits_with_its_own_code(
         )
     );
     assert_eq!(err(&output), "");
+    // It gives up at its deadline, 1.2 s in; a waiter that kept waiting would
+    // be stopped by `finish` after a minute. The upper bound sits between
+    // the two, with room for a busy host to start the process.
     let waited = started.elapsed();
     assert!(
-        waited >= Duration::from_millis(1100) && waited < Duration::from_secs(15),
+        waited >= Duration::from_millis(1100) && waited < Duration::from_secs(30),
         "{waited:?}"
     );
     // It kept asking until then, and claimed nothing.
@@ -750,9 +797,12 @@ fn the_hooks_ask_nothing_under_a_key_limited_to_one_workspace() {
 fn the_hooks_tell_a_working_session_once_that_a_person_answered_and_claim_nothing() {
     let api = FakeApi::start();
     let sandbox = Sandbox::new(&api);
-    // Nothing reported yet: the hooks know no run, and ask about none.
+    // Nothing reported yet: the hooks know no run, and ask about none. The
+    // poll that call started is over before a run is reported: a busy host
+    // could otherwise run it after the report, and it would ask then.
     assert_eq!(sandbox.tool_call_starts(), "");
     std::thread::sleep(Duration::from_millis(1500));
+    sandbox.wait_for_polls();
     assert!(api.reads().is_empty(), "{:?}", api.reads());
 
     sandbox.reported(RUN);
@@ -762,7 +812,7 @@ fn the_hooks_tell_a_working_session_once_that_a_person_answered_and_claim_nothin
     // The next poll is due five seconds after the first; a tool call then
     // starts it, and a later tool call shows what it found.
     std::thread::sleep(Duration::from_millis(5200));
-    let shown = sandbox.shown_within(Duration::from_secs(20));
+    let shown = sandbox.shown_within(Duration::from_secs(60));
     let expected = format!(
         "[CONTEXTSTREAM LIVE NOTICE] A person answered a question this run asked (delivery_id={ANSWER}). Read it now with mcp__contextstream__progress(action=\"get\", run_id=\"{RUN}\"): it comes with how to confirm it.\n[CONTEXTSTREAM LIVE NOTICE] A person sent this run a message (delivery_id={MESSAGE}). Read it now with mcp__contextstream__progress(action=\"get\", run_id=\"{RUN}\"): it comes with how to confirm it."
     );
@@ -788,8 +838,11 @@ fn the_hooks_tell_a_working_session_once_that_a_person_answered_and_claim_nothin
     // again, and not said again.
     std::thread::sleep(Duration::from_millis(5200));
     assert_eq!(sandbox.tool_call_starts(), "");
-    assert!(api.wait_for_reads(2, Duration::from_secs(20)));
+    assert!(api.wait_for_reads(2, Duration::from_secs(60)));
     std::thread::sleep(Duration::from_millis(1000));
+    // What that poll found is kept before the next call, which must not say
+    // it again.
+    sandbox.wait_for_polls();
     assert_eq!(sandbox.tool_call_starts(), "");
     // The hooks only point: the claim is made where the words are shown.
     assert!(api.claims().is_empty());
@@ -807,13 +860,17 @@ fn hooks_say_nothing(api: &FakeApi) {
     let sandbox = Sandbox::new(api);
     sandbox.reported(RUN);
     assert_eq!(sandbox.tool_call_starts(), "");
-    assert!(api.wait_for_reads(1, Duration::from_secs(20)));
+    assert!(api.wait_for_reads(1, Duration::from_secs(60)));
     std::thread::sleep(Duration::from_millis(1000));
+    // The poll has kept what the server said before the next one starts.
+    sandbox.wait_for_polls();
     assert_eq!(sandbox.tool_call_starts(), "");
     // The next poll does not ask a server that said it has no such thing.
     std::thread::sleep(Duration::from_millis(5200));
     assert_eq!(sandbox.tool_call_starts(), "");
     std::thread::sleep(Duration::from_millis(2500));
+    // Whatever that poll was going to ask, it has asked.
+    sandbox.wait_for_polls();
     assert_eq!(sandbox.tool_call_starts(), "");
     assert_eq!(api.reads().len(), 1, "{:?}", api.reads());
 }
@@ -846,15 +903,19 @@ fn a_run_the_session_finished_is_no_longer_asked_about() {
 fn review8_second_waiter_exits_without_a_read_and_no_read_starts_at_the_deadline() {
     let api = FakeApi::start();
     let sandbox = Sandbox::new(&api);
+    // The first waiter waits half a minute, its next read due long after
+    // that: the second has to start, and find it, while it waits, and a busy
+    // host may take seconds to start each process. Its deadline comes before
+    // its next read is due, so no read starts at the deadline.
     let args = [
         "--run-id",
         RUN,
         "--workspace-id",
         WORKSPACE,
         "--timeout-min",
-        "0.025",
+        "0.5",
         "--poll-secs",
-        "30",
+        "120",
     ];
     let mut first = sandbox
         .command()
@@ -862,7 +923,7 @@ fn review8_second_waiter_exits_without_a_read_and_no_read_starts_at_the_deadline
         .args(args)
         .spawn()
         .unwrap();
-    assert!(api.wait_for_reads(1, Duration::from_secs(5)));
+    assert!(api.wait_for_reads(1, Duration::from_secs(30)));
     let second = sandbox.await_answer(&args);
     assert_eq!(second.status.code(), Some(1), "{}", out(&second));
     assert!(out(&second).contains("already waiting"));

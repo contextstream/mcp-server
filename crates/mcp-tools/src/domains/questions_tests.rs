@@ -1453,20 +1453,27 @@ async fn a_404_that_names_a_record_says_which() {
 
 #[tokio::test]
 async fn answering_switched_off_is_said_once_and_not_retried() {
-    let started = std::time::Instant::now();
-    let (error, requests) = refused_with(
-        503,
-        refusal(
-            "SERVICE_UNAVAILABLE",
-            "Questions are not asked of a model here yet. [NOT_ASKING]",
+    // Nor is it waited on: on the runtime's clock, stopped here, a backoff
+    // before a retry (a second or more) never ends, so a call that waited
+    // one would never come back. A one-second bound on the host's clock
+    // measured the host instead; this bound only catches that wait.
+    let _clock = crate::testing::FrozenClock::stop();
+    let (error, requests) = crate::testing::within_real_time(
+        std::time::Duration::from_secs(60),
+        "a lasting refusal, which waited before it was said,",
+        refused_with(
+            503,
+            refusal(
+                "SERVICE_UNAVAILABLE",
+                "Questions are not asked of a model here yet. [NOT_ASKING]",
+            ),
+            json!({"action": "try", "question_id": Uuid::new_v4().to_string()}),
         ),
-        json!({"action": "try", "question_id": Uuid::new_v4().to_string()}),
     )
     .await;
     assert!(error.contains("[NOT_ASKING]"), "{error}");
     assert!(error.contains("nothing was asked"), "{error}");
     assert_eq!(requests.len(), 1, "a lasting refusal is not retried");
-    assert!(started.elapsed() < std::time::Duration::from_secs(1));
 }
 
 #[tokio::test]
@@ -2275,6 +2282,12 @@ fn a_versions_trials_are_read_by_who_answered_them() {
 /// The probe: the workspace's starter templates, free and asking no model.
 const TEMPLATES: &str = "GET /api/v1/questions/templates";
 
+/// How long a listing here waits for the mock API. The product's
+/// [`LISTING_BUDGET`] (2.5 s) can run out on a busy host before the mock's
+/// answer is read, and the listing then reads as unreachable; no test here
+/// waits a budget out, so this one only catches a read that never ends.
+const LISTING_WAIT: Duration = Duration::from_secs(60);
+
 fn templates_answer() -> Value {
     envelope(json!({"templates": []}))
 }
@@ -2295,7 +2308,7 @@ async fn the_tool_is_listed_where_saved_questions_are_switched_on() {
     let api = Api::start(vec![(TEMPLATES, 200, templates_answer())]).await;
     let (client, session) = client_and_session(&api.base_url, f.workspace, None);
     let gate = QuestionsGate::new();
-    assert!(listed(&gate, &client, &session, LISTING_BUDGET).await);
+    assert!(listed(&gate, &client, &session, LISTING_WAIT).await);
     // One read of the workspace the listing is for.
     let probe = only(&api);
     assert_eq!(probe.method, "GET");
@@ -2304,7 +2317,7 @@ async fn the_tool_is_listed_where_saved_questions_are_switched_on() {
         format!("/api/v1/questions/templates?workspace_id={}", f.workspace)
     );
     // Known for five minutes: the next listing asks nobody.
-    assert!(listed(&gate, &client, &session, LISTING_BUDGET).await);
+    assert!(listed(&gate, &client, &session, LISTING_WAIT).await);
     assert_eq!(api.requests().len(), 1);
     assert_eq!(
         gate.fresh(&gate_key(&client, f.workspace).await),
@@ -2331,7 +2344,7 @@ async fn the_tool_is_not_listed_where_saved_questions_are_not_switched_on() {
         let (client, session) = client_and_session(&api.base_url, f.workspace, None);
         let gate = QuestionsGate::new();
         assert!(
-            !listed(&gate, &client, &session, LISTING_BUDGET).await,
+            !listed(&gate, &client, &session, LISTING_WAIT).await,
             "{status}"
         );
         assert_eq!(
@@ -2341,7 +2354,7 @@ async fn the_tool_is_not_listed_where_saved_questions_are_not_switched_on() {
         );
         // Known for five minutes too.
         assert!(
-            !listed(&gate, &client, &session, LISTING_BUDGET).await,
+            !listed(&gate, &client, &session, LISTING_WAIT).await,
             "{status}"
         );
         assert_eq!(api.requests().len(), 1, "{status}");
@@ -2361,7 +2374,7 @@ async fn an_unreachable_api_lists_nothing_unless_an_answer_was_known_before() {
     let api = Api::start(vec![(TEMPLATES, 500, json!({"error": "boom"}))]).await;
     let (client, session) = client_and_session(&api.base_url, f.workspace, None);
     let gate = QuestionsGate::new();
-    assert!(!listed(&gate, &client, &session, LISTING_BUDGET).await);
+    assert!(!listed(&gate, &client, &session, LISTING_WAIT).await);
     assert_eq!(api.requests().len(), 2);
     let key = gate_key(&client, f.workspace).await;
     assert_eq!(gate.fresh(&key), Some(gate::Offer::Unreachable));
@@ -2373,13 +2386,13 @@ async fn an_unreachable_api_lists_nothing_unless_an_answer_was_known_before() {
     {
         let gate = QuestionsGate::new();
         gate.record_at(&key, gate::Offer::Offered, earlier);
-        assert!(listed(&gate, &client, &session, LISTING_BUDGET).await);
+        assert!(listed(&gate, &client, &session, LISTING_WAIT).await);
         assert_eq!(gate.fresh(&key), Some(gate::Offer::Offered));
     }
 
     // Nobody answers at all.
     let (client, session) = client_and_session("http://127.0.0.1:9", f.workspace, None);
-    assert!(!listed(&QuestionsGate::new(), &client, &session, LISTING_BUDGET).await);
+    assert!(!listed(&QuestionsGate::new(), &client, &session, LISTING_WAIT).await);
 }
 
 #[tokio::test]
@@ -2392,7 +2405,7 @@ async fn without_a_caller_or_a_workspace_nothing_is_asked() {
     config.jwt = None;
     let client = ContextStreamClient::new(config.clone());
     let session = SessionManager::new(client.clone(), config);
-    assert!(!listed(&QuestionsGate::new(), &client, &session, LISTING_BUDGET).await);
+    assert!(!listed(&QuestionsGate::new(), &client, &session, LISTING_WAIT).await);
     assert!(api.requests().is_empty());
 
     // No workspace known: nothing to ask about.
@@ -2401,7 +2414,7 @@ async fn without_a_caller_or_a_workspace_nothing_is_asked() {
     config.default_workspace_id = None;
     let client = ContextStreamClient::new(config.clone());
     let session = SessionManager::new(client.clone(), config);
-    if !listed(&QuestionsGate::new(), &client, &session, LISTING_BUDGET).await {
+    if !listed(&QuestionsGate::new(), &client, &session, LISTING_WAIT).await {
         // (A developer machine may map its working folder to a workspace.)
         assert!(api.requests().is_empty());
     }
@@ -2425,7 +2438,7 @@ async fn a_call_the_api_answers_records_saved_questions_as_switched_on() {
         Some(gate::Offer::Offered)
     );
     // The listing needs no read of its own.
-    assert!(listed(&gate, &client, &session, LISTING_BUDGET).await);
+    assert!(listed(&gate, &client, &session, LISTING_WAIT).await);
     assert_eq!(api.requests().len(), 1);
 
     // A workspace the call names is the one recorded.
@@ -2454,12 +2467,12 @@ async fn a_workspace_switched_on_is_noticed_on_its_next_call() {
     .await;
     let (client, session) = client_and_session(&api.base_url, f.workspace, None);
     let gate = Arc::new(QuestionsGate::new());
-    assert!(!listed(&gate, &client, &session, LISTING_BUDGET).await);
+    assert!(!listed(&gate, &client, &session, LISTING_WAIT).await);
     QuestionsTool::new(client.clone(), session.clone(), gate.clone())
         .execute(json!({"action": "list"}))
         .await
         .expect("switched on since");
-    assert!(listed(&gate, &client, &session, LISTING_BUDGET).await);
+    assert!(listed(&gate, &client, &session, LISTING_WAIT).await);
     assert_eq!(api.requests().len(), 2, "the listing read nothing more");
 }
 
@@ -2480,7 +2493,7 @@ async fn only_not_switched_on_takes_the_tool_out() {
         .to_string();
     assert!(error.contains("not switched on"), "{error}");
     assert_eq!(gate.fresh(&key), Some(gate::Offer::NotOffered));
-    assert!(!listed(&gate, &client, &session, LISTING_BUDGET).await);
+    assert!(!listed(&gate, &client, &session, LISTING_WAIT).await);
     assert_eq!(api.requests().len(), 1);
 
     // A missing record, an export an API does not have, a refusal of the

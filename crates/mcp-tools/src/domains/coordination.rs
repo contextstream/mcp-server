@@ -1441,7 +1441,7 @@ mod coordination_item_line_tests {
 #[cfg(test)]
 mod short_id_tests {
     use super::*;
-    use crate::testing::TestFixtures;
+    use crate::testing::{MockConnections, ServedRequests, TestFixtures};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const ITEM: &str = "550e8400-e29b-41d4-a716-446655440000";
@@ -1449,12 +1449,11 @@ mod short_id_tests {
 
     /// Answers the inbox with one item and one notice, and an item read with
     /// the item; returns the request lines it saw.
-    fn serve(listener: tokio::net::TcpListener) -> tokio::task::JoinHandle<Vec<String>> {
-        tokio::spawn(async move {
+    fn serve(listener: tokio::net::TcpListener) -> ServedRequests<Vec<String>> {
+        let (mut connections, done) = MockConnections::new(listener);
+        let task = tokio::spawn(async move {
             let mut lines = Vec::new();
-            while let Ok(Ok((mut socket, _))) =
-                tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()).await
-            {
+            while let Some(mut socket) = connections.accept().await {
                 let mut buffer = vec![0u8; 16 * 1024];
                 let read = socket.read(&mut buffer).await.expect("read request");
                 let request = String::from_utf8_lossy(&buffer[..read]);
@@ -1479,7 +1478,8 @@ mod short_id_tests {
                     .expect("write response");
             }
             lines
-        })
+        });
+        ServedRequests::new(task, done)
     }
 
     async fn tool() -> (CoordinationTool, tokio::net::TcpListener) {
@@ -1568,11 +1568,10 @@ mod short_id_tests {
         config.api_url = format!("http://{}", listener.local_addr().expect("addr"));
         config.api_key = Some("test-key".to_string());
         let tool = CoordinationTool::new(ContextStreamClient::new(config));
+        let (mut connections, done) = MockConnections::new(listener);
         let seen = tokio::spawn(async move {
             let mut lines = Vec::new();
-            while let Ok(Ok((mut socket, _))) =
-                tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()).await
-            {
+            while let Some(mut socket) = connections.accept().await {
                 let mut buffer = vec![0u8; 16 * 1024];
                 let read = socket.read(&mut buffer).await.expect("read request");
                 let request = String::from_utf8_lossy(&buffer[..read]);
@@ -1593,6 +1592,7 @@ mod short_id_tests {
             }
             lines
         });
+        let seen = ServedRequests::new(seen, done);
         for action in ["get", "ack", "dismiss"] {
             let param = if action == "get" { "id" } else { "notice_id" };
             let result = tool
@@ -1693,7 +1693,7 @@ mod notice_refusal_tests {
     //! it is about, so an agent knows what to change and the gateway's
     //! telemetry records it.
     use super::*;
-    use crate::testing::TestFixtures;
+    use crate::testing::{MockConnections, ServedRequests, TestFixtures};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const NOTICE: &str = "660e8400-e29b-41d4-a716-446655440000";
@@ -1704,12 +1704,11 @@ mod notice_refusal_tests {
         listener: tokio::net::TcpListener,
         status: u16,
         body: &'static str,
-    ) -> tokio::task::JoinHandle<Vec<String>> {
-        tokio::spawn(async move {
+    ) -> ServedRequests<Vec<String>> {
+        let (mut connections, done) = MockConnections::new(listener);
+        let task = tokio::spawn(async move {
             let mut lines = Vec::new();
-            while let Ok(Ok((mut socket, _))) =
-                tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()).await
-            {
+            while let Some(mut socket) = connections.accept().await {
                 let mut buffer = vec![0u8; 16 * 1024];
                 let read = socket.read(&mut buffer).await.expect("read request");
                 let request = String::from_utf8_lossy(&buffer[..read]);
@@ -1724,7 +1723,8 @@ mod notice_refusal_tests {
                     .expect("write response");
             }
             lines
-        })
+        });
+        ServedRequests::new(task, done)
     }
 
     async fn tool() -> (CoordinationTool, tokio::net::TcpListener) {
@@ -1851,7 +1851,7 @@ mod item_id_notice_tests {
     //! notice about the item is acked or dismissed, and an item with none
     //! says there was nothing to do.
     use super::*;
-    use crate::testing::{TestFixtures, ToolResultAssert};
+    use crate::testing::{MockConnections, ServedRequests, TestFixtures, ToolResultAssert};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const ITEM: &str = "550e8400-e29b-41d4-a716-446655440000";
@@ -1861,15 +1861,11 @@ mod item_id_notice_tests {
     /// A notice action on the item's id is 404, the item reads, the inbox
     /// lists `notices`, and a notice action on any other id succeeds. Returns
     /// the request lines it saw.
-    fn serve(
-        listener: tokio::net::TcpListener,
-        notices: Value,
-    ) -> tokio::task::JoinHandle<Vec<String>> {
-        tokio::spawn(async move {
+    fn serve(listener: tokio::net::TcpListener, notices: Value) -> ServedRequests<Vec<String>> {
+        let (mut connections, done) = MockConnections::new(listener);
+        let task = tokio::spawn(async move {
             let mut lines = Vec::new();
-            while let Ok(Ok((mut socket, _))) =
-                tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()).await
-            {
+            while let Some(mut socket) = connections.accept().await {
                 let mut buffer = vec![0u8; 16 * 1024];
                 let read = socket.read(&mut buffer).await.expect("read request");
                 let request = String::from_utf8_lossy(&buffer[..read]);
@@ -1909,7 +1905,8 @@ mod item_id_notice_tests {
                     .expect("write response");
             }
             lines
-        })
+        });
+        ServedRequests::new(task, done)
     }
 
     async fn tool() -> (CoordinationTool, tokio::net::TcpListener) {

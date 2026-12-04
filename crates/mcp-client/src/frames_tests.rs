@@ -668,7 +668,8 @@ where
 
 #[tokio::test]
 async fn the_socket_is_opened_with_the_call_token_and_nothing_else() {
-    let url = serve_once(|head, stream| async move {
+    let (checked, server_checked) = tokio::sync::oneshot::channel::<()>();
+    let url = serve_once(move |head, stream| async move {
         let lower = head.to_ascii_lowercase();
         assert!(lower.starts_with("get /v1/run http/1.1"), "{head}");
         assert!(lower.contains("authorization: bearer call-token\r\n"), "{head}");
@@ -697,14 +698,20 @@ async fn the_socket_is_opened_with_the_call_token_and_nothing_else() {
         // The client sends one message back.
         let reply = ws.next().await.unwrap().unwrap();
         assert_eq!(reply.into_data().as_ref(), b"pong");
+        let _ = checked.send(());
     })
     .await;
     let mut ws = connect(&url, "call-token").await.unwrap();
     let message = ws.next().await.unwrap().unwrap();
     assert_eq!(message.into_data().as_ref(), encode_frame(b'O', b"hi"));
     ws.send(Message::binary(b"pong".to_vec())).await.unwrap();
-    // Let the server see it before the test ends.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The server has seen the reply when it says so, however long a busy
+    // host takes; its checks failing drops the sender. The bound only
+    // catches a hang.
+    tokio::time::timeout(Duration::from_secs(60), server_checked)
+        .await
+        .expect("the server never saw the reply")
+        .expect("the server's checks of the call failed");
 }
 
 #[tokio::test]

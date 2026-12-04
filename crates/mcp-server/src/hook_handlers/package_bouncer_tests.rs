@@ -323,9 +323,11 @@ async fn a_lookup_that_fails_or_runs_long_never_blocks() {
         check(&[], &fake(vec![]), Duration::from_secs(1)).await,
         Verdict::Allow
     );
+    // An answer an hour away, so a busy host that stalls the check cannot
+    // make the answer come before the 50 ms budget runs out.
     let slow = FakeRegistry {
         answers: [("reqeusts", Lookup::Missing)].into_iter().collect(),
-        delay: Duration::from_secs(5),
+        delay: Duration::from_secs(3600),
     };
     assert_eq!(
         check(&[pypi("reqeusts")], &slow, Duration::from_millis(50)).await,

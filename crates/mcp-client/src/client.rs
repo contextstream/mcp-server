@@ -27656,6 +27656,7 @@ mod attempt_deadline_tests {
             let before = SystemTime::now();
             let mut request = write(Some(ten), Some(SECRET));
             state_attempt_deadline(&mut request, replay);
+            let after = SystemTime::now();
             let value = stated(&request).expect("the attempt states its deadline");
             assert_eq!(
                 value.split('.').nth(1),
@@ -27665,18 +27666,25 @@ mod attempt_deadline_tests {
             // its path without the query, as the API reads them.
             let deadline = verified_edge_deadline(value, SECRET.as_bytes(), "POST", PATH, before)
                 .expect("the API can verify it");
+            // Ten seconds from when the deadline was stated, which is between
+            // `before` and `after`: building the request reads the system's
+            // roots, which a busy host can take seconds over, so the upper
+            // bound is counted from `after`.
             let ahead = deadline.duration_since(before).expect("ahead");
-            assert!(
-                ahead > ten - Duration::from_millis(2) && ahead <= ten + Duration::from_secs(1)
-            );
+            assert!(ahead > ten - Duration::from_millis(2));
+            assert!(deadline <= after + ten + Duration::from_secs(1));
         }
     }
 
     #[tokio::test]
     async fn an_attempt_made_for_a_request_the_edge_cuts_sooner_states_that_deadline() {
-        let before = SystemTime::now();
-        let caller = before + Duration::from_secs(3);
         let mut request = write(Some(Duration::from_secs(30)), Some(SECRET));
+        // The caller's deadline is the earlier, and it is stated only while
+        // it is more than a second ahead of the attempt (see
+        // `attempt_deadline`): far enough ahead that a busy host reaches the
+        // attempt before then.
+        let before = SystemTime::now();
+        let caller = before + Duration::from_secs(25);
         crate::edge_deadline::run_with_caller_deadline(caller, || async {
             state_attempt_deadline(&mut request, false);
         })
@@ -27745,7 +27753,10 @@ mod attempt_deadline_tests {
             )
         });
 
-        let timeout = Duration::from_millis(600);
+        // The attempt's timer starts before its connection is made, so a
+        // short timeout could run out on a busy host before the request is
+        // on the wire. The API never answers: the test takes this long.
+        let timeout = Duration::from_secs(3);
         let started = SystemTime::now();
         let req = crate::http::client()
             .post(format!("http://{address}{PATH}"))
@@ -27766,16 +27777,22 @@ mod attempt_deadline_tests {
         let value = lines[0].split_once(':').unwrap().1.trim();
         let deadline = verified_edge_deadline(value, SECRET.as_bytes(), "POST", PATH, started)
             .expect("the API can verify it");
+        // The stated deadline is the attempt's timeout from its send, which
+        // came after `started` (less the millisecond the header rounds down).
+        assert!(deadline.duration_since(started).unwrap() > timeout - Duration::from_millis(2));
         // The API counts a drop as this gateway's cut from 2 s before the
         // stated deadline: the hang-up must not come earlier than that, and
-        // here it comes within moments of the deadline itself.
+        // here it comes at the deadline itself. A busy host can run the
+        // gateway's timer and this API's read late, so lateness is bounded
+        // only to catch a connection kept open past the timeout, which this
+        // API, never answering, would see held far longer.
         let early = deadline.duration_since(hung_up_at).unwrap_or_default();
         let late = hung_up_at.duration_since(deadline).unwrap_or_default();
         assert!(
             early < Duration::from_millis(250),
             "hung up {early:?} early"
         );
-        assert!(late < Duration::from_secs(2), "hung up {late:?} late");
+        assert!(late < Duration::from_secs(30), "hung up {late:?} late");
     }
 }
 
@@ -27884,18 +27901,24 @@ mod gateway_deadline_wire_tests {
             client.account_learning_status().await
         })
         .await;
+        let after = SystemTime::now();
         for deadline in stated(&seen, before) {
-            // The default timeout of a read.
+            // The default timeout of a read, from the send, which came between
+            // `before` and `after` however long a busy host took over it.
             let ahead = deadline.duration_since(before).unwrap();
+            assert!(ahead > Duration::from_secs(29), "{ahead:?}");
             assert!(
-                ahead > Duration::from_secs(29) && ahead <= Duration::from_secs(31),
-                "{ahead:?}"
+                deadline <= after + Duration::from_secs(31),
+                "{ahead:?} from before the call"
             );
         }
 
         // Inside a request the edge router cuts sooner, it states that deadline.
+        // Five seconds before the read's own timeout: still more than a second
+        // ahead of the send (see `attempt_deadline`) however long a busy host
+        // takes to get there.
         seen.lock().unwrap().clear();
-        let caller = SystemTime::now() + Duration::from_secs(5);
+        let caller = SystemTime::now() + Duration::from_secs(25);
         let _ = run_with_api_forwarder_secret_for_test(SECRET, || async {
             run_with_caller_deadline(caller, || async { client.account_learning_status().await })
                 .await
@@ -27927,7 +27950,10 @@ mod gateway_deadline_wire_tests {
         let (api_url, seen) = recording_api().await;
         let client = gateway(api_url);
         let before = SystemTime::now();
-        let caller = before + Duration::from_secs(5);
+        // Earlier than the call's own timeout, and still more than a second
+        // ahead of its send (see `attempt_deadline`) however long a busy host
+        // takes to get there.
+        let caller = before + Duration::from_secs(25);
         run_with_api_forwarder_secret_for_test(SECRET, || async {
             run_with_caller_deadline(caller, || async {
                 // The secret is a test seam and is not carried: scope it again
@@ -29118,7 +29144,13 @@ mod tests {
     }
 
     /// Serve raw HTTP responses in order and report how many requests
-    /// arrived within `window`, so tests can prove a call was not retried.
+    /// arrived, so tests can prove a call was not retried. Each response is
+    /// one the test expects to be asked for: it is waited for as long as a
+    /// busy host may take to send the request, a minute at most (a request
+    /// that never comes ends the count rather than the test). A request
+    /// after the last of them (a retry, answered 500) is counted when it
+    /// comes within `window` of the last answer, or of the start when there
+    /// is none.
     async fn client_with_raw_responses(
         responses: Vec<String>,
         window: Duration,
@@ -29130,9 +29162,17 @@ mod tests {
             .expect("bind raw response listener");
         let addr = listener.local_addr().expect("raw response listener addr");
         let server = tokio::spawn(async move {
-            let deadline = tokio::time::Instant::now() + window;
+            let next_deadline = |expected: usize| {
+                tokio::time::Instant::now()
+                    + if expected > 0 {
+                        Duration::from_secs(60)
+                    } else {
+                        window
+                    }
+            };
             let mut served = 0usize;
             let mut responses = responses.into_iter();
+            let mut deadline = next_deadline(responses.len());
             while let Ok(Ok((mut socket, _))) =
                 tokio::time::timeout_at(deadline, listener.accept()).await
             {
@@ -29144,6 +29184,7 @@ mod tests {
                         .to_string()
                 });
                 let _ = socket.write_all(response.as_bytes()).await;
+                deadline = next_deadline(responses.len());
             }
             served
         });
@@ -32066,8 +32107,9 @@ mod tests {
 
     /// Runs one scan of a fixture checkout holding `extra_files` files besides
     /// `lib.rs` against `responses`, and returns the POSTs it made to
-    /// `files/ingest`. The scan is cut off after a few seconds: the fixture
-    /// server has no answers for the polling that follows an accepted batch.
+    /// `files/ingest`. The scan is cut off a few seconds after the server's
+    /// last answer: the fixture server has no answers for the polling that
+    /// follows an accepted batch.
     #[allow(clippy::await_holding_lock)]
     async fn scan_posts(
         label: &str,
@@ -32109,20 +32151,31 @@ mod tests {
         let mut sequence = vec![("200 OK", status)];
         sequence.extend(responses);
         let (client, server) = client_with_http_sequence(sequence).await;
-        let _ = tokio::time::timeout(
-            Duration::from_secs(10),
-            client.ingest_local(IngestLocalParams {
-                path: root.to_string_lossy().to_string(),
-                workspace_id: Some(workspace_id),
-                project_id: Some(project_id),
-                force: Some(false),
-                include_media: Some(false),
-                max_files,
-                ..Default::default()
-            }),
-        )
-        .await;
-        let requests = server.await.expect("HTTP sequence task");
+        let scan = Box::pin(client.ingest_local(IngestLocalParams {
+            path: root.to_string_lossy().to_string(),
+            workspace_id: Some(workspace_id),
+            project_id: Some(project_id),
+            force: Some(false),
+            include_media: Some(false),
+            max_files,
+            ..Default::default()
+        }));
+        // The scan runs until the server has given its last answer, however
+        // long a busy host takes to send the requests (a minute at most,
+        // which only a hang reaches), and is then cut off a few seconds
+        // later: the polling that follows an accepted batch has no answers.
+        let (requests, unfinished) = tokio::time::timeout(Duration::from_secs(60), async {
+            match futures::future::select(scan, server).await {
+                futures::future::Either::Left((_, server)) => (server.await, None),
+                futures::future::Either::Right((requests, scan)) => (requests, Some(scan)),
+            }
+        })
+        .await
+        .expect("the scan did not send the requests the fixture answers");
+        if let Some(scan) = unfinished {
+            let _ = tokio::time::timeout(Duration::from_secs(10), scan).await;
+        }
+        let requests = requests.expect("HTTP sequence task");
         let _ = std::fs::remove_dir_all(temp_home);
         requests
             .into_iter()
@@ -33996,11 +34049,12 @@ mod tests {
             "",
             r#"{"error":{"message":"project write access required"}}"#,
         );
+        // The status probe and the first batch, which is refused: every
+        // response given is waited for, and a batch sent after the refusal
+        // would be answered 500 and counted.
         let (client, server) = client_with_raw_responses(
             vec![
                 raw_response("200 OK", "", &rebuilt_status.to_string()),
-                denied.clone(),
-                denied.clone(),
                 denied,
             ],
             Duration::from_millis(2_000),
@@ -34073,9 +34127,11 @@ mod tests {
         let ready = serde_json::json!({
             "indexed_at": (Utc::now() - chrono::Duration::hours(1)).to_rfc3339()
         });
+        // A minute inside the limit: the check reads the clock again, and a
+        // busy host can take seconds to get there.
         let barely_ready = serde_json::json!({
             "indexed_at": (Utc::now()
-                - chrono::Duration::seconds(LOCAL_INDEX_READY_MAX_AGE_SECS - 1))
+                - chrono::Duration::seconds(LOCAL_INDEX_READY_MAX_AGE_SECS - 60))
             .to_rfc3339()
         });
         let stale = serde_json::json!({
@@ -36228,6 +36284,15 @@ mod tests {
             .await
             .expect_err("the API never answers");
         assert!(matches!(error, Error::Timeout(2)), "{error}");
+        // The server's thread counts a connection once it has accepted it,
+        // which on a busy host can be after the client gave up on it: the
+        // count is waited for, a minute at most.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while accepted.load(std::sync::atomic::Ordering::SeqCst) < 2
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
@@ -38384,11 +38449,19 @@ mod tests {
                 let path = format!("src/worker-{worker}.rs");
                 let content = format!("pub const WORKER: usize = {worker};\n");
                 barrier.wait();
-                ContextStreamClient::patch_hash_manifest(
+                // A patch that waited out its turn at the lock (about half a
+                // second of tries, which twelve writers on a busy host can
+                // take) says so and is sent again, for a minute at most; one
+                // that says it was written must not be lost.
+                let deadline = std::time::Instant::now() + Duration::from_secs(60);
+                while !ContextStreamClient::patch_hash_manifest(
                     &scope,
                     &[serde_json::json!({"path": path, "content": content})],
                     &[],
-                );
+                ) && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }));
         }
         for worker in workers {

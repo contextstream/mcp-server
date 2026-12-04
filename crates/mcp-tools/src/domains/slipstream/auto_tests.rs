@@ -611,7 +611,10 @@ async fn hint_for(client: &ContextStreamClient, prompt: &str) -> Option<String> 
         workspace_id: workspace(),
         project_id: Some(project()),
         shared: false,
-        budget: Duration::from_secs(5),
+        // The stub answers at once; a budget the setting read could outlast
+        // on a busy host would read as the setting being off. No test here
+        // waits it out.
+        budget: Duration::from_secs(60),
     };
     let repo = RepoFacts {
         inspected: true,

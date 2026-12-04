@@ -376,27 +376,42 @@ pub(super) fn default_root() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    /// A writer waits 200 ms of real time for the book's lock
+    /// ([`FileLock::acquire`]). On a busy host the test's release, due 20 ms
+    /// in, can come after that, and the writer then gives up although it
+    /// waited as it should. Such a try tells nothing, so another is made. A
+    /// writer that gives up sooner did not wait and fails at once; one that
+    /// waits but never takes the released lock fails every try.
     #[test]
     fn round2_contended_binding_waits_for_its_turn() {
-        let dir = tempfile::tempdir().unwrap();
-        let owner = Owner {
-            key: "owner".into(),
-            workspace: Uuid::new_v4(),
-            store: dir.path().join("book"),
-        };
-        let lock = FileLock::acquire(owner.store.with_extension("lock")).unwrap();
-        let (started, ready) = std::sync::mpsc::sync_channel(0);
-        let writer = std::thread::spawn(move || {
-            started.send(()).unwrap();
-            owner.bind_blocking(Uuid::new_v4(), None, 0, None)
-        });
-        ready.recv().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        drop(lock);
-        assert!(
-            writer.join().unwrap(),
-            "a concurrent writer should only delay the bind"
-        );
+        for _ in 0..5 {
+            let dir = tempfile::tempdir().unwrap();
+            let owner = Owner {
+                key: "owner".into(),
+                workspace: Uuid::new_v4(),
+                store: dir.path().join("book"),
+            };
+            let lock = FileLock::acquire(owner.store.with_extension("lock")).unwrap();
+            let (started, ready) = std::sync::mpsc::sync_channel(0);
+            let writer = std::thread::spawn(move || {
+                started.send(()).unwrap();
+                let asked = Instant::now();
+                let bound = owner.bind_blocking(Uuid::new_v4(), None, 0, None);
+                (bound, asked.elapsed())
+            });
+            ready.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            drop(lock);
+            let (bound, waited) = writer.join().unwrap();
+            if bound {
+                return;
+            }
+            assert!(
+                waited >= Duration::from_millis(200),
+                "the writer gave up after {waited:?}, before its turn could come"
+            );
+        }
+        panic!("a concurrent writer should only delay the bind");
     }
 
     #[tokio::test]
@@ -419,23 +434,37 @@ mod tests {
         drop(inherited);
     }
 
+    /// A bind that blocked the runtime would keep the timer that releases
+    /// the lock from running until the writer's 200 ms wait ran out, so it
+    /// fails every try. On a busy host the timer's task can also be run
+    /// later than that although the runtime is free; such a try tells
+    /// nothing, so another is made, as in the test above.
     #[tokio::test(flavor = "current_thread")]
     async fn round3_contended_binding_does_not_block_the_runtime() {
-        let dir = tempfile::tempdir().unwrap();
-        let owner = Owner {
-            key: "test".into(),
-            workspace: Uuid::new_v4(),
-            store: dir.path().join("book"),
-        };
-        let held = FileLock::acquire(owner.store.with_extension("lock")).unwrap();
-        let release = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            drop(held);
-        });
-        assert!(
-            owner.bind(Uuid::new_v4(), None, 0, None).await,
-            "timer must release the lock before the writer times out"
-        );
-        release.await.unwrap();
+        for _ in 0..5 {
+            let dir = tempfile::tempdir().unwrap();
+            let owner = Owner {
+                key: "test".into(),
+                workspace: Uuid::new_v4(),
+                store: dir.path().join("book"),
+            };
+            let held = FileLock::acquire(owner.store.with_extension("lock")).unwrap();
+            let release = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                drop(held);
+            });
+            let asked = Instant::now();
+            let bound = owner.bind(Uuid::new_v4(), None, 0, None).await;
+            let waited = asked.elapsed();
+            release.await.unwrap();
+            if bound {
+                return;
+            }
+            assert!(
+                waited >= Duration::from_millis(200),
+                "the writer gave up after {waited:?}, before its turn could come"
+            );
+        }
+        panic!("timer must release the lock before the writer times out");
     }
 }

@@ -97,7 +97,19 @@ fn the_session_start_hook_asks_the_api_saved_with_the_key() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let seen = seen.lock().unwrap().clone();
+    // The API records a request on a thread of its own, which a busy host
+    // may run after the hook has given up on the answer and exited: what the
+    // hook asked is waited for, a minute at most.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let seen = loop {
+        let seen = seen.lock().unwrap().clone();
+        if seen.iter().any(|line| line.contains("/api/v1/"))
+            || std::time::Instant::now() >= deadline
+        {
+            break seen;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
     assert!(
         seen.iter().any(|line| line.contains("/api/v1/")),
         "the hook did not ask the saved API at {url}; it was asked {seen:?}"

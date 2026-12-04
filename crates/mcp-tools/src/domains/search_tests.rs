@@ -1225,18 +1225,22 @@ mod guided_search_tests {
                 delay: std::time::Duration::ZERO,
             }]);
         let (tool, _) = guided_tool_with_base_url(base_url);
-        // Ten times the first scale (80ms against 100ms of slack raced a busy
-        // host, 2026-11-02); the wall bound is under the injected 1.5s, so an
-        // escape from the deadline fails it.
+        // The final shaping is made to take two minutes, far past the
+        // handler's deadline: a call that kept to the deadline is back after
+        // it, one that escaped it only after the two minutes. The wall bound
+        // sits well between the two, so a busy host cannot reach it. The
+        // deadline is the product's usual 5 s, which gives the guided request
+        // its usual 4 s share; under an 800 ms deadline it had 640 ms, which a
+        // busy host can spend before the request is even answered.
         let tool = tool.with_guided_test_delays(
             std::time::Duration::ZERO,
-            std::time::Duration::from_millis(1_500),
+            std::time::Duration::from_secs(120),
         );
         let started = std::time::Instant::now();
         let result = tool
             .execute_with_guided_timeout(
                 json!({"query": "bounded-finalization", "mode": "guided"}),
-                std::time::Duration::from_millis(800),
+                std::time::Duration::from_secs(5),
             )
             .await
             .expect("deadline should return a bounded degraded envelope");
@@ -1244,13 +1248,15 @@ mod guided_search_tests {
         let structured = result.structured_content.as_ref().unwrap();
         assert_eq!(structured["degradation_reason"], "end_to_end_timeout");
         assert!(
-            wall <= std::time::Duration::from_millis(1_300),
-            "final shaping escaped the 800ms handler deadline: {wall:?}"
+            wall < std::time::Duration::from_secs(60),
+            "final shaping escaped the 5s handler deadline: {wall:?}"
         );
-        assert!(structured["total_latency_ms"].as_i64().unwrap_or_default() >= 800);
+        assert!(structured["total_latency_ms"].as_i64().unwrap_or_default() >= 5_000);
 
+        // The request was answered before the shaping began; the minute only
+        // stops a broken call from hanging the test.
         assert!(requests
-            .recv_timeout(std::time::Duration::from_secs(1))
+            .recv_timeout(std::time::Duration::from_secs(60))
             .is_ok());
         server
             .join()
@@ -1269,24 +1275,30 @@ mod guided_search_tests {
             }]);
         let (warm_tool, _) = guided_tool_with_base_url(base_url.clone());
         let warm_input = json!({"query": query, "mode": "guided"});
+        // The first call only fills the cache: a minute, so that no deadline
+        // of its own cuts it short on a busy host.
         mcp_client::run_with_session_key(mcp_types::SessionKey::Local, || async {
             warm_tool
-                .execute_with_guided_timeout(warm_input, std::time::Duration::from_secs(5))
+                .execute_with_guided_timeout(warm_input, std::time::Duration::from_secs(60))
                 .await
                 .expect("first call should warm the rendered Guided cache")
         })
         .await;
         assert!(requests
-            .recv_timeout(std::time::Duration::from_secs(1))
+            .recv_timeout(std::time::Duration::from_secs(60))
             .is_ok());
         server
             .join()
             .expect("cache-warm Guided server should finish");
 
+        // The final shaping is made to take two minutes, far past the 800 ms
+        // deadline: a call that kept to the deadline is back soon after it,
+        // one that escaped it only after the two minutes. The wall bound sits
+        // well between the two, so a busy host cannot reach it.
         let (cached_tool, _) = guided_tool_with_base_url(base_url);
         let cached_tool = cached_tool.with_guided_test_delays(
             std::time::Duration::ZERO,
-            std::time::Duration::from_millis(1_500),
+            std::time::Duration::from_secs(120),
         );
         let started = std::time::Instant::now();
         let cached = mcp_client::run_with_session_key(mcp_types::SessionKey::Local, || async {
@@ -1305,7 +1317,7 @@ mod guided_search_tests {
             "end_to_end_timeout"
         );
         assert!(
-            wall <= std::time::Duration::from_millis(1_300),
+            wall < std::time::Duration::from_secs(60),
             "cached finalization escaped the 800ms handler deadline: {wall:?}"
         );
     }
@@ -5670,11 +5682,14 @@ mod auto_mode_tests {
         )
         .unwrap();
 
+        // Git reads the status on a background thread and the hints come
+        // from what it last found, so they are polled for. A read that a busy
+        // host made slower than the product's bound finds nothing and is made
+        // again once two seconds old: a minute at most, which only a broken
+        // read reaches.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let mut hints = read_git_dirty_file_hints(folder.to_str().unwrap());
-        for _ in 0..30 {
-            if !hints.is_empty() {
-                break;
-            }
+        while hints.is_empty() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
             hints = read_git_dirty_file_hints(folder.to_str().unwrap());
         }
@@ -12192,8 +12207,12 @@ mod scope_widening_tests {
             std::fs::write(temp.path().join(format!("changed_{n}.rs")), "fn f() {}\n").unwrap();
         }
         let folder = temp.path().to_string_lossy().into_owned();
-        for _ in 0..100 {
-            if read_git_dirty_file_hints(&folder).len() >= 40 {
+        // The changed files are read by git in the background, and a read a
+        // busy host made too slow is made again two seconds later: wait for
+        // them, a minute at most.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while read_git_dirty_file_hints(&folder).len() < 40 {
+            if std::time::Instant::now() >= deadline {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -14991,7 +15010,12 @@ mod scope_widening_tests {
     async fn a_routed_question_waits_at_most_800_ms_for_the_graph() {
         let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
         let api = graph_fixture();
-        let server = RoutedServer::spawn(Box::new(move |line, body| {
+        // The usages answer takes a minute, each request on a thread of its
+        // own: a question that kept to its 800 ms is back long before, one
+        // that waited for the answer only after the minute, and the bound
+        // below sits well between the two. With a 1.2 s answer a busy host
+        // could fire the 800 ms timer only after the answer had come.
+        let server = RoutedServer::spawn_concurrent(Box::new(move |line, body| {
             if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
                 return (200, project_body(project, workspace));
             }
@@ -14999,7 +15023,7 @@ mod scope_widening_tests {
                 return (200, api.status("completed"));
             }
             if line.contains("/graph/usages") {
-                std::thread::sleep(std::time::Duration::from_millis(1_200));
+                std::thread::sleep(std::time::Duration::from_secs(60));
                 return api.usages(body);
             }
             if line.contains("/search/") {
@@ -15019,8 +15043,9 @@ mod scope_widening_tests {
         let take = take(&tool, &server, json!({"query": "who calls handle_request"})).await;
         assert!(take.ordinary(), "{}", take.text);
         assert_eq!(take.stages["graph_outcome"], json!("timeout"));
+        assert_eq!(STRUCTURE_WAIT, std::time::Duration::from_millis(800));
         let waited = take.stages["graph_wait_ms"].as_u64().unwrap();
-        assert!((800..1_000).contains(&waited), "{waited} ms");
+        assert!((800..30_000).contains(&waited), "{waited} ms");
     }
 
     /// The search reference says which questions the code graph answers,
@@ -15683,13 +15708,35 @@ mod scope_widening_tests {
         status: (u64, std::result::Result<&'static str, u16>),
         usages: (u64, u16),
     ) -> RoutedServer {
+        slow_graph_server_holding(project, workspace, status, usages, None)
+    }
+
+    /// [`slow_graph_server`], whose status answer also waits for `hold`,
+    /// when there is one, to send or be dropped: an answer the test lets go
+    /// of only once the question that must not wait for it is back, however
+    /// slow the host. The minute only stops a test that never lets go from
+    /// hanging.
+    fn slow_graph_server_holding(
+        project: Uuid,
+        workspace: Uuid,
+        status: (u64, std::result::Result<&'static str, u16>),
+        usages: (u64, u16),
+        hold: Option<std::sync::mpsc::Receiver<()>>,
+    ) -> RoutedServer {
         let api = graph_fixture();
+        let hold = hold.map(Mutex::new);
         RoutedServer::spawn_concurrent(Box::new(move |line, body| {
             let wait = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
             if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
                 return (200, project_body(project, workspace));
             }
             if line.contains("/graph/") && line.contains("/status") {
+                if let Some(hold) = &hold {
+                    let _ = hold
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(60));
+                }
                 wait(status.0);
                 return match status.1 {
                     Ok(state) => (200, api.status(state)),
@@ -15739,16 +15786,19 @@ mod scope_widening_tests {
     /// however long the other request takes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_question_settled_as_ordinary_search_does_not_wait_for_the_other_request() {
+        // The other request takes a minute, far past the question's 800 ms:
+        // a question that waited for it would wait all of its 800 ms, so a
+        // wait under that is one that did not, however slow the host.
         for (name, status, usages, outcome) in [
             (
                 "the graph is being built",
                 (20, Ok("running")),
-                (700, 200),
+                (60_000, 200),
                 "stale",
             ),
             (
                 "the usages request fails",
-                (700, Ok("completed")),
+                (60_000, Ok("completed")),
                 (10, 500),
                 "error",
             ),
@@ -15760,7 +15810,10 @@ mod scope_widening_tests {
             assert!(take.ordinary(), "{name}: {}", take.text);
             assert_eq!(take.stages["graph_outcome"], json!(outcome), "{name}");
             let waited = take.stages["graph_wait_ms"].as_u64().unwrap();
-            assert!(waited < 400, "{name}: waited {waited} ms");
+            assert!(
+                waited < STRUCTURE_WAIT.as_millis() as u64,
+                "{name}: waited {waited} ms"
+            );
         }
     }
 
@@ -15774,7 +15827,12 @@ mod scope_widening_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_page_that_came_is_not_called_no_page_when_the_status_is_late() {
         let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
-        let server = slow_graph_server(project, workspace, (1_200, Ok("completed")), (0, 200));
+        // The status takes a minute: a question that kept to its 800 ms is
+        // back long before, one that waited for the status only after the
+        // minute, and the bound below sits well between the two. With a
+        // 1.2 s status a busy host could fire the 800 ms timer only after
+        // the status had come.
+        let server = slow_graph_server(project, workspace, (60_000, Ok("completed")), (0, 200));
         let tool = hosted_graph_tool(&server, workspace, project).await;
         let first = take(
             &tool,
@@ -15786,7 +15844,7 @@ mod scope_widening_tests {
         assert_eq!(first.sent.len(), 1);
         assert_eq!(first.stages["graph_outcome"], json!("status_unread"));
         let waited = first.stages["graph_wait_ms"].as_u64().unwrap();
-        assert!((800..1_000).contains(&waited), "waited {waited} ms");
+        assert!((800..30_000).contains(&waited), "waited {waited} ms");
         let second = take(
             &tool,
             &server,
@@ -16002,8 +16060,14 @@ mod scope_widening_tests {
                 );
                 assert!(take.structured.get("code_graph_note").is_none(), "{name}");
             }
+            // The failed read ends the wait at once. A question that waited
+            // on to its deadline would wait all of its 800 ms, so a wait under
+            // that is one that did not, however slow the host.
             let waited = take.stages["graph_wait_ms"].as_u64().unwrap();
-            assert!(waited < 400, "{name}: waited {waited} ms");
+            assert!(
+                waited < STRUCTURE_WAIT.as_millis() as u64,
+                "{name}: waited {waited} ms"
+            );
             if asked > 0 {
                 assert_eq!(take.sent.len(), 0, "{name}");
                 assert_eq!(take.stages["graph_billed"], json!(0), "{name}");
@@ -16025,7 +16089,19 @@ mod scope_widening_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fast_usages_failure_still_remembers_the_status() {
         let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
-        let server = slow_graph_server(project, workspace, (300, Ok("building")), (20, 404));
+        // The status answers only once the first question is back, so that
+        // question cannot have waited for it, however slow the host: one
+        // that did would wait all of its 800 ms. Let go then, the status
+        // still comes by that question's deadline, as a 300 ms status did.
+        let (release_status, status_held) = std::sync::mpsc::channel::<()>();
+        let mut release_status = Some(release_status);
+        let server = slow_graph_server_holding(
+            project,
+            workspace,
+            (0, Ok("building")),
+            (20, 404),
+            Some(status_held),
+        );
         let tool = hosted_graph_tool(&server, workspace, project).await;
         let names = [
             "handle_request",
@@ -16046,11 +16122,16 @@ mod scope_widening_tests {
                 json!({"query": format!("who calls {name}")}),
             )
             .await;
+            // The first question is back: the status may answer.
+            drop(release_status.take());
             assert!(take.ordinary(), "{name}: {}", take.text);
             if asked == 0 {
                 assert_eq!(take.stages["graph_outcome"], json!("error"));
                 let waited = take.stages["graph_wait_ms"].as_u64().unwrap();
-                assert!(waited < 250, "waited {waited} ms for the status");
+                assert!(
+                    waited < STRUCTURE_WAIT.as_millis() as u64,
+                    "waited {waited} ms for the status"
+                );
             } else {
                 assert_eq!(take.sent.len(), 0, "{name}");
                 assert_eq!(take.stages["graph_outcome"], json!("stale"), "{name}");
@@ -16101,10 +16182,11 @@ mod scope_widening_tests {
         // answers first and says the graph is not current, the answer comes
         // back at once and its usages request is dropped, while the request
         // may already be on its way to the server, which records it after
-        // routing it. So the requests a step expects are waited for, two
-        // seconds at most, and counted from one snapshot.
+        // routing it. So the requests a step expects are waited for, a
+        // minute at most (only a request that never comes takes that long),
+        // and counted from one snapshot.
         async fn requests(server: &RoutedServer, wanted: (usize, usize)) -> (usize, usize) {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             loop {
                 let sent = graph_requests(server);
                 let posts = sent
@@ -16290,7 +16372,17 @@ mod scope_widening_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_status_read_that_carries_on_alone_runs_no_session_refresh() {
         let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
-        let server = slow_graph_server(project, workspace, (300, Err(401)), (10, 404));
+        // The status is refused only once the first question is back and its
+        // bucket dropped, however slow the host; a 300 ms refusal could come
+        // before a busy host had the usages request's failure.
+        let (release_status, status_held) = std::sync::mpsc::channel::<()>();
+        let server = slow_graph_server_holding(
+            project,
+            workspace,
+            (0, Err(401)),
+            (10, 404),
+            Some(status_held),
+        );
         let (tool, session) = gateway_tool(&server.base_url);
         session.register_session_refresh_hook().await;
         // Each question is a request of its own, with a session bucket of
@@ -16317,6 +16409,7 @@ mod scope_widening_tests {
         // The answer is sent: the request's bucket is dropped.
         assert!(session.discard_transient_state(&request));
         // The status read is refused after that.
+        drop(release_status);
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
         assert!(
             !session.discard_transient_state(&request),
@@ -16535,10 +16628,13 @@ mod scope_widening_tests {
             return;
         }
         // The checkout's changed files (all of them: nothing is committed)
-        // are read in the background: wait until they are known.
+        // are read in the background: wait until they are known, a minute at
+        // most (a read a busy host made too slow is made again two seconds
+        // later).
         let folder = temp.path().canonicalize().unwrap();
-        for _ in 0..100 {
-            if !read_git_dirty_file_hints(&folder.to_string_lossy()).is_empty() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while read_git_dirty_file_hints(&folder.to_string_lossy()).is_empty() {
+            if std::time::Instant::now() >= deadline {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -17021,9 +17117,11 @@ mod scope_widening_tests {
         std::fs::write(temp.path().join("notes.txt"), "local_only_text scratch\n").unwrap();
         let folder = temp.path().to_string_lossy().into_owned();
         // The checkout's changed files are read in the background: wait
-        // until they are known.
-        for _ in 0..100 {
-            if !read_git_dirty_file_hints(&folder).is_empty() {
+        // until they are known, a minute at most (a read a busy host made too
+        // slow is made again two seconds later).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while read_git_dirty_file_hints(&folder).is_empty() {
+            if std::time::Instant::now() >= deadline {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -21941,7 +22039,7 @@ mod stage_timing_tests {
     #[tokio::test]
     async fn a_search_request_cut_off_by_a_timeout_is_counted_as_cancelled() {
         let (release, held) = std::sync::mpsc::channel::<()>();
-        let (base_url, _requests, server) = spawn_search_recording_server_holding(
+        let (base_url, requests, server) = spawn_search_recording_server_holding(
             vec![RecordingHttpResponse {
                 expected_path: "/search/keyword",
                 status: 200,
@@ -21961,17 +22059,25 @@ mod stage_timing_tests {
         };
         let call_started = std::time::Instant::now();
         let (outcome, stages) = mcp_client::stage_timings::run_collecting_stages(async {
-            tokio::time::timeout(
-                std::time::Duration::from_millis(300),
-                run_search_for_mode(
+            // The timeout runs from the moment the request reaches the
+            // server, not from the call's start: a busy host can take most
+            // of 300 ms only to send it, and the attempt then waited far
+            // less than the timeout. So the attempt has waited at least the
+            // 300 ms however slow the host.
+            let cut_off = async {
+                let _ = next_recorded_request(requests).await;
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            };
+            tokio::select! {
+                answered = run_search_for_mode(
                     &client,
                     SearchMode::Keyword,
                     params,
                     "unique_stage_literal",
                     false,
-                ),
-            )
-            .await
+                ) => Ok(answered),
+                () = cut_off => Err(()),
+            }
         })
         .await;
         let call_ms = call_started.elapsed().as_millis() as u64;
@@ -21980,10 +22086,9 @@ mod stage_timing_tests {
         let _ = server.join();
 
         assert_eq!(stages["api_keyword_cancelled"], json!(1));
-        // The attempt starts a little after the timeout's clock does, so its
-        // own time is under the timeout by however long the search took to
-        // send it: on a loaded machine `>= the timeout` failed. It waited
-        // most of the timeout, and never longer than the call itself.
+        // The attempt started before its request reached the server, and
+        // was cut off 300 ms after that: it waited most of the timeout, and
+        // never longer than the call itself.
         let cancelled_ms = stages["api_keyword_cancelled_ms"].as_u64().unwrap();
         assert!(
             (100..=call_ms).contains(&cancelled_ms),

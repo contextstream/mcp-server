@@ -881,8 +881,11 @@ mod tests {
             workspace_id: Uuid::new_v4(),
             run_id: Some(Uuid::new_v4()),
         };
+        // The studio read must have its response head before it gives up, or
+        // it times out instead of failing on the body. A busy host can be
+        // slow to send the head; the test waits out the read's timeout.
         let (studio, deliveries) = tokio::join!(
-            client.studio_output_bytes("/create/outputs/x/content", 1024, Duration::from_secs(1)),
+            client.studio_output_bytes("/create/outputs/x/content", 1024, Duration::from_secs(10)),
             client.read_deliveries(&reader)
         );
         release.send(()).unwrap();

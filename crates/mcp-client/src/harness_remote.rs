@@ -863,7 +863,9 @@ mod tests {
         )
         .await;
 
-        let requests = tokio::time::timeout(Duration::from_secs(3), server)
+        // The delivery runs in a task of its own, which a busy host can be
+        // slow to run: it is waited for, a minute at most.
+        let requests = tokio::time::timeout(Duration::from_secs(60), server)
             .await
             .expect("runtime readiness request")
             .expect("readiness server task");

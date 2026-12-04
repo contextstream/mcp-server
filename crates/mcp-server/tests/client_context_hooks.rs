@@ -18,7 +18,10 @@ mod clients;
 #[path = "support/codex_home.rs"]
 mod test_home;
 
-use clients::{assert_refuses_nothing, doctor_hooks, read_json, run_hook, said, setup, write_json};
+use clients::{
+    assert_refuses_nothing, doctor_hooks, read_json, run_hook, run_hook_with_open_input, said,
+    setup, write_json,
+};
 use test_home::{commands, managed, the_handler, Home, MARKER};
 
 const SESSION: &str = "11111111-2222-4333-8444-555555555555";
@@ -935,10 +938,11 @@ fn a_resumed_session_is_not_handed_the_whole_prompt_text_again() {
 #[cfg(unix)]
 #[test]
 fn a_hook_ends_itself_before_its_client_gives_up_on_it() {
-    // An API that takes the connection and never answers. A client ends a
-    // hook that runs past its time only by ending the shell that started
-    // it; Gemini CLI then still waits for the helper itself (seen with
-    // Gemini CLI 0.72.0), and Droid shows the person an error.
+    // An API that takes the connection and never answers, and an input that
+    // never ends: whatever the hook waits on, only its own deadline ends it.
+    // A client ends a hook that runs past its time only by ending the shell
+    // that started it; Gemini CLI then still waits for the helper itself
+    // (seen with Gemini CLI 0.72.0), and Droid shows the person an error.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -956,7 +960,11 @@ fn a_hook_ends_itself_before_its_client_gives_up_on_it() {
         ] {
             let home = Home::new();
             let started = std::time::Instant::now();
-            let answer = run_hook(
+            // A hook that kept waiting would wait for ever (it is stopped
+            // after a minute); one that keeps its deadline of a millisecond
+            // ends as soon as it has started, which a busy host may stretch
+            // to seconds. The bound sits well between the two.
+            let answer = run_hook_with_open_input(
                 &home,
                 &format!("{client}-{name}"),
                 &json!({
@@ -970,10 +978,11 @@ fn a_hook_ends_itself_before_its_client_gives_up_on_it() {
                     ("CONTEXTSTREAM_API_URL", url.as_str()),
                     ("CONTEXTSTREAM_HOOK_DEADLINE_MS", "1"),
                 ],
+                std::time::Duration::from_secs(60),
             );
             assert_eq!(answer, json!({}), "{client} {name}");
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(2),
+                started.elapsed() < std::time::Duration::from_secs(30),
                 "{client} {name}: {:?}",
                 started.elapsed()
             );
@@ -1072,12 +1081,18 @@ fn a_hook_whose_helper_is_gone_answers_with_nothing_and_exit_code_0() {
             .stderr(Stdio::piped())
             .spawn()
             .expect("sh");
-        child
+        // The shell answers without reading its input when the helper is
+        // gone, and may be done before this write on a busy host: a closed
+        // pipe is then part of that answer, not a failure.
+        match child
             .stdin
             .take()
             .unwrap()
             .write_all(br#"{"prompt":"hello"}"#)
-            .unwrap();
+        {
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+            written => written.expect("write the hook's input"),
+        }
         let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.code(), Some(0), "{editor}: {command}");
         assert_eq!(

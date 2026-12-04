@@ -2367,6 +2367,10 @@ mod tests {
     fn unix_shell_probe_checks_exit_status_output_schema_and_timeout() {
         let temp = tempfile::tempdir().expect("tempdir");
         let input = sample_codex_pre_tool_use_input(temp.path(), DOCTOR_PROBE_SESSION_ID);
+        // The probes that should pass finish at once; their limit only
+        // catches a hang, since a busy host can take seconds to start a
+        // shell. The hung command alone is given a short limit.
+        const PROBE_WAIT: Duration = Duration::from_secs(60);
 
         // Valid empty and populated PreToolUse outputs pass.
         let empty = run_codex_hook_command_in_shell(
@@ -2374,7 +2378,7 @@ mod tests {
             "cat >/dev/null && printf '{}'",
             temp.path(),
             &input,
-            Duration::from_secs(2),
+            PROBE_WAIT,
             &[],
             true,
         )
@@ -2386,7 +2390,7 @@ mod tests {
             r#"cat >/dev/null && printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"[COORDINATION] hi"}}'"#,
             temp.path(),
             &input,
-            Duration::from_secs(2),
+            PROBE_WAIT,
             &[],
             true,
         )
@@ -2402,7 +2406,7 @@ mod tests {
             "echo \"Unexpected token 'hook'\" >&2; exit 1",
             temp.path(),
             &input,
-            Duration::from_secs(2),
+            PROBE_WAIT,
             &[],
             true,
         )
@@ -2416,7 +2420,7 @@ mod tests {
             r#"cat >/dev/null && printf '{"user_message":"wrong-client"}'"#,
             temp.path(),
             &input,
-            Duration::from_secs(2),
+            PROBE_WAIT,
             &[],
             true,
         )
@@ -2455,13 +2459,15 @@ mod tests {
             "padding": padding,
         });
         let expected_len = serde_json::to_vec(&large_input).unwrap().len() + 1;
+        // Neither probe hangs: their limits only catch a hang, not a busy
+        // host slow to start a shell.
 
         let read_all = run_codex_hook_command_in_shell(
             CodexShellKind::UnixSh,
             r#"n=$(wc -c | tr -d ' '); printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"%s"}}' "$n""#,
             temp.path(),
             &large_input,
-            Duration::from_secs(5),
+            Duration::from_secs(60),
             &[],
             true,
         )
@@ -2476,7 +2482,7 @@ mod tests {
             "exit 1",
             temp.path(),
             &large_input,
-            Duration::from_secs(5),
+            Duration::from_secs(60),
             &[],
             true,
         )

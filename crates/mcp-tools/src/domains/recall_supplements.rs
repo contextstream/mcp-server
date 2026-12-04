@@ -526,7 +526,10 @@ mod tests {
                 );
             }
         }
-        tokio::time::timeout(Duration::from_secs(3), server)
+        // The server has answered its three requests and ends at once; the
+        // bound only catches one that waits for a fourth, and a busy host
+        // takes far less.
+        tokio::time::timeout(Duration::from_secs(60), server)
             .await
             .unwrap()
             .unwrap();

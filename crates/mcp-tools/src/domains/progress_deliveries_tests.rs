@@ -2145,21 +2145,37 @@ async fn recorded_reports_do_not_wait_for_a_slow_delivery_poll_or_start_a_second
     )
     .await;
     let tool = f.tool(&api);
-    let start = Instant::now();
-    for _ in 0..3 {
-        assert!(
-            !tool
-                .execute(json!({"step":"working","run_key":"latency"}))
-                .await
-                .unwrap()
-                .is_error
-        );
+    // Whether a report waited for the poll is told by the runtime's clock, not
+    // the host's: it is stopped for the three reports, so the read's answer,
+    // held back 750 ms of that clock, cannot come meanwhile, and a report that
+    // waited for it, or for its own deadline, would never come back. The real
+    // minute only catches that; a busy host takes far less.
+    let clock = crate::testing::FrozenClock::stop();
+    crate::testing::within_real_time(
+        Duration::from_secs(60),
+        "three reports beside a slow delivery poll",
+        async {
+            for _ in 0..3 {
+                assert!(
+                    !tool
+                        .execute(json!({"step":"working","run_key":"latency"}))
+                        .await
+                        .unwrap()
+                        .is_error
+                );
+            }
+        },
+    )
+    .await;
+    drop(clock);
+    tokio::time::resume();
+    // The one read the first report started reaches the API on its own time:
+    // it is waited for, a minute at most; then a moment in which a second
+    // read would show.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while sent(&api, "GET", "/deliveries").is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(
-        start.elapsed() < Duration::from_millis(400),
-        "reports took {:?}",
-        start.elapsed()
-    );
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert_eq!(sent(&api, "GET", "/deliveries").len(), 1);
 }
@@ -2395,14 +2411,25 @@ async fn round3_one_claim_budget_leaves_the_remaining_offers_for_next_time() {
         })
         .collect();
     routes.push(offered(deliveries));
-    let api = Api::start_with(routes, true, Some((CLAIM, Duration::from_secs(2)))).await;
+    // Each claim is answered a second and a quarter after it arrives: four of
+    // them fill the five seconds a read's offers may be claimed in, so the
+    // fifth can never start in the first collection however fast the host is,
+    // and at least one is left for the next. A busy host can only make the
+    // first collection claim fewer; the next one then claims the rest, and
+    // three claims (what is left after two) take three seconds and three
+    // quarters of its five. At two seconds a claim the margins were one
+    // second: a first collection slowed down to two claims left three, six
+    // seconds of claims, more than the next one could fit.
+    let api = Api::start_with(routes, true, Some((CLAIM, Duration::from_millis(1250)))).await;
     let tool = f.tool(&api);
     let report = json!({"step":"working"});
     let start = Instant::now();
     let first = tool.report_then_collect(report.clone()).await.unwrap();
     let elapsed = start.elapsed();
+    // The budget is told by the count below; this only catches a collection
+    // that goes on far past it.
     assert!(
-        elapsed < Duration::from_secs(8),
+        elapsed < Duration::from_secs(30),
         "claim batch took {elapsed:?}"
     );
     let count = sent(&api, "POST", "/claim").len();
@@ -2604,14 +2631,44 @@ async fn spaced_reports(
     assert!(run_deliveries::wait_for_poll(&tool.deliveries, f.run).await);
     let owner = tool.delivery_owner(f.workspace, false).await.unwrap();
     run_deliveries::age_poll(&tool.deliveries, &owner, f.run, Duration::from_secs(180));
-    let report = tokio::time::timeout(
-        Duration::from_millis(5500),
-        tool.execute(json!({"step":"still working"})),
+    // The report shares one five-second budget between its read and its
+    // claims, and a late request is answered only after seven. That budget is
+    // kept on the runtime's clock, which is stopped for the report: its
+    // requests cross real sockets at whatever speed the host allows, and once
+    // the late request has reached the API the clock is moved five and a half
+    // seconds, past the budget and short of the answer. A report that waited
+    // longer than its budget would then never come back, which the real
+    // minute catches; a busy host adds nothing to the clock the budget is
+    // kept on.
+    let clock = crate::testing::FrozenClock::stop();
+    let report = tool.execute(json!({"step":"still working"}));
+    tokio::pin!(report);
+    let report = crate::testing::within_real_time(
+        Duration::from_secs(60),
+        "a report within one five-second budget",
+        async {
+            if let Some(route) = delay {
+                let (method, piece) = route.split_once(' ').expect("a route");
+                let arrived = if route == READ { 2 } else { 1 };
+                while sent(&api, method, piece).len() < arrived {
+                    // A moment of real time: the runtime's clock is stopped.
+                    let moment = tokio::task::spawn_blocking(|| {
+                        std::thread::sleep(Duration::from_millis(10))
+                    });
+                    tokio::select! {
+                        biased;
+                        done = &mut report => return done,
+                        _ = moment => {}
+                    }
+                }
+                tokio::time::advance(Duration::from_millis(5500)).await;
+            }
+            report.await
+        },
     )
-    .await
-    .expect("one five-second budget")
-    .unwrap();
-    (text_of(&report), f, api)
+    .await;
+    drop(clock);
+    (text_of(&report.unwrap()), f, api)
 }
 
 #[tokio::test]
@@ -3231,12 +3288,22 @@ async fn report_then_idle(f: &Fixture, tool: &ProgressTool, report: &Value) {
 }
 
 /// The next report, which must show what waits inline, within the one
-/// five-second budget it shares between the read and the claims.
+/// five-second budget it shares between the read and the claims. That budget
+/// is kept on the runtime's clock, which is stopped for the report: its
+/// requests cross real sockets at whatever speed the host allows, and none of
+/// the answers is late, so a report that waited on its budget, or on a second
+/// one, would never come back. The real minute only catches that; on the
+/// host's clock a busy host could spend the budget before the read was sent.
 async fn report_within_budget(tool: &ProgressTool, report: &Value) -> String {
-    let answer = tokio::time::timeout(Duration::from_millis(5500), tool.execute(report.clone()))
-        .await
-        .expect("one five-second budget")
-        .unwrap();
+    let clock = crate::testing::FrozenClock::stop();
+    let answer = crate::testing::within_real_time(
+        Duration::from_secs(60),
+        "a report within one five-second budget",
+        tool.execute(report.clone()),
+    )
+    .await
+    .unwrap();
+    drop(clock);
     text_of(&answer)
 }
 

@@ -4,6 +4,12 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
+/// How long a test waits for a step it knows will come: an upload reaching
+/// the fake server, a paused checkpoint, the test releasing it, a lease let
+/// go. A busy host can take seconds over a step that starts git or scans a
+/// checkout, so the bound only catches a hang.
+const STEP_WAIT: Duration = Duration::from_secs(60);
+
 #[derive(Default)]
 struct UploadPause {
     reached: tokio::sync::Notify,
@@ -755,7 +761,7 @@ async fn review2_empty_exact_cannot_clear_a_version_while_bulk_holds_the_lease()
                     if matches!(event, IngestProgressEvent::ScanComplete { .. }) {
                         if let Some(scanned) = scanned.take() {
                             scanned.send(()).unwrap();
-                            resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                            resume.recv_timeout(STEP_WAIT).unwrap();
                         }
                     }
                 })
@@ -858,7 +864,7 @@ async fn review2_accepted_job_is_durable_while_a_later_post_waits() {
                     .await;
             }
         });
-        tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
+        tokio::time::timeout(STEP_WAIT, gate.reached.notified())
             .await
             .unwrap();
         let path = ContextStreamClient::pending_scan_receipt_path(
@@ -935,7 +941,7 @@ async fn review2_recreation_during_file_post_cancels_the_tombstone() {
                 assert_eq!(actual.deferred_paths, ["lib.rs"]);
             }
         });
-        tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
+        tokio::time::timeout(STEP_WAIT, gate.reached.notified())
             .await
             .unwrap();
         std::fs::write(f.root.join("lib.rs"), "fn recreated() {}\n").unwrap();
@@ -1308,7 +1314,7 @@ fn pause_review3_journal(
     let (release, resume) = std::sync::mpsc::channel();
     crate::client::automatic_ingest::pause_journal_at(scope, checkpoint, move || {
         arrived.send(()).unwrap();
-        resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        resume.recv_timeout(STEP_WAIT).unwrap();
     });
     (reached, release)
 }
@@ -1346,7 +1352,7 @@ async fn review3_cancelled_refusal_keeps_its_lease_until_cleanup_finishes() {
             )
             .await
     });
-    tokio::time::timeout(Duration::from_secs(10), reached)
+    tokio::time::timeout(STEP_WAIT, reached)
         .await
         .unwrap()
         .unwrap();
@@ -1355,7 +1361,7 @@ async fn review3_cancelled_refusal_keeps_its_lease_until_cleanup_finishes() {
     let rival = ProjectIngestLease::acquire(project);
     release.send(()).unwrap();
     assert!(rival.is_err_and(|error| is_ingest_in_progress_error(&error)));
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(STEP_WAIT, async {
         while ProjectIngestLease::acquire(project).is_err() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -1392,7 +1398,7 @@ async fn review3_recreation_after_journaling_withdraws_the_unsent_tombstone() {
             )
             .await
     });
-    tokio::time::timeout(Duration::from_secs(10), reached)
+    tokio::time::timeout(STEP_WAIT, reached)
         .await
         .unwrap()
         .unwrap();
@@ -1548,7 +1554,7 @@ async fn followup_recreation_during_request_preparation_withdraws_the_tombstone(
             )
             .await
     });
-    tokio::time::timeout(Duration::from_secs(10), reached)
+    tokio::time::timeout(STEP_WAIT, reached)
         .await
         .unwrap()
         .unwrap();
@@ -1676,7 +1682,7 @@ async fn review541_sender_withholds_tombstones_when_a_path_or_binding_changes() 
                 )
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(10), reached)
+        tokio::time::timeout(STEP_WAIT, reached)
             .await
             .unwrap()
             .unwrap();

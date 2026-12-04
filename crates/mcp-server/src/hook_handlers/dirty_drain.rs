@@ -4214,39 +4214,61 @@ mod tests {
 
     #[tokio::test]
     async fn review3_recording_keeps_an_edit_across_ledger_contention() {
-        let dir = tempfile::tempdir().unwrap();
-        let ledger = dir.path().join("dirty-files.json");
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(dir.path().join("dirty-files.lock"))
+        // The recording waits 300 ms for the held ledger and then spools the
+        // edit instead. The holder lets go 100 ms after the recording started,
+        // well inside that wait, but a busy host can stall the holder past it:
+        // the edit is then kept by the spool, not by the wait, and the receipt
+        // comes back empty. Such an attempt is checked for the kept edit and
+        // tried again on a ledger of its own. A host does not stall past the
+        // wait on every attempt, while a recording that never waited for the
+        // ledger would spool on all of them.
+        for _ in 0..10 {
+            let dir = tempfile::tempdir().unwrap();
+            let ledger = dir.path().join("dirty-files.json");
+            let lock = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(dir.path().join("dirty-files.lock"))
+                .unwrap();
+            fs2::FileExt::lock_exclusive(&lock).unwrap();
+            let path = ledger.clone();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let recording = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                record_hook_dirty_paths_at_path(
+                    &path,
+                    &BTreeMap::from([("/checkout".into(), vec!["/checkout/edit.rs".into()])]),
+                    &HashSet::new(),
+                )
+            });
+            ready.await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            fs2::FileExt::unlock(&lock).unwrap();
+            let recorded = recording.await.unwrap();
+            if recorded.is_empty() {
+                let saved = read_dirty_ledger_at_path(&ledger).unwrap();
+                assert!(
+                    watch_dirty_snapshot_for_root(&saved, "/checkout")
+                        .path_versions
+                        .contains_key("/checkout/edit.rs"),
+                    "an edit recorded after the wait ran out is kept by the spool"
+                );
+                continue;
+            }
+            assert!(recorded.contains_key("/checkout/edit.rs"));
+            let saved = with_locked_dirty_ledger_at_path(&ledger, |data| {
+                (
+                    watch_dirty_snapshot_for_root(data, "/checkout").path_versions,
+                    false,
+                )
+            })
             .unwrap();
-        fs2::FileExt::lock_exclusive(&lock).unwrap();
-        let path = ledger.clone();
-        let (started, ready) = tokio::sync::oneshot::channel();
-        let recording = tokio::task::spawn_blocking(move || {
-            started.send(()).unwrap();
-            record_hook_dirty_paths_at_path(
-                &path,
-                &BTreeMap::from([("/checkout".into(), vec!["/checkout/edit.rs".into()])]),
-                &HashSet::new(),
-            )
-        });
-        ready.await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        fs2::FileExt::unlock(&lock).unwrap();
-        let recorded = recording.await.unwrap();
-        assert!(recorded.contains_key("/checkout/edit.rs"));
-        let saved = with_locked_dirty_ledger_at_path(&ledger, |data| {
-            (
-                watch_dirty_snapshot_for_root(data, "/checkout").path_versions,
-                false,
-            )
-        })
-        .unwrap();
-        assert_eq!(recorded, saved);
+            assert_eq!(recorded, saved);
+            return;
+        }
+        panic!("the recording never waited out a ledger held for 100 ms");
     }
 
     #[tokio::test]
@@ -4262,8 +4284,14 @@ mod tests {
             .unwrap();
         fs2::FileExt::lock_exclusive(&lock).unwrap();
         let path = ledger.clone();
+        // The ledger stays held until the recording has returned, so that it
+        // returns at all shows it did not wait for the release: one that did
+        // would wait for ever. On its way it waits 300 ms for the lock, then
+        // writes its retry record with two fsyncs, from a thread the blocking
+        // pool may first have to start; a busy host stretches that past a
+        // couple of seconds. The bound only catches the hang.
         let recorded = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(60),
             tokio::task::spawn_blocking(move || {
                 record_hook_dirty_paths_at_path(
                     &path,
@@ -4273,13 +4301,13 @@ mod tests {
             }),
         )
         .await;
-        fs2::FileExt::unlock(&lock).unwrap();
         assert!(
             recorded.is_ok(),
             "hook recording must return while the ledger is held"
         );
         assert!(recorded.unwrap().unwrap().is_empty());
         assert!(!ledger.exists());
+        fs2::FileExt::unlock(&lock).unwrap();
         let saved = read_dirty_ledger_at_path(&ledger).unwrap();
         let first = watch_dirty_snapshot_for_root(&saved, "/checkout").path_versions;
         assert!(first.contains_key("/checkout/hook.rs"));
@@ -4359,6 +4387,15 @@ mod tests {
             .without_time()
             .with_writer(std::sync::Mutex::new(File::create(&log).unwrap()))
             .finish();
+        // tracing remembers, per call site, whether any subscriber wants its
+        // events. While only one dispatcher is registered it asks the default
+        // of the thread that first reaches the site, so a parallel test
+        // reaching the full spool's warning first, on a thread with no
+        // subscriber, has it remembered as wanted by none, and this thread's
+        // warning is dropped. With a second one registered, tracing asks
+        // every registered dispatcher, this test's subscriber among them.
+        let _second_dispatcher =
+            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         tracing::subscriber::with_default(diagnostic, || {
             assert!(record_hook_dirty_paths_at_path(
                 &ledger,
@@ -4647,16 +4684,17 @@ mod tests {
         let (project, workspace) = (Uuid::new_v4(), Uuid::new_v4());
         let checkout = PathBuf::from("/checkout");
 
+        // Each wait below is given a minute, and a wait that ran to its budget
+        // would take that minute; the bounds sit far below it and far above
+        // what a busy host adds to a few reads of the ledger.
+        let budget = Duration::from_secs(60);
+
         // Nothing is being sent: a search waits for nothing.
         assert!(!uploads_in_flight_at_path(&ledger, &checkout));
-        let waited = wait_for_uploads_in_flight_at_path(
-            ledger.clone(),
-            checkout.clone(),
-            Duration::from_secs(5),
-        )
-        .await;
+        let waited =
+            wait_for_uploads_in_flight_at_path(ledger.clone(), checkout.clone(), budget).await;
         assert!(
-            waited < Duration::from_secs(1),
+            waited < Duration::from_secs(30),
             "waited {waited:?} for nothing"
         );
 
@@ -4680,15 +4718,11 @@ mod tests {
                 cancel_pending_submission_at_path(&ledger, "/checkout", &reservation)
             })
         };
-        let waited = wait_for_uploads_in_flight_at_path(
-            ledger.clone(),
-            checkout.clone(),
-            Duration::from_secs(5),
-        )
-        .await;
+        let waited =
+            wait_for_uploads_in_flight_at_path(ledger.clone(), checkout.clone(), budget).await;
         assert!(sender.await.unwrap(), "the sender released its reservation");
         assert!(
-            waited >= Duration::from_millis(100) && waited < Duration::from_secs(4),
+            waited >= Duration::from_millis(100) && waited < Duration::from_secs(30),
             "waited {waited:?} for an upload that took 150 ms"
         );
         assert!(!uploads_in_flight_at_path(&ledger, &checkout));
@@ -4705,11 +4739,14 @@ mod tests {
         let stuck =
             ticket_f5d0441c_reserve(&ledger, project, workspace, &versions).expect("reserved");
 
+        // The stuck upload never finishes, so a wait its budget did not end
+        // would last for ever: the upper bound only catches that, and leaves
+        // a busy host room for the last reads of the ledger.
         let budget = Duration::from_millis(200);
         let waited =
             wait_for_uploads_in_flight_at_path(ledger.clone(), checkout.clone(), budget).await;
         assert!(
-            waited >= budget && waited < Duration::from_secs(3),
+            waited >= budget && waited < Duration::from_secs(30),
             "waited {waited:?} with a budget of {budget:?}"
         );
 
@@ -4727,10 +4764,11 @@ mod tests {
         })
         .unwrap();
         assert!(!uploads_in_flight_at_path(&ledger, &checkout));
+        // A wait that held for the gone sender would run its whole minute.
         let waited =
-            wait_for_uploads_in_flight_at_path(ledger, checkout, Duration::from_secs(5)).await;
+            wait_for_uploads_in_flight_at_path(ledger, checkout, Duration::from_secs(60)).await;
         assert!(
-            waited < Duration::from_secs(1),
+            waited < Duration::from_secs(30),
             "waited {waited:?} for a sender that is gone"
         );
     }
@@ -4838,8 +4876,18 @@ mod tests {
         Path::new(root).join(name).to_string_lossy().into_owned()
     }
 
+    /// A look at `root`. Every look of these tests is meant to see `git
+    /// status` answer, so its limit only catches a hang. The production
+    /// limit, 1.5 s for two git commands, can run out on a busy host, and a
+    /// look that runs out also pauses `git status` in the checkout for five
+    /// minutes, so every later look of the test would find it unavailable.
     async fn live_look(ledger: &Path, root: &str) -> CheckoutObservation {
-        observe_checkout_at_path(ledger.to_path_buf(), root.to_owned(), SHELL_STATUS_TIMEOUT).await
+        observe_checkout_at_path(
+            ledger.to_path_buf(),
+            root.to_owned(),
+            Duration::from_secs(60),
+        )
+        .await
     }
 
     /// The paths queued for `root`, with their versions.

@@ -3490,6 +3490,7 @@ mod linked_doc_label_tests {
         MemorySearchTool, TestFixtures, ToolHandler,
     };
     use crate::domains::lookup::{Lookup, LookupAction};
+    use crate::testing::{MockConnections, ServedRequests};
     use mcp_client::ContextStreamClient;
     use mcp_types::tool::ContentItem;
     use serde_json::{json, Value};
@@ -3512,12 +3513,11 @@ mod linked_doc_label_tests {
         docs: Value,
         detail: Value,
         memory: Value,
-    ) -> tokio::task::JoinHandle<Vec<String>> {
-        tokio::spawn(async move {
+    ) -> ServedRequests<Vec<String>> {
+        let (mut connections, done) = MockConnections::new(listener);
+        let task = tokio::spawn(async move {
             let mut lines = Vec::new();
-            while let Ok(Ok((mut socket, _))) =
-                tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()).await
-            {
+            while let Some(mut socket) = connections.accept().await {
                 let mut buffer = vec![0u8; 32 * 1024];
                 let read = socket.read(&mut buffer).await.expect("read request");
                 let request = String::from_utf8_lossy(&buffer[..read]);
@@ -3543,7 +3543,8 @@ mod linked_doc_label_tests {
                     .expect("write response");
             }
             lines
-        })
+        });
+        ServedRequests::new(task, done)
     }
 
     async fn mock_api() -> (ContextStreamClient, tokio::net::TcpListener) {
@@ -4063,6 +4064,7 @@ mod personal_mode_reference_tests {
     // passed one, and a lookup by title filtered on it, so a team doc, todo or diagram was never
     // found by its exact title (get_doc, which passed no filter, found the doc).
     use super::{MemoryTool, TestFixtures, ToolHandler};
+    use crate::testing::{MockConnections, ServedRequests};
     use mcp_client::ContextStreamClient;
     use mcp_session::SessionManager;
     use mcp_types::tool::ContentItem;
@@ -4080,12 +4082,11 @@ mod personal_mode_reference_tests {
         listener: tokio::net::TcpListener,
         list: Value,
         other: Value,
-    ) -> tokio::task::JoinHandle<Vec<String>> {
-        tokio::spawn(async move {
+    ) -> ServedRequests<Vec<String>> {
+        let (mut connections, done) = MockConnections::new(listener);
+        let task = tokio::spawn(async move {
             let mut lines = Vec::new();
-            while let Ok(Ok((mut socket, _))) =
-                tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()).await
-            {
+            while let Some(mut socket) = connections.accept().await {
                 // The whole request, body included, so closing never cuts a write short.
                 let mut request = Vec::new();
                 let mut buffer = [0u8; 8192];
@@ -4135,7 +4136,8 @@ mod personal_mode_reference_tests {
                     .expect("write response");
             }
             lines
-        })
+        });
+        ServedRequests::new(task, done)
     }
 
     /// The memory tool in a session on WORKSPACE, in personal mode (the default for an

@@ -479,7 +479,9 @@ async fn ask(script: &str, limit: Duration) -> Option<String> {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_tool_is_asked_its_version_and_only_that() {
-    let limit = Duration::from_secs(5);
+    // Each tool answers at once; the limit only catches a hang, as a busy host
+    // can take seconds to start a shell.
+    let limit = Duration::from_secs(60);
     assert_eq!(
         ask("echo 'faketool 1.2.3'; echo second", limit)
             .await
@@ -542,10 +544,16 @@ async fn a_tool_that_fails_is_missing_or_is_slow_has_no_version() {
         None
     );
     // Slow: given up on at the limit, and the wait is the limit, not the sleep.
+    // Waiting for the sleep would take five minutes for each of the three
+    // tries; giving up takes a second or so, and the bound between the two
+    // leaves room for a busy host to start and stop the tool.
     let started = std::time::Instant::now();
-    assert_eq!(ask("exec sleep 30", Duration::from_millis(300)).await, None);
+    assert_eq!(
+        ask("exec sleep 300", Duration::from_millis(300)).await,
+        None
+    );
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < Duration::from_secs(30),
         "{:?}",
         started.elapsed()
     );
@@ -564,13 +572,16 @@ async fn a_tool_is_asked_in_the_folder_it_is_given() {
         "faketool",
         "#!/bin/sh\necho \"runs-in-$(basename \"$(pwd -P)\")\"\n",
     );
+    // Each tool answers at once; the limit only catches a hang, as a busy host
+    // can take seconds to start a shell.
+    let limit = Duration::from_secs(60);
     let mut answer = None;
     for _ in 0..3 {
         answer = version_of(
             "faketool",
             named.as_os_str(),
             &folder,
-            Duration::from_secs(5),
+            limit,
             &Names::default(),
         )
         .await;
@@ -592,7 +603,7 @@ async fn a_tool_is_asked_in_the_folder_it_is_given() {
             "pathtool",
             pathy.as_os_str(),
             &folder,
-            Duration::from_secs(5),
+            limit,
             &Names::default(),
         )
         .await;

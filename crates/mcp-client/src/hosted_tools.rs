@@ -284,7 +284,9 @@ mod tests {
                     scope: Some("targeted".to_string()),
                     ..Default::default()
                 },
-                Duration::from_secs(3),
+                // The server answers at once; the timeout only catches a hang,
+                // as a busy host can take seconds over a local request.
+                Duration::from_secs(60),
             )
             .await
             .expect("plan_check");

@@ -2320,7 +2320,10 @@ mod acceleration_observation_tests {
 
         registry.report_acceleration_observation(request, Duration::from_millis(17), Ok(&result));
 
-        let event = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+        // The detached task sends its event as soon as the runtime runs it;
+        // the bound only catches one that never sends, and a busy host takes
+        // far less.
+        let event = tokio::time::timeout(Duration::from_secs(60), receiver.recv())
             .await
             .expect("detached telemetry should complete")
             .expect("recording provider should receive an event");

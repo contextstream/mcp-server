@@ -1823,15 +1823,13 @@ mod validation_tests {
     #[test]
     #[ignore = "runs the whole test binary again; run on demand"]
     fn no_test_writes_under_the_home() {
-        // The mark of a process whose home is already a test home: a child
-        // run started from a shell carries none.
-        const TEST_HOME_MARK: &str = "CONTEXTSTREAM_TEST_HOME";
         let home = tempdir().expect("home");
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--test-threads", "4"])
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
-            .env_remove(TEST_HOME_MARK)
+            // A run started from a shell carries no mark of a test home.
+            .env_remove(crate::TEST_HOME_MARK)
             .output()
             .unwrap();
         let summary: Vec<String> = String::from_utf8_lossy(&output.stdout)

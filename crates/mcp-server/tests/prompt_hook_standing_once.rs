@@ -1044,6 +1044,11 @@ impl Sandbox {
 /// already carry. It now writes the call, one line on the index and the
 /// decisions, which stay because the prompt hook's answer may not carry
 /// them: at most half of that. Printed with `--nocapture`.
+///
+/// The text names the test's folder, a temporary one as long as the machine
+/// makes it, so the budget counts it written as `<home>`, as the digests below
+/// do: under a lane host's longer temporary folder the same text was 446
+/// bytes, and the test failed on every gate run there (2026-12-04).
 #[test]
 fn the_session_start_text_is_at_most_half_of_what_1_0_140_wrote() {
     const BYTES_1_0_140: usize = 881;
@@ -1072,10 +1077,12 @@ fn the_session_start_text_is_at_most_half_of_what_1_0_140_wrote() {
             "{started}"
         );
     }
+    let home = sandbox.home.path().to_string_lossy().to_string();
+    let measured = started.replace(&home, "<home>");
     assert!(
-        started.len() * 2 <= BYTES_1_0_140,
-        "the session-start text is {} bytes",
-        started.len()
+        measured.len() * 2 <= BYTES_1_0_140,
+        "the session-start text is {} bytes with the folder written as <home>",
+        measured.len()
     );
 }
 

@@ -1813,7 +1813,8 @@ mod validation_tests {
 
     /// No test of this binary binds a checkout or writes a mapping under the
     /// home directory: the whole binary runs again in a child process whose
-    /// home is an empty temporary folder, and afterwards that folder holds no
+    /// home is an empty temporary folder; that run must pass (the failed
+    /// tests are named otherwise), and afterwards the folder holds no
     /// mapping (`mappings.json`, the legacy `.contextstream-mappings.json`)
     /// and no index registry (`indexed-projects.json`). Tests that bind run
     /// in child processes of their own, with homes of their own. Everything
@@ -1851,6 +1852,21 @@ mod validation_tests {
             }
         }
         println!("{}", summary.join("\n"));
+        // A test that failed before it wrote would hide its write: the run
+        // itself must pass first.
+        let failed: Vec<&str> = std::str::from_utf8(&output.stdout)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("test ")
+                    .and_then(|line| line.strip_suffix(" ... FAILED"))
+            })
+            .collect();
+        assert!(
+            output.status.success() && failed.is_empty(),
+            "the run of the test binary did not pass; failed: {failed:?}\n{}",
+            summary.join("\n")
+        );
         println!("written under the home: {written:?}");
         let bindings: Vec<&String> = written
             .iter()

@@ -19207,6 +19207,25 @@ mod scope_widening_tests {
                         return wrap(failed);
                     }
                     (true, "lockKey" | "lockKeyRuns") => (40, Some(3), json!({})),
+                    // The refactor lane's fast path: complete BM25
+                    // candidates, every verified usage, and the lane's own
+                    // reason (`bm25_primary`, or `bm25_sparse_fallback`
+                    // when a row came from the sparse fallback), for bare
+                    // names and names that are not bare.
+                    (
+                        true,
+                        "lockKeyFast" | "lockKeySparse" | "Session.saveFast" | "$lockKeyFast"
+                        | "Lock::lockKeyFast",
+                    ) => (
+                        40,
+                        Some(3),
+                        json!({"fallback_used": true,
+                        "fallback_reason": if query == "lockKeySparse" {
+                            "bm25_sparse_fallback"
+                        } else {
+                            "bm25_primary"
+                        }}),
+                    ),
                     // Names the refactor lane keeps although they are not
                     // bare identifiers; its total is 137.
                     (true, "Lock::lock_key" | "Session.save" | "$lockKey" | "`lockKey`") => {
@@ -19771,6 +19790,55 @@ mod scope_widening_tests {
                         .find(|line| line.contains(&format!("for \"{query}\"")))
                         .unwrap_or_else(|| panic!("{cell}: {text}"));
                     assert!(first.contains("137"), "{cell}: {first}");
+                }
+            }
+        }
+
+        /// The refactor lane's fast path (its own reasons `bm25_primary` and
+        /// `bm25_sparse_fallback`, the API's commonest refactor answer) is the
+        /// refactor lane, for a bare name and for names that are not bare
+        /// (also hybrid's symbol fallback): its total is said, in every format,
+        /// compact and with `explain`; never one page of rows not all checked.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_refactor_fast_path_is_the_refactor_lane() {
+            for (query, mode, bare) in [
+                ("lockKeyFast", "refactor", true),
+                ("lockKeySparse", "refactor", true),
+                ("Session.saveFast", "refactor", false),
+                ("$lockKeyFast", "refactor", false),
+                ("Lock::lockKeyFast", "hybrid", false),
+            ] {
+                for (cell, arguments) in every_format(query, mode) {
+                    let format = arguments["output_format"].as_str().unwrap_or("default");
+                    let explain = arguments["explain"] == true || format == "full";
+                    let place = format!("for \"{query}\" (refactor, 9 ms)");
+                    let counted = match format {
+                        "paths" => format!("2 files {place}, with 40 usage lines in all"),
+                        "count" => format!("40 matches {place}"),
+                        _ => format!("3 of 40 results {place}"),
+                    };
+                    let wanted = if explain {
+                        format!("🔍 {counted}:")
+                    } else if matches!(format, "default" | "minimal") {
+                        format!("{counted}. The other 37: offset=3, limit=37.")
+                    } else {
+                        counted
+                    };
+                    for (text, structured) in answers_of(&arguments).await {
+                        let first = text
+                            .lines()
+                            .find(|line| line.contains(&format!("for \"{query}\"")))
+                            .unwrap_or_else(|| panic!("{cell}: {text}"));
+                        // A name that is not bare shows places only, and the
+                        // rest clause is the lane's, as for a bare name.
+                        assert_eq!(first, wanted, "{cell} (bare {bare})");
+                        assert!(!text.contains("not all checked"), "{cell}: {text}");
+                        for note in ["paths_note", "count_note", "page_note"] {
+                            assert!(structured.get(note).is_none(), "{cell}: {note}");
+                        }
+                        assert!(structured.get("count_is_lower_bound").is_none(), "{cell}");
+                        assert_no_total_beside_the_rows(&cell, &text, false, false);
+                    }
                 }
             }
         }

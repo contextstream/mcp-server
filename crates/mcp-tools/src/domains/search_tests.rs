@@ -8849,6 +8849,14 @@ mod scope_widening_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn exhaustive_literal_page_keeps_indexed_lines_without_local_twins() {
+        // It binds a checkout, which writes the home directory: it runs in a
+        // child process whose home is a temporary folder.
+        if !in_a_child_process(
+            "exhaustive_literal_page_keeps_indexed_lines_without_local_twins",
+            &[],
+        ) {
+            return;
+        }
         let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -8858,6 +8866,7 @@ mod scope_widening_tests {
         .unwrap();
         std::fs::write(temp.path().join("uncommitted.js"), "quasarTune").unwrap();
         // The folder is the project's bound checkout: the root of its paths.
+        assert!(std::env::var_os(CHILD_PROCESS_MARK).is_some());
         mcp_session::auto_init::establish_folder_binding(
             &temp.path().to_string_lossy(),
             workspace,
@@ -14523,12 +14532,16 @@ mod scope_widening_tests {
     /// gave no answer the tool could use.
     const NO_ANSWER_AT_100: &str = "No code graph answer at offset 100; this does not mean there are no more callers. The rows below are the ordinary search.";
 
+    /// Set in the child process `in_a_child_process` starts: its home
+    /// directory is a temporary folder of its own.
+    const CHILD_PROCESS_MARK: &str = "CONTEXTSTREAM_SEARCH_GRAPH_TEST_CHILD";
+
     /// Runs the test `test` (of this module) again in a child process with
     /// a home directory of its own and `env` set, and checks that it passed:
     /// for a test that writes the home directory or needs a setting the
     /// process reads once. True in the child, which runs the test's body.
     fn in_a_child_process(test: &str, env: &[(&str, &str)]) -> bool {
-        const CHILD: &str = "CONTEXTSTREAM_SEARCH_GRAPH_TEST_CHILD";
+        const CHILD: &str = CHILD_PROCESS_MARK;
         if std::env::var_os(CHILD).is_some() {
             return true;
         }
@@ -14540,6 +14553,7 @@ mod scope_widening_tests {
                 "--nocapture",
             ])
             .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
             .env(CHILD, "1")
             .envs(env.iter().copied())
             .output()
@@ -18111,6 +18125,13 @@ mod scope_widening_tests {
         /// checkout. The root of a checkout's index paths is the folder so
         /// bound.
         async fn bind_checkout(root: &std::path::Path, project: Uuid, workspace: Uuid) {
+            // Binding writes `~/.contextstream/mappings.json`: only a test
+            // running in `in_a_child_process`, whose home is a temporary
+            // folder, may do it.
+            assert!(
+                std::env::var_os(CHILD_PROCESS_MARK).is_some(),
+                "bind a checkout only in a child process with a home of its own"
+            );
             mcp_session::auto_init::establish_folder_binding(
                 &root.to_string_lossy(),
                 workspace,
@@ -18235,6 +18256,14 @@ mod scope_widening_tests {
         /// rewritten, would name the checkout's `src/lib.rs`, another file).
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn line_rows_keep_the_paths_and_twins_the_index_gave() {
+            // It binds a checkout, which writes the home directory: it runs in a
+            // child process whose home is a temporary folder.
+            if !in_a_child_process(
+                "exact_text_rows::line_rows_keep_the_paths_and_twins_the_index_gave",
+                &[],
+            ) {
+                return;
+            }
             let paths = [
                 "tests/fixtures/projects/alpha/src/lib.rs",
                 "src/lib.rs",
@@ -18463,6 +18492,14 @@ mod scope_widening_tests {
         /// subfolder holds a file at the same relative path.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_line_row_is_not_rooted_at_a_subfolder_of_its_checkout() {
+            // It binds a checkout, which writes the home directory: it runs in a
+            // child process whose home is a temporary folder.
+            if !in_a_child_process(
+                "exact_text_rows::a_line_row_is_not_rooted_at_a_subfolder_of_its_checkout",
+                &[],
+            ) {
+                return;
+            }
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path();
             let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
@@ -18490,6 +18527,14 @@ mod scope_widening_tests {
         /// inside it is joined.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_line_row_path_that_leaves_its_checkout_is_kept_as_given() {
+            // It binds a checkout, which writes the home directory: it runs in a
+            // child process whose home is a temporary folder.
+            if !in_a_child_process(
+                "exact_text_rows::a_line_row_path_that_leaves_its_checkout_is_kept_as_given",
+                &[],
+            ) {
+                return;
+            }
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("repo");
             let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
@@ -18521,6 +18566,14 @@ mod scope_widening_tests {
         /// although the worktree holds a file at that relative path.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_nested_worktree_does_not_take_its_parents_root() {
+            // It binds a checkout, which writes the home directory: it runs in a
+            // child process whose home is a temporary folder.
+            if !in_a_child_process(
+                "exact_text_rows::a_nested_worktree_does_not_take_its_parents_root",
+                &[],
+            ) {
+                return;
+            }
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path();
             let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
@@ -18574,6 +18627,14 @@ mod scope_widening_tests {
         /// the index's paths.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_config_that_binds_another_folder_or_project_roots_nothing() {
+            // It binds a checkout, which writes the home directory: it runs in a
+            // child process whose home is a temporary folder.
+            if !in_a_child_process(
+                "exact_text_rows::a_config_that_binds_another_folder_or_project_roots_nothing",
+                &[],
+            ) {
+                return;
+            }
             for cell in [
                 "another folder",
                 "another project",
@@ -18773,6 +18834,14 @@ mod scope_widening_tests {
         /// roots no row there.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_workspace_wide_line_row_is_not_rooted_at_this_checkout() {
+            // It binds a checkout, which writes the home directory: it runs in a
+            // child process whose home is a temporary folder.
+            if !in_a_child_process(
+                "exact_text_rows::a_workspace_wide_line_row_is_not_rooted_at_this_checkout",
+                &[],
+            ) {
+                return;
+            }
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path();
             std::fs::create_dir_all(root.join("src")).unwrap();
@@ -19037,6 +19106,437 @@ mod scope_widening_tests {
             for first in paths_count_lines("refactor", "lockKey", false).await {
                 assert!(first.contains("40 usage lines in all"), "{first}");
                 assert!(!first.contains("at least"), "{first}");
+            }
+        }
+
+        /// The API for the count-sentence tests: each (endpoint, query) is one
+        /// lane, answered in the shape the request asks for (`count`, `paths`,
+        /// or rows: `full` with content asked for, else `minimal`), with its
+        /// own marks of completeness:
+        /// - exhaustive `lockKey`: the literal scan, complete (40 lines in
+        ///   12 files); `lockKeyCut`: the scan cut short (its account says
+        ///   incomplete, its count says lower bound); `lockKeyNoFiles`: a
+        ///   complete scan whose account names no file count; `lockKeyFail`:
+        ///   the scan's failure exit, no rows;
+        /// - refactor `lockKey`: the refactor lane, complete (40 usage lines);
+        ///   `lockKeyMore0` to `lockKeyMore3`: each of the lane's four
+        ///   lower-bound reasons, with no other mark;
+        /// - exhaustive `foo.*`: the pattern lane, one page of 3 rows; refactor
+        ///   `foo.*`: the same page, the API having rerouted the request;
+        ///   refactor `lockKey(`: a ranked page the API rerouted it to, its
+        ///   total 40 and a next page, with a keyword literal account.
+        /// Rows hold the literal text; every answer took 9 ms.
+        fn count_lanes_route(project: Uuid, workspace: Uuid) -> Route {
+            const LOWER_BOUNDS: [&str; 4] = [
+                "refactor_sql_budget_exhausted_bm25_lower_bound",
+                "refactor_sql_budget_exhausted_casefolded_bm25_lower_bound",
+                "refactor_sql_budget_exhausted_authority_seeded_lower_bound",
+                "refactor_scan_window_saturated_total_lower_bound",
+            ];
+            Box::new(move |line, body| {
+                if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                    return (200, project_body(project, workspace));
+                }
+                let request: Value = serde_json::from_str(body).unwrap_or_default();
+                let query = request["query"].as_str().unwrap_or_default().to_string();
+                let refactor = line.contains("/search/refactor");
+                let exhaustive = line.contains("/search/exhaustive");
+                let empty = json!({"results": [], "total": 0, "query_time_ms": 9,
+                                   "project_index_state": "ready", "scope_valid": true});
+                let wrap = |data: Value| (200, json!({"success": true, "data": data}).to_string());
+                if !(refactor || exhaustive) {
+                    return wrap(empty);
+                }
+                let literal = |complete: bool, files: bool| {
+                    let mut account = json!({"query": query, "text": query, "found": true,
+                        "whole_query": true, "case_sensitive": true, "complete": complete,
+                        "statement": "The literal scan's account."});
+                    if files {
+                        account["files"] = json!(12);
+                        account["lines"] = json!(40);
+                    }
+                    account
+                };
+                // (total, rows on the page, next offset, marks)
+                let (total, next, marks): (i64, Option<i64>, Value) =
+                    match (refactor, query.as_str()) {
+                        (false, "lockKey") => (
+                            40,
+                            Some(3),
+                            json!({"fallback_used": false,
+                        "fallback_reason": "exact_literal", "literal_match": literal(true, true)}),
+                        ),
+                        (false, "lockKeyCut") => (
+                            40,
+                            Some(3),
+                            json!({"fallback_used": false,
+                        "fallback_reason": "exact_literal", "literal_match": literal(false, true),
+                        "count_is_lower_bound": true}),
+                        ),
+                        (false, "lockKeyNoFiles") => (
+                            40,
+                            Some(3),
+                            json!({"fallback_used": false,
+                        "fallback_reason": "exact_literal", "literal_match": literal(true, false)}),
+                        ),
+                        (false, "lockKeyFail") => {
+                            let mut failed = empty.clone();
+                            failed["paths"] = json!([]);
+                            failed["fallback_used"] = json!(true);
+                            failed["fallback_reason"] = json!("literal_scan_incomplete");
+                            failed["literal_match"] = json!({"query": query, "found": false,
+                            "complete": false, "statement": "The scan did not finish."});
+                            if request["output_format"] == "count" {
+                                failed["count"] = json!(0);
+                            }
+                            return wrap(failed);
+                        }
+                        (true, "lockKey") => (40, Some(3), json!({})),
+                        (true, more) if more.starts_with("lockKeyMore") => {
+                            let n: usize = more["lockKeyMore".len()..].parse().unwrap_or(0);
+                            (
+                                40,
+                                Some(3),
+                                json!({"fallback_used": true,
+                            "fallback_reason": LOWER_BOUNDS[n % 4]}),
+                            )
+                        }
+                        (_, "foo.*") => (
+                            3,
+                            None,
+                            json!({"fallback_used": true,
+                        "fallback_reason": "bm25_primary"}),
+                        ),
+                        (true, "lockKey(") => (
+                            40,
+                            Some(3),
+                            json!({"literal_match": {
+                        "query": "lockKey(", "text": "lockKey(", "found": true, "complete": true,
+                        "whole_query": true, "case_sensitive": true,
+                        "statement": "A keyword answer's literal check."}}),
+                        ),
+                        _ => return wrap(empty),
+                    };
+                let format = if request["include_content"] == true {
+                    "full"
+                } else {
+                    request["output_format"].as_str().unwrap_or("full")
+                };
+                let mut answer = json!({"query_time_ms": 9, "project_index_state": "ready",
+                                        "scope_valid": true});
+                for (key, value) in marks.as_object().unwrap() {
+                    answer[key] = value.clone();
+                }
+                let page_total = if query == "foo.*" { 3 } else { total };
+                match format {
+                    "count" => {
+                        // A ranked page counts its own rows too.
+                        let count = if query == "lockKey(" { 3 } else { page_total };
+                        answer["count"] = json!(count);
+                    }
+                    "paths" => {
+                        answer["paths"] = json!(["src/a.go", "src/b.go"]);
+                        // The literal scan pages a `paths` request by file.
+                        answer["total"] = json!(if exhaustive && query != "foo.*" {
+                            12
+                        } else {
+                            page_total
+                        });
+                        answer["results"] = json!([]);
+                    }
+                    _ => {
+                        let text = format!("\t{}(1)", query.trim_end_matches('('));
+                        let rows: Vec<Value> = [("src/a.go", 1), ("src/a.go", 2), ("src/b.go", 3)]
+                            .iter()
+                            .map(|(path, line)| {
+                                if format == "full" {
+                                    json!({"id": format!("{path}#{line}"), "file_path": path,
+                                           "location": format!("{path}:{line}"),
+                                           "chunk_type": "line", "content": text, "score": 1.0,
+                                           "start_line": line, "end_line": line})
+                                } else {
+                                    json!({"location": format!("{path}:{line}"), "file_path": path,
+                                           "start_line": line, "snippet": text, "score": 1.0})
+                                }
+                            })
+                            .collect();
+                        answer["results"] = json!(rows);
+                        answer["total"] = json!(page_total);
+                    }
+                }
+                if let Some(next) = next.filter(|_| format != "count") {
+                    let next = if format == "paths" { 2 } else { next };
+                    answer["has_more"] = json!(true);
+                    answer["next_offset"] = json!(next);
+                } else if format != "count" {
+                    answer["has_more"] = json!(false);
+                }
+                wrap(answer)
+            })
+        }
+
+        /// The line of a hosted answer of `arguments` that holds its count
+        /// (`for "<query>"`), and the structured half, for both answers.
+        async fn count_lines_of(arguments: Value) -> Vec<(String, Value)> {
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let server = RoutedServer::spawn(count_lanes_route(project, workspace));
+            let query = arguments["query"].as_str().unwrap_or_default().to_string();
+            ask_twice(&server, workspace, project, &arguments, Seat::Hosted)
+                .await
+                .into_iter()
+                .map(|(text, structured)| {
+                    let line = text
+                        .lines()
+                        .find(|line| line.contains(&format!("for \"{query}\"")))
+                        .unwrap_or_else(|| panic!("{arguments}: {text}"))
+                        .to_string();
+                    (line, structured)
+                })
+                .collect()
+        }
+
+        /// One page of rows, not all checked: what a page lane's sentence
+        /// says after the count.
+        const PAGE: &str = "one page of rows, not all checked against the query; for every line, search the literal text in quotes with mode=\"exhaustive\"";
+
+        /// Every count and total sentence of an exhaustive or refactor answer
+        /// is decided by the answer alone: which lane answered and that
+        /// answer's own marks, never the mode the request named. Lane x
+        /// format x `explain`, each sentence written out by hand. A sentence
+        /// says "in all" or "N matches" only for a lane whose answer states
+        /// its total complete and exact for that unit (the literal scan with
+        /// a complete account; the refactor lane with no lower-bound mark);
+        /// a lower bound reads "at least"; a page of the pattern lane or of a
+        /// ranked search (also a refactor request the API rerouted to one)
+        /// says it is one page of rows, not all checked. The structured half
+        /// carries the same: a note on a page lane's answer, and
+        /// `count_is_lower_bound` on a lower bound.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn every_count_sentence_is_decided_by_the_answer() {
+            let p = PAGE;
+            // (lane, mode, query, format, compact answer's line, complete answer's line)
+            let cells: Vec<(&str, &str, &str, &str, String, String)> = vec![
+                ("literal", "exhaustive", "lockKey", "default",
+                 "3 of 40 results for \"lockKey\" (exhaustive, 9 ms). The other 37: offset=3, limit=37.".into(),
+                 "🔍 3 of 40 results for \"lockKey\" (exhaustive, 9 ms):".into()),
+                ("literal", "exhaustive", "lockKey", "minimal",
+                 "3 of 40 results for \"lockKey\" (exhaustive, 9 ms). The other 37: offset=3, limit=37.".into(),
+                 "🔍 3 of 40 results for \"lockKey\" (exhaustive, 9 ms):".into()),
+                ("literal", "exhaustive", "lockKey", "full",
+                 "🔍 3 of 40 results for \"lockKey\" (exhaustive, 9 ms):".into(),
+                 "🔍 3 of 40 results for \"lockKey\" (exhaustive, 9 ms):".into()),
+                ("literal", "exhaustive", "lockKey", "paths",
+                 "2 of 12 files for \"lockKey\" (exhaustive, 9 ms)".into(),
+                 "🔍 2 of 12 files for \"lockKey\" (exhaustive, 9 ms):".into()),
+                ("literal", "exhaustive", "lockKey", "count",
+                 "40 matches for \"lockKey\" (exhaustive, 9 ms)".into(),
+                 "🔍 40 matches for \"lockKey\" (exhaustive, 9 ms):".into()),
+                ("cut scan", "exhaustive", "lockKeyCut", "default",
+                 "3 of at least 40 results for \"lockKeyCut\" (exhaustive, 9 ms). At least 37 more: offset=3, limit=50.".into(),
+                 "🔍 3 of at least 40 results for \"lockKeyCut\" (exhaustive, 9 ms):".into()),
+                ("cut scan", "exhaustive", "lockKeyCut", "minimal",
+                 "3 of at least 40 results for \"lockKeyCut\" (exhaustive, 9 ms). At least 37 more: offset=3, limit=50.".into(),
+                 "🔍 3 of at least 40 results for \"lockKeyCut\" (exhaustive, 9 ms):".into()),
+                ("cut scan", "exhaustive", "lockKeyCut", "full",
+                 "🔍 3 of at least 40 results for \"lockKeyCut\" (exhaustive, 9 ms):".into(),
+                 "🔍 3 of at least 40 results for \"lockKeyCut\" (exhaustive, 9 ms):".into()),
+                ("cut scan", "exhaustive", "lockKeyCut", "paths",
+                 "2 of at least 12 files for \"lockKeyCut\" (exhaustive, 9 ms)".into(),
+                 "🔍 2 of at least 12 files for \"lockKeyCut\" (exhaustive, 9 ms):".into()),
+                ("cut scan", "exhaustive", "lockKeyCut", "count",
+                 "At least 40 matches for \"lockKeyCut\" (exhaustive, 9 ms)".into(),
+                 "🔍 At least 40 matches for \"lockKeyCut\" (exhaustive, 9 ms):".into()),
+                ("refactor", "refactor", "lockKey", "default",
+                 "3 of 40 results for \"lockKey\" (refactor, 9 ms). The other 37: offset=3, limit=37.".into(),
+                 "🔍 3 of 40 results for \"lockKey\" (refactor, 9 ms):".into()),
+                ("refactor", "refactor", "lockKey", "minimal",
+                 "3 of 40 results for \"lockKey\" (refactor, 9 ms). The other 37: offset=3, limit=37.".into(),
+                 "🔍 3 of 40 results for \"lockKey\" (refactor, 9 ms):".into()),
+                ("refactor", "refactor", "lockKey", "full",
+                 "🔍 3 of 40 results for \"lockKey\" (refactor, 9 ms):".into(),
+                 "🔍 3 of 40 results for \"lockKey\" (refactor, 9 ms):".into()),
+                ("refactor", "refactor", "lockKey", "paths",
+                 "2 files for \"lockKey\" (refactor, 9 ms), with 40 usage lines in all".into(),
+                 "🔍 2 files for \"lockKey\" (refactor, 9 ms), with 40 usage lines in all:".into()),
+                ("refactor", "refactor", "lockKey", "count",
+                 "40 matches for \"lockKey\" (refactor, 9 ms)".into(),
+                 "🔍 40 matches for \"lockKey\" (refactor, 9 ms):".into()),
+                ("lower bound", "refactor", "lockKeyMore1", "default",
+                 "3 of at least 40 results for \"lockKeyMore1\" (refactor, 9 ms). At least 37 more: offset=3, limit=50.".into(),
+                 "🔍 3 of at least 40 results for \"lockKeyMore1\" (refactor, 9 ms):".into()),
+                ("lower bound", "refactor", "lockKeyMore1", "minimal",
+                 "3 of at least 40 results for \"lockKeyMore1\" (refactor, 9 ms). At least 37 more: offset=3, limit=50.".into(),
+                 "🔍 3 of at least 40 results for \"lockKeyMore1\" (refactor, 9 ms):".into()),
+                ("lower bound", "refactor", "lockKeyMore1", "full",
+                 "🔍 3 of at least 40 results for \"lockKeyMore1\" (refactor, 9 ms):".into(),
+                 "🔍 3 of at least 40 results for \"lockKeyMore1\" (refactor, 9 ms):".into()),
+                ("lower bound", "refactor", "lockKeyMore1", "paths",
+                 "2 files for \"lockKeyMore1\" (refactor, 9 ms), with at least 40 usage lines".into(),
+                 "🔍 2 files for \"lockKeyMore1\" (refactor, 9 ms), with at least 40 usage lines:".into()),
+                ("lower bound", "refactor", "lockKeyMore1", "count",
+                 "At least 40 matches for \"lockKeyMore1\" (refactor, 9 ms)".into(),
+                 "🔍 At least 40 matches for \"lockKeyMore1\" (refactor, 9 ms):".into()),
+            ];
+            let mut cells = cells;
+            for (lane, mode, query, more) in [
+                ("pattern", "exhaustive", "foo.*", None),
+                ("rerouted to pattern", "refactor", "foo.*", None),
+                ("rerouted to ranked", "refactor", "lockKey(", Some(3)),
+            ] {
+                let rows_clause = more
+                    .map(|next| format!(". More rows may follow: offset={next}."))
+                    .unwrap_or_default();
+                let rows = format!("3 rows for \"{query}\" ({mode}, 9 ms): {p}");
+                let files = format!("2 files for \"{query}\" ({mode}, 9 ms): the files of {p}");
+                let count = format!(
+                    "3 rows for \"{query}\" ({mode}, 9 ms): counted on {}",
+                    p.replace(
+                        "mode=\"exhaustive\"",
+                        "mode=\"exhaustive\" and output_format=\"count\""
+                    )
+                );
+                for format in ["default", "minimal"] {
+                    cells.push((
+                        lane,
+                        mode,
+                        query,
+                        format,
+                        format!("{rows}{rows_clause}"),
+                        format!("🔍 {rows}:"),
+                    ));
+                }
+                cells.push((
+                    lane,
+                    mode,
+                    query,
+                    "full",
+                    format!("🔍 {rows}:"),
+                    format!("🔍 {rows}:"),
+                ));
+                cells.push((
+                    lane,
+                    mode,
+                    query,
+                    "paths",
+                    files.clone(),
+                    format!("🔍 {files}:"),
+                ));
+                cells.push((
+                    lane,
+                    mode,
+                    query,
+                    "count",
+                    count.clone(),
+                    format!("🔍 {count}:"),
+                ));
+            }
+            assert_eq!(cells.len(), 35);
+            for (lane, mode, query, format, compact, complete) in &cells {
+                for explain in [false, true] {
+                    let mut arguments = json!({"query": query, "mode": mode, "explain": explain});
+                    if *format != "default" {
+                        arguments["output_format"] = json!(format);
+                    }
+                    let cell = format!("{lane} / {format} / explain {explain}");
+                    let wanted = if explain { complete } else { compact };
+                    let page = lane.contains("pattern") || lane.contains("ranked");
+                    let lower = matches!(*lane, "cut scan" | "lower bound");
+                    let note = match *format {
+                        "paths" => "paths_note",
+                        "count" => "count_note",
+                        _ => "page_note",
+                    };
+                    for (line, structured) in count_lines_of(arguments.clone()).await {
+                        assert_eq!(&line, wanted, "{cell}");
+                        let noted = structured[note].as_str().unwrap_or_default();
+                        assert_eq!(
+                            noted.contains("not all checked"),
+                            page,
+                            "{cell}: {structured}"
+                        );
+                        for other in ["paths_note", "count_note", "page_note"] {
+                            if other != note || !page {
+                                assert!(
+                                    structured.get(other).is_none(),
+                                    "{cell}: {other}: {structured}"
+                                );
+                            }
+                        }
+                        assert_eq!(
+                            structured["count_is_lower_bound"] == true,
+                            lower,
+                            "{cell}: {structured}"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// A refactor count under each of the API's four lower-bound reasons
+        /// says "At least", with no `count_is_lower_bound` from the API; with
+        /// no format named the rest of the page is "at least" more, never
+        /// "The other".
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_refactor_count_marked_as_a_lower_bound_says_at_least() {
+            for n in 0..4 {
+                let query = format!("lockKeyMore{n}");
+                let count = json!({"query": query, "mode": "refactor", "output_format": "count"});
+                for (line, _) in count_lines_of(count).await {
+                    assert_eq!(
+                        line,
+                        format!("At least 40 matches for \"{query}\" (refactor, 9 ms)")
+                    );
+                }
+                let rows = json!({"query": query, "mode": "refactor"});
+                for (line, _) in count_lines_of(rows).await {
+                    assert!(line.contains("At least 37 more"), "{line}");
+                    assert!(!line.contains("The other"), "{line}");
+                }
+            }
+        }
+
+        /// A literal scan asked for `paths` with content: the API pages such a
+        /// request by line, so its total counts lines. The files are counted
+        /// from the scan's account, or, when the account names no file count,
+        /// the lines are named as lines.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_literal_paths_answer_asked_with_content_does_not_count_lines_as_files() {
+            for (query, wanted) in [
+                ("lockKey", "2 of 12 files for \"lockKey\" (exhaustive, 9 ms)"),
+                (
+                    "lockKeyNoFiles",
+                    "2 files for \"lockKeyNoFiles\" (exhaustive, 9 ms), with 40 matching lines in all",
+                ),
+            ] {
+                let arguments = json!({"query": query, "mode": "exhaustive",
+                                       "output_format": "paths", "include_content": true});
+                for (line, _) in count_lines_of(arguments).await {
+                    assert_eq!(line, wanted);
+                    assert!(!line.contains("of 40 files"), "{line}");
+                }
+            }
+        }
+
+        /// The literal scan's failure exit (no rows, its account incomplete)
+        /// is no pattern search: no note says one page of a pattern search.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_failed_literal_scan_is_not_called_a_pattern_search() {
+            for format in ["paths", "count", "minimal"] {
+                let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+                let server = RoutedServer::spawn(count_lanes_route(project, workspace));
+                let arguments = json!({"query": "lockKeyFail", "mode": "exhaustive",
+                                       "output_format": format});
+                for (text, structured) in
+                    ask_twice(&server, workspace, project, &arguments, Seat::Hosted).await
+                {
+                    for note in ["paths_note", "count_note", "page_note"] {
+                        assert!(
+                            structured.get(note).is_none(),
+                            "{format}: {note}: {structured}"
+                        );
+                    }
+                    assert!(!text.contains("not all checked"), "{format}: {text}");
+                }
             }
         }
 
@@ -19377,6 +19877,11 @@ mod scope_widening_tests {
         /// rows are places only); the others use the bare name.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn every_route_to_line_rows_keeps_the_index_answer_and_verified_text() {
+            // It binds a checkout, which writes the home directory: it runs in a
+            // child process whose home is a temporary folder.
+            if !in_a_child_process("exact_text_rows::every_route_to_line_rows_keeps_the_index_answer_and_verified_text", &[]) {
+                return;
+            }
             let routes: [(&str, Value); 5] = [
                 (
                     "named exhaustive",

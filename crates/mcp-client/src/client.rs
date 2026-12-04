@@ -801,8 +801,8 @@ fn state_lock_found_taken(lock_path: &Path) {
     }
 }
 
-/// Test seam: manifests whose reads fail, as a read can on a busy host (too
-/// many open files) or a failing disk.
+/// Test seam: manifests, and updates left for them, whose reads fail, as a
+/// read can on a busy host (too many open files) or a failing disk.
 #[cfg(test)]
 fn failing_manifest_reads() -> &'static Mutex<std::collections::HashSet<std::path::PathBuf>> {
     static FAILING: OnceLock<Mutex<std::collections::HashSet<std::path::PathBuf>>> =
@@ -13966,6 +13966,19 @@ impl ContextStreamClient {
         Ok(data)
     }
 
+    /// The bytes of a machine-local state file.
+    fn read_state_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+        #[cfg(test)]
+        if failing_manifest_reads()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(path)
+        {
+            return Err(std::io::Error::other("a read this test made fail"));
+        }
+        std::fs::read(path)
+    }
+
     fn read_manifest_text(path: &Path) -> std::io::Result<String> {
         #[cfg(test)]
         if failing_manifest_reads()
@@ -14136,7 +14149,7 @@ impl ContextStreamClient {
         files
             .into_iter()
             .map(|file| {
-                let patch = std::fs::read(&file)
+                let patch = Self::read_state_bytes(&file)
                     .ok()
                     .and_then(|bytes| serde_json::from_slice(&bytes).ok());
                 (file, patch)

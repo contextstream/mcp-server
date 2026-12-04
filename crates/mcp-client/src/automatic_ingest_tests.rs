@@ -601,6 +601,97 @@ async fn a_manifest_that_could_not_be_read_is_never_replaced_by_an_update_left_f
     assert!(ContextStreamClient::pending_manifest_patches(&manifest).is_empty());
 }
 
+/// The files of the updates left for the manifest at `manifest`.
+fn left_updates(manifest: &Path) -> Vec<std::path::PathBuf> {
+    let mut files: Vec<_> = std::fs::read_dir(manifest.with_extension("pending-patches"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+                .map(|entry| entry.path())
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    files
+}
+
+/// A scan's update of the manifest waits for the next writer, and the next
+/// reader cannot read it for now (too many open files, say). The update is
+/// kept, not deleted unapplied, and the manifest is left as it was. Once it
+/// can be read, the next reader writes it in, and the next scan sends only
+/// the file that changed.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn an_update_left_for_the_manifest_that_cannot_be_read_now_is_kept_and_applied_later() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("HOME", home.path());
+    let project_id = Uuid::new_v4();
+    let workspace_id = Uuid::new_v4();
+    let root = initialize_bound_ingest_fixture(home.path(), project_id, workspace_id).unwrap();
+    let original = std::fs::read_to_string(root.join("lib.rs")).unwrap();
+    let scope = bound_manifest_scope(&root, project_id, workspace_id);
+    let manifest = ContextStreamClient::hash_manifest_path(&scope).unwrap();
+
+    let added = "pub fn added() {}\n";
+    std::fs::write(root.join("added.rs"), added).unwrap();
+    let base = ContextStreamClient::read_hash_manifest_data(&scope).expect("the manifest is readable");
+    let mut desired = base.clone();
+    desired
+        .hashes
+        .insert("added.rs".into(), ContextStreamClient::sha256_hex(added));
+    let held = hold_manifest(&scope);
+    STATE_LOCK_WAIT_STAND_IN.with(|wait| wait.set(Some(Duration::from_millis(50))));
+    let _ = ContextStreamClient::merge_hash_manifest_data_three_way(&scope, &base, &desired);
+    STATE_LOCK_WAIT_STAND_IN.with(|wait| wait.set(None));
+    drop(held);
+    let left = left_updates(&manifest);
+    assert_eq!(left.len(), 1, "{left:?}");
+    let update = left[0].clone();
+    let intact = std::fs::read(&manifest).unwrap();
+
+    failing_manifest_reads().lock().unwrap().insert(update.clone());
+    let _ = ContextStreamClient::read_hash_manifest_data(&scope);
+    failing_manifest_reads().lock().unwrap().remove(&update);
+    assert!(
+        update.exists(),
+        "an update that could not be read was deleted unapplied"
+    );
+    assert_eq!(std::fs::read(&manifest).unwrap(), intact);
+
+    // Readable again: the next reader writes it in.
+    let next = ContextStreamClient::read_hash_manifest_data(&scope).expect("the manifest is readable");
+    assert_eq!(
+        next.hashes.get("added.rs"),
+        Some(&ContextStreamClient::sha256_hex(added))
+    );
+    assert!(left_updates(&manifest).is_empty());
+
+    std::fs::write(root.join("changed.rs"), "pub fn changed() {}\n").unwrap();
+    let server = FakeServer::start(
+        project_id,
+        workspace_id,
+        FakeIndex {
+            files: BTreeMap::from([
+                ("lib.rs".into(), original),
+                ("added.rs".into(), added.into()),
+            ]),
+            ..FakeIndex::default()
+        },
+    )
+    .await;
+    server.scan(&root, project_id, workspace_id, "watch").await;
+    let sent: Vec<Value> = server
+        .uploads()
+        .iter()
+        .flat_map(|upload| upload["files"].as_array().cloned().unwrap_or_default())
+        .map(|file| file["path"].clone())
+        .collect();
+    assert_eq!(sent, [json!("changed.rs")], "{:?}", server.uploads());
+}
+
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn automatic_ingest_sends_policy_tombstones_once_across_scan_origins() {

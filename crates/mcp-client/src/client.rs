@@ -83,6 +83,11 @@ struct ScanEpochState {
     cursor: String,
     valid: bool,
     applied_receipt_id: Option<Uuid>,
+    /// The file selection the pass began under ([`LOCAL_INDEX_SELECTION_EPOCH`]);
+    /// 0 for a pass an older release saved. Only a pass of the current
+    /// selection is resumed: an older one never visited the files the current
+    /// selection adds before its position.
+    selection_epoch: u64,
 }
 
 /// Stable local scope for a checkout hash manifest.
@@ -239,6 +244,30 @@ struct LocalFileFingerprint {
 /// index, searchable, until it was edited.
 const SCAN_POLICY_EPOCH: u8 = 1;
 
+/// Bump whenever a scan starts sending files it used to skip (the selection
+/// widens): epoch 1 is the release where Git ignore rules stopped hiding
+/// tracked files (mcp-server#571). [`SCAN_POLICY_EPOCH`] only re-reads files
+/// already indexed, so it cannot add a file an older selection never sent.
+/// A local index entry records the epoch of the complete scan that wrote it
+/// (`selection_epoch` in `indexed-projects.json`); an entry with an older
+/// epoch, or written before the field existed, is not ready, so the next
+/// automatic scan runs once and sends the files the older selection left out.
+/// That scan ([`SELECTION_CATCH_UP_ORIGIN`]) compares every file with the
+/// hash manifest and sends only the files that are new or changed; it never
+/// repairs the index, and when it sends nothing it records the epoch only
+/// once its pass completes, without moving the index's age. A capped pass
+/// saved under an older epoch is not resumed (a fresh pass starts), and a
+/// scan's pending receipt carries the epoch it ran under, so a complete scan
+/// whose server jobs settle on a later run is recorded then.
+pub const LOCAL_INDEX_SELECTION_EPOCH: u64 = 1;
+
+/// The `origin` of the selection catch-up: a scan started by one of the scans
+/// that wait for a ready index (a session's first init, the hook that
+/// indexes for hosted MCP, `setup --yes`) because the folder's index awaits
+/// it. Only such a run takes the catch-up's quiet path; every other refresh
+/// behaves as before.
+pub const SELECTION_CATCH_UP_ORIGIN: &str = "selection_catch_up";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ScannedLocalFileFingerprint {
     fingerprint: LocalFileFingerprint,
@@ -372,6 +401,18 @@ struct PendingScanPageReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     job_paths: Option<std::collections::BTreeMap<Uuid, Vec<String>>>,
     created_at: String,
+    /// The file selection of the scan that sealed this receipt; 0 for one an
+    /// older release sealed. A complete scan of the current selection whose
+    /// jobs settle on a later run records that selection then.
+    #[serde(default)]
+    selection_epoch: u64,
+    /// Sealed by a selection catch-up ([`SELECTION_CATCH_UP_ORIGIN`]). Whichever
+    /// run later settles it as failed, or into a Reset, treats it as the
+    /// catch-up's: it keeps the entry and the manifest, clears only the saved
+    /// server proof, and forces no rescan. Absent (false) in a receipt an
+    /// older release wrote, which keeps the Reset it had.
+    #[serde(default)]
+    selection_catch_up: bool,
 }
 
 struct BatchReceiptContext<'a> {
@@ -380,6 +421,9 @@ struct BatchReceiptContext<'a> {
     checkout_guard: Option<&'a str>,
     scan_hashes: Option<&'a std::collections::HashMap<String, String>>,
     scan_fingerprints: Option<&'a std::collections::HashMap<String, LocalFileFingerprint>>,
+    /// The batches belong to a selection catch-up: the receipt they write is
+    /// marked as the catch-up's from its first batch.
+    selection_catch_up: bool,
 }
 
 #[derive(Debug)]
@@ -392,7 +436,11 @@ enum PendingScanReceiptReconcile {
     Applied {
         scan_complete: bool,
     },
-    Reset,
+    /// `selection_catch_up`: the reset receipt was sealed by a selection
+    /// catch-up, so the run that reset it keeps the catch-up's index.
+    Reset {
+        selection_catch_up: bool,
+    },
 }
 
 impl PendingScanReceiptReconcile {
@@ -2774,6 +2822,10 @@ impl ContextStreamClient {
                     .get("applied_receipt_id")
                     .and_then(serde_json::Value::as_str)
                     .and_then(|value| Uuid::parse_str(value).ok()),
+                selection_epoch: parsed
+                    .get("selection_epoch")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
             });
         }
         // Legacy cursor files did not journal prior-page paths, so they can
@@ -2782,6 +2834,7 @@ impl ContextStreamClient {
             cursor: value.to_string(),
             valid: false,
             applied_receipt_id: None,
+            selection_epoch: 0,
         })
     }
 
@@ -2866,7 +2919,14 @@ impl ContextStreamClient {
         }
     }
 
-    fn apply_scan_cursor_update_once(update: &ScanCursorUpdate, receipt_id: Option<Uuid>) -> bool {
+    /// Apply a scan's position change. `selection_epoch` is the file selection
+    /// the scan ran under: a receipt an older release sealed keeps its own, so
+    /// its pass is not resumed as one of the current selection.
+    fn apply_scan_cursor_update_once(
+        update: &ScanCursorUpdate,
+        receipt_id: Option<Uuid>,
+        selection_epoch: u64,
+    ) -> bool {
         use std::io::Write as _;
 
         let Some(path) = Self::scan_cursor_update_path(update) else {
@@ -2936,6 +2996,7 @@ impl ContextStreamClient {
                         "cursor": value,
                         "valid": valid,
                         "applied_receipt_id": receipt_id.map(|value| value.to_string()),
+                        "selection_epoch": selection_epoch,
                     });
                     serde_json::to_vec(&state)
                         .ok()
@@ -2950,7 +3011,7 @@ impl ContextStreamClient {
     }
 
     fn apply_scan_cursor_update(update: &ScanCursorUpdate) {
-        let _ = Self::apply_scan_cursor_update_once(update, None);
+        let _ = Self::apply_scan_cursor_update_once(update, None, LOCAL_INDEX_SELECTION_EPOCH);
     }
 
     fn reset_scan_cursor_update(update: &ScanCursorUpdate) {
@@ -3141,6 +3202,7 @@ impl ContextStreamClient {
         job: Uuid,
         patch: Vec<HashManifestPatchEntry>,
         paths: Vec<String>,
+        selection_catch_up: bool,
     ) -> Result<()> {
         let receipt_path = Self::pending_scan_receipt_path(
             &scope.checkout_root,
@@ -3166,12 +3228,18 @@ impl ContextStreamClient {
                 preserve_manifest_on_failure: true,
                 job_paths: Some(Default::default()),
                 created_at: Utc::now().to_rfc3339(),
+                selection_epoch: 0,
+                selection_catch_up: false,
             });
             if receipt.manifest_scope != *scope || receipt.checkout_guard != guard {
                 return Err(Error::Validation(
                     "Pending upload belongs to another checkout binding".into(),
                 ));
             }
+            // A catch-up marks the receipt from its first batch, so an
+            // unsealed receipt (a later upload refused, or the process gone
+            // mid-upload) is settled as the catch-up's too. Never unmarked.
+            receipt.selection_catch_up |= selection_catch_up;
             let jobs = receipt.job_paths.as_mut().ok_or_else(|| {
                 Error::Validation(
                     "Pending upload has no path evidence; wait for its terminal status".into(),
@@ -3194,6 +3262,7 @@ impl ContextStreamClient {
         manifest_patch: Vec<HashManifestPatchEntry>,
         cursor_update: ScanCursorUpdate,
         scan_complete: bool,
+        selection_catch_up: bool,
     ) -> Result<Option<PendingScanPageReceipt>> {
         Self::update_pending_receipt(path, |current| {
             let Some(mut current) = current else {
@@ -3207,6 +3276,8 @@ impl ContextStreamClient {
             current.manifest_patch = manifest_patch;
             current.cursor_update = cursor_update;
             current.scan_complete = scan_complete;
+            current.selection_epoch = LOCAL_INDEX_SELECTION_EPOCH;
+            current.selection_catch_up |= selection_catch_up;
             Ok((Some(current.clone()), Some(current)))
         })
     }
@@ -3275,6 +3346,7 @@ impl ContextStreamClient {
             if !Self::apply_scan_cursor_update_once(
                 &receipt.cursor_update,
                 Some(receipt.receipt_id),
+                receipt.selection_epoch,
             ) {
                 return Err("could not commit pending scan cursor".to_string());
             }
@@ -8424,6 +8496,10 @@ impl ContextStreamClient {
         else {
             return Ok(PendingScanReceiptReconcile::None);
         };
+        // A catch-up's receipt keeps the catch-up's index whichever run
+        // settles it: its manifest is preserved, and a Reset says so.
+        let catch_up_receipt = receipt.selection_catch_up;
+        let preserve_manifest = preserve_manifest || catch_up_receipt;
         let cursor_valid = Self::pending_scan_receipt_cursor_is_valid(&receipt);
         if !Self::pending_scan_receipt_matches_scope(
             &receipt,
@@ -8448,7 +8524,9 @@ impl ContextStreamClient {
             if !preserve_manifest {
                 let _ = Self::reset_hash_manifest_scope(manifest_scope);
             }
-            return Ok(PendingScanReceiptReconcile::Reset);
+            return Ok(PendingScanReceiptReconcile::Reset {
+                selection_catch_up: catch_up_receipt,
+            });
         }
 
         let mut pending_jobs = Vec::new();
@@ -8472,7 +8550,9 @@ impl ContextStreamClient {
                         &receipt,
                         !preserve_manifest,
                     );
-                    return Ok(PendingScanReceiptReconcile::Reset);
+                    return Ok(PendingScanReceiptReconcile::Reset {
+                        selection_catch_up: catch_up_receipt,
+                    });
                 }
                 Err(error) if receipt.job_paths.is_some() && error.is_retryable() => {
                     tracing::debug!(%error, "Keeping known job paths protected after a transient status error");
@@ -8489,7 +8569,9 @@ impl ContextStreamClient {
                         &receipt,
                         !preserve_manifest,
                     );
-                    return Ok(PendingScanReceiptReconcile::Reset);
+                    return Ok(PendingScanReceiptReconcile::Reset {
+                        selection_catch_up: catch_up_receipt,
+                    });
                 }
                 PendingScanJobState::Pending => pending_jobs.push(*job_id),
                 PendingScanJobState::Completed => {
@@ -8576,7 +8658,9 @@ impl ContextStreamClient {
                     "Could not atomically retire terminal legacy scan receipt".to_string(),
                 ));
             }
-            return Ok(PendingScanReceiptReconcile::Reset);
+            return Ok(PendingScanReceiptReconcile::Reset {
+                selection_catch_up: catch_up_receipt,
+            });
         }
         if job_failed || !pending_jobs.is_empty() {
             let mut receipt = receipt;
@@ -8608,7 +8692,9 @@ impl ContextStreamClient {
                         "Could not remove settled ingest receipt".into(),
                     ));
                 }
-                return Ok(PendingScanReceiptReconcile::Reset);
+                return Ok(PendingScanReceiptReconcile::Reset {
+                    selection_catch_up: catch_up_receipt,
+                });
             }
             receipt.job_ids = pending_jobs;
             if let Some(jobs) = receipt.job_paths.as_mut() {
@@ -8631,6 +8717,11 @@ impl ContextStreamClient {
             None => {
                 Self::clear_server_index_attestation(folder_path, project_id);
             }
+        }
+        // A complete scan of the current selection, whose jobs outlasted the
+        // run that sent them, now covers the checkout.
+        if receipt.scan_complete && receipt.selection_epoch >= LOCAL_INDEX_SELECTION_EPOCH {
+            Self::record_selection_epoch(folder_path, project_id);
         }
         Ok(PendingScanReceiptReconcile::Applied {
             scan_complete: receipt.scan_complete,
@@ -9011,6 +9102,39 @@ impl ContextStreamClient {
             expected_workspace_id,
             initial_checkout_guard.as_deref(),
         )?;
+        // Whether this run is the selection catch-up: started by a scan that
+        // waits for a ready index, for an index an older file selection
+        // wrote. Read before anything in this run changes the entry. Every
+        // other refresh of such an index behaves as before.
+        let selection_catch_up = params.origin.as_deref() == Some(SELECTION_CATCH_UP_ORIGIN)
+            && Self::local_index_awaits_selection_catch_up(&params.path);
+        // A catch-up run whose index another run caught up while this one
+        // waited for the project (a second `init` a moment later) does
+        // nothing. It is never an ordinary refresh, which could repair.
+        if params.origin.as_deref() == Some(SELECTION_CATCH_UP_ORIGIN)
+            && Self::best_local_index_entry(&params.path)
+                .is_some_and(|(_, info)| Self::index_entry_covers_current_selection(&info))
+        {
+            on_progress(IngestProgressEvent::Complete {
+                files_uploaded: 0,
+                files_indexed: 0,
+                total_files: 0,
+                skipped_files: 0,
+            });
+            return Ok(serde_json::json!({
+                "status": "success",
+                "files_uploaded": 0,
+                "files_indexed": 0,
+                "files_skipped": 0,
+                "files_failed": 0,
+                "scan_complete": true,
+                "job_ids": [],
+                "pending_jobs": 0,
+                "committed": true,
+                "selection_catch_up": true,
+                "message": "The index already covers the current file selection"
+            }));
+        }
         Self::register_hash_manifest_scope(&params.path, &manifest_scope);
 
         let include_media = params.include_media.unwrap_or(false);
@@ -9027,7 +9151,8 @@ impl ContextStreamClient {
                 &params.path,
                 initial_checkout_guard.as_deref(),
                 &manifest_scope,
-                automatic_delta,
+                // A catch-up keeps the manifest, as an automatic scan does.
+                automatic_delta || selection_catch_up,
             )
             .await?
         {
@@ -9079,8 +9204,15 @@ impl ContextStreamClient {
                 }));
             }
             PendingScanReceiptReconcile::Applied { .. } => {}
-            PendingScanReceiptReconcile::Reset => {
-                if automatic_delta {
+            PendingScanReceiptReconcile::Reset {
+                selection_catch_up: catch_up_receipt,
+            } => {
+                // A catch-up, or any run settling a catch-up's receipt, does
+                // what an automatic scan does: it keeps the working index the
+                // catch-up caught up, and sends only the files that are new or
+                // changed against the kept manifest.
+                let keep_index = automatic_delta || selection_catch_up || catch_up_receipt;
+                if keep_index {
                     Self::clear_server_index_attestation(&params.path, project_id);
                 } else {
                     Self::clear_index_status(&params.path);
@@ -9088,7 +9220,7 @@ impl ContextStreamClient {
                 // A terminal legacy receipt needs a fresh local scan, not a
                 // destructive project re-root. Other machines and worktrees
                 // may still own valid overlays.
-                force |= !automatic_delta;
+                force |= !keep_index;
             }
         }
         let scope = manifest_scope.clone();
@@ -9530,11 +9662,15 @@ impl ContextStreamClient {
                 match result {
                     Ok(status) => Some(status),
                     Err(error) => {
-                        Self::clear_index_status(&params.path);
-                        let _ = Self::invalidate_hash_manifest_data_three_way(
-                            &manifest_scope,
-                            &manifest_base_data,
-                        );
+                        // The catch-up's index works: an unanswered status
+                        // request leaves it, and its manifest, as they were.
+                        if !selection_catch_up {
+                            Self::clear_index_status(&params.path);
+                            let _ = Self::invalidate_hash_manifest_data_three_way(
+                                &manifest_scope,
+                                &manifest_base_data,
+                            );
+                        }
                         return Err(error);
                     }
                 }
@@ -9561,7 +9697,11 @@ impl ContextStreamClient {
                         .run_blocking(move || automatic_ingest::record_probe(&scope, true))
                         .await?;
                 }
-                if scan_complete {
+                if scan_complete && selection_catch_up {
+                    // A catch-up that sent nothing records the selection and
+                    // keeps the index's age, so its refreshes keep their timing.
+                    Self::record_selection_epoch(&params.path, project_id);
+                } else if scan_complete {
                     Self::write_verified_index_status(&params.path, project_id, attestation);
                 }
                 let desired_manifest = HashManifestData {
@@ -9637,7 +9777,7 @@ impl ContextStreamClient {
                     if scan_complete {
                         // Startup uses local coverage to decide when to repair.
                         // Keep it fresh while the saved generation proof remains separate.
-                        Self::write_index_status(&params.path, project_id);
+                        Self::write_scanned_index_status(&params.path, project_id);
                     }
                 }
                 on_progress(IngestProgressEvent::Complete {
@@ -9662,6 +9802,62 @@ impl ContextStreamClient {
                     "committed": true,
                     "pending_jobs": 0,
                     "server_generation_verified": false,
+                    "message": "No changes to the checkout's committed content"
+                });
+                Self::add_rejected_report(&mut result, &manifest_scope, &Default::default()).await;
+                return Ok(result);
+            }
+
+            // The selection catch-up never repairs: the index works, and a
+            // repair would send every file again. A complete, stable pass
+            // that found nothing to send proves the index holds the current
+            // selection, so the selection is recorded, and the entry's age and
+            // saved server proof stay as they were. An incomplete but stable
+            // page only moves the pass on; a page whose files moved while the
+            // run waited changes nothing. The entry and the manifest are left
+            // as they were in both, and the next catch-up goes on.
+            if selection_catch_up {
+                let complete = scan_complete && cached_fingerprints_stable;
+                if complete {
+                    let desired_manifest = HashManifestData {
+                        hashes: new_hashes,
+                        fingerprints: new_fingerprints,
+                    };
+                    let _ = Self::merge_hash_manifest_data_three_way(
+                        &manifest_scope,
+                        &manifest_base_data,
+                        &desired_manifest,
+                    );
+                }
+                if cached_fingerprints_stable {
+                    Self::apply_scan_cursor_update(&scan.cursor_update);
+                }
+                if complete {
+                    Self::record_selection_epoch(&params.path, project_id);
+                }
+                on_progress(IngestProgressEvent::Complete {
+                    files_uploaded: 0,
+                    files_indexed: 0,
+                    total_files,
+                    skipped_files: skipped,
+                });
+                let mut result = serde_json::json!({
+                    "status": if complete { "success" } else { "deferred" },
+                    "files_indexed": 0,
+                    "files_skipped": skipped,
+                    "files_compacted": compacted_files,
+                    "files_deferred": 0,
+                    "files_too_large": scan.too_large.len(),
+                    "files_too_large_examples": too_large_examples(&scan.too_large),
+                    "total_files": total_files,
+                    "files_hashed": content_files_read,
+                    "content_bytes_read": content_bytes_read,
+                    "metadata_reused_files": reused_files,
+                    "scan_complete": complete,
+                    "committed": true,
+                    "pending_jobs": 0,
+                    "server_generation_verified": false,
+                    "selection_catch_up": true,
                     "message": "No changes to the checkout's committed content"
                 });
                 Self::add_rejected_report(&mut result, &manifest_scope, &Default::default()).await;
@@ -9814,6 +10010,7 @@ impl ContextStreamClient {
             checkout_guard: initial_checkout_guard.as_deref(),
             scan_hashes: Some(&new_hashes),
             scan_fingerprints: Some(&new_fingerprints),
+            selection_catch_up,
         };
         let mut effective_scan_complete = scan_complete && deferred_due_to_payload == 0;
 
@@ -10106,6 +10303,7 @@ impl ContextStreamClient {
                         manifest_patch,
                         cursor,
                         effective_scan_complete,
+                        selection_catch_up,
                     )
                     .map(|receipt| receipt.map(|receipt| (path, receipt)))
                 })
@@ -10171,11 +10369,16 @@ impl ContextStreamClient {
 
         let total_failed = files_failed + wait_summary.files_failed;
         if total_failed > 0 {
-            if automatic_delta {
+            // A catch-up keeps its entry, so the next run is a catch-up too.
+            if automatic_delta || selection_catch_up {
                 Self::clear_server_index_attestation(&params.path, project_id);
             } else {
                 Self::clear_index_status(&params.path);
             }
+            // A catch-up's failed receipt stays: it carries the catch-up, so
+            // whichever run settles it records the jobs that completed, keeps
+            // tracking a job still running, and then clears only the saved
+            // proof (see `PendingScanReceiptReconcile::Reset`).
             if let Some(error) = halted {
                 return Err(error);
             }
@@ -10289,7 +10492,7 @@ impl ContextStreamClient {
                     Some(attestation) => {
                         Self::write_verified_index_status(&params.path, project_id, &attestation)
                     }
-                    None => Self::write_index_status(&params.path, project_id),
+                    None => Self::write_scanned_index_status(&params.path, project_id),
                 }
             }
             let _ = Self::merge_hash_manifest_data_three_way(
@@ -11111,6 +11314,7 @@ impl ContextStreamClient {
             checkout_guard: initial_checkout_guard.as_deref(),
             scan_hashes: None,
             scan_fingerprints: None,
+            selection_catch_up: false,
         });
         let deleted = (!deleted_paths.is_empty()).then_some(deleted_paths.as_slice());
         let split = shared_manifest.is_some() && deleted.is_some();
@@ -11858,6 +12062,7 @@ impl ContextStreamClient {
         if let Some(context) = receipt_context {
             let scope = context.scope.clone();
             let guard = context.checkout_guard.map(str::to_owned);
+            let selection_catch_up = context.selection_catch_up;
             let paths: Vec<_> = batch.paths().cloned().collect();
             let values = Self::batch_manifest_values(context, files, &batch.deleted_paths);
             let job = batch.job_id;
@@ -11876,7 +12081,7 @@ impl ContextStreamClient {
                         })
                         .collect();
                     if let Some(job) = job {
-                        Self::batch_receipt(&scope, guard, job, patch, paths)
+                        Self::batch_receipt(&scope, guard, job, patch, paths, selection_catch_up)
                     } else if committed {
                         // A refused file is not recorded as uploaded: the
                         // server does not hold that content.
@@ -12710,12 +12915,14 @@ impl ContextStreamClient {
 
     /// Check if a project folder is already indexed locally.
     /// Returns true only when the folder has a committed indexed_at timestamp
-    /// that is less than 48 hours old. An in-progress marker is not ready.
+    /// that is less than 48 hours old, written by a complete scan under the
+    /// current file selection ([`LOCAL_INDEX_SELECTION_EPOCH`]). An
+    /// in-progress marker is not ready.
     pub fn is_project_indexed(folder_path: &str) -> bool {
         let Some((_, info)) = Self::best_local_index_entry(folder_path) else {
             return false;
         };
-        Self::index_entry_is_ready(&info)
+        Self::index_entry_is_ready(&info) && Self::index_entry_covers_current_selection(&info)
     }
 
     /// Return the locally tracked project_id for a folder with a committed ready index.
@@ -12796,7 +13003,10 @@ impl ContextStreamClient {
         {
             return false;
         }
-        if info.get("indexing_started_at").is_some() || !Self::index_entry_is_ready(&info) {
+        if info.get("indexing_started_at").is_some()
+            || !Self::index_entry_is_ready(&info)
+            || !Self::index_entry_covers_current_selection(&info)
+        {
             return false;
         }
         if let Some(current_head) = Self::git_head_sha(folder_path) {
@@ -12863,6 +13073,43 @@ impl ContextStreamClient {
             .is_some_and(|secs| secs <= LOCAL_INDEX_READY_MAX_AGE_SECS)
     }
 
+    /// Whether the entry was written by a complete scan under the current file
+    /// selection. The folder's project is still known from an older entry
+    /// (`indexed_project_id_for_folder`); only its coverage is not trusted.
+    fn index_entry_covers_current_selection(info: &serde_json::Value) -> bool {
+        info.get("selection_epoch")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|epoch| epoch >= LOCAL_INDEX_SELECTION_EPOCH)
+    }
+
+    /// Whether a folder's local index is fresh (committed less than 48 hours
+    /// ago), whatever file selection wrote it: the readiness the index keeper
+    /// uses, as every caller did before the selection was recorded.
+    pub fn local_index_is_fresh(folder_path: &str) -> bool {
+        Self::best_local_index_entry(folder_path)
+            .is_some_and(|(_, info)| Self::index_entry_is_ready(&info))
+    }
+
+    /// Whether a folder's local index is fresh but was written under an older
+    /// file selection: the index works, and one scan is due to send the files
+    /// the current selection adds. Read-only.
+    pub fn local_index_awaits_selection_catch_up(folder_path: &str) -> bool {
+        Self::best_local_index_entry(folder_path).is_some_and(|(_, info)| {
+            Self::index_entry_is_ready(&info) && !Self::index_entry_covers_current_selection(&info)
+        })
+    }
+
+    /// Record that a complete scan under the current file selection covers the
+    /// folder, and change nothing else in its entry.
+    fn record_selection_epoch(folder_path: &str, project_id: Uuid) {
+        Self::mutate_index_status_entry(folder_path, project_id, |entry| {
+            entry.insert(
+                "selection_epoch".to_string(),
+                serde_json::json!(LOCAL_INDEX_SELECTION_EPOCH),
+            );
+        });
+    }
+
     fn index_entry_is_recently_started(info: &serde_json::Value) -> bool {
         Self::index_entry_age_secs(info, "indexing_started_at")
             .map(|secs| secs <= LOCAL_INDEXING_STARTED_TRACK_SECS)
@@ -12875,7 +13122,19 @@ impl ContextStreamClient {
 
     /// Write/update the local indexed-projects.json file to track which projects have been indexed.
     /// This is best-effort — errors are logged but do not fail the operation.
+    /// It keeps the entry's selection epoch as it was: only a complete scan of
+    /// the checkout records one ([`Self::write_scanned_index_status`]).
     pub fn write_index_status(folder_path: &str, project_id: Uuid) {
+        Self::write_local_index_status(folder_path, project_id, false);
+    }
+
+    /// [`Self::write_index_status`] after a complete scan of the checkout,
+    /// which also records the file selection it scanned under.
+    fn write_scanned_index_status(folder_path: &str, project_id: Uuid) {
+        Self::write_local_index_status(folder_path, project_id, true);
+    }
+
+    fn write_local_index_status(folder_path: &str, project_id: Uuid, scanned: bool) {
         // Local-ingest completion: record the timestamp AND the git HEAD that was
         // just indexed. The API-backfill path (`write_index_status_at`) does NOT
         // record a commit, since local HEAD may differ from what the backend
@@ -12887,6 +13146,12 @@ impl ContextStreamClient {
                 "indexed_at".to_string(),
                 serde_json::json!(now.to_rfc3339()),
             );
+            if scanned {
+                entry.insert(
+                    "selection_epoch".to_string(),
+                    serde_json::json!(LOCAL_INDEX_SELECTION_EPOCH),
+                );
+            }
             match &indexed_commit {
                 Some(sha) => {
                     entry.insert("indexed_commit".to_string(), serde_json::json!(sha));
@@ -12911,6 +13176,11 @@ impl ContextStreamClient {
             entry.insert(
                 "indexed_at".to_string(),
                 serde_json::json!(now.to_rfc3339()),
+            );
+            // Written only after a complete scan of the checkout.
+            entry.insert(
+                "selection_epoch".to_string(),
+                serde_json::json!(LOCAL_INDEX_SELECTION_EPOCH),
             );
             entry.insert(
                 "server_index_attestation".to_string(),
@@ -12954,6 +13224,11 @@ impl ContextStreamClient {
             entry.insert(
                 "indexed_at".to_string(),
                 serde_json::json!(now.to_rfc3339()),
+            );
+            // Written only after a complete scan of the checkout.
+            entry.insert(
+                "selection_epoch".to_string(),
+                serde_json::json!(LOCAL_INDEX_SELECTION_EPOCH),
             );
             entry.remove("server_index_attestation");
             match &indexed_commit {
@@ -14468,9 +14743,13 @@ impl ContextStreamClient {
         let mut policy_deleted_paths = Vec::new();
         let mut too_large: Vec<(String, u64)> = Vec::new();
         let cursor_path = Self::scan_cursor_path(root_path, cursor_scope);
+        // A pass begun under an older file selection is not resumed: a fresh
+        // pass starts, so the files the current selection adds before the old
+        // position are visited before the pass can count as complete.
         let existing_epoch = (max_files != usize::MAX)
             .then(|| Self::read_scan_epoch(cursor_path.as_deref()))
-            .flatten();
+            .flatten()
+            .filter(|state| state.selection_epoch >= LOCAL_INDEX_SELECTION_EPOCH);
         let existing_cursor = existing_epoch.as_ref().map(|state| state.cursor.as_str());
         let prior_epoch_valid = existing_epoch
             .as_ref()
@@ -31399,6 +31678,8 @@ mod tests {
             preserve_manifest_on_failure: false,
             job_paths: None,
             created_at: Utc::now().to_rfc3339(),
+            selection_epoch: 0,
+            selection_catch_up: false,
         };
         (receipt_path, receipt)
     }
@@ -31537,7 +31818,10 @@ mod tests {
             )
             .await
             .expect("quiesce terminal legacy job");
-        assert!(matches!(completed, PendingScanReceiptReconcile::Reset));
+        assert!(matches!(
+            completed,
+            PendingScanReceiptReconcile::Reset { .. }
+        ));
         assert!(!receipt_path.exists());
         assert!(
             ContextStreamClient::read_hash_manifest_data(&receipt.manifest_scope)
@@ -31864,6 +32148,8 @@ mod tests {
             preserve_manifest_on_failure: false,
             job_paths: None,
             created_at: Utc::now().to_rfc3339(),
+            selection_epoch: 0,
+            selection_catch_up: false,
         };
         let receipt_path =
             ContextStreamClient::pending_scan_receipt_path(&root_text, project_id, workspace_id)

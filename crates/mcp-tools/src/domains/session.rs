@@ -599,12 +599,17 @@ fn extract_backend_indexed_count(status: &Value) -> Option<i64> {
         .and_then(|v| v.as_i64())
 }
 
+/// `selection_catch_up`: the scan catches up a working index an older file
+/// selection wrote ([`mcp_client::client::SELECTION_CATCH_UP_ORIGIN`]). The
+/// client records what such a scan covers; this caller then neither moves
+/// the index's age nor drops its entry when the scan fails.
 fn spawn_init_background_ingest(
     client: ContextStreamClient,
     folder_path: String,
     workspace_id: Option<Uuid>,
     project_id: Uuid,
     max_files: usize,
+    selection_catch_up: bool,
 ) -> bool {
     if mcp_client::local_files_denied() {
         return false;
@@ -654,7 +659,8 @@ fn spawn_init_background_ingest(
         include_media: None,
         max_files: Some(max_files),
         background: Some(true),
-        origin: None,
+        origin: selection_catch_up
+            .then(|| mcp_client::client::SELECTION_CATCH_UP_ORIGIN.to_string()),
         reroot: None,
     };
     let path_for_log = folder_path.clone();
@@ -682,7 +688,8 @@ fn spawn_init_background_ingest(
         }
         match client.ingest_local(params).await {
             Ok(result) => {
-                if ContextStreamClient::ingest_scan_complete(&result)
+                if !selection_catch_up
+                    && ContextStreamClient::ingest_scan_complete(&result)
                     && ContextStreamClient::ingest_result_committed(&result)
                 {
                     ContextStreamClient::write_index_status(&path_for_success, project_id);
@@ -707,7 +714,10 @@ fn spawn_init_background_ingest(
             }
             Err(e) => {
                 tracing::error!("auto-index failed for {}: {}", path_for_log, e);
-                ContextStreamClient::clear_index_status(&path_for_rollback);
+                // A failed catch-up leaves the working index it catches up.
+                if !selection_catch_up {
+                    ContextStreamClient::clear_index_status(&path_for_rollback);
+                }
             }
         }
     });
@@ -3476,6 +3486,10 @@ impl ToolHandler for InitTool {
             if let Some(pid) = resolved_project_id {
                 if std::path::Path::new(folder_path).is_dir() {
                     let indexed = ContextStreamClient::is_project_indexed(folder_path);
+                    // A working index an older file selection wrote: one scan
+                    // sends the files the current selection adds.
+                    let selection_catch_up =
+                        ContextStreamClient::local_index_awaits_selection_catch_up(folder_path);
                     let index_age_hours = ContextStreamClient::local_index_age_hours(folder_path);
                     let is_stale = index_age_hours
                         .map(|hours| hours >= STALE_THRESHOLD_HOURS)
@@ -3502,6 +3516,8 @@ impl ToolHandler for InitTool {
                             "local_changes"
                         } else if indexed {
                             "aging"
+                        } else if selection_catch_up {
+                            "selection"
                         } else {
                             "missing"
                         };
@@ -3511,6 +3527,7 @@ impl ToolHandler for InitTool {
                             resolved_workspace_id,
                             pid,
                             AUTO_INDEX_MAX_FILES,
+                            reason == "selection",
                         );
                         if ingest_triggered {
                             ingest_reason = Some(reason);
@@ -3827,7 +3844,11 @@ impl ToolHandler for InitTool {
         }
 
         // Add index status notification
-        if ingest_triggered {
+        if ingest_triggered && ingest_reason == Some("selection") {
+            // The index works; the catch-up scan only adds the files an older
+            // release left out, and needs no notice of its own.
+            text.push_str("\n\nProject index is ready. Semantic search is available.");
+        } else if ingest_triggered {
             let notice = if ingest_reason == Some("stale") {
                 "\n\nIndex refresh started in background because local index was stale (>48h).\nYou can keep working and check status with `project(action=\"index_status\")`."
             } else if ingest_reason == Some("local_changes") {
@@ -3839,7 +3860,12 @@ impl ToolHandler for InitTool {
             };
             text.push_str(notice);
         } else if let Some(ref folder_path) = folder_path_owned {
-            if ContextStreamClient::is_project_indexed(folder_path) {
+            // An index awaiting its selection catch-up works and is tracked
+            // locally: neither "not indexed" nor a backfill that would drop
+            // its saved server proof.
+            if ContextStreamClient::is_project_indexed(folder_path)
+                || ContextStreamClient::local_index_awaits_selection_catch_up(folder_path)
+            {
                 text.push_str("\n\nProject index is ready. Semantic search is available.");
             } else {
                 // Local indexed-projects.json doesn't track this folder
@@ -3922,6 +3948,7 @@ impl ToolHandler for InitTool {
                                         resolved_workspace_id,
                                         pid,
                                         AUTO_INDEX_MAX_FILES,
+                                        false,
                                     )
                                 } else {
                                     false
@@ -3986,6 +4013,7 @@ impl ToolHandler for InitTool {
                                 resolved_workspace_id,
                                 pid,
                                 AUTO_INDEX_MAX_FILES,
+                                false,
                             );
                             if started {
                                 text.push_str(

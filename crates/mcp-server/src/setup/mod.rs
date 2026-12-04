@@ -6484,6 +6484,21 @@ fn spawn_warmup(client: &ContextStreamClient, workspace_id: Option<&String>) {
     });
 }
 
+/// Whether the background index `setup` starts for `path` runs as the
+/// selection catch-up: for an index awaiting it, which `setup` (with `--yes`
+/// too) waits for as it waits for a ready index.
+pub fn setup_index_selection_catch_up(path: &Path) -> bool {
+    ContextStreamClient::local_index_awaits_selection_catch_up(&path.to_string_lossy())
+}
+
+/// The ingest origin the background index worker runs with: the selection
+/// catch-up when the process that started it (the hook for hosted MCP, or
+/// `setup`) set [`crate::SELECTION_CATCH_UP_ENV`], else the ordinary refresh.
+pub fn background_worker_origin() -> Option<String> {
+    std::env::var_os(crate::SELECTION_CATCH_UP_ENV)
+        .map(|_| mcp_client::client::SELECTION_CATCH_UP_ORIGIN.to_string())
+}
+
 /// Start the first index in a detached worker process so it keeps running
 /// after setup exits. The worker (`index --background-worker`) owns the
 /// status file, the desktop notification, and the context warm-up.
@@ -6508,6 +6523,7 @@ fn spawn_background_index(
         project_id,
         include_media,
         false,
+        setup_index_selection_catch_up(&path),
     ) {
         Ok(()) => ui::say(
             ui::Mark::Step,
@@ -6545,12 +6561,16 @@ pub fn index_worker_args(path: &Path, include_media: bool, force: bool) -> Vec<s
 /// Spawn this binary as a detached index worker: no stdio, its own process
 /// group (so Ctrl+C and terminal hangup in the parent do not reach it), and
 /// the workspace/project hints the caller resolved.
+/// `selection_catch_up`: the worker catches up a working index an older file
+/// selection wrote (see [`crate::SELECTION_CATCH_UP_ENV`]); a worker that
+/// inherits the variable is one too.
 pub fn spawn_detached_index_worker(
     path: &Path,
     workspace_id: Option<&str>,
     project_id: Option<uuid::Uuid>,
     include_media: bool,
     force: bool,
+    selection_catch_up: bool,
 ) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
     // A binary replaced while running reports "<path> (deleted)" on Linux.
@@ -6573,6 +6593,9 @@ pub fn spawn_detached_index_worker(
     }
     if let Some(project_id) = project_id {
         command.env("CONTEXTSTREAM_PROJECT_ID", project_id.to_string());
+    }
+    if selection_catch_up {
+        command.env(crate::SELECTION_CATCH_UP_ENV, "1");
     }
     #[cfg(unix)]
     {
@@ -7052,7 +7075,7 @@ pub async fn index_project_background(
             include_media: Some(include_media),
             max_files: None,
             background: Some(true),
-            origin: None,
+            origin: background_worker_origin(),
             reroot: None,
         })
         .await?;
@@ -7188,6 +7211,80 @@ fn unattended_key_check_failure(error: &mcp_types::Error, api_url: &str) -> anyh
 
 #[cfg(test)]
 mod tests {
+    /// `setup` (with `--yes` too), one of the scans that wait for a ready
+    /// index, starts its worker as the selection catch-up only for an index
+    /// awaiting it: not for a folder with no index, nor for one written under
+    /// the current selection.
+    #[cfg(unix)]
+    #[test]
+    fn setup_hands_its_worker_the_catch_up_only_for_an_index_awaiting_it() {
+        const CHILD: &str = "SETUP_SELECTION_CATCH_UP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "setup::tests::setup_hands_its_worker_the_catch_up_only_for_an_index_awaiting_it",
+                    "--nocapture",
+                ])
+                .env("HOME", home.path())
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let home = dirs::home_dir().unwrap();
+        let folder = home.join("checkout");
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = std::fs::canonicalize(folder).unwrap();
+        let project_id = uuid::Uuid::new_v4();
+        assert!(!super::setup_index_selection_catch_up(&folder), "no index");
+
+        // An index an older file selection wrote, a moment ago.
+        mcp_client::ContextStreamClient::write_index_status(&folder.to_string_lossy(), project_id);
+        assert!(super::setup_index_selection_catch_up(&folder));
+
+        // The same index, written under the current selection.
+        let registry = home.join(".contextstream").join("indexed-projects.json");
+        let mut state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+        for entry in state["projects"].as_object_mut().unwrap().values_mut() {
+            entry["selection_epoch"] =
+                serde_json::json!(mcp_client::client::LOCAL_INDEX_SELECTION_EPOCH);
+        }
+        std::fs::write(&registry, serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(!super::setup_index_selection_catch_up(&folder));
+    }
+
+    /// The background index worker runs as the selection catch-up when the
+    /// process that started it (the hook for hosted MCP, or `setup`) set the
+    /// variable, and as the ordinary refresh otherwise.
+    #[test]
+    fn the_background_worker_runs_as_the_catch_up_only_when_asked() {
+        let _guard = crate::env_test_mutex()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::env::var_os(crate::SELECTION_CATCH_UP_ENV);
+        std::env::remove_var(crate::SELECTION_CATCH_UP_ENV);
+        assert_eq!(super::background_worker_origin(), None);
+        std::env::set_var(crate::SELECTION_CATCH_UP_ENV, "1");
+        let asked = super::background_worker_origin();
+        match previous {
+            Some(value) => std::env::set_var(crate::SELECTION_CATCH_UP_ENV, value),
+            None => std::env::remove_var(crate::SELECTION_CATCH_UP_ENV),
+        }
+        assert_eq!(
+            asked.as_deref(),
+            Some(mcp_client::client::SELECTION_CATCH_UP_ORIGIN)
+        );
+    }
+
     #[test]
     fn local_repo_snapshot_summarizes_source_files_and_languages() {
         use super::local_repo_snapshot;

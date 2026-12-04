@@ -381,7 +381,7 @@ impl IndexKeeper {
                 if !root.is_dir() || !is_safe_background_ingest_root(root) {
                     return;
                 }
-                if !ContextStreamClient::is_project_indexed(path) {
+                if !keeper_sees_index_ready(path) {
                     return;
                 }
                 let Some(workspace_id) = bound_workspace_for_content(
@@ -479,7 +479,7 @@ impl IndexKeeper {
                     return;
                 };
 
-                let indexed_locally = ContextStreamClient::is_project_indexed(path);
+                let indexed_locally = keeper_sees_index_ready(path);
                 let age_secs = ContextStreamClient::local_index_age_secs(path);
 
                 // Decide whether a refresh is warranted and label the reason.
@@ -1457,9 +1457,42 @@ pub fn spawn_keep_warm_daemon(client: ContextStreamClient) {
     });
 }
 
+/// Whether the keeper takes the folder's local index as ready, for its
+/// incremental refresh and its seed: by its age, whatever file selection
+/// wrote it. An index awaiting its selection catch-up is caught up by the
+/// scans that wait for a ready index, not by the keeper.
+fn keeper_sees_index_ready(path: &str) -> bool {
+    ContextStreamClient::local_index_is_fresh(path)
+}
+
 #[cfg(test)]
 mod keep_warm_tests {
     use super::*;
+
+    /// The keeper's readiness is the index's age, as before the file
+    /// selection was recorded: an index an older selection wrote is ready
+    /// while it is fresh, so the keeper's incremental refresh runs and its
+    /// seed waits, as they did. The catch-up comes only from the scans that
+    /// wait for a ready index.
+    #[test]
+    fn the_keeper_takes_an_index_awaiting_its_catch_up_as_ready() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = std::fs::canonicalize(folder.path()).unwrap();
+        let folder = folder.to_string_lossy().into_owned();
+        let project_id = Uuid::new_v4();
+        assert!(!keeper_sees_index_ready(&folder), "no index");
+        ContextStreamClient::write_index_status(&folder, project_id);
+        assert!(ContextStreamClient::local_index_awaits_selection_catch_up(
+            &folder
+        ));
+        assert!(keeper_sees_index_ready(&folder), "a fresh index is ready");
+        ContextStreamClient::write_index_status_at(
+            &folder,
+            project_id,
+            chrono::Utc::now() - chrono::Duration::hours(STALE_THRESHOLD_HOURS + 1),
+        );
+        assert!(!keeper_sees_index_ready(&folder), "a stale index is not");
+    }
 
     #[test]
     fn fresh_index_is_skipped() {

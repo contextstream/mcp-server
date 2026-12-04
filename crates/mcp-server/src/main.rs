@@ -4426,6 +4426,8 @@ async fn run_index_or_ingest(
                 resolved_project_id,
                 include_media,
                 force,
+                // The worker inherits the hook's variable, if it set one.
+                false,
             )
             .map_err(|error| anyhow::anyhow!("Could not start background indexing: {error}"))?;
             setup::ui::say(
@@ -4454,6 +4456,17 @@ async fn run_index_or_ingest(
             )
             .await;
 
+            // The catch-up of a working index after an upgrade (the hook sets
+            // the variable) says nothing on the desktop unless it fails: the
+            // index already worked, and each checkout catches up once.
+            let failed = matches!(
+                &result,
+                Err(e) if !e
+                    .downcast_ref::<mcp_types::Error>()
+                    .is_some_and(mcp_client::client::is_ingest_in_progress_error)
+            );
+            let quiet =
+                std::env::var_os(mcp_server::SELECTION_CATCH_UP_ENV).is_some() && !failed;
             let (status_msg, notification_title, notification_body) = match result {
                 Ok(outcome)
                     if outcome.committed
@@ -4538,8 +4551,10 @@ async fn run_index_or_ingest(
             };
 
             let _ = std::fs::write(&status_file_clone, status_msg);
-            setup::send_desktop_notification(&notification_title, &notification_body);
-            print!("\x07");
+            if !quiet {
+                setup::send_desktop_notification(&notification_title, &notification_body);
+                print!("\x07");
+            }
         }
         .await;
     } else {

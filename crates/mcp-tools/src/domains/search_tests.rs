@@ -15801,38 +15801,55 @@ mod scope_widening_tests {
             (404, json!({"error": "not found"}).to_string())
         }));
         let tool = hosted_graph_tool(&server, workspace, project).await;
-        let requests = |server: &RoutedServer| {
-            let posts = graph_posts(server);
-            (graph_requests(server).len() - posts, posts)
-        };
+        // The status reads and usages requests sent so far. When the status
+        // answers first and says the graph is not current, the answer comes
+        // back at once and its usages request is dropped, while the request
+        // may already be on its way to the server, which records it after
+        // routing it. So the requests a step expects are waited for, two
+        // seconds at most, and counted from one snapshot.
+        async fn requests(server: &RoutedServer, wanted: (usize, usize)) -> (usize, usize) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let sent = graph_requests(server);
+                let posts = sent
+                    .iter()
+                    .filter(|(line, _)| !line.contains("/status"))
+                    .count();
+                let seen = (sent.len() - posts, posts);
+                if seen == wanted || std::time::Instant::now() >= deadline {
+                    return seen;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
         // The first question: the status is read beside the usages request.
         let first = take(&tool, &server, json!({"query": "who calls handle_request"})).await;
         assert!(first.ordinary(), "{}", first.text);
         assert_eq!(first.stages["graph_outcome"], json!("stale"));
-        assert_eq!(requests(&server), (1, 1));
+        assert_eq!(requests(&server, (1, 1)).await, (1, 1));
         // Within the minute nothing is sent.
         let again = take(&tool, &server, json!({"query": "who calls drain_queue"})).await;
         assert_eq!(again.stages["graph_outcome"], json!("stale"));
-        assert_eq!(requests(&server), (1, 1));
+        assert_eq!(requests(&server, (1, 1)).await, (1, 1));
         // More than a minute later, still being built: nothing is known,
         // and the question is asked as the first one was.
         crate::domains::search_structure::age_graph_status(project);
         let second = take(&tool, &server, json!({"query": "who calls route_all"})).await;
         assert!(second.ordinary(), "{}", second.text);
         assert_eq!(second.stages["graph_outcome"], json!("stale"));
-        assert_eq!(requests(&server), (2, 2));
+        assert_eq!(requests(&server, (2, 2)).await, (2, 2));
         // Built, a minute later again: the status says so, and the page
         // that came beside it is the answer.
         built.store(true, Ordering::SeqCst);
         crate::domains::search_structure::age_graph_status(project);
         let third = take(&tool, &server, json!({"query": "who calls parse()"})).await;
         assert!(third.graph_answered(), "{}", third.text);
-        assert_eq!(requests(&server), (3, 3));
+        assert_eq!(requests(&server, (3, 3)).await, (3, 3));
         // Within the minute of a status that says "current", only the
         // usages request is sent.
         let fourth = take(&tool, &server, json!({"query": "who calls SameIdFn"})).await;
         assert!(fourth.graph_answered(), "{}", fourth.text);
-        assert_eq!(requests(&server), (3, 4));
+        assert_eq!(requests(&server, (3, 4)).await, (3, 4));
     }
 
     /// A graph server, each request answered on a thread of its own, whose

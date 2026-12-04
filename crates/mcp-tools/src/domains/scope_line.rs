@@ -389,7 +389,7 @@ mod tests {
     /// written, spaces in the agent's name included; a value that is not one
     /// makes the line no scope line.
     #[test]
-    fn the_run_identity_is_read_back_and_a_bad_one_is_no_line() {
+    fn the_run_identity_is_read_back_and_a_bad_one_is_left_out() {
         let progress = json!({"session": "s-0a1b2c3d", "agent": {"id": "claude-code:0a1b2c3d", "name": "Claude Code 0a1b", "runtime": "mcp"}});
         let scope = ScopeLine {
             workspace_id: Some(WORKSPACE.to_string()),
@@ -403,20 +403,28 @@ mod tests {
             ScopeLine::parse(&line).unwrap().to_value()["run_progress"],
             progress
         );
+        // A `progress` word that is not a run identity is left out; the ids
+        // of the line are still read.
         for bad in [
-            "progress={\"session\":\"has space\",\"agent\":{}}",
             "progress={\"session\":\"s-1\"}",
             "progress=[1]",
             "progress=not-json",
         ] {
             let text = format!("{PREFIX}workspace_id={WORKSPACE} {bad}");
-            assert_eq!(ScopeLine::parse(&text), None, "{bad}");
+            let read = ScopeLine::parse(&text).unwrap_or_else(|| panic!("{bad}"));
+            assert_eq!(read.workspace_id.as_deref(), Some(WORKSPACE), "{bad}");
+            assert_eq!(read.progress, None, "{bad}");
         }
+        // A word that is no `key=value` at all still makes no line.
+        let split = format!(
+            "{PREFIX}workspace_id={WORKSPACE} progress={{\"session\":\"has space\",\"agent\":{{}}}}"
+        );
+        assert_eq!(ScopeLine::parse(&split), None);
     }
 
     /// A `progress` value is refused by its length as written, before it is
     /// read: white space between its JSON tokens can make it long however
-    /// short its content is.
+    /// short its content is. The ids of the line are still read.
     #[test]
     fn a_progress_value_longer_than_its_bound_is_refused_before_it_is_read() {
         let padded = format!(
@@ -425,10 +433,50 @@ mod tests {
         );
         assert!(serde_json::from_str::<Value>(&padded).is_ok());
         let text = format!("{PREFIX}workspace_id={WORKSPACE} progress={padded}");
-        assert_eq!(ScopeLine::parse(&text), None);
+        let read = ScopeLine::parse(&text).expect("the ids are read");
+        assert_eq!(read.workspace_id.as_deref(), Some(WORKSPACE));
+        assert_eq!(read.progress, None);
         // Within the bound the same value is read.
         let short = "{\"session\":\"s-1\",\t\"agent\":{}}";
         let text = format!("{PREFIX}workspace_id={WORKSPACE} progress={short}");
         assert!(ScopeLine::parse(&text).is_some_and(|line| line.progress.is_some()));
+    }
+
+    /// `init` never writes a line its own hooks refuse: the bound applies to
+    /// the `progress` word as written (each space is six bytes there), and
+    /// an identity that does not fit is left out while the ids are written.
+    /// The cases: a client whose self-reported name is mostly spaces, and a
+    /// `run_progress` the API sent when live progress is off on the machine
+    /// (any object, of any size).
+    #[test]
+    fn a_written_line_is_always_read_back_whatever_the_identity() {
+        let spaced = format!("a{}b", " ".repeat(62));
+        let mostly_spaces = json!({"session": "s-0a1b2c3d", "agent": {
+            "id": format!("{spaced}:0a1b2c3d"), "name": format!("{spaced} 0a1b"),
+            "runtime": "mcp", "client": spaced}});
+        let from_the_api = [
+            json!({"enabled": false}),
+            json!({"session": "s-1", "agent": {"name": "x".repeat(2 * MAX_PROGRESS_BYTES)}}),
+            json!({"session": "s-1", "agent": {"name": " ".repeat(400)}}),
+        ];
+        for progress in std::iter::once(mostly_spaces).chain(from_the_api) {
+            let scope = ScopeLine {
+                workspace_id: Some(WORKSPACE.to_string()),
+                project_id: Some(PROJECT.to_string()),
+                progress: Some(progress.clone()),
+                ..Default::default()
+            };
+            let line = scope.render().expect("a line");
+            let read = ScopeLine::parse(&line).unwrap_or_else(|| panic!("refused: {line}"));
+            assert_eq!(read.workspace_id.as_deref(), Some(WORKSPACE), "{line}");
+            assert_eq!(read.project_id.as_deref(), Some(PROJECT), "{line}");
+            match line.split_once(" progress=") {
+                Some((_, word)) => {
+                    assert!(word.len() <= MAX_PROGRESS_BYTES, "{} bytes", word.len());
+                    assert_eq!(read.progress.as_ref(), Some(&progress));
+                }
+                None => assert_eq!(read.progress, None),
+            }
+        }
     }
 }

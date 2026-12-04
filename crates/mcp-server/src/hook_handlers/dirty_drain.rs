@@ -161,7 +161,47 @@ fn use_sync_commit(force_sync: bool, file_count: usize) -> bool {
 /// never blocks the hook longer than `deadline`. Safe to call concurrently
 /// with the hook's context fetch (e.g. inside `tokio::join!`).
 pub async fn drain_best_effort(deadline: Duration) {
-    let _ = tokio::time::timeout(deadline, run_drain()).await;
+    off_runtime(deadline, run_drain).await;
+}
+
+/// Run `drain` off the caller's runtime, and wait for it until `budget` from
+/// now has passed.
+///
+/// A hook's runtime has one thread, which what the hook does beside the drain
+/// shares: a prompt's context, the tool call the hook runs ahead of. A drain
+/// waits for locks other processes hold and for git, and such a wait blocks
+/// the thread it runs on, where a timeout cannot cut it. So the drain runs on
+/// a thread of its own, every such wait in it ends by the deadline
+/// ([`mcp_client::wait_deadline`]), and the caller goes on at the deadline
+/// whatever the drain is doing. A drain cut at its deadline ends as one always
+/// did: what it reserved is released, and what it did not send waits for the
+/// next drain.
+async fn off_runtime<F, D>(budget: Duration, drain: F)
+where
+    F: FnOnce() -> D + Send + 'static,
+    D: std::future::Future<Output = ()>,
+{
+    let deadline = Instant::now() + budget;
+    let (finished, done) = tokio::sync::oneshot::channel::<()>();
+    let started = std::thread::Builder::new()
+        .name("contextstream-drain".to_string())
+        .spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            mcp_client::wait_deadline::within(Some(deadline), || {
+                runtime.block_on(async move {
+                    let _ = tokio::time::timeout_at(deadline.into(), drain()).await;
+                });
+            });
+            let _ = finished.send(());
+        });
+    if started.is_ok() {
+        let _ = tokio::time::timeout_at(deadline.into(), done).await;
+    }
 }
 
 fn contextstream_dir() -> Option<PathBuf> {
@@ -2825,7 +2865,7 @@ async fn reconcile_pending_submissions(
 ) -> ReconcileSummary {
     let ledger_root_owned = ledger_root.to_owned();
     let tracked_root_owned = tracked_root.to_owned();
-    let Ok((submissions, checkout_guard)) = tokio::task::spawn_blocking(move || {
+    let Ok((submissions, checkout_guard)) = mcp_client::wait_deadline::spawn_blocking(move || {
         let submissions = read_dirty_ledger()
             .map(|ledger| pending_submissions_for_root(&ledger, &ledger_root_owned))
             .unwrap_or_default();
@@ -2921,7 +2961,7 @@ async fn reconcile_pending_submissions(
         let tracked_root = tracked_root.to_owned();
         let paths = submission.path_versions.keys().cloned().collect();
         let mode = submission.mode;
-        let (applied, retry_required) = tokio::task::spawn_blocking(move || {
+        let (applied, retry_required) = mcp_client::wait_deadline::spawn_blocking(move || {
             with_locked_dirty_ledger(|ledger| {
                 // Older clients stored the content delta in the dirty ledger.
                 // Record it before removing that last durable copy. New clients
@@ -3019,7 +3059,7 @@ async fn run_drain() {
 /// started soon after another drain did not re-check anything. Stamps the
 /// cooldown so the next prompt does not drain again at once.
 pub async fn drain_at_session_start(deadline: Duration) {
-    let _ = tokio::time::timeout(deadline, async {
+    off_runtime(deadline, || async {
         stamp_drain_slot();
         drain_tracked_roots(None, false).await;
     })
@@ -3116,7 +3156,10 @@ pub async fn drain_now_sync(root: &str, budget: Duration) {
     // sender). A search that follows the edit waits here for it, as long as
     // the edit itself used to wait, so it still finds what was just written.
     wait_for_uploads_in_flight(&filter, budget.max(IN_FLIGHT_SEARCH_WAIT)).await;
-    let _ = tokio::time::timeout(budget, drain_tracked_roots(Some(&filter), true)).await;
+    off_runtime(budget, move || async move {
+        drain_tracked_roots(Some(&filter), true).await;
+    })
+    .await;
 }
 
 /// How often a wait for an upload in flight looks at the ledger again.
@@ -3217,7 +3260,10 @@ pub async fn flush_best_effort(root: &str, budget: Duration) {
         return;
     }
     let filter = PathBuf::from(root);
-    let _ = tokio::time::timeout(budget, drain_tracked_roots(Some(&filter), false)).await;
+    off_runtime(budget, move || async move {
+        drain_tracked_roots(Some(&filter), false).await;
+    })
+    .await;
 }
 
 /// Drain pending edits for tracked roots, optionally limited to roots related
@@ -3229,7 +3275,8 @@ pub async fn flush_best_effort(root: &str, budget: Duration) {
 /// Best-effort: per-root failures are skipped, and the ledger is only rewritten
 /// when entries were actually committed.
 async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
-    let Ok(Some(ledger)) = tokio::task::spawn_blocking(read_dirty_ledger).await else {
+    let Ok(Some(ledger)) = mcp_client::wait_deadline::spawn_blocking(read_dirty_ledger).await
+    else {
         return;
     };
 
@@ -3302,7 +3349,9 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
         // (`git restore` in a terminal, a shell edit, a deletion): queue it
         // again, so this drain sends what is on disk (ticket 72415ca7).
         let root_for_recheck = root.clone();
-        let _ = tokio::task::spawn_blocking(move || recheck_observed(&root_for_recheck)).await;
+        let _ =
+            mcp_client::wait_deadline::spawn_blocking(move || recheck_observed(&root_for_recheck))
+                .await;
         let client = super::post_tool_use::build_hook_client(&fresh_cfg);
         let _ = reconcile_pending_submissions(
             &client,
@@ -3321,7 +3370,9 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
         // Reload after reconciliation so concurrent watcher/hook writes and
         // terminal job resolutions are reflected in selection. Every later
         // mutation is an exact locked delta against the latest disk state.
-        let Ok(Some(latest_ledger)) = tokio::task::spawn_blocking(read_dirty_ledger).await else {
+        let Ok(Some(latest_ledger)) =
+            mcp_client::wait_deadline::spawn_blocking(read_dirty_ledger).await
+        else {
             continue;
         };
         let entries = parse_dirty_ledger(&latest_ledger)
@@ -3356,7 +3407,7 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
         let project_id = fresh_cfg.project_id;
         let workspace_id = fresh_cfg.workspace_id;
         let Ok(Some((captured_versions, checkout_guard, batch))) =
-            tokio::task::spawn_blocking(move || {
+            mcp_client::wait_deadline::spawn_blocking(move || {
                 let captured_versions = snapshot_dirty_path_versions(&root_for_scan, &selected);
                 let captured_paths = selected
                     .into_iter()
@@ -3414,7 +3465,7 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
             })
             .collect::<BTreeMap<_, _>>();
         let root_for_reservation = root.clone();
-        let Ok(Some(reservation)) = tokio::task::spawn_blocking(move || {
+        let Ok(Some(reservation)) = mcp_client::wait_deadline::spawn_blocking(move || {
             reserve_pending_submission(
                 &root_for_reservation,
                 project_id,
@@ -3447,7 +3498,7 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
             budget = budget.saturating_sub(outcome.submitted_paths);
         }
         let reservation = hold.settle();
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = mcp_client::wait_deadline::spawn_blocking(move || {
             if let Ok(outcome) = result {
                 if finish_exact_ingest(&root, &tracked_root, &reservation, &outcome) {
                     return;

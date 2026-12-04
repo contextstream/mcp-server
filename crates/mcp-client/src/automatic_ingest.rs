@@ -215,7 +215,8 @@ pub(super) async fn blocking<T: Send + 'static>(
 ) -> Result<T> {
     #[cfg(test)]
     let clock = TEST_CLOCK.try_with(std::cell::Cell::get).ok();
-    tokio::task::spawn_blocking(move || {
+    // The caller's deadline, if it has one, holds on the blocking thread too.
+    crate::wait_deadline::spawn_blocking(move || {
         #[cfg(test)]
         if let Some(clock) = clock {
             return TEST_CLOCK.sync_scope(std::cell::Cell::new(clock), operation);

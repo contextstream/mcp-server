@@ -7293,7 +7293,14 @@ async fn maybe_repair_active_index_before_search(
     status.age_secs_before = age_secs;
     status.changed_file_count = dirty_drift.len();
 
-    ContextStreamClient::write_indexing_started(folder_path, project_id);
+    // The preflight's budget covers everything below that may wait for
+    // another process (the machine's index registry, the checkout's state) or
+    // for git: each such wait ends by its deadline, and what is not done by
+    // then is left to a background run.
+    let deadline = Instant::now() + ACTIVE_INDEX_PREFLIGHT_TIMEOUT;
+    mcp_client::wait_deadline::within(Some(deadline), || {
+        ContextStreamClient::write_indexing_started(folder_path, project_id)
+    });
 
     // A full checkout walk is never allowed to sit in front of retrieval: an
     // async timeout cannot preempt synchronous filesystem traversal. Missing,
@@ -7341,18 +7348,21 @@ async fn maybe_repair_active_index_before_search(
     }
 
     let started = std::time::Instant::now();
-    let ingest_result = tokio::time::timeout(
-        ACTIVE_INDEX_PREFLIGHT_TIMEOUT,
-        client.ingest_files_from_hook(
-            project_id,
-            bound_workspace_id,
-            delta.files.clone(),
-            delta.deleted_paths.clone(),
-            false,
-            Some("search_preflight"),
-            Some(folder_path),
-            false,
-            true,
+    let ingest_result = tokio::time::timeout_at(
+        deadline.into(),
+        mcp_client::wait_deadline::scope(
+            deadline,
+            client.ingest_files_from_hook(
+                project_id,
+                bound_workspace_id,
+                delta.files.clone(),
+                delta.deleted_paths.clone(),
+                false,
+                Some("search_preflight"),
+                Some(folder_path),
+                false,
+                true,
+            ),
         ),
     )
     .await;
@@ -7365,7 +7375,9 @@ async fn maybe_repair_active_index_before_search(
                 && committed
                 && result.deferred_paths.is_empty();
             if status.complete {
-                ContextStreamClient::write_index_status(folder_path, project_id);
+                mcp_client::wait_deadline::within(Some(deadline), || {
+                    ContextStreamClient::write_index_status(folder_path, project_id)
+                });
             } else {
                 spawn_active_index_background_retry(
                     client.clone(),

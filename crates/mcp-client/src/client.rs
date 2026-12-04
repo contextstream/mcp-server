@@ -813,7 +813,8 @@ fn failing_manifest_reads() -> &'static Mutex<std::collections::HashSet<std::pat
 /// How long a read of a checkout's remote, HEAD or branch waits for git. These
 /// reads are quick, but a busy host can take seconds to start git, and a read
 /// cut off after 300 ms made a bound checkout lose its remote identity, or look
-/// like a repository with no commit.
+/// like a repository with no commit. A caller with a deadline (a hook, a
+/// search's preflight) waits no longer than it ([`crate::wait_deadline`]).
 const GIT_READ_WAIT: Duration = Duration::from_secs(5);
 
 /// How long a read of what may stay unknown (whether the checkout is dirty,
@@ -2992,7 +2993,8 @@ impl ContextStreamClient {
     /// state file's lock while another process holds it. Holders only read and
     /// rewrite the file, but the hook, the CLI and the sync bridge can all be at
     /// it at once on a busy host. A wait of about half a second gave up there:
-    /// a reader was left with nothing, and a writer's update was dropped.
+    /// a reader was left with nothing, and a writer's update was dropped. A
+    /// caller with a deadline waits no longer than it ([`crate::wait_deadline`]).
     const LOCAL_STATE_LOCK_WAIT: Duration = Duration::from_secs(10);
 
     /// Run `operation` under `path`'s inter-process lock. `None` when another
@@ -3021,6 +3023,9 @@ impl ContextStreamClient {
             .unwrap_or(Self::LOCAL_STATE_LOCK_WAIT);
         #[cfg(not(test))]
         let wait = Self::LOCAL_STATE_LOCK_WAIT;
+        // A caller with a deadline (a hook, a search's preflight) waits no
+        // longer than it, and is told, as when any wait runs out.
+        let wait = crate::wait_deadline::bound(wait);
         let deadline = std::time::Instant::now() + wait;
         loop {
             match fs2::FileExt::try_lock_exclusive(&lock) {
@@ -12513,13 +12518,14 @@ impl ContextStreamClient {
     }
 
     /// How long a read of a checkout's Git state whose own wait is `wait`
-    /// waits for git.
+    /// waits for git: no longer than the caller's deadline, if it has one
+    /// ([`crate::wait_deadline`]).
     fn git_read_wait(wait: Duration) -> Duration {
         #[cfg(test)]
-        if let Some(wait) = GIT_READ_WAIT_STAND_IN.with(std::cell::Cell::get) {
-            return wait;
-        }
-        wait
+        let wait = GIT_READ_WAIT_STAND_IN
+            .with(std::cell::Cell::get)
+            .unwrap_or(wait);
+        crate::wait_deadline::bound(wait)
     }
 
     /// Git's answer to a read of what may stay unknown, within

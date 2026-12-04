@@ -2349,6 +2349,158 @@ mod tests {
         );
     }
 
+    /// A committed checkout at `repo`, bound to a project as `connect` leaves
+    /// one, whose API is `api_url`. Its canonical root, project and workspace.
+    #[cfg(unix)]
+    fn committed_checkout(repo: &Path, api_url: &str) -> (PathBuf, Uuid, Uuid) {
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args)
+                .current_dir(repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join(".contextstream")).unwrap();
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("src").join("lib.rs"), "pub fn ready() {}\n").unwrap();
+        git(&["add", "src/lib.rs"]);
+        git(&["commit", "-qm", "init"]);
+        let marker = repo.join(".git").join("contextstream");
+        std::fs::create_dir_all(&marker).unwrap();
+        let fingerprint = format!("git-common-dir-v1:{}", Uuid::new_v4());
+        std::fs::write(marker.join("repository-id"), &fingerprint).unwrap();
+        let root = std::fs::canonicalize(repo).unwrap();
+        let (project_id, workspace_id) = (Uuid::new_v4(), Uuid::new_v4());
+        std::fs::write(
+            repo.join(".contextstream").join("config.json"),
+            serde_json::json!({
+                "workspace_id": workspace_id,
+                "project_id": project_id,
+                "checkout_root": root,
+                "repository_fingerprint": fingerprint,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join(".mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "contextstream": {
+                        "env": {
+                            "CONTEXTSTREAM_API_KEY": "test-api-key",
+                            "CONTEXTSTREAM_API_URL": api_url,
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        (root, project_id, workspace_id)
+    }
+
+    /// When no process of its own can be started to send an edit, the hook
+    /// sends it itself, within the hook's own budget (3 s for the upload and
+    /// the drain after it). Another process holds the checkout's local index
+    /// state for the whole hook: the hook goes on when its budget is spent,
+    /// not when the 10 s a background sender waits for that state runs out.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_edit_sent_from_the_hook_keeps_the_hooks_budget_while_the_index_state_is_held() {
+        const CHILD: &str = "INLINE_SEND_BUDGET_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "hook_handlers::post_tool_use::tests::an_edit_sent_from_the_hook_keeps_the_hooks_budget_while_the_index_state_is_held",
+                    "--nocapture",
+                ])
+                .env("HOME", home.path())
+                .env(CHILD, "1")
+                .env_remove("CONTEXTSTREAM_API_KEY")
+                .env_remove("CONTEXTSTREAM_API_URL")
+                .env_remove("CONTEXTSTREAM_PROJECT_ID")
+                .env_remove("CONTEXTSTREAM_WORKSPACE_ID")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let home = dirs::home_dir().unwrap();
+        // Nothing listens there: an upload that got that far fails at once.
+        let (root, project_id, workspace_id) =
+            committed_checkout(&home.join("checkout"), "http://127.0.0.1:9");
+        let file = root.join("src").join("lib.rs");
+        std::fs::write(&file, "pub fn edited() {}\n").unwrap();
+        let cwd = root.to_str().unwrap();
+        let paths = vec![file.to_string_lossy().into_owned()];
+
+        // The other process holds the lock of the checkout's hash manifest,
+        // which also guards its ingest state.
+        let guard = ContextStreamClient::checkout_guard_for_scope(cwd, project_id, workspace_id)
+            .unwrap()
+            .expect("a Git checkout has a guard");
+        let scope_id = {
+            use sha2::{Digest, Sha256};
+            hex::encode(Sha256::digest(
+                format!("hash-manifest-v2\0{project_id}\0{workspace_id}\0{cwd}\0{guard}")
+                    .as_bytes(),
+            ))
+        };
+        let state = home
+            .join(".contextstream")
+            .join("file-hashes")
+            .join(project_id.to_string());
+        std::fs::create_dir_all(&state).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(state.join(format!(".{scope_id}.json.lock")))
+            .unwrap();
+        fs2::FileExt::try_lock_exclusive(&held).expect("the other process takes the state");
+
+        let recorded = record_written_files(cwd, &paths).await;
+        let started = std::time::Instant::now();
+        send_recorded_edits(cwd, recorded, |_| false).await;
+        let took = started.elapsed();
+        drop(held);
+
+        // A wait for the state that ignored the hook's budget lasts 10 s; the
+        // bound sits far below that, and leaves a busy host room over the 3 s.
+        assert!(
+            took < std::time::Duration::from_secs(6),
+            "the hook took {took:?} with the index state held"
+        );
+        // The upload waited for the state until the budget was spent: had it
+        // not been held, the upload would have failed at once.
+        assert!(
+            took >= std::time::Duration::from_secs(3),
+            "the upload did not wait for the held state ({took:?})"
+        );
+    }
+
     #[test]
     fn an_init_that_carries_the_message_grounds_it() {
         let with_hint = serde_json::json!({"folder_path": "/work/app", "context_hint": "Why is the build red?"});

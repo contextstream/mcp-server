@@ -790,6 +790,15 @@ fn state_lock_found_taken(lock_path: &Path) {
     }
 }
 
+/// Test seam: manifests whose reads fail, as a read can on a busy host (too
+/// many open files) or a failing disk.
+#[cfg(test)]
+fn failing_manifest_reads() -> &'static Mutex<std::collections::HashSet<std::path::PathBuf>> {
+    static FAILING: OnceLock<Mutex<std::collections::HashSet<std::path::PathBuf>>> =
+        OnceLock::new();
+    FAILING.get_or_init(Default::default)
+}
+
 /// How long a read of a checkout's remote, HEAD or branch waits for git. These
 /// reads are quick, but a busy host can take seconds to start git, and a read
 /// cut off after 300 ms made a bound checkout lose its remote identity, or look
@@ -13911,8 +13920,20 @@ impl ContextStreamClient {
         data
     }
 
+    fn read_manifest_text(path: &Path) -> std::io::Result<String> {
+        #[cfg(test)]
+        if failing_manifest_reads()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(path)
+        {
+            return Err(std::io::Error::other("a read this test made fail"));
+        }
+        std::fs::read_to_string(path)
+    }
+
     fn read_hash_manifest_file(path: &Path, scope: &HashManifestScope) -> HashManifestData {
-        let Ok(content) = std::fs::read_to_string(path) else {
+        let Ok(content) = Self::read_manifest_text(path) else {
             return Default::default();
         };
         let Ok(manifest) = serde_json::from_str::<ScopedHashManifest>(&content) else {

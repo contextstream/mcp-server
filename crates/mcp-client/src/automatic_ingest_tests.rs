@@ -486,6 +486,121 @@ fn a_manifest_update_made_while_the_manifest_is_held_is_kept_for_the_next_writer
     );
 }
 
+/// Another process holds the manifest of the checkout `scope` names: the
+/// returned file keeps its lock until it is dropped.
+fn hold_manifest(scope: &HashManifestScope) -> std::fs::File {
+    let manifest = ContextStreamClient::hash_manifest_path(scope).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(manifest.with_file_name(format!(
+            ".{}.lock",
+            manifest.file_name().unwrap().to_string_lossy()
+        )))
+        .unwrap();
+    fs2::FileExt::try_lock_exclusive(&held).expect("the other process takes the manifest");
+    held
+}
+
+/// A scan's update of the manifest is waiting for the next writer. A read of
+/// the manifest that fails (an IO error, a lock held past the wait, a version
+/// this release does not know) never replaces the manifest on disk with that
+/// update alone, which would make every other file look new: the manifest is
+/// left byte for byte, and the update stays. Once the manifest can be read,
+/// the next scan applies the update and sends only the file that changed.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_manifest_that_could_not_be_read_is_never_replaced_by_an_update_left_for_it() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("HOME", home.path());
+    let project_id = Uuid::new_v4();
+    let workspace_id = Uuid::new_v4();
+    let root = initialize_bound_ingest_fixture(home.path(), project_id, workspace_id).unwrap();
+    let original = std::fs::read_to_string(root.join("lib.rs")).unwrap();
+    let scope = bound_manifest_scope(&root, project_id, workspace_id);
+    let manifest = ContextStreamClient::hash_manifest_path(&scope).unwrap();
+
+    // A scan sent `added.rs`, and its update of the manifest was left for the
+    // next writer: another process held the manifest.
+    let added = "pub fn added() {}\n";
+    std::fs::write(root.join("added.rs"), added).unwrap();
+    let base = ContextStreamClient::read_hash_manifest_data(&scope).expect("the manifest is readable");
+    let mut desired = base.clone();
+    desired
+        .hashes
+        .insert("added.rs".into(), ContextStreamClient::sha256_hex(added));
+    let held = hold_manifest(&scope);
+    STATE_LOCK_WAIT_STAND_IN.with(|wait| wait.set(Some(Duration::from_millis(50))));
+    let _ = ContextStreamClient::merge_hash_manifest_data_three_way(&scope, &base, &desired);
+    drop(held);
+    assert_eq!(ContextStreamClient::pending_manifest_patches(&manifest).len(), 1);
+    let intact = std::fs::read(&manifest).unwrap();
+
+    // The read fails with an IO error.
+    failing_manifest_reads().lock().unwrap().insert(manifest.clone());
+    let read = ContextStreamClient::read_hash_manifest_data(&scope);
+    failing_manifest_reads().lock().unwrap().remove(&manifest);
+    assert_eq!(
+        std::fs::read(&manifest).unwrap(),
+        intact,
+        "a manifest that could not be read was replaced"
+    );
+    assert!(read.is_none(), "a manifest that could not be read was read as {read:?}");
+    assert_eq!(ContextStreamClient::pending_manifest_patches(&manifest).len(), 1);
+
+    // Another process holds the manifest past the wait.
+    let held = hold_manifest(&scope);
+    let read = ContextStreamClient::read_hash_manifest_data(&scope);
+    drop(held);
+    assert!(read.is_none(), "a held manifest was read as {read:?}");
+    assert_eq!(std::fs::read(&manifest).unwrap(), intact);
+    assert_eq!(ContextStreamClient::pending_manifest_patches(&manifest).len(), 1);
+
+    // The manifest has a version this release does not know.
+    let mut newer: serde_json::Value = serde_json::from_slice(&intact).unwrap();
+    newer["version"] = json!(9);
+    let newer = serde_json::to_vec(&newer).unwrap();
+    std::fs::write(&manifest, &newer).unwrap();
+    let _ = ContextStreamClient::read_hash_manifest_data(&scope);
+    assert_eq!(
+        std::fs::read(&manifest).unwrap(),
+        newer,
+        "a manifest of a version this release does not know was replaced"
+    );
+    assert_eq!(ContextStreamClient::pending_manifest_patches(&manifest).len(), 1);
+    std::fs::write(&manifest, &intact).unwrap();
+    STATE_LOCK_WAIT_STAND_IN.with(|wait| wait.set(None));
+
+    // Readable again: the next scan applies the update, and of `lib.rs`,
+    // `added.rs` and a file changed since, sends only the changed file.
+    std::fs::write(root.join("changed.rs"), "pub fn changed() {}\n").unwrap();
+    let server = FakeServer::start(
+        project_id,
+        workspace_id,
+        FakeIndex {
+            files: BTreeMap::from([
+                ("lib.rs".into(), original),
+                ("added.rs".into(), added.into()),
+            ]),
+            ..FakeIndex::default()
+        },
+    )
+    .await;
+    server.scan(&root, project_id, workspace_id, "watch").await;
+    let sent: Vec<Value> = server
+        .uploads()
+        .iter()
+        .flat_map(|upload| upload["files"].as_array().cloned().unwrap_or_default())
+        .map(|file| file["path"].clone())
+        .collect();
+    assert_eq!(sent, [json!("changed.rs")], "{:?}", server.uploads());
+    assert!(ContextStreamClient::pending_manifest_patches(&manifest).is_empty());
+}
+
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn automatic_ingest_sends_policy_tombstones_once_across_scan_origins() {

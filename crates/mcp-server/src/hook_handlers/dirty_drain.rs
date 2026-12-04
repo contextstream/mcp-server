@@ -4824,6 +4824,80 @@ mod tests {
         assert_eq!(dirty, versions, "releasing a reservation clears no edit");
     }
 
+    /// Another process takes the ledger's lock, as a drain, a hook or the
+    /// sync bridge does, and holds it until the returned file is dropped.
+    fn hold_dirty_ledger(ledger: &Path) -> File {
+        let lock = lock_file(&ledger.with_file_name("dirty-files.lock")).unwrap();
+        fs2::FileExt::try_lock_exclusive(&lock).expect("the other process takes the ledger");
+        lock
+    }
+
+    /// An upload is on its way while another process holds the ledger for
+    /// longer than a look at it waits. Whether the upload is still on its way
+    /// cannot be read then, and the search keeps waiting, within its budget,
+    /// instead of taking the unread ledger to say that nothing is.
+    #[tokio::test]
+    async fn a_search_keeps_waiting_while_another_process_holds_the_ledger() {
+        let (_dir, ledger, versions) = ticket_f5d0441c_ledger();
+        let (project, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+        let checkout = PathBuf::from("/checkout");
+        let reservation =
+            ticket_f5d0441c_reserve(&ledger, project, workspace, &versions).expect("reserved");
+
+        let held = hold_dirty_ledger(&ledger);
+        assert!(
+            uploads_in_flight_at_path(&ledger, &checkout),
+            "a ledger that could not be read was taken to say no upload is on its way"
+        );
+        // Held for the whole budget, the ledger is never read: the search waits it out.
+        let budget = Duration::from_millis(300);
+        let waited =
+            wait_for_uploads_in_flight_at_path(ledger.clone(), checkout.clone(), budget).await;
+        assert!(
+            waited >= budget,
+            "waited {waited:?} with a budget of {budget:?}"
+        );
+        drop(held);
+
+        assert!(uploads_in_flight_at_path(&ledger, &checkout));
+        assert!(cancel_pending_submission_at_path(
+            &ledger,
+            "/checkout",
+            &reservation
+        ));
+        assert!(!uploads_in_flight_at_path(&ledger, &checkout));
+    }
+
+    /// Ticket f5d0441c's cut drain, while another process holds the ledger
+    /// for longer than the release waits. The release is not lost: the next
+    /// process to hold the ledger applies it, so the reservation does not
+    /// protect its paths, or hold searches, until it expires five minutes
+    /// later.
+    #[test]
+    fn a_release_made_while_another_process_holds_the_ledger_is_not_lost() {
+        let (_dir, ledger, versions) = ticket_f5d0441c_ledger();
+        let (project, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+        let reservation =
+            ticket_f5d0441c_reserve(&ledger, project, workspace, &versions).expect("reserved");
+
+        let held = hold_dirty_ledger(&ledger);
+        drop(ReservationHold::at_path(
+            Some(ledger.clone()),
+            "/checkout",
+            reservation,
+        ));
+        drop(held);
+
+        let (pending, dirty) = ticket_f5d0441c_state(&ledger);
+        assert!(pending.is_empty(), "the release was lost: {pending:?}");
+        assert_eq!(dirty, versions, "both edits are still owed");
+        assert!(!uploads_in_flight_at_path(&ledger, Path::new("/checkout")));
+        // So the next drain reserves them and sends them.
+        let again =
+            ticket_f5d0441c_reserve(&ledger, project, workspace, &versions).expect("reserved");
+        assert_eq!(again.path_versions, versions);
+    }
+
     // Tickets 0176c376 and 72415ca7: a real git repository in a temporary
     // directory, and a ledger of the test's own beside it.
 

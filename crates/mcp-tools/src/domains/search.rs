@@ -2196,6 +2196,7 @@ fn bounded_caveats(source: &Value, max_chars: usize) -> serde_json::Map<String, 
     const CAVEATS: &[&str] = &[
         "literal_match",
         "paths_note",
+        "count_note",
         "searched_also",
         "linked_workspaces",
         "related_projects_skipped",
@@ -11321,8 +11322,35 @@ fn strict_results_header(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PathsTotal {
     Files,
-    UsageLines,
+    /// `at_least`: the API marks the total as a lower bound (its scan
+    /// stopped at a budget).
+    UsageLines {
+        at_least: bool,
+    },
     PatternPage,
+}
+
+/// What a `count` answer of the pattern lane says of its number: the rows
+/// of its one page, capped at the request's limit, not all checked.
+const PATTERN_COUNT_NOTE: &str = "counted on one page of a pattern search, not all checked against the pattern; for every line, search the literal text in quotes with mode=\"exhaustive\" and output_format=\"count\"";
+
+/// The first line of a `count` answer of the pattern lane: the rows it
+/// counted, and what they are.
+fn pattern_count_header(rows: i64, query: &str, mode: &str, query_time_ms: Option<i64>) -> String {
+    let timing = query_time_ms
+        .map(|ms| format!(", {ms} ms"))
+        .unwrap_or_default();
+    let noun = if rows == 1 { "row" } else { "rows" };
+    format!("{rows} {noun} for \"{query}\" ({mode}{timing}): {PATTERN_COUNT_NOTE}\n")
+}
+
+/// A note of the structured half, from a first-line note: a sentence.
+fn structured_note(note: &str) -> String {
+    let mut note = note.to_string();
+    if let Some(first) = note.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    format!("{note}.")
 }
 
 /// What a `paths` answer of the pattern lane says of itself.
@@ -11343,25 +11371,30 @@ fn line_rows_paths_header(
         .map(|ms| format!(", {ms} ms"))
         .unwrap_or_default();
     let file_noun = |n: i64| if n == 1 { "file" } else { "files" };
-    let apart = match unit {
-        PathsTotal::Files => None,
-        PathsTotal::UsageLines => Some(if total == 1 {
-            "usage line"
-        } else {
-            "usage lines"
-        }),
+    match unit {
+        PathsTotal::Files => {}
+        PathsTotal::UsageLines { at_least } => {
+            let noun = if total == 1 {
+                "usage line"
+            } else {
+                "usage lines"
+            };
+            let (before, after) = if at_least {
+                ("at least ", "")
+            } else {
+                ("", " in all")
+            };
+            return format!(
+                "{files} {} for \"{query}\" ({mode}{timing}), with {before}{total} {noun}{after}\n",
+                file_noun(files as i64)
+            );
+        }
         PathsTotal::PatternPage => {
             return format!(
                 "{files} {} for \"{query}\" ({mode}{timing}): {PATTERN_PAGE_NOTE}\n",
                 file_noun(files as i64)
             );
         }
-    };
-    if let Some(noun) = apart {
-        return format!(
-            "{files} {} for \"{query}\" ({mode}{timing}), with {total} {noun} in all\n",
-            file_noun(files as i64)
-        );
     }
     let counted = if files > 0 && (files as i64) < total {
         format!("{files} of {total} {}", file_noun(total))
@@ -17381,12 +17414,23 @@ impl SearchTool {
         // total counts apart.
         let line_rows_paths = exact_line_rows_text && requested_paths_output && !count_only_output;
         let paths_total = if executed_mode == SearchMode::Refactor {
-            PathsTotal::UsageLines
+            PathsTotal::UsageLines {
+                at_least: result.count_is_lower_bound == Some(true)
+                    || result.fallback_reason.as_deref().is_some_and(|reason| {
+                        reason
+                            .split('+')
+                            .any(|part| part.trim().ends_with("lower_bound"))
+                    }),
+            }
         } else if exact_rows_are_scanned_lines(&result, executed_mode, &input.query) {
             PathsTotal::Files
         } else {
             PathsTotal::PatternPage
         };
+        // A `count` answer of the pattern lane counts one page's rows.
+        let pattern_count =
+            exact_line_rows_text && count_only_output && paths_total == PathsTotal::PatternPage;
+        let pattern_rows = result.count.or(result.total).unwrap_or(0).max(0);
         let line_row_display = match input.output_format.as_deref() {
             Some(format) if format.eq_ignore_ascii_case("full") => LineRowDisplay::Full,
             Some(_) => LineRowDisplay::Places,
@@ -17770,7 +17814,14 @@ impl SearchTool {
                     &timing,
                 ));
             } else if strict_answer {
-                let header = if line_rows_paths {
+                let header = if pattern_count {
+                    pattern_count_header(
+                        pattern_rows,
+                        &input.query,
+                        executed_mode.as_str(),
+                        result.query_time_ms,
+                    )
+                } else if line_rows_paths {
                     line_rows_paths_header(
                         result.paths.len(),
                         total,
@@ -17792,6 +17843,14 @@ impl SearchTool {
                 };
                 strict_header_at = Some((text.len(), text.len() + header.len()));
                 text.push_str(&header);
+            } else if pattern_count {
+                let header = pattern_count_header(
+                    pattern_rows,
+                    &input.query,
+                    executed_mode.as_str(),
+                    result.query_time_ms,
+                );
+                text.push_str(&format!("\u{1f50d} {}:\n\n", header.trim_end()));
             } else if line_rows_paths {
                 // The complete answer names each count's unit too.
                 let header = line_rows_paths_header(
@@ -17884,7 +17943,15 @@ impl SearchTool {
                         // paths left out are: after these on a page that
                         // counts files, else on a smaller page.
                         let left = result.paths.len() - idx;
-                        if executed_mode == SearchMode::Exhaustive {
+                        if executed_mode == SearchMode::Exhaustive
+                            && paths_total == PathsTotal::PatternPage
+                        {
+                            // The pattern lane pages by rows: no offset
+                            // counted in files reaches these.
+                            text.push_str(&format!(
+                                "… +{left} more file(s) of this page omitted to stay within the output budget; a pattern search pages by rows, not files, so no offset lists them: ask again with a smaller limit (rows).\n"
+                            ));
+                        } else if executed_mode == SearchMode::Exhaustive {
                             text.push_str(&format!(
                                 "… +{left} more path(s) omitted to stay within the output budget. Pass offset={} for them.\n",
                                 page_offset as usize + idx
@@ -18187,7 +18254,14 @@ impl SearchTool {
                 if text_listed.is_some() || rest_clause.is_some() {
                     let listed =
                         text_listed.unwrap_or(result.results.len().max(result.paths.len()));
-                    let mut header = if line_rows_paths {
+                    let mut header = if pattern_count {
+                        pattern_count_header(
+                            pattern_rows,
+                            &input.query,
+                            executed_mode.as_str(),
+                            result.query_time_ms,
+                        )
+                    } else if line_rows_paths {
                         line_rows_paths_header(
                             listed,
                             total,
@@ -18299,13 +18373,14 @@ impl SearchTool {
         }
         // A pattern search's `paths` page says in the structured half too
         // that it is one page of rows not all checked.
-        if line_rows_paths && paths_total == PathsTotal::PatternPage {
-            if let Some(object) = structured.as_object_mut() {
-                let mut note = PATTERN_PAGE_NOTE.to_string();
-                if let Some(first) = note.get_mut(..1) {
-                    first.make_ascii_uppercase();
-                }
-                object.insert("paths_note".to_string(), Value::from(format!("{note}.")));
+        if let Some(object) = structured.as_object_mut() {
+            if line_rows_paths && paths_total == PathsTotal::PatternPage {
+                let note = structured_note(PATTERN_PAGE_NOTE);
+                object.insert("paths_note".to_string(), Value::from(note));
+            }
+            if pattern_count {
+                let note = structured_note(PATTERN_COUNT_NOTE);
+                object.insert("count_note".to_string(), Value::from(note));
             }
         }
         if let (Some(hint), Some(object)) = (searched_as_text, structured.as_object_mut()) {

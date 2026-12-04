@@ -9308,7 +9308,15 @@ mod scope_widening_tests {
         let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
         let server = RoutedServer::spawn(Box::new(move |line, _| {
             if line.contains("/search/") {
-                return (200, json!({"results": [], "paths": [], "total": 61, "project_index_state": "ready"}).to_string());
+                // The literal scan's answer, with its account (61 lines).
+                return (
+                    200,
+                    json!({"results": [], "paths": [], "total": 61, "project_index_state": "ready",
+                    "fallback_reason": "exact_literal",
+                    "literal_match": {"text": "zebrafin_", "found": true, "complete": true,
+                                      "case_sensitive": true, "files": 61, "lines": 61}})
+                    .to_string(),
+                );
             }
             if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
                 return (200, project_body(project, workspace));
@@ -12237,7 +12245,8 @@ mod scope_widening_tests {
                 let mut answer = json!({"paths": paths, "total": PATHS, "results": [],
                     "fallback_reason": "exact_literal",
                     "literal_match": {"found": true, "complete": true, "whole_query": true,
-                                      "text": "reset_peer_fn", "case_sensitive": true}});
+                                      "text": "reset_peer_fn", "case_sensitive": true,
+                                      "files": PATHS}});
                 if end < PATHS {
                     answer["next_offset"] = json!(end);
                     answer["has_more"] = json!(true);
@@ -14308,6 +14317,9 @@ mod scope_widening_tests {
         let folder = root.canonicalize().unwrap().to_string_lossy().into_owned();
         let opened = root.join(opened_in).canonicalize().unwrap();
         if pinned {
+            // Binding writes the home directory: only in a child process
+            // whose home is a temporary folder.
+            assert!(std::env::var_os(CHILD_PROCESS_MARK).is_some());
             mcp_session::auto_init::establish_folder_binding(
                 &folder,
                 workspace,

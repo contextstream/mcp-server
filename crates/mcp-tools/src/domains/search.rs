@@ -2198,6 +2198,7 @@ fn bounded_caveats(source: &Value, max_chars: usize) -> serde_json::Map<String, 
         "paths_note",
         "count_note",
         "page_note",
+        "timeout_note",
         "searched_also",
         "linked_workspaces",
         "related_projects_skipped",
@@ -8877,7 +8878,7 @@ fn exact_rows_rest_clause(lane: AnswerLane, total: i64, next: i64) -> Option<Str
     }
     let most = EXACT_TEXT_FIRST_PAGE_ROWS;
     match lane {
-        AnswerLane::Page => Some(format!("More rows may follow: offset={next}.")),
+        AnswerLane::Page { .. } => Some(format!("More rows may follow: offset={next}.")),
         _ if rest <= 0 => None,
         _ if count_is_lower_bound(lane) => Some(format!(
             "At least {rest} more: offset={next}, limit={most}."
@@ -9018,12 +9019,14 @@ fn linked_rows_as_places(answer: &mut Value) {
 }
 
 /// A `paths` answer of line rows: the API's paths as it sent them. When it
-/// sent rows instead, each row's path in their order (a file once where its
-/// rows follow each other); the rows, the total and the count stay the API's.
+/// sent rows instead, each row's path once, in the order of its first row
+/// (refactor sends usage lines in rank order, so a file's rows need not
+/// follow each other); the rows, the total and the count stay the API's.
 fn line_rows_paths_output(result: &mut SearchResponse) {
     if !result.paths.is_empty() {
         return;
     }
+    let mut seen = HashSet::new();
     let mut paths: Vec<String> = Vec::new();
     for path in result
         .results
@@ -9032,7 +9035,7 @@ fn line_rows_paths_output(result: &mut SearchResponse) {
         .map(str::trim)
         .filter(|path| !path.is_empty())
     {
-        if paths.last().map(String::as_str) != Some(path) {
+        if seen.insert(path) {
             paths.push(path.to_string());
         }
     }
@@ -11312,9 +11315,143 @@ enum AnswerLane {
     /// or a cursor).
     RefactorLines { lower_bound: bool },
     /// One page of rows from the pattern lane or a ranked search (also a
-    /// refactor request the API rerouted to one): its total counts that page
-    /// at most, and its rows are not all checked against the query.
-    Page,
+    /// refactor request the API rerouted to one), its rows not all checked
+    /// against the query. The pattern lane's total counts that page at most;
+    /// a ranked page's total (`ranked`) is the ranking's count of candidates,
+    /// a lower bound when the answer says so (`lower_bound`).
+    Page { ranked: bool, lower_bound: bool },
+}
+
+/// Whether the API's refactor lane keeps `query` (it reroutes every other
+/// query to a ranked or pattern search): the API's own rule, after it strips
+/// one pair of wrapping quotes. A long option (`--line-buffered`); a
+/// qualified name (`Type::member`, `module.member`) that is not a file name;
+/// else a bare identifier, maybe after a `$`, `@` or `#`. No white space.
+fn api_refactor_lane_keeps(query: &str) -> bool {
+    let trimmed = query.trim();
+    let normalized = trimmed
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
+        .trim();
+    if normalized.is_empty() || normalized.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let identifier = |segment: &str| {
+        let mut chars = segment.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if let Some(option) = normalized.strip_prefix("--") {
+        let last = option.chars().last();
+        return option
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+            && option
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            && last.is_some_and(|c| c.is_ascii_alphanumeric());
+    }
+    let segments: Option<Vec<&str>> = if normalized.contains("::") && !normalized.contains('.') {
+        Some(normalized.split("::").collect())
+    } else if normalized.contains('.') && !normalized.contains("::") {
+        Some(normalized.split('.').collect())
+    } else {
+        None
+    };
+    if let Some(segments) = segments {
+        if segments.len() >= 2 && segments.iter().all(|segment| identifier(segment)) {
+            return !refactor_query_names_a_file(normalized);
+        }
+        return false;
+    }
+    if normalized.contains(['/', '\\']) {
+        return false;
+    }
+    identifier(normalized.trim_start_matches(['$', '@', '#']))
+}
+
+/// Whether a qualified name is a file name to the API's refactor rule (its
+/// extension or name is one the API lists), so the API reroutes it.
+fn refactor_query_names_a_file(query: &str) -> bool {
+    let lower = query.trim().to_ascii_lowercase();
+    let basename = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    if basename.starts_with('.')
+        || matches!(
+            basename,
+            "dockerfile"
+                | "makefile"
+                | "procfile"
+                | "cargo.lock"
+                | "cargo.toml"
+                | "package.json"
+                | "pyproject.toml"
+                | "tsconfig.json"
+        )
+    {
+        return true;
+    }
+    basename.rsplit_once('.').is_some_and(|(_, extension)| {
+        matches!(
+            extension,
+            "c" | "cc"
+                | "cpp"
+                | "cs"
+                | "css"
+                | "ex"
+                | "exs"
+                | "go"
+                | "h"
+                | "hpp"
+                | "html"
+                | "java"
+                | "js"
+                | "json"
+                | "jsx"
+                | "kt"
+                | "kts"
+                | "lua"
+                | "md"
+                | "mjs"
+                | "php"
+                | "proto"
+                | "py"
+                | "rb"
+                | "rs"
+                | "scala"
+                | "scss"
+                | "sh"
+                | "sql"
+                | "svelte"
+                | "swift"
+                | "toml"
+                | "ts"
+                | "tsx"
+                | "vue"
+                | "xml"
+                | "yaml"
+                | "yml"
+        )
+    })
+}
+
+/// The reasons only the API's pattern lane writes.
+fn reason_is_the_pattern_lanes(reason: &str) -> bool {
+    reason.split('+').any(|part| {
+        let part = part.trim();
+        part.contains("bm25_primary")
+            || part.contains("member_path")
+            || matches!(
+                part,
+                "identifier_occurrence_expansion"
+                    | "uncommitted_generation_scan"
+                    | "generated_artifact_filter"
+                    | "project_manifest_lock"
+                    | "project_generation_lock"
+                    | "exhaustive_budget_exhausted"
+            )
+    })
 }
 
 /// The lane an exhaustive or refactor answer came from (see [`AnswerLane`]).
@@ -11323,24 +11460,40 @@ fn answer_lane(result: &SearchResponse, executed_mode: SearchMode, query: &str) 
     let scan_reason = reason.starts_with("exact_literal")
         || reason.starts_with("literal_fragment")
         || reason.starts_with("literal_scan");
+    let lower_bound_mark = result.count_is_lower_bound == Some(true)
+        || reason
+            .split('+')
+            .any(|part| part.trim().ends_with("lower_bound"));
     if let Some(account) = result.literal_match.as_ref().filter(|_| scan_reason) {
-        let complete = account.get("complete").and_then(Value::as_bool) == Some(true)
-            && result.count_is_lower_bound != Some(true);
+        // Only the scan's own total is its account's count: its lines (rows
+        // and count), or its files (a `paths` request paged by file). A
+        // ranked page beside a literal probe's account totals its candidates.
+        let lines = account.get("lines").and_then(Value::as_i64);
         let files = account.get("files").and_then(Value::as_i64);
-        return AnswerLane::LiteralScan { complete, files };
+        let totals: Vec<i64> = [result.total, result.count].into_iter().flatten().collect();
+        let scans_total = totals.is_empty()
+            || totals.iter().all(|total| *total == 0)
+            || totals
+                .iter()
+                .any(|total| Some(*total) == lines || Some(*total) == files);
+        if scans_total {
+            let complete = account.get("complete").and_then(Value::as_bool) == Some(true)
+                && result.count_is_lower_bound != Some(true);
+            return AnswerLane::LiteralScan { complete, files };
+        }
     }
     if executed_mode == SearchMode::Refactor
         && result.literal_match.is_none()
-        && is_api_bare_identifier(query)
+        && !reason_is_the_pattern_lanes(reason)
+        && api_refactor_lane_keeps(query)
     {
-        let lower_bound = result.count_is_lower_bound == Some(true)
-            || result.next_cursor.is_some()
-            || reason
-                .split('+')
-                .any(|part| part.trim().ends_with("lower_bound"));
+        let lower_bound = lower_bound_mark || result.next_cursor.is_some();
         return AnswerLane::RefactorLines { lower_bound };
     }
-    AnswerLane::Page
+    AnswerLane::Page {
+        ranked: executed_mode != SearchMode::Exhaustive && !reason_is_the_pattern_lanes(reason),
+        lower_bound: lower_bound_mark,
+    }
 }
 
 /// The format a count sentence is for: rows (no format named, `minimal`,
@@ -11358,10 +11511,22 @@ const PAGE_LANE_NOTE: &str = "one page of rows, not all checked against the quer
 /// [`PAGE_LANE_NOTE`] for a `count` answer.
 const PAGE_LANE_COUNT_NOTE: &str = "one page of rows, not all checked against the query; for every line, search the literal text in quotes with mode=\"exhaustive\" and output_format=\"count\"";
 
+/// Where a count sentence stands in the text: the first line (and the
+/// complete answer's header), the page footer below the rows, or the note of
+/// a page past the end.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CountPlace {
+    Header,
+    Footer { offset: i64 },
+    PastEnd { offset: i64, limit: Option<i64> },
+}
+
 /// What one count sentence is about.
+#[derive(Clone, Copy)]
 struct CountSentence<'a> {
     lane: AnswerLane,
     format: CountFormat,
+    place: CountPlace,
     /// The rows or paths the answer lists.
     shown: usize,
     /// The answer's total (a `count` answer: its count).
@@ -11375,15 +11540,18 @@ struct CountSentence<'a> {
 }
 
 /// The one place that says how many an exhaustive or refactor answer holds,
-/// in every format, for the compact answer's first line (and so the complete
-/// answer's header): "in all", "every" and "N matches" only when the answer
-/// states its total complete and exact for the unit named; "at least" on a
-/// lower bound; "one page of rows, not all checked" on a page lane. Ends
-/// with a new line.
+/// in every format and wherever the text states a total: the first line
+/// (and so the complete answer's header), the page footer and the note of a
+/// page past the end. "in all", "every" and "N matches" only when the
+/// answer states its total complete and exact for the unit named; "at
+/// least" on a lower bound; on a page lane, no total beside the rows: one
+/// page of rows, not all checked (a ranked count is the ranking's count of
+/// candidates). A header and a past-end note end with a new line.
 fn count_sentence(sentence: &CountSentence<'_>) -> String {
     let CountSentence {
         lane,
         format,
+        place: position,
         shown,
         total,
         paths_from_rows,
@@ -11391,10 +11559,6 @@ fn count_sentence(sentence: &CountSentence<'_>) -> String {
         mode,
         query_time_ms,
     } = *sentence;
-    let timing = query_time_ms
-        .map(|ms| format!(", {ms} ms"))
-        .unwrap_or_default();
-    let place = format!("for \"{query}\" ({mode}{timing})");
     let plural = |n: i64, one: &str, many: &str| {
         if n == 1 {
             one.to_string()
@@ -11406,19 +11570,79 @@ fn count_sentence(sentence: &CountSentence<'_>) -> String {
     let exact = match lane {
         AnswerLane::LiteralScan { complete, .. } => complete,
         AnswerLane::RefactorLines { lower_bound } => !lower_bound,
-        AnswerLane::Page => false,
+        AnswerLane::Page { .. } => false,
     };
     let at_least = if exact { "" } else { "at least " };
+    let page = matches!(lane, AnswerLane::Page { .. });
+    match position {
+        CountPlace::Footer { offset } => {
+            let rows = if offset > 0 && shown > 0 {
+                format!("{}\u{2013}{}", offset + 1, offset + shown)
+            } else {
+                shown.to_string()
+            };
+            return if page {
+                if offset > 0 && shown > 0 {
+                    format!("Showing rows {rows}.")
+                } else {
+                    format!("Showing {rows} {}.", plural(shown, "row", "rows"))
+                }
+            } else {
+                format!("Showing {rows} of {at_least}{total}.")
+            };
+        }
+        CountPlace::PastEnd { offset, limit } => {
+            if page {
+                return format!(
+                    "Offset {offset} is past the rows this search returned; pass a smaller offset.\n"
+                );
+            }
+            let last_page = limit
+                .filter(|limit| *limit > 0 && exact)
+                .map(|limit| {
+                    format!(
+                        " The last page of {limit} starts at offset={}.",
+                        (total - 1) / limit * limit
+                    )
+                })
+                .unwrap_or_default();
+            return if exact {
+                format!(
+                    "Offset {offset} is past the end of the {total} results; pass an offset below {total}.{last_page}\n"
+                )
+            } else {
+                format!(
+                    "Offset {offset} is past at least {total} results; pass an offset below {total}.\n"
+                )
+            };
+        }
+        CountPlace::Header => {}
+    }
+    let timing = query_time_ms
+        .map(|ms| format!(", {ms} ms"))
+        .unwrap_or_default();
+    let place = format!("for \"{query}\" ({mode}{timing})");
     let line = match (lane, format) {
-        (AnswerLane::Page, CountFormat::Rows) => format!(
+        (AnswerLane::Page { .. }, CountFormat::Rows) => format!(
             "{shown} {} {place}: {PAGE_LANE_NOTE}",
             plural(shown, "row", "rows")
         ),
-        (AnswerLane::Page, CountFormat::Paths) => format!(
+        (AnswerLane::Page { .. }, CountFormat::Paths) => format!(
             "{shown} {} {place}: the files of {PAGE_LANE_NOTE}",
             plural(shown, "file", "files")
         ),
-        (AnswerLane::Page, CountFormat::Count) => format!(
+        (
+            AnswerLane::Page {
+                ranked: true,
+                lower_bound,
+            },
+            CountFormat::Count,
+        ) => format!(
+            "{}{total} {} {place}: {RANKED_COUNT_NOTE}",
+            if lower_bound { "At least " } else { "" },
+            plural(total, "candidate", "candidates")
+        ),
+        (AnswerLane::Page { .. }, CountFormat::Count) => format!(
             "{total} {} {place}: counted on {PAGE_LANE_COUNT_NOTE}",
             plural(total, "row", "rows")
         ),
@@ -11479,6 +11703,9 @@ fn count_sentence_complete_answer(sentence: &CountSentence<'_>) -> String {
     format!("\u{1f50d} {}:\n\n", count_sentence(sentence).trim_end())
 }
 
+/// What a ranked page's count is.
+const RANKED_COUNT_NOTE: &str = "the ranking's count of candidates, not all checked against the query; for every line, search the literal text in quotes with mode=\"exhaustive\" and output_format=\"count\"";
+
 /// What the structured half says beside the count: a page lane's note
 /// (`paths_note`, `count_note` or `page_note`) when the answer has rows.
 fn count_note(
@@ -11486,11 +11713,15 @@ fn count_note(
     format: CountFormat,
     has_rows: bool,
 ) -> Option<(&'static str, String)> {
-    if lane != AnswerLane::Page || !has_rows {
+    let AnswerLane::Page { ranked, .. } = lane else {
+        return None;
+    };
+    if !has_rows {
         return None;
     }
     let (key, note) = match format {
         CountFormat::Paths => ("paths_note", format!("the files of {PAGE_LANE_NOTE}")),
+        CountFormat::Count if ranked => ("count_note", RANKED_COUNT_NOTE.to_string()),
         CountFormat::Count => ("count_note", format!("counted on {PAGE_LANE_COUNT_NOTE}")),
         CountFormat::Rows => ("page_note", PAGE_LANE_NOTE.to_string()),
     };
@@ -11509,7 +11740,27 @@ fn count_is_lower_bound(lane: AnswerLane) -> bool {
             complete: false,
             ..
         } | AnswerLane::RefactorLines { lower_bound: true }
+            | AnswerLane::Page {
+                lower_bound: true,
+                ..
+            }
     )
+}
+
+/// What a refactor or pattern search that ran out of time before any row
+/// says, in the text and the structured half: not an absence, and how to
+/// narrow it.
+fn timed_out_note(result: &SearchResponse, mode: &str, query: &str) -> Option<String> {
+    let ran_out = result.fallback_reason.as_deref().is_some_and(|reason| {
+        reason
+            .split('+')
+            .any(|part| part.trim().ends_with("budget_exhausted"))
+    });
+    (ran_out && result.results.is_empty() && result.paths.is_empty()).then(|| {
+        format!(
+            "The {mode} search for \"{query}\" ran out of time before it returned any row: this is not an absence. Narrow it (a longer or more exact name, file_types, or a project) and search again."
+        )
+    })
 }
 
 /// A compact answer with no rows: one line, and one hint at the mode that
@@ -17546,6 +17797,7 @@ impl SearchTool {
             line_lane.map(|lane| CountSentence {
                 lane,
                 format: count_format,
+                place: CountPlace::Header,
                 shown: if count_format == CountFormat::Paths {
                     paths
                 } else {
@@ -17797,6 +18049,14 @@ impl SearchTool {
                         ));
                     }
                 }
+            } else if let Some(note) = exact_line_rows_text
+                .then(|| timed_out_note(&result, executed_mode.as_str(), &input.query))
+                .flatten()
+            {
+                // An exhaustive or refactor search that ran out of time before
+                // any row: no absence is said.
+                text.push_str(&note);
+                text.push('\n');
             } else if let Some(message) = literal_page
                 .then(|| literal_empty_page_message(&result))
                 .flatten()
@@ -18008,7 +18268,21 @@ impl SearchTool {
             // later page continues the numbering (#460). Paths are not: the
             // offset counts rows, and one file can hold several.
             let page_offset = resolved_offset.unwrap_or(0).max(0);
-            let past_end_note = search_page_past_end_note(page_offset, total, resolved_limit);
+            let past_end_note = match count_words(0, 0) {
+                // A line-row answer says it from its lane, as its header does.
+                Some(words) if total > 0 && page_offset >= total => {
+                    Some(count_sentence(&CountSentence {
+                        place: CountPlace::PastEnd {
+                            offset: page_offset,
+                            limit: resolved_limit,
+                        },
+                        total,
+                        ..words
+                    }))
+                }
+                Some(_) => None,
+                None => search_page_past_end_note(page_offset, total, resolved_limit),
+            };
             // Line rows (their place in the API's page) the text shows as
             // their place because the line alone does not fit.
             let mut unfit_rows: Vec<u64> = Vec::new();
@@ -18045,11 +18319,11 @@ impl SearchTool {
                         // paths left out are: after these on a page that
                         // counts files, else on a smaller page.
                         let left = result.paths.len() - idx;
-                        if line_lane == Some(AnswerLane::Page) {
+                        if matches!(line_lane, Some(AnswerLane::Page { .. })) {
                             // The pattern lane pages by rows: no offset
                             // counted in files reaches these.
                             text.push_str(&format!(
-                                "… +{left} more file(s) of this page omitted to stay within the output budget; a pattern search pages by rows, not files, so no offset lists them: ask again with a smaller limit (rows).\n"
+                                "… +{left} more file(s) of this page omitted to stay within the output budget; the search pages by rows, not files, so no offset lists them: ask again with a smaller limit (rows).\n"
                             ));
                         } else if executed_mode == SearchMode::Exhaustive {
                             text.push_str(&format!(
@@ -18301,7 +18575,18 @@ impl SearchTool {
                                 text.push_str(&format!("More: offset={next}\n"));
                             }
                             _ => {
-                                text.push_str(&search_page_shown_line(offset, shown, total));
+                                // A line-row answer's footer is said from its
+                                // lane, as its header is.
+                                let footer = match count_words(shown as usize, 0) {
+                                    Some(words) => count_sentence(&CountSentence {
+                                        place: CountPlace::Footer { offset },
+                                        format: CountFormat::Rows,
+                                        total,
+                                        ..words
+                                    }),
+                                    None => search_page_shown_line(offset, shown, total),
+                                };
+                                text.push_str(&footer);
                                 if let Some(next) = next {
                                     text.push_str(&format!(
                                         " Pass offset={next} for the next page."
@@ -18475,6 +18760,9 @@ impl SearchTool {
             }
             if count_is_lower_bound(lane) {
                 object.insert("count_is_lower_bound".to_string(), Value::Bool(true));
+            }
+            if let Some(note) = timed_out_note(&result, executed_mode.as_str(), &input.query) {
+                object.insert("timeout_note".to_string(), Value::from(note));
             }
         }
         if let (Some(hint), Some(object)) = (searched_as_text, structured.as_object_mut()) {
@@ -19263,7 +19551,7 @@ const SEARCH_MODE_DESCRIPTION: &str = "Search mode; omit for auto. exhaustive: e
 
 /// Complete tool reference, served by `help(action="reference", topic="search")`
 /// rather than on every tool listing.
-pub(crate) const SEARCH_TOOL_REFERENCE: &str = "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\nModes and what each guarantees:\n- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Each row is `path:line  <the line>`: the line trimmed, or a window of 120 characters around the match of a longer line (wider only for a wider match); with output_format='full' or include_content=true, the whole line up to 600 characters (a longer line: the 600 characters around the match). With no output_format named, up to 50 rows come in the first answer (a search_limit set to other than setup's default of 15 instead), and one that holds fewer than all says on its first line the offset and limit of the next call. A row's line is shown only when the tool verified on it the text as asked (a line the index cut is checked on the part sent); any other row, and every row of a pattern search, is its place only. output_format='minimal' gives the places only, 'paths' lists the files, 'count' gives the line total. `literal_match.statement` says what was checked. Zero results there means no indexed file contains the text: grep on the same commit finds nothing more (only uncommitted local edits differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n- pattern: regex/glob over paths and content.\n- semantic: by meaning; hybrid: meaning plus words.\n- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment. Several plain words that are in the code as written lead the answer; words that describe a concept keep the ranking by meaning. To search text exactly as written, put it in quotes or use mode='exhaustive'.\n- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol, each with its line), team (cross-project), crawl (deep multi-source).\nConfidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; a row the server checked and found without the text carries `metadata.literal_match: 'none'` (marked in the text when another row holds the text); `confidence: 'low'` on an exact-text answer says the server found its top row does not hold the text, or did not check it; a low score alone does not set it. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\nCallers from the code graph: in auto mode, the questions \"who calls X\", \"what calls X\", \"callers of X\", \"find callers of X\", \"where is X called (from)\" and \"where do we call X\", with X written as code (`parse()`, `handle_request`, `CheckPullMergeable`, or a graph id such as `store/repo.go::Repo.Save`), are answered from the code graph of the session's own project when it can say for sure: each caller with its file and the line where the caller is defined (`source: 'code_graph'`), and the `offset` to ask for more. On a local checkout the graph is asked only when the checkout's own config binds its root to that project (linking the folder or indexing it writes that; a git worktree or a submodule inside another checkout is a checkout of its own), and the answer's paths are relative to that root. Everything else is the ordinary search, as is a request that names another project, a format other than 'minimal', `explain: true` or content.\n\nThe answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic.";
+pub(crate) const SEARCH_TOOL_REFERENCE: &str = "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\nModes and what each guarantees:\n- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Each row is `path:line  <the line>`: the line trimmed, or a window of 120 characters around the match of a longer line (wider only for a wider match); with output_format='full' or include_content=true, the whole line up to 600 characters (a longer line: the 600 characters around the match). With no output_format named, up to 50 rows come in the first answer (a search_limit set to other than setup's default of 15 instead), and one that holds fewer than all says on its first line the offset and limit of the next call. A row's line is shown only when the tool verified on it the text as asked (a line the index cut is checked on the part sent); any other row, and every row of a pattern search, is its place only. output_format='minimal' gives the places only, 'paths' lists the files, 'count' gives the line total (a pattern search: the rows of its one page). `literal_match.statement` says what was checked. Zero results there means no indexed file contains the text: grep on the same commit finds nothing more (only uncommitted local edits differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n- pattern: regex/glob over paths and content.\n- semantic: by meaning; hybrid: meaning plus words.\n- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment. Several plain words that are in the code as written lead the answer; words that describe a concept keep the ranking by meaning. To search text exactly as written, put it in quotes or use mode='exhaustive'.\n- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol; a bare identifier's usages each with its line), team (cross-project), crawl (deep multi-source).\nConfidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; a row the server checked and found without the text carries `metadata.literal_match: 'none'` (marked in the text when another row holds the text); `confidence: 'low'` on an exact-text answer says the server found its top row does not hold the text, or did not check it; a low score alone does not set it. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\nCallers from the code graph: in auto mode, the questions \"who calls X\", \"what calls X\", \"callers of X\", \"find callers of X\", \"where is X called (from)\" and \"where do we call X\", with X written as code (`parse()`, `handle_request`, `CheckPullMergeable`, or a graph id such as `store/repo.go::Repo.Save`), are answered from the code graph of the session's own project when it can say for sure: each caller with its file and the line where the caller is defined (`source: 'code_graph'`), and the `offset` to ask for more. On a local checkout the graph is asked only when the checkout's own config binds its root to that project (linking the folder or indexing it writes that; a git worktree or a submodule inside another checkout is a checkout of its own), and the answer's paths are relative to that root. Everything else is the ordinary search, as is a request that names another project, a format other than 'minimal', `explain: true` or content.\n\nThe answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic.";
 
 #[async_trait]
 impl ToolHandler for SearchTool {

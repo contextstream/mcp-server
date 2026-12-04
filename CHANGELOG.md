@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A qualified name written in camelCase is searched as a symbol.** A query such as `Lock::lockKey` or `Session::saveDraft` was not recognized as naming a symbol (only a part with `_` was), so hybrid never took its symbol pass (keyword first, then refactor) for it. A part counts as a symbol when it holds `_` or a capital after its first letter; a word in title case (`Session`) does not.
+
 ## 1.0.146
 
 - **Exhaustive and refactor answers are line rows, as `git grep -n` prints them.** A line row is a place (`path:line`) and, once the tool has checked that it holds the match, its line: trimmed, or a window of 120 characters around the match of a longer line (wider only for a wider match); with `output_format: "full"` or `include_content: true` named, the whole line up to 600 characters (a longer line: the 600 characters around the match). The text and the structured row show the same text. An exhaustive search, or a refactor search you name of a bare identifier, that names no `output_format`, `limit` or content asks for 50 rows (unless `search_limit` is set to other than setup's 15).

@@ -3634,18 +3634,21 @@ fn contains_ui_component_terms(lower_query: &str) -> bool {
         .any(|term| lower_query.contains(term))
 }
 
+/// Whether a part of a query, read as written, names a symbol: it holds `_`
+/// or `::`, or is written in camelCase (a capital after its first letter and
+/// a lowercase letter: `lockKey`, `saveDraft`, `UserService`). A word in
+/// title case (`Session`, `Search`) is common English and names none.
 fn symbol_token_is_meaningful(token: &str) -> bool {
     if token.len() < 3 || token.chars().all(|c| c.is_ascii_digit()) {
         return false;
     }
-    if SYMBOL_ANCHOR_STOPWORDS.contains(&token) {
+    if SYMBOL_ANCHOR_STOPWORDS.contains(&token.to_lowercase().as_str()) {
         return false;
     }
 
     token.contains('_')
         || token.contains("::")
-        || token.ends_with("_id")
-        || (token.chars().any(|c| c.is_uppercase()) && token.chars().any(|c| c.is_lowercase()))
+        || (token.chars().skip(1).any(char::is_uppercase) && token.chars().any(char::is_lowercase))
 }
 
 fn extract_symbol_anchor_terms(query: &str) -> Vec<String> {
@@ -3653,9 +3656,12 @@ fn extract_symbol_anchor_terms(query: &str) -> Vec<String> {
     let mut current = String::new();
 
     let push_token = |token: &str, out: &mut Vec<String>| {
+        // Each part is read as written (its case tells a camelCase name
+        // apart), and kept lowercased, as rows are matched against it.
         for part in token.split("::") {
-            let normalized = part.trim().to_lowercase();
-            if symbol_token_is_meaningful(&normalized) && !out.contains(&normalized) {
+            let part = part.trim();
+            let normalized = part.to_lowercase();
+            if symbol_token_is_meaningful(part) && !out.contains(&normalized) {
                 out.push(normalized);
             }
         }

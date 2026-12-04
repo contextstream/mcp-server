@@ -601,6 +601,71 @@ async fn a_manifest_that_could_not_be_read_is_never_replaced_by_an_update_left_f
     assert!(ContextStreamClient::pending_manifest_patches(&manifest).is_empty());
 }
 
+/// A checkout's manifest is damaged on disk: its bytes are not even text.
+/// It reads as empty, as it did before this release, and does not put scans
+/// off: the next scan sends the checkout and writes a sound manifest, and
+/// the scan after it sends nothing. Only a read that fails puts a scan
+/// off.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_damaged_manifest_is_rewritten_by_one_scan_and_later_scans_are_normal() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("HOME", home.path());
+    let project_id = Uuid::new_v4();
+    let workspace_id = Uuid::new_v4();
+    let root = initialize_bound_ingest_fixture(home.path(), project_id, workspace_id).unwrap();
+    let original = std::fs::read_to_string(root.join("lib.rs")).unwrap();
+    let scope = bound_manifest_scope(&root, project_id, workspace_id);
+    let manifest = ContextStreamClient::hash_manifest_path(&scope).unwrap();
+    std::fs::write(&manifest, b"\xff\xfe{").unwrap();
+    let server = FakeServer::start(
+        project_id,
+        workspace_id,
+        FakeIndex {
+            files: BTreeMap::from([("lib.rs".into(), original)]),
+            ..FakeIndex::default()
+        },
+    )
+    .await;
+
+    let first = server
+        .client
+        .ingest_local(IngestLocalParams {
+            path: root.to_string_lossy().into_owned(),
+            project_id: Some(project_id),
+            workspace_id: Some(workspace_id),
+            background: Some(true),
+            origin: Some("watch".into()),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        first.is_ok(),
+        "a scan of a checkout whose manifest is damaged was put off: {first:?}"
+    );
+    let sent = server.uploads();
+    assert!(
+        sent.iter()
+            .flat_map(|upload| upload["files"].as_array().cloned().unwrap_or_default())
+            .any(|file| file["path"] == "lib.rs"),
+        "the scan did not send the checkout: {sent:?}"
+    );
+    assert!(
+        ContextStreamClient::read_hash_manifest(&scope).contains_key("lib.rs"),
+        "the scan did not write a sound manifest"
+    );
+
+    server.scan(&root, project_id, workspace_id, "watch").await;
+    assert_eq!(
+        server.uploads().len(),
+        sent.len(),
+        "the scan after the rewrite sent the checkout again: {:?}",
+        server.uploads()
+    );
+}
+
 /// The files of the updates left for the manifest at `manifest`.
 fn left_updates(manifest: &Path) -> Vec<std::path::PathBuf> {
     let mut files: Vec<_> = std::fs::read_dir(manifest.with_extension("pending-patches"))

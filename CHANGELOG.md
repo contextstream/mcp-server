@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **A qualified name written in camelCase is searched as a symbol.** A query such as `Lock::lockKey` or `Session::saveDraft` was not recognized as naming a symbol (only a part with `_` was), so hybrid never took its symbol pass (keyword first, then refactor) for it. A part counts as a symbol when it holds `_` or a capital after its first letter; a word in title case (`Session`) does not.
+- **A `::`-qualified name is searched as a symbol.** A query that holds a name such as `Lock::lockKey`, `Session::saveDraft`, `Session::Save`, `Net::HTTP` or `tokio::spawn` (two or more parts, each an identifier) was a symbol query only when a part held `_`. Now any such name makes it one, unless the query is a question or reads as a regex (`Vec::new()` does): hybrid takes its symbol pass (keyword first, then refactor), so the usages refactor finds are listed; with no mode named it is searched by keyword; a keyword miss retries refactor and then exhaustive instead of semantic and hybrid; rows that hold the name are ranked first; a local session also scans its checkout for it; and the answer carries no project-map hint or graph context. A capital inside a word counts only in a part of such a name: file paths, error messages, quoted text and bare names (`getUserById`) are searched as before.
 
 ## 1.0.146
 

@@ -3634,21 +3634,37 @@ fn contains_ui_component_terms(lower_query: &str) -> bool {
         .any(|term| lower_query.contains(term))
 }
 
-/// Whether a part of a query, read as written, names a symbol: it holds `_`
-/// or `::`, or is written in camelCase (a capital after its first letter and
-/// a lowercase letter: `lockKey`, `saveDraft`, `UserService`). A word in
-/// title case (`Session`, `Search`) is common English and names none.
-fn symbol_token_is_meaningful(token: &str) -> bool {
-    if token.len() < 3 || token.chars().all(|c| c.is_ascii_digit()) {
+/// Whether a part of a query, read as written, names a symbol: it holds `_`,
+/// or it is a camelCase part (a capital after its first letter and a
+/// lowercase letter: `lockKey`, `UserService`) of a `::`-qualified name
+/// (`qualified`). Outside such a name a capital inside a word is as often a
+/// product, an error class or a file in a path, and names no symbol.
+fn symbol_token_is_meaningful(part: &str, qualified: bool) -> bool {
+    if part.len() < 3 || part.chars().all(|c| c.is_ascii_digit()) {
         return false;
     }
-    if SYMBOL_ANCHOR_STOPWORDS.contains(&token.to_lowercase().as_str()) {
+    if SYMBOL_ANCHOR_STOPWORDS.contains(&part.to_lowercase().as_str()) {
         return false;
     }
 
-    token.contains('_')
-        || token.contains("::")
-        || (token.chars().skip(1).any(char::is_uppercase) && token.chars().any(char::is_lowercase))
+    part.contains('_')
+        || (qualified
+            && part.chars().skip(1).any(char::is_uppercase)
+            && part.chars().any(char::is_lowercase))
+}
+
+/// Whether a token is a `::`-qualified name: two or more parts, each an
+/// identifier (`Session::Save`, `Net::HTTP`, `tokio::spawn`).
+fn is_qualified_symbol_name(token: &str) -> bool {
+    let parts: Vec<&str> = token.split("::").collect();
+    parts.len() >= 2
+        && parts.iter().all(|part| {
+            let mut chars = part.chars();
+            chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
 }
 
 fn extract_symbol_anchor_terms(query: &str) -> Vec<String> {
@@ -3656,12 +3672,21 @@ fn extract_symbol_anchor_terms(query: &str) -> Vec<String> {
     let mut current = String::new();
 
     let push_token = |token: &str, out: &mut Vec<String>| {
-        // Each part is read as written (its case tells a camelCase name
-        // apart), and kept lowercased, as rows are matched against it.
+        // A `::`-qualified name is an anchor whole; its parts are read as
+        // written (case tells a camelCase part apart). Anchors are kept
+        // lowercased, as rows are matched against them.
+        let name = token.trim_matches(':');
+        let qualified = is_qualified_symbol_name(name);
+        if qualified {
+            let whole = name.to_lowercase();
+            if !out.contains(&whole) {
+                out.push(whole);
+            }
+        }
         for part in token.split("::") {
             let part = part.trim();
             let normalized = part.to_lowercase();
-            if symbol_token_is_meaningful(part) && !out.contains(&normalized) {
+            if symbol_token_is_meaningful(part, qualified) && !out.contains(&normalized) {
                 out.push(normalized);
             }
         }

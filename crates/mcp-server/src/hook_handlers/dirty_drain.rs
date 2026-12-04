@@ -165,7 +165,8 @@ pub async fn drain_best_effort(deadline: Duration) {
 }
 
 /// Run `drain` off the caller's runtime, and wait for it until `budget` from
-/// now has passed.
+/// now has passed. What it came to, or `None` when it did not end in time
+/// (or could not be started).
 ///
 /// A hook's runtime has one thread, which what the hook does beside the drain
 /// shares: a prompt's context, the tool call the hook runs ahead of. A drain
@@ -175,15 +176,16 @@ pub async fn drain_best_effort(deadline: Duration) {
 /// ([`mcp_client::wait_deadline`]), and the caller goes on at the deadline
 /// whatever the drain is doing. A drain cut at its deadline ends as one always
 /// did: what it reserved is released, and what it did not send waits for the
-/// next drain.
-async fn off_runtime<F, D>(budget: Duration, drain: F)
+/// next drain. The same holds for an upload the edit hook makes itself.
+pub(crate) async fn off_runtime<F, D, T>(budget: Duration, drain: F) -> Option<T>
 where
     F: FnOnce() -> D + Send + 'static,
-    D: std::future::Future<Output = ()>,
+    D: std::future::Future<Output = T>,
+    T: Send + 'static,
 {
     let deadline = Instant::now() + budget;
-    let (finished, done) = tokio::sync::oneshot::channel::<()>();
-    let started = std::thread::Builder::new()
+    let (finished, done) = tokio::sync::oneshot::channel::<T>();
+    std::thread::Builder::new()
         .name("contextstream-drain".to_string())
         .spawn(move || {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -192,16 +194,20 @@ where
             else {
                 return;
             };
-            mcp_client::wait_deadline::within(Some(deadline), || {
+            let outcome = mcp_client::wait_deadline::within(Some(deadline), || {
                 runtime.block_on(async move {
-                    let _ = tokio::time::timeout_at(deadline.into(), drain()).await;
-                });
+                    tokio::time::timeout_at(deadline.into(), drain()).await.ok()
+                })
             });
-            let _ = finished.send(());
-        });
-    if started.is_ok() {
-        let _ = tokio::time::timeout_at(deadline.into(), done).await;
-    }
+            if let Some(outcome) = outcome {
+                let _ = finished.send(outcome);
+            }
+        })
+        .ok()?;
+    tokio::time::timeout_at(deadline.into(), done)
+        .await
+        .ok()?
+        .ok()
 }
 
 fn contextstream_dir() -> Option<PathBuf> {

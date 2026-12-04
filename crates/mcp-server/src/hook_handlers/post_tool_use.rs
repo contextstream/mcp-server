@@ -1565,9 +1565,20 @@ enum EditPush {
     Held,
 }
 
+/// How long the edit hook gives an upload it makes itself (when no sender
+/// process could be started), with the drain after it: under the shortest
+/// time a client gives the hook (5 s), with room for recording the edit. The
+/// background sender's own waits (10 s for local state, 5 s for git) end by
+/// then; what is not sent stays in the ledger for the next drain.
+const INLINE_SEND_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The most of [`INLINE_SEND_BUDGET`] the drain after an inline upload takes.
+const INLINE_SEND_DRAIN: std::time::Duration = std::time::Duration::from_millis(1200);
+
 /// Hand what an edit recorded to `spawn`, the detached sender. Nothing is
 /// sent from here, so the edit waits for no network call. Only when no second
-/// process can be started is it sent from the hook, as it was before.
+/// process can be started is it sent from the hook, as it was before, within
+/// [`INLINE_SEND_BUDGET`].
 async fn send_recorded_edits(
     cwd: &str,
     recorded: Option<RecordedEdits>,
@@ -1582,8 +1593,18 @@ async fn send_recorded_edits(
     if spawn(&job) {
         return;
     }
-    if push_recorded_edits(cwd, recorded).await != EditPush::Skipped {
-        super::dirty_drain::drain_best_effort(std::time::Duration::from_millis(1200)).await;
+    let deadline = std::time::Instant::now() + INLINE_SEND_BUDGET;
+    let sender_cwd = cwd.to_owned();
+    let pushed = super::dirty_drain::off_runtime(INLINE_SEND_BUDGET, move || async move {
+        push_recorded_edits(&sender_cwd, recorded).await
+    })
+    .await;
+    // An upload cut at the deadline left the budget spent.
+    if pushed.is_some_and(|pushed| pushed != EditPush::Skipped) {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if !left.is_zero() {
+            super::dirty_drain::drain_best_effort(left.min(INLINE_SEND_DRAIN)).await;
+        }
     }
 }
 

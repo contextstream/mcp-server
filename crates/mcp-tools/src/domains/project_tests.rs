@@ -1811,23 +1811,27 @@ mod validation_tests {
             .contains("project_id is required for index"));
     }
 
-    /// No test of this binary binds a checkout or writes a mapping under the
-    /// home directory: the whole binary runs again in a child process whose
-    /// home is an empty temporary folder; that run must pass (the failed
-    /// tests are named otherwise), and afterwards the folder holds no
-    /// mapping (`mappings.json`, the legacy `.contextstream-mappings.json`)
-    /// and no index registry (`indexed-projects.json`). Tests that bind run
-    /// in child processes of their own, with homes of their own. Everything
-    /// else the run left in the home is printed. Run on demand:
+    /// No test of this binary writes anything under the home directory it
+    /// was started with: the whole binary runs again in a child process
+    /// whose home is an empty temporary folder, as a run of the tests from a
+    /// shell is started with the user's home; that run must pass (the failed
+    /// tests are named otherwise), and afterwards the folder is still empty.
+    /// Whatever a test writes under its home (a mapping, the installation
+    /// state, a cache) lands in a temporary folder of the run's own. Run on
+    /// demand:
     /// `cargo test -p mcp-tools --locked no_test_writes_under_the_home -- --ignored --nocapture`.
     #[test]
     #[ignore = "runs the whole test binary again; run on demand"]
     fn no_test_writes_under_the_home() {
+        // The mark of a process whose home is already a test home: a child
+        // run started from a shell carries none.
+        const TEST_HOME_MARK: &str = "CONTEXTSTREAM_TEST_HOME";
         let home = tempdir().expect("home");
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--test-threads", "4"])
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
+            .env_remove(TEST_HOME_MARK)
             .output()
             .unwrap();
         let summary: Vec<String> = String::from_utf8_lossy(&output.stdout)
@@ -1867,19 +1871,7 @@ mod validation_tests {
             "the run of the test binary did not pass; failed: {failed:?}\n{}",
             summary.join("\n")
         );
-        println!("written under the home: {written:?}");
-        let bindings: Vec<&String> = written
-            .iter()
-            .filter(|path| {
-                path.ends_with("mappings.json")
-                    || path.ends_with(".contextstream-mappings.json")
-                    || path.ends_with("indexed-projects.json")
-            })
-            .collect();
-        assert!(
-            bindings.is_empty(),
-            "a mapping or registry under the home: {bindings:?}"
-        );
+        assert!(written.is_empty(), "written under the home: {written:?}");
     }
 
     /// Runs the test `test` (of this module) again in a child process whose

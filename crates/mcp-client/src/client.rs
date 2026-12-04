@@ -760,6 +760,10 @@ thread_local! {
     /// Test seam: how long those reads wait for git on this thread.
     static GIT_READ_WAIT_STAND_IN: std::cell::Cell<Option<Duration>> =
         const { std::cell::Cell::new(None) };
+    /// Test seam: how long a wait for a machine-local state lock lasts on
+    /// this thread.
+    static STATE_LOCK_WAIT_STAND_IN: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Test seam: what runs each time a wait for a machine-local state file's
@@ -2958,6 +2962,17 @@ impl ContextStreamClient {
         result
     }
 
+    /// How long a reader or writer of machine-local ingest state waits for the
+    /// state file's lock while another process holds it. Holders only read and
+    /// rewrite the file, but the hook, the CLI and the sync bridge can all be at
+    /// it at once on a busy host. A wait of about half a second gave up there:
+    /// a reader was left with nothing, and a writer's update was dropped.
+    const LOCAL_STATE_LOCK_WAIT: Duration = Duration::from_secs(10);
+
+    /// Run `operation` under `path`'s inter-process lock. `None` when another
+    /// process held the lock past [`Self::LOCAL_STATE_LOCK_WAIT`] (or the lock
+    /// file could not be opened): `operation` did not run, so what the state
+    /// holds was not read and nothing was written.
     fn with_local_state_lock<T>(path: &Path, operation: impl FnOnce() -> T) -> Option<T> {
         let parent = path.parent()?;
         std::fs::create_dir_all(parent).ok()?;
@@ -2974,17 +2989,34 @@ impl ContextStreamClient {
             .truncate(false)
             .open(&lock_path)
             .ok()?;
-        // As `ProjectIngestLease::take_shared_lock(&lock, 100)`, telling the
-        // test seam of each try that finds the lock taken.
-        let mut waits = 0;
+        #[cfg(test)]
+        let wait = STATE_LOCK_WAIT_STAND_IN
+            .with(std::cell::Cell::get)
+            .unwrap_or(Self::LOCAL_STATE_LOCK_WAIT);
+        #[cfg(not(test))]
+        let wait = Self::LOCAL_STATE_LOCK_WAIT;
+        let deadline = std::time::Instant::now() + wait;
         loop {
             match fs2::FileExt::try_lock_exclusive(&lock) {
                 Ok(()) => break,
-                Err(error) if ProjectIngestLease::lock_contended(&error) && waits < 100 => {
-                    waits += 1;
+                Err(error) if ProjectIngestLease::lock_contended(&error) => {
                     #[cfg(test)]
                     state_lock_found_taken(&lock_path);
-                    std::thread::sleep(Duration::from_millis(5));
+                    if std::time::Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    // One last try: the holder may have let go while this
+                    // thread was not running.
+                    if fs2::FileExt::try_lock_exclusive(&lock).is_ok() {
+                        break;
+                    }
+                    warn!(
+                        state = %path.file_name().unwrap_or_default().to_string_lossy(),
+                        waited_secs = wait.as_secs(),
+                        "Another ContextStream process held local ingest state past the wait; it was not read or written now"
+                    );
+                    return None;
                 }
                 Err(_) => return None,
             }
@@ -3400,8 +3432,13 @@ impl ContextStreamClient {
                 return false;
             }
             Self::reset_scan_cursor_update(&receipt.cursor_update);
-            if reset_manifest && !receipt.preserve_manifest_on_failure {
-                let _ = Self::reset_hash_manifest_scope(&receipt.manifest_scope);
+            // A manifest reset that could not be written keeps the receipt, so
+            // the next run resets it again rather than trusting what it holds.
+            if reset_manifest
+                && !receipt.preserve_manifest_on_failure
+                && !Self::reset_hash_manifest_scope(&receipt.manifest_scope)
+            {
+                return false;
             }
             Self::unlink_pending_receipt(path).is_ok()
         })
@@ -4779,7 +4816,7 @@ impl ContextStreamClient {
             })
             .and_then(|scope| {
                 let state = automatic_ingest::read(&scope).ok()?;
-                let mut hashes = Self::read_hash_manifest_data(&scope).hashes;
+                let mut hashes = Self::read_hash_manifest_data(&scope)?.hashes;
                 hashes.retain(|path, _| !state.uncertain.contains(path));
                 Some(hashes)
             })
@@ -8627,6 +8664,13 @@ impl ContextStreamClient {
             manifest_scope,
         ) || !cursor_valid
         {
+            // The manifest is reset first: one that could not be reset keeps
+            // the receipt, so the next run resets it again.
+            if !preserve_manifest && !Self::reset_hash_manifest_scope(manifest_scope) {
+                return Err(Error::Validation(
+                    "Could not reset the local hash manifest of a receipt from another checkout binding; the next run tries again".into(),
+                ));
+            }
             if cursor_valid {
                 let _ = Self::reset_pending_scan_receipt(&receipt_path, &receipt, false);
             } else {
@@ -8638,9 +8682,6 @@ impl ContextStreamClient {
                 workspace_id,
                 checkout_guard,
             );
-            if !preserve_manifest {
-                let _ = Self::reset_hash_manifest_scope(manifest_scope);
-            }
             return Ok(PendingScanReceiptReconcile::Reset {
                 selection_catch_up: catch_up_receipt,
             });
@@ -13691,6 +13732,9 @@ impl ContextStreamClient {
                     remove(&cursor) && remove(&Self::scan_epoch_seen_path(&cursor))
                 }) == Some(true)
                 && remove(&manifest)
+                // Updates left for the manifest go with it: a checkout bound
+                // again starts from nothing.
+                && Self::discard_pending_manifest_patches(&manifest)
         });
         retirement.state_pruned = pruned == Some(true);
         Ok(Some(retirement))
@@ -13821,10 +13865,34 @@ impl ContextStreamClient {
         })
     }
 
+    /// Read one checkout/workspace manifest; the caller holds its lock. The
+    /// updates other writers left for it ([`Self::pending_manifest_patches`])
+    /// are applied, oldest first, and written in before their files go.
     fn read_hash_manifest_data_unlocked(
         path: &Path,
         scope: &HashManifestScope,
     ) -> HashManifestData {
+        let mut data = Self::read_hash_manifest_file(path, scope);
+        let pending = Self::pending_manifest_patches(path);
+        if pending.is_empty() {
+            return data;
+        }
+        let mut applied = false;
+        for patch in pending.iter().filter_map(|(_, patch)| patch.as_ref()) {
+            Self::apply_manifest_patch_entries(&mut data, patch);
+            applied = true;
+        }
+        // A file goes only once what it held is written: an update is never
+        // in neither place.
+        if !applied || Self::write_hash_manifest_data_unlocked_checked(path, scope, &data).is_ok() {
+            for (file, _) in pending {
+                let _ = std::fs::remove_file(file);
+            }
+        }
+        data
+    }
+
+    fn read_hash_manifest_file(path: &Path, scope: &HashManifestScope) -> HashManifestData {
         let Ok(content) = std::fs::read_to_string(path) else {
             return Default::default();
         };
@@ -13924,17 +13992,84 @@ impl ContextStreamClient {
             return Default::default();
         };
         Self::with_local_state_lock(&path, || Self::read_hash_manifest_unlocked(&path, scope))
-            .unwrap_or_default()
+            .expect("another process held the test's manifest past the wait")
     }
 
-    fn read_hash_manifest_data(scope: &HashManifestScope) -> HashManifestData {
-        let Some(path) = Self::hash_manifest_path(scope) else {
-            return Default::default();
-        };
+    /// The checkout's manifest, read under its lock. `None` when it could not
+    /// be read (another process held it past the wait, or there is no state
+    /// directory): never an empty manifest, which makes every file look new.
+    fn read_hash_manifest_data(scope: &HashManifestScope) -> Option<HashManifestData> {
+        let path = Self::hash_manifest_path(scope)?;
         Self::with_local_state_lock(&path, || {
             Self::read_hash_manifest_data_unlocked(&path, scope)
         })
-        .unwrap_or_default()
+    }
+
+    /// Where updates of the manifest at `manifest` wait when its lock could
+    /// not be had: one file each, named so that they sort in the order they
+    /// were left, applied by the next reader or writer that holds the lock.
+    fn pending_manifest_patches_dir(manifest: &Path) -> std::path::PathBuf {
+        manifest.with_extension("pending-patches")
+    }
+
+    /// The updates left for the manifest at `manifest`, oldest first, each
+    /// with its file; `None` for one that cannot be read, which applies
+    /// nothing.
+    #[allow(clippy::type_complexity)]
+    fn pending_manifest_patches(
+        manifest: &Path,
+    ) -> Vec<(std::path::PathBuf, Option<Vec<HashManifestPatchEntry>>)> {
+        let Ok(entries) = std::fs::read_dir(Self::pending_manifest_patches_dir(manifest)) else {
+            return Vec::new();
+        };
+        let mut files: Vec<_> = entries
+            .flatten()
+            // A name that starts with a dot is a file still being written.
+            .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+            .map(|entry| entry.path())
+            .collect();
+        files.sort();
+        files
+            .into_iter()
+            .map(|file| {
+                let patch = std::fs::read(&file)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+                (file, patch)
+            })
+            .collect()
+    }
+
+    /// Leave `patch` for the next reader or writer of the manifest at
+    /// `manifest`, when its lock could not be had. True once it is on disk.
+    fn keep_manifest_patch_for_next_writer(
+        manifest: &Path,
+        patch: &[HashManifestPatchEntry],
+    ) -> bool {
+        if patch.is_empty() {
+            return true;
+        }
+        let dir = Self::pending_manifest_patches_dir(manifest);
+        let left_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_nanos())
+            .unwrap_or_default();
+        let file = dir.join(format!("{left_at:032}-{}.json", Uuid::new_v4()));
+        serde_json::to_vec(patch).is_ok_and(|bytes| {
+            std::fs::create_dir_all(&dir).is_ok()
+                && Self::write_local_state_atomic(&file, &bytes).is_ok()
+        })
+    }
+
+    /// Drop the updates left for the manifest at `manifest`. False when one
+    /// could not be removed.
+    fn discard_pending_manifest_patches(manifest: &Path) -> bool {
+        Self::pending_manifest_patches(manifest)
+            .into_iter()
+            .all(|(file, _)| match std::fs::remove_file(file) {
+                Ok(()) => true,
+                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            })
     }
 
     /// Replace one scoped hash manifest atomically. Primarily used to seed
@@ -14043,18 +14178,32 @@ impl ContextStreamClient {
         latest
     }
 
+    /// Commit a scan's base→desired delta as a three-way merge under the
+    /// manifest's lock, returning what the manifest now holds. When another
+    /// process held the lock past the wait, the delta is left for the next
+    /// reader or writer instead of being dropped (the next scan would send
+    /// those files again), and `None` is returned.
     fn merge_hash_manifest_data_three_way(
         scope: &HashManifestScope,
         base: &HashManifestData,
         desired: &HashManifestData,
     ) -> Option<HashManifestData> {
         let path = Self::hash_manifest_path(scope)?;
-        Self::with_local_state_lock(&path, || {
+        let merged = Self::with_local_state_lock(&path, || {
             let latest = Self::read_hash_manifest_data_unlocked(&path, scope);
             let merged = Self::merge_hash_manifest_data_three_way_values(base, desired, latest);
             Self::write_hash_manifest_data_unlocked(&path, scope, &merged);
             merged
-        })
+        });
+        if merged.is_none()
+            && !Self::keep_manifest_patch_for_next_writer(
+                &path,
+                &Self::hash_manifest_patch(base, desired),
+            )
+        {
+            warn!("Could not record or keep a scan's update of the local hash manifest; the next scan reads those files again");
+        }
+        merged
     }
 
     fn hash_manifest_entry_state(data: &HashManifestData, path: &str) -> HashManifestEntryState {
@@ -14126,18 +14275,21 @@ impl ContextStreamClient {
         };
         Self::with_local_state_lock(&path, || {
             let mut latest = Self::read_hash_manifest_data_unlocked(&path, scope);
-            for change in patch {
-                let current = Self::hash_manifest_entry_state(&latest, &change.path);
-                if current == change.after {
-                    continue;
-                }
-                if current == change.before {
-                    Self::set_hash_manifest_entry(&mut latest, &change.path, &change.after);
-                }
-            }
+            Self::apply_manifest_patch_entries(&mut latest, patch);
             Self::write_hash_manifest_data_unlocked_checked(&path, scope, &latest).is_ok()
         })
         .unwrap_or(false)
+    }
+
+    /// Apply a base→desired delta: an entry still at its `before` takes its
+    /// `after`, and one a concurrent writer changed is left as it is.
+    fn apply_manifest_patch_entries(data: &mut HashManifestData, patch: &[HashManifestPatchEntry]) {
+        for change in patch {
+            let current = Self::hash_manifest_entry_state(data, &change.path);
+            if current != change.after && current == change.before {
+                Self::set_hash_manifest_entry(data, &change.path, &change.after);
+            }
+        }
     }
 
     fn reset_hash_manifest_scope(scope: &HashManifestScope) -> bool {
@@ -14145,12 +14297,15 @@ impl ContextStreamClient {
             return false;
         };
         Self::with_local_state_lock(&path, || {
-            Self::write_hash_manifest_data_unlocked_checked(
-                path.as_path(),
-                scope,
-                &Default::default(),
-            )
-            .is_ok()
+            // A reset trusts nothing recorded before it, updates other writers
+            // left included.
+            Self::discard_pending_manifest_patches(&path)
+                && Self::write_hash_manifest_data_unlocked_checked(
+                    path.as_path(),
+                    scope,
+                    &Default::default(),
+                )
+                .is_ok()
         })
         .unwrap_or(false)
     }
@@ -32035,6 +32190,7 @@ mod tests {
         assert!(!receipt_path.exists());
         assert!(
             ContextStreamClient::read_hash_manifest_data(&receipt.manifest_scope)
+                .expect("the manifest is readable")
                 .hashes
                 .is_empty()
         );
@@ -32179,7 +32335,9 @@ mod tests {
 
         assert!(!receipt_path.exists());
         assert_eq!(
-            ContextStreamClient::read_hash_manifest_data(&receipt.manifest_scope).hashes,
+            ContextStreamClient::read_hash_manifest_data(&receipt.manifest_scope)
+                .expect("the manifest is readable")
+                .hashes,
             desired.hashes
         );
         let cursor_path = ContextStreamClient::scan_cursor_update_path(&receipt.cursor_update)
@@ -32288,6 +32446,7 @@ mod tests {
         assert!(!receipt_path.exists());
         assert!(
             ContextStreamClient::read_hash_manifest_data(&receipt.manifest_scope)
+                .expect("the manifest is readable")
                 .hashes
                 .is_empty()
         );
@@ -34169,7 +34328,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let indexed = ContextStreamClient::read_hash_manifest_data(&scope);
+        let indexed =
+            ContextStreamClient::read_hash_manifest_data(&scope).expect("the manifest is readable");
         let first_stat = indexed.fingerprints.get("edited.rs").cloned();
         assert!(first_stat.is_some(), "the settled stat is recorded");
 
@@ -34208,7 +34368,8 @@ mod tests {
                 "scan {scan}: {requests:?}"
             );
             assert_eq!(result["files_rejected"], 1, "scan {scan}: {result}");
-            let manifest = ContextStreamClient::read_hash_manifest_data(&scope);
+            let manifest = ContextStreamClient::read_hash_manifest_data(&scope)
+                .expect("the manifest is readable");
             assert_eq!(
                 manifest.hashes.get("edited.rs"),
                 Some(&ContextStreamClient::sha256_hex(first)),

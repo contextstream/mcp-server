@@ -434,6 +434,58 @@ async fn a_scan_that_finds_the_manifest_held_waits_and_records_what_it_sent() {
     );
 }
 
+/// Another process holds the checkout's manifest past the whole wait. A
+/// reader then says it could not read the manifest, rather than reading it
+/// as empty (every file would look new), and a scan's update is kept for the
+/// next process that holds the manifest, rather than dropped (the next scan
+/// would send those files again). Here the wait is cut to 50 ms.
+#[test]
+fn a_manifest_update_made_while_the_manifest_is_held_is_kept_for_the_next_writer() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("HOME", home.path());
+    let project_id = Uuid::new_v4();
+    let workspace_id = Uuid::new_v4();
+    let root = initialize_bound_ingest_fixture(home.path(), project_id, workspace_id).unwrap();
+    let scope = bound_manifest_scope(&root, project_id, workspace_id);
+    let manifest = ContextStreamClient::hash_manifest_path(&scope).unwrap();
+    let base = ContextStreamClient::read_hash_manifest_data(&scope).expect("the manifest is readable");
+    let added = ContextStreamClient::sha256_hex("pub fn added() {}\n");
+    let mut desired = base.clone();
+    desired.hashes.insert("added.rs".into(), added.clone());
+
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(manifest.with_file_name(format!(
+            ".{}.lock",
+            manifest.file_name().unwrap().to_string_lossy()
+        )))
+        .unwrap();
+    fs2::FileExt::try_lock_exclusive(&held).expect("the other process takes the manifest");
+    STATE_LOCK_WAIT_STAND_IN.with(|wait| wait.set(Some(Duration::from_millis(50))));
+    let read = ContextStreamClient::read_hash_manifest_data(&scope);
+    let merged = ContextStreamClient::merge_hash_manifest_data_three_way(&scope, &base, &desired);
+    STATE_LOCK_WAIT_STAND_IN.with(|wait| wait.set(None));
+    drop(held);
+    assert!(read.is_none(), "a held manifest was read as {read:?}");
+    assert!(merged.is_none(), "the update said it wrote a held manifest");
+    assert_eq!(ContextStreamClient::pending_manifest_patches(&manifest).len(), 1);
+
+    // The next reader sees the kept update and writes it in.
+    let next = ContextStreamClient::read_hash_manifest_data(&scope).expect("the manifest is readable");
+    assert_eq!(next.hashes.get("added.rs"), Some(&added));
+    assert!(next.hashes.contains_key("lib.rs"));
+    assert!(ContextStreamClient::pending_manifest_patches(&manifest).is_empty());
+    assert_eq!(
+        ContextStreamClient::read_hash_manifest_file(&manifest, &scope).hashes.get("added.rs"),
+        Some(&added)
+    );
+}
+
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn automatic_ingest_sends_policy_tombstones_once_across_scan_origins() {
@@ -669,7 +721,7 @@ async fn review_watch_scans_after_settling_an_older_daemon_receipt() {
     let f = ReviewFixture::new();
     let scope = bound_manifest_scope(&f.root, f.project, f.workspace);
     let guard = ContextStreamClient::local_checkout_guard(f.root.to_str().unwrap(), f.project, f.workspace).unwrap();
-    let old = ContextStreamClient::read_hash_manifest_data(&scope);
+    let old = ContextStreamClient::read_hash_manifest_data(&scope).expect("the manifest is readable");
     let (path, mut receipt) = pending_scan_receipt_fixture(&f.root, f.project, f.workspace, &old, &old, vec![]);
     receipt.checkout_guard = guard;
     receipt.manifest_scope = scope;
@@ -1776,7 +1828,7 @@ async fn review541_sender_withholds_tombstones_when_a_path_or_binding_changes() 
     for change_binding in [false, true] {
         let f = ReviewFixture::new();
         let scope = bound_manifest_scope(&f.root, f.project, f.workspace);
-        let mut manifest = ContextStreamClient::read_hash_manifest_data(&scope);
+        let mut manifest = ContextStreamClient::read_hash_manifest_data(&scope).expect("the manifest is readable");
         manifest.hashes.insert(
             "gone.rs".into(),
             ContextStreamClient::sha256_hex("fn gone() {}"),
@@ -2188,6 +2240,7 @@ impl CatchUpFixture {
             self.project,
             self.workspace,
         ))
+        .expect("the manifest is readable")
         .hashes
     }
 

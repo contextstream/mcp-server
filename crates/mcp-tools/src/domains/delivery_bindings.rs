@@ -66,20 +66,23 @@ pub(super) const CLAIM_SECONDS: i64 = 3600;
 pub(super) struct FileLock(fs::File, PathBuf);
 
 impl FileLock {
+    /// Wait at most 200 ms for the lock, then make one last try: a busy host
+    /// can stop this thread between a failed try and its look at the clock,
+    /// for longer than the whole wait, while the holder lets go. A try made
+    /// before the holder let go must not decide that the lock is unavailable.
     fn acquire(path: PathBuf) -> io::Result<Self> {
         let deadline = Instant::now() + Duration::from_millis(200);
         loop {
-            let result = Self::try_acquire(&path);
-            #[cfg(test)]
-            if result.as_ref().is_err_and(Self::taken) {
-                lock_seam::found_taken(&path);
-            }
-            match result {
-                Err(e) if Self::taken(&e) && Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(5))
-                }
+            match Self::try_acquire(&path) {
+                Err(e) if Self::taken(&e) => {}
                 result => return result,
             }
+            #[cfg(test)]
+            lock_seam::found_taken(&path);
+            if Instant::now() >= deadline {
+                return Self::try_acquire(&path);
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 

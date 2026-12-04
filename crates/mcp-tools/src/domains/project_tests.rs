@@ -2040,6 +2040,31 @@ mod validation_tests {
 
     #[tokio::test]
     async fn test_project_tool_index_rejects_explicit_project_and_folder_mapping_conflict() {
+        // Binding a checkout writes `~/.contextstream/mappings.json`: the
+        // test runs again in a child process whose home is a temporary
+        // folder, and its body runs there only.
+        const CHILD: &str = "CONTEXTSTREAM_PROJECT_BINDING_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempdir().expect("home");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "domains::project::tests::validation_tests::test_project_tool_index_rejects_explicit_project_and_folder_mapping_conflict",
+                    "--nocapture",
+                ])
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let client = create_mock_client();
         let session = create_mock_session(&client);
         let stale_project_id = Uuid::new_v4();

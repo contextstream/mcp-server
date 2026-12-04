@@ -406,6 +406,13 @@ struct PendingScanPageReceipt {
     /// jobs settle on a later run records that selection then.
     #[serde(default)]
     selection_epoch: u64,
+    /// Sealed by a selection catch-up ([`SELECTION_CATCH_UP_ORIGIN`]). Whichever
+    /// run later settles it as failed, or into a Reset, treats it as the
+    /// catch-up's: it keeps the entry and the manifest, clears only the saved
+    /// server proof, and forces no rescan. Absent (false) in a receipt an
+    /// older release wrote, which keeps the Reset it had.
+    #[serde(default)]
+    selection_catch_up: bool,
 }
 
 struct BatchReceiptContext<'a> {
@@ -426,7 +433,11 @@ enum PendingScanReceiptReconcile {
     Applied {
         scan_complete: bool,
     },
-    Reset,
+    /// `selection_catch_up`: the reset receipt was sealed by a selection
+    /// catch-up, so the run that reset it keeps the catch-up's index.
+    Reset {
+        selection_catch_up: bool,
+    },
 }
 
 impl PendingScanReceiptReconcile {
@@ -3214,6 +3225,7 @@ impl ContextStreamClient {
                 job_paths: Some(Default::default()),
                 created_at: Utc::now().to_rfc3339(),
                 selection_epoch: 0,
+                selection_catch_up: false,
             });
             if receipt.manifest_scope != *scope || receipt.checkout_guard != guard {
                 return Err(Error::Validation(
@@ -3242,6 +3254,7 @@ impl ContextStreamClient {
         manifest_patch: Vec<HashManifestPatchEntry>,
         cursor_update: ScanCursorUpdate,
         scan_complete: bool,
+        selection_catch_up: bool,
     ) -> Result<Option<PendingScanPageReceipt>> {
         Self::update_pending_receipt(path, |current| {
             let Some(mut current) = current else {
@@ -3256,6 +3269,7 @@ impl ContextStreamClient {
             current.cursor_update = cursor_update;
             current.scan_complete = scan_complete;
             current.selection_epoch = LOCAL_INDEX_SELECTION_EPOCH;
+            current.selection_catch_up = selection_catch_up;
             Ok((Some(current.clone()), Some(current)))
         })
     }
@@ -8474,6 +8488,10 @@ impl ContextStreamClient {
         else {
             return Ok(PendingScanReceiptReconcile::None);
         };
+        // A catch-up's receipt keeps the catch-up's index whichever run
+        // settles it: its manifest is preserved, and a Reset says so.
+        let catch_up_receipt = receipt.selection_catch_up;
+        let preserve_manifest = preserve_manifest || catch_up_receipt;
         let cursor_valid = Self::pending_scan_receipt_cursor_is_valid(&receipt);
         if !Self::pending_scan_receipt_matches_scope(
             &receipt,
@@ -8498,7 +8516,9 @@ impl ContextStreamClient {
             if !preserve_manifest {
                 let _ = Self::reset_hash_manifest_scope(manifest_scope);
             }
-            return Ok(PendingScanReceiptReconcile::Reset);
+            return Ok(PendingScanReceiptReconcile::Reset {
+                selection_catch_up: catch_up_receipt,
+            });
         }
 
         let mut pending_jobs = Vec::new();
@@ -8522,7 +8542,9 @@ impl ContextStreamClient {
                         &receipt,
                         !preserve_manifest,
                     );
-                    return Ok(PendingScanReceiptReconcile::Reset);
+                    return Ok(PendingScanReceiptReconcile::Reset {
+                        selection_catch_up: catch_up_receipt,
+                    });
                 }
                 Err(error) if receipt.job_paths.is_some() && error.is_retryable() => {
                     tracing::debug!(%error, "Keeping known job paths protected after a transient status error");
@@ -8539,7 +8561,9 @@ impl ContextStreamClient {
                         &receipt,
                         !preserve_manifest,
                     );
-                    return Ok(PendingScanReceiptReconcile::Reset);
+                    return Ok(PendingScanReceiptReconcile::Reset {
+                        selection_catch_up: catch_up_receipt,
+                    });
                 }
                 PendingScanJobState::Pending => pending_jobs.push(*job_id),
                 PendingScanJobState::Completed => {
@@ -8626,7 +8650,9 @@ impl ContextStreamClient {
                     "Could not atomically retire terminal legacy scan receipt".to_string(),
                 ));
             }
-            return Ok(PendingScanReceiptReconcile::Reset);
+            return Ok(PendingScanReceiptReconcile::Reset {
+                selection_catch_up: catch_up_receipt,
+            });
         }
         if job_failed || !pending_jobs.is_empty() {
             let mut receipt = receipt;
@@ -8658,7 +8684,9 @@ impl ContextStreamClient {
                         "Could not remove settled ingest receipt".into(),
                     ));
                 }
-                return Ok(PendingScanReceiptReconcile::Reset);
+                return Ok(PendingScanReceiptReconcile::Reset {
+                    selection_catch_up: catch_up_receipt,
+                });
             }
             receipt.job_ids = pending_jobs;
             if let Some(jobs) = receipt.job_paths.as_mut() {
@@ -9168,11 +9196,15 @@ impl ContextStreamClient {
                 }));
             }
             PendingScanReceiptReconcile::Applied { .. } => {}
-            PendingScanReceiptReconcile::Reset => {
-                // A catch-up settles it as an automatic scan does: it keeps
-                // the working index it catches up, and sends only the files
-                // that are new or changed against the kept manifest.
-                if automatic_delta || selection_catch_up {
+            PendingScanReceiptReconcile::Reset {
+                selection_catch_up: catch_up_receipt,
+            } => {
+                // A catch-up, or any run settling a catch-up's receipt, does
+                // what an automatic scan does: it keeps the working index the
+                // catch-up caught up, and sends only the files that are new or
+                // changed against the kept manifest.
+                let keep_index = automatic_delta || selection_catch_up || catch_up_receipt;
+                if keep_index {
                     Self::clear_server_index_attestation(&params.path, project_id);
                 } else {
                     Self::clear_index_status(&params.path);
@@ -9180,7 +9212,7 @@ impl ContextStreamClient {
                 // A terminal legacy receipt needs a fresh local scan, not a
                 // destructive project re-root. Other machines and worktrees
                 // may still own valid overlays.
-                force |= !automatic_delta && !selection_catch_up;
+                force |= !keep_index;
             }
         }
         let scope = manifest_scope.clone();
@@ -10262,6 +10294,7 @@ impl ContextStreamClient {
                         manifest_patch,
                         cursor,
                         effective_scan_complete,
+                        selection_catch_up,
                     )
                     .map(|receipt| receipt.map(|receipt| (path, receipt)))
                 })
@@ -31649,6 +31682,7 @@ mod tests {
             job_paths: None,
             created_at: Utc::now().to_rfc3339(),
             selection_epoch: 0,
+            selection_catch_up: false,
         };
         (receipt_path, receipt)
     }
@@ -31787,7 +31821,10 @@ mod tests {
             )
             .await
             .expect("quiesce terminal legacy job");
-        assert!(matches!(completed, PendingScanReceiptReconcile::Reset));
+        assert!(matches!(
+            completed,
+            PendingScanReceiptReconcile::Reset { .. }
+        ));
         assert!(!receipt_path.exists());
         assert!(
             ContextStreamClient::read_hash_manifest_data(&receipt.manifest_scope)
@@ -32115,6 +32152,7 @@ mod tests {
             job_paths: None,
             created_at: Utc::now().to_rfc3339(),
             selection_epoch: 0,
+            selection_catch_up: false,
         };
         let receipt_path =
             ContextStreamClient::pending_scan_receipt_path(&root_text, project_id, workspace_id)

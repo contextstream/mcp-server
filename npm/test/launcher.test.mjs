@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-import { artifactFor, PACKAGE_VERSION } from "../launcher.mjs";
+import { artifactFor, PACKAGE_VERSION, RELEASE_ROOT } from "../launcher.mjs";
 
 const execFileAsync = promisify(execFile);
 const repositoryRoot = fileURLToPath(new URL("../..", import.meta.url));
@@ -118,6 +118,12 @@ test("platform map covers every published npm compatibility target", () => {
   assert.equal(artifactFor("darwin", "arm64").manifestKey, "darwin-arm64");
   assert.equal(artifactFor("win32", "x64").manifestKey, "win-x64");
   assert.throws(() => artifactFor("win32", "arm64"), /does not publish/u);
+});
+
+test("release files come from the bucket's own domain, not its rate-limited r2.dev address", () => {
+  // From one host, 10 of 25 downloads of the 44.8 MB 1.0.142 binary from r2.dev ran at 0.1 to 1 MB/s,
+  // slower than fetchBuffer's 30 s allow; the same file from cs.contextstream.io took under a second.
+  assert.equal(RELEASE_ROOT, "https://cs.contextstream.io/");
 });
 
 test("release mirror override requires the explicit test gate", integrationOptions, async (t) => {

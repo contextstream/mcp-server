@@ -5160,15 +5160,17 @@ mod tests {
         assert!(!args.contains(&UPDATE_PROJECT_RULES_ARGS));
     }
 
+    /// The release bucket through its own domain: its r2.dev address is rate-limited, and a
+    /// download from it often ran at 0.1 to 1 MB/s, slower than this update's 120 s allow.
     #[test]
     fn release_binary_url_pins_manifest_version() {
         assert_eq!(
             release_binary_url("0.5.46", "contextstream-mcp-win-x64.exe"),
-            "https://pub-68429b9f7857416c9484b75bf1887b96.r2.dev/mcp/v0.5.46/contextstream-mcp-win-x64.exe"
+            "https://cs.contextstream.io/mcp/v0.5.46/contextstream-mcp-win-x64.exe"
         );
         assert_eq!(
             release_binary_url("", "contextstream-mcp-win-x64.exe"),
-            "https://pub-68429b9f7857416c9484b75bf1887b96.r2.dev/mcp/latest/contextstream-mcp-win-x64.exe"
+            "https://cs.contextstream.io/mcp/latest/contextstream-mcp-win-x64.exe"
         );
     }
 

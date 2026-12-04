@@ -1,7 +1,8 @@
 //! Factory Droid, Qwen Code, Gemini CLI, GitHub Copilot CLI and Kimi Code
 //! behave as release 1.0.142 made them: what their session-start and prompt
 //! hooks write, how long they wait for a session's state another process
-//! holds, and what they leave behind when they stop waiting.
+//! holds, and what they leave behind when they stop waiting. Codex's answer
+//! to a prompt with nothing to add is pinned beside Droid's.
 //!
 //! The pinned values below are what 1.0.142's hooks give for the same input;
 //! the comment above each test says how to recompute them from that release.
@@ -259,9 +260,14 @@ fn hook_context() -> String {
 /// startup context) answers three recent decisions; every other request the
 /// hook context.
 fn api() -> String {
+    api_answering(hook_context())
+}
+
+/// [`api`], with `context` as the hook context.
+fn api_answering(context: String) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let context = Arc::new(Mutex::new(hook_context()));
+    let context = Arc::new(Mutex::new(context));
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let context = context.clone();
@@ -418,4 +424,184 @@ fn droid_with_its_rules_loaded_is_sent_what_1_0_142_sent() {
             "what Droid is sent at {name} changed"
         );
     }
+}
+
+/// Put ContextStream's rules in `editor`'s global rules file, as setup does.
+fn install_rules(home: &Home, editor: &str) {
+    let output = home.run(
+        &[
+            "update-rules",
+            "--scope=global",
+            &format!("--editors={editor}"),
+            &format!("--workspace-id={WORKSPACE}"),
+            "--workspace-name=Example Team",
+        ],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// `text` with the test's folders replaced by `<root>`, printed, and its
+/// size and SHA-256 digest as `"<bytes> <digest>"`.
+fn size_and_digest(home: &Home, name: &str, text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let root = home.home.parent().unwrap();
+    let mut text = text.to_string();
+    for form in [root.canonicalize().unwrap(), root.to_path_buf()] {
+        text = text.replace(&*form.to_string_lossy(), "<root>");
+    }
+    let found = hex::encode(Sha256::digest(text.as_bytes()));
+    println!("{name}: {} bytes, sha256 {found}\n{text}", text.len());
+    format!("{} {found}", text.len())
+}
+
+/// Droid with its rules loaded, in a Git checkout that is linked here (its
+/// own config names the checkout, the project and its repository's id) and
+/// has no `indexed-projects.json` entry, while the sync bridge runs (it holds
+/// its lock and its heartbeat is fresh): the session-start text says that
+/// the bridge uploads the checkout's changes, and is what 1.0.142 sent, byte
+/// for byte (the test's folders replaced by `<root>`). Printed with
+/// `--nocapture`.
+///
+/// The value is that of release 1.0.142; to recompute it, run that release's
+/// crates with this file, as for the first test.
+#[test]
+fn droid_in_a_checkout_the_sync_bridge_uploads_is_sent_what_1_0_142_sent() {
+    const SESSION_START: (usize, &str) = (
+        1905,
+        "1c4036cc1895a9c7f251cb6dedfeb360a8eb53666427b820e731b6a363a0c79c",
+    );
+    const FINGERPRINT: &str = "git-common-dir-v1:01234567-89ab-4cde-8fab-0123456789ab";
+    let home = Home::new();
+    install_rules(&home, "droid");
+    // A Git checkout whose repository carries its id...
+    let git = home.project.join(".git");
+    std::fs::create_dir_all(git.join("contextstream")).unwrap();
+    std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(
+        git.join("contextstream").join("repository-id"),
+        format!("{FINGERPRINT}\n"),
+    )
+    .unwrap();
+    // ...linked to the project by its own config.
+    std::fs::create_dir_all(home.project.join(".contextstream")).unwrap();
+    std::fs::write(
+        home.project.join(".contextstream").join("config.json"),
+        json!({
+            "checkout_root": home.project.canonicalize().unwrap(),
+            "workspace_id": WORKSPACE,
+            "project_id": PROJECT,
+            "repository_fingerprint": FINGERPRINT,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // A sync bridge that runs: its lock is held and its heartbeat is fresh.
+    let state = home.home.join(".contextstream");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(state.join("watch.lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    std::fs::write(
+        state.join("watch.heartbeat.json"),
+        json!({
+            "schema_version": 1,
+            "role": "hosted_sync_bridge",
+            "version": "1.0.142",
+            "pid": std::process::id(),
+            "owner_id": "01234567-89ab-4cde-8fab-0123456789ab",
+            "target_count": 1,
+            "refreshed_at": chrono::Utc::now().to_rfc3339(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let url = api();
+    let env = [
+        ("CONTEXTSTREAM_API_URL", url.as_str()),
+        ("CONTEXTSTREAM_WATCH", "1"),
+    ];
+    let client = &clients()[0];
+    let started = droid_text(&run_hook(
+        &home,
+        client.session_start,
+        &(client.start_input)(&home),
+        &env,
+    ));
+    fs2::FileExt::unlock(&lock).unwrap();
+    assert!(
+        started.contains("the sync bridge uploads its changes as you edit"),
+        "{started}"
+    );
+    assert_eq!(
+        size_and_digest(&home, "droid session start, synced", &started),
+        format!("{} {}", SESSION_START.0, SESSION_START.1),
+        "what Droid is sent at session start in a synced checkout changed"
+    );
+}
+
+/// What Codex 0.173.0 sends a `SessionStart` hook and a `UserPromptSubmit`
+/// hook (recorded; ids changed), as `tests/codex_session_hooks.rs` has them.
+fn codex_inputs(home: &Home) -> (Value, Value) {
+    let session = "01a23c0c-9b85-7f90-9634-7c3625339183";
+    let transcript = home.home.join(format!(
+        ".codex/sessions/2026/12/03/rollout-2026-12-03T13-16-28-{session}.jsonl"
+    ));
+    (
+        json!({"session_id": session, "transcript_path": transcript, "cwd": home.project,
+            "hook_event_name": "SessionStart", "model": "gpt-6.1-sol",
+            "permission_mode": "default", "source": "startup"}),
+        json!({"session_id": session, "turn_id": "01a23c0c-9bb2-7eb2-8f60-9c80aad2fb90",
+            "transcript_path": transcript, "cwd": home.project,
+            "hook_event_name": "UserPromptSubmit", "model": "gpt-6.1-sol",
+            "permission_mode": "default", "prompt": "Explain this module."}),
+    )
+}
+
+/// A session's first prompt whose hook has nothing to add (the rules are
+/// loaded and the API's hook context is empty) is answered as 1.0.142
+/// answered it: Droid with `{}`, as a client with hook names of its own is
+/// answered whenever the text is empty, and Codex with an empty
+/// `additionalContext`. Only Claude Code's prompt hook leaves an empty text
+/// out (`may_be_empty` in the prompt hook).
+///
+/// The answers are those of release 1.0.142; to check them, run that
+/// release's crates with this file, as for the first test.
+#[test]
+fn a_first_prompt_with_nothing_to_add_is_answered_as_1_0_142_answered_it() {
+    let url = api_answering(String::new());
+    let env = [("CONTEXTSTREAM_API_URL", url.as_str())];
+
+    let home = Home::new();
+    install_rules(&home, "droid");
+    let droid = &clients()[0];
+    run_hook(
+        &home,
+        droid.session_start,
+        &(droid.start_input)(&home),
+        &env,
+    );
+    let answer = run_hook(&home, droid.prompt, &(droid.prompt_input)(&home), &env);
+    println!("droid first prompt with nothing to add: {answer}");
+    assert_eq!(answer, json!({}), "droid");
+
+    let home = Home::new();
+    install_rules(&home, "codex");
+    let (start, prompt) = codex_inputs(&home);
+    run_hook(&home, "session-start", &start, &env);
+    let answer = run_hook(&home, "user-prompt-submit", &prompt, &env);
+    println!("codex first prompt with nothing to add: {answer}");
+    assert_eq!(
+        answer,
+        json!({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": ""}}),
+        "codex"
+    );
 }

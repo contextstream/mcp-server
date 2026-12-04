@@ -278,6 +278,21 @@ fn update_session_entry<T>(
     update_session_entry_within(key, None, update)
 }
 
+/// [`update_session_entry`] for a hook ahead of or after a tool call: it waits
+/// for the session's state no longer than the hook's budget for it
+/// ([`hook_state_wait`], or [`STANDING_LOCK_WAIT`] for the clients whose
+/// session-start and prompt hooks wait as released). `None`, and nothing
+/// changed, when another process holds the state past that: the hook records
+/// or shows nothing this time, and what waits is left for the next hook.
+fn update_session_entry_for_hook<T>(
+    input: &Value,
+    key: &str,
+    update: impl FnOnce(&mut MidRunSessionState) -> T,
+) -> Option<T> {
+    let wait = hook_state_wait(input).unwrap_or(STANDING_LOCK_WAIT);
+    update_session_entry_within(key, Some(wait), update)
+}
+
 /// [`update_session_entry`] for a hook with a time limit: with `wait`, `None`
 /// and nothing changed when another process holds the session's state for
 /// longer than that.
@@ -298,10 +313,11 @@ fn update_session_entry_within<T>(
     }
 }
 
-/// How long a session-start or prompt hook may still wait for the session's
-/// state: [`STANDING_LOCK_WAIT`] in all for one hook process, however many
-/// records it makes, so a state that another process holds costs the hook
-/// one wait and none of its text. `None` for Codex and for the clients with
+/// How long a hook may still wait for the session's state (a session-start
+/// or prompt hook, or one ahead of or after a tool call through
+/// [`update_session_entry_for_hook`]): [`STANDING_LOCK_WAIT`] in all for one
+/// hook process, however many records it makes, so a state that another
+/// process holds costs the hook one wait and none of its text. `None` for Codex and for the clients with
 /// hook names of their own (`super::host`), whose hooks wait as released.
 /// The session-start hook's init gate and the prompt hook's record on a live
 /// run's state take their waits from the same budget.
@@ -346,7 +362,7 @@ pub(crate) fn claim_once_per_session(input: &Value, cwd: &str, token: &str) -> b
     {
         return false;
     }
-    update_session_entry(&key, |entry| claim_once(entry, token)).unwrap_or(false)
+    update_session_entry_for_hook(input, &key, |entry| claim_once(entry, token)).unwrap_or(false)
 }
 
 fn claim_once(entry: &mut MidRunSessionState, token: &str) -> bool {
@@ -364,7 +380,9 @@ pub(crate) fn record_self_authored_title(input: &Value, cwd: &str, title: &str) 
         return;
     }
     let key = session_state_key(input, cwd);
-    let _ = update_session_entry(&key, |entry| remember_self_authored_title(entry, title));
+    let _ = update_session_entry_for_hook(input, &key, |entry| {
+        remember_self_authored_title(entry, title)
+    });
 }
 
 fn remember_self_authored_title(entry: &mut MidRunSessionState, title: &str) {
@@ -836,7 +854,7 @@ pub(crate) fn observe_tool_args(input: &Value, cwd: &str, tool_args: &Value) {
     else {
         return;
     };
-    let _ = update_session_entry(&key, |entry| {
+    let _ = update_session_entry_for_hook(input, &key, |entry| {
         if entry.observed_project_id.is_none() {
             entry.observed_workspace_id = Some(workspace_id);
             entry.observed_project_id = Some(project_id);
@@ -1780,7 +1798,7 @@ pub(crate) fn record_tool_result_delivery(input: &Value, cwd: &str, tool_respons
         return;
     }
     let key = session_state_key(input, cwd);
-    let _ = update_session_entry(&key, |entry| {
+    let _ = update_session_entry_for_hook(input, &key, |entry| {
         for id in ids {
             push_bounded(&mut entry.delivered_notice_ids, id, MAX_DELIVERED_IDS);
         }
@@ -1957,7 +1975,8 @@ pub(crate) fn record_progress_answer(
         return;
     }
     let key = session_state_key(input, cwd);
-    let _ = update_session_entry(&key, |entry| apply_progress_finding(entry, finding));
+    let _ =
+        update_session_entry_for_hook(input, &key, |entry| apply_progress_finding(entry, finding));
 }
 
 /// One delivery the poll found waiting.
@@ -2172,7 +2191,9 @@ pub(crate) fn notice_for_hook(input: &Value, cwd: &str, editor: &str) -> Option<
             return None;
         }
     }
-    let (notices, start_poll, first_poll) = update_session_entry(&key, |entry| {
+    // A state another process holds past the hook's wait shows nothing now:
+    // what waits stays for the next hook.
+    let (notices, start_poll, first_poll) = update_session_entry_for_hook(input, &key, |entry| {
         claim_for_hook(entry, now_ms, interval_ms, cwd)
     })?;
     if start_poll {

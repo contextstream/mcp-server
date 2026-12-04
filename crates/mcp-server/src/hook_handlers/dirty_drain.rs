@@ -3172,20 +3172,28 @@ pub async fn observe_shell_changes(cwd: &str, budget: Duration, always_flush: bo
 /// Cooldown-bypassed, root-scoped synchronous drain for the pre-search hook.
 ///
 /// Flushes pending edits for tracked roots under `root` on the synchronous
-/// commit lane so a search issued immediately afterwards sees them. Bounded by
-/// `budget` and fails open (just returns) on timeout, so it never blocks the
-/// tool it runs ahead of.
+/// commit lane so a search issued immediately afterwards sees them. The drain
+/// is bounded by `budget`, and the wait for uploads in flight and the drain
+/// together by `SEARCH_DRAIN_LIMIT`; it fails open (just returns) at its
+/// deadline, so it never blocks the tool it runs ahead of.
 pub async fn drain_now_sync(root: &str, budget: Duration) {
     let root = root.trim();
     if root.is_empty() {
         return;
     }
     let filter = PathBuf::from(root);
+    // One deadline for the wait and the drain: each with a budget of its own,
+    // they ran 5.5 s, past the 5 s a client gives the hook this runs in.
+    let deadline = Instant::now() + SEARCH_DRAIN_LIMIT;
     // An edit's upload runs beside the session (`post_tool_use`'s detached
-    // sender). A search that follows the edit waits here for it, as long as
-    // the edit itself used to wait, so it still finds what was just written.
-    wait_for_uploads_in_flight(&filter, budget.max(IN_FLIGHT_SEARCH_WAIT)).await;
-    off_runtime(budget, move || async move {
+    // sender). A search that follows the edit waits here for it, so it still
+    // finds what was just written.
+    wait_for_uploads_in_flight(&filter, SEARCH_DRAIN_LIMIT).await;
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return;
+    }
+    off_runtime(budget.min(left), move || async move {
         drain_tracked_roots(Some(&filter), true).await;
     })
     .await;
@@ -3194,8 +3202,11 @@ pub async fn drain_now_sync(root: &str, budget: Duration) {
 /// How often a wait for an upload in flight looks at the ledger again.
 const IN_FLIGHT_POLL: Duration = Duration::from_millis(25);
 
-/// Give a pending upload time to finish without blocking search indefinitely.
-const IN_FLIGHT_SEARCH_WAIT: Duration = Duration::from_secs(4);
+/// The most the hook ahead of a search spends in [`drain_now_sync`]: waiting
+/// for an upload in flight, then sending what waits. Under the 5 s a client
+/// gives a `PreToolUse` hook, with room for the hook's start and the rest of
+/// its work. What is not sent by then waits for the next drain.
+const SEARCH_DRAIN_LIMIT: Duration = Duration::from_secs(3);
 
 /// How long one look at the ledger for uploads in flight waits for another
 /// process that holds it. A search looks again until its budget runs out.

@@ -130,11 +130,11 @@ impl FakeApi {
         self.asked().into_iter().map(|asked| asked.path).collect()
     }
 
-    /// Wait, at most a quarter of a minute, until the API has received
-    /// `reports` reports: a sign of life is started and never waited on, so
-    /// it arrives when it arrives.
+    /// Wait, at most a minute, until the API has received `reports` reports:
+    /// a sign of life is started and never waited on, so it arrives when it
+    /// arrives, which on a busy host can be late.
     fn wait_for_reports(&self, reports: usize) {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while self.reports().len() < reports && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -643,8 +643,9 @@ async fn check_delivery_frames(action: &str) {
     let result = if action == "get" {
         progress(get).await
     } else {
-        // A report can start a background read and a later report collects it.
-        tokio::time::timeout(Duration::from_secs(10), async {
+        // A report can start a background read and a later report collects
+        // it. The bound only catches a read that never comes.
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let result = progress(report.clone()).await;
                 if result["content"][0]["text"]
@@ -1083,8 +1084,8 @@ fn nothing_is_asked_for_a_workspace_the_setting_does_not_name() {
         }
         // Completion of help does not join the report's delivery reader.
         // Wait for the expected requests themselves (one read per caller)
-        // before inspecting the trace.
-        let deadline = Instant::now() + Duration::from_secs(15);
+        // before inspecting the trace, a minute at most.
+        let deadline = Instant::now() + Duration::from_secs(60);
         let delivery_reads = || {
             api.paths()
                 .iter()

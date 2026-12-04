@@ -21,6 +21,11 @@ use sha2::{Digest, Sha256};
 const TEST_SESSION_ID: &str = "550e8400-e29b-41d4-a716-446655440001";
 const TEST_NOTICE_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
 
+/// How long a hook run through a shell may take here: it answers at once,
+/// which a busy host may stretch to seconds, so the limit only catches a
+/// hang.
+const SHELL_RUN_LIMIT: Duration = Duration::from_secs(60);
+
 fn sha256_hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let digest = Sha256::digest(bytes);
@@ -50,7 +55,7 @@ fn managed_binary_path_in_home(home: &Path) -> PathBuf {
 fn install_helper_in_home(home: &Path) -> PathBuf {
     let dst = managed_binary_path_in_home(home);
     std::fs::create_dir_all(dst.parent().expect("bin parent")).expect("create bin dir");
-    std::fs::copy(env!("CARGO_BIN_EXE_contextstream-mcp"), &dst).expect("copy helper binary");
+    copy_binary_outside_this_process(Path::new(env!("CARGO_BIN_EXE_contextstream-mcp")), &dst);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -59,6 +64,31 @@ fn install_helper_in_home(home: &Path) -> PathBuf {
         std::fs::set_permissions(&dst, perms).expect("chmod helper");
     }
     dst
+}
+
+/// Copy the built binary to `dest` in a child process (`cp`), so no
+/// descriptor writing the copy is ever open in this test process, where
+/// another test's fork could inherit it until that child runs its own
+/// program, and running the copy would fail with "Text file busy"
+/// (ETXTBSY) meanwhile: for longer the busier the host.
+#[cfg(unix)]
+fn copy_binary_outside_this_process(src: &Path, dest: &Path) {
+    let status = Command::new("cp")
+        .arg(src)
+        .arg(dest)
+        .status()
+        .expect("run cp");
+    assert!(
+        status.success(),
+        "cp {} {}: {status}",
+        src.display(),
+        dest.display()
+    );
+}
+
+#[cfg(not(unix))]
+fn copy_binary_outside_this_process(src: &Path, dest: &Path) {
+    std::fs::copy(src, dest).expect("copy binary");
 }
 
 fn run_cli(home: &Path, cwd: &Path, args: &[&str]) -> Output {
@@ -309,7 +339,10 @@ fn real_binary_in_space_and_apostrophe_path_forwards_stdin_and_emits_empty_and_p
         .join("O'Brien's Tools");
     std::fs::create_dir_all(&tricky_dir).expect("tricky dir");
     let tricky_bin = tricky_dir.join(exe_name);
-    std::fs::copy(env!("CARGO_BIN_EXE_contextstream-mcp"), &tricky_bin).expect("copy binary");
+    copy_binary_outside_this_process(
+        Path::new(env!("CARGO_BIN_EXE_contextstream-mcp")),
+        &tricky_bin,
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -374,7 +407,7 @@ fn real_binary_in_space_and_apostrophe_path_forwards_stdin_and_emits_empty_and_p
             command_str,
             &workdir,
             &input,
-            Duration::from_secs(10),
+            SHELL_RUN_LIMIT,
             &env_pairs,
             false,
         )
@@ -403,7 +436,7 @@ fn real_binary_in_space_and_apostrophe_path_forwards_stdin_and_emits_empty_and_p
             command_str,
             &workdir,
             &input,
-            Duration::from_secs(10),
+            SHELL_RUN_LIMIT,
             &env_pairs,
             false,
         )
@@ -428,7 +461,7 @@ fn real_binary_in_space_and_apostrophe_path_forwards_stdin_and_emits_empty_and_p
             command_str,
             &workdir,
             &input,
-            Duration::from_secs(10),
+            SHELL_RUN_LIMIT,
             &env_pairs,
             false,
         )
@@ -450,7 +483,7 @@ fn real_binary_in_space_and_apostrophe_path_forwards_stdin_and_emits_empty_and_p
             &broken_1_0_71,
             &workdir,
             &input,
-            Duration::from_secs(10),
+            SHELL_RUN_LIMIT,
             &env_pairs,
             true,
         )

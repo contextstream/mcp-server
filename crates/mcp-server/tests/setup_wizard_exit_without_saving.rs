@@ -334,7 +334,9 @@ def active_item(raw_slice):
     matches = ITEM_RE.findall(strip_ansi(raw_slice))
     return matches[-1].strip() if matches else None
 
-def read_until(substr, require_menu=False, timeout=15.0):
+# The waits below only catch a wizard that never gets there: a busy host
+# may take seconds to draw a prompt or to answer a key.
+def read_until(substr, require_menu=False, timeout=60.0):
     global transcript
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -369,7 +371,9 @@ for kind, prompt_sub, target in steps:
                 break
             step_pos = len(transcript)
             os.write(fd, b"\x1b[B")
-            deadline = time.monotonic() + 2.0
+            # Wait for the redraw before the next key: a key sent before it
+            # would move the highlight past the item.
+            deadline = time.monotonic() + 30.0
             while time.monotonic() < deadline:
                 r, _, _ = select.select([fd], [], [], 0.05)
                 if r:
@@ -387,7 +391,7 @@ for kind, prompt_sub, target in steps:
         cursor = len(transcript)
         os.write(fd, b"\r")
 
-deadline = time.monotonic() + 20.0
+deadline = time.monotonic() + 60.0
 pty_open = True
 while time.monotonic() < deadline:
     if pty_open:

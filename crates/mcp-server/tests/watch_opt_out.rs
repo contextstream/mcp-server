@@ -188,7 +188,9 @@ fn without_the_opt_out_a_refresh_starts_a_watcher_this_test_sees() {
         None,
     );
     assert!(output.status.success(), "{}", said(&output));
-    let started = watchers::wait_for_watcher(&machine.home, Duration::from_secs(10));
+    // The watcher is detached and shows up when the host runs it: a minute
+    // at most, which only a hang uses up.
+    let started = watchers::wait_for_watcher(&machine.home, Duration::from_secs(60));
     assert!(
         !started.is_empty(),
         "no watcher started:\n{}",
@@ -250,7 +252,9 @@ fn watch_enabled_false_is_an_opt_out_too() {
             .stderr(Stdio::null())
             .spawn()
             .expect("start watch");
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        // It declines and exits at once, which a busy host may stretch to
+        // seconds; the bound only catches a watcher that runs on.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         let status = loop {
             if let Some(status) = watch.try_wait().expect("try_wait") {
                 break Some(status);

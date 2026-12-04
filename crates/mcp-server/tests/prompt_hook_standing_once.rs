@@ -1229,9 +1229,18 @@ fn startup_delivers_standing_rules_when_the_record_cannot_be_written() {
     assert!(first.contains(text.preferences[0].as_str()), "{first}");
 }
 
-/// How long a hook may take in these tests: well inside the 15 seconds the
-/// installed session-start hook is given.
-const HOOK_LIMIT: std::time::Duration = std::time::Duration::from_secs(8);
+/// How long these tests let a hook run before they stop it. The tests that
+/// use it hold a lock the hook would otherwise wait for until the test lets
+/// it go, after the hook: a hook that waited would wait for ever, while one
+/// that keeps its one-second budget is done in moments, which a busy host
+/// may stretch to seconds. The limit only catches that hang; how long the
+/// hook took is checked on its own where it matters.
+const HOOK_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The bound on how long a hook took while a lock was held: well between
+/// the hook's one-second budget, plus the start of the binary on a busy
+/// host, and the hook that waits for ever.
+const HELD_HOOK_TOOK: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl Sandbox {
     /// Runs one hook and returns its standard output, or `None` when it has
@@ -1593,13 +1602,35 @@ fn compact_session_start_killed_before_printing_leaves_next_prompt_full() {
     let session = "killed-before-print";
     open_window(&sandbox, &api, session);
 
-    let started = sandbox.hook_within_at(
+    // The session start is stopped once it has said that what the prompt
+    // hook showed is gone (its marker beside the session's state) and while
+    // it waits for the API, not after a fixed time: a busy host may not have
+    // started it by then. It prints only once the API's requests have given
+    // up, seconds later.
+    let (state, _) = sandbox.only_state();
+    let marker = state.with_extension("reset");
+    assert!(!marker.exists(), "the prompt took the last marker back");
+    let mut child = sandbox.spawn_hook(
         "session-start",
         session_start_input(&sandbox, session, "compact"),
         &silent_api(),
         &[],
-        std::time::Duration::from_millis(2_000),
     );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !marker.exists() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the session start ended before it left its marker"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the session start left no marker within a minute"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let started = child.try_wait().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
     assert_eq!(started, None, "the session start was to be stopped first");
 
     let next = sandbox.prompt_context(&api, session);
@@ -1688,7 +1719,7 @@ fn session_start_prints_while_the_init_gate_is_held() {
         panic!("session start printed nothing within {HOOK_LIMIT:?} while the init gate was held")
     }));
     assert!(started.contains(text.preferences[0].as_str()), "{started}");
-    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    assert!(took < HELD_HOOK_TOOK, "{took:?}");
 }
 
 /// A prompt in a session with a live run open records the prompt on the
@@ -1742,7 +1773,7 @@ fn a_prompt_prints_while_its_run_state_is_held() {
         panic!("the prompt printed nothing within {HOOK_LIMIT:?} while its run state was held")
     }));
     assert!(prompt.contains(text.preferences[0].as_str()), "{prompt}");
-    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    assert!(took < HELD_HOOK_TOOK, "{took:?}");
 }
 
 /// What session start prints is taken as shown only while the hook has

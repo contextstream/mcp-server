@@ -1,11 +1,12 @@
 //! A hook that runs ahead of the agent's tool call keeps to its budget while
-//! another process holds the machine's local index state, and says what it
-//! says without the state held.
+//! another process holds the machine's local index state, or sends an edit
+//! of the checkout, or git does not answer; and says what it says without
+//! the state held.
 #![cfg(unix)]
 
 use axum::{routing::any, Router};
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -100,9 +101,30 @@ async fn quick_api() -> String {
 }
 
 /// Run the `PreToolUse` hook in `home` for a ContextStream search the agent
-/// is about to make in the checkout: what it printed, and how long it took.
+/// is about to make in the checkout: what it printed, and how long its
+/// process ran.
 fn pre_search_hook(home: &Path, root: &Path, api_url: &str) -> (Output, Duration) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"))
+    pre_search_hook_with_path(home, root, api_url, None)
+}
+
+/// [`pre_search_hook`], with `bin` first on the hook's `PATH`.
+fn pre_search_hook_with_path(
+    home: &Path,
+    root: &Path,
+    api_url: &str,
+    bin: Option<&Path>,
+) -> (Output, Duration) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"));
+    if let Some(bin) = bin {
+        let path = std::env::var_os("PATH")
+            .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+            .unwrap_or_default();
+        command.env(
+            "PATH",
+            std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(path)).unwrap(),
+        );
+    }
+    let mut child = command
         .args(["hook", "pre-tool-use"])
         .current_dir(root)
         .env("HOME", home)
@@ -131,8 +153,25 @@ fn pre_search_hook(home: &Path, root: &Path, api_url: &str) -> (Output, Duration
         .unwrap()
         .write_all(input.to_string().as_bytes())
         .unwrap();
-    let output = child.wait_with_output().unwrap();
-    (output, started.elapsed())
+    // The output is read beside the process, so a full pipe never holds it
+    // up, and the time is the process's own: until it ends.
+    let read = |mut pipe: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
+        })
+    };
+    let stdout = read(Box::new(child.stdout.take().unwrap()));
+    let stderr = read(Box::new(child.stderr.take().unwrap()));
+    let status = child.wait().unwrap();
+    let took = started.elapsed();
+    let output = Output {
+        status,
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
+    };
+    (output, took)
 }
 
 fn printed(output: &Output) -> Value {
@@ -190,4 +229,126 @@ async fn a_pre_search_drain_keeps_the_hooks_budget_while_the_index_registry_is_h
         "the hook took {took:?} with the registry held"
     );
     assert_eq!(printed(&with_registry_held), printed(&with_registry_free));
+}
+
+/// A home of its own in which another process is sending the checkout's
+/// edit of `lib.rs` (its reservation in the change ledger is open, and that
+/// process, this test's, lives), and an edit of `other.rs` waits to be sent.
+fn home_with_an_upload_on_its_way(home: &Path, root: &Path) {
+    let state = home.join(".contextstream");
+    std::fs::create_dir_all(&state).unwrap();
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let root_key = root.to_string_lossy().into_owned();
+    let sending = root.join("lib.rs").to_string_lossy().into_owned();
+    let waiting = root.join("other.rs").to_string_lossy().into_owned();
+    let (sending_version, waiting_version) = (
+        "77777777-7777-4777-8777-777777777777",
+        "88888888-8888-4888-8888-888888888888",
+    );
+    let files = json!({
+        sending.as_str(): {"version": sending_version, "modified_at": now},
+        waiting.as_str(): {"version": waiting_version, "modified_at": now},
+    });
+    let on_its_way = json!({ sending.as_str(): sending_version });
+    std::fs::write(
+        state.join("dirty-files.json"),
+        serde_json::to_vec_pretty(&json!({
+            "workspaces": {
+                root_key: {
+                    "updated_at": now,
+                    "generation": "66666666-6666-4666-8666-666666666666",
+                    "files": files,
+                    "pending_submissions": {
+                        "99999999-9999-4999-8999-999999999999": {
+                            "project_id": PROJECT_ID,
+                            "workspace_id": WORKSPACE_ID,
+                            "job_ids": [],
+                            "path_versions": on_its_way,
+                            "origin": "dirty_drain",
+                            "mode": "targeted",
+                            "jobs_completed": false,
+                            "reserved": true,
+                            "owner_pid": std::process::id(),
+                            "submitted_at": now,
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+/// Put a stand-in for git in `bin`: each call waits until `gate` exists
+/// (two minutes at most), then the machine's git answers.
+fn git_that_waits_for(bin: &Path, gate: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let real_git = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .expect("git is installed");
+    std::fs::create_dir_all(bin).unwrap();
+    let stand_in = bin.join("git");
+    std::fs::write(
+        &stand_in,
+        format!(
+            "#!/bin/sh\ni=0\nwhile [ ! -e '{}' ] && [ $i -lt 1200 ]; do sleep 0.1; i=$((i+1)); done\nexec '{}' \"$@\"\n",
+            gate.display(),
+            real_git.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Another process is sending an edit of the checkout, a second edit waits,
+/// another process holds the machine's index registry, and git does not
+/// answer. Before a ContextStream search the hook waits for the upload on
+/// its way, then sends what waits, all within one budget: its process ends
+/// well within the 5 s a client gives it, whatever the drain is still
+/// waiting for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pre_search_hook_ends_within_its_budget_while_an_upload_is_on_its_way() {
+    let api_url = quick_api().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = bound_checkout(&dir.path().join("repo"));
+    std::fs::write(root.join("other.rs"), "pub fn other() {}\n").unwrap();
+    let home = dir.path().join("home");
+    home_with_an_upload_on_its_way(&home, &root);
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(
+            home.join(".contextstream")
+                .join(".indexed-projects.json.lock"),
+        )
+        .unwrap();
+    fs2::FileExt::try_lock_exclusive(&held).expect("the other process takes the registry");
+    let gate = dir.path().join("git-may-answer");
+    let bin = dir.path().join("bin");
+    git_that_waits_for(&bin, &gate);
+
+    let (output, took) = pre_search_hook_with_path(&home, &root, &api_url, Some(&bin));
+    std::fs::write(&gate, b"").unwrap();
+    drop(held);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // A hook that waited for the upload with a budget of its own, and then
+    // drained with another, ran at least 4 s for the wait alone (and 1.5 s
+    // more for the drain): the bound sits below that, and leaves a busy host
+    // room over the hook's budget.
+    assert!(
+        took < Duration::from_secs(4),
+        "the hook's process ran {took:?} with an upload on its way"
+    );
 }

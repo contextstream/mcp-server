@@ -11810,6 +11810,69 @@ mod scope_widening_tests {
         }
     }
 
+    /// Hybrid takes its symbol fallback (keyword first, then refactor) for a
+    /// qualified name whose part is written in camelCase (`Lock::lockKey`,
+    /// `Session::saveDraft`), as it does for one whose part holds `_`
+    /// (`Lock::lock_key`). A plain two-word query keeps the hybrid search and
+    /// never asks refactor.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hybrid_takes_the_symbol_fallback_for_a_camel_case_qualified_name() {
+        for (query, symbol) in [
+            ("Lock::lockKey", true),
+            ("Session::saveDraft", true),
+            ("Lock::lock_key", true),
+            ("retry budget", false),
+        ] {
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let server = RoutedServer::spawn(Box::new(move |line, _| {
+                if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                    return (200, project_body(project, workspace));
+                }
+                let empty = json!({"results": [], "total": 0, "query_time_ms": 9,
+                                   "project_index_state": "ready", "scope_valid": true});
+                if line.contains("/search/refactor") {
+                    return (
+                        200,
+                        json!({"results": [{"id": "src/lock.rs#3", "file_path": "src/lock.rs",
+                                            "start_line": 3, "end_line": 3,
+                                            "content": "    self.lock_key()", "score": 1.0}],
+                               "total": 1, "query_time_ms": 9, "has_more": false,
+                               "project_index_state": "ready", "scope_valid": true})
+                        .to_string(),
+                    );
+                }
+                if line.contains("/search/") {
+                    return (200, empty.to_string());
+                }
+                (404, json!({"error": "not found"}).to_string())
+            }));
+            let (tool, session) = gateway_tool(&server.base_url);
+            session
+                .update_scope(Some(workspace), Some(project), None)
+                .await;
+            let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(json!({"query": query, "mode": "hybrid"}))
+            })
+            .await
+            .expect("the search answers");
+            let text = text_of(&result);
+            let asked_refactor = server
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(line, _)| line.contains("/search/refactor"));
+            assert_eq!(asked_refactor, symbol, "{query}: {text}");
+            if symbol {
+                let header = text
+                    .lines()
+                    .find(|line| line.contains(&format!("for \"{query}\"")))
+                    .unwrap_or_else(|| panic!("{query}: {text}"));
+                assert!(header.contains("(refactor"), "{query}: {header}");
+            }
+        }
+    }
+
     /// A paths page the server says is the last does not offer a next one;
     /// a structured page cut for size points its next offset at the first
     /// row it left out.

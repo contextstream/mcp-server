@@ -13730,37 +13730,16 @@ fn should_retry_keyword_with_symbol_modes(query: &str) -> bool {
     is_identifier_query(query) || looks_like_symbol_anchor_query(query)
 }
 
-fn maybe_trigger_targeted_reingest(
-    client: &ContextStreamClient,
-    workspace_id: Option<Uuid>,
-    resolved_project_id: Option<Uuid>,
-    checkout_root: Option<&str>,
-    local_probe: Option<&LocalPathProbe>,
-    index_health: Option<&IndexHealth>,
-) -> Option<String> {
-    let local_probe = local_probe?;
-    let index_health = index_health?;
-    if !index_health.should_refresh() {
-        return None;
-    }
-    let project_id = resolved_project_id?;
-    let checkout_root = checkout_root?;
-    let bound_workspace_id =
-        mcp_session::auto_init::checkout_binding_workspace(checkout_root, project_id)?;
-    if workspace_id.is_some_and(|hinted| hinted != bound_workspace_id) {
-        return None;
-    }
-    match ContextStreamClient::targeted_text_file_decision(
-        checkout_root,
-        &local_probe.absolute_path,
-    ) {
-        TargetedFileDecision::Upload(_) | TargetedFileDecision::Delete(_) => {}
-        TargetedFileDecision::Reject => return None,
-    }
-
-    let client = client.clone();
-    let path_for_log = checkout_root.to_string();
-    let target_path = local_probe.absolute_path.clone();
+/// Send the file at `target_path` of the checkout at `path_for_log` again,
+/// in the background, once its binding to the project and workspace is
+/// checked again.
+fn spawn_targeted_reingest(
+    client: ContextStreamClient,
+    project_id: Uuid,
+    bound_workspace_id: Uuid,
+    path_for_log: String,
+    target_path: String,
+) {
     tokio::spawn(async move {
         let Some(_) = validated_checkout_content_workspace(
             &client,
@@ -13816,6 +13795,43 @@ fn maybe_trigger_targeted_reingest(
             }
         }
     });
+}
+
+fn maybe_trigger_targeted_reingest(
+    client: &ContextStreamClient,
+    workspace_id: Option<Uuid>,
+    resolved_project_id: Option<Uuid>,
+    checkout_root: Option<&str>,
+    local_probe: Option<&LocalPathProbe>,
+    index_health: Option<&IndexHealth>,
+) -> Option<String> {
+    let local_probe = local_probe?;
+    let index_health = index_health?;
+    if !index_health.should_refresh() {
+        return None;
+    }
+    let project_id = resolved_project_id?;
+    let checkout_root = checkout_root?;
+    let bound_workspace_id =
+        mcp_session::auto_init::checkout_binding_workspace(checkout_root, project_id)?;
+    if workspace_id.is_some_and(|hinted| hinted != bound_workspace_id) {
+        return None;
+    }
+    match ContextStreamClient::targeted_text_file_decision(
+        checkout_root,
+        &local_probe.absolute_path,
+    ) {
+        TargetedFileDecision::Upload(_) | TargetedFileDecision::Delete(_) => {}
+        TargetedFileDecision::Reject => return None,
+    }
+
+    spawn_targeted_reingest(
+        client.clone(),
+        project_id,
+        bound_workspace_id,
+        checkout_root.to_string(),
+        local_probe.absolute_path.clone(),
+    );
 
     Some(format!(
         "Detected index drift for local path `{}`; scheduled a checkout-validated exact-path repair on `{}`. Retry this search shortly.",

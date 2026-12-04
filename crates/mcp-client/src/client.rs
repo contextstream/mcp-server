@@ -10333,6 +10333,24 @@ impl ContextStreamClient {
             } else {
                 Self::clear_index_status(&params.path);
             }
+            // A catch-up drops its own failed receipt and keeps the manifest:
+            // the files its failed jobs did not index are still new or changed
+            // against it, so whichever run comes next (the keeper's too) sends
+            // just those, instead of settling the receipt into a Reset that
+            // removes the entry and sends every file again.
+            if selection_catch_up {
+                if let Some((receipt_path, receipt)) = pending_scan_receipt.as_ref() {
+                    let (receipt_path, receipt_id) = (receipt_path.clone(), receipt.receipt_id);
+                    let _ = ingest_lease
+                        .run_blocking(move || {
+                            Ok::<_, Error>(Self::remove_pending_scan_receipt(
+                                &receipt_path,
+                                Some(receipt_id),
+                            ))
+                        })
+                        .await;
+                }
+            }
             if let Some(error) = halted {
                 return Err(error);
             }

@@ -487,7 +487,8 @@ async fn setup_yes_rerun_on_healthy_indexed_project_is_quiet_and_mutates_nothing
                 canonical_project.to_string_lossy().to_string(): {
                     "project_id": PROJECT_ID,
                     "indexed_at": chrono::Utc::now().to_rfc3339(),
-                    "indexed_commit": head_sha
+                    "indexed_commit": head_sha,
+                    "selection_epoch": mcp_client::client::LOCAL_INDEX_SELECTION_EPOCH
                 }
             }
         }))

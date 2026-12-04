@@ -9649,7 +9649,7 @@ impl ContextStreamClient {
                     if scan_complete {
                         // Startup uses local coverage to decide when to repair.
                         // Keep it fresh while the saved generation proof remains separate.
-                        Self::write_index_status(&params.path, project_id);
+                        Self::write_scanned_index_status(&params.path, project_id);
                     }
                 }
                 on_progress(IngestProgressEvent::Complete {
@@ -10301,7 +10301,7 @@ impl ContextStreamClient {
                     Some(attestation) => {
                         Self::write_verified_index_status(&params.path, project_id, &attestation)
                     }
-                    None => Self::write_index_status(&params.path, project_id),
+                    None => Self::write_scanned_index_status(&params.path, project_id),
                 }
             }
             let _ = Self::merge_hash_manifest_data_three_way(
@@ -12722,12 +12722,14 @@ impl ContextStreamClient {
 
     /// Check if a project folder is already indexed locally.
     /// Returns true only when the folder has a committed indexed_at timestamp
-    /// that is less than 48 hours old. An in-progress marker is not ready.
+    /// that is less than 48 hours old, written by a complete scan under the
+    /// current file selection ([`LOCAL_INDEX_SELECTION_EPOCH`]). An
+    /// in-progress marker is not ready.
     pub fn is_project_indexed(folder_path: &str) -> bool {
         let Some((_, info)) = Self::best_local_index_entry(folder_path) else {
             return false;
         };
-        Self::index_entry_is_ready(&info)
+        Self::index_entry_is_ready(&info) && Self::index_entry_covers_current_selection(&info)
     }
 
     /// Return the locally tracked project_id for a folder with a committed ready index.
@@ -12808,7 +12810,10 @@ impl ContextStreamClient {
         {
             return false;
         }
-        if info.get("indexing_started_at").is_some() || !Self::index_entry_is_ready(&info) {
+        if info.get("indexing_started_at").is_some()
+            || !Self::index_entry_is_ready(&info)
+            || !Self::index_entry_covers_current_selection(&info)
+        {
             return false;
         }
         if let Some(current_head) = Self::git_head_sha(folder_path) {
@@ -12875,6 +12880,15 @@ impl ContextStreamClient {
             .is_some_and(|secs| secs <= LOCAL_INDEX_READY_MAX_AGE_SECS)
     }
 
+    /// Whether the entry was written by a complete scan under the current file
+    /// selection. The folder's project is still known from an older entry
+    /// (`indexed_project_id_for_folder`); only its coverage is not trusted.
+    fn index_entry_covers_current_selection(info: &serde_json::Value) -> bool {
+        info.get("selection_epoch")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|epoch| epoch >= LOCAL_INDEX_SELECTION_EPOCH)
+    }
+
     fn index_entry_is_recently_started(info: &serde_json::Value) -> bool {
         Self::index_entry_age_secs(info, "indexing_started_at")
             .map(|secs| secs <= LOCAL_INDEXING_STARTED_TRACK_SECS)
@@ -12887,7 +12901,19 @@ impl ContextStreamClient {
 
     /// Write/update the local indexed-projects.json file to track which projects have been indexed.
     /// This is best-effort — errors are logged but do not fail the operation.
+    /// It keeps the entry's selection epoch as it was: only a complete scan of
+    /// the checkout records one ([`Self::write_scanned_index_status`]).
     pub fn write_index_status(folder_path: &str, project_id: Uuid) {
+        Self::write_local_index_status(folder_path, project_id, false);
+    }
+
+    /// [`Self::write_index_status`] after a complete scan of the checkout,
+    /// which also records the file selection it scanned under.
+    fn write_scanned_index_status(folder_path: &str, project_id: Uuid) {
+        Self::write_local_index_status(folder_path, project_id, true);
+    }
+
+    fn write_local_index_status(folder_path: &str, project_id: Uuid, scanned: bool) {
         // Local-ingest completion: record the timestamp AND the git HEAD that was
         // just indexed. The API-backfill path (`write_index_status_at`) does NOT
         // record a commit, since local HEAD may differ from what the backend
@@ -12899,6 +12925,12 @@ impl ContextStreamClient {
                 "indexed_at".to_string(),
                 serde_json::json!(now.to_rfc3339()),
             );
+            if scanned {
+                entry.insert(
+                    "selection_epoch".to_string(),
+                    serde_json::json!(LOCAL_INDEX_SELECTION_EPOCH),
+                );
+            }
             match &indexed_commit {
                 Some(sha) => {
                     entry.insert("indexed_commit".to_string(), serde_json::json!(sha));
@@ -12923,6 +12955,11 @@ impl ContextStreamClient {
             entry.insert(
                 "indexed_at".to_string(),
                 serde_json::json!(now.to_rfc3339()),
+            );
+            // Written only after a complete scan of the checkout.
+            entry.insert(
+                "selection_epoch".to_string(),
+                serde_json::json!(LOCAL_INDEX_SELECTION_EPOCH),
             );
             entry.insert(
                 "server_index_attestation".to_string(),
@@ -12966,6 +13003,11 @@ impl ContextStreamClient {
             entry.insert(
                 "indexed_at".to_string(),
                 serde_json::json!(now.to_rfc3339()),
+            );
+            // Written only after a complete scan of the checkout.
+            entry.insert(
+                "selection_epoch".to_string(),
+                serde_json::json!(LOCAL_INDEX_SELECTION_EPOCH),
             );
             entry.remove("server_index_attestation");
             match &indexed_commit {

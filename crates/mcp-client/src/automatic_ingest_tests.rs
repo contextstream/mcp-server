@@ -2732,11 +2732,11 @@ async fn a_catch_up_whose_upload_fails_keeps_its_entry() {
     .await;
 }
 
-/// A catch-up whose server job fails after its receipt was saved drops its
-/// own failed receipt: the keeper's refresh that follows (an ordinary run)
-/// does not settle it into a Reset that removes the entry and sends every
-/// file again. That refresh sends only the file the failed job did not
-/// index, and the entry and the manifest survive.
+/// A catch-up whose server job fails after its receipt was saved keeps that
+/// receipt, marked as its own: the keeper's refresh that follows (an
+/// ordinary run) settles it as the catch-up's, not into a Reset that removes
+/// the entry and sends every file again. That refresh sends only the file
+/// the failed job did not index, and the entry and the manifest survive.
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn a_catch_up_whose_server_job_fails_leaves_the_next_refresh_only_changed_files() {

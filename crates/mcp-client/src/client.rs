@@ -421,6 +421,9 @@ struct BatchReceiptContext<'a> {
     checkout_guard: Option<&'a str>,
     scan_hashes: Option<&'a std::collections::HashMap<String, String>>,
     scan_fingerprints: Option<&'a std::collections::HashMap<String, LocalFileFingerprint>>,
+    /// The batches belong to a selection catch-up: the receipt they write is
+    /// marked as the catch-up's from its first batch.
+    selection_catch_up: bool,
 }
 
 #[derive(Debug)]
@@ -3199,6 +3202,7 @@ impl ContextStreamClient {
         job: Uuid,
         patch: Vec<HashManifestPatchEntry>,
         paths: Vec<String>,
+        selection_catch_up: bool,
     ) -> Result<()> {
         let receipt_path = Self::pending_scan_receipt_path(
             &scope.checkout_root,
@@ -3232,6 +3236,10 @@ impl ContextStreamClient {
                     "Pending upload belongs to another checkout binding".into(),
                 ));
             }
+            // A catch-up marks the receipt from its first batch, so an
+            // unsealed receipt (a later upload refused, or the process gone
+            // mid-upload) is settled as the catch-up's too. Never unmarked.
+            receipt.selection_catch_up |= selection_catch_up;
             let jobs = receipt.job_paths.as_mut().ok_or_else(|| {
                 Error::Validation(
                     "Pending upload has no path evidence; wait for its terminal status".into(),
@@ -3269,7 +3277,7 @@ impl ContextStreamClient {
             current.cursor_update = cursor_update;
             current.scan_complete = scan_complete;
             current.selection_epoch = LOCAL_INDEX_SELECTION_EPOCH;
-            current.selection_catch_up = selection_catch_up;
+            current.selection_catch_up |= selection_catch_up;
             Ok((Some(current.clone()), Some(current)))
         })
     }
@@ -10002,6 +10010,7 @@ impl ContextStreamClient {
             checkout_guard: initial_checkout_guard.as_deref(),
             scan_hashes: Some(&new_hashes),
             scan_fingerprints: Some(&new_fingerprints),
+            selection_catch_up,
         };
         let mut effective_scan_complete = scan_complete && deferred_due_to_payload == 0;
 
@@ -10366,24 +10375,10 @@ impl ContextStreamClient {
             } else {
                 Self::clear_index_status(&params.path);
             }
-            // A catch-up drops its own failed receipt and keeps the manifest:
-            // the files its failed jobs did not index are still new or changed
-            // against it, so whichever run comes next (the keeper's too) sends
-            // just those, instead of settling the receipt into a Reset that
-            // removes the entry and sends every file again.
-            if selection_catch_up {
-                if let Some((receipt_path, receipt)) = pending_scan_receipt.as_ref() {
-                    let (receipt_path, receipt_id) = (receipt_path.clone(), receipt.receipt_id);
-                    let _ = ingest_lease
-                        .run_blocking(move || {
-                            Ok::<_, Error>(Self::remove_pending_scan_receipt(
-                                &receipt_path,
-                                Some(receipt_id),
-                            ))
-                        })
-                        .await;
-                }
-            }
+            // A catch-up's failed receipt stays: it carries the catch-up, so
+            // whichever run settles it records the jobs that completed, keeps
+            // tracking a job still running, and then clears only the saved
+            // proof (see `PendingScanReceiptReconcile::Reset`).
             if let Some(error) = halted {
                 return Err(error);
             }
@@ -11319,6 +11314,7 @@ impl ContextStreamClient {
             checkout_guard: initial_checkout_guard.as_deref(),
             scan_hashes: None,
             scan_fingerprints: None,
+            selection_catch_up: false,
         });
         let deleted = (!deleted_paths.is_empty()).then_some(deleted_paths.as_slice());
         let split = shared_manifest.is_some() && deleted.is_some();
@@ -12066,6 +12062,7 @@ impl ContextStreamClient {
         if let Some(context) = receipt_context {
             let scope = context.scope.clone();
             let guard = context.checkout_guard.map(str::to_owned);
+            let selection_catch_up = context.selection_catch_up;
             let paths: Vec<_> = batch.paths().cloned().collect();
             let values = Self::batch_manifest_values(context, files, &batch.deleted_paths);
             let job = batch.job_id;
@@ -12084,7 +12081,7 @@ impl ContextStreamClient {
                         })
                         .collect();
                     if let Some(job) = job {
-                        Self::batch_receipt(&scope, guard, job, patch, paths)
+                        Self::batch_receipt(&scope, guard, job, patch, paths, selection_catch_up)
                     } else if committed {
                         // A refused file is not recorded as uploaded: the
                         // server does not hold that content.

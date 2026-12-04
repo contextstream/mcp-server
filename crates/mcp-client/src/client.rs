@@ -252,12 +252,13 @@ const SCAN_POLICY_EPOCH: u8 = 1;
 /// (`selection_epoch` in `indexed-projects.json`); an entry with an older
 /// epoch, or written before the field existed, is not ready, so the next
 /// automatic scan runs once and sends the files the older selection left out.
-/// That scan compares every file with the hash manifest and sends only the
-/// files that are new or changed; when it finds nothing to send it records
-/// the epoch and repairs nothing. A capped pass saved under an older epoch is
-/// not resumed (a fresh pass starts), and a scan's pending receipt carries
-/// the epoch it ran under, so a complete scan whose server jobs settle on a
-/// later run is recorded then.
+/// That scan ([`SELECTION_CATCH_UP_ORIGIN`]) compares every file with the
+/// hash manifest and sends only the files that are new or changed; it never
+/// repairs the index, and when it sends nothing it records the epoch only
+/// once its pass completes, without moving the index's age. A capped pass
+/// saved under an older epoch is not resumed (a fresh pass starts), and a
+/// scan's pending receipt carries the epoch it ran under, so a complete scan
+/// whose server jobs settle on a later run is recorded then.
 pub const LOCAL_INDEX_SELECTION_EPOCH: u64 = 1;
 
 /// The `origin` of the selection catch-up: a scan started by one of the scans
@@ -9071,6 +9072,33 @@ impl ContextStreamClient {
         // other refresh of such an index behaves as before.
         let selection_catch_up = params.origin.as_deref() == Some(SELECTION_CATCH_UP_ORIGIN)
             && Self::local_index_awaits_selection_catch_up(&params.path);
+        // A catch-up run whose index another run caught up while this one
+        // waited for the project (a second `init` a moment later) does
+        // nothing. It is never an ordinary refresh, which could repair.
+        if params.origin.as_deref() == Some(SELECTION_CATCH_UP_ORIGIN)
+            && Self::best_local_index_entry(&params.path)
+                .is_some_and(|(_, info)| Self::index_entry_covers_current_selection(&info))
+        {
+            on_progress(IngestProgressEvent::Complete {
+                files_uploaded: 0,
+                files_indexed: 0,
+                total_files: 0,
+                skipped_files: 0,
+            });
+            return Ok(serde_json::json!({
+                "status": "success",
+                "files_uploaded": 0,
+                "files_indexed": 0,
+                "files_skipped": 0,
+                "files_failed": 0,
+                "scan_complete": true,
+                "job_ids": [],
+                "pending_jobs": 0,
+                "committed": true,
+                "selection_catch_up": true,
+                "message": "The index already covers the current file selection"
+            }));
+        }
         Self::register_hash_manifest_scope(&params.path, &manifest_scope);
 
         let include_media = params.include_media.unwrap_or(false);
@@ -9087,7 +9115,8 @@ impl ContextStreamClient {
                 &params.path,
                 initial_checkout_guard.as_deref(),
                 &manifest_scope,
-                automatic_delta,
+                // A catch-up keeps the manifest, as an automatic scan does.
+                automatic_delta || selection_catch_up,
             )
             .await?
         {
@@ -9140,7 +9169,10 @@ impl ContextStreamClient {
             }
             PendingScanReceiptReconcile::Applied { .. } => {}
             PendingScanReceiptReconcile::Reset => {
-                if automatic_delta {
+                // A catch-up settles it as an automatic scan does: it keeps
+                // the working index it catches up, and sends only the files
+                // that are new or changed against the kept manifest.
+                if automatic_delta || selection_catch_up {
                     Self::clear_server_index_attestation(&params.path, project_id);
                 } else {
                     Self::clear_index_status(&params.path);
@@ -9148,7 +9180,7 @@ impl ContextStreamClient {
                 // A terminal legacy receipt needs a fresh local scan, not a
                 // destructive project re-root. Other machines and worktrees
                 // may still own valid overlays.
-                force |= !automatic_delta;
+                force |= !automatic_delta && !selection_catch_up;
             }
         }
         let scope = manifest_scope.clone();
@@ -10295,7 +10327,8 @@ impl ContextStreamClient {
 
         let total_failed = files_failed + wait_summary.files_failed;
         if total_failed > 0 {
-            if automatic_delta {
+            // A catch-up keeps its entry, so the next run is a catch-up too.
+            if automatic_delta || selection_catch_up {
                 Self::clear_server_index_attestation(&params.path, project_id);
             } else {
                 Self::clear_index_status(&params.path);

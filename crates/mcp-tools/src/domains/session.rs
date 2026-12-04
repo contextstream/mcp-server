@@ -600,7 +600,9 @@ fn extract_backend_indexed_count(status: &Value) -> Option<i64> {
 }
 
 /// `selection_catch_up`: the scan catches up a working index an older file
-/// selection wrote ([`mcp_client::client::SELECTION_CATCH_UP_ORIGIN`]).
+/// selection wrote ([`mcp_client::client::SELECTION_CATCH_UP_ORIGIN`]). The
+/// client records what such a scan covers; this caller then neither moves
+/// the index's age nor drops its entry when the scan fails.
 fn spawn_init_background_ingest(
     client: ContextStreamClient,
     folder_path: String,
@@ -686,7 +688,8 @@ fn spawn_init_background_ingest(
         }
         match client.ingest_local(params).await {
             Ok(result) => {
-                if ContextStreamClient::ingest_scan_complete(&result)
+                if !selection_catch_up
+                    && ContextStreamClient::ingest_scan_complete(&result)
                     && ContextStreamClient::ingest_result_committed(&result)
                 {
                     ContextStreamClient::write_index_status(&path_for_success, project_id);
@@ -711,7 +714,10 @@ fn spawn_init_background_ingest(
             }
             Err(e) => {
                 tracing::error!("auto-index failed for {}: {}", path_for_log, e);
-                ContextStreamClient::clear_index_status(&path_for_rollback);
+                // A failed catch-up leaves the working index it catches up.
+                if !selection_catch_up {
+                    ContextStreamClient::clear_index_status(&path_for_rollback);
+                }
             }
         }
     });

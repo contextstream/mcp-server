@@ -19214,8 +19214,12 @@ mod scope_widening_tests {
                     // names and names that are not bare.
                     (
                         true,
-                        "lockKeyFast" | "lockKeySparse" | "Session.saveFast" | "$lockKeyFast"
-                        | "`lockKeyFast`" | "Lock::lockKeyFast",
+                        "lockKeyFast"
+                        | "lockKeySparse"
+                        | "Session.saveFast"
+                        | "$lockKeyFast"
+                        | "`lockKeyFast`"
+                        | "Lock::lock_key_fast",
                     ) => (
                         40,
                         Some(3),
@@ -19832,7 +19836,10 @@ mod scope_widening_tests {
                 ("Session.saveFast", "refactor", false),
                 ("$lockKeyFast", "refactor", false),
                 ("`lockKeyFast`", "refactor", false),
-                ("Lock::lockKeyFast", "hybrid", false),
+                // Hybrid's symbol fallback takes a qualified name whose
+                // part holds `_` (its anchors are lowercased first, so a
+                // camelCase part is none); it asks refactor with content.
+                ("Lock::lock_key_fast", "hybrid", false),
             ] {
                 for (cell, arguments) in every_format(query, mode) {
                     let format = arguments["output_format"].as_str().unwrap_or("default");

@@ -6,7 +6,7 @@
 use crate::domains::graph::GraphTool;
 use crate::domains::memory::{CreateMemoryNodeTool, MemoryTool};
 use crate::registry::ToolHandler;
-use crate::testing::TestFixtures;
+use crate::testing::{MockConnections, ServedRequests, TestFixtures};
 use mcp_client::ContextStreamClient;
 use mcp_session::SessionManager;
 use mcp_types::tool::{ContentItem, ToolResult};
@@ -30,15 +30,11 @@ struct Api {
 
 /// Answers every request with a created item until the client goes quiet;
 /// returns each request's line and JSON body.
-fn serve(
-    listener: tokio::net::TcpListener,
-    api: Api,
-) -> tokio::task::JoinHandle<Vec<(String, Value)>> {
-    tokio::spawn(async move {
+fn serve(listener: tokio::net::TcpListener, api: Api) -> ServedRequests<Vec<(String, Value)>> {
+    let (mut connections, done) = MockConnections::new(listener);
+    let task = tokio::spawn(async move {
         let mut requests = Vec::new();
-        while let Ok(Ok((mut socket, _))) =
-            tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()).await
-        {
+        while let Some(mut socket) = connections.accept().await {
             let mut request = Vec::new();
             let mut buffer = [0u8; 8192];
             let (head_end, length) = loop {
@@ -95,7 +91,8 @@ fn serve(
                 .expect("write response");
         }
         requests
-    })
+    });
+    ServedRequests::new(task, done)
 }
 
 /// A client and a session on WORKSPACE against a mock API. The session is in

@@ -203,14 +203,18 @@ impl MockApi {
         self.requests().iter().any(|line| line.contains(needle))
     }
 
+    /// Whether a request holding `needle` arrives, waited for a minute at
+    /// most: a detached request can take longer than two seconds on a busy
+    /// host, and the bound only catches one that never comes.
     async fn wait_for(&self, needle: &str) -> bool {
-        for _ in 0..40 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while std::time::Instant::now() < deadline {
             if self.saw(needle) {
                 return true;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        false
+        self.saw(needle)
     }
 }
 

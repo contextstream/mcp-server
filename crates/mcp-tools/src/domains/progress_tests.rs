@@ -116,6 +116,21 @@ fn progress_requests(api: &Api) -> Vec<Seen> {
         .collect()
 }
 
+/// [`progress_requests`] once at least `count` have arrived. A heartbeat
+/// leaves on a timer of its own, so on a busy host the beats a test expects
+/// can come later than a few of their intervals: they are waited for, a
+/// minute at most, which only catches a timer that never fires.
+async fn progress_requests_once(api: &Api, count: usize) -> Vec<Seen> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let requests = progress_requests(api);
+        if requests.len() >= count || std::time::Instant::now() >= deadline {
+            return requests;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 // Prove the request checker cannot silently discard an unexpected mutation.
 #[tokio::test]
 #[should_panic(expected = "unexpected delivery write")]
@@ -955,9 +970,8 @@ async fn a_local_server_keeps_a_reported_run_alive_until_it_is_finished() {
     tool.execute(json!({"step": "Running the tests", "ticket_id": fixture.ticket}))
         .await
         .expect("report");
-    tokio::time::sleep(Duration::from_millis(260)).await;
 
-    let requests = progress_requests(&api);
+    let requests = progress_requests_once(&api, 3).await;
     assert!(
         requests.len() >= 3,
         "a report and at least two heartbeats: {requests:?}"
@@ -1038,6 +1052,9 @@ async fn a_heartbeat_stops_when_the_api_says_the_run_is_over() {
     tool.execute(json!({"step": "Running the tests"}))
         .await
         .expect("report");
+    // The heartbeat is waited for; then several more beats' time, in which
+    // a timer that went on would send another.
+    progress_requests_once(&api, 2).await;
     tokio::time::sleep(Duration::from_millis(220)).await;
     // The report, and the one heartbeat that learned the run is over.
     assert_eq!(

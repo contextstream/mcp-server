@@ -8,7 +8,7 @@
 
 use crate::domains::session::{SessionCaptureTool, SessionTool};
 use crate::registry::ToolHandler;
-use crate::testing::TestFixtures;
+use crate::testing::{MockConnections, ServedRequests, TestFixtures};
 use mcp_client::ContextStreamClient;
 use mcp_session::SessionManager;
 use mcp_types::tool::{ContentItem, ToolResult};
@@ -61,17 +61,17 @@ struct Api {
 /// text is in it, and an operator needs it in the log.
 const READ_REASON: &str = "statement timeout 5e1f";
 
-/// Answers every request with a created item until the client goes quiet.
-fn serve(listener: tokio::net::TcpListener) -> tokio::task::JoinHandle<Vec<Request>> {
+/// Answers every request with a created item until the test is done and the
+/// client goes quiet ([`MockConnections`]).
+fn serve(listener: tokio::net::TcpListener) -> ServedRequests<Vec<Request>> {
     serve_as(listener, Api::default())
 }
 
-fn serve_as(listener: tokio::net::TcpListener, api: Api) -> tokio::task::JoinHandle<Vec<Request>> {
-    mcp_client::spawn_with_task_context(async move {
+fn serve_as(listener: tokio::net::TcpListener, api: Api) -> ServedRequests<Vec<Request>> {
+    let (mut connections, done) = MockConnections::new(listener);
+    let task = mcp_client::spawn_with_task_context(async move {
         let mut requests = Vec::new();
-        while let Ok(Ok((mut socket, _))) =
-            tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()).await
-        {
+        while let Some(mut socket) = connections.accept().await {
             let mut request = Vec::new();
             let mut buffer = [0u8; 8192];
             let (head_end, length) = loop {
@@ -148,7 +148,8 @@ fn serve_as(listener: tokio::net::TcpListener, api: Api) -> tokio::task::JoinHan
                 .expect("write response");
         }
         requests
-    })
+    });
+    ServedRequests::new(task, done)
 }
 
 /// A client and a session on WORKSPACE against a mock API, in personal mode
@@ -620,19 +621,27 @@ impl std::io::Write for Logs {
 }
 
 impl Logs {
-    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+    /// The logs, and the guard that keeps capturing them until it is dropped.
+    fn capture() -> (Self, (tracing::subscriber::DefaultGuard, tracing::Dispatch)) {
         let logs = Self::default();
         let writer = logs.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::TRACE)
             .with_writer(move || writer.clone())
             .finish();
+        // tracing remembers, per log site, whether any subscriber wants its
+        // lines. While only one dispatcher is registered it asks the thread
+        // that first reaches the site, so another test reaching a site first,
+        // on a thread with no subscriber, has it remembered as wanted by none
+        // and this thread's lines are dropped. Asking every site again once
+        // this subscriber is set still missed a site first reached after
+        // that. With a second dispatcher registered, tracing asks every
+        // registered one, whichever thread reaches the site; it lives as long
+        // as the guard.
+        let second_dispatcher =
+            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let guard = tracing::subscriber::set_default(subscriber);
-        // Other tests running at the same time hit the same log sites with
-        // no subscriber of theirs that wants debug lines; ask every site
-        // again now that this one does, so none stays switched off.
-        tracing::callsite::rebuild_interest_cache();
-        (logs, guard)
+        (logs, (guard, second_dispatcher))
     }
 
     fn text(&self) -> String {
@@ -995,12 +1004,7 @@ async fn an_api_refusal_that_repeats_the_capture_is_not_logged() {
 
 /// A registry that serves the two capture tools as the server does, on a
 /// session on WORKSPACE against a mock API.
-async fn registry(
-    api: Api,
-) -> (
-    crate::registry::ToolRegistry,
-    tokio::task::JoinHandle<Vec<Request>>,
-) {
+async fn registry(api: Api) -> (crate::registry::ToolRegistry, ServedRequests<Vec<Request>>) {
     let (client, session, listener) = session().await;
     let server = serve_as(listener, api);
     let mut registry = crate::registry::ToolRegistry::new(&TestFixtures::test_config());

@@ -1107,7 +1107,16 @@ mod tests {
             );
         })
         .await;
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // The write runs on a task of its own: it is waited for, a minute at
+        // most, which only catches one that never comes. The other
+        // workspace's write is refused before any task is spawned, so it
+        // cannot land after this one.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while cache.puts.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert_eq!(cache.puts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
@@ -1347,15 +1356,17 @@ mod tests {
         // any I/O.
         let layer = mcp_types::atlas_layer::noop_layer();
         let scope = AtlasFederationScope::new(Uuid::new_v4(), "any-hash");
-        let started = std::time::Instant::now();
-        let got = try_lookup(&layer, AtlasWarmCacheKind::Context, scope, 1500).await;
-        let elapsed = started.elapsed();
+        // Instant is told by the future, not by the clock: it is ready the
+        // first time it is polled, so it waited on nothing, which a slow host
+        // cannot change.
+        let got = futures::FutureExt::now_or_never(try_lookup(
+            &layer,
+            AtlasWarmCacheKind::Context,
+            scope,
+            1500,
+        ))
+        .expect("noop layer should not introduce measurable latency");
         assert!(got.is_none());
-        // No-op should be instant — well under 5ms even on a slow box.
-        assert!(
-            elapsed.as_millis() < 50,
-            "noop layer should not introduce measurable latency"
-        );
     }
 
     #[test]

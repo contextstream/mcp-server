@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::registry::ToolHandler;
-use crate::testing::TestFixtures;
+use crate::testing::{MockConnections, ServedRequests, TestFixtures};
 use mcp_types::tool::ToolCategory;
 use serde_json::json;
 
@@ -47,8 +47,10 @@ async fn update_plan_preserves_step_replacement_on_both_entry_points() {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let plan_id = Uuid::new_v4();
+            // The bound only catches a request that never comes; a busy host
+            // sends it far sooner.
             let server = tokio::spawn(async move {
-                tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::time::timeout(Duration::from_secs(60), async {
                     let (mut socket, _) = listener.accept().await.unwrap();
                     let mut request = Vec::new();
                     let body = loop {
@@ -1756,6 +1758,11 @@ mod suggested_rule_filter_tests {
 async fn init_index_status_preserves_checkout_scope_across_spawn() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    // Init gives the read 200 ms of the runtime's clock, which a busy host
+    // can spend before the mock's answer is read; the status is then
+    // pending. On the stopped clock that budget never runs out, and the
+    // real-time bound below only catches a read that never ends.
+    let _clock = crate::testing::FrozenClock::stop();
     let project_id = Uuid::new_v4();
     let installation_id = Uuid::new_v4();
     let folder_path = "/Users/alice/projects/example-worktree";
@@ -1797,9 +1804,13 @@ async fn init_index_status_preserves_checkout_scope_across_spawn() {
     let mut config = TestFixtures::test_config();
     config.api_url = format!("http://{address}");
     let client = ContextStreamClient::new(config);
-    let status = mcp_client::run_with_installation_id(installation_id, || async {
-        project_index_status_for_init(client, project_id, Some(folder_path.to_string())).await
-    })
+    let status = crate::testing::within_real_time(
+        std::time::Duration::from_secs(60),
+        "the index status read",
+        mcp_client::run_with_installation_id(installation_id, || async {
+            project_index_status_for_init(client, project_id, Some(folder_path.to_string())).await
+        }),
+    )
     .await;
     assert!(matches!(
         status,
@@ -1821,6 +1832,8 @@ async fn init_index_status_preserves_checkout_scope_across_spawn() {
 async fn init_index_status_keeps_canonical_ready_when_checkout_echo_is_missing() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    // On the stopped clock, as in the test above.
+    let _clock = crate::testing::FrozenClock::stop();
     let project_id = Uuid::new_v4();
     let installation_id = Uuid::new_v4();
     let folder_path = "/Users/alice/projects/example-code";
@@ -1855,9 +1868,13 @@ async fn init_index_status_keeps_canonical_ready_when_checkout_echo_is_missing()
     let mut config = TestFixtures::test_config();
     config.api_url = format!("http://{address}");
     let client = ContextStreamClient::new(config);
-    let status = mcp_client::run_with_installation_id(installation_id, || async {
-        project_index_status_for_init(client, project_id, Some(folder_path.to_string())).await
-    })
+    let status = crate::testing::within_real_time(
+        std::time::Duration::from_secs(60),
+        "the index status read",
+        mcp_client::run_with_installation_id(installation_id, || async {
+            project_index_status_for_init(client, project_id, Some(folder_path.to_string())).await
+        }),
+    )
     .await;
 
     match status {
@@ -2996,8 +3013,10 @@ mod recall_augmentation_tests {
     #[tokio::test]
     async fn decision_and_doc_augmentations_start_concurrently() {
         let (client, server) = spawn_concurrent_recall_server(2).await;
+        // Requests sent one after the other wait for each other forever; the
+        // bound only catches that, and a busy host takes far less.
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(60),
             search_recall_augmentations(
                 &client,
                 Some(Uuid::new_v4()),
@@ -3027,8 +3046,10 @@ mod recall_augmentation_tests {
     #[tokio::test]
     async fn primary_recall_and_augmentations_start_concurrently() {
         let all_branches_started = Arc::new(Barrier::new(3));
+        // Branches polled one after the other wait at the barrier forever;
+        // the bound only catches that, and a busy host takes far less.
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(60),
             join_recall_with_augmentations(
                 wait_at_barrier(
                     all_branches_started.clone(),
@@ -3055,8 +3076,10 @@ mod recall_augmentation_tests {
 
     #[tokio::test]
     async fn primary_recall_failure_cancels_pending_augmentations() {
+        // Waiting for the augmentations is waiting forever; the bound only
+        // catches that, and a busy host takes far less.
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(60),
             join_recall_with_augmentations(
                 std::future::ready(Err(mcp_types::Error::Network(
                     "primary recall down".to_string(),
@@ -3074,8 +3097,10 @@ mod recall_augmentation_tests {
 
     #[tokio::test]
     async fn decision_failure_cancels_pending_best_effort_docs() {
+        // Waiting for the docs is waiting forever; the bound only catches
+        // that, and a busy host takes far less.
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(60),
             join_recall_with_augmentations(
                 std::future::ready(Ok::<_, mcp_types::Error>(json!({"results": []}))),
                 std::future::ready(Err(mcp_types::Error::Network("decisions down".to_string()))),
@@ -3109,8 +3134,10 @@ mod recall_augmentation_tests {
     #[tokio::test]
     async fn grounding_remote_read_branches_start_concurrently() {
         let all_branches_started = Arc::new(Barrier::new(6));
+        // Reads polled one after the other wait at the barrier forever; the
+        // bound only catches that, and a busy host takes far less.
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(60),
             join_grounding_remote_reads(
                 wait_at_barrier(
                     all_branches_started.clone(),
@@ -7128,8 +7155,10 @@ async fn spawn_restore_mock(
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    // The bound only catches a request that never comes; a busy host sends
+    // it far sooner.
     let server = tokio::spawn(async move {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
@@ -7178,7 +7207,7 @@ async fn spawn_restore_mock(
             }
         })
         .await
-        .expect("a restore request within 10 s")
+        .expect("a restore request within 60 s")
     });
     (address, server)
 }
@@ -7214,8 +7243,10 @@ async fn spawn_resume_mock(
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    // The bound only catches a request that never comes; a busy host sends
+    // it far sooner.
     let server = tokio::spawn(async move {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
@@ -8010,8 +8041,11 @@ mod init_scope_resolution_tests {
                 .env(CHILD, fixture.to_string())
                 .env("CONTEXTSTREAM_GIT_CAPTURE", "off")
                 .kill_on_drop(true);
+            // Each phase starts the whole test binary again, which a busy host
+            // can slow down by many seconds; the bound only catches a child
+            // that hung.
             async move {
-                let output = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+                let output = tokio::time::timeout(Duration::from_secs(120), cmd.output())
                     .await
                     .unwrap()
                     .unwrap();
@@ -9453,11 +9487,10 @@ async fn get_plan_opens_a_plan_by_the_start_of_its_id() {
     let mut config = TestFixtures::test_config();
     config.api_url = format!("http://{}", listener.local_addr().expect("addr"));
     config.api_key = Some("test-key".to_string());
+    let (mut connections, done) = MockConnections::new(listener);
     let server = tokio::spawn(async move {
         let mut lines = Vec::new();
-        while let Ok(Ok((mut socket, _))) =
-            tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()).await
-        {
+        while let Some(mut socket) = connections.accept().await {
             let mut buffer = vec![0u8; 16 * 1024];
             let read = socket.read(&mut buffer).await.expect("read");
             let request = String::from_utf8_lossy(&buffer[..read]);
@@ -9480,6 +9513,7 @@ async fn get_plan_opens_a_plan_by_the_start_of_its_id() {
         }
         lines
     });
+    let server = ServedRequests::new(server, done);
     let tool = GetPlanTool::new(ContextStreamClient::new(config));
     let result = tool
         .execute(json!({"plan_id": "77777777", "workspace_id": TestFixtures::workspace_id()}))
@@ -9503,7 +9537,7 @@ async fn get_plan_opens_a_plan_by_the_start_of_its_id() {
 mod is_personal_passthrough_tests {
     // An agent passing is_personal:false had it dropped by capture, so a note
     // meant for the team was saved personal by default.
-    use super::{SessionTool, TestFixtures, ToolHandler};
+    use super::{MockConnections, ServedRequests, SessionTool, TestFixtures, ToolHandler};
     use mcp_client::ContextStreamClient;
     use mcp_session::SessionManager;
     use serde_json::{json, Value};
@@ -9520,12 +9554,11 @@ mod is_personal_passthrough_tests {
     fn serve(
         listener: tokio::net::TcpListener,
         missing: Option<&'static str>,
-    ) -> tokio::task::JoinHandle<Vec<(String, Value)>> {
-        tokio::spawn(async move {
+    ) -> ServedRequests<Vec<(String, Value)>> {
+        let (mut connections, done) = MockConnections::new(listener);
+        let task = tokio::spawn(async move {
             let mut requests = Vec::new();
-            while let Ok(Ok((mut socket, _))) =
-                tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()).await
-            {
+            while let Some(mut socket) = connections.accept().await {
                 let mut request = Vec::new();
                 let mut buffer = [0u8; 8192];
                 let (head_end, length) = loop {
@@ -9576,7 +9609,8 @@ mod is_personal_passthrough_tests {
                     .expect("write response");
             }
             requests
-        })
+        });
+        ServedRequests::new(task, done)
     }
 
     async fn session_tool() -> (SessionTool, tokio::net::TcpListener) {

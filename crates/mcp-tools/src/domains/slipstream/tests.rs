@@ -18,6 +18,12 @@ const WORKSPACE: &str = "11111111-1111-4111-8111-111111111111";
 const PROJECT: &str = "22222222-2222-4222-8222-222222222222";
 const TASK: &str = "33333333-3333-4333-8333-333333333333";
 
+/// How long a listing here waits for the stub API. The product's
+/// [`LISTING_BUDGET`] (2.5 s) can run out on a busy host before the stub's
+/// answer is read, and the tool is then hidden as unreachable; no test here
+/// waits a budget out, so this one only catches a read that never ends.
+const LISTING_WAIT: Duration = Duration::from_secs(60);
+
 /// The catalog an eight-agent workspace answers (every agent turned on).
 fn live_catalog() -> Value {
     serde_json::from_str(include_str!("testdata/catalog.json")).expect("catalog fixture")
@@ -614,7 +620,7 @@ async fn listing_for(
     let client = ContextStreamClient::new(config.clone());
     let session = SessionManager::new(client.clone(), config);
     let gate = SlipstreamGate::new();
-    listing(&gate, &client, &session, &input_schema(), LISTING_BUDGET).await
+    listing(&gate, &client, &session, &input_schema(), LISTING_WAIT).await
 }
 
 #[tokio::test]
@@ -702,7 +708,7 @@ async fn a_fresh_answer_is_served_from_the_cache() {
     let gate = SlipstreamGate::new();
     for _ in 0..3 {
         assert!(
-            listing(&gate, &client, &session, &input_schema(), LISTING_BUDGET)
+            listing(&gate, &client, &session, &input_schema(), LISTING_WAIT)
                 .await
                 .is_listed()
         );
@@ -732,7 +738,7 @@ async fn a_change_after_the_listing_is_noticed() {
 
     // Nothing shown yet: nothing to announce.
     assert!(!listing_changed(&gate, &client, &session, &schema).await);
-    let shown = listing(&gate, &client, &session, &schema, LISTING_BUDGET).await;
+    let shown = listing(&gate, &client, &session, &schema, LISTING_WAIT).await;
     assert!(shown.is_listed());
     shown.mark_advertised(&gate);
     assert!(!listing_changed(&gate, &client, &session, &schema).await);

@@ -119,6 +119,13 @@ fn session_for(client: &ContextStreamClient) -> SessionManager {
     SessionManager::new(client.clone(), TestFixtures::test_config())
 }
 
+/// What a test gives a read of its stub's listing. The product's own budget
+/// (`LISTING_BUDGET`, two and a half seconds) is for a person waiting on
+/// tools/list; on a busy host a round trip to the stub can take longer, and a
+/// test that expects the listing must not fail for that. A minute only
+/// catches a read that hangs.
+const LISTING_WAIT: Duration = Duration::from_secs(60);
+
 const WORKSPACE: &str = "550e8400-e29b-41d4-a716-446655440000";
 
 /// A client for `url` whose caller works in `WORKSPACE`.
@@ -234,15 +241,13 @@ async fn an_api_that_defines_no_hosted_tools_lists_none() {
     .await;
     let client = client(&url);
     let gate = HostedToolsGate::new();
-    assert!(listing_entries(
-        &gate,
-        &client,
-        &session_for(&client),
-        LISTING_BUDGET,
-        |_| false
-    )
-    .await
-    .is_empty());
+    assert!(
+        listing_entries(&gate, &client, &session_for(&client), LISTING_WAIT, |_| {
+            false
+        })
+        .await
+        .is_empty()
+    );
     assert!(find(&gate, &client, &session_for(&client), "echo")
         .await
         .is_none());
@@ -275,13 +280,9 @@ async fn a_hosted_echo_tool_is_listed_and_runs_through_the_api() {
     let client = client(&url);
     let gate = HostedToolsGate::new();
 
-    let entries = listing_entries(
-        &gate,
-        &client,
-        &session_for(&client),
-        LISTING_BUDGET,
-        |_| false,
-    )
+    let entries = listing_entries(&gate, &client, &session_for(&client), LISTING_WAIT, |_| {
+        false
+    })
     .await;
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["name"], "echo");
@@ -294,7 +295,7 @@ async fn a_hosted_echo_tool_is_listed_and_runs_through_the_api() {
         &gate,
         &client,
         &session_for(&client),
-        LISTING_BUDGET,
+        LISTING_WAIT,
         |name| name == "echo"
     )
     .await
@@ -336,10 +337,7 @@ async fn a_failed_call_is_a_tool_error_with_the_apis_message() {
     }))
     .await;
     let client = client(&url);
-    let gate = HostedToolsGate::new();
-    let tool = find(&gate, &client, &session_for(&client), "echo")
-        .await
-        .unwrap();
+    let tool = defined(&client, &session_for(&client), "echo").await;
     let result = run(&client, &session_for(&client), &tool, json!({"text": "x"})).await;
     assert!(result.is_error);
     assert_eq!(text_of(&result), ["Not enabled for this workspace"]);
@@ -352,15 +350,13 @@ async fn a_new_definition_after_a_listing_is_a_change() {
     let gate = HostedToolsGate::new();
     // Before any listing, nothing counts as a change.
     assert!(!listing_changed(&gate, &client, &session_for(&client), |_| false).await);
-    assert!(listing_entries(
-        &gate,
-        &client,
-        &session_for(&client),
-        LISTING_BUDGET,
-        |_| false
-    )
-    .await
-    .is_empty());
+    assert!(
+        listing_entries(&gate, &client, &session_for(&client), LISTING_WAIT, |_| {
+            false
+        })
+        .await
+        .is_empty()
+    );
     assert!(!listing_changed(&gate, &client, &session_for(&client), |_| false).await);
     let identity = crate::domains::slipstream::caller_identity(&client)
         .await
@@ -375,13 +371,9 @@ async fn a_new_definition_after_a_listing_is_a_change() {
     );
     assert!(listing_changed(&gate, &client, &session_for(&client), |_| false).await);
     assert_eq!(
-        listing_entries(
-            &gate,
-            &client,
-            &session_for(&client),
-            LISTING_BUDGET,
-            |_| false
-        )
+        listing_entries(&gate, &client, &session_for(&client), LISTING_WAIT, |_| {
+            false
+        })
         .await
         .len(),
         1
@@ -463,7 +455,7 @@ async fn a_call_names_the_workspace_and_carries_a_snapshot_only_when_asked() {
         .await;
 
     let gate = HostedToolsGate::new();
-    let entries = listing_entries(&gate, &client, &session, LISTING_BUDGET, |name| {
+    let entries = listing_entries(&gate, &client, &session, LISTING_WAIT, |name| {
         name == "check"
     })
     .await;
@@ -765,9 +757,23 @@ async fn changed_checkout(client: &ContextStreamClient) -> (tempfile::TempDir, S
 }
 
 async fn check_tool(client: &ContextStreamClient, session: &SessionManager) -> HostedTool {
-    find(&HostedToolsGate::new(), client, session, "check")
-        .await
-        .expect("check is defined")
+    defined(client, session, "check").await
+}
+
+/// The tool `name` the stub defines. `find` reads the listing within the
+/// product's `LISTING_BUDGET`, and on a busy host a round trip to the stub can
+/// take longer, which finds nothing; so it is read again, by a new gate each
+/// time, for a minute at most, which only catches a stub that never defines
+/// it.
+async fn defined(client: &ContextStreamClient, session: &SessionManager, name: &str) -> HostedTool {
+    let deadline = std::time::Instant::now() + LISTING_WAIT;
+    loop {
+        if let Some(tool) = find(&HostedToolsGate::new(), client, session, name).await {
+            return tool;
+        }
+        assert!(std::time::Instant::now() < deadline, "{name} is defined");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 fn made_result() -> Value {
@@ -1421,7 +1427,7 @@ async fn remote_checks_setting_refreshes_the_callers_listing_and_hook_hints() {
     let identity = crate::domains::slipstream::caller_identity(&client)
         .await
         .unwrap();
-    let listing = || listing_entries(&gate, &client, &session, LISTING_BUDGET, |_| false);
+    let listing = || listing_entries(&gate, &client, &session, LISTING_WAIT, |_| false);
     assert!(listing().await.is_empty());
     for on in [true, false] {
         let result = crate::domains::remote_checks::session_action(
@@ -1935,7 +1941,20 @@ async fn run_enriches_failing_stream_from_diagnose_endpoint_without_prestuffed_f
     let client = client_in_workspace(&url);
     let (_repo, session) = changed_checkout(&client).await;
     let tool = check_tool(&client, &session).await;
-    let result = run(&client, &session, &tool, json!({"command": "cargo test"})).await;
+    // `run` waits for /diagnose at most `DIAGNOSE_TIMEOUT` (95 ms) of the
+    // runtime's clock, and a busy host cannot promise a round trip to the stub
+    // within that. The clock is stopped for the call, so the answer lands
+    // however slow the host is; that bound has a test of its own
+    // (`run_fails_open_when_diagnose_endpoint_fails_or_times_out`). The real
+    // minute only stops a call that never ends from hanging the test.
+    let clock = crate::testing::FrozenClock::stop();
+    let result = crate::testing::within_real_time(
+        Duration::from_secs(60),
+        "the check",
+        run(&client, &session, &tool, json!({"command": "cargo test"})),
+    )
+    .await;
+    drop(clock);
     assert!(result.is_error);
 
     let text = text_of(&result).join("\n");
@@ -3461,6 +3480,22 @@ impl KeptRun {
     fn sockets(&self) -> Vec<SocketSeen> {
         self.sockets.lock().unwrap().clone()
     }
+
+    /// The closing frame the service read on socket `index`, once it has read
+    /// one. The client gives the service two seconds of its own to answer its
+    /// closing frame and then goes on, so on a busy host the service can read
+    /// that frame after the call is over. It is waited for, a minute at most,
+    /// which only catches a closing frame that was never sent.
+    async fn closed(&self, index: usize) -> Option<(u16, String)> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let closed = self.sockets()[index].closed.lock().unwrap().clone();
+            if closed.is_some() || std::time::Instant::now() >= deadline {
+                return closed;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 }
 
 #[tokio::test]
@@ -3575,10 +3610,7 @@ async fn a_cut_after_which_the_run_is_gone_ends_with_the_reason() {
     let sockets = run.sockets();
     assert_eq!(sockets.len(), 2);
     assert_eq!(posts(&run.api_seen), 2);
-    assert_eq!(
-        sockets[1].closed.lock().unwrap().clone(),
-        Some((1000, "stopped".to_string()))
-    );
+    assert_eq!(run.closed(1).await, Some((1000, "stopped".to_string())));
 }
 
 #[tokio::test]
@@ -3601,10 +3633,7 @@ async fn a_stop_by_the_person_closes_cleanly_and_no_call_comes_back() {
     // The service is told with a normal close, which it never takes for a stream that broke.
     let sockets = run.sockets();
     assert_eq!(sockets.len(), 1);
-    assert_eq!(
-        sockets[0].closed.lock().unwrap().clone(),
-        Some((1000, "stopped".to_string()))
-    );
+    assert_eq!(run.closed(0).await, Some((1000, "stopped".to_string())));
     assert_eq!(posts(&run.api_seen), 1);
     assert!(
         shown(&mut inbox).is_empty(),

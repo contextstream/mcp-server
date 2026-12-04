@@ -17686,6 +17686,12 @@ impl SearchTool {
         // Whether the API answered with paths (it paged the request by file)
         // or the tool takes them from rows.
         let api_sent_paths = !result.paths.is_empty();
+        // A line-row answer the API sent as paths although the caller named
+        // no format is a paths answer too, counted in files: the API's
+        // refactor lane answers its default (`full`) without content with the
+        // files of its page, whose total and next offset count usage lines.
+        let requested_paths_output = requested_paths_output
+            || (line_rows && api_sent_paths && input.output_format.is_none());
         if requested_paths_output {
             if line_rows {
                 line_rows_paths_output(&mut result);
@@ -19377,11 +19383,16 @@ impl SearchTool {
                     requested_mode,
                     executed_mode,
                     // Exact-text rows asked the API for `minimal` rows for
-                    // their lines: the answer's format is still unnamed.
-                    output_format: input.output_format.as_deref().or(base_params
+                    // their lines: the answer's format is still unnamed. An
+                    // answer of paths is one, also when no format was named.
+                    output_format: input
                         .output_format
                         .as_deref()
-                        .filter(|_| !exact_line_rows)),
+                        .or(requested_paths_output.then_some("paths"))
+                        .or(base_params
+                            .output_format
+                            .as_deref()
+                            .filter(|_| !exact_line_rows)),
                     project_id: resolved_project_id.map(|id| id.to_string()),
                     searched_also,
                     checkout_note: checkout_note.as_deref(),

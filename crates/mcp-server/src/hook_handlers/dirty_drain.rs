@@ -304,10 +304,79 @@ fn access_dirty_ledger<T>(
             }
         }
     }
+    // Releases another process could not write are applied before anything
+    // reads the ledger, and their records go once the ledger is saved.
+    let (releases, released) = apply_reservation_releases(state_path, &mut ledger);
     let (output, mutated) = operation(&mut ledger);
-    let persisted = (!mutated && !pruned) || persist_dirty_ledger(state_path, &ledger);
+    let persisted = (!mutated && !pruned && !released) || persist_dirty_ledger(state_path, &ledger);
+    if persisted {
+        for record in releases {
+            let _ = std::fs::remove_file(record);
+        }
+    }
     let _ = fs2::FileExt::unlock(&lock);
     persisted.then_some(output)
+}
+
+/// How long releasing a reservation waits for a ledger another process holds,
+/// before it leaves the release for the next process that holds the ledger
+/// ([`leave_reservation_release`]). The same wait as recording a hook's edits.
+const RELEASE_LEDGER_WAIT: Duration = Duration::from_millis(300);
+
+/// Reservation releases that could not be written to the ledger, one file per
+/// reservation, applied by the next process that holds the ledger.
+fn reservation_release_dir(ledger: &Path) -> PathBuf {
+    ledger.with_file_name("dirty-reservation-releases")
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReservationRelease {
+    root: String,
+    key: String,
+}
+
+/// Leave the release of reservation `key` of `root` for the next process that
+/// holds the ledger: every access applies it before anything reads the ledger.
+fn leave_reservation_release(ledger: &Path, root: &str, key: &str) -> io::Result<()> {
+    // The key names the record's file: only the reservation ids this module makes.
+    if Uuid::parse_str(key).is_err() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let dir = reservation_release_dir(ledger);
+    std::fs::create_dir_all(&dir)?;
+    let bytes = serde_json::to_vec(&ReservationRelease {
+        root: root.to_owned(),
+        key: key.to_owned(),
+    })?;
+    write_dirty_state(&dir.join(key), &dir.join(format!(".{key}.tmp")), &bytes)
+}
+
+/// Apply the releases left in [`reservation_release_dir`] to `ledger`.
+/// Returns the records read, to remove once the ledger is saved, and whether
+/// a reservation was released.
+fn apply_reservation_releases(state_path: &Path, ledger: &mut Value) -> (Vec<PathBuf>, bool) {
+    let Ok(entries) = std::fs::read_dir(reservation_release_dir(state_path)) else {
+        return (Vec::new(), false);
+    };
+    let mut records = Vec::new();
+    let mut released = false;
+    for entry in entries.flatten() {
+        // A name that starts with a dot is a record still being written.
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let record = entry.path();
+        let release = std::fs::read(&record)
+            .ok()
+            .filter(|bytes| bytes.len() as u64 <= MAX_HOOK_RETRY_BYTES)
+            .and_then(|bytes| serde_json::from_slice::<ReservationRelease>(&bytes).ok());
+        if let Some(release) = release {
+            released |= release_reservation_in_ledger(ledger, &release.root, &release.key);
+        }
+        // One that cannot be read releases nothing, and goes too.
+        records.push(record);
+    }
+    (records, released)
 }
 
 fn with_locked_dirty_ledger<T>(operation: impl FnOnce(&mut Value) -> (T, bool)) -> Option<T> {
@@ -2269,29 +2338,57 @@ pub(crate) fn cancel_pending_submission(
         .is_some_and(|path| cancel_pending_submission_at_path(&path, root, reservation))
 }
 
+/// Release a reservation. When another process holds the ledger for longer
+/// than [`RELEASE_LEDGER_WAIT`], the release is left for the next process
+/// that holds it, which applies it before anything reads the ledger: a
+/// release that gave up kept the reservation, protecting its paths and
+/// holding searches, until it expired. True once the release is written or
+/// left.
 fn cancel_pending_submission_at_path(
     state_path: &Path,
     root: &str,
     reservation: &PendingSubmissionReservation,
 ) -> bool {
-    with_locked_dirty_ledger_at_path(state_path, |ledger| {
-        let submission = pending_submissions_for_root(ledger, root)
-            .into_iter()
-            .find(|submission| submission.key == reservation.key);
-        let Some(submission) = submission else {
-            return (false, false);
-        };
-        let removed = remove_pending_submission(ledger, root, &reservation.key);
-        if submission.mode == PendingSubmissionMode::Full {
-            set_watch_force_full(ledger, root, true);
-            reset_full_scan_epoch(ledger, root);
+    match lock_dirty_ledger(state_path, RELEASE_LEDGER_WAIT) {
+        Ok(lock) => access_dirty_ledger(state_path, lock, |ledger| {
+            let released = release_reservation_in_ledger(ledger, root, &reservation.key);
+            (released, released)
+        })
+        .unwrap_or(false),
+        Err(error) if lock_conflict(&error) => {
+            match leave_reservation_release(state_path, root, &reservation.key) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "Could not leave a reservation release for the next drain; the reservation lapses when it expires"
+                    );
+                    false
+                }
+            }
         }
-        if removed {
-            prune_empty_root(ledger, root);
-        }
-        (removed, removed)
-    })
-    .unwrap_or(false)
+        Err(_) => false,
+    }
+}
+
+/// Remove reservation `key` of `root`: only its receipt goes, and the exact
+/// dirty versions stay for the next upload. True when it was there.
+fn release_reservation_in_ledger(ledger: &mut Value, root: &str, key: &str) -> bool {
+    let submission = pending_submissions_for_root(ledger, root)
+        .into_iter()
+        .find(|submission| submission.key == key);
+    let Some(submission) = submission else {
+        return false;
+    };
+    let removed = remove_pending_submission(ledger, root, key);
+    if submission.mode == PendingSubmissionMode::Full {
+        set_watch_force_full(ledger, root, true);
+        reset_full_scan_epoch(ledger, root);
+    }
+    if removed {
+        prune_empty_root(ledger, root);
+    }
+    removed
 }
 
 fn remove_pending_submission(data: &mut Value, root: &str, key: &str) -> bool {
@@ -3028,12 +3125,27 @@ const IN_FLIGHT_POLL: Duration = Duration::from_millis(25);
 /// Give a pending upload time to finish without blocking search indefinitely.
 const IN_FLIGHT_SEARCH_WAIT: Duration = Duration::from_secs(4);
 
-/// Whether a process is sending edits of a checkout under `filter` (or above
-/// it) right now: a reservation it made and has not finished or cancelled. One
-/// whose process is gone does not count; the next drain releases it.
+/// How long one look at the ledger for uploads in flight waits for another
+/// process that holds it. A search looks again until its budget runs out.
+const IN_FLIGHT_LEDGER_WAIT: Duration = Duration::from_millis(40);
+
+/// Whether a search must wait for edits of a checkout under `filter` (or above
+/// it): a process is sending them right now, under a reservation it made and
+/// has not finished or cancelled, or another process holds the ledger past
+/// [`IN_FLIGHT_LEDGER_WAIT`], so whether one is cannot be read now (taking an
+/// unread ledger to say that nothing is on its way ended the wait at once). A
+/// reservation whose process is gone does not count; the next drain releases
+/// it.
 fn uploads_in_flight_at_path(state_path: &Path, filter: &Path) -> bool {
-    let Some(ledger) = read_dirty_ledger_at_path(state_path) else {
-        return false;
+    let ledger = match lock_dirty_ledger(state_path, IN_FLIGHT_LEDGER_WAIT) {
+        Ok(lock) => access_dirty_ledger(state_path, lock, |ledger| (ledger.clone(), false)),
+        Err(error) if lock_conflict(&error) => return true,
+        // A ledger that no process can lock holds no reservation either.
+        Err(_) => return false,
+    };
+    // Read, but what the read applied could not be saved: not known either.
+    let Some(ledger) = ledger else {
+        return true;
     };
     let Some(workspaces) = ledger.get("workspaces").and_then(Value::as_object) else {
         return false;
@@ -3057,10 +3169,11 @@ async fn wait_for_uploads_in_flight_at_path(
     let started = Instant::now();
     loop {
         let (state, scope) = (state_path.clone(), filter.clone());
+        // A look that did not finish read nothing: the wait goes on.
         let in_flight =
             tokio::task::spawn_blocking(move || uploads_in_flight_at_path(&state, &scope))
                 .await
-                .unwrap_or(false);
+                .unwrap_or(true);
         let waited = started.elapsed();
         if !in_flight || waited >= budget {
             return waited;

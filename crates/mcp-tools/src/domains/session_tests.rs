@@ -8118,7 +8118,9 @@ mod init_scope_resolution_tests {
     /// aside because a peer moved the project on. An init that does not index
     /// says the index is ready, as it is, and keeps the saved proof. The first
     /// init catches up quietly: no "Index update started" notice, nothing
-    /// sent, and the entry then records the current selection.
+    /// sent, and the entry then records the current selection. The index is
+    /// 5.5 hours old by then; the catch-up that sent nothing keeps that age,
+    /// so the four-hour refresh still comes when it would have.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_catch_up_of_a_working_index_is_quiet_and_sends_nothing() {
@@ -8164,7 +8166,10 @@ mod init_scope_resolution_tests {
                     "{phase}: {notice}"
                 );
                 if phase == "catch_up" {
-                    tokio::time::timeout(Duration::from_secs(8), async {
+                    // The catch-up records the selection when its scan ends;
+                    // a busy host can take seconds over it, so the bound only
+                    // catches a catch-up that never ends.
+                    tokio::time::timeout(Duration::from_secs(60), async {
                         while !ContextStreamClient::is_project_indexed(folder) {
                             tokio::time::sleep(Duration::from_millis(10)).await;
                         }
@@ -8278,8 +8283,11 @@ mod init_scope_resolution_tests {
                 .env(CHILD, fixture.to_string())
                 .env("CONTEXTSTREAM_GIT_CAPTURE", "off")
                 .kill_on_drop(true);
+            // Each phase starts the whole test binary again, which a busy host
+            // can slow down by many seconds; the bound only catches a child
+            // that hung.
             async move {
-                let output = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+                let output = tokio::time::timeout(Duration::from_secs(120), cmd.output())
                     .await
                     .unwrap()
                     .unwrap();
@@ -8328,6 +8336,14 @@ mod init_scope_resolution_tests {
         );
         assert!(later.get("selection_epoch").is_none());
 
+        let mut state = read_index();
+        let aged = (chrono::Utc::now() - chrono::Duration::minutes(330)).to_rfc3339();
+        state["projects"][folder]
+            .as_object_mut()
+            .unwrap()
+            .insert("indexed_at".into(), json!(aged));
+        std::fs::write(&index, serde_json::to_vec(&state).unwrap()).unwrap();
+
         start(unchanged_home.path(), "catch_up").await;
         assert_eq!(
             generation.load(Ordering::SeqCst),
@@ -8342,6 +8358,11 @@ mod init_scope_resolution_tests {
         assert_eq!(
             caught_up["last_verified_server_index_attestation"],
             before["last_verified_server_index_attestation"]
+        );
+        assert_eq!(
+            caught_up["indexed_at"],
+            json!(aged),
+            "a catch-up that sent nothing keeps the index's age"
         );
     }
 

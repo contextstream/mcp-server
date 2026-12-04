@@ -11436,19 +11436,22 @@ fn refactor_query_names_a_file(query: &str) -> bool {
     })
 }
 
-/// The reasons only the API's pattern lane writes.
+/// Whether a page's reason is one the API's pattern search writes (its
+/// `pattern_search` and the exhaustive endpoint's pattern lane), as the API
+/// sends it. The BM25 reasons (`bm25_primary`, `bm25_sparse_fallback`) are
+/// the refactor lane's own too: a refactor answer is told apart before this
+/// is asked, by its query, which the API keeps on that lane.
 fn reason_is_the_pattern_lanes(reason: &str) -> bool {
     reason.split('+').any(|part| {
         let part = part.trim();
         part.contains("bm25_primary")
+            || part.contains("bm25_sparse_fallback")
             || part.contains("member_path")
             || matches!(
                 part,
                 "identifier_occurrence_expansion"
                     | "uncommitted_generation_scan"
-                    | "generated_artifact_filter"
                     | "project_manifest_lock"
-                    | "project_generation_lock"
                     | "exhaustive_budget_exhausted"
             )
     })
@@ -11482,9 +11485,11 @@ fn answer_lane(result: &SearchResponse, executed_mode: SearchMode, query: &str) 
             return AnswerLane::LiteralScan { complete, files };
         }
     }
+    // A query the API keeps on its refactor lane is answered by that lane,
+    // whatever reason the lane writes (its fast path's `bm25_primary`
+    // included): the API reroutes only the queries it does not keep.
     if executed_mode == SearchMode::Refactor
         && result.literal_match.is_none()
-        && !reason_is_the_pattern_lanes(reason)
         && api_refactor_lane_keeps(query)
     {
         let lower_bound = lower_bound_mark || result.next_cursor.is_some();
@@ -19634,7 +19639,7 @@ impl ToolHandler for SearchTool {
             )
             .string_enum(
                 "output_format",
-                "Response format. Unset: compact rows with their content; exhaustive and refactor give `path:line  <the line>` rows, and a how-many question a count. minimal: path:line rows. paths: file paths. count: the number of matches. full: complete rows and every diagnostic.",
+                "Response format. Unset: compact rows with their content; a literal exhaustive search, and refactor of a bare identifier, give `path:line  <the line>` rows, and a how-many question a count. minimal: path:line rows. paths: file paths. count: the number found. full: complete rows and every diagnostic.",
                 &["full", "paths", "minimal", "count"],
                 false,
             )

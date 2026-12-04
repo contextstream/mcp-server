@@ -2984,6 +2984,16 @@ async fn reconcile_pending_submissions(
 
 /// Write a polled submission's `resolution` to the ledger: whether it was
 /// applied, and whether another pass is required.
+///
+/// A completed upload is recorded in the checkout's hash manifest first, and
+/// the ledger is taken only after, to write the resolution. Recording reads
+/// the checkout's binding with git and waits for the manifest's lock; with
+/// the ledger held through that, a search's look for uploads in flight and an
+/// edit's record waited for git too. Recording is idempotent, so one the
+/// ledger then turns out not to need does no harm. Older clients stored the
+/// content delta in the ledger: it is recorded before the ledger drops that
+/// last durable copy, and new clients settle the shared manifest receipt
+/// before clearing versions.
 fn settle_submission(
     ledger_root: &str,
     tracked_root: &str,
@@ -2993,26 +3003,21 @@ fn settle_submission(
     resolution: PendingResolution,
 ) -> (bool, bool) {
     let completed = matches!(resolution, PendingResolution::Completed);
-    with_locked_dirty_ledger(|ledger| {
-        // Older clients stored the content delta in the dirty ledger.
-        // Record it before removing that last durable copy. New clients
-        // settle the shared manifest receipt before clearing versions.
-        if completed
-            && pending_submission_is_current(ledger, ledger_root, submission)
-            && (ContextStreamClient::checkout_guard_for_scope(
-                tracked_root,
-                project_id,
-                workspace_id,
-            )
+    let recorded = completed
+        && read_dirty_ledger()
+            .is_some_and(|ledger| pending_submission_is_current(&ledger, ledger_root, submission))
+        && ContextStreamClient::checkout_guard_for_scope(tracked_root, project_id, workspace_id)
             .ok()
-                != Some(submission.checkout_guard.clone())
-                || !ContextStreamClient::record_committed_exact_upload(
-                    tracked_root,
-                    project_id,
-                    workspace_id,
-                    &submission.content_hashes,
-                    &submission.deleted_paths,
-                ))
+            == Some(submission.checkout_guard.clone())
+        && ContextStreamClient::record_committed_exact_upload(
+            tracked_root,
+            project_id,
+            workspace_id,
+            &submission.content_hashes,
+            &submission.deleted_paths,
+        );
+    with_locked_dirty_ledger(|ledger| {
+        if completed && pending_submission_is_current(ledger, ledger_root, submission) && !recorded
         {
             return ((false, false), false);
         }

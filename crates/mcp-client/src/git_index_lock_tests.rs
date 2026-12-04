@@ -3,8 +3,8 @@
 // deleted it.
 //
 // `git status` takes the index lock to save refreshed stat data (an "optional lock"). The
-// indexer asks `git status` whether the checkout is dirty with a 300 ms limit and kills the
-// command when it runs longer, as it does on a large or freshly cloned repository. A killed git
+// indexer asks `git status` whether the checkout is dirty with a time limit and kills the
+// command when it runs longer, as it can on a large or freshly cloned repository. A killed git
 // cannot remove its lock file. With `GIT_OPTIONAL_LOCKS=0` git never takes the lock.
 use super::*;
 use std::path::Path;
@@ -121,7 +121,7 @@ fn the_indexers_dirty_check_never_leaves_an_index_lock_when_git_is_killed() {
         "package main\n"
     );
     // The other read-only git calls of the indexer on the same checkout. Each
-    // gets the same 300 ms, which a busy host can spend starting git: the read
+    // gets the same limit, which a busy host can spend starting git: the read
     // is asked again, for a minute at most, until it answers.
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     let head = loop {

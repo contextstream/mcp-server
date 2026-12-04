@@ -762,6 +762,40 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// How long a read of a checkout's Git state (its remote, HEAD, branch,
+/// whether it is dirty) waits for git. These reads are quick, but a busy host
+/// can take seconds to start git, and a read cut off after 300 ms made a bound
+/// checkout lose its remote identity, or look like a repository with no commit.
+const GIT_READ_WAIT: Duration = Duration::from_secs(5);
+
+/// What a bounded read of a checkout's Git state found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GitRead {
+    /// Git answered: its output.
+    Answered(Vec<u8>),
+    /// Git answered that there is none (it failed, or its answer was too
+    /// long), or could not be started at all.
+    Nothing,
+    /// Git did not answer within [`GIT_READ_WAIT`]: what it would have said
+    /// is not known.
+    Unread,
+}
+
+/// A read of a checkout's Git state that git did not answer in time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GitUnread;
+
+impl GitRead {
+    /// The answer, `None` when git said there is none, or [`GitUnread`].
+    fn answer(self) -> std::result::Result<Option<Vec<u8>>, GitUnread> {
+        match self {
+            Self::Answered(output) => Ok(Some(output)),
+            Self::Nothing => Ok(None),
+            Self::Unread => Err(GitUnread),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ProjectIngestLease {
     project_id: Uuid,
@@ -3849,6 +3883,18 @@ impl ContextStreamClient {
         project_id: Uuid,
         workspace_id: Uuid,
     ) -> Result<Option<LocalCheckoutSnapshot>> {
+        Self::read_local_checkout(root_path, project_id, workspace_id, true)
+    }
+
+    /// [`Self::local_checkout_snapshot`]; with `git_state` false, the guard
+    /// alone is wanted, and the commit, branch and dirty state, which do not
+    /// go into it, are not read (the provenance then carries none of them).
+    fn read_local_checkout(
+        root_path: &str,
+        project_id: Uuid,
+        workspace_id: Uuid,
+        git_state: bool,
+    ) -> Result<Option<LocalCheckoutSnapshot>> {
         if local_files_denied() {
             return Ok(None);
         }
@@ -3981,7 +4027,8 @@ impl ContextStreamClient {
                     "Checkout binding has an invalid repository remote identity".to_string(),
                 ));
             }
-            let current_remote = Self::local_git_remote_url(root.to_string_lossy().as_ref())
+            let current_remote = Self::read_local_git_remote_url(root.to_string_lossy().as_ref())
+                .map_err(|GitUnread| Self::git_state_unread("repository remote identity"))?
                 .and_then(|remote| Self::normalize_git_remote_identity(&remote))
                 .ok_or_else(|| {
                     Error::Validation(
@@ -4010,7 +4057,16 @@ impl ContextStreamClient {
             None => Self::legacy_checkout_id(&root, configured_fingerprint),
         };
         let root_str = root.to_string_lossy();
-        let git_commit_sha = Self::git_head_sha(root_str.as_ref());
+        // A HEAD or a branch git did not answer in time is not read at all:
+        // read as none, it would make the checkout one with no commit, or a
+        // detached one. Whether it is dirty, unanswered, stays unknown (`None`),
+        // so a checkout whose status is slow is still read.
+        let git_commit_sha = if git_state {
+            Self::read_git_head_sha(root_str.as_ref())
+                .map_err(|GitUnread| Self::git_state_unread("HEAD"))?
+        } else {
+            None
+        };
         // A freshly `git init`ed repository has a symbolic `HEAD` ref before
         // its first commit (`git_commit_sha` is `None`). Advertising a dirty
         // named branch with no base commit routes initial uploads into an
@@ -4019,7 +4075,8 @@ impl ContextStreamClient {
         // commit exists.
         let (git_branch, git_commit_timestamp, dirty) = if git_commit_sha.is_some() {
             (
-                Self::git_branch(root_str.as_ref()),
+                Self::read_git_branch(root_str.as_ref())
+                    .map_err(|GitUnread| Self::git_state_unread("branch"))?,
                 Self::git_commit_timestamp(root_str.as_ref()),
                 Self::git_dirty(root_str.as_ref()),
             )
@@ -4040,10 +4097,11 @@ impl ContextStreamClient {
             repository_fingerprint: configured_fingerprint.trim().to_string(),
             repository_identity,
             git_ref_kind,
-            is_default_branch: Self::git_is_default_branch(
-                root_str.as_ref(),
-                git_branch.as_deref(),
-            ),
+            is_default_branch: if git_state {
+                Self::git_is_default_branch(root_str.as_ref(), git_branch.as_deref())
+            } else {
+                None
+            },
             git_branch,
             git_commit_sha,
             git_commit_timestamp,
@@ -4070,12 +4128,21 @@ impl ContextStreamClient {
         Ok(Some(LocalCheckoutSnapshot { guard, provenance }))
     }
 
+    /// An error for a read of the checkout's Git state that git did not
+    /// answer in time: the checkout is not read now, and is read again later.
+    fn git_state_unread(what: &str) -> Error {
+        Error::Validation(format!(
+            "Checkout Git {what} could not be read: git did not answer within {} s; the checkout is read again on the next run",
+            Self::git_read_wait().as_secs()
+        ))
+    }
+
     fn local_checkout_guard(
         root_path: &str,
         project_id: Uuid,
         workspace_id: Uuid,
     ) -> Result<Option<String>> {
-        Self::local_checkout_snapshot(root_path, project_id, workspace_id)
+        Self::read_local_checkout(root_path, project_id, workspace_id, false)
             .map(|snapshot| snapshot.map(|snapshot| snapshot.guard))
     }
 
@@ -12210,21 +12277,38 @@ impl ContextStreamClient {
         Ok(uploaded)
     }
 
+    /// The commit HEAD names; `None` when there is none, and also when git
+    /// did not answer in time ([`Self::read_git_head_sha`] tells the two apart).
     fn git_head_sha(root: &str) -> Option<String> {
-        let output = Self::bounded_git_output(root, &["rev-parse", "HEAD"])?;
-        let sha = String::from_utf8_lossy(&output).trim().to_string();
-        if !(40..=64).contains(&sha.len()) || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            None
-        } else {
-            Some(sha)
-        }
+        Self::read_git_head_sha(root).ok().flatten()
     }
 
+    fn read_git_head_sha(root: &str) -> std::result::Result<Option<String>, GitUnread> {
+        let Some(output) = Self::bounded_git_read(root, &["rev-parse", "HEAD"]).answer()? else {
+            return Ok(None);
+        };
+        let sha = String::from_utf8_lossy(&output).trim().to_string();
+        Ok(
+            ((40..=64).contains(&sha.len()) && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .then_some(sha),
+        )
+    }
+
+    #[cfg(test)]
     fn git_branch(root: &str) -> Option<String> {
-        let output =
-            Self::bounded_git_output(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+        Self::read_git_branch(root).ok().flatten()
+    }
+
+    /// The branch HEAD is on; `None` when it is detached.
+    fn read_git_branch(root: &str) -> std::result::Result<Option<String>, GitUnread> {
+        let Some(output) =
+            Self::bounded_git_read(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+                .answer()?
+        else {
+            return Ok(None);
+        };
         let branch = String::from_utf8_lossy(&output).trim().to_string();
-        (!branch.is_empty() && !branch.chars().any(char::is_control)).then_some(branch)
+        Ok((!branch.is_empty() && !branch.chars().any(char::is_control)).then_some(branch))
     }
 
     fn git_commit_timestamp(root: &str) -> Option<String> {
@@ -12288,13 +12372,17 @@ impl ContextStreamClient {
     }
 
     fn local_git_remote_url(root: &str) -> Option<String> {
-        let output = Self::bounded_git_output(root, &["config", "--get", "remote.origin.url"])?;
+        Self::read_local_git_remote_url(root).ok().flatten()
+    }
+
+    fn read_local_git_remote_url(root: &str) -> std::result::Result<Option<String>, GitUnread> {
+        let Some(output) =
+            Self::bounded_git_read(root, &["config", "--get", "remote.origin.url"]).answer()?
+        else {
+            return Ok(None);
+        };
         let remote = String::from_utf8_lossy(&output).trim().to_string();
-        if remote.is_empty() {
-            None
-        } else {
-            Some(remote)
-        }
+        Ok((!remote.is_empty()).then_some(remote))
     }
 
     /// The program, with its leading arguments, that reads a checkout's Git
@@ -12307,20 +12395,32 @@ impl ContextStreamClient {
         ("git".into(), Vec::new())
     }
 
-    /// How long a read of a checkout's Git state waits for git.
+    /// How long a read of a checkout's Git state waits for git: [`GIT_READ_WAIT`].
     fn git_read_wait() -> Duration {
         #[cfg(test)]
         if let Some(wait) = GIT_READ_WAIT_STAND_IN.with(std::cell::Cell::get) {
             return wait;
         }
-        Duration::from_millis(300)
+        GIT_READ_WAIT
     }
 
+    /// Git's output, when it answered; `None` when it answered that there is
+    /// none, and also when it did not answer in time.
     fn bounded_git_output(root: &str, args: &[&str]) -> Option<Vec<u8>> {
+        Self::bounded_git_read(root, args).answer().ok().flatten()
+    }
+
+    /// Run git with `args` in `root` and read its answer within
+    /// [`Self::git_read_wait`]. A git still running when the wait runs out is
+    /// killed, and the read is [`GitRead::Unread`]: what it would have said is
+    /// not known, which is not the same as git saying that there is none.
+    fn bounded_git_read(root: &str, args: &[&str]) -> GitRead {
+        use std::io::Read as _;
         use std::process::Stdio;
 
+        const MAX_ANSWER: usize = 256 * 1024;
         let (program, leading) = Self::git_read_command();
-        let mut child = Command::new(program)
+        let Ok(mut child) = Command::new(program)
             // Reading a checkout never takes its index lock (ticket 1c22b5c1).
             .env("GIT_OPTIONAL_LOCKS", "0")
             .args(leading)
@@ -12330,14 +12430,48 @@ impl ContextStreamClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .ok()?;
+        else {
+            return GitRead::Nothing;
+        };
         let deadline = std::time::Instant::now() + Self::git_read_wait();
+        // The answer is read while git writes it: one bigger than the pipe
+        // holds would otherwise keep git from exiting until the wait ran out.
+        let (answered, answer) = std::sync::mpsc::channel();
+        let reading = child.stdout.take().and_then(|mut stdout| {
+            std::thread::Builder::new()
+                .name("contextstream-git-read".to_string())
+                .spawn(move || {
+                    let mut output = Vec::new();
+                    let mut read = (&mut stdout)
+                        .take(MAX_ANSWER as u64 + 1)
+                        .read_to_end(&mut output)
+                        .map(|_| ());
+                    if read.is_ok() {
+                        read = std::io::copy(&mut stdout, &mut std::io::sink()).map(|_| ());
+                    }
+                    let _ = answered.send(read.map(|()| output));
+                })
+                .ok()
+        });
+        if reading.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return GitRead::Unread;
+        }
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    let output = child.wait_with_output().ok()?;
-                    return (status.success() && output.stdout.len() <= 256 * 1024)
-                        .then_some(output.stdout);
+                    // Whole once the pipe closes, which takes a moment more.
+                    let rest = deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .max(Duration::from_millis(50));
+                    return match answer.recv_timeout(rest) {
+                        Ok(Ok(output)) if status.success() && output.len() <= MAX_ANSWER => {
+                            GitRead::Answered(output)
+                        }
+                        Ok(_) => GitRead::Nothing,
+                        Err(_) => GitRead::Unread,
+                    };
                 }
                 Ok(None) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(5));
@@ -12345,7 +12479,7 @@ impl ContextStreamClient {
                 Ok(None) | Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return None;
+                    return GitRead::Unread;
                 }
             }
         }

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A query that is a `::`-qualified name is searched as a symbol.** A name such as `Lock::lockKey`, `Session::saveDraft`, `Session::Save`, `Net::HTTP` or `tokio::spawn` (two or more parts, each an identifier), asked on its own (quoted or not, or after a file path as code-graph ids are written: `store/repo.go::SharedHelper`), was a symbol query only when a part held `_`. Now it is, unless it is written as a call (`Vec::new()`) or every part is hexadecimal, as in an IPv6 address (`fe80::a1b2`): hybrid takes its symbol pass (keyword first, then refactor), so the usages refactor finds are listed; rows that hold the name are ranked first; with no mode named, a keyword miss for a name in lower case (`tokio::spawn`) retries refactor and then exhaustive instead of hybrid (a name in mixed case or with `_` keeps keyword's bounded identifier search, as before); and the answer carries no project-map hint or graph context. A name inside a longer query, and a capital inside a word anywhere else, count as before: file paths, error messages, log lines, questions, quoted text and bare names (`getUserById`) are searched as before.
+
 ## 1.0.146
 
 - **Exhaustive and refactor answers are line rows, as `git grep -n` prints them.** A line row is a place (`path:line`) and, once the tool has checked that it holds the match, its line: trimmed, or a window of 120 characters around the match of a longer line (wider only for a wider match); with `output_format: "full"` or `include_content: true` named, the whole line up to 600 characters (a longer line: the 600 characters around the match). The text and the structured row show the same text. An exhaustive search, or a refactor search you name of a bare identifier, that names no `output_format`, `limit` or content asks for 50 rows (unless `search_limit` is set to other than setup's 15).

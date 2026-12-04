@@ -975,6 +975,10 @@ Non-interactive shortcuts (CI, scripts, refresh after login):
     );
 }
 
+/// How long a hook that has answered waits for the blocking work it left
+/// behind before its process ends.
+const HOOK_EXIT_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
@@ -1005,10 +1009,18 @@ fn main() -> Result<()> {
             // Editor hooks are one-shot processes that fire on every tool call.
             // A current-thread runtime avoids spawning (and joining) one worker
             // thread per CPU just to read stdin, decide, and print one line.
-            tokio::runtime::Builder::new_current_thread()
+            let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
-                .build()?
-                .block_on(run_hook(&name));
+                .build()?;
+            runtime.block_on(run_hook(&name));
+            // The hook has answered. Blocking work it left behind (a step its
+            // time limit cut) gets a moment to finish what it is writing, and
+            // no more: dropping the runtime would wait for that work however
+            // long it waits, for a lock or for git, and the hook would run
+            // past the time its client gives it. What the work did not write
+            // is left for the next run.
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            runtime.shutdown_timeout(HOOK_EXIT_WAIT);
             Ok(())
         }
         Some(Commands::Run { tool, command }) => {

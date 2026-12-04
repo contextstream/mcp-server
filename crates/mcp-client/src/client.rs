@@ -9065,9 +9065,12 @@ impl ContextStreamClient {
             expected_workspace_id,
             initial_checkout_guard.as_deref(),
         )?;
-        // Whether this run catches up an index an older file selection wrote:
-        // read before anything in this run changes the entry.
-        let selection_catch_up = Self::local_index_awaits_selection_catch_up(&params.path);
+        // Whether this run is the selection catch-up: started by a scan that
+        // waits for a ready index, for an index an older file selection
+        // wrote. Read before anything in this run changes the entry. Every
+        // other refresh of such an index behaves as before.
+        let selection_catch_up = params.origin.as_deref() == Some(SELECTION_CATCH_UP_ORIGIN)
+            && Self::local_index_awaits_selection_catch_up(&params.path);
         Self::register_hash_manifest_scope(&params.path, &manifest_scope);
 
         let include_media = params.include_media.unwrap_or(false);
@@ -9587,11 +9590,15 @@ impl ContextStreamClient {
                 match result {
                     Ok(status) => Some(status),
                     Err(error) => {
-                        Self::clear_index_status(&params.path);
-                        let _ = Self::invalidate_hash_manifest_data_three_way(
-                            &manifest_scope,
-                            &manifest_base_data,
-                        );
+                        // The catch-up's index works: an unanswered status
+                        // request leaves it, and its manifest, as they were.
+                        if !selection_catch_up {
+                            Self::clear_index_status(&params.path);
+                            let _ = Self::invalidate_hash_manifest_data_three_way(
+                                &manifest_scope,
+                                &manifest_base_data,
+                            );
+                        }
                         return Err(error);
                     }
                 }
@@ -9618,7 +9625,11 @@ impl ContextStreamClient {
                         .run_blocking(move || automatic_ingest::record_probe(&scope, true))
                         .await?;
                 }
-                if scan_complete {
+                if scan_complete && selection_catch_up {
+                    // A catch-up that sent nothing records the selection and
+                    // keeps the index's age, so its refreshes keep their timing.
+                    Self::record_selection_epoch(&params.path, project_id);
+                } else if scan_complete {
                     Self::write_verified_index_status(&params.path, project_id, attestation);
                 }
                 let desired_manifest = HashManifestData {
@@ -9725,23 +9736,33 @@ impl ContextStreamClient {
                 return Ok(result);
             }
 
-            // The catch-up of an index an older selection wrote scanned every
-            // file of the current selection and found nothing to send: the
-            // index holds them all. Record the selection, and leave the entry
-            // and the saved server proof as they were, as a run that did not
-            // catch up would have; repairing would send every file again.
-            if selection_catch_up && scan_complete && cached_fingerprints_stable {
-                let desired_manifest = HashManifestData {
-                    hashes: new_hashes,
-                    fingerprints: new_fingerprints,
-                };
-                let _ = Self::merge_hash_manifest_data_three_way(
-                    &manifest_scope,
-                    &manifest_base_data,
-                    &desired_manifest,
-                );
-                Self::apply_scan_cursor_update(&scan.cursor_update);
-                Self::record_selection_epoch(&params.path, project_id);
+            // The selection catch-up never repairs: the index works, and a
+            // repair would send every file again. A complete, stable pass
+            // that found nothing to send proves the index holds the current
+            // selection, so the selection is recorded, and the entry's age and
+            // saved server proof stay as they were. An incomplete but stable
+            // page only moves the pass on; a page whose files moved while the
+            // run waited changes nothing. The entry and the manifest are left
+            // as they were in both, and the next catch-up goes on.
+            if selection_catch_up {
+                let complete = scan_complete && cached_fingerprints_stable;
+                if complete {
+                    let desired_manifest = HashManifestData {
+                        hashes: new_hashes,
+                        fingerprints: new_fingerprints,
+                    };
+                    let _ = Self::merge_hash_manifest_data_three_way(
+                        &manifest_scope,
+                        &manifest_base_data,
+                        &desired_manifest,
+                    );
+                }
+                if cached_fingerprints_stable {
+                    Self::apply_scan_cursor_update(&scan.cursor_update);
+                }
+                if complete {
+                    Self::record_selection_epoch(&params.path, project_id);
+                }
                 on_progress(IngestProgressEvent::Complete {
                     files_uploaded: 0,
                     files_indexed: 0,
@@ -9749,7 +9770,7 @@ impl ContextStreamClient {
                     skipped_files: skipped,
                 });
                 let mut result = serde_json::json!({
-                    "status": "success",
+                    "status": if complete { "success" } else { "deferred" },
                     "files_indexed": 0,
                     "files_skipped": skipped,
                     "files_compacted": compacted_files,
@@ -9760,10 +9781,11 @@ impl ContextStreamClient {
                     "files_hashed": content_files_read,
                     "content_bytes_read": content_bytes_read,
                     "metadata_reused_files": reused_files,
-                    "scan_complete": true,
+                    "scan_complete": complete,
                     "committed": true,
                     "pending_jobs": 0,
                     "server_generation_verified": false,
+                    "selection_catch_up": true,
                     "message": "No changes to the checkout's committed content"
                 });
                 Self::add_rejected_report(&mut result, &manifest_scope, &Default::default()).await;

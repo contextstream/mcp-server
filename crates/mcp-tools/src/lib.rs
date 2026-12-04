@@ -31,6 +31,12 @@ pub mod wire_tokens;
 #[cfg(test)]
 pub mod testing;
 
+/// A home of its own for the test binary, taken before any test runs.
+#[cfg(test)]
+mod test_home;
+#[cfg(test)]
+pub use test_home::TEST_HOME_MARK;
+
 pub use atlas_flags::{gate_decision, AtlasProductGate};
 pub use registry::{RegisteredTool, ToolRegistry};
 

@@ -339,12 +339,18 @@ fn run_hook(home: &Home, name: &str, input: &Value, env: &[(&str, &str)]) -> Val
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn hook");
-    child
+    // A hook that has nothing to do (switched off) can exit before it reads
+    // its input; the write then finds the pipe closed. That is no failure:
+    // the hook must still exit 0 and print what each test expects.
+    match child
         .stdin
         .take()
         .unwrap()
         .write_all(input.to_string().as_bytes())
-        .unwrap();
+    {
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+        written => written.expect("write the hook's input"),
+    }
     let output = child.wait_with_output().expect("hook output");
     // Exit code 2 from the prompt hook would refuse the person's message.
     assert!(

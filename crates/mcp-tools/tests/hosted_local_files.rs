@@ -16,6 +16,11 @@ use mcp_types::tool::ToolResult;
 use mcp_types::Config;
 use serde_json::json;
 
+// The stdio test's request writes the installation state under the home:
+// this binary takes a temporary home of its own before any test runs.
+#[path = "../src/test_home.rs"]
+mod test_home;
+
 /// Every refusal message names the gateway so callers (and these tests) can
 /// tell a policy refusal apart from a network/validation failure.
 const DISABLED_MARKER: &str = "hosted MCP gateway";

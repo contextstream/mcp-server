@@ -332,6 +332,108 @@ async fn automatic_ingest_deletes_once_and_ignores_vanished_unindexed_paths() {
     }).await;
 }
 
+/// While a scan's upload is on its way, another process (here the test)
+/// takes the checkout's manifest lock, as the hook, the CLI and the sync
+/// bridge can on a busy host, and lets go only once the scan has tried 200
+/// times to record what it sent. The scan waits its turn: what it sent is
+/// recorded, and the next scan sends nothing again.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_scan_that_finds_the_manifest_held_waits_and_records_what_it_sent() {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("HOME", home.path());
+    let project_id = Uuid::new_v4();
+    let workspace_id = Uuid::new_v4();
+    let root = initialize_bound_ingest_fixture(home.path(), project_id, workspace_id).unwrap();
+    let original = std::fs::read_to_string(root.join("lib.rs")).unwrap();
+    std::fs::write(root.join("added.rs"), "pub fn added() {}\n").unwrap();
+    let gate = Arc::new(UploadPause::default());
+    let server = FakeServer::start(
+        project_id,
+        workspace_id,
+        FakeIndex {
+            files: BTreeMap::from([("lib.rs".into(), original)]),
+            pause_upload: Some((1, gate.clone())),
+            ..FakeIndex::default()
+        },
+    )
+    .await;
+    let scope = bound_manifest_scope(&root, project_id, workspace_id);
+    let manifest = ContextStreamClient::hash_manifest_path(&scope).unwrap();
+    let lock_path = manifest.with_file_name(format!(
+        ".{}.lock",
+        manifest.file_name().unwrap().to_string_lossy()
+    ));
+
+    let held: Arc<Mutex<Option<std::fs::File>>> = Arc::default();
+    let holder = tokio::spawn({
+        let (gate, lock_path, held) = (gate.clone(), lock_path.clone(), held.clone());
+        async move {
+            gate.reached.notified().await;
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)
+                .unwrap();
+            fs2::FileExt::try_lock_exclusive(&lock)
+                .expect("nothing holds the manifest while the upload is on its way");
+            *held.lock().unwrap() = Some(lock);
+            let mut tries = 0;
+            state_lock_wait_hooks()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    lock_path,
+                    Box::new(move || {
+                        tries += 1;
+                        if tries == 200 {
+                            drop(held.lock().unwrap().take());
+                        }
+                    }),
+                );
+            gate.release.notify_one();
+        }
+    });
+    let result = server
+        .client
+        .ingest_local(IngestLocalParams {
+            path: root.to_string_lossy().into_owned(),
+            project_id: Some(project_id),
+            workspace_id: Some(workspace_id),
+            background: Some(true),
+            origin: Some("watch".into()),
+            ..Default::default()
+        })
+        .await;
+    tokio::time::timeout(STEP_WAIT, holder).await.unwrap().unwrap();
+    state_lock_wait_hooks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&lock_path);
+    drop(held.lock().unwrap().take());
+
+    assert!(
+        result.is_ok(),
+        "the scan gave up on recording what it sent: {result:?}"
+    );
+    let recorded = ContextStreamClient::read_hash_manifest(&scope);
+    assert!(
+        recorded.contains_key("added.rs"),
+        "what the scan sent was not recorded: {recorded:?}"
+    );
+    server.scan(&root, project_id, workspace_id, "watch").await;
+    assert_eq!(
+        server.uploads().len(),
+        1,
+        "the next scan sent again what the first one sent: {:?}",
+        server.uploads()
+    );
+}
+
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn automatic_ingest_sends_policy_tombstones_once_across_scan_origins() {

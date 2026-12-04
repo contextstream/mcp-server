@@ -762,6 +762,30 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// Test seam: what runs each time a wait for a machine-local state file's
+/// lock finds it taken, by the lock file's path. A test that holds such a
+/// lock lets go of it from here, after as many tries as it chooses.
+#[cfg(test)]
+type StateLockWaitHooks =
+    Mutex<std::collections::HashMap<std::path::PathBuf, Box<dyn FnMut() + Send>>>;
+
+#[cfg(test)]
+fn state_lock_wait_hooks() -> &'static StateLockWaitHooks {
+    static HOOKS: OnceLock<StateLockWaitHooks> = OnceLock::new();
+    HOOKS.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+fn state_lock_found_taken(lock_path: &Path) {
+    if let Some(hook) = state_lock_wait_hooks()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_mut(lock_path)
+    {
+        hook();
+    }
+}
+
 /// How long a read of a checkout's Git state (its remote, HEAD, branch,
 /// whether it is dirty) waits for git. These reads are quick, but a busy host
 /// can take seconds to start git, and a read cut off after 300 ms made a bound
@@ -2948,9 +2972,23 @@ impl ContextStreamClient {
             .read(true)
             .write(true)
             .truncate(false)
-            .open(lock_path)
+            .open(&lock_path)
             .ok()?;
-        ProjectIngestLease::take_shared_lock(&lock, 100).ok()?;
+        // As `ProjectIngestLease::take_shared_lock(&lock, 100)`, telling the
+        // test seam of each try that finds the lock taken.
+        let mut waits = 0;
+        loop {
+            match fs2::FileExt::try_lock_exclusive(&lock) {
+                Ok(()) => break,
+                Err(error) if ProjectIngestLease::lock_contended(&error) && waits < 100 => {
+                    waits += 1;
+                    #[cfg(test)]
+                    state_lock_found_taken(&lock_path);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return None,
+            }
+        }
         let result = operation();
         let _ = fs2::FileExt::unlock(&lock);
         Some(result)

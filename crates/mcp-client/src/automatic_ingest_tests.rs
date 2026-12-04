@@ -33,6 +33,12 @@ struct FakeIndex {
     job_completed: bool,
     /// The server reports every job as failed.
     job_failed: bool,
+    /// Jobs the next uploads are accepted with, one per upload, in order
+    /// (after `next_job`).
+    queued_jobs: Vec<Uuid>,
+    /// What the server reports for a given job: "failed", "completed" or
+    /// "running" (otherwise the answer every job gets).
+    job_replies: BTreeMap<Uuid, &'static str>,
     reject_deletion: bool,
     lose_ack: bool,
     // Reconciliation restores this path and drops the branch-only path.
@@ -117,6 +123,10 @@ impl FakeServer {
                         if let Some(job) = state.next_job.take() {
                             http_status = "202 Accepted";
                             json!({"committed": false, "job_id": job})
+                        } else if !state.queued_jobs.is_empty() {
+                            let job = state.queued_jobs.remove(0);
+                            http_status = "202 Accepted";
+                            json!({"committed": false, "job_id": job})
                         } else {
                             json!({"committed": true, "files_indexed": indexed})
                         }
@@ -125,10 +135,16 @@ impl FakeServer {
                         state.graph_posts += 1;
                         json!({"status": "queued"})
                     } else if request.contains("/ingest/jobs/") {
-                        if state.job_failed {
-                            json!({"status": "failed", "files_failed": 1})
-                        } else {
-                            json!({"status": if state.job_completed { "completed" } else { "running" }, "files_failed": 0})
+                        let job = request
+                            .split("/ingest/jobs/")
+                            .nth(1)
+                            .and_then(|rest| rest.split([' ', '?']).next())
+                            .and_then(|id| Uuid::parse_str(id).ok());
+                        match job.and_then(|job| state.job_replies.get(&job).copied()) {
+                            Some("failed") => json!({"status": "failed", "files_failed": 1}),
+                            Some(status) => json!({"status": status, "files_failed": 0}),
+                            None if state.job_failed => json!({"status": "failed", "files_failed": 1}),
+                            None => json!({"status": if state.job_completed { "completed" } else { "running" }, "files_failed": 0}),
                         }
                     } else if request.contains("/index/status?") {
                         state.status_checks += 1;
@@ -2846,6 +2862,173 @@ async fn a_catch_up_whose_job_fails_after_the_wait_leaves_the_keeper_only_change
                 "the manifest keeps {path}"
             );
         }
+    })
+    .await;
+}
+
+/// Writes `count` new source files the older release never sent, more than
+/// one upload batch holds, and returns their paths.
+fn write_new_files(root: &Path, count: usize) -> Vec<String> {
+    std::fs::create_dir_all(root.join("new")).unwrap();
+    (0..count)
+        .map(|n| {
+            let path = format!("new/n{n:02}.rs");
+            std::fs::write(root.join(&path), format!("fn new_{n}() {{}}\n")).unwrap();
+            path
+        })
+        .collect()
+}
+
+/// The paths a run uploaded after the first `before` paths, as a set.
+fn uploaded_since(server: &FakeServer, before: usize) -> std::collections::BTreeSet<String> {
+    uploaded_paths(server)[before..].iter().cloned().collect()
+}
+
+/// A catch-up that uploads two batches: the first batch's job fails while
+/// the second is still running at the wait. Its receipt is kept: the next
+/// run (the keeper's) keeps tracking the live job and sends only the failed
+/// batch's files; once that job completes, a run records its files and
+/// sends nothing.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_catch_up_whose_one_job_fails_while_another_runs_keeps_tracking_it() {
+    with_test_clock(async {
+        let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+        let _soft_wait = ShortestSoftWait::hold();
+        let sent_before = files_an_older_release_sent();
+        let f = CatchUpFixture::new(true, &sent_before);
+        let mut new_files = write_new_files(&f.root, 25);
+        new_files.push("custom/conf/app.example.ini".to_string());
+        let (failed_job, live_job) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = FakeServer::start(
+            f.project,
+            f.workspace,
+            FakeIndex {
+                files: sent_before
+                    .iter()
+                    .map(|(path, content)| (path.to_string(), content.to_string()))
+                    .collect(),
+                queued_jobs: vec![failed_job, live_job],
+                job_replies: BTreeMap::from([(failed_job, "failed"), (live_job, "running")]),
+                ..FakeIndex::default()
+            },
+        )
+        .await;
+        let _ = server
+            .client
+            .ingest_local(scan_params(
+                &f.root,
+                f.project,
+                f.workspace,
+                Some(SELECTION_CATCH_UP_ORIGIN),
+                SESSION_INIT_CAP,
+            ))
+            .await;
+        let uploads = server.uploads();
+        assert_eq!(uploads.len(), 2, "two batches: {uploads:?}");
+        let batch = |n: usize| -> std::collections::BTreeSet<String> {
+            uploads[n]["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|file| file["path"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let (failed_batch, live_batch) = (batch(0), batch(1));
+        let before = uploaded_paths(&server).len();
+
+        // The keeper's active refresh while the live job still runs.
+        let keeper = || {
+            server.client.ingest_local(scan_params(
+                &f.root,
+                f.project,
+                f.workspace,
+                Some("active_hot_tick"),
+                SESSION_INIT_CAP,
+            ))
+        };
+        let _ = keeper().await;
+        assert_eq!(
+            uploaded_since(&server, before),
+            failed_batch,
+            "the refresh sends only the failed job's files, and not the live job's"
+        );
+        assert_ne!(f.entry(), Value::Null, "the entry survives");
+
+        // The live job completes: a run records its files and sends nothing.
+        server.index.lock().unwrap().job_replies.insert(live_job, "completed");
+        let before = uploaded_paths(&server).len();
+        let _ = keeper().await;
+        assert!(uploaded_since(&server, before).is_empty(), "{:?}", server.uploads());
+        let manifest = f.manifest_hashes();
+        for path in live_batch.iter().chain(&failed_batch) {
+            assert!(manifest.contains_key(path), "the manifest records {path}");
+        }
+        for (path, content) in &sent_before {
+            assert_eq!(manifest.get(*path), Some(&ContextStreamClient::sha256_hex(content)));
+        }
+    })
+    .await;
+}
+
+/// A catch-up whose first batch is accepted with a job and whose next
+/// upload is refused leaves an unsealed receipt, which carries the catch-up
+/// too. When that job fails, the next ordinary run (the keeper's) settles it
+/// as the catch-up's: it keeps the entry and sends no unchanged file.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_catch_up_whose_later_upload_is_refused_leaves_a_receipt_marked_as_its_own() {
+    with_test_clock(async {
+        let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+        let sent_before = files_an_older_release_sent();
+        let f = CatchUpFixture::new(true, &sent_before);
+        write_new_files(&f.root, 25);
+        let job = Uuid::new_v4();
+        let server = FakeServer::start(
+            f.project,
+            f.workspace,
+            FakeIndex {
+                files: sent_before
+                    .iter()
+                    .map(|(path, content)| (path.to_string(), content.to_string()))
+                    .collect(),
+                queued_jobs: vec![job],
+                job_replies: BTreeMap::from([(job, "failed")]),
+                reject_upload_number: Some(2),
+                ..FakeIndex::default()
+            },
+        )
+        .await;
+        let _ = server
+            .client
+            .ingest_local(scan_params(
+                &f.root,
+                f.project,
+                f.workspace,
+                Some(SELECTION_CATCH_UP_ORIGIN),
+                SESSION_INIT_CAP,
+            ))
+            .await;
+        assert!(server.uploads().len() >= 2, "{:?}", server.uploads());
+        let before = uploaded_paths(&server).len();
+
+        let _ = server
+            .client
+            .ingest_local(scan_params(
+                &f.root,
+                f.project,
+                f.workspace,
+                Some("active_hot_tick"),
+                SESSION_INIT_CAP,
+            ))
+            .await;
+        let sent = uploaded_since(&server, before);
+        for (path, _) in &sent_before {
+            assert!(!sent.contains(*path), "the unchanged {path} is not sent: {sent:?}");
+        }
+        assert_ne!(f.entry(), Value::Null, "the entry survives");
     })
     .await;
 }

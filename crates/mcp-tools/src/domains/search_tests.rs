@@ -19159,65 +19159,97 @@ mod scope_widening_tests {
                     account
                 };
                 // (total, rows on the page, next offset, marks)
-                let (total, next, marks): (i64, Option<i64>, Value) =
-                    match (refactor, query.as_str()) {
-                        (false, "lockKey") => (
-                            40,
-                            Some(3),
-                            json!({"fallback_used": false,
+                let (total, next, marks): (i64, Option<i64>, Value) = match (
+                    refactor,
+                    query.as_str(),
+                ) {
+                    (false, "lockKey") => (
+                        40,
+                        Some(3),
+                        json!({"fallback_used": false,
                         "fallback_reason": "exact_literal", "literal_match": literal(true, true)}),
-                        ),
-                        (false, "lockKeyCut") => (
-                            40,
-                            Some(3),
-                            json!({"fallback_used": false,
+                    ),
+                    (false, "lockKeyCut") => (
+                        40,
+                        Some(3),
+                        json!({"fallback_used": false,
                         "fallback_reason": "exact_literal", "literal_match": literal(false, true),
                         "count_is_lower_bound": true}),
-                        ),
-                        (false, "lockKeyNoFiles") => (
-                            40,
-                            Some(3),
-                            json!({"fallback_used": false,
+                    ),
+                    (false, "lockKeyNoFiles") => (
+                        40,
+                        Some(3),
+                        json!({"fallback_used": false,
                         "fallback_reason": "exact_literal", "literal_match": literal(true, false)}),
-                        ),
-                        (false, "lockKeyFail") => {
-                            let mut failed = empty.clone();
-                            failed["paths"] = json!([]);
-                            failed["fallback_used"] = json!(true);
-                            failed["fallback_reason"] = json!("literal_scan_incomplete");
-                            failed["literal_match"] = json!({"query": query, "found": false,
+                    ),
+                    (false, "lockKeyFail") => {
+                        let mut failed = empty.clone();
+                        failed["paths"] = json!([]);
+                        failed["fallback_used"] = json!(true);
+                        failed["fallback_reason"] = json!("literal_scan_incomplete");
+                        failed["literal_match"] = json!({"query": query, "found": false,
                             "complete": false, "statement": "The scan did not finish."});
-                            if request["output_format"] == "count" {
-                                failed["count"] = json!(0);
-                            }
-                            return wrap(failed);
+                        if request["output_format"] == "count" {
+                            failed["count"] = json!(0);
                         }
-                        (true, "lockKey") => (40, Some(3), json!({})),
-                        (true, more) if more.starts_with("lockKeyMore") => {
-                            let n: usize = more["lockKeyMore".len()..].parse().unwrap_or(0);
-                            (
-                                40,
-                                Some(3),
-                                json!({"fallback_used": true,
-                            "fallback_reason": LOWER_BOUNDS[n % 4]}),
-                            )
-                        }
-                        (_, "foo.*") => (
-                            3,
-                            None,
-                            json!({"fallback_used": true,
-                        "fallback_reason": "bm25_primary"}),
-                        ),
-                        (true, "lockKey(") => (
+                        return wrap(failed);
+                    }
+                    (true, "lockKey" | "lockKeyRuns") => (40, Some(3), json!({})),
+                    // Names the refactor lane keeps although they are not
+                    // bare identifiers; its total is 137.
+                    (true, "Lock::lock_key" | "Session.save" | "$lockKey" | "`lockKey`") => {
+                        (137, Some(3), json!({}))
+                    }
+                    // A refactor request the API rerouted to keyword,
+                    // whose literal probe found a fragment and added its
+                    // files: the probe's account and its reason, beside
+                    // the ranking's total of 40 candidates.
+                    (true, "\"Unable to acquire the lock for key\"") => (
+                        40,
+                        Some(3),
+                        json!({"fallback_used": true, "fallback_reason": "literal_fragment",
+                                   "literal_match": {"query": query, "text": "acquire the lock",
+                                       "found": true, "whole_query": false, "complete": true,
+                                       "case_sensitive": true, "files": 3, "lines": 4,
+                                       "statement": "The text was not found whole; its longest fragment was."}}),
+                    ),
+                    // A refactor search and a pattern search that ran out
+                    // of time before any row.
+                    (true, "lockKeyTimeout") | (false, "slow.*") => {
+                        let mut timed_out = empty.clone();
+                        timed_out["fallback_used"] = json!(true);
+                        timed_out["fallback_reason"] = json!(if refactor {
+                            "refactor_budget_exhausted"
+                        } else {
+                            "exhaustive_budget_exhausted"
+                        });
+                        return wrap(timed_out);
+                    }
+                    (true, more) if more.starts_with("lockKeyMore") => {
+                        let n: usize = more["lockKeyMore".len()..].parse().unwrap_or(0);
+                        (
                             40,
                             Some(3),
-                            json!({"literal_match": {
+                            json!({"fallback_used": true,
+                            "fallback_reason": LOWER_BOUNDS[n % 4]}),
+                        )
+                    }
+                    (_, "foo.*") => (
+                        3,
+                        None,
+                        json!({"fallback_used": true,
+                        "fallback_reason": "bm25_primary"}),
+                    ),
+                    (true, "lockKey(") => (
+                        40,
+                        Some(3),
+                        json!({"literal_match": {
                         "query": "lockKey(", "text": "lockKey(", "found": true, "complete": true,
                         "whole_query": true, "case_sensitive": true,
                         "statement": "A keyword answer's literal check."}}),
-                        ),
-                        _ => return wrap(empty),
-                    };
+                    ),
+                    _ => return wrap(empty),
+                };
                 let format = if request["include_content"] == true {
                     "full"
                 } else {
@@ -19231,9 +19263,8 @@ mod scope_widening_tests {
                 let page_total = if query == "foo.*" { 3 } else { total };
                 match format {
                     "count" => {
-                        // A ranked page counts its own rows too.
-                        let count = if query == "lockKey(" { 3 } else { page_total };
-                        answer["count"] = json!(count);
+                        // A ranked page's count is its candidate total.
+                        answer["count"] = json!(page_total);
                     }
                     "paths" => {
                         answer["paths"] = json!(["src/a.go", "src/b.go"]);
@@ -19247,8 +19278,18 @@ mod scope_widening_tests {
                     }
                     _ => {
                         let text = format!("\t{}(1)", query.trim_end_matches('('));
-                        let rows: Vec<Value> = [("src/a.go", 1), ("src/a.go", 2), ("src/b.go", 3)]
+                        // `lockKeyRuns` orders its usage lines by rank, so one
+                        // file comes in two separate runs.
+                        let order = if query == "lockKeyRuns" {
+                            [("src/a.go", 1), ("src/b.go", 2), ("src/a.go", 3)]
+                        } else {
+                            [("src/a.go", 1), ("src/a.go", 2), ("src/b.go", 3)]
+                        };
+                        // A page past the end has no rows, and the same total.
+                        let past_end = request["offset"].as_i64().unwrap_or(0) >= page_total;
+                        let rows: Vec<Value> = order
                             .iter()
+                            .filter(|_| !past_end)
                             .map(|(path, line)| {
                                 if format == "full" {
                                     json!({"id": format!("{path}#{line}"), "file_path": path,
@@ -19294,6 +19335,33 @@ mod scope_widening_tests {
                     (line, structured)
                 })
                 .collect()
+        }
+
+        /// The whole answers (text, structured) of `arguments`, hosted.
+        async fn answers_of(arguments: &Value) -> Vec<(String, Value)> {
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let server = RoutedServer::spawn(count_lanes_route(project, workspace));
+            ask_twice(&server, workspace, project, arguments, Seat::Hosted).await
+        }
+
+        /// Every line of a text answer that states a total beside its rows (the
+        /// page footer, the past-end note, the rest of a page) says no more
+        /// than the answer's lane allows: "at least" under a lower bound, and
+        /// no total at all on a page lane.
+        fn assert_no_total_beside_the_rows(cell: &str, text: &str, lower: bool, page: bool) {
+            for line in text.lines() {
+                let footer = line.starts_with("Showing ") || line.contains("past ");
+                if footer && lower {
+                    assert!(line.contains("at least"), "{cell}: {line}\n{text}");
+                }
+                if footer && page {
+                    assert!(!line.contains(" of "), "{cell}: {line}\n{text}");
+                }
+                if lower || page {
+                    assert!(!line.contains("The other"), "{cell}: {line}");
+                    assert!(!line.contains("past the end of the"), "{cell}: {line}");
+                }
+            }
         }
 
         /// One page of rows, not all checked: what a page lane's sentence
@@ -19389,13 +19457,20 @@ mod scope_widening_tests {
                     .unwrap_or_default();
                 let rows = format!("3 rows for \"{query}\" ({mode}, 9 ms): {p}");
                 let files = format!("2 files for \"{query}\" ({mode}, 9 ms): the files of {p}");
-                let count = format!(
-                    "3 rows for \"{query}\" ({mode}, 9 ms): counted on {}",
-                    p.replace(
-                        "mode=\"exhaustive\"",
-                        "mode=\"exhaustive\" and output_format=\"count\""
-                    )
+                let checks = p.replace(
+                    "mode=\"exhaustive\"",
+                    "mode=\"exhaustive\" and output_format=\"count\"",
                 );
+                // A pattern page counts its own rows; a ranked page's count is
+                // the ranking's candidate total (40).
+                let count = if lane.contains("ranked") {
+                    format!(
+                        "40 candidates for \"{query}\" ({mode}, 9 ms): the ranking's count of candidates, {}",
+                        checks.trim_start_matches("one page of rows, ")
+                    )
+                } else {
+                    format!("3 rows for \"{query}\" ({mode}, 9 ms): counted on {checks}")
+                };
                 for format in ["default", "minimal"] {
                     cells.push((
                         lane,
@@ -19447,8 +19522,14 @@ mod scope_widening_tests {
                         "count" => "count_note",
                         _ => "page_note",
                     };
-                    for (line, structured) in count_lines_of(arguments.clone()).await {
+                    for (text, structured) in answers_of(&arguments).await {
+                        let line = text
+                            .lines()
+                            .find(|line| line.contains(&format!("for \"{query}\"")))
+                            .unwrap_or_else(|| panic!("{cell}: {text}"))
+                            .to_string();
                         assert_eq!(&line, wanted, "{cell}");
+                        assert_no_total_beside_the_rows(&cell, &text, lower, page);
                         let noted = structured[note].as_str().unwrap_or_default();
                         assert_eq!(
                             noted.contains("not all checked"),
@@ -19502,13 +19583,10 @@ mod scope_widening_tests {
         /// the lines are named as lines.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_literal_paths_answer_asked_with_content_does_not_count_lines_as_files() {
-            for (query, wanted) in [
-                ("lockKey", "2 of 12 files for \"lockKey\" (exhaustive, 9 ms)"),
-                (
-                    "lockKeyNoFiles",
-                    "2 files for \"lockKeyNoFiles\" (exhaustive, 9 ms), with 40 matching lines in all",
-                ),
-            ] {
+            for (query, wanted) in [(
+                "lockKey",
+                "2 of 12 files for \"lockKey\" (exhaustive, 9 ms)",
+            )] {
                 let arguments = json!({"query": query, "mode": "exhaustive",
                                        "output_format": "paths", "include_content": true});
                 for (line, _) in count_lines_of(arguments).await {
@@ -19537,6 +19615,208 @@ mod scope_widening_tests {
                         );
                     }
                     assert!(!text.contains("not all checked"), "{format}: {text}");
+                }
+            }
+        }
+
+        /// The formats a count sentence is asked in: none named, `minimal`,
+        /// `full`, `paths`, `count`; each compact and with `explain`.
+        fn every_format(query: &str, mode: &str) -> Vec<(String, Value)> {
+            let mut asked = Vec::new();
+            for format in ["default", "minimal", "full", "paths", "count"] {
+                for explain in [false, true] {
+                    let mut arguments = json!({"query": query, "mode": mode, "explain": explain});
+                    if format != "default" {
+                        arguments["output_format"] = json!(format);
+                    }
+                    asked.push((format!("{query} / {format} / explain {explain}"), arguments));
+                }
+            }
+            asked
+        }
+
+        /// A refactor request the API reroutes to keyword, whose literal probe
+        /// adds a fragment's files and writes only `literal_fragment`, is a
+        /// ranked page, not the literal scan: its total is the ranking's 40
+        /// candidates, not the fragment's lines or files.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_ranked_page_with_a_literal_fragment_supplement_is_not_a_literal_scan() {
+            let query = "\"Unable to acquire the lock for key\"";
+            for (cell, arguments) in every_format(query, "refactor") {
+                for (text, structured) in answers_of(&arguments).await {
+                    for refused in [
+                        "matches",
+                        "The other",
+                        "of 40 results",
+                        "of 3 files",
+                        "in all",
+                    ] {
+                        assert!(!text.contains(refused), "{cell}: {refused}: {text}");
+                    }
+                    let first = text
+                        .lines()
+                        .find(|line| line.contains(&format!("for \"{query}\"")))
+                        .unwrap_or_else(|| panic!("{cell}: {text}"));
+                    assert!(first.contains("not all checked"), "{cell}: {first}");
+                    assert!(structured.get("count_is_lower_bound").is_none(), "{cell}");
+                    assert_no_total_beside_the_rows(&cell, &text, false, true);
+                }
+            }
+        }
+
+        /// No line beside the rows states a total the header does not: under
+        /// a lower bound the page footer and the past-end note say "at least",
+        /// and on a page lane they state no total. Every line of the answer is
+        /// read, in the complete answer (`full`, `explain`), on a refactor page
+        /// reached by cursor, and past the end of a lower bound.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn no_total_beside_the_rows_drops_at_least_or_counts_a_page() {
+            let cases = [
+                (
+                    json!({"query": "lockKeyCut", "mode": "exhaustive", "explain": true}),
+                    true,
+                    false,
+                ),
+                (
+                    json!({"query": "lockKeyCut", "mode": "exhaustive", "output_format": "full"}),
+                    true,
+                    false,
+                ),
+                (
+                    json!({"query": "lockKeyMore1", "mode": "refactor", "explain": true}),
+                    true,
+                    false,
+                ),
+                (
+                    json!({"query": "lockKeyMore1", "mode": "refactor", "output_format": "full"}),
+                    true,
+                    false,
+                ),
+                (
+                    json!({"query": "lockKey(", "mode": "refactor", "explain": true}),
+                    false,
+                    true,
+                ),
+                (
+                    json!({"query": "lockKeyMore1", "mode": "refactor", "offset": 50}),
+                    true,
+                    false,
+                ),
+                (
+                    json!({"query": "lockKeyMore1", "mode": "refactor", "offset": 50, "explain": true}),
+                    true,
+                    false,
+                ),
+            ];
+            for (arguments, lower, page) in cases {
+                let cell = arguments.to_string();
+                for (text, _) in answers_of(&arguments).await {
+                    assert_no_total_beside_the_rows(&cell, &text, lower, page);
+                }
+            }
+            // A refactor page reached by cursor: the API sends a cursor and no
+            // next offset, so its total is a lower bound.
+            let (workspace, project, related) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+            let server = RoutedServer::spawn(line_rows_route(
+                project,
+                workspace,
+                related,
+                table_rows(false),
+                table_rows(true),
+            ));
+            for explain in [false, true] {
+                let arguments = json!({"query": "lockKey", "mode": "refactor",
+                                       "cursor": "rf1-page2", "explain": explain});
+                for (text, _) in
+                    ask_twice(&server, workspace, project, &arguments, Seat::Hosted).await
+                {
+                    assert_no_total_beside_the_rows("cursor", &text, true, false);
+                    assert!(text.contains("at least 137"), "{text}");
+                }
+            }
+        }
+
+        /// A name the API's refactor lane keeps although it is not a bare
+        /// identifier (a qualified name, a `$` name, a quoted name; and the
+        /// tool's own hybrid symbol fallback) is the refactor lane: its total
+        /// is said, never one page of rows not all checked.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_name_the_refactor_lane_keeps_is_not_called_one_page() {
+            let mut asked = Vec::new();
+            for query in ["Session.save", "$lockKey", "`lockKey`"] {
+                asked.extend(every_format(query, "refactor"));
+            }
+            asked.extend(every_format("Lock::lock_key", "hybrid"));
+            for (cell, arguments) in asked {
+                let query = arguments["query"].as_str().unwrap_or_default().to_string();
+                for (text, structured) in answers_of(&arguments).await {
+                    assert!(!text.contains("not all checked"), "{cell}: {text}");
+                    for note in ["paths_note", "count_note", "page_note"] {
+                        assert!(structured.get(note).is_none(), "{cell}: {note}");
+                    }
+                    let first = text
+                        .lines()
+                        .find(|line| line.contains(&format!("for \"{query}\"")))
+                        .unwrap_or_else(|| panic!("{cell}: {text}"));
+                    assert!(first.contains("137"), "{cell}: {first}");
+                }
+            }
+        }
+
+        /// A ranked page's count is the number of candidates its ranking found,
+        /// more than one page: it says so, never "counted on one page".
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_ranked_count_is_not_called_one_page() {
+            for explain in [false, true] {
+                let arguments = json!({"query": "lockKey(", "mode": "refactor",
+                                       "output_format": "count", "limit": 10, "explain": explain});
+                for (text, _) in answers_of(&arguments).await {
+                    assert!(!text.contains("one page"), "{text}");
+                    assert!(text.contains("40 candidates"), "{text}");
+                    assert!(!text.contains("matches"), "{text}");
+                }
+            }
+        }
+
+        /// Refactor `paths` with content: the API sends usage lines in rank
+        /// order, so one file can come in two separate runs. Each file is
+        /// listed once and counted once.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_refactor_paths_answer_with_content_lists_each_file_once() {
+            let arguments = json!({"query": "lockKeyRuns", "mode": "refactor",
+                                   "output_format": "paths", "include_content": true});
+            for (text, structured) in answers_of(&arguments).await {
+                assert_eq!(
+                    structured["paths"],
+                    json!(["src/a.go", "src/b.go"]),
+                    "{structured}"
+                );
+                let first = text
+                    .lines()
+                    .find(|line| line.contains("for \"lockKeyRuns\""))
+                    .unwrap_or_else(|| panic!("{text}"));
+                assert_eq!(
+                    first,
+                    "2 files for \"lockKeyRuns\" (refactor, 9 ms), with 40 usage lines in all"
+                );
+            }
+        }
+
+        /// A refactor search and a pattern search that ran out of time before
+        /// any row say so, and how to narrow them; never "No results".
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_timed_out_search_is_not_called_no_results() {
+            for (query, mode) in [("lockKeyTimeout", "refactor"), ("slow.*", "exhaustive")] {
+                for explain in [false, true] {
+                    let arguments = json!({"query": query, "mode": mode, "explain": explain});
+                    for (text, structured) in answers_of(&arguments).await {
+                        assert!(!text.contains("No results"), "{query}: {text}");
+                        assert!(!text.contains("No match"), "{query}: {text}");
+                        assert!(text.contains("ran out of time"), "{query}: {text}");
+                        assert!(text.contains("Narrow"), "{query}: {text}");
+                        let note = structured["timeout_note"].as_str().unwrap_or_default();
+                        assert!(note.contains("ran out of time"), "{query}: {structured}");
+                    }
                 }
             }
         }

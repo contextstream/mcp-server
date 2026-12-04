@@ -1811,8 +1811,44 @@ mod validation_tests {
             .contains("project_id is required for index"));
     }
 
+    /// Runs the test `test` (of this module) again in a child process whose
+    /// home (`HOME`, and `USERPROFILE`) is a temporary folder, and checks it
+    /// passed: for a test that binds a checkout or writes a mapping, which
+    /// lands in the home directory. True in the child, which runs the body.
+    fn in_a_child_home(test: &str) -> bool {
+        const CHILD: &str = "CONTEXTSTREAM_PROJECT_BINDING_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let home = tempdir().expect("home");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("domains::project::tests::validation_tests::{test}"),
+                "--nocapture",
+            ])
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{test}:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
     #[tokio::test]
     async fn test_project_tool_index_uses_ingest_local_when_folder_context_exists() {
+        // Indexing a folder binds it, which writes the home directory: the
+        // body runs in a child process whose home is a temporary folder.
+        if !in_a_child_home("test_project_tool_index_uses_ingest_local_when_folder_context_exists")
+        {
+            return;
+        }
         let project_id = Uuid::new_v4();
         let workspace_id = Uuid::new_v4();
         let (client, config, server) =
@@ -1857,6 +1893,11 @@ mod validation_tests {
     // and nothing was uploaded for it (mcp-server#455).
     #[tokio::test]
     async fn test_project_tool_index_says_when_it_only_joins_a_running_index() {
+        // Indexing a folder binds it, which writes the home directory: the
+        // body runs in a child process whose home is a temporary folder.
+        if !in_a_child_home("test_project_tool_index_says_when_it_only_joins_a_running_index") {
+            return;
+        }
         let project_id = Uuid::new_v4();
         let workspace_id = Uuid::new_v4();
         let (client, config, server) =
@@ -1900,6 +1941,13 @@ mod validation_tests {
     // `init` in between, and its session stays on the first (mcp-server#455).
     #[tokio::test]
     async fn test_project_tool_index_accepts_a_named_project_when_the_session_has_another() {
+        // Indexing a folder binds it, which writes the home directory: the
+        // body runs in a child process whose home is a temporary folder.
+        if !in_a_child_home(
+            "test_project_tool_index_accepts_a_named_project_when_the_session_has_another",
+        ) {
+            return;
+        }
         let session_project_id = Uuid::new_v4();
         let named_project_id = Uuid::new_v4();
         let workspace_id = Uuid::new_v4();
@@ -1943,6 +1991,13 @@ mod validation_tests {
 
     #[tokio::test]
     async fn test_project_tool_index_prefers_initialized_session_scope_over_task_auth() {
+        // Indexing a folder binds it, which writes the home directory: the
+        // body runs in a child process whose home is a temporary folder.
+        if !in_a_child_home(
+            "test_project_tool_index_prefers_initialized_session_scope_over_task_auth",
+        ) {
+            return;
+        }
         let session_project_id = Uuid::new_v4();
         let task_project_id = Uuid::new_v4();
         let session_workspace_id = Uuid::new_v4();
@@ -1993,6 +2048,11 @@ mod validation_tests {
 
     #[tokio::test]
     async fn test_project_tool_ingest_local_uses_session_folder_path() {
+        // Indexing a folder binds it, which writes the home directory: the
+        // body runs in a child process whose home is a temporary folder.
+        if !in_a_child_home("test_project_tool_ingest_local_uses_session_folder_path") {
+            return;
+        }
         let project_id = Uuid::new_v4();
         let workspace_id = Uuid::new_v4();
         let (client, config, server) =
@@ -2040,29 +2100,9 @@ mod validation_tests {
 
     #[tokio::test]
     async fn test_project_tool_index_rejects_explicit_project_and_folder_mapping_conflict() {
-        // Binding a checkout writes `~/.contextstream/mappings.json`: the
-        // test runs again in a child process whose home is a temporary
-        // folder, and its body runs there only.
-        const CHILD: &str = "CONTEXTSTREAM_PROJECT_BINDING_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let home = tempdir().expect("home");
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "domains::project::tests::validation_tests::test_project_tool_index_rejects_explicit_project_and_folder_mapping_conflict",
-                    "--nocapture",
-                ])
-                .env("HOME", home.path())
-                .env("USERPROFILE", home.path())
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if !in_a_child_home(
+            "test_project_tool_index_rejects_explicit_project_and_folder_mapping_conflict",
+        ) {
             return;
         }
         let client = create_mock_client();
@@ -2932,6 +2972,7 @@ async fn review541_forget_local_keeps_a_busy_binding_then_prunes_on_retry() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "domains::project::tests::review541_forget_local_keeps_a_busy_binding_then_prunes_on_retry"])
                 .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
                 .env(CHILD, scenario)
                 .output().unwrap();
             if !output.status.success() {

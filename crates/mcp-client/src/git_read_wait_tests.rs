@@ -204,3 +204,36 @@ fn a_checkout_whose_git_does_not_answer_is_not_read_as_one_with_no_commit() {
         ),
     }
 }
+
+/// Whether the checkout is dirty, its commit's time and its default branch may stay unknown,
+/// and git that does not answer them leaves them unknown. Their reads keep the short wait they
+/// always had, so a checkout whose `git status` never answers is read as quickly as before,
+/// with its commit and branch.
+#[test]
+fn unanswered_status_commit_time_and_default_branch_do_not_hold_up_a_checkout_read() {
+    let checkout = bound_checkout(None);
+    let started = std::time::Instant::now();
+    let provenance = checkout
+        .read_through(
+            r#"case "$1" in
+  status|show) exec sleep 600 ;;
+  symbolic-ref) [ "$4" = refs/remotes/origin/HEAD ] && exec sleep 600 ;;
+esac"#,
+            None,
+        )
+        .unwrap_or_else(|error| panic!("the checkout was not read: {error}"))
+        .expect("a bound checkout")
+        .provenance;
+    let took = started.elapsed();
+    assert!(provenance.git_commit_sha.is_some(), "{provenance:?}");
+    assert_eq!(provenance.git_branch.as_deref(), Some("main"));
+    assert_eq!(provenance.dirty, None);
+    assert_eq!(provenance.git_commit_timestamp, None);
+    assert_eq!(provenance.is_default_branch, None);
+    // A read that waited as long as a read of HEAD may (5 s) for each of the three would take
+    // 15 s; the bound sits far below that, and far above three short waits on a busy host.
+    assert!(
+        took < Duration::from_secs(6),
+        "the read waited {took:?} for answers that stay unknown"
+    );
+}

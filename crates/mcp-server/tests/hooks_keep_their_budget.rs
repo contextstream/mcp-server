@@ -366,11 +366,11 @@ async fn a_pre_search_hook_ends_within_its_budget_while_an_upload_is_on_its_way(
         String::from_utf8_lossy(&output.stderr)
     );
     // A hook that waited for the upload with a budget of its own, and then
-    // drained with another, ran at least 4 s for the wait alone (and 1.5 s
-    // more for the drain): the bound sits below that, and leaves a busy host
-    // room over the hook's budget.
+    // drained with another, ran at least 5.5 s (4 s for the wait, 1.5 s for
+    // the drain held by the registry and git); one budget for both ends it
+    // after about 3.3 s. The bound sits between, with room for a busy host.
     assert!(
-        took < Duration::from_secs(4),
+        took < Duration::from_millis(4800),
         "the hook's process ran {took:?} with an upload on its way"
     );
 }

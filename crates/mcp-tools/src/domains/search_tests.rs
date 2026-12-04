@@ -18826,7 +18826,39 @@ mod scope_widening_tests {
                 }
                 let request: Value = serde_json::from_str(body).unwrap_or_default();
                 let files = |n: usize| (0..n).map(|n| format!("src/f{n}.go")).collect::<Vec<_>>();
-                let data = if line.contains("/search/refactor") {
+                let pattern = line.contains("/search/exhaustive")
+                    && matches!(
+                        request["query"].as_str(),
+                        Some("foo.*" | "bar.*" | "wide.*")
+                    );
+                let data = if pattern && request["output_format"] == "count" {
+                    // A count of the pattern lane counts the rows of its one
+                    // page: 7 on a page that is not full, as many as the
+                    // limit on a full one.
+                    let count = if request["query"] == "bar.*" {
+                        request["limit"].clone()
+                    } else {
+                        json!(7)
+                    };
+                    json!({"count": count, "query_time_ms": 9, "project_index_state": "ready",
+                           "scope_valid": true, "fallback_used": true,
+                           "fallback_reason": "bm25_primary"})
+                } else if line.contains("/search/exhaustive") && request["query"] == "wide.*" {
+                    // A page whose files are too many for the text's budget.
+                    let wide: Vec<String> = (0..60)
+                        .map(|n| format!("src/{n:03}/{}.go", "w".repeat(300)))
+                        .collect();
+                    json!({"paths": wide, "results": [], "total": 60,
+                           "project_index_state": "ready", "scope_valid": true,
+                           "fallback_used": true, "fallback_reason": "bm25_primary"})
+                } else if line.contains("/search/refactor") && request["query"] == "lockKeyMore" {
+                    // The refactor scan stopped at its budget: its total is a
+                    // lower bound, and the API says so in its reason.
+                    json!({"paths": files(5), "results": [], "total": 40, "has_more": false,
+                           "project_index_state": "ready", "scope_valid": true,
+                           "fallback_used": true,
+                           "fallback_reason": "refactor_sql_budget_exhausted_bm25_lower_bound"})
+                } else if line.contains("/search/refactor") {
                     json!({"paths": files(5), "results": [], "total": 40, "has_more": false,
                            "project_index_state": "ready", "scope_valid": true})
                 } else if line.contains("/search/exhaustive") && request["query"] == "bar.*" {
@@ -18934,6 +18966,77 @@ mod scope_widening_tests {
                     // The page holds as many rows as the request's limit (10).
                     assert_pattern_page(&first, &structured, 6, 10);
                 }
+            }
+        }
+
+        /// A `count` answer of the pattern lane counts the rows of one page,
+        /// not all checked: it says so, never "N matches", and points to the
+        /// literal text in quotes with `mode="exhaustive"` and
+        /// `output_format="count"` for every line, in the text and in the
+        /// structured half, on a page that is not full and on a full one. A
+        /// `paths` page too wide for the text says its omitted files in
+        /// files, with no offset (the lane pages by rows).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_pattern_lane_count_is_not_called_every_match() {
+            for (query, rows) in [("foo.*", 7), ("bar.*", 10)] {
+                for explain in [false, true] {
+                    let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+                    let server = RoutedServer::spawn(paths_lanes_route(project, workspace));
+                    let arguments = json!({"query": query, "mode": "exhaustive",
+                                           "output_format": "count", "explain": explain});
+                    let cell = format!("{query} / explain {explain}");
+                    for (text, structured) in
+                        ask_twice(&server, workspace, project, &arguments, Seat::Hosted).await
+                    {
+                        let first = text
+                            .lines()
+                            .find(|line| line.contains(&format!("for \"{query}\"")))
+                            .unwrap_or_else(|| panic!("{cell}: {text}"));
+                        assert!(first.contains(&format!("{rows} rows")), "{cell}: {first}");
+                        for wanted in [
+                            "one page",
+                            "not all checked",
+                            "mode=\"exhaustive\"",
+                            "output_format=\"count\"",
+                        ] {
+                            assert!(first.contains(wanted), "{cell}: {wanted}: {first}");
+                        }
+                        for refused in ["matches", "results", "in all"] {
+                            assert!(!first.contains(refused), "{cell}: {refused}: {first}");
+                        }
+                        let note = structured["count_note"].as_str().unwrap_or_default();
+                        assert!(note.contains("not all checked"), "{cell}: {structured}");
+                    }
+                }
+            }
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let server = RoutedServer::spawn(paths_lanes_route(project, workspace));
+            let arguments = json!({"query": "wide.*", "mode": "exhaustive",
+                                   "output_format": "paths", "limit": 60});
+            for (text, _) in ask_twice(&server, workspace, project, &arguments, Seat::Hosted).await
+            {
+                let omitted = text
+                    .lines()
+                    .find(|line| line.contains("omitted to stay within the output budget"))
+                    .unwrap_or_else(|| panic!("the text is cut: {}", &text[..300]));
+                assert!(omitted.contains("file(s)"), "{omitted}");
+                assert!(omitted.contains("by rows, not files"), "{omitted}");
+                assert!(!omitted.contains("offset="), "{omitted}");
+            }
+        }
+
+        /// A refactor `paths` answer whose total the API marks as a lower
+        /// bound (its scan stopped at a budget) says "at least" that many
+        /// usage lines, never "in all"; one not so marked says "in all".
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_refactor_paths_total_marked_as_a_lower_bound_says_at_least() {
+            for first in paths_count_lines("refactor", "lockKeyMore", false).await {
+                assert!(first.contains("at least 40 usage lines"), "{first}");
+                assert!(!first.contains("in all"), "{first}");
+            }
+            for first in paths_count_lines("refactor", "lockKey", false).await {
+                assert!(first.contains("40 usage lines in all"), "{first}");
+                assert!(!first.contains("at least"), "{first}");
             }
         }
 

@@ -2956,43 +2956,21 @@ async fn reconcile_pending_submissions(
                 .extend(submission.path_versions.keys().cloned());
             continue;
         };
-        let completed = matches!(resolution, PendingResolution::Completed);
         let ledger_root = ledger_root.to_owned();
         let tracked_root = tracked_root.to_owned();
         let paths = submission.path_versions.keys().cloned().collect();
         let mode = submission.mode;
         let (applied, retry_required) = mcp_client::wait_deadline::spawn_blocking(move || {
-            with_locked_dirty_ledger(|ledger| {
-                // Older clients stored the content delta in the dirty ledger.
-                // Record it before removing that last durable copy. New clients
-                // settle the shared manifest receipt before clearing versions.
-                if completed
-                    && pending_submission_is_current(ledger, &ledger_root, &submission)
-                    && (ContextStreamClient::checkout_guard_for_scope(
-                        &tracked_root,
-                        project_id,
-                        workspace_id,
-                    )
-                    .ok()
-                        != Some(submission.checkout_guard.clone())
-                        || !ContextStreamClient::record_committed_exact_upload(
-                            &tracked_root,
-                            project_id,
-                            workspace_id,
-                            &submission.content_hashes,
-                            &submission.deleted_paths,
-                        ))
-                {
-                    return ((false, false), false);
-                }
-                let outcome =
-                    apply_pending_resolution(ledger, &ledger_root, &submission, resolution);
-                (outcome, outcome.0)
-            })
+            settle_submission(
+                &ledger_root,
+                &tracked_root,
+                project_id,
+                workspace_id,
+                &submission,
+                resolution,
+            )
         })
         .await
-        .ok()
-        .flatten()
         .unwrap_or((false, false));
         if applied && retry_required {
             summary
@@ -3002,6 +2980,46 @@ async fn reconcile_pending_submissions(
     }
 
     summary
+}
+
+/// Write a polled submission's `resolution` to the ledger: whether it was
+/// applied, and whether another pass is required.
+fn settle_submission(
+    ledger_root: &str,
+    tracked_root: &str,
+    project_id: Uuid,
+    workspace_id: Uuid,
+    submission: &PendingSubmission,
+    resolution: PendingResolution,
+) -> (bool, bool) {
+    let completed = matches!(resolution, PendingResolution::Completed);
+    with_locked_dirty_ledger(|ledger| {
+        // Older clients stored the content delta in the dirty ledger.
+        // Record it before removing that last durable copy. New clients
+        // settle the shared manifest receipt before clearing versions.
+        if completed
+            && pending_submission_is_current(ledger, ledger_root, submission)
+            && (ContextStreamClient::checkout_guard_for_scope(
+                tracked_root,
+                project_id,
+                workspace_id,
+            )
+            .ok()
+                != Some(submission.checkout_guard.clone())
+                || !ContextStreamClient::record_committed_exact_upload(
+                    tracked_root,
+                    project_id,
+                    workspace_id,
+                    &submission.content_hashes,
+                    &submission.deleted_paths,
+                ))
+        {
+            return ((false, false), false);
+        }
+        let outcome = apply_pending_resolution(ledger, ledger_root, submission, resolution);
+        (outcome, outcome.0)
+    })
+    .unwrap_or((false, false))
 }
 
 /// A job that failed because the payer could not pay is the same refusal as a
@@ -5139,7 +5157,7 @@ mod tests {
     /// A committed checkout at `repo` bound to a project, as `connect` leaves
     /// one, made with the machine's git. Its canonical root, project and
     /// workspace.
-    fn bound_checkout_at(repo: &Path) -> (String, Uuid, Uuid) {
+    fn bound_checkout_at(repo: &Path, remote: Option<&str>) -> (String, Uuid, Uuid) {
         let git = |args: &[&str]| {
             let status = std::process::Command::new(std::env::var_os("REAL_GIT").unwrap())
                 .args([
@@ -5169,15 +5187,24 @@ mod tests {
         std::fs::write(marker.join("repository-id"), &fingerprint).unwrap();
         let root = std::fs::canonicalize(repo).unwrap();
         let (project, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut config = json!({
+            "workspace_id": workspace,
+            "project_id": project,
+            "checkout_root": root,
+            "repository_fingerprint": fingerprint,
+        });
+        // With a remote, the binding records the repository's remote identity,
+        // which every read of the checkout's binding checks with git again.
+        if let Some(remote) = remote {
+            git(&["remote", "add", "origin", remote]);
+            config["repository_remote_identity"] = json!(
+                ContextStreamClient::local_repository_identity(&root.to_string_lossy())
+                    .expect("a remote identity")
+            );
+        }
         std::fs::write(
             repo.join(".contextstream").join("config.json"),
-            serde_json::to_vec(&json!({
-                "workspace_id": workspace,
-                "project_id": project,
-                "checkout_root": root,
-                "repository_fingerprint": fingerprint,
-            }))
-            .unwrap(),
+            serde_json::to_vec(&config).unwrap(),
         )
         .unwrap();
         (root.to_string_lossy().into_owned(), project, workspace)
@@ -5197,7 +5224,7 @@ mod tests {
             return;
         }
         let dir = PathBuf::from(std::env::var_os(STAND_IN_TEST_DIR).unwrap());
-        let (root, _, _) = bound_checkout_at(&dir.join("repo"));
+        let (root, _, _) = bound_checkout_at(&dir.join("repo"), None);
         let edited = live_path(&root, "lib.rs");
         std::fs::write(&edited, "pub fn edited() {}\n").unwrap();
         let ledger = dirty_ledger_path().unwrap();
@@ -5232,6 +5259,131 @@ mod tests {
         assert!(
             context < Duration::from_secs(1),
             "the context waited {context:?} for the drain"
+        );
+    }
+
+    /// A drain settles an upload whose job completed: it records the upload
+    /// in the checkout's hash manifest, which reads the checkout's binding
+    /// with git first, and writes the outcome to the change ledger. Git is
+    /// slow to answer (the test holds it at a gate). A search's look at the
+    /// ledger for uploads in flight answers within its budget all the same:
+    /// the ledger is not held while git, or the manifest, is waited for.
+    #[cfg(unix)]
+    #[test]
+    fn a_search_is_not_held_by_a_drain_that_waits_for_git_while_it_settles_an_upload() {
+        if !in_a_process_with_a_stand_in_git(
+            "a_search_is_not_held_by_a_drain_that_waits_for_git_while_it_settles_an_upload",
+            r#"case "$1" in config)
+  if [ -e "$CONTEXTSTREAM_LOCK_WAITS_TEST_DIR/armed" ]; then
+    : > "$CONTEXTSTREAM_LOCK_WAITS_TEST_DIR/reached"
+    while [ ! -e "$CONTEXTSTREAM_LOCK_WAITS_TEST_DIR/open" ]; do sleep 0.01; done
+  fi ;;
+esac"#,
+        ) {
+            return;
+        }
+        let dir = PathBuf::from(std::env::var_os(STAND_IN_TEST_DIR).unwrap());
+        let (root, project, workspace) = bound_checkout_at(
+            &dir.join("repo"),
+            Some("https://example.com/acme/widgets.git"),
+        );
+        let guard =
+            ContextStreamClient::checkout_guard_for_scope(&root, project, workspace).unwrap();
+        let edited = live_path(&root, "lib.rs");
+        let content = "pub fn edited() {}\n";
+        std::fs::write(&edited, content).unwrap();
+        let ledger = dirty_ledger_path().unwrap();
+        let versions = record_hook_dirty_paths_at_path(
+            &ledger,
+            &BTreeMap::from([(root.clone(), vec![edited])]),
+            &HashSet::from([root.clone()]),
+        );
+        // The upload was accepted as a job, which has completed since.
+        let reservation = with_locked_dirty_ledger_at_path(&ledger, |data| {
+            reserve_pending_submission_in_ledger(
+                data,
+                &root,
+                project,
+                workspace,
+                &versions,
+                DRAIN_ORIGIN,
+                PendingSubmissionMode::Targeted,
+                None,
+                guard.as_deref(),
+                true,
+            )
+        })
+        .flatten()
+        .expect("reserved");
+        assert!(finalize_pending_submission(
+            &root,
+            &reservation,
+            &[Uuid::new_v4()],
+            false,
+            Some(true),
+        ));
+        let hashes = ContextStreamClient::exact_upload_content_hashes(&[
+            json!({"path": "lib.rs", "content": content}),
+        ]);
+        with_locked_dirty_ledger_at_path(&ledger, |data| {
+            (
+                set_submission_content(data, &root, &reservation.key, &hashes, &[]),
+                true,
+            )
+        })
+        .unwrap();
+        let submission = read_dirty_ledger_at_path(&ledger)
+            .map(|data| pending_submissions_for_root(&data, &root))
+            .unwrap_or_default()
+            .into_iter()
+            .find(|submission| submission.key == reservation.key)
+            .expect("the receipt of the upload");
+
+        std::fs::write(dir.join("armed"), "").unwrap();
+        let settling = {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                settle_submission(
+                    &root,
+                    &root,
+                    project,
+                    workspace,
+                    &submission,
+                    PendingResolution::Completed,
+                )
+            })
+        };
+        let gate_deadline = Instant::now() + Duration::from_secs(60);
+        while !dir.join("reached").exists() && Instant::now() < gate_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Git is held at the gate now, inside the drain's read of the binding.
+        let checkout = PathBuf::from(&root);
+        let in_flight = uploads_in_flight_at_path(&ledger, &checkout);
+        let budget = Duration::from_millis(500);
+        let waited = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(wait_for_uploads_in_flight_at_path(
+                ledger.clone(),
+                checkout.clone(),
+                budget,
+            ));
+        std::fs::write(dir.join("open"), "").unwrap();
+        let (applied, _) = settling.join().unwrap();
+
+        assert!(
+            !in_flight,
+            "a look at the ledger found it held by a drain waiting for git"
+        );
+        assert!(
+            waited < budget,
+            "a search waited out its budget ({waited:?}) for a drain waiting for git"
+        );
+        assert!(
+            applied,
+            "the completed upload was settled once git answered"
         );
     }
 

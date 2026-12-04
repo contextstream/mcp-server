@@ -12,6 +12,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const PROJECT_ID: &str = "33333333-3333-4333-8333-333333333333";
+const SESSION_ID: &str = "budget-session";
 const WORKSPACE_ID: &str = "11111111-1111-4111-8111-111111111111";
 
 fn git(repo: &Path, args: &[&str]) {
@@ -114,6 +115,27 @@ fn pre_search_hook_with_path(
     api_url: &str,
     bin: Option<&Path>,
 ) -> (Output, Duration) {
+    pre_tool_hook(
+        home,
+        root,
+        api_url,
+        bin,
+        "mcp__contextstream__search",
+        json!({"query": "where is ready defined"}),
+    )
+}
+
+/// Run the `PreToolUse` hook in `home` for the call of `tool_name` with
+/// `tool_input` the agent is about to make in the checkout, with `bin` first
+/// on its `PATH`: what it printed, and how long its process ran.
+fn pre_tool_hook(
+    home: &Path,
+    root: &Path,
+    api_url: &str,
+    bin: Option<&Path>,
+    tool_name: &str,
+    tool_input: Value,
+) -> (Output, Duration) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"));
     if let Some(bin) = bin {
         let path = std::env::var_os("PATH")
@@ -140,11 +162,11 @@ fn pre_search_hook_with_path(
         .spawn()
         .unwrap();
     let input = json!({
-        "session_id": "budget-session",
+        "session_id": SESSION_ID,
         "hook_event_name": "PreToolUse",
         "cwd": root,
-        "tool_name": "mcp__contextstream__search",
-        "tool_input": {"query": "where is ready defined"},
+        "tool_name": tool_name,
+        "tool_input": tool_input,
     });
     let started = Instant::now();
     child
@@ -350,5 +372,60 @@ async fn a_pre_search_hook_ends_within_its_budget_while_an_upload_is_on_its_way(
     assert!(
         took < Duration::from_secs(4),
         "the hook's process ran {took:?} with an upload on its way"
+    );
+}
+
+/// Another process holds this session's state for the notices that reach a
+/// session mid-run, for longer than any hook may wait. The hook ahead of an
+/// ordinary tool call (reading a file) waits for that state no longer than
+/// its budget for it: it shows no notice this time, leaves what waits for
+/// the next hook, and its process ends well within the 5 s a client gives it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pre_tool_hook_ends_within_its_budget_while_the_sessions_notice_state_is_held() {
+    use sha2::{Digest, Sha256};
+    let api_url = quick_api().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = bound_checkout(&dir.path().join("repo"));
+    let home = dir.path().join("home");
+    let notices = home.join(".contextstream").join("mid-run-notices");
+    std::fs::create_dir_all(&notices).unwrap();
+    let key = hex::encode(Sha256::digest(format!("session:{SESSION_ID}").as_bytes()));
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(notices.join(format!("{key}.lock")))
+        .unwrap();
+    fs2::FileExt::try_lock_exclusive(&held).expect("the other process takes the state");
+    // The other process lets go after 8 s, or once the hook has ended: a
+    // hook that waited for it without a limit ends only then.
+    let (ended, hook_ended) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _ = hook_ended.recv_timeout(Duration::from_secs(8));
+        drop(held);
+    });
+
+    let (output, took) = pre_tool_hook(
+        &home,
+        &root,
+        &api_url,
+        None,
+        "Read",
+        json!({"file_path": root.join("lib.rs")}),
+    );
+    let _ = ended.send(());
+    holder.join().unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // The hook's wait for the state is 1 s at most; the bound leaves a busy
+    // host room over that, and sits far below the 8 s the state is held.
+    assert!(
+        took < Duration::from_secs(3),
+        "the hook's process ran {took:?} with the session's notice state held"
     );
 }

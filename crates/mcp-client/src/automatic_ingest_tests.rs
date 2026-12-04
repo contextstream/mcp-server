@@ -1799,3 +1799,160 @@ async fn review541_retirement_preserves_a_receiptless_lost_post() {
     assert_eq!(std::fs::read(journal).unwrap(), before);
     assert!(manifest.is_file());
 }
+
+/// Commits a checkout's files as go-gitea/gitea has them: `/custom/*` ignores
+/// the folder `custom/conf`, whose `app.example.ini` is tracked and is
+/// re-included by a negation that Git ignore rules alone never reach. A
+/// release before the selection epoch never sent that file.
+fn commit_gitea_custom_shape(root: &Path) {
+    std::fs::write(
+        root.join(".gitignore"),
+        "/custom/*\n!/custom/conf/app.example.ini\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("custom/conf")).unwrap();
+    std::fs::write(
+        root.join("custom/conf/app.example.ini"),
+        "[server]\nHTTP_PORT = 3000\n",
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.email=indexer@example.invalid", "-c", "user.name=Indexer"])
+            .args(args)
+            .current_dir(root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["add", "lib.rs", ".gitignore"]);
+    git(&["add", "-f", "custom/conf/app.example.ini"]);
+    git(&["commit", "-qm", "the gitea shape"]);
+}
+
+/// What the automatic scans do (session start, the index keeper's seed, the
+/// first init in an edited folder): scan the checkout unless its local index
+/// is ready. Whether it scanned.
+async fn scan_unless_ready(
+    server: &FakeServer,
+    root: &Path,
+    project_id: Uuid,
+    workspace_id: Uuid,
+) -> bool {
+    if ContextStreamClient::is_project_indexed(root.to_str().unwrap()) {
+        return false;
+    }
+    server
+        .client
+        .ingest_local(IngestLocalParams {
+            path: root.to_string_lossy().into_owned(),
+            project_id: Some(project_id),
+            workspace_id: Some(workspace_id),
+            background: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    true
+}
+
+/// The paths of the files every upload so far sent.
+fn uploaded_paths(server: &FakeServer) -> Vec<String> {
+    server
+        .uploads()
+        .iter()
+        .flat_map(|upload| upload["files"].as_array().cloned().unwrap_or_default())
+        .filter_map(|file| file["path"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// A local index entry written a minute ago by a complete scan under an
+/// older file selection is not ready: the next automatic scan runs once, and
+/// it sends the tracked file under an ignored folder that the older selection
+/// left out (gitea's `/custom/*` with its negation). A file the hash manifest
+/// already holds unchanged is not sent again. Afterwards the entry records
+/// the current selection, and no second scan runs.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn an_index_from_an_older_selection_is_scanned_once_for_the_files_it_left_out() {
+    with_test_clock(async {
+        let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        let project_id = Uuid::new_v4();
+        let workspace_id = Uuid::new_v4();
+        let root = initialize_bound_ingest_fixture(home.path(), project_id, workspace_id).unwrap();
+        commit_gitea_custom_shape(&root);
+        let folder = root.to_string_lossy().into_owned();
+        ContextStreamClient::mutate_index_status_entry(&folder, project_id, |entry| {
+            entry.insert(
+                "selection_epoch".to_string(),
+                json!(LOCAL_INDEX_SELECTION_EPOCH - 1),
+            );
+        });
+        assert!(
+            !ContextStreamClient::is_project_indexed(&folder),
+            "an index from an older selection is not ready"
+        );
+        assert!(!ContextStreamClient::local_project_index_is_current(
+            &folder, project_id
+        ));
+        let original = std::fs::read_to_string(root.join("lib.rs")).unwrap();
+        let server = FakeServer::start(
+            project_id,
+            workspace_id,
+            FakeIndex {
+                files: BTreeMap::from([("lib.rs".into(), original)]),
+                ..FakeIndex::default()
+            },
+        )
+        .await;
+
+        assert!(scan_unless_ready(&server, &root, project_id, workspace_id).await);
+        let sent = uploaded_paths(&server);
+        assert!(
+            sent.iter().any(|path| path == "custom/conf/app.example.ini"),
+            "{sent:?}"
+        );
+        assert!(
+            !sent.iter().any(|path| path == "lib.rs"),
+            "an unchanged file is not sent again: {sent:?}"
+        );
+        assert!(ContextStreamClient::is_project_indexed(&folder));
+
+        let uploads = server.uploads().len();
+        assert!(!scan_unless_ready(&server, &root, project_id, workspace_id).await);
+        assert_eq!(server.uploads().len(), uploads, "one scan, not one per start");
+    })
+    .await;
+}
+
+/// A local index entry written by a complete scan under the current file
+/// selection is ready: no automatic scan runs and nothing is sent.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn an_index_from_the_current_selection_sends_nothing_extra() {
+    with_test_clock(async {
+        let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        let project_id = Uuid::new_v4();
+        let workspace_id = Uuid::new_v4();
+        let root = initialize_bound_ingest_fixture(home.path(), project_id, workspace_id).unwrap();
+        commit_gitea_custom_shape(&root);
+        let folder = root.to_string_lossy().into_owned();
+        assert!(ContextStreamClient::is_project_indexed(&folder));
+        let server = FakeServer::start(project_id, workspace_id, FakeIndex::default()).await;
+
+        assert!(!scan_unless_ready(&server, &root, project_id, workspace_id).await);
+        assert!(server.uploads().is_empty(), "{:?}", server.uploads());
+    })
+    .await;
+}

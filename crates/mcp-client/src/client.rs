@@ -239,6 +239,18 @@ struct LocalFileFingerprint {
 /// index, searchable, until it was edited.
 const SCAN_POLICY_EPOCH: u8 = 1;
 
+/// Bump whenever a scan starts sending files it used to skip (the selection
+/// widens): epoch 1 is the release where Git ignore rules stopped hiding
+/// tracked files (mcp-server#571). [`SCAN_POLICY_EPOCH`] only re-reads files
+/// already indexed, so it cannot add a file an older selection never sent.
+/// A local index entry records the epoch of the complete scan that wrote it
+/// (`selection_epoch` in `indexed-projects.json`); an entry with an older
+/// epoch, or written before the field existed, is not ready, so the next
+/// automatic scan runs once and sends the files the older selection left out.
+/// That scan is an ordinary one: it compares every file with the hash
+/// manifest and sends only the files that are new or changed.
+pub const LOCAL_INDEX_SELECTION_EPOCH: u64 = 1;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ScannedLocalFileFingerprint {
     fingerprint: LocalFileFingerprint,

@@ -683,14 +683,7 @@ impl ToolHandler for ProjectsIndexTool {
         })?;
 
         let result = self.client.index_project(project_id).await?;
-
-        let status = result
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("started");
-
-        let text = format!("Index job {} for project {}.", status, input.project_id);
-
+        let text = api_index_answer_text(&result, project_id, None);
         Ok(ToolResult::with_structured(text, result))
     }
 
@@ -1700,6 +1693,33 @@ fn server_indexing_in_progress_message(project_id: Uuid, path: Option<&str>) -> 
     )
 }
 
+/// The text of the API's answer to an index request. A job's status for a
+/// job it started; for an answer that started none (requires_sync_bridge,
+/// requires_repository_reconnect, or another the API adds), what the person
+/// has to do: "Index job requires_repository_reconnect for project <id>."
+/// dropped the API's own words (ctxadmin, 2026-12-04, ticket 24212726). Such
+/// an answer is not a failure: the call worked and says why nothing ran.
+fn api_index_answer_text(result: &Value, project_id: Uuid, path: Option<&str>) -> String {
+    let status = result
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("started");
+    let said = result
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|message| !message.is_empty());
+    match (status, said) {
+        ("requires_sync_bridge", _) => requires_sync_bridge_message(path),
+        ("queued" | "started" | "running" | "accepted" | "requested" | "ok", _) | (_, None) => {
+            format!("Index job {status} for project {project_id}.")
+        }
+        (status, Some(said)) => format!(
+            "{said} Nothing was indexed for project {project_id} (status: {status}); once that is done, run project(action=\"index\") again."
+        ),
+    }
+}
+
 fn requires_sync_bridge_message(path: Option<&str>) -> String {
     let target = path
         .map(|p| format!("'{p}'"))
@@ -2649,11 +2669,7 @@ impl ProjectTool {
                     .await
             }
             Ok(result) => {
-                let status = result
-                    .get("status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("started");
-                let text = format!("Index job {} for project {}.", status, id);
+                let text = api_index_answer_text(&result, id, path);
                 Ok(ToolResult::with_structured(text, result))
             }
             Err(err) if requires_ingest_endpoint(&err) => {

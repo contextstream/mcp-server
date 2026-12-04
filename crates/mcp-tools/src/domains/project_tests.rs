@@ -224,7 +224,10 @@ async fn an_index_that_needs_the_repository_reconnected_says_what_to_do() {
     assert!(text.contains(message), "{text}");
     assert!(text.contains("Nothing was indexed"), "{text}");
     assert!(text.contains("project(action=\"index\")"), "{text}");
-    assert!(!text.contains("Index job requires_repository_reconnect"), "{text}");
+    assert!(
+        !text.contains("Index job requires_repository_reconnect"),
+        "{text}"
+    );
     let requests = server.await.expect("project request server");
     assert!(
         requests[0].starts_with(&format!("POST /api/v1/projects/{project_id}/index ")),
@@ -273,7 +276,10 @@ async fn a_queued_index_still_names_its_job_status() {
         .expect("an answer");
     let text = tool_result_text(&result);
     assert!(!result.is_error, "{text}");
-    assert!(text.contains(&format!("Index job queued for project {project_id}")), "{text}");
+    assert!(
+        text.contains(&format!("Index job queued for project {project_id}")),
+        "{text}"
+    );
     server.await.expect("project request server");
 }
 
@@ -296,7 +302,10 @@ async fn projects_index_says_what_to_do_when_no_job_started() {
     let text = tool_result_text(&result);
     assert!(!result.is_error, "{text}");
     assert!(text.contains(message), "{text}");
-    assert!(!text.contains("Index job requires_repository_reconnect"), "{text}");
+    assert!(
+        !text.contains("Index job requires_repository_reconnect"),
+        "{text}"
+    );
     server.await.expect("project request server");
 }
 

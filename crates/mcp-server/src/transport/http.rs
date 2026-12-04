@@ -2760,6 +2760,40 @@ fn typed_tool_error_class(err: &mcp_types::Error) -> String {
     }
 }
 
+/// A fixed name for why the API refused a request, from the wording of its
+/// handlers' common 4xx answers (contextstream-api: project_sources,
+/// handoffs, capsules, text_field). Only the name is reported, never the text,
+/// which can quote values. Every API 400 was a bare `http:400` on the
+/// dashboard, so why was nowhere (ctxadmin, 2026-12-04, ticket 24212726).
+fn api_refusal_reason(said: &str) -> Option<&'static str> {
+    let said = said.trim();
+    const REPOSITORY_LINK: [&str; 5] = [
+        "Repository access could not be verified",
+        "has no git repository",
+        "github_full_name",
+        "Cannot parse GitHub URL",
+        "selected project source uses a different provider",
+    ];
+    if REPOSITORY_LINK
+        .iter()
+        .any(|fragment| said.contains(fragment))
+    {
+        Some("repository_link")
+    } else if said.contains(" must be a member of the workspace") {
+        Some("not_a_member")
+    } else if said.contains(" cannot be combined with ") {
+        Some("conflicting_arguments")
+    } else if said.starts_with("Invalid `") && said.contains("Allowed:") {
+        Some("invalid_value")
+    } else if said.contains(" must not be empty") {
+        Some("missing_argument")
+    } else if said.starts_with("Could not parse ") && said.contains(" request") {
+        Some("schema_mismatch")
+    } else {
+        None
+    }
+}
+
 /// A short class for a failed tool call's error, from its message prefix
 /// (`mcp_types::Error`'s display forms). Classes carry no argument values.
 fn tool_error_class(message: &str) -> String {
@@ -2807,7 +2841,11 @@ fn tool_error_class(message: &str) -> String {
     if let Some(rest) = m.strip_prefix("HTTP error (") {
         let status: String = rest.chars().take_while(char::is_ascii_digit).collect();
         if !status.is_empty() {
-            return format!("http:{status}");
+            let said = rest[status.len()..].trim_start_matches("): ");
+            return match api_refusal_reason(said) {
+                Some(reason) if status.starts_with('4') => format!("http:{status}:{reason}"),
+                _ => format!("http:{status}"),
+            };
         }
     }
     for (prefix, class) in [

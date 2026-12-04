@@ -19215,7 +19215,7 @@ mod scope_widening_tests {
                     (
                         true,
                         "lockKeyFast" | "lockKeySparse" | "Session.saveFast" | "$lockKeyFast"
-                        | "Lock::lockKeyFast",
+                        | "`lockKeyFast`" | "Lock::lockKeyFast",
                     ) => (
                         40,
                         Some(3),
@@ -19256,6 +19256,14 @@ mod scope_widening_tests {
                         });
                         return wrap(timed_out);
                     }
+                    // A qualified name whose scan window saturated: the
+                    // lane's total is a lower bound.
+                    (true, "Session.saveMore") => (
+                        40,
+                        Some(3),
+                        json!({"fallback_used": true,
+                        "fallback_reason": LOWER_BOUNDS[3]}),
+                    ),
                     (true, more) if more.starts_with("lockKeyMore") => {
                         let n: usize = more["lockKeyMore".len()..].parse().unwrap_or(0);
                         (
@@ -19281,10 +19289,21 @@ mod scope_widening_tests {
                     ),
                     _ => return wrap(empty),
                 };
+                // The API's default format is `full`, and its refactor lane
+                // answers `full` without content with the files of its page
+                // (`paths`), for every query it keeps. A query it reroutes
+                // keeps the request it had.
+                let rerouted = matches!(
+                    query.as_str(),
+                    "foo.*" | "lockKey(" | "\"Unable to acquire the lock for key\""
+                );
                 let format = if request["include_content"] == true {
                     "full"
                 } else {
-                    request["output_format"].as_str().unwrap_or("full")
+                    match request["output_format"].as_str().unwrap_or("full") {
+                        "full" if refactor && !rerouted => "paths",
+                        format => format,
+                    }
                 };
                 let mut answer = json!({"query_time_ms": 9, "project_index_state": "ready",
                                         "scope_valid": true});
@@ -19305,7 +19324,6 @@ mod scope_widening_tests {
                         } else {
                             page_total
                         });
-                        answer["results"] = json!([]);
                     }
                     _ => {
                         let text = format!("\t{}(1)", query.trim_end_matches('('));
@@ -19338,7 +19356,14 @@ mod scope_widening_tests {
                     }
                 }
                 if let Some(next) = next.filter(|_| format != "count") {
-                    let next = if format == "paths" { 2 } else { next };
+                    // The literal scan pages a `paths` request by file;
+                    // every other lane's next offset counts its rows (the
+                    // refactor lane's: usage lines).
+                    let next = if format == "paths" && exhaustive {
+                        2
+                    } else {
+                        next
+                    };
                     answer["has_more"] = json!(true);
                     answer["next_offset"] = json!(next);
                 } else if format != "count" {
@@ -19806,20 +19831,25 @@ mod scope_widening_tests {
                 ("lockKeySparse", "refactor", true),
                 ("Session.saveFast", "refactor", false),
                 ("$lockKeyFast", "refactor", false),
+                ("`lockKeyFast`", "refactor", false),
                 ("Lock::lockKeyFast", "hybrid", false),
             ] {
                 for (cell, arguments) in every_format(query, mode) {
                     let format = arguments["output_format"].as_str().unwrap_or("default");
                     let explain = arguments["explain"] == true || format == "full";
                     let place = format!("for \"{query}\" (refactor, 9 ms)");
+                    // The API answers a refactor request of a name that is not
+                    // bare, with no format named, with the files of its page.
+                    let files =
+                        format == "paths" || (format == "default" && mode == "refactor" && !bare);
                     let counted = match format {
-                        "paths" => format!("2 files {place}, with 40 usage lines in all"),
+                        _ if files => format!("2 files {place}, with 40 usage lines in all"),
                         "count" => format!("40 matches {place}"),
                         _ => format!("3 of 40 results {place}"),
                     };
                     let wanted = if explain {
                         format!("🔍 {counted}:")
-                    } else if matches!(format, "default" | "minimal") {
+                    } else if !files && matches!(format, "default" | "minimal") {
                         format!("{counted}. The other 37: offset=3, limit=37.")
                     } else {
                         counted
@@ -19838,6 +19868,58 @@ mod scope_widening_tests {
                         }
                         assert!(structured.get("count_is_lower_bound").is_none(), "{cell}");
                         assert_no_total_beside_the_rows(&cell, &text, false, false);
+                    }
+                }
+            }
+        }
+
+        /// A refactor request that names no format, of a name the API's lane
+        /// keeps but that is not a bare identifier, is answered by the API with
+        /// the files of its page (its default `full` without content becomes
+        /// `paths`), while its total and next offset count usage lines. The
+        /// files are counted as files, beside the lane's usage lines ("at
+        /// least" under a lower bound), compact and with `explain`; never "2 of
+        /// 40 results", which counts files against usage lines.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_refactor_answer_of_files_counts_its_files_as_files() {
+            for (query, lower) in [
+                ("Session.saveFast", false),
+                ("$lockKeyFast", false),
+                ("`lockKeyFast`", false),
+                ("Session.saveMore", true),
+            ] {
+                for explain in [false, true] {
+                    let arguments = json!({"query": query, "mode": "refactor", "explain": explain});
+                    let cell = format!("{query} / explain {explain}");
+                    let place = format!("for \"{query}\" (refactor, 9 ms)");
+                    let counted = if lower {
+                        format!("2 files {place}, with at least 40 usage lines")
+                    } else {
+                        format!("2 files {place}, with 40 usage lines in all")
+                    };
+                    let wanted = if explain {
+                        format!("🔍 {counted}:")
+                    } else {
+                        counted
+                    };
+                    for (text, structured) in answers_of(&arguments).await {
+                        let first = text
+                            .lines()
+                            .find(|line| line.contains(&format!("for \"{query}\"")))
+                            .unwrap_or_else(|| panic!("{cell}: {text}"));
+                        assert_eq!(first, wanted, "{cell}");
+                        for refused in ["of 40 results", "The other", "not all checked"] {
+                            assert!(!text.contains(refused), "{cell}: {refused}: {text}");
+                        }
+                        for note in ["paths_note", "count_note", "page_note"] {
+                            assert!(structured.get(note).is_none(), "{cell}: {note}");
+                        }
+                        assert_eq!(
+                            structured["count_is_lower_bound"] == true,
+                            lower,
+                            "{cell}: {structured}"
+                        );
+                        assert_no_total_beside_the_rows(&cell, &text, lower, false);
                     }
                 }
             }

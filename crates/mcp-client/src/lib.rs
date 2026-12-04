@@ -45,6 +45,7 @@ pub mod stage_timings;
 pub mod studio;
 pub mod ticket;
 pub mod verification_gates;
+pub mod wait_deadline;
 
 pub use cache::{Cache, CacheKey};
 pub use client::resolve_capsule_share_token_str;

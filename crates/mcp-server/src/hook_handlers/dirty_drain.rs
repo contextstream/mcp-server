@@ -161,7 +161,53 @@ fn use_sync_commit(force_sync: bool, file_count: usize) -> bool {
 /// never blocks the hook longer than `deadline`. Safe to call concurrently
 /// with the hook's context fetch (e.g. inside `tokio::join!`).
 pub async fn drain_best_effort(deadline: Duration) {
-    let _ = tokio::time::timeout(deadline, run_drain()).await;
+    off_runtime(deadline, run_drain).await;
+}
+
+/// Run `drain` off the caller's runtime, and wait for it until `budget` from
+/// now has passed. What it came to, or `None` when it did not end in time
+/// (or could not be started).
+///
+/// A hook's runtime has one thread, which what the hook does beside the drain
+/// shares: a prompt's context, the tool call the hook runs ahead of. A drain
+/// waits for locks other processes hold and for git, and such a wait blocks
+/// the thread it runs on, where a timeout cannot cut it. So the drain runs on
+/// a thread of its own, every such wait in it ends by the deadline
+/// ([`mcp_client::wait_deadline`]), and the caller goes on at the deadline
+/// whatever the drain is doing. A drain cut at its deadline ends as one always
+/// did: what it reserved is released, and what it did not send waits for the
+/// next drain. The same holds for an upload the edit hook makes itself.
+pub(crate) async fn off_runtime<F, D, T>(budget: Duration, drain: F) -> Option<T>
+where
+    F: FnOnce() -> D + Send + 'static,
+    D: std::future::Future<Output = T>,
+    T: Send + 'static,
+{
+    let deadline = Instant::now() + budget;
+    let (finished, done) = tokio::sync::oneshot::channel::<T>();
+    std::thread::Builder::new()
+        .name("contextstream-drain".to_string())
+        .spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            let outcome = mcp_client::wait_deadline::within(Some(deadline), || {
+                runtime.block_on(async move {
+                    tokio::time::timeout_at(deadline.into(), drain()).await.ok()
+                })
+            });
+            if let Some(outcome) = outcome {
+                let _ = finished.send(outcome);
+            }
+        })
+        .ok()?;
+    tokio::time::timeout_at(deadline.into(), done)
+        .await
+        .ok()?
+        .ok()
 }
 
 fn contextstream_dir() -> Option<PathBuf> {
@@ -304,10 +350,79 @@ fn access_dirty_ledger<T>(
             }
         }
     }
+    // Releases another process could not write are applied before anything
+    // reads the ledger, and their records go once the ledger is saved.
+    let (releases, released) = apply_reservation_releases(state_path, &mut ledger);
     let (output, mutated) = operation(&mut ledger);
-    let persisted = (!mutated && !pruned) || persist_dirty_ledger(state_path, &ledger);
+    let persisted = (!mutated && !pruned && !released) || persist_dirty_ledger(state_path, &ledger);
+    if persisted {
+        for record in releases {
+            let _ = std::fs::remove_file(record);
+        }
+    }
     let _ = fs2::FileExt::unlock(&lock);
     persisted.then_some(output)
+}
+
+/// How long releasing a reservation waits for a ledger another process holds,
+/// before it leaves the release for the next process that holds the ledger
+/// ([`leave_reservation_release`]). The same wait as recording a hook's edits.
+const RELEASE_LEDGER_WAIT: Duration = Duration::from_millis(300);
+
+/// Reservation releases that could not be written to the ledger, one file per
+/// reservation, applied by the next process that holds the ledger.
+fn reservation_release_dir(ledger: &Path) -> PathBuf {
+    ledger.with_file_name("dirty-reservation-releases")
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReservationRelease {
+    root: String,
+    key: String,
+}
+
+/// Leave the release of reservation `key` of `root` for the next process that
+/// holds the ledger: every access applies it before anything reads the ledger.
+fn leave_reservation_release(ledger: &Path, root: &str, key: &str) -> io::Result<()> {
+    // The key names the record's file: only the reservation ids this module makes.
+    if Uuid::parse_str(key).is_err() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let dir = reservation_release_dir(ledger);
+    std::fs::create_dir_all(&dir)?;
+    let bytes = serde_json::to_vec(&ReservationRelease {
+        root: root.to_owned(),
+        key: key.to_owned(),
+    })?;
+    write_dirty_state(&dir.join(key), &dir.join(format!(".{key}.tmp")), &bytes)
+}
+
+/// Apply the releases left in [`reservation_release_dir`] to `ledger`.
+/// Returns the records read, to remove once the ledger is saved, and whether
+/// a reservation was released.
+fn apply_reservation_releases(state_path: &Path, ledger: &mut Value) -> (Vec<PathBuf>, bool) {
+    let Ok(entries) = std::fs::read_dir(reservation_release_dir(state_path)) else {
+        return (Vec::new(), false);
+    };
+    let mut records = Vec::new();
+    let mut released = false;
+    for entry in entries.flatten() {
+        // A name that starts with a dot is a record still being written.
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let record = entry.path();
+        let release = std::fs::read(&record)
+            .ok()
+            .filter(|bytes| bytes.len() as u64 <= MAX_HOOK_RETRY_BYTES)
+            .and_then(|bytes| serde_json::from_slice::<ReservationRelease>(&bytes).ok());
+        if let Some(release) = release {
+            released |= release_reservation_in_ledger(ledger, &release.root, &release.key);
+        }
+        // One that cannot be read releases nothing, and goes too.
+        records.push(record);
+    }
+    (records, released)
 }
 
 fn with_locked_dirty_ledger<T>(operation: impl FnOnce(&mut Value) -> (T, bool)) -> Option<T> {
@@ -2269,29 +2384,57 @@ pub(crate) fn cancel_pending_submission(
         .is_some_and(|path| cancel_pending_submission_at_path(&path, root, reservation))
 }
 
+/// Release a reservation. When another process holds the ledger for longer
+/// than [`RELEASE_LEDGER_WAIT`], the release is left for the next process
+/// that holds it, which applies it before anything reads the ledger: a
+/// release that gave up kept the reservation, protecting its paths and
+/// holding searches, until it expired. True once the release is written or
+/// left.
 fn cancel_pending_submission_at_path(
     state_path: &Path,
     root: &str,
     reservation: &PendingSubmissionReservation,
 ) -> bool {
-    with_locked_dirty_ledger_at_path(state_path, |ledger| {
-        let submission = pending_submissions_for_root(ledger, root)
-            .into_iter()
-            .find(|submission| submission.key == reservation.key);
-        let Some(submission) = submission else {
-            return (false, false);
-        };
-        let removed = remove_pending_submission(ledger, root, &reservation.key);
-        if submission.mode == PendingSubmissionMode::Full {
-            set_watch_force_full(ledger, root, true);
-            reset_full_scan_epoch(ledger, root);
+    match lock_dirty_ledger(state_path, RELEASE_LEDGER_WAIT) {
+        Ok(lock) => access_dirty_ledger(state_path, lock, |ledger| {
+            let released = release_reservation_in_ledger(ledger, root, &reservation.key);
+            (released, released)
+        })
+        .unwrap_or(false),
+        Err(error) if lock_conflict(&error) => {
+            match leave_reservation_release(state_path, root, &reservation.key) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "Could not leave a reservation release for the next drain; the reservation lapses when it expires"
+                    );
+                    false
+                }
+            }
         }
-        if removed {
-            prune_empty_root(ledger, root);
-        }
-        (removed, removed)
-    })
-    .unwrap_or(false)
+        Err(_) => false,
+    }
+}
+
+/// Remove reservation `key` of `root`: only its receipt goes, and the exact
+/// dirty versions stay for the next upload. True when it was there.
+fn release_reservation_in_ledger(ledger: &mut Value, root: &str, key: &str) -> bool {
+    let submission = pending_submissions_for_root(ledger, root)
+        .into_iter()
+        .find(|submission| submission.key == key);
+    let Some(submission) = submission else {
+        return false;
+    };
+    let removed = remove_pending_submission(ledger, root, key);
+    if submission.mode == PendingSubmissionMode::Full {
+        set_watch_force_full(ledger, root, true);
+        reset_full_scan_epoch(ledger, root);
+    }
+    if removed {
+        prune_empty_root(ledger, root);
+    }
+    removed
 }
 
 fn remove_pending_submission(data: &mut Value, root: &str, key: &str) -> bool {
@@ -2728,7 +2871,7 @@ async fn reconcile_pending_submissions(
 ) -> ReconcileSummary {
     let ledger_root_owned = ledger_root.to_owned();
     let tracked_root_owned = tracked_root.to_owned();
-    let Ok((submissions, checkout_guard)) = tokio::task::spawn_blocking(move || {
+    let Ok((submissions, checkout_guard)) = mcp_client::wait_deadline::spawn_blocking(move || {
         let submissions = read_dirty_ledger()
             .map(|ledger| pending_submissions_for_root(&ledger, &ledger_root_owned))
             .unwrap_or_default();
@@ -2819,43 +2962,21 @@ async fn reconcile_pending_submissions(
                 .extend(submission.path_versions.keys().cloned());
             continue;
         };
-        let completed = matches!(resolution, PendingResolution::Completed);
         let ledger_root = ledger_root.to_owned();
         let tracked_root = tracked_root.to_owned();
         let paths = submission.path_versions.keys().cloned().collect();
         let mode = submission.mode;
-        let (applied, retry_required) = tokio::task::spawn_blocking(move || {
-            with_locked_dirty_ledger(|ledger| {
-                // Older clients stored the content delta in the dirty ledger.
-                // Record it before removing that last durable copy. New clients
-                // settle the shared manifest receipt before clearing versions.
-                if completed
-                    && pending_submission_is_current(ledger, &ledger_root, &submission)
-                    && (ContextStreamClient::checkout_guard_for_scope(
-                        &tracked_root,
-                        project_id,
-                        workspace_id,
-                    )
-                    .ok()
-                        != Some(submission.checkout_guard.clone())
-                        || !ContextStreamClient::record_committed_exact_upload(
-                            &tracked_root,
-                            project_id,
-                            workspace_id,
-                            &submission.content_hashes,
-                            &submission.deleted_paths,
-                        ))
-                {
-                    return ((false, false), false);
-                }
-                let outcome =
-                    apply_pending_resolution(ledger, &ledger_root, &submission, resolution);
-                (outcome, outcome.0)
-            })
+        let (applied, retry_required) = mcp_client::wait_deadline::spawn_blocking(move || {
+            settle_submission(
+                &ledger_root,
+                &tracked_root,
+                project_id,
+                workspace_id,
+                &submission,
+                resolution,
+            )
         })
         .await
-        .ok()
-        .flatten()
         .unwrap_or((false, false));
         if applied && retry_required {
             summary
@@ -2865,6 +2986,51 @@ async fn reconcile_pending_submissions(
     }
 
     summary
+}
+
+/// Write a polled submission's `resolution` to the ledger: whether it was
+/// applied, and whether another pass is required.
+///
+/// A completed upload is recorded in the checkout's hash manifest first, and
+/// the ledger is taken only after, to write the resolution. Recording reads
+/// the checkout's binding with git and waits for the manifest's lock; with
+/// the ledger held through that, a search's look for uploads in flight and an
+/// edit's record waited for git too. Recording is idempotent, so one the
+/// ledger then turns out not to need does no harm. Older clients stored the
+/// content delta in the ledger: it is recorded before the ledger drops that
+/// last durable copy, and new clients settle the shared manifest receipt
+/// before clearing versions.
+fn settle_submission(
+    ledger_root: &str,
+    tracked_root: &str,
+    project_id: Uuid,
+    workspace_id: Uuid,
+    submission: &PendingSubmission,
+    resolution: PendingResolution,
+) -> (bool, bool) {
+    let completed = matches!(resolution, PendingResolution::Completed);
+    let recorded = completed
+        && read_dirty_ledger()
+            .is_some_and(|ledger| pending_submission_is_current(&ledger, ledger_root, submission))
+        && ContextStreamClient::checkout_guard_for_scope(tracked_root, project_id, workspace_id)
+            .ok()
+            == Some(submission.checkout_guard.clone())
+        && ContextStreamClient::record_committed_exact_upload(
+            tracked_root,
+            project_id,
+            workspace_id,
+            &submission.content_hashes,
+            &submission.deleted_paths,
+        );
+    with_locked_dirty_ledger(|ledger| {
+        if completed && pending_submission_is_current(ledger, ledger_root, submission) && !recorded
+        {
+            return ((false, false), false);
+        }
+        let outcome = apply_pending_resolution(ledger, ledger_root, submission, resolution);
+        (outcome, outcome.0)
+    })
+    .unwrap_or((false, false))
 }
 
 /// A job that failed because the payer could not pay is the same refusal as a
@@ -2922,7 +3088,7 @@ async fn run_drain() {
 /// started soon after another drain did not re-check anything. Stamps the
 /// cooldown so the next prompt does not drain again at once.
 pub async fn drain_at_session_start(deadline: Duration) {
-    let _ = tokio::time::timeout(deadline, async {
+    off_runtime(deadline, || async {
         stamp_drain_slot();
         drain_tracked_roots(None, false).await;
     })
@@ -3019,7 +3185,10 @@ pub async fn drain_now_sync(root: &str, budget: Duration) {
     // sender). A search that follows the edit waits here for it, as long as
     // the edit itself used to wait, so it still finds what was just written.
     wait_for_uploads_in_flight(&filter, budget.max(IN_FLIGHT_SEARCH_WAIT)).await;
-    let _ = tokio::time::timeout(budget, drain_tracked_roots(Some(&filter), true)).await;
+    off_runtime(budget, move || async move {
+        drain_tracked_roots(Some(&filter), true).await;
+    })
+    .await;
 }
 
 /// How often a wait for an upload in flight looks at the ledger again.
@@ -3028,12 +3197,27 @@ const IN_FLIGHT_POLL: Duration = Duration::from_millis(25);
 /// Give a pending upload time to finish without blocking search indefinitely.
 const IN_FLIGHT_SEARCH_WAIT: Duration = Duration::from_secs(4);
 
-/// Whether a process is sending edits of a checkout under `filter` (or above
-/// it) right now: a reservation it made and has not finished or cancelled. One
-/// whose process is gone does not count; the next drain releases it.
+/// How long one look at the ledger for uploads in flight waits for another
+/// process that holds it. A search looks again until its budget runs out.
+const IN_FLIGHT_LEDGER_WAIT: Duration = Duration::from_millis(40);
+
+/// Whether a search must wait for edits of a checkout under `filter` (or above
+/// it): a process is sending them right now, under a reservation it made and
+/// has not finished or cancelled, or another process holds the ledger past
+/// [`IN_FLIGHT_LEDGER_WAIT`], so whether one is cannot be read now (taking an
+/// unread ledger to say that nothing is on its way ended the wait at once). A
+/// reservation whose process is gone does not count; the next drain releases
+/// it.
 fn uploads_in_flight_at_path(state_path: &Path, filter: &Path) -> bool {
-    let Some(ledger) = read_dirty_ledger_at_path(state_path) else {
-        return false;
+    let ledger = match lock_dirty_ledger(state_path, IN_FLIGHT_LEDGER_WAIT) {
+        Ok(lock) => access_dirty_ledger(state_path, lock, |ledger| (ledger.clone(), false)),
+        Err(error) if lock_conflict(&error) => return true,
+        // A ledger that no process can lock holds no reservation either.
+        Err(_) => return false,
+    };
+    // Read, but what the read applied could not be saved: not known either.
+    let Some(ledger) = ledger else {
+        return true;
     };
     let Some(workspaces) = ledger.get("workspaces").and_then(Value::as_object) else {
         return false;
@@ -3057,10 +3241,11 @@ async fn wait_for_uploads_in_flight_at_path(
     let started = Instant::now();
     loop {
         let (state, scope) = (state_path.clone(), filter.clone());
+        // A look that did not finish read nothing: the wait goes on.
         let in_flight =
             tokio::task::spawn_blocking(move || uploads_in_flight_at_path(&state, &scope))
                 .await
-                .unwrap_or(false);
+                .unwrap_or(true);
         let waited = started.elapsed();
         if !in_flight || waited >= budget {
             return waited;
@@ -3104,7 +3289,10 @@ pub async fn flush_best_effort(root: &str, budget: Duration) {
         return;
     }
     let filter = PathBuf::from(root);
-    let _ = tokio::time::timeout(budget, drain_tracked_roots(Some(&filter), false)).await;
+    off_runtime(budget, move || async move {
+        drain_tracked_roots(Some(&filter), false).await;
+    })
+    .await;
 }
 
 /// Drain pending edits for tracked roots, optionally limited to roots related
@@ -3116,7 +3304,8 @@ pub async fn flush_best_effort(root: &str, budget: Duration) {
 /// Best-effort: per-root failures are skipped, and the ledger is only rewritten
 /// when entries were actually committed.
 async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
-    let Ok(Some(ledger)) = tokio::task::spawn_blocking(read_dirty_ledger).await else {
+    let Ok(Some(ledger)) = mcp_client::wait_deadline::spawn_blocking(read_dirty_ledger).await
+    else {
         return;
     };
 
@@ -3189,7 +3378,9 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
         // (`git restore` in a terminal, a shell edit, a deletion): queue it
         // again, so this drain sends what is on disk (ticket 72415ca7).
         let root_for_recheck = root.clone();
-        let _ = tokio::task::spawn_blocking(move || recheck_observed(&root_for_recheck)).await;
+        let _ =
+            mcp_client::wait_deadline::spawn_blocking(move || recheck_observed(&root_for_recheck))
+                .await;
         let client = super::post_tool_use::build_hook_client(&fresh_cfg);
         let _ = reconcile_pending_submissions(
             &client,
@@ -3208,7 +3399,9 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
         // Reload after reconciliation so concurrent watcher/hook writes and
         // terminal job resolutions are reflected in selection. Every later
         // mutation is an exact locked delta against the latest disk state.
-        let Ok(Some(latest_ledger)) = tokio::task::spawn_blocking(read_dirty_ledger).await else {
+        let Ok(Some(latest_ledger)) =
+            mcp_client::wait_deadline::spawn_blocking(read_dirty_ledger).await
+        else {
             continue;
         };
         let entries = parse_dirty_ledger(&latest_ledger)
@@ -3243,7 +3436,7 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
         let project_id = fresh_cfg.project_id;
         let workspace_id = fresh_cfg.workspace_id;
         let Ok(Some((captured_versions, checkout_guard, batch))) =
-            tokio::task::spawn_blocking(move || {
+            mcp_client::wait_deadline::spawn_blocking(move || {
                 let captured_versions = snapshot_dirty_path_versions(&root_for_scan, &selected);
                 let captured_paths = selected
                     .into_iter()
@@ -3301,7 +3494,7 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
             })
             .collect::<BTreeMap<_, _>>();
         let root_for_reservation = root.clone();
-        let Ok(Some(reservation)) = tokio::task::spawn_blocking(move || {
+        let Ok(Some(reservation)) = mcp_client::wait_deadline::spawn_blocking(move || {
             reserve_pending_submission(
                 &root_for_reservation,
                 project_id,
@@ -3334,7 +3527,7 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
             budget = budget.saturating_sub(outcome.submitted_paths);
         }
         let reservation = hold.settle();
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = mcp_client::wait_deadline::spawn_blocking(move || {
             if let Ok(outcome) = result {
                 if finish_exact_ingest(&root, &tracked_root, &reservation, &outcome) {
                     return;
@@ -4822,6 +5015,387 @@ mod tests {
         assert_eq!(pending.len(), 1, "{pending:?}");
         assert_eq!(pending[0].key, next.key);
         assert_eq!(dirty, versions, "releasing a reservation clears no edit");
+    }
+
+    /// Another process takes the ledger's lock, as a drain, a hook or the
+    /// sync bridge does, and holds it until the returned file is dropped.
+    fn hold_dirty_ledger(ledger: &Path) -> File {
+        let lock = lock_file(&ledger.with_file_name("dirty-files.lock")).unwrap();
+        fs2::FileExt::try_lock_exclusive(&lock).expect("the other process takes the ledger");
+        lock
+    }
+
+    /// An upload is on its way while another process holds the ledger for
+    /// longer than a look at it waits. Whether the upload is still on its way
+    /// cannot be read then, and the search keeps waiting, within its budget,
+    /// instead of taking the unread ledger to say that nothing is.
+    #[tokio::test]
+    async fn a_search_keeps_waiting_while_another_process_holds_the_ledger() {
+        let (_dir, ledger, versions) = ticket_f5d0441c_ledger();
+        let (project, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+        let checkout = PathBuf::from("/checkout");
+        let reservation =
+            ticket_f5d0441c_reserve(&ledger, project, workspace, &versions).expect("reserved");
+
+        let held = hold_dirty_ledger(&ledger);
+        assert!(
+            uploads_in_flight_at_path(&ledger, &checkout),
+            "a ledger that could not be read was taken to say no upload is on its way"
+        );
+        // Held for the whole budget, the ledger is never read: the search waits it out.
+        let budget = Duration::from_millis(300);
+        let waited =
+            wait_for_uploads_in_flight_at_path(ledger.clone(), checkout.clone(), budget).await;
+        assert!(
+            waited >= budget,
+            "waited {waited:?} with a budget of {budget:?}"
+        );
+        drop(held);
+
+        assert!(uploads_in_flight_at_path(&ledger, &checkout));
+        assert!(cancel_pending_submission_at_path(
+            &ledger,
+            "/checkout",
+            &reservation
+        ));
+        assert!(!uploads_in_flight_at_path(&ledger, &checkout));
+    }
+
+    /// Ticket f5d0441c's cut drain, while another process holds the ledger
+    /// for longer than the release waits. The release is not lost: the next
+    /// process to hold the ledger applies it, so the reservation does not
+    /// protect its paths, or hold searches, until it expires five minutes
+    /// later.
+    #[test]
+    fn a_release_made_while_another_process_holds_the_ledger_is_not_lost() {
+        let (_dir, ledger, versions) = ticket_f5d0441c_ledger();
+        let (project, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+        let reservation =
+            ticket_f5d0441c_reserve(&ledger, project, workspace, &versions).expect("reserved");
+
+        let held = hold_dirty_ledger(&ledger);
+        drop(ReservationHold::at_path(
+            Some(ledger.clone()),
+            "/checkout",
+            reservation,
+        ));
+        drop(held);
+
+        let (pending, dirty) = ticket_f5d0441c_state(&ledger);
+        assert!(pending.is_empty(), "the release was lost: {pending:?}");
+        assert_eq!(dirty, versions, "both edits are still owed");
+        assert!(!uploads_in_flight_at_path(&ledger, Path::new("/checkout")));
+        // So the next drain reserves them and sends them.
+        let again =
+            ticket_f5d0441c_reserve(&ledger, project, workspace, &versions).expect("reserved");
+        assert_eq!(again.path_versions, versions);
+    }
+
+    #[cfg(unix)]
+    /// Where a test run by [`in_a_process_with_a_stand_in_git`] keeps its files.
+    const STAND_IN_TEST_DIR: &str = "CONTEXTSTREAM_LOCK_WAITS_TEST_DIR";
+
+    #[cfg(unix)]
+    /// The git on this machine's `PATH`.
+    fn machine_git() -> PathBuf {
+        std::env::var_os("PATH")
+            .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|dir| dir.join("git"))
+            .find(|git| git.is_file())
+            .expect("git is installed")
+    }
+
+    /// Run test `name` of this module again in a process of its own, with a
+    /// home of its own and, first on its `PATH`, a stand-in for git: `sh` runs
+    /// `script` (where `$1` is git's first argument), then the machine's git
+    /// answers. True in that process, where the test then runs; false here,
+    /// once it passed there.
+    #[cfg(unix)]
+    fn in_a_process_with_a_stand_in_git(name: &str, script: &str) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(dir) = std::env::var_os(STAND_IN_TEST_DIR) {
+            // Written before the test starts a thread or a process, so no
+            // descriptor writing it is open when git is run.
+            let stand_in = Path::new(&dir).join("bin").join("git");
+            std::fs::write(
+                &stand_in,
+                format!("#!/bin/sh\n{script}\nexec \"$REAL_GIT\" \"$@\"\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return true;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(dir.path().join("home")).unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(bin).chain(
+                std::env::var_os("PATH")
+                    .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+                    .unwrap_or_default(),
+            ),
+        )
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("hook_handlers::dirty_drain::tests::{name}"),
+                "--nocapture",
+            ])
+            .env(STAND_IN_TEST_DIR, dir.path())
+            .env("HOME", dir.path().join("home"))
+            .env("PATH", path)
+            .env("REAL_GIT", machine_git())
+            .env("CONTEXTSTREAM_API_KEY", "test-key")
+            .env("CONTEXTSTREAM_API_URL", "http://127.0.0.1:9")
+            .env_remove("CONTEXTSTREAM_PROJECT_ID")
+            .env_remove("CONTEXTSTREAM_WORKSPACE_ID")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{name}:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    #[cfg(unix)]
+    /// A committed checkout at `repo` bound to a project, as `connect` leaves
+    /// one, made with the machine's git. Its canonical root, project and
+    /// workspace.
+    fn bound_checkout_at(repo: &Path, remote: Option<&str>) -> (String, Uuid, Uuid) {
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new(std::env::var_os("REAL_GIT").unwrap())
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args)
+                .current_dir(repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        std::fs::create_dir_all(repo.join(".contextstream")).unwrap();
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("lib.rs"), "pub fn ready() {}\n").unwrap();
+        git(&["add", "lib.rs"]);
+        git(&["commit", "-qm", "init"]);
+        let marker = repo.join(".git").join("contextstream");
+        std::fs::create_dir_all(&marker).unwrap();
+        let fingerprint = format!("git-common-dir-v1:{}", Uuid::new_v4());
+        std::fs::write(marker.join("repository-id"), &fingerprint).unwrap();
+        let root = std::fs::canonicalize(repo).unwrap();
+        let (project, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut config = json!({
+            "workspace_id": workspace,
+            "project_id": project,
+            "checkout_root": root,
+            "repository_fingerprint": fingerprint,
+        });
+        // With a remote, the binding records the repository's remote identity,
+        // which every read of the checkout's binding checks with git again.
+        if let Some(remote) = remote {
+            git(&["remote", "add", "origin", remote]);
+            config["repository_remote_identity"] = json!(
+                ContextStreamClient::local_repository_identity(&root.to_string_lossy())
+                    .expect("a remote identity")
+            );
+        }
+        std::fs::write(
+            repo.join(".contextstream").join("config.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        (root.to_string_lossy().into_owned(), project, workspace)
+    }
+
+    /// The prompt hook drains beside fetching the prompt's context, on the
+    /// hook's one thread (`user_prompt_submit`). Git never says what the
+    /// checkout's HEAD is, which the drain reads before it sends an edit: the
+    /// drain keeps to its budget (2 s), and the context arrives meanwhile.
+    #[cfg(unix)]
+    #[test]
+    fn a_prompt_drain_whose_git_does_not_answer_keeps_its_budget_and_the_context_arrives() {
+        if !in_a_process_with_a_stand_in_git(
+            "a_prompt_drain_whose_git_does_not_answer_keeps_its_budget_and_the_context_arrives",
+            r#"case "$1" in rev-parse) exec sleep 600 ;; esac"#,
+        ) {
+            return;
+        }
+        let dir = PathBuf::from(std::env::var_os(STAND_IN_TEST_DIR).unwrap());
+        let (root, _, _) = bound_checkout_at(&dir.join("repo"), None);
+        let edited = live_path(&root, "lib.rs");
+        std::fs::write(&edited, "pub fn edited() {}\n").unwrap();
+        let ledger = dirty_ledger_path().unwrap();
+        let queued = record_hook_dirty_paths_at_path(
+            &ledger,
+            &BTreeMap::from([(root.clone(), vec![edited])]),
+            &HashSet::from([root.clone()]),
+        );
+        assert_eq!(queued.len(), 1, "the edit is queued");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = Instant::now();
+        let context = runtime.block_on(async {
+            let context = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                started.elapsed()
+            };
+            let (context, ()) = tokio::join!(context, drain_best_effort(Duration::from_secs(2)));
+            context
+        });
+        let took = started.elapsed();
+        // A drain that blocked the hook's thread while it waited for git (5 s)
+        // would hold the hook, and the context with it, that long. The bounds
+        // sit far below that, and above what a busy host adds.
+        assert!(
+            took < Duration::from_secs(4),
+            "the prompt hook waited {took:?} for a drain with a budget of 2 s"
+        );
+        assert!(
+            context < Duration::from_secs(1),
+            "the context waited {context:?} for the drain"
+        );
+    }
+
+    /// A drain settles an upload whose job completed: it records the upload
+    /// in the checkout's hash manifest, which reads the checkout's binding
+    /// with git first, and writes the outcome to the change ledger. Git is
+    /// slow to answer (the test holds it at a gate). A search's look at the
+    /// ledger for uploads in flight answers within its budget all the same:
+    /// the ledger is not held while git, or the manifest, is waited for.
+    #[cfg(unix)]
+    #[test]
+    fn a_search_is_not_held_by_a_drain_that_waits_for_git_while_it_settles_an_upload() {
+        if !in_a_process_with_a_stand_in_git(
+            "a_search_is_not_held_by_a_drain_that_waits_for_git_while_it_settles_an_upload",
+            r#"case "$1" in config)
+  if [ -e "$CONTEXTSTREAM_LOCK_WAITS_TEST_DIR/armed" ]; then
+    : > "$CONTEXTSTREAM_LOCK_WAITS_TEST_DIR/reached"
+    while [ ! -e "$CONTEXTSTREAM_LOCK_WAITS_TEST_DIR/open" ]; do sleep 0.01; done
+  fi ;;
+esac"#,
+        ) {
+            return;
+        }
+        let dir = PathBuf::from(std::env::var_os(STAND_IN_TEST_DIR).unwrap());
+        let (root, project, workspace) = bound_checkout_at(
+            &dir.join("repo"),
+            Some("https://example.com/acme/widgets.git"),
+        );
+        let guard =
+            ContextStreamClient::checkout_guard_for_scope(&root, project, workspace).unwrap();
+        let edited = live_path(&root, "lib.rs");
+        let content = "pub fn edited() {}\n";
+        std::fs::write(&edited, content).unwrap();
+        let ledger = dirty_ledger_path().unwrap();
+        let versions = record_hook_dirty_paths_at_path(
+            &ledger,
+            &BTreeMap::from([(root.clone(), vec![edited])]),
+            &HashSet::from([root.clone()]),
+        );
+        // The upload was accepted as a job, which has completed since.
+        let reservation = with_locked_dirty_ledger_at_path(&ledger, |data| {
+            reserve_pending_submission_in_ledger(
+                data,
+                &root,
+                project,
+                workspace,
+                &versions,
+                DRAIN_ORIGIN,
+                PendingSubmissionMode::Targeted,
+                None,
+                guard.as_deref(),
+                true,
+            )
+        })
+        .flatten()
+        .expect("reserved");
+        assert!(finalize_pending_submission(
+            &root,
+            &reservation,
+            &[Uuid::new_v4()],
+            false,
+            Some(true),
+        ));
+        let hashes = ContextStreamClient::exact_upload_content_hashes(&[
+            json!({"path": "lib.rs", "content": content}),
+        ]);
+        with_locked_dirty_ledger_at_path(&ledger, |data| {
+            (
+                set_submission_content(data, &root, &reservation.key, &hashes, &[]),
+                true,
+            )
+        })
+        .unwrap();
+        let submission = read_dirty_ledger_at_path(&ledger)
+            .map(|data| pending_submissions_for_root(&data, &root))
+            .unwrap_or_default()
+            .into_iter()
+            .find(|submission| submission.key == reservation.key)
+            .expect("the receipt of the upload");
+
+        std::fs::write(dir.join("armed"), "").unwrap();
+        let settling = {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                settle_submission(
+                    &root,
+                    &root,
+                    project,
+                    workspace,
+                    &submission,
+                    PendingResolution::Completed,
+                )
+            })
+        };
+        let gate_deadline = Instant::now() + Duration::from_secs(60);
+        while !dir.join("reached").exists() && Instant::now() < gate_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Git is held at the gate now, inside the drain's read of the binding.
+        let checkout = PathBuf::from(&root);
+        let in_flight = uploads_in_flight_at_path(&ledger, &checkout);
+        let budget = Duration::from_millis(500);
+        let waited = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(wait_for_uploads_in_flight_at_path(
+                ledger.clone(),
+                checkout.clone(),
+                budget,
+            ));
+        std::fs::write(dir.join("open"), "").unwrap();
+        let (applied, _) = settling.join().unwrap();
+
+        assert!(
+            !in_flight,
+            "a look at the ledger found it held by a drain waiting for git"
+        );
+        assert!(
+            waited < budget,
+            "a search waited out its budget ({waited:?}) for a drain waiting for git"
+        );
+        assert!(
+            applied,
+            "the completed upload was settled once git answered"
+        );
     }
 
     // Tickets 0176c376 and 72415ca7: a real git repository in a temporary

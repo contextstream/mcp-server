@@ -7293,7 +7293,14 @@ async fn maybe_repair_active_index_before_search(
     status.age_secs_before = age_secs;
     status.changed_file_count = dirty_drift.len();
 
-    ContextStreamClient::write_indexing_started(folder_path, project_id);
+    // The preflight's budget covers everything below that may wait for
+    // another process (the machine's index registry, the checkout's state) or
+    // for git: each such wait ends by its deadline, and what is not done by
+    // then is left to a background run.
+    let deadline = Instant::now() + ACTIVE_INDEX_PREFLIGHT_TIMEOUT;
+    mcp_client::wait_deadline::within(Some(deadline), || {
+        ContextStreamClient::write_indexing_started(folder_path, project_id)
+    });
 
     // A full checkout walk is never allowed to sit in front of retrieval: an
     // async timeout cannot preempt synchronous filesystem traversal. Missing,
@@ -7341,18 +7348,21 @@ async fn maybe_repair_active_index_before_search(
     }
 
     let started = std::time::Instant::now();
-    let ingest_result = tokio::time::timeout(
-        ACTIVE_INDEX_PREFLIGHT_TIMEOUT,
-        client.ingest_files_from_hook(
-            project_id,
-            bound_workspace_id,
-            delta.files.clone(),
-            delta.deleted_paths.clone(),
-            false,
-            Some("search_preflight"),
-            Some(folder_path),
-            false,
-            true,
+    let ingest_result = tokio::time::timeout_at(
+        deadline.into(),
+        mcp_client::wait_deadline::scope(
+            deadline,
+            client.ingest_files_from_hook(
+                project_id,
+                bound_workspace_id,
+                delta.files.clone(),
+                delta.deleted_paths.clone(),
+                false,
+                Some("search_preflight"),
+                Some(folder_path),
+                false,
+                true,
+            ),
         ),
     )
     .await;
@@ -7365,7 +7375,9 @@ async fn maybe_repair_active_index_before_search(
                 && committed
                 && result.deferred_paths.is_empty();
             if status.complete {
-                ContextStreamClient::write_index_status(folder_path, project_id);
+                mcp_client::wait_deadline::within(Some(deadline), || {
+                    ContextStreamClient::write_index_status(folder_path, project_id)
+                });
             } else {
                 spawn_active_index_background_retry(
                     client.clone(),
@@ -13718,6 +13730,81 @@ fn should_retry_keyword_with_symbol_modes(query: &str) -> bool {
     is_identifier_query(query) || looks_like_symbol_anchor_query(query)
 }
 
+/// Send the file at `target_path` of the checkout at `path_for_log` again,
+/// in the background, once its binding to the project and workspace is
+/// checked again.
+///
+/// The repair reads git and waits for local index state another process may
+/// hold (up to 10 s), and such a wait blocks the thread it runs on. It runs
+/// on a blocking thread, so the server's async workers stay free for the
+/// other tool calls.
+fn spawn_targeted_reingest(
+    client: ContextStreamClient,
+    project_id: Uuid,
+    bound_workspace_id: Uuid,
+    path_for_log: String,
+    target_path: String,
+) {
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        runtime.block_on(async move {
+            let Some(_) = validated_checkout_content_workspace(
+                &client,
+                &path_for_log,
+                Some(bound_workspace_id),
+                project_id,
+                "targeted_reingest",
+            )
+            .await
+            else {
+                return;
+            };
+            let (files, deleted_paths) =
+                match ContextStreamClient::targeted_text_file_decision(&path_for_log, &target_path) {
+                    TargetedFileDecision::Upload(payload) => (vec![payload], Vec::new()),
+                    TargetedFileDecision::Delete(path) => (Vec::new(), vec![path]),
+                    TargetedFileDecision::Reject => return,
+                };
+            if mcp_session::auto_init::checkout_binding_workspace(&path_for_log, project_id)
+                != Some(bound_workspace_id)
+            {
+                tracing::warn!(
+                    path = %path_for_log,
+                    project_id = %project_id,
+                    "targeted search repair skipped because checkout identity changed while reading the payload"
+                );
+                return;
+            }
+            match client
+                .ingest_files_from_hook(
+                    project_id,
+                    bound_workspace_id,
+                    files,
+                    deleted_paths,
+                    true,
+                    Some("targeted_reingest"),
+                    Some(&path_for_log),
+                    false,
+                    false,
+                )
+                .await
+            {
+                Ok(result) => {
+                    let files = result.files_indexed;
+                    tracing::debug!(
+                        "targeted re-index completed: {} files indexed from {}",
+                        files,
+                        path_for_log
+                    );
+                }
+                Err(err) => {
+                    tracing::debug!("targeted re-index failed for {}: {}", path_for_log, err);
+                }
+            }
+        })
+    });
+}
+
 fn maybe_trigger_targeted_reingest(
     client: &ContextStreamClient,
     workspace_id: Option<Uuid>,
@@ -13746,64 +13833,13 @@ fn maybe_trigger_targeted_reingest(
         TargetedFileDecision::Reject => return None,
     }
 
-    let client = client.clone();
-    let path_for_log = checkout_root.to_string();
-    let target_path = local_probe.absolute_path.clone();
-    tokio::spawn(async move {
-        let Some(_) = validated_checkout_content_workspace(
-            &client,
-            &path_for_log,
-            Some(bound_workspace_id),
-            project_id,
-            "targeted_reingest",
-        )
-        .await
-        else {
-            return;
-        };
-        let (files, deleted_paths) =
-            match ContextStreamClient::targeted_text_file_decision(&path_for_log, &target_path) {
-                TargetedFileDecision::Upload(payload) => (vec![payload], Vec::new()),
-                TargetedFileDecision::Delete(path) => (Vec::new(), vec![path]),
-                TargetedFileDecision::Reject => return,
-            };
-        if mcp_session::auto_init::checkout_binding_workspace(&path_for_log, project_id)
-            != Some(bound_workspace_id)
-        {
-            tracing::warn!(
-                path = %path_for_log,
-                project_id = %project_id,
-                "targeted search repair skipped because checkout identity changed while reading the payload"
-            );
-            return;
-        }
-        match client
-            .ingest_files_from_hook(
-                project_id,
-                bound_workspace_id,
-                files,
-                deleted_paths,
-                true,
-                Some("targeted_reingest"),
-                Some(&path_for_log),
-                false,
-                false,
-            )
-            .await
-        {
-            Ok(result) => {
-                let files = result.files_indexed;
-                tracing::debug!(
-                    "targeted re-index completed: {} files indexed from {}",
-                    files,
-                    path_for_log
-                );
-            }
-            Err(err) => {
-                tracing::debug!("targeted re-index failed for {}: {}", path_for_log, err);
-            }
-        }
-    });
+    spawn_targeted_reingest(
+        client.clone(),
+        project_id,
+        bound_workspace_id,
+        checkout_root.to_string(),
+        local_probe.absolute_path.clone(),
+    );
 
     Some(format!(
         "Detected index drift for local path `{}`; scheduled a checkout-validated exact-path repair on `{}`. Retry this search shortly.",
@@ -20123,3 +20159,7 @@ pub(crate) fn format_search_graph_signals(signals: &[Value]) -> Option<String> {
 #[cfg(test)]
 #[path = "search_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[path = "search_preflight_wait_tests.rs"]
+mod preflight_wait_tests;

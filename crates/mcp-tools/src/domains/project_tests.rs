@@ -1811,6 +1811,61 @@ mod validation_tests {
             .contains("project_id is required for index"));
     }
 
+    /// No test of this binary binds a checkout or writes a mapping under the
+    /// home directory: the whole binary runs again in a child process whose
+    /// home is an empty temporary folder, and afterwards that folder holds no
+    /// mapping (`mappings.json`, the legacy `.contextstream-mappings.json`)
+    /// and no index registry (`indexed-projects.json`). Tests that bind run
+    /// in child processes of their own, with homes of their own. Everything
+    /// else the run left in the home is printed. Run on demand:
+    /// `cargo test -p mcp-tools --locked no_test_writes_under_the_home -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "runs the whole test binary again; run on demand"]
+    fn no_test_writes_under_the_home() {
+        let home = tempdir().expect("home");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--test-threads", "4"])
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .output()
+            .unwrap();
+        let summary: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| line.starts_with("test result") || line.contains("FAILED"))
+            .map(str::to_string)
+            .collect();
+        let mut written = Vec::new();
+        let mut pending = vec![home.path().to_path_buf()];
+        while let Some(folder) = pending.pop() {
+            for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+                let path = entry.path();
+                written.push(
+                    path.strip_prefix(home.path())
+                        .unwrap()
+                        .display()
+                        .to_string(),
+                );
+                if path.is_dir() {
+                    pending.push(path);
+                }
+            }
+        }
+        println!("{}", summary.join("\n"));
+        println!("written under the home: {written:?}");
+        let bindings: Vec<&String> = written
+            .iter()
+            .filter(|path| {
+                path.ends_with("mappings.json")
+                    || path.ends_with(".contextstream-mappings.json")
+                    || path.ends_with("indexed-projects.json")
+            })
+            .collect();
+        assert!(
+            bindings.is_empty(),
+            "a mapping or registry under the home: {bindings:?}"
+        );
+    }
+
     /// Runs the test `test` (of this module) again in a child process whose
     /// home (`HOME`, and `USERPROFILE`) is a temporary folder, and checks it
     /// passed: for a test that binds a checkout or writes a mapping, which

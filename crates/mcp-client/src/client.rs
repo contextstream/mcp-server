@@ -790,11 +790,17 @@ fn state_lock_found_taken(lock_path: &Path) {
     }
 }
 
-/// How long a read of a checkout's Git state (its remote, HEAD, branch,
-/// whether it is dirty) waits for git. These reads are quick, but a busy host
-/// can take seconds to start git, and a read cut off after 300 ms made a bound
-/// checkout lose its remote identity, or look like a repository with no commit.
+/// How long a read of a checkout's remote, HEAD or branch waits for git. These
+/// reads are quick, but a busy host can take seconds to start git, and a read
+/// cut off after 300 ms made a bound checkout lose its remote identity, or look
+/// like a repository with no commit.
 const GIT_READ_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a read of what may stay unknown (whether the checkout is dirty,
+/// its commit's time, its default branch) waits for git: 300 ms, as always.
+/// An unanswered read leaves it unknown, so a longer wait buys nothing, and
+/// `git status` can take seconds on a large checkout.
+const GIT_STATE_READ_WAIT: Duration = Duration::from_millis(300);
 
 /// What a bounded read of a checkout's Git state found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -804,8 +810,8 @@ enum GitRead {
     /// Git answered that there is none (it failed, or its answer was too
     /// long), or could not be started at all.
     Nothing,
-    /// Git did not answer within [`GIT_READ_WAIT`]: what it would have said
-    /// is not known.
+    /// Git did not answer within the read's wait: what it would have said is
+    /// not known.
     Unread,
 }
 
@@ -4207,8 +4213,7 @@ impl ContextStreamClient {
     /// answer in time: the checkout is not read now, and is read again later.
     fn git_state_unread(what: &str) -> Error {
         Error::Validation(format!(
-            "Checkout Git {what} could not be read: git did not answer within {} s; the checkout is read again on the next run",
-            Self::git_read_wait().as_secs()
+            "Checkout Git {what} could not be read because git did not answer in time; nothing was read, so try again once git answers"
         ))
     }
 
@@ -12363,7 +12368,9 @@ impl ContextStreamClient {
     }
 
     fn read_git_head_sha(root: &str) -> std::result::Result<Option<String>, GitUnread> {
-        let Some(output) = Self::bounded_git_read(root, &["rev-parse", "HEAD"]).answer()? else {
+        let Some(output) =
+            Self::bounded_git_read(root, &["rev-parse", "HEAD"], GIT_READ_WAIT).answer()?
+        else {
             return Ok(None);
         };
         let sha = String::from_utf8_lossy(&output).trim().to_string();
@@ -12380,9 +12387,12 @@ impl ContextStreamClient {
 
     /// The branch HEAD is on; `None` when it is detached.
     fn read_git_branch(root: &str) -> std::result::Result<Option<String>, GitUnread> {
-        let Some(output) =
-            Self::bounded_git_read(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-                .answer()?
+        let Some(output) = Self::bounded_git_read(
+            root,
+            &["symbolic-ref", "--quiet", "--short", "HEAD"],
+            GIT_READ_WAIT,
+        )
+        .answer()?
         else {
             return Ok(None);
         };
@@ -12455,8 +12465,12 @@ impl ContextStreamClient {
     }
 
     fn read_local_git_remote_url(root: &str) -> std::result::Result<Option<String>, GitUnread> {
-        let Some(output) =
-            Self::bounded_git_read(root, &["config", "--get", "remote.origin.url"]).answer()?
+        let Some(output) = Self::bounded_git_read(
+            root,
+            &["config", "--get", "remote.origin.url"],
+            GIT_READ_WAIT,
+        )
+        .answer()?
         else {
             return Ok(None);
         };
@@ -12474,26 +12488,31 @@ impl ContextStreamClient {
         ("git".into(), Vec::new())
     }
 
-    /// How long a read of a checkout's Git state waits for git: [`GIT_READ_WAIT`].
-    fn git_read_wait() -> Duration {
+    /// How long a read of a checkout's Git state whose own wait is `wait`
+    /// waits for git.
+    fn git_read_wait(wait: Duration) -> Duration {
         #[cfg(test)]
         if let Some(wait) = GIT_READ_WAIT_STAND_IN.with(std::cell::Cell::get) {
             return wait;
         }
-        GIT_READ_WAIT
+        wait
     }
 
-    /// Git's output, when it answered; `None` when it answered that there is
-    /// none, and also when it did not answer in time.
+    /// Git's answer to a read of what may stay unknown, within
+    /// [`GIT_STATE_READ_WAIT`]; `None` when it answered that there is none, and
+    /// also when it did not answer in time.
     fn bounded_git_output(root: &str, args: &[&str]) -> Option<Vec<u8>> {
-        Self::bounded_git_read(root, args).answer().ok().flatten()
+        Self::bounded_git_read(root, args, GIT_STATE_READ_WAIT)
+            .answer()
+            .ok()
+            .flatten()
     }
 
-    /// Run git with `args` in `root` and read its answer within
-    /// [`Self::git_read_wait`]. A git still running when the wait runs out is
-    /// killed, and the read is [`GitRead::Unread`]: what it would have said is
-    /// not known, which is not the same as git saying that there is none.
-    fn bounded_git_read(root: &str, args: &[&str]) -> GitRead {
+    /// Run git with `args` in `root` and read its answer within `wait`. A git
+    /// still running when the wait runs out is killed, and the read is
+    /// [`GitRead::Unread`]: what it would have said is not known, which is not
+    /// the same as git saying that there is none.
+    fn bounded_git_read(root: &str, args: &[&str], wait: Duration) -> GitRead {
         use std::io::Read as _;
         use std::process::Stdio;
 
@@ -12512,7 +12531,7 @@ impl ContextStreamClient {
         else {
             return GitRead::Nothing;
         };
-        let deadline = std::time::Instant::now() + Self::git_read_wait();
+        let deadline = std::time::Instant::now() + Self::git_read_wait(wait);
         // The answer is read while git writes it: one bigger than the pipe
         // holds would otherwise keep git from exiting until the wait ran out.
         let (answered, answer) = std::sync::mpsc::channel();

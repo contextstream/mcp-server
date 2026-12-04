@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `search` in auto mode answers who calls a function from the code graph: the questions "who calls X", "what calls X", "callers of X", "find callers of X", "where is X called (from)" and "where do we call X", with X written as code (`parse()`, `handle_request`, `CheckPullMergeable`, or a graph id such as `store/repo.go::Repo.Save`). The answer lists each caller with its file and the line where the caller is defined, covers the session's own project only and says so, and its structured half carries `source: "code_graph"`. On a local checkout the graph is asked only when the checkout's own config binds its root to that project (linking the folder or indexing it writes that; a git worktree or a submodule inside another checkout is a checkout of its own), and the answer's paths are relative to that root. Everything else is the ordinary search, as before: any other question, a request that names another project or a mode other than `auto`, a format other than `minimal`, `explain: true`, and every answer the graph cannot give for sure.
+
 ## 1.0.142
 
 - A session capsule made for someone else (an `audience` other than `self`) no longer asks for your personal decisions, events and docs. `capsule(action="create", scope="session")` sent `include_personal: true` whenever the call did not set it, whatever the audience, which the API could read as your choice to share them with that audience. A capsule for yourself (no audience, or `self`) still asks for them, and a call that sets `include_personal` sends its own value.

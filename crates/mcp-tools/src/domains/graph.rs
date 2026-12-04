@@ -3675,7 +3675,7 @@ fn reports_nothing(result: &ToolResult) -> bool {
 
 /// "status: empty, 0 nodes" when the graph status says the graph is not
 /// built (or is still building, or holds no nodes); `None` when it is ready.
-fn graph_not_ready(status: &Value) -> Option<String> {
+pub(crate) fn graph_not_ready(status: &Value) -> Option<String> {
     let state = status
         .get("status")
         .and_then(Value::as_str)

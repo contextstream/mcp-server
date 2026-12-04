@@ -12,6 +12,13 @@ pub struct ResolvedReadScope {
     pub project_id: Option<Uuid>,
     pub related_project_ids: Vec<Uuid>,
     pub note: Option<String>,
+    /// The workspace the request named, as read here (trimmed), before any
+    /// correction; `None` when it named none.
+    pub requested_workspace_id: Option<Uuid>,
+    /// The project the request named, as read here (an id, trimmed, or a
+    /// project's name in the workspace), before any correction; `None` when
+    /// it named none.
+    pub requested_project_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -753,6 +760,7 @@ pub async fn resolve_read_scope(
         .or(config.default_workspace_id);
     let mut workspace_id =
         parse_scope_uuid(raw_workspace_id, fallback_workspace_id, "workspace_id")?;
+    let requested_workspace_id = workspace_id.filter(|_| raw_workspace_provided);
     let requested_explicit_project_id =
         parse_project_scope_id(client, workspace_id, raw_project_id, None).await?;
     let mut explicit_project_id = requested_explicit_project_id;
@@ -881,6 +889,8 @@ pub async fn resolve_read_scope(
         project_id,
         related_project_ids,
         note,
+        requested_workspace_id,
+        requested_project_id: requested_explicit_project_id,
     })
 }
 

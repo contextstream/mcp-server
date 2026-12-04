@@ -209,24 +209,22 @@ const STOP_GRACE: Duration = Duration::from_secs(3);
 /// breaks leaves a kept run going for a caller that will not come back. The process then ends
 /// as that signal ends it. With no remote run in flight it ends at once, as it always did.
 ///
-/// The signals are watched on a thread of their own: the command may later run here, and that
-/// blocks the thread everything else is on.
+/// The signals are waited for on a thread of their own: the command may later run here, and that
+/// blocks the thread everything else is on. They are watched before this returns, however late
+/// that thread starts: they are registered here, on the runtime the thread then runs, and a
+/// signal that comes before the thread does waits for it. The stream used to open after a fixed
+/// wait for the thread to register them, unwatched whenever a busy host started it later.
 fn stop_on_signal() -> frames::Stop {
     let (stopper, stop) = frames::stop_switch();
     REMOTE_IN_FLIGHT.store(true, Ordering::SeqCst);
-    let (watching, watched) = std::sync::mpsc::channel();
+    let (hand_over, handed) = std::sync::mpsc::channel::<(tokio::runtime::Runtime, StopSignals)>();
     let watch = move || {
         #[cfg(test)]
         stop_seam::wait_while_watchers_are_held();
-        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        else {
+        let Ok((runtime, mut signals)) = handed.recv() else {
             return;
         };
         runtime.block_on(async move {
-            let mut signals = StopSignals::watch();
-            let _ = watching.send(());
             let signal = signals.first().await;
             STOP_SIGNAL.store(signal, Ordering::SeqCst);
             stopper.stop();
@@ -237,14 +235,29 @@ fn stop_on_signal() -> frames::Stop {
             end_by_signal(signal)
         });
     };
-    // Without the thread nothing is watched and a signal ends the process as before.
+    // Without the thread nothing is watched and a signal ends the process as before. It is
+    // started first, so that a signal is never taken over with nobody to act on it.
     if std::thread::Builder::new()
         .name("contextstream-stop".to_string())
         .spawn(watch)
-        .is_ok()
+        .is_err()
     {
-        // The stream is opened once the signals are watched: a moment, and never a long wait.
-        let _ = watched.recv_timeout(Duration::from_millis(500));
+        return stop;
+    }
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return stop;
+    };
+    let signals = {
+        let _context = runtime.enter();
+        StopSignals::watch()
+    };
+    if let Err(std::sync::mpsc::SendError((runtime, _))) = hand_over.send((runtime, signals)) {
+        // Only a thread that already ended refuses them. A runtime is not dropped on the thread
+        // of another runtime.
+        runtime.shutdown_background();
     }
     stop
 }

@@ -11811,18 +11811,24 @@ mod scope_widening_tests {
     }
 
     /// Hybrid takes its symbol fallback (keyword first, then refactor) for a
-    /// qualified name whose part is written in camelCase (`Lock::lockKey`,
-    /// `Session::saveDraft`), as it does for one whose part holds `_`
-    /// (`Lock::lock_key`). A plain two-word query keeps the hybrid search and
-    /// never asks refactor.
+    /// `::`-qualified name: one whose part is written in camelCase
+    /// (`Lock::lockKey`, `Session::saveDraft`), one whose part holds `_`
+    /// (`Lock::lock_key`), and one whose parts are plain identifiers
+    /// (`Session::Save`, `Net::HTTP`, `tokio::spawn`). The usage refactor
+    /// finds is listed, never "No results". A plain two-word query keeps the
+    /// hybrid search and never asks refactor.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hybrid_takes_the_symbol_fallback_for_a_camel_case_qualified_name() {
-        for (query, symbol) in [
-            ("Lock::lockKey", true),
-            ("Session::saveDraft", true),
-            ("Lock::lock_key", true),
-            ("retry budget", false),
+        for (query, usage) in [
+            ("Lock::lockKey", Some("    self.lockKey()")),
+            ("Session::saveDraft", Some("    draft.saveDraft()")),
+            ("Lock::lock_key", Some("    self.lock_key()")),
+            ("Session::Save", Some("    Session::Save(draft)")),
+            ("Net::HTTP", Some("    Net::HTTP.get(uri)")),
+            ("tokio::spawn", Some("    tokio::spawn(task)")),
+            ("retry budget", None),
         ] {
+            let symbol = usage.is_some();
             let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
             let server = RoutedServer::spawn(Box::new(move |line, _| {
                 if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
@@ -11835,7 +11841,7 @@ mod scope_widening_tests {
                         200,
                         json!({"results": [{"id": "src/lock.rs#3", "file_path": "src/lock.rs",
                                             "start_line": 3, "end_line": 3,
-                                            "content": "    self.lock_key()", "score": 1.0}],
+                                            "content": usage.unwrap_or_default(), "score": 1.0}],
                                "total": 1, "query_time_ms": 9, "has_more": false,
                                "project_index_state": "ready", "scope_valid": true})
                         .to_string(),
@@ -11869,7 +11875,174 @@ mod scope_widening_tests {
                     .find(|line| line.contains(&format!("for \"{query}\"")))
                     .unwrap_or_else(|| panic!("{query}: {text}"));
                 assert!(header.contains("(refactor"), "{query}: {header}");
+                assert!(text.contains("src/lock.rs:3"), "{query}: {text}");
+                assert!(!text.contains("No results"), "{query}: {text}");
             }
+        }
+    }
+
+    /// Only a `::`-qualified name makes a query a symbol query by its case:
+    /// a file path, a pasted error message and quoted text that hold a word
+    /// with a capital inside are classified as before, and so is a bare
+    /// camelCase name (which has no symbol anchor of its own; it is an
+    /// identifier by `is_identifier_query`).
+    #[test]
+    fn only_a_qualified_name_is_a_symbol_query_by_its_case() {
+        use crate::domains::search::{extract_symbol_anchor_terms, looks_like_symbol_anchor_query};
+        for query in [
+            "Lock::lockKey",
+            "Session::saveDraft",
+            "Lock::lock_key",
+            "Auth::UserService",
+            "store/repo.go::SharedHelper",
+            "Session::Save",
+            "Net::HTTP",
+            "tokio::spawn",
+        ] {
+            assert!(looks_like_symbol_anchor_query(query), "{query}");
+        }
+        for query in [
+            "src/components/SearchBar.tsx",
+            "web/src/hooks/useChatSession.ts:42",
+            "TypeError: Cannot read properties of undefined (reading 'map')",
+            "\"Failed to sync GitHub repository acme/web: rate limited\"",
+            "\"list of IDs\"",
+            "retry budget",
+            "getUserById",
+        ] {
+            assert!(!looks_like_symbol_anchor_query(query), "{query}");
+        }
+        assert!(extract_symbol_anchor_terms("getUserById").is_empty());
+        assert_eq!(
+            crate::domains::search::recommend_search_mode(
+                "TypeError: Cannot read properties of undefined (reading 'map')",
+                None
+            )
+            .0,
+            SearchMode::Hybrid
+        );
+        let hits = mcp_types::api::SearchResponse {
+            results: vec![mcp_types::api::SearchResult {
+                id: "a".into(),
+                file_path: Some("src/components/SearchBar.tsx".into()),
+                score: Some(0.9),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(crate::domains::search::should_fetch_graph_enrichment(
+            "src/components/SearchBar.tsx",
+            false,
+            false
+        ));
+        assert!(crate::domains::search::should_fetch_project_map_route_hint(
+            "src/components/SearchBar.tsx",
+            None,
+            &hits
+        ));
+    }
+
+    /// A hosted search with no mode named whose API answers one row, at
+    /// `path`, only for a `/search/{endpoint}` request (of `query`, when one
+    /// is named) and nothing for every other search: the text and the
+    /// structured answer.
+    async fn answered_only_by(
+        asked: &str,
+        endpoint: &'static str,
+        query: Option<&'static str>,
+        path: &'static str,
+    ) -> (String, Value) {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            let request: Value = serde_json::from_str(body).unwrap_or_default();
+            let answers = line.contains(&format!("/search/{endpoint}"))
+                && query.is_none_or(|query| request["query"] == query);
+            if answers {
+                return (
+                    200,
+                    json!({"results": [{"id": "r1", "file_path": path, "start_line": 7,
+                                        "end_line": 7, "content": "the matching line",
+                                        "score": 0.9}],
+                           "total": 1, "query_time_ms": 9, "has_more": false,
+                           "project_index_state": "ready", "scope_valid": true})
+                    .to_string(),
+                );
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({"results": [], "total": 0, "query_time_ms": 9,
+                           "project_index_state": "ready", "scope_valid": true})
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": asked}))
+        })
+        .await
+        .expect("the search answers");
+        (
+            text_of(&result),
+            result.structured_content.clone().unwrap_or_default(),
+        )
+    }
+
+    /// Whether the structured answer lists a row at `path`.
+    fn lists(structured: &Value, path: &str) -> bool {
+        structured["results"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["file_path"] == path))
+    }
+
+    /// A file path whose name is camelCase or PascalCase keeps the
+    /// path-aware fallbacks: a path with a line suffix the keyword search
+    /// misses is found by its normalized path, and one found only by its
+    /// file name by the name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_camel_case_file_path_keeps_the_path_aware_fallbacks() {
+        for (asked, query, path) in [
+            (
+                "web/src/hooks/useChatSession.ts:42",
+                "web/src/hooks/useChatSession.ts",
+                "web/src/hooks/useChatSession.ts",
+            ),
+            (
+                "src/components/SearchBar.tsx",
+                "SearchBar.tsx",
+                "src/components/SearchBar.tsx",
+            ),
+        ] {
+            let (text, structured) = answered_only_by(asked, "keyword", Some(query), path).await;
+            assert!(lists(&structured, path), "{asked}: {text}");
+            assert!(!text.contains("No results"), "{asked}: {text}");
+        }
+    }
+
+    /// A pasted error message and a quoted message that hold a PascalCase
+    /// word keep the semantic retry: a message the code builds at run time
+    /// is found by its template.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_error_message_with_a_pascal_case_word_keeps_the_semantic_retry() {
+        for asked in [
+            "TypeError: Cannot read properties of undefined (reading 'map')",
+            "\"Failed to sync GitHub repository acme/web: rate limited\"",
+        ] {
+            let (text, structured) =
+                answered_only_by(asked, "semantic", None, "src/sync/messages.rs").await;
+            assert!(
+                lists(&structured, "src/sync/messages.rs"),
+                "{asked}: {text}"
+            );
+            assert!(!text.contains("No results"), "{asked}: {text}");
         }
     }
 

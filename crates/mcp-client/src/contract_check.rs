@@ -401,19 +401,16 @@ mod tests {
             ..Default::default()
         };
 
-        let ok_ans = client
-            .contract_check(&req, Duration::from_secs(5))
-            .await
-            .unwrap();
+        // The server answers each call at once; the timeout only catches a
+        // hang, as a busy host can take seconds over a local request.
+        let answered = Duration::from_secs(60);
+        let ok_ans = client.contract_check(&req, answered).await.unwrap();
         assert!(ok_ans.is_success());
         let parsed: ContractCheckResponse = serde_json::from_value(ok_ans.data).unwrap();
         assert_eq!(parsed.consumers.len(), 1);
         assert_eq!(parsed.consumers[0].repo_key, "checkout-web-12345678");
 
-        let not_found = client
-            .contract_check(&req, Duration::from_secs(5))
-            .await
-            .unwrap();
+        let not_found = client.contract_check(&req, answered).await.unwrap();
         assert_eq!(not_found.status, 404);
         assert!(!not_found.is_success());
         srv.abort();

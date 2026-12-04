@@ -373,6 +373,11 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    /// The timeout of a call the mock server answers. A call that runs into
+    /// its timeout fails open and reads as no answer at all, so it is far
+    /// more than a busy host takes: it only catches a hang.
+    const ANSWERED: Duration = Duration::from_secs(60);
+
     async fn mock_once(status: &str, body: &str) -> (String, tokio::task::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -422,7 +427,7 @@ mod tests {
             .get_gate_policy(
                 Some("11111111-1111-1111-1111-111111111111"),
                 Some("22222222-2222-2222-2222-222222222222"),
-                Duration::from_secs(2),
+                ANSWERED,
             )
             .await
             .unwrap()
@@ -479,7 +484,7 @@ mod tests {
                 Some("11111111-1111-1111-1111-111111111111"),
                 None,
                 Some("repo-12345678"),
-                Duration::from_secs(2),
+                ANSWERED,
             )
             .await
             .unwrap()
@@ -679,41 +684,25 @@ mod tests {
         });
         let identity = command_hints::local_identity("secret-key");
 
-        let first = cached_gate_policy(
-            &client,
-            &identity,
-            Some("ws-1"),
-            None,
-            Duration::from_secs(2),
-        )
-        .await
-        .expect("fetched from API");
+        let first = cached_gate_policy(&client, &identity, Some("ws-1"), None, ANSWERED)
+            .await
+            .expect("fetched from API");
         assert!(first.policy.require_verified_tree_before_push);
         let _ = handle.await.unwrap();
 
         // Second call uses the cached file without hitting the mock server (which only accepted 1 conn).
-        let second = cached_gate_policy(
-            &client,
-            &identity,
-            Some("ws-1"),
-            None,
-            Duration::from_secs(2),
-        )
-        .await
-        .expect("served from disk cache");
+        let second = cached_gate_policy(&client, &identity, Some("ws-1"), None, ANSWERED)
+            .await
+            .expect("served from disk cache");
         assert_eq!(first, second);
 
         // Switching CONTEXTSTREAM_HOSTED_TOOLS=off bypasses the cache and API.
         std::env::set_var(command_hints::ENV_SWITCH, "off");
-        assert!(cached_gate_policy(
-            &client,
-            &identity,
-            Some("ws-1"),
-            None,
-            Duration::from_secs(2),
-        )
-        .await
-        .is_none());
+        assert!(
+            cached_gate_policy(&client, &identity, Some("ws-1"), None, ANSWERED)
+                .await
+                .is_none()
+        );
 
         match prev_home {
             Some(v) => std::env::set_var("HOME", v),

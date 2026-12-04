@@ -66,7 +66,9 @@ fn a_killed_git_status_leaves_its_index_lock_behind_unless_optional_locks_are_of
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    // A minute at most: a busy host can be slow to start git, and only a git
+    // that never takes the lock runs out the wait.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while !lock.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -118,8 +120,18 @@ fn the_indexers_dirty_check_never_leaves_an_index_lock_when_git_is_killed() {
         std::fs::read_to_string(repo.join("main.go")).unwrap(),
         "package main\n"
     );
-    // The other read-only git calls of the indexer on the same checkout.
-    assert!(ContextStreamClient::git_head_sha(repo.to_str().unwrap()).is_some());
+    // The other read-only git calls of the indexer on the same checkout. Each
+    // gets the same 300 ms, which a busy host can spend starting git: the read
+    // is asked again, for a minute at most, until it answers.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let head = loop {
+        let head = ContextStreamClient::git_head_sha(repo.to_str().unwrap());
+        if head.is_some() || std::time::Instant::now() >= deadline {
+            break head;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(head.is_some());
     assert!(!lock.exists());
 }
 

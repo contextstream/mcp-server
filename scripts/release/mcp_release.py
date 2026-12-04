@@ -90,6 +90,10 @@ def _load_contract():
 contract = _load_contract()
 PAYLOAD = tuple(contract.PAYLOAD_FILES)
 BINARIES = tuple(contract.RELEASE_ARTIFACTS)
+# mcp/latest/ is replaced at every release, and the public route to the bucket (R2_PUBLIC) is a Cloudflare zone that keeps
+# an .exe for an hour unless the object says otherwise: after 1.0.145 it still served 1.0.144's Windows binary. Objects
+# under latest/ say never to keep them, as ContextCode's cs/latest/ objects do. Those under v<version>/ never change.
+LATEST_CACHE_CONTROL = "no-cache, no-store, must-revalidate"
 # R2 upload order: version.json last, so its presence means the bundle under mcp/vX.Y.Z is complete.
 UPLOAD_ORDER = tuple(sorted(PAYLOAD, key=lambda name: (name == "version.json", name == "checksums.txt", name)))
 
@@ -477,7 +481,7 @@ class Bucket:
         self.key_id = secret("MCP_RELEASE_R2_ACCESS_KEY_ID")
         self.key = secret("MCP_RELEASE_R2_SECRET_ACCESS_KEY")
 
-    def _signed(self, method, key, body, query=None):
+    def _signed(self, method, key, body, query=None, headers=None):
         url = self.base + "/" + urllib.parse.quote(key, safe="/")
         # SigV4 signs the query in canonical form: names and values URI-encoded, sorted by name.
         canonical_query = "&".join("%s=%s" % (urllib.parse.quote(name, safe="-_.~"), urllib.parse.quote(value, safe="-_.~"))
@@ -486,27 +490,34 @@ class Bucket:
         now = datetime.datetime.now(datetime.timezone.utc)
         stamp, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
         payload = sha256_bytes(body)
-        canonical = "\n".join([method, parts.path, canonical_query, "host:" + parts.netloc, "x-amz-content-sha256:" + payload,
-                               "x-amz-date:" + stamp, "", "host;x-amz-content-sha256;x-amz-date", payload])
+        # Every header sent is signed: host, the two x-amz headers and any the caller adds (an upload's Cache-Control),
+        # by lowercased name in sorted order, each value trimmed with its runs of spaces made one.
+        extra = {name: " ".join(str(value).split()) for name, value in (headers or {}).items()}
+        signed = {"host": parts.netloc, "x-amz-content-sha256": payload, "x-amz-date": stamp}
+        signed.update((name.lower(), value) for name, value in extra.items())
+        names = sorted(signed)
+        canonical = "\n".join([method, parts.path, canonical_query] + ["%s:%s" % (name, signed[name]) for name in names]
+                              + ["", ";".join(names), payload])
         scope = day + "/auto/s3/aws4_request"
         to_sign = "\n".join(["AWS4-HMAC-SHA256", stamp, scope, sha256_bytes(canonical.encode())])
         signing = ("AWS4" + self.key).encode()
         for part in (day, "auto", "s3", "aws4_request"):
             signing = hmac.new(signing, part.encode(), hashlib.sha256).digest()
         signature = hmac.new(signing, to_sign.encode(), hashlib.sha256).hexdigest()
-        headers = {"x-amz-date": stamp, "x-amz-content-sha256": payload,
-                   "Authorization": "AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=host;x-amz-content-sha256;x-amz-date, "
-                                    "Signature=%s" % (self.key_id, scope, signature)}
+        sent = dict(extra)
+        sent.update({"x-amz-date": stamp, "x-amz-content-sha256": payload,
+                     "Authorization": "AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s"
+                                      % (self.key_id, scope, ";".join(names), signature)})
         return http(method, url + ("?" + canonical_query if canonical_query else ""), data=body if method == "PUT" else None,
-                    headers=headers, timeout=600)
+                    headers=sent, timeout=600)
 
     def get(self, key):
         status, body = self._signed("GET", key, b"")
         require(status in (200, 404), "R2 GET %s answered HTTP %d" % (key, status))
         return body if status == 200 else None
 
-    def put(self, key, body):
-        status, _ = self._signed("PUT", key, body)
+    def put(self, key, body, cache_control=None):
+        status, _ = self._signed("PUT", key, body, headers={"Cache-Control": cache_control} if cache_control else None)
         require(status == 200, "R2 PUT %s answered HTTP %d" % (key, status))
         require(self.get(key) == body, "R2 read-back of %s differs" % key)
 
@@ -557,7 +568,7 @@ def publish_r2(dist, version, npm_published):
     for name in UPLOAD_ORDER:
         local = (dist / name).read_bytes()
         if bucket.get("mcp/latest/" + name) != local:
-            bucket.put("mcp/latest/" + name, local)
+            bucket.put("mcp/latest/" + name, local, cache_control=LATEST_CACHE_CONTROL)
     for path in ("v%s/version.json" % version, "v%s/checksums.txt" % version, "latest/version.json"):
         for attempt in range(20):
             if r2_public(path) == (dist / Path(path).name).read_bytes():

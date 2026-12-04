@@ -20123,3 +20123,7 @@ pub(crate) fn format_search_graph_signals(signals: &[Value]) -> Option<String> {
 #[cfg(test)]
 #[path = "search_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[path = "search_preflight_wait_tests.rs"]
+mod preflight_wait_tests;

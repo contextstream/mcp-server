@@ -5011,6 +5011,179 @@ mod tests {
         assert_eq!(again.path_versions, versions);
     }
 
+    #[cfg(unix)]
+    /// Where a test run by [`in_a_process_with_a_stand_in_git`] keeps its files.
+    const STAND_IN_TEST_DIR: &str = "CONTEXTSTREAM_LOCK_WAITS_TEST_DIR";
+
+    #[cfg(unix)]
+    /// The git on this machine's `PATH`.
+    fn machine_git() -> PathBuf {
+        std::env::var_os("PATH")
+            .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|dir| dir.join("git"))
+            .find(|git| git.is_file())
+            .expect("git is installed")
+    }
+
+    /// Run test `name` of this module again in a process of its own, with a
+    /// home of its own and, first on its `PATH`, a stand-in for git: `sh` runs
+    /// `script` (where `$1` is git's first argument), then the machine's git
+    /// answers. True in that process, where the test then runs; false here,
+    /// once it passed there.
+    #[cfg(unix)]
+    fn in_a_process_with_a_stand_in_git(name: &str, script: &str) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(dir) = std::env::var_os(STAND_IN_TEST_DIR) {
+            // Written before the test starts a thread or a process, so no
+            // descriptor writing it is open when git is run.
+            let stand_in = Path::new(&dir).join("bin").join("git");
+            std::fs::write(
+                &stand_in,
+                format!("#!/bin/sh\n{script}\nexec \"$REAL_GIT\" \"$@\"\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return true;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(dir.path().join("home")).unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(bin).chain(
+                std::env::var_os("PATH")
+                    .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+                    .unwrap_or_default(),
+            ),
+        )
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("hook_handlers::dirty_drain::tests::{name}"),
+                "--nocapture",
+            ])
+            .env(STAND_IN_TEST_DIR, dir.path())
+            .env("HOME", dir.path().join("home"))
+            .env("PATH", path)
+            .env("REAL_GIT", machine_git())
+            .env("CONTEXTSTREAM_API_KEY", "test-key")
+            .env("CONTEXTSTREAM_API_URL", "http://127.0.0.1:9")
+            .env_remove("CONTEXTSTREAM_PROJECT_ID")
+            .env_remove("CONTEXTSTREAM_WORKSPACE_ID")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{name}:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    #[cfg(unix)]
+    /// A committed checkout at `repo` bound to a project, as `connect` leaves
+    /// one, made with the machine's git. Its canonical root, project and
+    /// workspace.
+    fn bound_checkout_at(repo: &Path) -> (String, Uuid, Uuid) {
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new(std::env::var_os("REAL_GIT").unwrap())
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args)
+                .current_dir(repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        std::fs::create_dir_all(repo.join(".contextstream")).unwrap();
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("lib.rs"), "pub fn ready() {}\n").unwrap();
+        git(&["add", "lib.rs"]);
+        git(&["commit", "-qm", "init"]);
+        let marker = repo.join(".git").join("contextstream");
+        std::fs::create_dir_all(&marker).unwrap();
+        let fingerprint = format!("git-common-dir-v1:{}", Uuid::new_v4());
+        std::fs::write(marker.join("repository-id"), &fingerprint).unwrap();
+        let root = std::fs::canonicalize(repo).unwrap();
+        let (project, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+        std::fs::write(
+            repo.join(".contextstream").join("config.json"),
+            serde_json::to_vec(&json!({
+                "workspace_id": workspace,
+                "project_id": project,
+                "checkout_root": root,
+                "repository_fingerprint": fingerprint,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        (root.to_string_lossy().into_owned(), project, workspace)
+    }
+
+    /// The prompt hook drains beside fetching the prompt's context, on the
+    /// hook's one thread (`user_prompt_submit`). Git never says what the
+    /// checkout's HEAD is, which the drain reads before it sends an edit: the
+    /// drain keeps to its budget (2 s), and the context arrives meanwhile.
+    #[cfg(unix)]
+    #[test]
+    fn a_prompt_drain_whose_git_does_not_answer_keeps_its_budget_and_the_context_arrives() {
+        if !in_a_process_with_a_stand_in_git(
+            "a_prompt_drain_whose_git_does_not_answer_keeps_its_budget_and_the_context_arrives",
+            r#"case "$1" in rev-parse) exec sleep 600 ;; esac"#,
+        ) {
+            return;
+        }
+        let dir = PathBuf::from(std::env::var_os(STAND_IN_TEST_DIR).unwrap());
+        let (root, _, _) = bound_checkout_at(&dir.join("repo"));
+        let edited = live_path(&root, "lib.rs");
+        std::fs::write(&edited, "pub fn edited() {}\n").unwrap();
+        let ledger = dirty_ledger_path().unwrap();
+        let queued = record_hook_dirty_paths_at_path(
+            &ledger,
+            &BTreeMap::from([(root.clone(), vec![edited])]),
+            &HashSet::from([root.clone()]),
+        );
+        assert_eq!(queued.len(), 1, "the edit is queued");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = Instant::now();
+        let context = runtime.block_on(async {
+            let context = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                started.elapsed()
+            };
+            let (context, ()) = tokio::join!(context, drain_best_effort(Duration::from_secs(2)));
+            context
+        });
+        let took = started.elapsed();
+        // A drain that blocked the hook's thread while it waited for git (5 s)
+        // would hold the hook, and the context with it, that long. The bounds
+        // sit far below that, and above what a busy host adds.
+        assert!(
+            took < Duration::from_secs(4),
+            "the prompt hook waited {took:?} for a drain with a budget of 2 s"
+        );
+        assert!(
+            context < Duration::from_secs(1),
+            "the context waited {context:?} for the drain"
+        );
+    }
+
     // Tickets 0176c376 and 72415ca7: a real git repository in a temporary
     // directory, and a ledger of the test's own beside it.
 

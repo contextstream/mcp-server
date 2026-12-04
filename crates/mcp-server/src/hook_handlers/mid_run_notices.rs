@@ -301,16 +301,24 @@ fn update_session_entry_within<T>(
 /// How long a session-start or prompt hook may still wait for the session's
 /// state: [`STANDING_LOCK_WAIT`] in all for one hook process, however many
 /// records it makes, so a state that another process holds costs the hook
-/// one wait and none of its text. `None` for Codex, whose hooks wait as they
-/// did. The session-start hook's init gate and the prompt hook's record on a
-/// live run's state take their waits from the same budget.
+/// one wait and none of its text. `None` for Codex and for the clients with
+/// hook names of their own (`super::host`), whose hooks wait as released.
+/// The session-start hook's init gate and the prompt hook's record on a live
+/// run's state take their waits from the same budget.
 pub(crate) fn hook_state_wait(input: &Value) -> Option<Duration> {
-    if super::input_is_codex(input) {
+    if keeps_released_waits(input) {
         return None;
     }
     static DEADLINE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let deadline = DEADLINE.get_or_init(|| std::time::Instant::now() + STANDING_LOCK_WAIT);
     Some(deadline.saturating_duration_since(std::time::Instant::now()))
+}
+
+/// Codex and the clients with hook names of their own (`super::host`): their
+/// hooks wait for the session's state as the release before this change did
+/// and leave no marker.
+fn keeps_released_waits(input: &Value) -> bool {
+    super::input_is_codex(input) || super::host::named_host().is_some()
 }
 
 /// Where a session start leaves word that it could not reset the session's
@@ -1675,14 +1683,17 @@ fn seed_standing_window_at(path: &Path, held: &str, wait: Duration) -> bool {
 
 /// Forget what the prompt hook showed this session, so its next prompt is
 /// delivered in full, coordination notices included. Called when a session
-/// comes back from a compaction, and by Codex's session start: what was shown
-/// earlier is no longer in the model's view. Claude Code's session start
-/// does it after writing its text ([`restart_prompt_standing_window`]).
+/// comes back from a compaction, and by the session start of Codex and of the
+/// clients with hook names of their own (`super::host`), which wait for the
+/// state as released: what was shown earlier is no longer in the model's
+/// view. Claude Code's session start does it after writing its text
+/// ([`restart_prompt_standing_window`]), and so does this function for any
+/// other client.
 pub(crate) fn reset_prompt_standing_window(input: &Value, cwd: &str) {
     if common::host_session_key(input).is_none() {
         return;
     }
-    if !super::input_is_codex(input) {
+    if !keeps_released_waits(input) {
         restart_prompt_standing_window(input, cwd, "");
         return;
     }

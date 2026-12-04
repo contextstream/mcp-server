@@ -21,7 +21,9 @@
 //! an earlier answer, a row's excerpt), so a line that looks like this one is
 //! not taken for it. [`ScopeLine::parse`] reads the text's final line only,
 //! from its first character, and only when every word is a known key named
-//! once with a well-formed id; anything else is no scope line. `init` writes
+//! once with a well-formed id (a `progress` value that is too long or no run
+//! identity is left out, and the ids are still read); anything else is no
+//! scope line. `init` writes
 //! the line itself, as the last line of its first text block, always: when it
 //! knows no usable id it writes [`NONE_LINE`], which names no scope, so stored
 //! text is never that line. A note added to the text after the tool ran goes
@@ -135,9 +137,12 @@ impl ScopeLine {
         }
         if let Some(progress) = self.progress.as_ref().filter(|v| well_formed_progress(v)) {
             // Compact JSON has spaces only inside its strings, where `\u0020`
-            // means the same.
+            // means the same. The bound is on the word as written, as the
+            // reader applies it: an identity that does not fit is left out.
             let word = progress.to_string().replace(' ', "\\u0020");
-            words.push(format!("{}={word}", KEYS[4]));
+            if word.len() <= MAX_PROGRESS_BYTES {
+                words.push(format!("{}={word}", KEYS[4]));
+            }
         }
         Some(format!("{PREFIX}{}", words.join(" ")))
     }
@@ -146,8 +151,10 @@ impl ScopeLine {
     /// space after that line is allowed; before it, on the same line, it is
     /// not. The line is `PREFIX` and then words separated by one space, each
     /// `key=value` with a key of [`KEYS`] named at most once, every id well
-    /// formed and at least one of the three ids present. Any other final line
-    /// is no scope line, and nothing before it is read.
+    /// formed and at least one of the three ids present; a `progress` value
+    /// over [`MAX_PROGRESS_BYTES`] as written, or that is no run identity, is
+    /// left out. Any other final line is no scope line, and nothing before it
+    /// is read.
     pub fn parse(text: &str) -> Option<Self> {
         let last = text.trim_end().rsplit('\n').next()?;
         let words = last.strip_prefix(PREFIX)?;
@@ -178,15 +185,12 @@ impl ScopeLine {
                     scope.session_id = Some(value.to_string());
                 }
                 "progress" => {
-                    // Refused by its length as written, before it is read.
-                    if value.len() > MAX_PROGRESS_BYTES {
-                        return None;
-                    }
-                    let progress: Value = serde_json::from_str(value).ok()?;
-                    if !well_formed_progress(&progress) {
-                        return None;
-                    }
-                    scope.progress = Some(progress);
+                    // Left out by its length as written, before it is read,
+                    // and when it is no run identity; the ids are still read.
+                    scope.progress = (value.len() <= MAX_PROGRESS_BYTES)
+                        .then(|| serde_json::from_str::<Value>(value).ok())
+                        .flatten()
+                        .filter(well_formed_progress);
                 }
                 _ => {
                     let ids: Vec<String> = if value.is_empty() {

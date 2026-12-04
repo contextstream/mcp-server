@@ -216,6 +216,8 @@ fn stop_on_signal() -> frames::Stop {
     REMOTE_IN_FLIGHT.store(true, Ordering::SeqCst);
     let (watching, watched) = std::sync::mpsc::channel();
     let watch = move || {
+        #[cfg(test)]
+        stop_seam::wait_while_watchers_are_held();
         let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -260,11 +262,14 @@ impl StopSignals {
     /// Watch them from now on. A signal that cannot be watched keeps its own action.
     fn watch() -> Self {
         use tokio::signal::unix::{signal, SignalKind};
-        Self {
+        let signals = Self {
             interrupt: signal(SignalKind::interrupt()).ok(),
             terminate: signal(SignalKind::terminate()).ok(),
             hangup: signal(SignalKind::hangup()).ok(),
-        }
+        };
+        #[cfg(test)]
+        stop_seam::WATCHES.fetch_add(1, Ordering::SeqCst);
+        signals
     }
 
     /// The first one that comes.
@@ -291,6 +296,8 @@ struct StopSignals;
 #[cfg(not(unix))]
 impl StopSignals {
     fn watch() -> Self {
+        #[cfg(test)]
+        stop_seam::WATCHES.fetch_add(1, Ordering::SeqCst);
         Self
     }
 
@@ -1037,10 +1044,69 @@ fn status_code(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
+/// Test seam: a host too busy to start the thread that waits for the stop
+/// signals, and a count of the times they were watched.
+#[cfg(test)]
+mod stop_seam {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Condvar, Mutex};
+
+    /// How many times the stop signals were watched (`StopSignals::watch`).
+    pub(super) static WATCHES: AtomicUsize = AtomicUsize::new(0);
+
+    static HELD: Mutex<bool> = Mutex::new(false);
+    static LET_GO: Condvar = Condvar::new();
+
+    /// Until the returned guard is dropped, a watcher thread waits before it
+    /// does anything.
+    pub(super) fn hold_watchers() -> HeldWatchers {
+        *HELD.lock().unwrap() = true;
+        HeldWatchers
+    }
+
+    pub(super) struct HeldWatchers;
+
+    impl Drop for HeldWatchers {
+        fn drop(&mut self) {
+            *HELD.lock().unwrap() = false;
+            LET_GO.notify_all();
+        }
+    }
+
+    pub(super) fn wait_while_watchers_are_held() {
+        let mut held = HELD.lock().unwrap();
+        while *held {
+            held = LET_GO.wait(held).unwrap();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The stream of a remote run opens as soon as `stop_on_signal` returns,
+    /// and a signal that comes once it is open must close it with a closing
+    /// frame. Here the thread that waits for the signals does not start
+    /// until after the call, as on a busy host: the signals must be watched
+    /// by the time the call returns all the same, or such a signal ends the
+    /// process as the system ends it, and the service keeps the run going.
+    #[tokio::test]
+    async fn the_stop_signals_are_watched_before_a_late_watcher_thread_starts() {
+        let watched_before = stop_seam::WATCHES.load(Ordering::SeqCst);
+        let held = stop_seam::hold_watchers();
+        let stop = stop_on_signal();
+        let watched = stop_seam::WATCHES.load(Ordering::SeqCst) - watched_before;
+        drop(held);
+        // No remote run is in flight in this test process any more.
+        REMOTE_IN_FLIGHT.store(false, Ordering::SeqCst);
+        drop(stop);
+        assert_eq!(
+            watched, 1,
+            "the stream would open with no stop signal watched"
+        );
+    }
 
     #[test]
     fn credit_fallback_explains_the_local_run() {

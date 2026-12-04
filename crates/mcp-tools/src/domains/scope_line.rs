@@ -389,9 +389,11 @@ mod tests {
         );
     }
 
-    /// The run identity is one word of the line and is read back as it was
-    /// written, spaces in the agent's name included; a value that is not one
-    /// makes the line no scope line.
+    /// The run identity is one word of the line (no space is written in it)
+    /// and is read back as it was given, spaces in the agent's name
+    /// included. A `progress` word that is not a run identity is left out
+    /// and the line's ids are still read; a word that is no `key=value` at
+    /// all still makes the line no scope line.
     #[test]
     fn the_run_identity_is_read_back_and_a_bad_one_is_left_out() {
         let progress = json!({"session": "s-0a1b2c3d", "agent": {"id": "claude-code:0a1b2c3d", "name": "Claude Code 0a1b", "runtime": "mcp"}});

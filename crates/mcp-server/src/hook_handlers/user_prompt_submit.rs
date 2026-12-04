@@ -486,8 +486,9 @@ pub async fn handle() -> Result<()> {
         detect_editor(&input)
     };
     // The person spoke: this session's waiting runs are at work again. The
-    // record waits for the run's state within the hook's budget (Codex: as
-    // long as it takes, as before).
+    // record waits for the run's state within the hook's budget (Codex,
+    // Droid, Qwen Code, Gemini CLI, Copilot CLI and Kimi Code: as long as it
+    // takes, as before).
     super::run_progress::prompt_submitted_within(
         &input,
         &extract_cwd(&input),

@@ -3187,3 +3187,13 @@ async fn review541_forget_local_keeps_a_busy_binding_then_prunes_on_retry() {
     ));
     assert!(session.state().await.project_id.is_none());
 }
+
+/// The guard before a binding or a mapping write fires in the test binary's
+/// own home too, which every test of the process shares: only a child
+/// process a test gave a home of its own may bind a checkout or write a
+/// mapping.
+#[test]
+#[should_panic(expected = "outside a child process")]
+fn the_home_guard_fires_in_the_test_binarys_own_home() {
+    assert_a_test_home();
+}

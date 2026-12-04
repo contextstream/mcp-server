@@ -354,6 +354,16 @@ impl LocalFileFingerprint {
     }
 }
 
+/// An update left for a checkout's hash manifest, as read from its file.
+enum LeftUpdate {
+    /// Read: the delta to apply.
+    Read(Vec<HashManifestPatchEntry>),
+    /// Read, but not an update: it can never be applied.
+    Damaged,
+    /// Not read now (an IO error): it may be read later, and is kept.
+    Unread,
+}
+
 /// What a checkout's hash manifest file holds, once read.
 enum ManifestOnDisk {
     /// A manifest of this checkout and workspace that this release takes.
@@ -13951,15 +13961,32 @@ impl ContextStreamClient {
         if pending.is_empty() {
             return Ok(data);
         }
-        let mut applied = false;
-        for patch in pending.iter().filter_map(|(_, patch)| patch.as_ref()) {
-            Self::apply_manifest_patch_entries(&mut data, patch);
-            applied = true;
+        // Applied in the order they were left, up to one that cannot be read
+        // now: that one and those after it wait for a later reader, so none is
+        // lost or applied out of order.
+        let mut applied = Vec::new();
+        for (file, update) in pending {
+            match update {
+                LeftUpdate::Read(patch) => {
+                    Self::apply_manifest_patch_entries(&mut data, &patch);
+                    applied.push(file);
+                }
+                LeftUpdate::Damaged => {
+                    warn!(
+                        update = %file.file_name().unwrap_or_default().to_string_lossy(),
+                        "An update left for a checkout's local hash manifest is damaged and is dropped; the next scan reads the files it named again"
+                    );
+                    let _ = std::fs::remove_file(file);
+                }
+                LeftUpdate::Unread => break,
+            }
         }
         // A file goes only once what it held is written: an update is never
         // in neither place.
-        if !applied || Self::write_hash_manifest_data_unlocked_checked(path, scope, &data).is_ok() {
-            for (file, _) in pending {
+        if !applied.is_empty()
+            && Self::write_hash_manifest_data_unlocked_checked(path, scope, &data).is_ok()
+        {
+            for file in applied {
                 let _ = std::fs::remove_file(file);
             }
         }
@@ -14129,13 +14156,9 @@ impl ContextStreamClient {
         manifest.with_extension("pending-patches")
     }
 
-    /// The updates left for the manifest at `manifest`, oldest first, each
-    /// with its file; `None` for one that cannot be read, which applies
-    /// nothing.
-    #[allow(clippy::type_complexity)]
-    fn pending_manifest_patches(
-        manifest: &Path,
-    ) -> Vec<(std::path::PathBuf, Option<Vec<HashManifestPatchEntry>>)> {
+    /// The files of the updates left for the manifest at `manifest`, oldest
+    /// first.
+    fn pending_manifest_patch_files(manifest: &Path) -> Vec<std::path::PathBuf> {
         let Ok(entries) = std::fs::read_dir(Self::pending_manifest_patches_dir(manifest)) else {
             return Vec::new();
         };
@@ -14147,12 +14170,24 @@ impl ContextStreamClient {
             .collect();
         files.sort();
         files
+    }
+
+    /// The updates left for the manifest at `manifest`, oldest first, each
+    /// with its file, as read now.
+    fn pending_manifest_patches(manifest: &Path) -> Vec<(std::path::PathBuf, LeftUpdate)> {
+        Self::pending_manifest_patch_files(manifest)
             .into_iter()
-            .map(|file| {
-                let patch = Self::read_state_bytes(&file)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-                (file, patch)
+            .filter_map(|file| {
+                let update = match Self::read_state_bytes(&file) {
+                    Ok(bytes) => match serde_json::from_slice(&bytes) {
+                        Ok(patch) => LeftUpdate::Read(patch),
+                        Err(_) => LeftUpdate::Damaged,
+                    },
+                    // Gone since it was listed: nothing left to apply.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+                    Err(_) => LeftUpdate::Unread,
+                };
+                Some((file, update))
             })
             .collect()
     }
@@ -14181,9 +14216,9 @@ impl ContextStreamClient {
     /// Drop the updates left for the manifest at `manifest`. False when one
     /// could not be removed.
     fn discard_pending_manifest_patches(manifest: &Path) -> bool {
-        Self::pending_manifest_patches(manifest)
+        Self::pending_manifest_patch_files(manifest)
             .into_iter()
-            .all(|(file, _)| match std::fs::remove_file(file) {
+            .all(|file| match std::fs::remove_file(file) {
                 Ok(()) => true,
                 Err(error) => error.kind() == std::io::ErrorKind::NotFound,
             })

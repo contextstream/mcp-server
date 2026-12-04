@@ -19544,7 +19544,7 @@ impl SearchTool {
 }
 
 /// Routing summary advertised as the tool description (<= 1024 chars).
-const SEARCH_TOOL_DESCRIPTION: &str = "Search the indexed codebase for code and files. This is the ONLY tool for codebase/file search: use it before Grep, Glob, find or Explore subagents; results carry real paths, line numbers and code. Do NOT use memory(search) or session(smart_search) for code; docs, decisions and lessons are in memory(action=\"search\"). `mode` lists the modes. For every line that contains a text use exhaustive; for every usage of an identifier, refactor. Manual: help(action=\"reference\", topic=\"search\").";
+const SEARCH_TOOL_DESCRIPTION: &str = "Search the indexed codebase for code and files. This is the ONLY tool for codebase/file search: use it before Grep, Glob, find or Explore subagents; results carry real paths, line numbers and code. Do NOT use memory(search) or session(smart_search) for code; docs, decisions and lessons are in memory(action=\"search\"). `mode` lists the modes. Manual: help(action=\"reference\", topic=\"search\").";
 
 /// What each search mode does, advertised on the `mode` parameter.
 const SEARCH_MODE_DESCRIPTION: &str = "Search mode; omit for auto. exhaustive: every line containing the literal text, like `git grep -F -n` (zero results = no indexed file has it). keyword: ranked exact text. pattern: regex or file glob. semantic: by meaning; hybrid: meaning plus words. refactor: every usage of a symbol. guided: evidence plus navigation (pass intent). team: across projects. crawl: deep multi-source.";
@@ -19634,7 +19634,7 @@ impl ToolHandler for SearchTool {
             )
             .string_enum(
                 "output_format",
-                "Response format. Unset: compact rows with their content; exhaustive, and refactor of a bare identifier, answer with `path:line  <the line>` rows, and a question that asks how many with a count. minimal: path:line rows only. paths: file paths. count: the number of matches. full: complete rows (an exhaustive or refactor row: its line, whole up to 600 characters) and every diagnostic.",
+                "Response format. Unset: compact rows with their content; exhaustive and refactor give `path:line  <the line>` rows, and a how-many question a count. minimal: path:line rows. paths: file paths. count: the number of matches. full: complete rows and every diagnostic.",
                 &["full", "paths", "minimal", "count"],
                 false,
             )

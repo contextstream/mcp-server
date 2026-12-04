@@ -20446,20 +20446,27 @@ mod scope_widening_tests {
             assert_eq!(cells, 176);
         }
 
-        /// The description says what is exactly true of the two modes: every
-        /// line that contains a text is exhaustive, every usage of an
-        /// identifier is refactor. It sends no callers question anywhere.
+        /// The tool definition says what is exactly true of the two modes:
+        /// every line that contains a text is exhaustive, every usage of a
+        /// symbol is refactor. The modes are on the `mode` parameter, which
+        /// the description points to. No callers question is sent anywhere.
         #[test]
         fn the_description_names_the_mode_for_every_line_and_every_usage() {
             let description = SEARCH_TOOL_DESCRIPTION.to_lowercase();
             assert!(!description.contains("who calls"), "{description}");
-            let line = description
-                .split(". ")
-                .find(|sentence| sentence.contains("every line that contains"))
-                .unwrap_or_else(|| panic!("{SEARCH_TOOL_DESCRIPTION}"));
-            assert!(line.contains("exhaustive"), "{line}");
-            assert!(line.contains("every usage of an identifier"), "{line}");
-            assert!(line.contains("refactor"), "{line}");
+            assert!(
+                description.contains("`mode` lists the modes"),
+                "{description}"
+            );
+            assert!(
+                SEARCH_MODE_DESCRIPTION
+                    .contains("exhaustive: every line containing the literal text"),
+                "{SEARCH_MODE_DESCRIPTION}"
+            );
+            assert!(
+                SEARCH_MODE_DESCRIPTION.contains("refactor: every usage of a symbol"),
+                "{SEARCH_MODE_DESCRIPTION}"
+            );
             assert!(SEARCH_TOOL_DESCRIPTION.chars().count() <= 1024);
         }
     }

@@ -88,6 +88,11 @@ impl Step {
         if in_wizard {
             wizard::print_step(4, "Remote checks", BENEFIT);
         }
+        // While MachineStream is coming soon the wizard says so and offers nothing to turn on.
+        if let Some(words) = state.coming_soon_words() {
+            ui::say(Mark::Info, words, None);
+            return Ok(None);
+        }
         if state.enabled && explicit != Some(false) {
             ui::say(Mark::Ok, &on_line(&state, project.as_ref()), None);
             let choice = if state.more_engines == Some(true) {

@@ -407,6 +407,80 @@ async fn remote_checks_off_on_policy_locked_account_explains_and_exits_nonzero()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_checks_on_while_machinestream_is_coming_soon_says_so_and_sends_nothing() {
+    // Owner, 2026-12-04: "MCP and contextcode should not allow enabling and if tried should say coming soon". The API
+    // answers coming_soon while MachineStream is switched off for every account, and refuses turning it on.
+    const WORDS: &str = "MachineStream is coming soon. Remote checks can't be turned on yet.";
+    let puts = Arc::new(AtomicUsize::new(0));
+    let seen = puts.clone();
+    let api = Router::new().route(
+        "/api/v1/mcp/hosted-tools/enabled",
+        get(|| async {
+            Json(json!({
+                "tool": "check", "enabled": false, "available": false, "more_engines": false,
+                "coming_soon": true, "coming_soon_message": WORDS
+            }))
+        })
+        .put(move |Json(_body): Json<Value>| {
+            let seen = seen.clone();
+            async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": {"code": "FORBIDDEN", "message": WORDS}})),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let run_cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"))
+            .args(args)
+            .current_dir(repo.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("CONTEXTSTREAM_API_URL", &url)
+            .env("CONTEXTSTREAM_API_KEY", "stub-coming-soon")
+            .output()
+            .unwrap()
+    };
+
+    let on = run_cli(&["remote-checks", "on"]);
+    assert!(
+        !on.status.success(),
+        "turning it on while coming soon must exit non-zero"
+    );
+    let stderr = String::from_utf8_lossy(&on.stderr);
+    assert!(
+        stderr.contains(WORDS),
+        "expected the coming-soon words, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("unavailable for this account"),
+        "got: {stderr}"
+    );
+    assert_eq!(
+        puts.load(Ordering::SeqCst),
+        0,
+        "nothing was sent to turn it on"
+    );
+
+    let status = run_cli(&["remote-checks"]);
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        stdout.contains("coming soon"),
+        "expected the status to say coming soon, got: {stdout}"
+    );
+    assert_eq!(puts.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_piped_to_head_does_not_abort_with_sigpipe_and_preserves_pipestatus() {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;

@@ -1408,10 +1408,17 @@ async fn run_command(command: Option<Commands>) -> Result<()> {
             let config = load_config()?;
             let workspace = config.default_workspace_id.map(|id| id.to_string());
             let client = mcp_client::ContextStreamClient::new(config);
+            if let Some(words) = remote_checks::coming_soon_refusal(&client, enabled).await {
+                anyhow::bail!(words);
+            }
             let state =
                 match remote_checks::settings(&client, workspace.as_deref(), enabled, more).await {
-                    Err(mcp_types::Error::Http { status: 403, .. }) => {
-                        anyhow::bail!("Remote checks are unavailable for this account.")
+                    Err(mcp_types::Error::Http {
+                        status: 403,
+                        message,
+                        ..
+                    }) => {
+                        anyhow::bail!(remote_checks::refused_words(&message))
                     }
                     result => result?,
                 };

@@ -13,6 +13,12 @@ use crate::ContextStreamClient;
 use mcp_types::Result;
 
 const ENABLED: &str = "/mcp/hosted-tools/enabled";
+
+/// What the client says while MachineStream is coming soon and the API's answer carries no words it can show (the
+/// API's own words). While the ContextStream API switches MachineStream off for every account, its answer says
+/// `coming_soon`: nothing offers to turn remote checks on then, and a request to turn them on is answered with these
+/// words instead of being sent. When it is switched on again the answer says so and everything is back, with no release.
+pub const COMING_SOON: &str = "MachineStream is coming soon. Remote checks can't be turned on yet.";
 const MORE_ENGINES: &str = "/mcp/hosted-tools/more-engines";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -74,6 +80,12 @@ pub struct RemoteChecks {
     pub credits: Option<Credits>,
     #[serde(default = "builtin_languages")]
     pub languages: Vec<Language>,
+    /// True while MachineStream is switched off for every account ("coming soon"); older APIs omit it (false).
+    #[serde(default)]
+    pub coming_soon: bool,
+    /// The words the API gives to show while it is coming soon.
+    #[serde(default)]
+    pub coming_soon_message: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -287,8 +299,23 @@ impl ProjectLanguages {
 }
 
 impl RemoteChecks {
+    /// The words to say while MachineStream is coming soon (the API's, or [`COMING_SOON`] when it gives none that can be
+    /// shown as they are), or `None` when remote checks can be turned on as usual.
+    pub fn coming_soon_words(&self) -> Option<&str> {
+        self.coming_soon.then(|| {
+            self.coming_soon_message
+                .as_deref()
+                .filter(|words| {
+                    !words.trim().is_empty() && words.len() <= 300 && !words.contains(['\n', '\r'])
+                })
+                .unwrap_or(COMING_SOON)
+        })
+    }
+
     pub fn state(&self) -> &'static str {
-        if self.enabled {
+        if self.coming_soon {
+            "coming soon"
+        } else if self.enabled {
             "on"
         } else if self.available {
             "off"
@@ -417,6 +444,41 @@ mod tests {
         assert_eq!(indexed_filename("lib/Core.csproj"), Some("Core.csproj"));
         assert_eq!(indexed_filename("node_modules/Gemfile"), None);
         assert_eq!(indexed_filename("a/b/go.mod"), None);
+    }
+
+    #[test]
+    fn coming_soon_is_read_said_and_absent_from_older_apis() {
+        // Owner, 2026-12-04: "MCP and contextcode should not allow enabling and if tried should say coming soon".
+        let soon: RemoteChecks = serde_json::from_value(json!({
+            "tool":"check", "enabled":false, "available":false, "more_engines":false,
+            "coming_soon": true, "coming_soon_message": "MachineStream is coming soon. Remote checks can't be turned on yet."
+        })).unwrap();
+        assert_eq!(
+            soon.coming_soon_words(),
+            Some("MachineStream is coming soon. Remote checks can't be turned on yet.")
+        );
+        assert_eq!(soon.state(), "coming soon");
+        // Words the client cannot show as they are give its own; an answer from an older API is not coming soon.
+        for words in [
+            json!(null),
+            json!(""),
+            json!("two\nlines"),
+            json!("x".repeat(301)),
+        ] {
+            let garbled: RemoteChecks = serde_json::from_value(json!({
+                "tool":"check", "enabled":false, "available":false, "coming_soon": true, "coming_soon_message": words
+            })).unwrap();
+            assert_eq!(garbled.coming_soon_words(), Some(COMING_SOON));
+        }
+        let older: RemoteChecks = serde_json::from_value(json!({
+            "tool":"check", "enabled":false, "available":true, "more_engines":false
+        }))
+        .unwrap();
+        assert_eq!(
+            (older.coming_soon, older.coming_soon_words(), older.state()),
+            (false, None, "off")
+        );
+        assert!(!COMING_SOON.contains(['\u{2013}', '\u{2014}']));
     }
 
     #[test]

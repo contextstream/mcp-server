@@ -11942,6 +11942,44 @@ mod scope_widening_tests {
         ));
     }
 
+    /// The messages, log lines and questions that name a `::` path below.
+    const MESSAGES_NAMING_A_QUALIFIED_PATH: [&str; 6] = [
+        "called `Result::unwrap()` on an `Err` value",
+        "the trait bound `MyError: From<std::io::Error>` is not satisfied",
+        "WARN hyper::proto::h1::io: read eof",
+        "undefined reference to `Foo::bar()'",
+        "why does Session::save panic",
+        "retry in Session::save handler",
+    ];
+
+    /// A `::`-qualified name makes a query a symbol query only when it is
+    /// the whole query, quoted or not; a message, a log line or a question
+    /// that names one is classified as before.
+    #[test]
+    fn a_qualified_name_counts_only_as_the_whole_query() {
+        use crate::domains::search::looks_like_symbol_anchor_query;
+        for query in MESSAGES_NAMING_A_QUALIFIED_PATH {
+            assert!(!looks_like_symbol_anchor_query(query), "{query}");
+        }
+        for query in ["`Session::Save`", "\"tokio::spawn\""] {
+            assert!(looks_like_symbol_anchor_query(query), "{query}");
+        }
+    }
+
+    /// A pasted Rust panic that names a `::` path is searched by hybrid with
+    /// no mode named, as before: its words and their meaning.
+    #[test]
+    fn a_panic_naming_a_qualified_path_is_searched_by_hybrid() {
+        assert_eq!(
+            crate::domains::search::recommend_search_mode(
+                "called `Result::unwrap()` on an `Err` value",
+                None
+            )
+            .0,
+            SearchMode::Hybrid
+        );
+    }
+
     /// A hosted search with no mode named whose API answers one row, at
     /// `path`, only for a `/search/{endpoint}` request (of `query`, when one
     /// is named) and nothing for every other search: the text and the
@@ -12025,6 +12063,16 @@ mod scope_widening_tests {
             assert!(lists(&structured, path), "{asked}: {text}");
             assert!(!text.contains("No results"), "{asked}: {text}");
         }
+    }
+
+    /// A pasted Rust panic that names a `::` path keeps the semantic retry:
+    /// the code that raises it is found by its meaning.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_panic_naming_a_qualified_path_keeps_the_semantic_retry() {
+        let asked = "called `Result::unwrap()` on an `Err` value";
+        let (text, structured) = answered_only_by(asked, "semantic", None, "src/main.rs").await;
+        assert!(lists(&structured, "src/main.rs"), "{asked}: {text}");
+        assert!(!text.contains("No results"), "{asked}: {text}");
     }
 
     /// A pasted error message and a quoted message that hold a PascalCase

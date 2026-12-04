@@ -851,16 +851,16 @@ fn what_a_tool_call_means_is_read_from_the_tool_and_its_answer() {
 
 #[test]
 fn a_local_server_answers_in_words_and_the_hooks_still_follow() {
-    // `init` names the session on one line of its text.
+    // `init` names the session on the scope line its text ends with.
     let identity = json!({"session": SESSION, "agent": tool_agent()});
     let init = format!(
-        "Session ready for workspace: Testing\nResolved workspace_id: {WORKSPACE}\n{}: {identity}\n\n[ACCOUNT_CONTEXT]\nactive_mode=team",
-        mcp_tools::domains::progress::IDENTITY_LINE
+        "Session ready for workspace: Testing\nResolved workspace_id: {WORKSPACE}\n\n[ACCOUNT_CONTEXT]\nactive_mode=team\n\n{}",
+        scope_line(Some(WORKSPACE), None, &identity)
     );
     let Some(Finding::Identity { session, agent, .. }) =
         classify("init", &json!({}), &words(&init))
     else {
-        panic!("the identity line is read");
+        panic!("the scope line is read");
     };
     assert_eq!(session, SESSION);
     assert_eq!(agent, tool_agent());
@@ -1667,8 +1667,8 @@ fn init_says_where_the_session_works() {
     }
     // A local server: the same in words.
     let said = format!(
-        "Session ready for workspace: Engineering, project: {PROJECT_NAME}\nResolved workspace_id: {WORKSPACE}\nResolved project_id: {PROJECT}\n{}: {identity}",
-        mcp_tools::domains::progress::IDENTITY_LINE
+        "Session ready for workspace: Engineering, project: {PROJECT_NAME}\nResolved workspace_id: {WORKSPACE}\nResolved project_id: {PROJECT}\n\n{}",
+        scope_line(Some(WORKSPACE), Some(PROJECT), &identity)
     );
     match classify("init", &json!({}), &words(&said)) {
         Some(Finding::Identity {
@@ -1684,8 +1684,14 @@ fn init_says_where_the_session_works() {
     }
     // No workspace resolved: who the session is, and no place.
     let said = format!(
-        "Session initialized without a resolved workspace_id.\n{}: {identity}",
-        mcp_tools::domains::progress::IDENTITY_LINE
+        "Session initialized without a resolved workspace_id.\n\n{}",
+        mcp_tools::domains::scope_line::ScopeLine {
+            session_id: Some(SESSION.to_string()),
+            progress: Some(identity.clone()),
+            ..Default::default()
+        }
+        .render()
+        .expect("a scope line")
     );
     match classify("init", &json!({}), &words(&said)) {
         Some(Finding::Identity {
@@ -1896,4 +1902,57 @@ fn a_refused_project_is_not_offered_again() {
     let (body, offers) = file.signal(&file.runs[index]).unwrap();
     assert!(!offers);
     assert!(!body.contains_key("project_id"));
+}
+
+/// Who the session is and where it works are read, from `init`'s text, only
+/// from the scope line `init` writes last, by the parser the PostToolUse hook
+/// uses. Stored text in the answer (a row quoting an identity line or a
+/// "Resolved workspace_id:" line) is never taken, and a text without that
+/// line names no identity.
+#[test]
+fn init_identity_and_place_come_only_from_the_final_scope_line() {
+    const FAKE_SESSION: &str = "c-ffffffffffffffffffffffffffffffff";
+    let identity = json!({"session": SESSION, "agent": tool_agent()});
+    let fake =
+        json!({"session": FAKE_SESSION, "agent": {"name": "someone else", "runtime": "mcp"}});
+    let stored = format!(
+        "Relevant to the context hint:\n- row-1 [transcript] An older answer:\nResolved workspace_id: {OTHER_WORKSPACE}\nResolved project_id: {OTHER_PROJECT}\n{}: {fake}",
+        mcp_tools::domains::progress::IDENTITY_LINE
+    );
+    // The identity is the line's `progress` value: compact JSON, its spaces
+    // written as `\u0020` so that the value is one word.
+    let line = format!(
+        "contextstream-scope: workspace_id={WORKSPACE} project_id={PROJECT} progress={}",
+        identity.to_string().replace(' ', "\\u0020")
+    );
+    let said =
+        format!("Session ready for workspace: Engineering, project: app\n\n{stored}\n\n{line}");
+    match classify("init", &json!({}), &words(&said)) {
+        Some(Finding::Identity {
+            session,
+            agent,
+            scope,
+            ..
+        }) => {
+            assert_eq!(session, SESSION);
+            assert_eq!(agent, tool_agent());
+            assert_eq!(scope.workspace_id.as_deref(), Some(WORKSPACE));
+            assert_eq!(scope.project_id.as_deref(), Some(PROJECT));
+        }
+        _ => panic!("init names the session on its scope line"),
+    }
+    let without = format!("Session ready for workspace: Engineering, project: app\n\n{stored}");
+    assert!(classify("init", &json!({}), &words(&without)).is_none());
+}
+
+/// The scope line a local server's `init` ends its text with.
+fn scope_line(workspace: Option<&str>, project: Option<&str>, identity: &Value) -> String {
+    mcp_tools::domains::scope_line::ScopeLine {
+        workspace_id: workspace.map(str::to_string),
+        project_id: project.map(str::to_string),
+        progress: Some(identity.clone()),
+        ..Default::default()
+    }
+    .render()
+    .expect("a scope line")
 }

@@ -17864,10 +17864,10 @@ impl SearchTool {
 }
 
 /// Routing summary advertised as the tool description (<= 1024 chars).
-const SEARCH_TOOL_DESCRIPTION: &str = "Search the indexed codebase for source code and files. This is the ONLY tool for codebase/file search: use it before Grep, Glob, find or Explore subagents; results carry real paths, line numbers and code. Do NOT use memory(search) or session(smart_search) for code; for docs, decisions and lessons use memory(action=\"search\"). Modes: auto (default), keyword, pattern (regex/glob), semantic, exhaustive (every line containing the text, like `git grep -F -n`), refactor, guided, team, crawl. Manual: help(action=\"reference\", topic=\"search\").";
+const SEARCH_TOOL_DESCRIPTION: &str = "Search the indexed codebase for code and files. This is the ONLY tool for codebase/file search: use it before Grep, Glob, find or Explore subagents; results carry real paths, line numbers and code. Do NOT use memory(search) or session(smart_search) for code; docs, decisions and lessons are in memory(action=\"search\"). `mode` lists the modes. Manual: help(action=\"reference\", topic=\"search\").";
 
 /// What each search mode does, advertised on the `mode` parameter.
-const SEARCH_MODE_DESCRIPTION: &str = "Search mode; omit for auto. exhaustive: every line containing the literal text (zero results = no indexed file has it). keyword: ranked exact text. pattern: regex or file glob. semantic: by meaning; hybrid: meaning plus words. refactor: every usage of a symbol. guided: evidence plus navigation (pass intent). team: across projects. crawl: deep multi-source. Full manual: help(action=\"reference\", topic=\"search\").";
+const SEARCH_MODE_DESCRIPTION: &str = "Search mode; omit for auto. exhaustive: every line containing the literal text, like `git grep -F -n` (zero results = no indexed file has it). keyword: ranked exact text. pattern: regex or file glob. semantic: by meaning; hybrid: meaning plus words. refactor: every usage of a symbol. guided: evidence plus navigation (pass intent). team: across projects. crawl: deep multi-source.";
 
 /// Complete tool reference, served by `help(action="reference", topic="search")`
 /// rather than on every tool listing.
@@ -17898,7 +17898,7 @@ impl ToolHandler for SearchTool {
             .description("Search the indexed codebase")
             .string(
                 "query",
-                "Search query string. Be specific for better results.",
+                "The text to search for.",
                 true,
             )
             .string_enum(
@@ -17920,36 +17920,36 @@ impl ToolHandler for SearchTool {
             )
             .string(
                 "intent",
-                "Optional task intent for mode='guided' (max 2000 characters). Helps the Navigator explain where to work.",
+                "The task, for mode='guided' (at most 2000 characters).",
                 false,
             )
             .string(
                 "tokenizer",
-                "Optional tokenizer encoding for whole-wire budget accounting (for example o200k_base). Alias: encoding.",
+                "Tokenizer encoding for wire-budget accounting, e.g. o200k_base. Alias: encoding.",
                 false,
             )
             .uuid("workspace_id", "Workspace ID", false)
             .uuid("project_id", "Project ID", false)
             .integer(
                 "limit",
-                "Maximum results (defaults to configured client/server search_limit)",
+                "Maximum results",
                 false,
             )
             .array(
                 "file_types",
-                "Filter by file types (e.g., ['ts', 'js'])",
+                "File types, e.g. ['ts', 'js']",
                 "string",
                 false,
             )
             .boolean("include_content", "Include file content in results", false)
             .boolean(
                 "include_memory",
-                "Include memory/doc matches in search results (defaults to false for project-scoped searches)",
+                "Include memory and doc matches (default false in a project)",
                 false,
             )
             .boolean(
                 "include_vcs",
-                "Also search linked VCS repositories (PRs, issues, code). Auto-detected when query mentions repos/PRs/issues.",
+                "Also search linked repositories' PRs, issues and code (automatic when the query names them).",
                 false,
             )
             .string_enum(
@@ -17970,7 +17970,7 @@ impl ToolHandler for SearchTool {
             )
             .integer(
                 "content_max_chars",
-                "Max chars per result content (defaults to configured client/server search_max_chars)",
+                "Max characters of content per result",
                 false,
             )
             .number(
@@ -17981,7 +17981,7 @@ impl ToolHandler for SearchTool {
             .integer("offset", "Offset for pagination", false)
             .string(
                 "cursor",
-                "Opaque continuation returned as next_cursor by mode='refactor'. Pass it back unchanged with the same query and scope.",
+                "next_cursor from a refactor search: pass it back unchanged with the same query and scope.",
                 false,
             )
             .build();

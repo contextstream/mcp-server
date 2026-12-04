@@ -402,6 +402,8 @@ impl CaptureScope {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SessionScope {
     cwd: String,
+    /// Required, as every released version reads it: a session without a
+    /// scope has no entry here (see [`ClearedSession`]).
     workspace_id: Uuid,
     project_id: Option<Uuid>,
     /// The ContextStream session id `init` returned for this host session
@@ -412,10 +414,60 @@ struct SessionScope {
     updated_at: String,
 }
 
+/// A host session whose scope an `init` cleared (its scope line said the
+/// server's session has no scope now): only its ContextStream session id.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ClearedSession {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    api_session_id: Option<String>,
+    updated_at: String,
+}
+
+/// The scope file. Every released version reads `sessions` and requires a
+/// whole [`SessionScope`] in each entry, refusing the whole file otherwise,
+/// so this version never writes another shape there. A cleared session goes
+/// under `cleared_sessions`, a key released versions ignore. This version
+/// reads each entry on its own and skips one it cannot read.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SessionScopes {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "readable_entries")]
     sessions: BTreeMap<String, SessionScope>,
+    #[serde(
+        default,
+        deserialize_with = "readable_entries",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    cleared_sessions: BTreeMap<String, ClearedSession>,
+}
+
+/// The entries of a map that read as `T`; the others are left out.
+fn readable_entries<'de, D, T>(deserializer: D) -> Result<BTreeMap<String, T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let raw = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(raw
+        .as_object()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|(key, value)| {
+                    serde_json::from_value(value.clone())
+                        .ok()
+                        .map(|entry| (key.clone(), entry))
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Whether a record stamped `updated_at` is within the last day.
+fn scope_record_is_fresh(updated_at: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(updated_at).is_ok_and(|updated| {
+        chrono::Utc::now().signed_duration_since(updated)
+            <= chrono::Duration::hours(SESSION_SCOPE_MAX_AGE_HOURS)
+    })
 }
 
 const SESSION_SCOPE_MAX_AGE_HOURS: i64 = 24;
@@ -451,6 +503,16 @@ pub(crate) fn record_session_scope(
     );
 }
 
+/// Forget the workspace and project recorded for this host session, and keep
+/// its ContextStream session id: an `init` said the server's session has no
+/// scope now, so nothing saved later may go to the one it left.
+pub(crate) fn clear_session_scope(host_session_id: &str, cwd: &str) {
+    let Some(path) = session_scopes_path() else {
+        return;
+    };
+    write_session_scope_at(&path, host_session_id, cwd, None, None, None);
+}
+
 /// A session id is stored and quoted into prompt text only if it is a plain
 /// token: letters, digits and `-_.:`, at most 128 characters.
 pub(crate) fn plain_session_id(raw: &str) -> Option<String> {
@@ -472,15 +534,19 @@ pub(crate) fn session_api_session_id(host_session_id: &str) -> Option<String> {
 fn session_api_session_id_at(path: &Path, host_session_id: &str) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     let state: SessionScopes = serde_json::from_slice(&bytes).ok()?;
-    let entry = state
-        .sessions
-        .get(&sha256_hex(host_session_id.as_bytes()))?;
-    let fresh = chrono::DateTime::parse_from_rfc3339(&entry.updated_at).is_ok_and(|updated| {
-        chrono::Utc::now().signed_duration_since(updated)
-            <= chrono::Duration::hours(SESSION_SCOPE_MAX_AGE_HOURS)
-    });
-    fresh
-        .then(|| entry.api_session_id.as_deref().and_then(plain_session_id))
+    let key = sha256_hex(host_session_id.as_bytes());
+    let (id, updated_at) = match state.sessions.get(&key) {
+        Some(entry) => (entry.api_session_id.as_deref(), entry.updated_at.as_str()),
+        None => {
+            let cleared = state.cleared_sessions.get(&key)?;
+            (
+                cleared.api_session_id.as_deref(),
+                cleared.updated_at.as_str(),
+            )
+        }
+    };
+    scope_record_is_fresh(updated_at)
+        .then(|| id.and_then(plain_session_id))
         .flatten()
 }
 
@@ -492,27 +558,78 @@ fn record_session_scope_at(
     project_id: Option<Uuid>,
     api_session_id: Option<&str>,
 ) {
-    let key = sha256_hex(host_session_id.as_bytes());
-    let mut scope = SessionScope {
-        cwd: cwd.trim_end_matches('/').to_string(),
-        workspace_id,
+    write_session_scope_at(
+        path,
+        host_session_id,
+        cwd,
+        Some(workspace_id),
         project_id,
-        api_session_id: api_session_id.and_then(plain_session_id),
-        updated_at: chrono::Utc::now().to_rfc3339(),
-    };
+        api_session_id,
+    );
+}
+
+/// The host session's entry at `path`: `api_session_id` `None` keeps the one
+/// recorded.
+fn write_session_scope_at(
+    path: &Path,
+    host_session_id: &str,
+    cwd: &str,
+    workspace_id: Option<Uuid>,
+    project_id: Option<Uuid>,
+    api_session_id: Option<&str>,
+) {
+    let key = sha256_hex(host_session_id.as_bytes());
+    let now = chrono::Utc::now().to_rfc3339();
+    let given = api_session_id.and_then(plain_session_id);
     let _ = with_locked_json(path, |state: &mut SessionScopes| {
-        if scope.api_session_id.is_none() {
-            scope.api_session_id = state
+        // The id `init` named, else the one already recorded, wherever.
+        let api_session_id = given.or_else(|| {
+            state
                 .sessions
                 .get(&key)
-                .and_then(|previous| previous.api_session_id.clone());
-        }
-        state.sessions.insert(key, scope);
-        let cutoff = chrono::Utc::now() - chrono::Duration::hours(SESSION_SCOPE_MAX_AGE_HOURS);
-        state.sessions.retain(|_, entry| {
-            chrono::DateTime::parse_from_rfc3339(&entry.updated_at)
-                .is_ok_and(|updated| updated >= cutoff)
+                .and_then(|previous| previous.api_session_id.clone())
+                .or_else(|| {
+                    state
+                        .cleared_sessions
+                        .get(&key)
+                        .and_then(|cleared| cleared.api_session_id.clone())
+                })
         });
+        match workspace_id {
+            Some(workspace_id) => {
+                state.cleared_sessions.remove(&key);
+                state.sessions.insert(
+                    key,
+                    SessionScope {
+                        cwd: cwd.trim_end_matches('/').to_string(),
+                        workspace_id,
+                        project_id,
+                        api_session_id,
+                        updated_at: now,
+                    },
+                );
+            }
+            // No scope: no entry a released version would have to read,
+            // and the session id kept where it ignores it.
+            None => {
+                state.sessions.remove(&key);
+                state.cleared_sessions.insert(
+                    key,
+                    ClearedSession {
+                        api_session_id,
+                        updated_at: now,
+                    },
+                );
+            }
+        }
+        let cutoff = chrono::Utc::now() - chrono::Duration::hours(SESSION_SCOPE_MAX_AGE_HOURS);
+        let recent = |updated_at: &str| {
+            chrono::DateTime::parse_from_rfc3339(updated_at).is_ok_and(|updated| updated >= cutoff)
+        };
+        state.sessions.retain(|_, entry| recent(&entry.updated_at));
+        state
+            .cleared_sessions
+            .retain(|_, entry| recent(&entry.updated_at));
         while state.sessions.len() > MAX_SESSION_SCOPES {
             let Some(oldest) = state
                 .sessions
@@ -523,6 +640,17 @@ fn record_session_scope_at(
                 break;
             };
             state.sessions.remove(&oldest);
+        }
+        while state.cleared_sessions.len() > MAX_SESSION_SCOPES {
+            let Some(oldest) = state
+                .cleared_sessions
+                .iter()
+                .min_by(|a, b| a.1.updated_at.cmp(&b.1.updated_at))
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            state.cleared_sessions.remove(&oldest);
         }
     });
 }
@@ -1451,6 +1579,119 @@ mod api_session_id_tests {
         assert_eq!(
             session_api_session_id_at(&path, "host-1").as_deref(),
             Some("api-session-1")
+        );
+    }
+
+    /// The scope file as 1.0.142 reads it (its structs, copied from that
+    /// release): every released version from 1.0.91 on requires a workspace
+    /// id in each entry and refuses the whole file otherwise.
+    mod released_1_0_142 {
+        use serde::{Deserialize, Serialize};
+        use std::collections::BTreeMap;
+        use uuid::Uuid;
+
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        pub(super) struct SessionScope {
+            pub(super) cwd: String,
+            pub(super) workspace_id: Uuid,
+            pub(super) project_id: Option<Uuid>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub(super) api_session_id: Option<String>,
+            pub(super) updated_at: String,
+        }
+
+        #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+        pub(super) struct SessionScopes {
+            #[serde(default)]
+            pub(super) sessions: BTreeMap<String, SessionScope>,
+        }
+    }
+
+    /// Every file this version writes, a cleared scope included, is one the
+    /// released versions read: the cleared session has no entry for them, and
+    /// every other session's entry is whole. This version still knows the
+    /// cleared session's id.
+    #[test]
+    fn a_cleared_scope_keeps_the_file_readable_by_1_0_142() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("session-scopes.json");
+        let (w1, p1, w2, p2) = (
+            Uuid::from_u128(1),
+            Uuid::from_u128(2),
+            Uuid::from_u128(3),
+            Uuid::from_u128(4),
+        );
+        record_session_scope_at(&path, "host-1", "/repo/app", w1, Some(p1), Some("s-1"));
+        record_session_scope_at(&path, "host-2", "/repo/api", w2, Some(p2), Some("s-2"));
+        let released = |path: &Path| -> released_1_0_142::SessionScopes {
+            serde_json::from_slice(&std::fs::read(path).unwrap()).expect("1.0.142 reads the file")
+        };
+        assert_eq!(released(&path).sessions.len(), 2);
+
+        // The clear, as the PostToolUse hook makes it.
+        write_session_scope_at(&path, "host-1", "/repo/app", None, None, None);
+        let old = released(&path);
+        assert!(
+            !old.sessions.contains_key(&sha256_hex(b"host-1")),
+            "{old:?}"
+        );
+        let other = &old.sessions[&sha256_hex(b"host-2")];
+        assert_eq!((other.workspace_id, other.project_id), (w2, Some(p2)));
+        assert_eq!(other.api_session_id.as_deref(), Some("s-2"));
+        assert_eq!(session_scope_at(&path, "host-1", "/repo/app"), None);
+        assert_eq!(
+            session_api_session_id_at(&path, "host-1").as_deref(),
+            Some("s-1")
+        );
+
+        // A scope recorded again after the clear is an ordinary entry.
+        record_session_scope_at(&path, "host-1", "/repo/app", w1, Some(p1), None);
+        let old = released(&path);
+        assert_eq!(old.sessions[&sha256_hex(b"host-1")].workspace_id, w1);
+        assert_eq!(
+            old.sessions[&sha256_hex(b"host-1")]
+                .api_session_id
+                .as_deref(),
+            Some("s-1")
+        );
+        assert_eq!(old.sessions.len(), 2);
+    }
+
+    /// One entry this version cannot read does not hide the others.
+    #[test]
+    fn one_unreadable_entry_does_not_hide_the_others() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("session-scopes.json");
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut sessions = serde_json::Map::new();
+        sessions.insert(
+            sha256_hex(b"host-1"),
+            serde_json::json!({"cwd": "/repo/app", "workspace_id": 7, "project_id": null, "updated_at": now}),
+        );
+        sessions.insert(
+            sha256_hex(b"host-2"),
+            serde_json::json!({"cwd": "/repo/api", "workspace_id": Uuid::from_u128(3), "project_id": null,
+                "api_session_id": "s-2", "updated_at": now}),
+        );
+        std::fs::write(
+            &path,
+            serde_json::json!({ "sessions": sessions }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            session_scope_at(&path, "host-2", "/repo/api"),
+            Some((Uuid::from_u128(3), None))
+        );
+        assert_eq!(
+            session_api_session_id_at(&path, "host-2").as_deref(),
+            Some("s-2")
+        );
+        assert_eq!(session_scope_at(&path, "host-1", "/repo/app"), None);
+        // A write keeps the readable entry.
+        record_session_scope_at(&path, "host-3", "/repo/web", Uuid::from_u128(5), None, None);
+        assert_eq!(
+            session_api_session_id_at(&path, "host-2").as_deref(),
+            Some("s-2")
         );
     }
 }

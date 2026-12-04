@@ -1267,6 +1267,19 @@ fn update<T>(path: &Path, change: impl FnOnce(&mut SessionFile) -> T) -> Option<
     with_locked_json(path, change)
 }
 
+/// [`update`] waiting at most `wait` for the state's lock (`None`: as long as
+/// it takes); `None` and nothing changed when the wait runs out.
+fn update_within<T>(
+    path: &Path,
+    wait: Option<std::time::Duration>,
+    change: impl FnOnce(&mut SessionFile) -> T,
+) -> Option<T> {
+    match wait {
+        Some(wait) => super::durable_capture::with_locked_json_within(path, wait, change),
+        None => with_locked_json(path, change),
+    }
+}
+
 /// Drop state files nothing has touched for a week.
 fn prune(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1695,6 +1708,13 @@ pub(crate) fn tool_failed(input: &Value) {
 
 /// UserPromptSubmit.
 pub(crate) fn prompt_submitted(input: &Value, cwd: &str) {
+    prompt_submitted_within(input, cwd, None);
+}
+
+/// [`prompt_submitted`] for a prompt hook with a time limit: it waits at most
+/// `wait` in all for the session's run state, and records nothing when that
+/// runs out (`None`: as long as it takes).
+pub(crate) fn prompt_submitted_within(input: &Value, cwd: &str, wait: Option<std::time::Duration>) {
     let Some(path) = known_session(input) else {
         return;
     };
@@ -1708,7 +1728,10 @@ pub(crate) fn prompt_submitted(input: &Value, cwd: &str) {
         return;
     }
     let now = now_ms();
-    update(&path, |file: &mut SessionFile| {
+    let deadline = wait.map(|wait| std::time::Instant::now() + wait);
+    let left =
+        || deadline.map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
+    update_within(&path, left(), |file: &mut SessionFile| {
         refresh_host(file);
         if signs_only {
             file.hook_event(now);
@@ -1716,7 +1739,7 @@ pub(crate) fn prompt_submitted(input: &Value, cwd: &str) {
             file.prompt_submitted(now);
         }
     });
-    ensure_beater(&path, cwd);
+    ensure_beater_within(&path, cwd, left());
 }
 
 /// Stop: the main agent's turn ended. Signs of life say nothing of it.
@@ -1821,39 +1844,15 @@ enum Finding {
     Ticket(Value),
 }
 
-/// The `run_progress` object on `init`'s identity line.
-fn identity_in_text(text: &str) -> Option<Value> {
-    let line = text
-        .lines()
-        .find(|line| line.starts_with(mcp_tools::domains::progress::IDENTITY_LINE))?;
-    serde_json::from_str(line.get(line.find('{')?..)?).ok()
-}
-
-/// Where the session works, as `init` says it in words (a local server): the
-/// ids on its "Resolved workspace_id:" and "Resolved project_id:" lines, and
-/// the project's name after ", project: " on its first line.
-fn place_in_text(text: &str) -> (Scope, Option<String>) {
-    let id_on = |label: &str| {
-        text.lines()
-            .find_map(|line| line.strip_prefix(label))
-            .map(str::trim)
-            .filter(|id| uuid::Uuid::parse_str(id).is_ok())
-            .map(str::to_string)
-    };
-    let name = text
-        .lines()
+/// The project's name on the first line of `init`'s text (after
+/// ", project: "), which `init` writes before anything else.
+fn project_name_in_text(text: &str) -> Option<String> {
+    text.lines()
         .next()
         .filter(|line| line.starts_with("Session ready for workspace: "))
         .and_then(|line| line.rsplit_once(", project: "))
         .map(|(_, name)| name.trim().to_string())
-        .filter(|name| !name.is_empty());
-    (
-        Scope {
-            workspace_id: id_on("Resolved workspace_id:"),
-            project_id: id_on("Resolved project_id:"),
-        },
-        name,
-    )
+        .filter(|name| !name.is_empty())
 }
 
 /// The word after `mark` in a tool's text (`run_id=...`, `state=...`).
@@ -1888,11 +1887,25 @@ fn classify(tool: &str, tool_input: &Value, answer: &Answer) -> Option<Finding> 
     let action = text(tool_input, "action").unwrap_or_default();
     match tool {
         "init" => {
+            // A local server answers in words. Who the session is and where
+            // it works are then read only from the scope line `init` writes
+            // last, by the parser the PostToolUse hook uses: the rest of the
+            // text carries stored text (rows, notes, transcripts) that can
+            // quote any line.
+            let line = answer
+                .json
+                .is_none()
+                .then(|| {
+                    answer
+                        .text
+                        .and_then(mcp_tools::domains::scope_line::ScopeLine::parse)
+                })
+                .flatten();
             let identity = answer
                 .json
                 .and_then(|json| json.get("run_progress"))
                 .cloned()
-                .or_else(|| answer.text.and_then(identity_in_text))?;
+                .or_else(|| line.as_ref().and_then(|line| line.progress.clone()))?;
             let (scope, project_name) = match answer.json {
                 Some(json) => (
                     Scope {
@@ -1902,7 +1915,13 @@ fn classify(tool: &str, tool_input: &Value, answer: &Answer) -> Option<Finding> 
                     json.get("project")
                         .and_then(|project| text(project, "name")),
                 ),
-                None => answer.text.map(place_in_text).unwrap_or_default(),
+                None => (
+                    Scope {
+                        workspace_id: line.as_ref().and_then(|line| line.workspace_id.clone()),
+                        project_id: line.as_ref().and_then(|line| line.project_id.clone()),
+                    },
+                    answer.text.and_then(project_name_in_text),
+                ),
             };
             Some(Finding::Identity {
                 session: text(&identity, "session")?,
@@ -2027,6 +2046,11 @@ fn beater_running(path: &Path) -> bool {
 /// Start the session's keep-alive process when it has something to do and
 /// none is running.
 fn ensure_beater(path: &Path, cwd: &str) {
+    ensure_beater_within(path, cwd, None);
+}
+
+/// [`ensure_beater`], waiting at most `wait` for the state's lock.
+fn ensure_beater_within(path: &Path, cwd: &str, wait: Option<std::time::Duration>) {
     if cfg!(test) {
         return;
     }
@@ -2037,7 +2061,7 @@ fn ensure_beater(path: &Path, cwd: &str) {
         return;
     }
     let now = now_ms();
-    let start = update(path, |file: &mut SessionFile| {
+    let start = update_within(path, wait, |file: &mut SessionFile| {
         if now.saturating_sub(file.spawned_ms) < RESPAWN_AFTER_MS {
             return false;
         }

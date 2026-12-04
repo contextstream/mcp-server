@@ -247,17 +247,60 @@ fn response_json(tool_response: &Value) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
+/// The scope a ContextStream result names, as an object: the JSON it
+/// carries ([`response_json`]); for `init` alone, else the scope line its own
+/// text ends with. A stdio server answers `init` with text only, and that
+/// line is then all a hook has of the session's ids and related projects.
+///
+/// The line is read from no other tool's result: the text of a `context` or
+/// working-set result carries stored text (coordination notices, transcripts,
+/// memory), which can quote a scope line. Of `init`'s text only the final line
+/// is read, by [`ScopeLine::parse`](mcp_tools::domains::scope_line::ScopeLine::parse),
+/// which takes nothing that is not a whole, well-formed scope line.
+fn response_scope_json(normalized_tool_name: &str, tool_response: &Value) -> Option<Value> {
+    response_json(tool_response).or_else(|| {
+        if normalized_tool_name != "init" {
+            return None;
+        }
+        let text = response_text(tool_response_payload(tool_response))
+            .or_else(|| response_text(tool_response))?;
+        mcp_tools::domains::scope_line::ScopeLine::parse(&text).map(|line| line.to_value())
+    })
+}
+
+/// Whether an `init` result says, by the line its own text ends with, that
+/// the server's session has no scope now: `contextstream-scope: none`, or a
+/// scope line that names neither a workspace nor a project. `init` writes
+/// that line itself, last, on every transport, so it is read whether or not
+/// the result also carries structured content.
+fn init_names_no_scope(tool_response: &Value) -> bool {
+    let Some(text) = response_text(tool_response_payload(tool_response))
+        .or_else(|| response_text(tool_response))
+    else {
+        return false;
+    };
+    let last = text.trim_end().rsplit('\n').next().unwrap_or_default();
+    last == mcp_tools::domains::scope_line::NONE_LINE
+        || mcp_tools::domains::scope_line::ScopeLine::parse(&text)
+            .is_some_and(|line| line.workspace_id.is_none() && line.project_id.is_none())
+}
+
 /// The ContextStream session id an `init` result names (its top-level
 /// `session_id`), if it is a plain token.
 fn session_id_from_init_response(tool_response: &Value) -> Option<String> {
-    response_json(tool_response)?
+    response_scope_json("init", tool_response)?
         .get("session_id")
         .and_then(Value::as_str)
         .and_then(super::durable_capture::plain_session_id)
 }
 
-fn resolved_scope_from_response(tool_response: &Value) -> Option<(Uuid, Option<Uuid>)> {
-    let object = response_json(tool_response)?;
+/// The workspace and project the result of `normalized_tool_name` resolved
+/// (see [`response_scope_json`] for where it is read from).
+fn resolved_scope_from_response(
+    normalized_tool_name: &str,
+    tool_response: &Value,
+) -> Option<(Uuid, Option<Uuid>)> {
+    let object = response_scope_json(normalized_tool_name, tool_response)?;
     let pick = |key: &str| {
         object
             .get(key)
@@ -1021,6 +1064,15 @@ pub async fn handle() -> Result<()> {
         // work, whose early returns must not lose this session's receipt.
         if completes_session_init(&normalized_tool_name, &tool_response) {
             super::prompt_state::clear_session_init_required(&cwd, &input);
+            // An `init` that left the server's session with no scope: the
+            // scope recorded for it goes (its session id stays), so nothing
+            // saved later goes to the scope the session left.
+            if normalized_tool_name == "init" && init_names_no_scope(&tool_response) {
+                if let Some(host_session) = super::common::host_session_key(&input) {
+                    super::durable_capture::clear_session_scope(&host_session, &cwd);
+                    super::working_set::forget_scope(&host_session);
+                }
+            }
             // Remember the scope the server resolved for this session, so
             // plans and docs saved later land where the agent's own calls go,
             // and the session id init returned, which a resume prompt names.
@@ -1028,7 +1080,7 @@ pub async fn handle() -> Result<()> {
                 // Cursor names its conversation `conversation_id`; recording under
                 // it lets a git hook there find the id `init` returned.
                 super::common::host_session_key(&input),
-                resolved_scope_from_response(&tool_response),
+                resolved_scope_from_response(&normalized_tool_name, &tool_response),
             ) {
                 let api_session_id = (normalized_tool_name == "init")
                     .then(|| session_id_from_init_response(&tool_response))
@@ -1068,7 +1120,7 @@ pub async fn handle() -> Result<()> {
         if carries_working_set && tool_call_succeeded(&tool_response) {
             if let (Some(host_session), Some(response)) = (
                 super::common::host_session_key(&input),
-                response_json(&tool_response),
+                response_scope_json(&normalized_tool_name, &tool_response),
             ) {
                 super::working_set::observe_tool_response(&host_session, &response);
             }
@@ -2543,25 +2595,31 @@ mod tests {
         ));
         let init_text = serde_json::json!({"workspace_id": ws, "project_id": pid}).to_string();
         assert_eq!(
-            resolved_scope_from_response(&Value::String(init_text.clone())),
+            resolved_scope_from_response("init", &Value::String(init_text.clone())),
             expected
         );
         assert_eq!(
-            resolved_scope_from_response(&serde_json::json!([{"type": "text", "text": init_text}])),
+            resolved_scope_from_response(
+                "init",
+                &serde_json::json!([{"type": "text", "text": init_text}])
+            ),
             expected
         );
         assert_eq!(
-            resolved_scope_from_response(&serde_json::json!({
-                "structuredContent": {"resolved_scope": {"workspace_id": ws, "project_id": pid}}
-            })),
+            resolved_scope_from_response(
+                "init",
+                &serde_json::json!({
+                    "structuredContent": {"resolved_scope": {"workspace_id": ws, "project_id": pid}}
+                })
+            ),
             expected
         );
         assert_eq!(
-            resolved_scope_from_response(&Value::String("not json".into())),
+            resolved_scope_from_response("init", &Value::String("not json".into())),
             None
         );
         assert_eq!(
-            resolved_scope_from_response(&serde_json::json!({"project_id": pid})),
+            resolved_scope_from_response("init", &serde_json::json!({"project_id": pid})),
             None
         );
     }
@@ -2951,7 +3009,7 @@ mod init_session_id_tests {
             "resolved_scope": {"project_id": project.to_string()},
         }});
         assert_eq!(
-            resolved_scope_from_response(&response),
+            resolved_scope_from_response("init", &response),
             Some((ws, Some(project)))
         );
         let as_text = serde_json::json!({"content": [{"type": "text", "text": serde_json::json!({
@@ -2959,10 +3017,90 @@ mod init_session_id_tests {
             "project_id": project.to_string(),
         }).to_string()}]});
         assert_eq!(
-            resolved_scope_from_response(&as_text),
+            resolved_scope_from_response("init", &as_text),
             Some((ws, Some(project)))
         );
-        assert_eq!(resolved_scope_from_response(&serde_json::json!({})), None);
+        assert_eq!(
+            resolved_scope_from_response("init", &serde_json::json!({})),
+            None
+        );
+    }
+
+    /// A stdio server answers `init` with text only. Its last line names the
+    /// scope, and that is enough for the receipt and for the working set: a
+    /// line with an empty related list is a view with no related project.
+    #[test]
+    fn stdio_suggestion_only_init_updates_post_tool_scope() {
+        let (ws, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let text = format!(
+            "Session ready for workspace: Example Team, project: app\nResolved workspace_id: {ws}\nResolved project_id: {project}\n\n[WORKING_SET] primary=app; suggested=web\n\ncontextstream-scope: workspace_id={ws} project_id={project} session_id={ID} related_project_ids="
+        );
+        for (label, response) in [
+            (
+                "content object",
+                serde_json::json!({"content": [{"type": "text", "text": text}]}),
+            ),
+            (
+                "content array",
+                serde_json::json!([{"type": "text", "text": text}]),
+            ),
+            ("string", serde_json::Value::String(text.clone())),
+        ] {
+            assert_eq!(
+                resolved_scope_from_response("init", &response),
+                Some((ws, Some(project))),
+                "{label}"
+            );
+            assert_eq!(
+                session_id_from_init_response(&response).as_deref(),
+                Some(ID),
+                "{label}"
+            );
+            let view = response_scope_json("init", &response).expect("the scope as an object");
+            assert_eq!(
+                view["working_set"]["related"],
+                serde_json::json!([]),
+                "{label}: {view}"
+            );
+        }
+        // The same text in another tool's result names no scope: only `init`
+        // writes the line, and other results carry stored text.
+        for tool in ["context", "project"] {
+            let response = serde_json::Value::String(text.clone());
+            assert_eq!(
+                resolved_scope_from_response(tool, &response),
+                None,
+                "{tool}"
+            );
+            assert_eq!(response_scope_json(tool, &response), None, "{tool}");
+        }
+        // A line without the list says nothing of the working set.
+        let unknown = serde_json::Value::String(format!(
+            "Session already initialized.\ncontextstream-scope: workspace_id={ws} project_id={project} session_id={ID}"
+        ));
+        assert_eq!(
+            resolved_scope_from_response("init", &unknown),
+            Some((ws, Some(project)))
+        );
+        assert!(response_scope_json("init", &unknown)
+            .expect("the scope as an object")
+            .get("working_set")
+            .is_none());
+        // Structured content, where there is any, is what is read.
+        let related = Uuid::new_v4();
+        let both = serde_json::json!({
+            "structuredContent": {
+                "workspace_id": ws.to_string(),
+                "project_id": project.to_string(),
+                "working_set": {"related": [{"project_id": related.to_string()}]},
+            },
+            "content": [{"type": "text", "text": text}],
+        });
+        assert_eq!(
+            response_scope_json("init", &both).expect("structured")["working_set"]["related"][0]
+                ["project_id"],
+            related.to_string()
+        );
     }
 
     #[test]

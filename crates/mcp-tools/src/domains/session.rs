@@ -1456,9 +1456,15 @@ pub struct InitInput {
     pub force: Option<bool>,
     /// Override execution mode for this session: `team`, `personal`, or `auto`.
     pub account_mode: Option<String>,
+    /// `compact` (the default) answers with what the next calls use;
+    /// `full` initializes again and answers with everything (see
+    /// `super::init_answer`).
+    pub detail: Option<String>,
 }
 
-/// Init tool handler.
+/// Init tool handler. One handler serves every caller of a hosted gateway,
+/// so it holds nothing of an answer: what a call returns is built from that
+/// call's own initialization.
 pub struct InitTool {
     client: ContextStreamClient,
     session: Arc<SessionManager>,
@@ -1468,6 +1474,55 @@ impl InitTool {
     pub fn new(client: ContextStreamClient, session: Arc<SessionManager>) -> Self {
         Self { client, session }
     }
+}
+
+/// The workspace and the project an `init` answer resolved, read in one
+/// place for the session, the text, the structured answer and the scope
+/// line: the top-level id, else the id of the embedded `workspace` or
+/// `project` record (how the API names a scope it resolved or created
+/// itself), else the id the request was sent with.
+fn effective_scope_ids(
+    result: &Value,
+    sent_workspace_id: Option<Uuid>,
+    sent_project_id: Option<Uuid>,
+) -> (Option<Uuid>, Option<Uuid>) {
+    let id_of = |key: &str, record: &str| {
+        [
+            result.get(key),
+            result.get(record).and_then(|record| record.get("id")),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|id| id.as_str().and_then(|id| Uuid::parse_str(id).ok()))
+    };
+    (
+        id_of("workspace_id", "workspace").or(sent_workspace_id),
+        id_of("project_id", "project").or(sent_project_id),
+    )
+}
+
+/// The scope line that ends the text of an `init` answer (see
+/// `super::scope_line`), with a blank line before it; the line that names no
+/// scope when no id is usable, so the text always ends with a line `init`
+/// wrote.
+fn init_scope_line(
+    workspace_id: Option<Uuid>,
+    project_id: Option<Uuid>,
+    session_id: Option<String>,
+    related_project_ids: Option<Vec<Uuid>>,
+    progress: Option<Value>,
+) -> String {
+    super::scope_line::ScopeLine {
+        workspace_id: workspace_id.map(|id| id.to_string()),
+        project_id: project_id.map(|id| id.to_string()),
+        session_id,
+        related_project_ids: related_project_ids
+            .map(|ids| ids.iter().map(Uuid::to_string).collect()),
+        progress,
+    }
+    .render()
+    .map(|line| format!("\n\n{line}"))
+    .unwrap_or_else(|| format!("\n\n{}", super::scope_line::NONE_LINE))
 }
 
 /// Universal search-first reminder injected into init/context tool responses for ALL clients.
@@ -2466,12 +2521,14 @@ impl ToolHandler for InitTool {
         let input: InitInput =
             serde_json::from_value(input).map_err(|e| Error::Validation(e.to_string()))?;
         let concise_text = concise_tool_text_enabled();
+        let detail = super::init_answer::InitDetail::parse(input.detail.as_deref())
+            .map_err(Error::Validation)?;
 
         let is_post_compact = input.is_post_compact.unwrap_or(false);
         // The session this process was in before this init (before a
         // compaction, the one to restore).
         let previous_session_id = self.session.state().await.session_id;
-        let init_session_id = input
+        let mut init_session_id = input
             .session_id
             .clone()
             .and_then(|value| {
@@ -2551,7 +2608,21 @@ impl ToolHandler for InitTool {
         // — agents calling init(folder_path=…) should never silently inherit
         // a previous session's binding.
         let folder_path_provided = input.folder_path.is_some();
-        if !force && !folder_path_provided && self.session.is_initialized().await {
+        // Answered from the session only when the call carries nothing to
+        // answer: no message to ground (`context_hint`), no memory or
+        // decisions asked for by name, and not `detail="full"`. Any of those
+        // is a request the session's cached scope cannot fulfil, so it
+        // initializes again, for the session's own scope (see below).
+        let wants_whole = detail == super::init_answer::InitDetail::Full;
+        let asks_for_grounding = input
+            .context_hint
+            .as_deref()
+            .is_some_and(|hint| !hint.trim().is_empty())
+            || input.include_recent_memory == Some(true)
+            || input.include_decisions == Some(true);
+        let answerable_from_session = !wants_whole && !asks_for_grounding;
+        let already_initialized = self.session.is_initialized().await;
+        if !force && !folder_path_provided && answerable_from_session && already_initialized {
             let state = self.session.state().await;
             let scope_matches_request = requested_workspace_id
                 .map(|requested| state.workspace_id == Some(requested))
@@ -2578,7 +2649,7 @@ impl ToolHandler for InitTool {
                     .project_id
                     .map(|id| id.to_string())
                     .unwrap_or_default();
-                let text = if concise_text {
+                let mut text = if concise_text {
                     "Session already initialized.".to_string()
                 } else {
                     format!(
@@ -2586,6 +2657,13 @@ impl ToolHandler for InitTool {
                         ws_id, proj_id
                     )
                 };
+                text.push_str(&init_scope_line(
+                    state.workspace_id,
+                    state.project_id,
+                    state.session_id.clone(),
+                    None,
+                    None,
+                ));
                 let structured = serde_json::json!({
                     "workspace_id": ws_id,
                     "project_id": proj_id,
@@ -2595,6 +2673,75 @@ impl ToolHandler for InitTool {
                     "account_learning": fresh_account_learning_status(&self.client).await,
                 });
                 return Ok(ToolResult::with_structured(text, structured));
+            }
+        }
+
+        // `init(detail="full")`, or an init that carries a message or asks
+        // for memory, on a session that is initialized and with no folder
+        // named, is for the scope the session already has: it is sent that
+        // workspace and project and the session's own id, and the session
+        // keeps its folder. Without this the API would resolve the account's
+        // default scope and the call would move the session. A project is
+        // carried only with its own workspace. `force` keeps meaning
+        // "resolve from nothing", and so does a call that asks for nothing.
+        // A connection whose settings (headers) name other ids than the
+        // session's has an `init` without a folder sent those ids, and the
+        // session moves to what it resolves, as it always did: the scope the
+        // session had, so that the answer can say it moved.
+        let connection_moves_from: Option<(Option<Uuid>, Option<Uuid>)> = if !force
+            && !folder_path_provided
+            && already_initialized
+            && !explicit_workspace
+            && !explicit_project
+        {
+            let (pinned_workspace, pinned_project) = task_auth_scope();
+            let state = self.session.state().await;
+            let differs =
+                |pinned: Option<Uuid>, held: Option<Uuid>| pinned.is_some() && pinned != held;
+            ((state.workspace_id.is_some() || state.project_id.is_some())
+                && (differs(pinned_workspace, state.workspace_id)
+                    || differs(pinned_project, state.project_id)))
+            .then_some((state.workspace_id, state.project_id))
+        } else {
+            None
+        };
+        let mut carried_folder_path: Option<String> = None;
+        let mut carried_project_id: Option<Uuid> = None;
+        // The session's scope, when this call is for it (it named no project):
+        // the session stays on it whatever the API answers (see below).
+        let mut session_scope_sent: Option<(Option<Uuid>, Option<Uuid>)> = None;
+        if !force && !folder_path_provided && already_initialized && !answerable_from_session {
+            let state = self.session.state().await;
+            let session_has_scope = state.workspace_id.is_some() || state.project_id.is_some();
+            if requested_workspace_id.is_none_or(|requested| state.workspace_id == Some(requested))
+            {
+                if requested_workspace_id.is_none() {
+                    requested_workspace_id = state.workspace_id;
+                }
+                if requested_project_id.is_none() && requested_workspace_id.is_some() {
+                    carried_project_id = state.project_id;
+                    requested_project_id = state.project_id;
+                }
+                // The folder is the session's project's: a call that names
+                // another project does not keep it, and a session with no
+                // scope has no project for it to belong to.
+                if requested_project_id == state.project_id && session_has_scope {
+                    carried_folder_path = state.folder_path.clone();
+                }
+            }
+            // However the session's ids reached this call (carried, sent
+            // again as arguments, or named by the connection's headers), a
+            // call for the session's own scope keeps it, whatever the API
+            // answers. A session with no scope has nothing to keep: it takes
+            // the scope this call resolves.
+            if session_has_scope
+                && requested_workspace_id == state.workspace_id
+                && requested_project_id == state.project_id
+            {
+                session_scope_sent = Some((state.workspace_id, state.project_id));
+            }
+            if init_session_id.is_none() {
+                init_session_id = state.session_id;
             }
         }
 
@@ -2767,6 +2914,14 @@ impl ToolHandler for InitTool {
             if !valid_for_workspace {
                 if project_arg.valid() == Some(candidate_project_id) {
                     project_repair = Some(ScopeRepair::project_not_found(candidate_project_id));
+                } else if carried_project_id == Some(candidate_project_id)
+                    || session_scope_sent
+                        .is_some_and(|(_, project)| project == Some(candidate_project_id))
+                {
+                    scope_repair_note = Some(format!(
+                        "The session's project {} was not found in its workspace; this initialization was sent without it.",
+                        candidate_project_id
+                    ));
                 } else {
                     scope_repair_note = Some(format!(
                         "Local folder mapping project_id {} was stale; resolved current project from workspace data.",
@@ -2931,7 +3086,10 @@ impl ToolHandler for InitTool {
         // every visited folder to the pinned project.
         let scope_provenance = if project_id.is_none() {
             "unresolved"
-        } else if restored_inherited_scope {
+        } else if restored_inherited_scope
+            || (carried_project_id.is_some() && project_id == carried_project_id)
+        {
+            // The session's own project, sent again: not a new resolution.
             "inherited"
         } else if project_id == requested_project_id {
             "explicit"
@@ -3028,25 +3186,66 @@ impl ToolHandler for InitTool {
         );
 
         // Promote resolved workspace/project from API response (matches TypeScript markInitialized)
-        let resolved_workspace_id = result
-            .get("workspace_id")
-            .and_then(|v| v.as_str())
-            .and_then(|s| Uuid::parse_str(s).ok())
-            .or(workspace_id);
-        let resolved_project_id = result
-            .get("project_id")
-            .and_then(|v| v.as_str())
-            .and_then(|s| Uuid::parse_str(s).ok())
-            // Auto-created / server-resolved projects arrive as the embedded
-            // `project` object rather than a top-level id.
-            .or_else(|| {
-                result
-                    .get("project")
-                    .and_then(|p| p.get("id"))
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| Uuid::parse_str(s).ok())
-            })
-            .or(project_id);
+        let (answered_workspace_id, answered_project_id) =
+            effective_scope_ids(&result, workspace_id, project_id);
+        // A call for the session's own scope that the API answered for
+        // another one does not move the session: it keeps its scope (and its
+        // folder), the answer is named for the scope it is for, and the ids a
+        // reader takes the session's scope from (the top-level ids, the
+        // resolved scope, the working set, the scope line) are the session's.
+        let answered_elsewhere = session_scope_sent
+            .filter(|session| *session != (answered_workspace_id, answered_project_id));
+        let (resolved_workspace_id, resolved_project_id) =
+            answered_elsewhere.unwrap_or((answered_workspace_id, answered_project_id));
+        let scope_kept_note = answered_elsewhere.map(|(workspace, project)| {
+            let named = |id: Option<Uuid>| id.map_or("none".to_string(), |id| id.to_string());
+            format!(
+                "This answer is for workspace {}, project {}, which the API resolved; the session stays on workspace {}, project {}. To move it, call init with that project_id or a folder_path.",
+                named(answered_workspace_id),
+                named(answered_project_id),
+                named(workspace),
+                named(project)
+            )
+        });
+        if let (Some(note), Some(object)) = (scope_kept_note.as_deref(), result.as_object_mut()) {
+            let mut answered = serde_json::Map::new();
+            answered.insert(
+                "workspace_id".to_string(),
+                serde_json::json!(answered_workspace_id),
+            );
+            answered.insert(
+                "project_id".to_string(),
+                serde_json::json!(answered_project_id),
+            );
+            // Everything that names the other scope moves with it, so the
+            // top level names the session's scope or nothing: never a mix.
+            let mut moved = vec![
+                "resolved_scope",
+                crate::domains::working_set::WORKING_SET_FIELD,
+                "project",
+                "project_name",
+                "project_routing",
+            ];
+            if answered_workspace_id != resolved_workspace_id {
+                moved.extend(["workspace", "workspace_name"]);
+            }
+            for key in moved {
+                if let Some(value) = object.remove(key) {
+                    answered.insert(key.to_string(), value);
+                }
+            }
+            answered.insert("note".to_string(), serde_json::json!(note));
+            object.insert("answered_scope".to_string(), Value::Object(answered));
+            for (key, id) in [
+                ("workspace_id", resolved_workspace_id),
+                ("project_id", resolved_project_id),
+            ] {
+                match id {
+                    Some(id) => object.insert(key.to_string(), serde_json::json!(id)),
+                    None => object.remove(key),
+                };
+            }
+        }
 
         let default_search_mode = result
             .get("workspace")
@@ -3072,7 +3271,7 @@ impl ToolHandler for InitTool {
             .initialize_with_session_id(
                 resolved_workspace_id,
                 resolved_project_id,
-                input.folder_path,
+                input.folder_path.or(carried_folder_path),
                 default_search_mode,
                 init_session_id.clone().or_else(|| api_session_id.clone()),
             )
@@ -3352,12 +3551,12 @@ impl ToolHandler for InitTool {
             result["resume_hint"] = Value::String(hint);
         }
         // Who this session's runs are reported as. ContextStream's hooks read
-        // it here, so the runs they keep alive (or start when a ticket is
-        // taken up) are the ones the `progress` tool reports on, under the
+        // it from the structured `run_progress`, or from the scope line that
+        // ends the text, so the runs they keep alive (or start when a ticket
+        // is taken up) are the ones the `progress` tool reports on, under the
         // same agent.
         if let Some(identity) = super::progress::session_identity(&self.client, &self.session).await
         {
-            text.push_str(&format!("\n{}: {identity}", super::progress::IDENTITY_LINE));
             result["run_progress"] = identity;
         }
         // Zero-touch auto-provisioning: surface the server's one-liner as a
@@ -3373,8 +3572,47 @@ impl ToolHandler for InitTool {
         {
             text.push_str(&format!("\n\n{}", action));
         }
+        // The notes of the text that no structured field carries: the
+        // default answer's `notices`, so a client that shows only the
+        // structured content is told them too.
+        let mut notices: Vec<String> = Vec::new();
+        let note_from = |notices: &mut Vec<String>, written: &str| {
+            let note = written.trim();
+            if !note.is_empty() {
+                notices.push(note.to_string());
+            }
+        };
         if let Some(note) = scope_repair_note.as_deref() {
             text.push_str(&format!("\n\n{}", note));
+            note_from(&mut notices, note);
+        }
+        if let Some(note) = scope_kept_note.as_deref() {
+            text.push_str(&format!("\n\n{}", note));
+            note_from(&mut notices, note);
+        }
+        let connection_note = connection_moves_from
+            .filter(|from| *from != (resolved_workspace_id, resolved_project_id))
+            .map(|_| {
+                let named = |id: Option<Uuid>| id.map_or("none".to_string(), |id| id.to_string());
+                format!(
+                    "The session now uses workspace {} and project {}, as this connection's settings name them.",
+                    named(resolved_workspace_id),
+                    named(resolved_project_id)
+                )
+            });
+        if let Some(note) = connection_note.as_deref() {
+            text.push_str(&format!("\n\n{}", note));
+            note_from(&mut notices, note);
+            // The full answer carries it too (the default one in `notices`).
+            if let Some(object) = result.as_object_mut() {
+                if let Some(list) = object
+                    .entry("notices")
+                    .or_insert_with(|| serde_json::json!([]))
+                    .as_array_mut()
+                {
+                    list.push(serde_json::json!(note));
+                }
+            }
         }
         if let Some(note) = repository_url_note {
             text.push_str(&format!("\n\n{}", note));
@@ -3542,9 +3780,14 @@ impl ToolHandler for InitTool {
             text.push_str("\n\n");
             text.push_str(&project_routing_notice);
         }
+        // The related projects, when the API sent a working set at all.
+        let related_project_ids: Option<Vec<Uuid>>;
         {
             let routing = parse_project_routing_from_value(&result);
             let working_set = crate::domains::working_set::parse_working_set(&result);
+            related_project_ids = working_set
+                .as_ref()
+                .map(mcp_types::api::WorkingSetView::related_project_ids);
             if let Some(primary_id) = resolved_project_id {
                 crate::domains::working_set::remember_working_set(primary_id, working_set.as_ref());
             }
@@ -3557,6 +3800,10 @@ impl ToolHandler for InitTool {
         }
 
         attach_scope_guidance(&mut result, resolved_workspace_id, resolved_project_id);
+
+        // Nothing is put before this point of the text from here on, so what
+        // is appended can be read back from it.
+        let status_notes_from = text.len();
 
         // Local git capture (best-effort, non-blocking): install/refresh the
         // managed git hooks for this repo. The detached `git-hooks` subcommand
@@ -3779,16 +4026,27 @@ impl ToolHandler for InitTool {
             }
         }
 
+        // Git capture, the state of the index, an update and the map status.
+        note_from(&mut notices, &text[status_notes_from..]);
+
         // The project brief arrives inside the init response, so showing it
         // adds no round trip; it sits next to the map status it complements.
-        if let Some(block) = super::project_brief::ProjectBriefInit::from_init_response(&result)
-            .as_ref()
-            .and_then(super::project_brief::render_init_block)
-        {
-            text.push_str("\n\n");
-            text.push_str(&block);
+        // A brief that is ready is reference data that every later model
+        // call would carry: it is shown when the whole answer is asked for,
+        // and `project(action="brief")` returns it at any time. A brief that
+        // is missing asks this session to write one, so it is always shown.
+        let mut ready_brief_block: Option<String> = None;
+        if let Some(brief) = super::project_brief::ProjectBriefInit::from_init_response(&result) {
+            if let Some(block) = super::project_brief::render_init_block(&brief) {
+                let block = format!("\n\n{block}");
+                text.push_str(&block);
+                if brief.status == "ready" {
+                    ready_brief_block = Some(block);
+                }
+            }
         }
 
+        let local_notes_from = text.len();
         if let Some(delta) = local_delta.as_ref() {
             text.push_str("\n\n");
             text.push_str(
@@ -3800,6 +4058,7 @@ impl ToolHandler for InitTool {
             text.push_str("\n\n");
             text.push_str(&account_block);
         }
+        note_from(&mut notices, &text[local_notes_from..]);
 
         // Add context pack if available
         if let Some(context) = result.get("context").and_then(|v| v.as_str()) {
@@ -3821,7 +4080,10 @@ impl ToolHandler for InitTool {
             None
         };
         if is_post_compact && restore_session_id.is_none() {
-            text.push_str("\n\n--- Post-Compaction Restore ---\n[POST_COMPACTION_RESTORE] No session id is known, so nothing was restored. Pass session_id (the id the earlier init returned), or use `session(action=\"recall\", query=\"what were we doing before compaction\")`.");
+            const NOTHING_RESTORED: &str = "[POST_COMPACTION_RESTORE] No session id is known, so nothing was restored. Pass session_id (the id the earlier init returned), or use `session(action=\"recall\", query=\"what were we doing before compaction\")`.";
+            text.push_str("\n\n--- Post-Compaction Restore ---\n");
+            text.push_str(NOTHING_RESTORED);
+            note_from(&mut notices, NOTHING_RESTORED);
         }
         if let Some(restore_session_id) = restore_session_id {
             let restore = self
@@ -3879,6 +4141,7 @@ impl ToolHandler for InitTool {
         }
 
         // Inject reminders only when verbose tool text is enabled.
+        let reminders_from = text.len();
         if !concise_text {
             // Tool responses carry more weight than static rules files for
             // overriding built-in tool preferences.
@@ -3889,8 +4152,64 @@ impl ToolHandler for InitTool {
                 text.push_str(WINDSURF_INIT_REMINDER);
             }
         }
+        note_from(&mut notices, &text[reminders_from..]);
 
-        Ok(ToolResult::with_structured(text, result))
+        // The line a hook reads the scope from when it is given only the
+        // text. The related projects are named whenever the API sent a
+        // working set, so an empty list says a project left it.
+        let state = self.session.state().await;
+        let session_id = api_session_id_from(&result)
+            .filter(|id| !id.trim().is_empty())
+            .or(state.session_id);
+        let scope_line = init_scope_line(
+            resolved_workspace_id,
+            resolved_project_id,
+            session_id.clone(),
+            related_project_ids.clone(),
+            result.get("run_progress").cloned(),
+        );
+        if detail == super::init_answer::InitDetail::Full {
+            // The lists of the default text, whole: a client that shows only
+            // the text is not given less by the answer `more` points to.
+            text.push_str(&super::init_answer::full_text_sections(&result));
+            text.push_str(&scope_line);
+            return Ok(ToolResult::with_structured(text, result));
+        }
+
+        // The default answer: one value, rendered as the structured content
+        // and, after the notes written above, as text.
+        let ask = super::init_answer::InitAsk {
+            recent_memory: input.include_recent_memory == Some(true),
+            decisions: input.include_decisions == Some(true),
+        };
+        if let Some(object) = result.as_object_mut() {
+            if !notices.is_empty() {
+                object.insert("notices".to_string(), serde_json::json!(notices));
+            }
+            // A working set with no related and no suggested project was
+            // taken out of the answer above; its empty list is the fact.
+            if related_project_ids.as_ref().is_some_and(Vec::is_empty)
+                && !object.contains_key(crate::domains::working_set::WORKING_SET_FIELD)
+            {
+                object.insert(
+                    crate::domains::working_set::WORKING_SET_FIELD.to_string(),
+                    serde_json::json!({"related": []}),
+                );
+            }
+        }
+        let mut answer = super::init_answer::compact_structured(&result, ask);
+        super::init_answer::with_resolved_ids(
+            &mut answer,
+            resolved_workspace_id.map(|id| id.to_string()),
+            resolved_project_id.map(|id| id.to_string()),
+            session_id,
+        );
+        if let Some(block) = ready_brief_block {
+            text = text.replacen(&block, "", 1);
+        }
+        text.push_str(&super::init_answer::text_sections(&answer));
+        text.push_str(&scope_line);
+        Ok(ToolResult::with_structured(text, answer))
     }
 
     fn metadata(&self) -> &ToolMetadata {
@@ -3940,12 +4259,12 @@ impl ToolHandler for InitTool {
             )
             .boolean(
                 "include_recent_memory",
-                "Include recent memory events (default true)",
+                "true: recent memory events; omitted: none",
                 false,
             )
             .boolean(
                 "include_decisions",
-                "Include recent decisions (default true)",
+                "true: whole recent decisions; omitted: short ones",
                 false,
             )
             .boolean(
@@ -3981,6 +4300,12 @@ impl ToolHandler for InitTool {
                 &["team", "personal", "auto"],
                 false,
             )
+            .string_enum(
+                "detail",
+                "full: initialize again, return everything. Default compact.",
+                &["compact", "full"],
+                false,
+            )
             .build()
     }
 }
@@ -3999,8 +4324,8 @@ Parameters:
 - repository_url: Git remote of the checkout: the output of `git remote get-url origin`. Pass it whenever folder_path is a Git checkout and you have no project_id; on a hosted or remote server, which cannot read folder_path, it is what finds the project. A fresh clone, a worktree and a folder a cloud runner renamed all resolve to the same project by it. Credentials are stripped before it is sent.
 - session_id: Session identifier used for post-compaction restore lookup.
 - context_hint: RECOMMENDED: Pass the user's first message here for semantic search.
-- include_recent_memory: Include recent memory events (default: true)
-- include_decisions: Include recent decisions (default: true)
+- include_recent_memory: true puts the recent memory events in the answer as the API sent them (an empty list included). Omitted or false: they are not in the default answer; `more` names them when there are any.
+- include_decisions: true puts the recent decisions in the answer whole (an empty list included). Omitted or false: the default answer has every decision flagged as conflicting and, while there is room, the three newest, each as id and title.
 - allow_no_workspace: Allow init even if no workspace is resolved
 - skip_project_creation: true: never create a project for an unmatched folder. false: create one even when this server cannot read folder_path (only for a folder that really is a new project). Omitted: a readable unmatched folder becomes a project, an unreadable one does not.
 - client_name: Client name (e.g. 'claude', 'cursor')
@@ -4008,7 +4333,10 @@ Parameters:
 - auto_update: Automatically update MCP binary when init detects a newer version (default: true)
 - is_post_compact: Set true immediately after context compaction to restore snapshots/transcripts when hooks are unavailable.
 - force: Force a full API call even if session is already initialized (default: false)
-- account_mode: Execution mode override: team, personal, or auto"#;
+- account_mode: Execution mode override: team, personal, or auto
+- detail: `compact` (default) or `full`. By default the answer is, in this order: (1) the ids and scope: workspace_id, project_id and session_id at the top level, the workspace's and project's id and name, resume_hint, run_progress, a version notice, a post-compaction restore, a project routing or scope that is not settled, was repaired or signals a switch, scope alerts whole, the working set's ids and names (its `related` list also when it is empty), whether the index is ready, account_learning, and `notices` (the notes of the text that no other field carries: the state of the index, an update, local changes, the account's context); (2) what to act on at once: user_preferences, matched_skills, the context pack, every critical or high lesson with its whole prevention (`lessons`: title, prevention, severity, most severe first; lessons are told apart by id, never by title), a decision flagged as conflicting; (3) what the call asked for: `relevant_context` (every row and field that answers `context_hint`; only excerpts are shortened, to 160 characters or less), recent_memory with include_recent_memory=true and whole recent_decisions with include_decisions=true; (4) while a settled answer stays within about 600 tokens: up to three other lessons and three recent decisions (id, title). Nothing in (1) to (3) is cut to meet that figure. The text says the same as the structured content: after the notes it lists the preferences, skills, lessons, decisions, requested memory and matching rows, and repeats `more`. `more` names the fields left out or shortened. `init(detail="full")` is a second initialization, not a read of the first: it asks the API again, for this session's scope unless the call names another, and returns everything (the project brief, whole lesson and decision records, reminders, integrations, the account's products). It uses that call's own arguments, so pass context_hint and any include_* argument again to get the same grounding. Nothing of an answer is kept between calls.
+- An `init` on a session that is already initialized is answered from the session ("cached": true, no API call) only when it carries no context_hint, no include_recent_memory=true or include_decisions=true, no folder_path, no force and no detail="full". With a context_hint or an include_* argument it initializes again for the session's scope and answers for that message.
+- The text of every answer ends with one line, `contextstream-scope: workspace_id=<id> project_id=<id> session_id=<id> related_project_ids=<id>,<id> progress=<json>`, which ContextStream's hooks read when a client gives them no structured content (`progress` is the session's run identity). A key whose value is not known is left out; related_project_ids is there, possibly empty, whenever the API sent a working set; an answer with no usable id ends with `contextstream-scope: none`."#;
 
 /// Tool description for `context`; details are in [`CONTEXT_TOOL_REFERENCE`].
 const CONTEXT_TOOL_DESCRIPTION: &str = "Get relevant context, lessons, decisions and rules for the user's message. Call this at the start of every turn. Manual: help(action=\"reference\", topic=\"context\").";
@@ -11207,12 +11535,12 @@ impl ToolHandler for SessionCaptureTool {
             .string("content", "Full content/body", true)
             .string(
                 "rationale",
-                "For a decision: why it was made, as it was stated. Stored with the event. Leave out when no reason was stated.",
+                "For a decision: why it was made, as stated. Leave out when no reason was given.",
                 false,
             )
             .array(
                 "alternatives",
-                "For a decision: the options considered and not taken. Stored with the event.",
+                "For a decision: the options considered and not taken.",
                 "string",
                 false,
             )

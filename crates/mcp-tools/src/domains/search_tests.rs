@@ -1331,9 +1331,22 @@ mod metadata_tests {
         let metadata = tool.metadata();
         assert_eq!(metadata.title, "Search Codebase");
         assert!(metadata.description.contains("Search"));
-        assert!(metadata.description.contains("auto"));
-        assert!(metadata.description.contains("semantic"));
-        assert!(metadata.description.contains("guided"));
+        // The modes are said once, on the `mode` parameter the description names.
+        assert!(metadata.description.contains("`mode` lists the modes"));
+        let mode = tool.input_schema()["properties"]["mode"]["description"]
+            .as_str()
+            .expect("mode description")
+            .to_string();
+        for named in [
+            "auto",
+            "semantic",
+            "guided",
+            "exhaustive",
+            "refactor",
+            "pattern",
+        ] {
+            assert!(mode.contains(named), "the mode description lacks {named}");
+        }
         // Disambiguation: must clarify this is the ONLY tool for codebase/file search
         assert!(
             metadata
@@ -17197,7 +17210,9 @@ mod literal_contract_tests {
     #[test]
     fn the_tool_text_states_what_exhaustive_guarantees() {
         assert!(SEARCH_TOOL_DESCRIPTION.chars().count() <= 1024);
-        assert!(SEARCH_TOOL_DESCRIPTION.contains("git grep -F -n"));
+        // Said where the modes are listed: on the `mode` argument.
+        assert!(SEARCH_TOOL_DESCRIPTION.contains("`mode` lists the modes"));
+        assert!(SEARCH_MODE_DESCRIPTION.contains("like `git grep -F -n`"));
         assert!(SEARCH_TOOL_REFERENCE.contains("true line number"));
         assert!(SEARCH_TOOL_REFERENCE
             .contains("Zero results there means no indexed file contains the text"));

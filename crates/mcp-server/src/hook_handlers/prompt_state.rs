@@ -102,6 +102,17 @@ fn with_session_init_state<T>(
     path: &Path,
     update: impl FnOnce(&mut SessionInitStateFile) -> T,
 ) -> std::io::Result<T> {
+    with_session_init_state_within(path, None, update)
+}
+
+/// [`with_session_init_state`] for a hook with a time limit: with `wait`, an
+/// error (`TimedOut`) and nothing changed when another process holds the
+/// state's lock for longer than that.
+fn with_session_init_state_within<T>(
+    path: &Path,
+    wait: Option<std::time::Duration>,
+    update: impl FnOnce(&mut SessionInitStateFile) -> T,
+) -> std::io::Result<T> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -114,7 +125,18 @@ fn with_session_init_state<T>(
         .create(true)
         .truncate(false)
         .open(lock_path)?;
-    fs2::FileExt::lock_exclusive(&lock)?;
+    match wait {
+        None => fs2::FileExt::lock_exclusive(&lock)?,
+        Some(wait) => {
+            let deadline = std::time::Instant::now() + wait;
+            while fs2::FileExt::try_lock_exclusive(&lock).is_err() {
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
     let mut state = match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -129,8 +151,18 @@ fn with_session_init_state<T>(
     Ok(result)
 }
 
+#[cfg(test)]
 fn mark_session_init_required_at(path: &Path, key: &str) -> std::io::Result<()> {
-    with_session_init_state(path, |state| {
+    mark_session_init_required_within(path, key, None)
+}
+
+/// [`mark_session_init_required_at`], waiting at most `wait` for the lock.
+fn mark_session_init_required_within(
+    path: &Path,
+    key: &str,
+    wait: Option<std::time::Duration>,
+) -> std::io::Result<()> {
+    with_session_init_state_within(path, wait, |state| {
         let now = chrono::Utc::now().to_rfc3339();
         // Repeated startup/resume/compact events must not re-arm a session
         // that has already completed its initialization call.
@@ -198,13 +230,16 @@ fn is_session_init_required_at(path: &Path, key: &str) -> std::io::Result<bool> 
     })
 }
 
-pub fn mark_session_init_required(cwd: &str, input: &Value) {
+/// Arm the init gate for the host session of `input`. With `wait`, the hook
+/// waits at most that long for another process's lock on the gate's state
+/// and otherwise leaves the gate as it was (`None`: as long as it takes).
+pub fn mark_session_init_required(cwd: &str, input: &Value, wait: Option<std::time::Duration>) {
     let Some(key) = session_init_key(input) else {
         mark_init_required(cwd);
         return;
     };
     if let Some(path) = session_init_state_path() {
-        let _ = mark_session_init_required_at(&path, &key);
+        let _ = mark_session_init_required_within(&path, &key, wait);
     }
 }
 

@@ -48,26 +48,41 @@ pub async fn handle() -> Result<()> {
     // Startup, resume or compact (the installed matcher; /clear starts a new
     // session id, which has no state): what the prompt hook showed earlier
     // is not in the model's view now, so its next prompt is delivered in full.
-    // The clients with hook names of their own (`super::host`) keep a
-    // resumed session's earlier messages with that text in them (seen with
-    // each one's own program: Droid, Copilot CLI and Kimi Code replay them,
-    // Qwen Code keeps the text and drops a second copy itself, Gemini CLI
-    // keeps the part after the person's words where the text goes), so a
-    // resume does not make all of it new again.
+    // Claude Code and Cursor: that is first said with a marker that takes no
+    // lock (so it cannot wait or fail); the text is written next, and the
+    // window is started over after it (the end of this function), which
+    // takes the marker back. A session start stopped at any point before
+    // that end leaves the marker, and the next prompt delivered in full; a
+    // session state that another hook holds never keeps the text back.
+    // Codex and the clients with hook names of their own (`super::host`)
+    // keep the reset before the text. Those clients keep a resumed session's
+    // earlier messages with that text in them (seen with each one's own
+    // program: Droid, Copilot CLI and Kimi Code replay them, Qwen Code keeps
+    // the text and drops a second copy itself, Gemini CLI keeps the part
+    // after the person's words where the text goes), so a resume does not
+    // make all of it new again.
     let named = super::host::named_host();
+    let codex = super::input_is_codex(&input);
     let resumed_with_its_text = trigger == "resume" && named.is_some();
-    if !resumed_with_its_text {
+    if (codex || named.is_some()) && !resumed_with_its_text {
         super::mid_run_notices::reset_prompt_standing_window(&input, &cwd);
+    } else if !codex && named.is_none() {
+        super::mid_run_notices::invalidate_prompt_standing_window(&input, &cwd);
     }
 
     // Keep the gate specific to the host session. Replayed startup/resume
     // events and parallel sessions in this checkout must not reset it.
     // Codex has no hook that reads the gate, and neither has a client with
-    // hook names of its own (`super::host`).
-    let codex = super::input_is_codex(&input);
+    // hook names of its own (`super::host`). The gate's state is waited for
+    // within the hook's budget for its records: a gate another process holds
+    // stays as it was rather than keep the text back.
     prompt_state::cleanup_stale(360);
     if !codex && named.is_none() {
-        prompt_state::mark_session_init_required(&cwd, &input);
+        prompt_state::mark_session_init_required(
+            &cwd,
+            &input,
+            super::mid_run_notices::hook_state_wait(&input),
+        );
     }
 
     // Load config from env + .mcp.json + .contextstream/config.json
@@ -99,7 +114,7 @@ pub async fn handle() -> Result<()> {
                     }
                 },
                 fetch_initial_context(&config),
-                fetch_standing_rules(&config, session_id, &cwd, cursor),
+                fetch_hook_context(&config, session_id, &cwd, cursor),
                 ensure_remote_checks_hints(&config),
             )
         }
@@ -124,10 +139,9 @@ pub async fn handle() -> Result<()> {
             super::dirty_drain::drain_at_session_start(std::time::Duration::from_secs(8)).await;
         }
     };
-    let ((restored_context, context, standing_rules, refreshed_hints), _, guest_line) =
+    let ((restored_context, context, hook_context, refreshed_hints), _, guest_line) =
         tokio::join!(context_fut, drain_fut, guest_fut);
 
-    let mut output_text = String::from("\u{2b21} ContextStream \u{2014} Smart Context & Memory\n");
     let harness_id = if super::input_is_cursor(&input) {
         HarnessId::Cursor
     } else if codex {
@@ -148,6 +162,18 @@ pub async fn handle() -> Result<()> {
     } else {
         crate::setup::claude_code_rules_are_loaded()
     };
+    // A Claude Code session whose rules file holds the block gets the short
+    // text: only what the rules cannot say, which is this folder's `init`
+    // call, the state of its index, and what the account holds for every
+    // turn. Cursor and Codex get what they got before.
+    // Codex and the clients with hook names of their own keep the text
+    // they had.
+    let lean = rules_loaded && !codex && named.is_none() && !super::input_is_cursor(&input);
+    let mut output_text = if lean {
+        String::new()
+    } else {
+        String::from("\u{2b21} ContextStream \u{2014} Smart Context & Memory\n")
+    };
     if !rules_loaded {
         let reminder = match named {
             Some(client) => client.workflow_reminder(),
@@ -166,7 +192,7 @@ pub async fn handle() -> Result<()> {
         output_text.push_str(note);
         output_text.push('\n');
     }
-    if let Some(line) = linked_init_line(&cwd, &config) {
+    if let Some(line) = linked_init_line(&cwd, &config, lean) {
         output_text.push('\n');
         output_text.push_str(&line);
         output_text.push('\n');
@@ -174,10 +200,13 @@ pub async fn handle() -> Result<()> {
 
     // Add index status info
     match index_info {
-        IndexInfo::Indexed => {
+        IndexInfo::Indexed if codex || named.is_some() => {
             output_text.push_str(
                 "\n\u{2713} Project index is ready \u{2014} search works now and freshens automatically as you edit.\n",
             );
+        }
+        IndexInfo::Indexed => {
+            output_text.push_str("\n\u{2713} Project index is ready and freshens as you edit.\n");
         }
         IndexInfo::Stale => {
             output_text.push_str("\n\u{2713} Search works now and freshens automatically as you edit. (Full index is older than 7 days; an auto-refresh starts on the first init() call.)\n");
@@ -192,10 +221,14 @@ pub async fn handle() -> Result<()> {
             output_text.push_str("\n\u{2139} Project index not found yet \u{2014} use ContextStream search first (not Explore/Grep) to find code as it builds; fall back to local tools only if search itself returns nothing.\n");
             output_text.push_str("Keep hosted MCP configured, re-establish the intended checkout with `mcp__contextstream__init(folder_path=\"<folder>\")`, then run `mcp__contextstream__project(action=\"index\")`; the exact-checkout sync bridge supplies local bytes. Verify with `mcp__contextstream__project(action=\"index_status\")`.\n");
         }
-        IndexInfo::Synced => {
+        IndexInfo::Synced if codex || named.is_some() => {
             output_text.push_str(
                 "\n\u{2713} This checkout is linked and the sync bridge uploads its changes as you edit, so search reflects it.\n",
             );
+        }
+        IndexInfo::Synced => {
+            output_text
+                .push_str("\n\u{2713} This checkout syncs as you edit, so search reflects it.\n");
         }
         IndexInfo::NotLinked => {
             output_text.push_str("\n\u{26a0} This checkout is not linked to ContextStream on this machine, so the sync bridge uploads nothing from it. Search shows what other machines uploaded, which can be another branch or days old, and can miss code that exists only here.\n");
@@ -228,19 +261,30 @@ pub async fn handle() -> Result<()> {
     // The rules that hold on every turn, the same ones the prompt hook shows:
     // after a compaction or resume they would otherwise be gone until the
     // next prompt, and the [COACHING] block was never shown here at all.
+    let hook_context = hook_context.as_deref();
+    let standing_rules = hook_context.and_then(standing_rule_lines);
     if let Some(rules) = standing_rules.as_deref() {
         output_text.push('\n');
         output_text.push_str(rules);
     }
+    // What this text holds once it is written, the prompt hook does not
+    // print again with the session's first prompt: exactly the standing
+    // rules printed above, and nothing this hook did not print.
+    // Only Claude Code's prompt hook leaves out what this text holds.
+    let printed_standing = if super::input_is_cursor(&input) || codex || named.is_some() {
+        String::new()
+    } else {
+        lines_the_session_holds(hook_context.unwrap_or(""))
+    };
 
     // A lesson already printed under Standing rules is not printed again.
-    let context = context
-        .as_ref()
-        .and_then(|data| render_initial_context(data, standing_rules.as_deref().unwrap_or("")));
+    let context = context.as_ref().and_then(|data| {
+        render_initial_context(data, standing_rules.as_deref().unwrap_or(""), lean)
+    });
     if let Some(ctx) = context {
         output_text.push('\n');
         output_text.push_str(&ctx);
-    } else {
+    } else if !lean {
         output_text.push_str(
             "\nNo saved context found yet. Follow the versioned workflow above: initialize once, then ground this turn with `mcp__contextstream__context(user_message=\"starting new session\")`.",
         );
@@ -282,7 +326,8 @@ pub async fn handle() -> Result<()> {
     let mut output_text = if super::input_is_cursor(&input) || codex {
         without_claude_tool_prefix(&output_text)
     } else {
-        output_text
+        // Without the title line the text would open with a blank line.
+        output_text.trim_start_matches('\n').to_string()
     };
     if super::input_is_cursor(&input) {
         if let Some(hint) = remote_checks_hint(&config, refreshed_hints.as_ref(), true) {
@@ -301,6 +346,15 @@ pub async fn handle() -> Result<()> {
     } else if let Some(hint) = remote_checks_hint(&config, refreshed_hints.as_ref(), false) {
         output_text.push_str(hint);
     }
+    // Whether a host shows a long hook text whole is not known: Codex passes
+    // up to 10,000 bytes whole and cuts the middle out above that, and other
+    // hosts may shorten or file away a long text. Only a text within that
+    // size counts as shown, so only then are its standing lines delivered.
+    let printed_standing = if output_text.len() <= SHOWN_WHOLE_BYTES {
+        printed_standing
+    } else {
+        String::new()
+    };
     super::prewarm::maybe_spawn(&cwd);
     super::write_context_and_notice_for_input(
         &input,
@@ -309,9 +363,21 @@ pub async fn handle() -> Result<()> {
             .as_ref()
             .map(super::credit_notice::user_message),
     )?;
+    // Only after the text is written, and never waiting long on the record:
+    // the session's standing window starts over, with what was printed above
+    // as delivered. A record that cannot be made leaves the next prompt
+    // delivered in full. (Codex and the named clients reset before it.)
+    if !codex && named.is_none() {
+        super::mid_run_notices::restart_prompt_standing_window(&input, &cwd, &printed_standing);
+    }
 
     Ok(())
 }
+
+/// The longest session-start text whose standing lines count as delivered
+/// (bytes): the size Codex is known to pass to the model whole. Above it the
+/// first prompt repeats them.
+const SHOWN_WHOLE_BYTES: usize = 10_000;
 
 /// `text` with ContextStream's tools named as a client that lists them
 /// without Claude Code's `mcp__contextstream__` prefix names them.
@@ -321,7 +387,9 @@ pub(super) fn without_claude_tool_prefix(text: &str) -> String {
 
 /// Include the linked project in the suggested `init` call so the agent can
 /// use it directly without looking up the repository URL.
-fn linked_init_line(cwd: &str, config: &ApiConfig) -> Option<String> {
+///
+/// A session that loaded the rules gets the call and that one fact about it.
+fn linked_init_line(cwd: &str, config: &ApiConfig, rules_loaded: bool) -> Option<String> {
     let id = |value: &Option<String>| {
         value
             .as_deref()
@@ -334,15 +402,22 @@ fn linked_init_line(cwd: &str, config: &ApiConfig) -> Option<String> {
     if cwd.trim().is_empty() || cwd.contains(['"', '`', '\n', '\\']) {
         return None;
     }
-    Some(format!(
-        "This folder is linked to a project. Start with exactly this call: `mcp__contextstream__init(folder_path=\"{cwd}\", workspace_id=\"{workspace}\", project_id=\"{project}\", context_hint=\"<the user's message>\")`. With the project id, `repository_url` and a `git remote` call are not needed."
-    ))
+    let call = format!(
+        "`mcp__contextstream__init(folder_path=\"{cwd}\", workspace_id=\"{workspace}\", project_id=\"{project}\", context_hint=\"<the user's message>\")`"
+    );
+    Some(if rules_loaded {
+        format!("Start with: {call}. No `repository_url` or `git remote` call is needed.")
+    } else {
+        format!(
+            "This folder is linked to a project. Start with exactly this call: {call}. With the project id, `repository_url` and a `git remote` call are not needed."
+        )
+    })
 }
 
 const CURSOR_REMOTE_CHECKS_HINT: &str = "\n\n⚡ Remote checks (MachineStream) are enabled for this account: wrap supported test, lint, type-check, and build shell commands with `contextstream-mcp run -- <command>` (e.g. `contextstream-mcp run -- npm test`).";
 /// The rule for where a check runs (`mcp_client::check_routing`), in one sentence, and what it asks of the agent:
 /// nothing but to write commands as it would anyway.
-const CLAUDE_REMOTE_CHECKS_HINT: &str = "\n\n⚡ Remote checks (MachineStream) are on for this account: a build, type check, lint or test goes to the hosted runner only when this machine cannot run it, has shown it is slow here, or has no warm build cache for it; everything else runs here as typed. Write commands as you normally would (chains with `&&` or `;` and pipes are fine), and do not skip a check because its toolchain is not installed here. When a check ran there, the result's last line says `[ran remotely: N s]`: that result stands, so do not run it again to confirm. `CONTEXTSTREAM_HOSTED_TOOLS=off` before a command keeps it here.";
+const CLAUDE_REMOTE_CHECKS_HINT: &str = "\n\n⚡ Remote checks (MachineStream) are on: write builds, type checks, lints and tests as usual (chains and pipes are fine), even with no toolchain here; the hosted runner takes what this machine cannot run, runs slowly or has no warm build cache for. A result ending `[ran remotely: N s]` stands: do not rerun it. `CONTEXTSTREAM_HOSTED_TOOLS=off` keeps a command here.";
 
 const SESSION_HINTS_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
 
@@ -699,7 +774,17 @@ fn lesson_already_shown(standing_rules: &str, title: &str) -> bool {
 /// The startup sections from `GET /api/v1/context`'s answer. A lesson already
 /// printed under Standing rules (`standing_rules`) is left out of the lessons
 /// section, so it shows once, and takes none of its places.
-fn render_initial_context(data: &Value, standing_rules: &str) -> Option<String> {
+///
+/// For the short text of a Claude Code session that loaded the rules
+/// (`rules_loaded`), the recent decisions are printed as for any session, and
+/// beyond the first three every decision the API flags as conflicting with
+/// another, with what it conflicts with. The closing paragraph on how to
+/// start is left to the rules, which say it.
+fn render_initial_context(
+    data: &Value,
+    standing_rules: &str,
+    rules_loaded: bool,
+) -> Option<String> {
     let mut sections = Vec::new();
 
     // Lessons
@@ -785,9 +870,23 @@ fn render_initial_context(data: &Value, standing_rules: &str) -> Option<String> 
         .or_else(|| data.get("decisions"))
         .and_then(|d| d.as_array())
     {
+        // The first three, and with the short text every further decision
+        // the API flags as conflicting with another: nothing says the prompt
+        // hook's own answer will carry it, and it is to be acted on.
+        let decisions: Vec<&Value> = decisions
+            .iter()
+            .enumerate()
+            .filter(|(index, decision)| {
+                *index < 3
+                    || (rules_loaded
+                        && mcp_tools::domains::grounding::decision_conflict_note(decision)
+                            .is_some())
+            })
+            .map(|(_, decision)| decision)
+            .collect();
         if !decisions.is_empty() {
             let mut text = String::from("## \u{1f4dd} Recent Decisions\n");
-            for decision in decisions.iter().take(3) {
+            for decision in decisions {
                 let title = decision
                     .get("title")
                     .and_then(|t| t.as_str())
@@ -806,6 +905,9 @@ fn render_initial_context(data: &Value, standing_rules: &str) -> Option<String> 
         return None;
     }
 
+    if rules_loaded {
+        return Some(sections.join("\n"));
+    }
     sections.push("\n---\nOn the first message in a new session call `mcp__contextstream__init(...)` with `context_hint` set to the message: that grounds it, so no `mcp__contextstream__context` call is needed for it. From the second message on, call `mcp__contextstream__context(user_message=\"...\")` first.".to_string());
 
     Some(sections.join("\n"))
@@ -842,9 +944,10 @@ fn standing_rules_body(config: &ApiConfig, session_id: &str, cwd: &str, cursor: 
     Value::Object(body)
 }
 
-/// The prompt hook's standing rules, for a session that starts, resumes or was
-/// just compacted. None when the API is unreachable or has none.
-async fn fetch_standing_rules(
+/// The hook context the API answers a session start with: the text the prompt
+/// hook gets, from which this hook prints the standing rules
+/// ([`standing_rule_lines`]). None when the API is unreachable.
+async fn fetch_hook_context(
     config: &ApiConfig,
     session_id: &str,
     cwd: &str,
@@ -864,7 +967,19 @@ async fn fetch_standing_rules(
         return None;
     }
     let data: Value = response.json().await.ok()?;
-    standing_rule_lines(data.get("data")?.get("context")?.as_str()?)
+    Some(data.get("data")?.get("context")?.as_str()?.to_string())
+}
+
+/// The lines of the API's hook context that a session holds once this hook
+/// has written its text, in the shape the prompt hook will meet them again:
+/// the standing rules printed here, and nothing else. A line this hook does
+/// not print is the prompt hook's to deliver.
+fn lines_the_session_holds(hook_context: &str) -> String {
+    standing_rule_groups(hook_context)
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Tags of the lines that hold on every turn.
@@ -876,6 +991,22 @@ const STANDING_RULE_TAGS: [&str; 3] = ["[COACHING]", "[PREFERENCE]", "[LESSONS_W
 /// lesson twice), under one header. Everything else in that answer (the core
 /// reminder, decisions, notices) this hook prints already or is per prompt.
 fn standing_rule_lines(context: &str) -> Option<String> {
+    let lines: Vec<&str> = standing_rule_groups(context)
+        .into_iter()
+        .flatten()
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "\n## Standing rules (hold on every turn, whatever the task)\n{}\n",
+        lines.join("\n")
+    ))
+}
+
+/// Each standing rule of `context` once: its tagged line and the `- ` lines
+/// that continue it.
+fn standing_rule_groups(context: &str) -> Vec<Vec<&str>> {
     let mut groups: Vec<Vec<&str>> = Vec::new();
     let mut open = false;
     for line in context.lines() {
@@ -895,18 +1026,10 @@ fn standing_rule_lines(context: &str) -> Option<String> {
         }
     }
     let mut seen = std::collections::HashSet::new();
-    let lines: Vec<&str> = groups
+    groups
         .into_iter()
         .filter(|group| seen.insert(group.clone()))
-        .flatten()
-        .collect();
-    if lines.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "\n## Standing rules (hold on every turn, whatever the task)\n{}\n",
-        lines.join("\n")
-    ))
+        .collect()
 }
 
 async fn fetch_restore_context(
@@ -1108,7 +1231,7 @@ mod tests {
                 {"title": "Run migrations only on the remote host", "prevention": "use the lane", "severity": "high"}
             ]
         });
-        let context = render_initial_context(&data, &standing).expect("startup context");
+        let context = render_initial_context(&data, &standing, false).expect("startup context");
         let printed = format!("{standing}{context}");
         assert_eq!(
             printed
@@ -1122,7 +1245,7 @@ mod tests {
 
         // Without Standing rules (an older API, or the hook answer failed), the
         // lessons section shows every lesson as before.
-        let alone = render_initial_context(&data, "").expect("startup context");
+        let alone = render_initial_context(&data, "", false).expect("startup context");
         assert!(alone.contains("**Text the owner will paste goes as plain lines**"));
         assert!(alone.contains("**Run migrations only on the remote host**"));
         // A title that only starts another lesson's line is not that lesson.
@@ -1177,6 +1300,100 @@ mod tests {
         assert!(!is_noise_lesson(&lesson));
     }
 
+    /// With the rules loaded, the startup context keeps the decisions and
+    /// leaves the how-to-start paragraph to the rules. Beyond the first three
+    /// decisions it names every one that is flagged as conflicting.
+    #[test]
+    fn a_session_with_the_rules_loaded_keeps_its_decisions_and_gets_no_start_paragraph_here() {
+        let data = json!({
+            "lessons": [{"title": "Check the replica first", "prevention": "Run the check.", "severity": "high"}],
+            "recent_decisions": [{"title": "Retry three times"}],
+        });
+        let without = render_initial_context(&data, "", false).expect("startup context");
+        assert!(without.contains("Retry three times") && without.contains("On the first message"));
+        let with = render_initial_context(&data, "", true).expect("startup context");
+        assert!(with.contains("Check the replica first"), "{with}");
+        assert!(with.contains("Retry three times"), "{with}");
+        assert!(!with.contains("On the first message"), "{with}");
+
+        let flagged = |number: usize| {
+            json!({"title": format!("Flagged {number}"), "possible_conflicts": [
+                {"summary": format!("Earlier rule {number}"), "relation": "contradicts"}
+            ]})
+        };
+        let many = json!({"recent_decisions": [
+            {"title": "Ordinary 1"}, {"title": "Ordinary 2"}, {"title": "Ordinary 3"},
+            {"title": "Ordinary 4"}, flagged(1), flagged(2), flagged(3), flagged(4),
+        ]});
+        let with = render_initial_context(&many, "", true).expect("startup context");
+        for number in 1..=4 {
+            assert!(
+                with.contains(&format!("Flagged {number}"))
+                    && with.contains(&format!("Earlier rule {number}")),
+                "{with}"
+            );
+        }
+        assert!(
+            with.contains("Ordinary 3") && !with.contains("Ordinary 4"),
+            "{with}"
+        );
+        // Without the short text, the first three and no more, as before.
+        let without = render_initial_context(&many, "", false).expect("startup context");
+        assert!(without.contains("Ordinary 3"), "{without}");
+        assert!(!without.contains("Flagged 1"), "{without}");
+    }
+
+    /// What the prompt hook is told the session holds: the standing rules this
+    /// hook prints, and no line it does not print.
+    #[test]
+    fn the_session_holds_exactly_the_standing_rules_this_hook_prints() {
+        let hook = "[CONTEXTSTREAM] Default: call context(user_message=\"...\") first.\n[PREFERENCE] style: plain\n[LESSONS_WARNING] Check the replica first\n[DECISION] (today old) Retry three times\n[HOOK CONTEXT] Reuse the same session_id.\n[COACHING] You have corrected the agent on these before:\n- Small commits\n- No force pushes";
+        let standing = "[PREFERENCE] style: plain\n[LESSONS_WARNING] Check the replica first\n[COACHING] You have corrected the agent on these before:\n- Small commits\n- No force pushes";
+        let held = lines_the_session_holds(hook);
+        assert_eq!(held, standing);
+        // Every held line is in the text this hook prints.
+        let printed = standing_rule_lines(hook).expect("standing rules");
+        for line in held.lines() {
+            assert!(printed.contains(line), "{line} is held but not printed");
+        }
+        assert_eq!(lines_the_session_holds(""), "");
+    }
+
+    /// With the rules loaded, a decision flagged as conflicting is still named.
+    #[test]
+    fn a_conflicting_decision_is_named_at_session_start_with_the_rules_loaded() {
+        let data = json!({"recent_decisions": [
+            {"title": "Plain decision"},
+            {"title": "Retry three times", "possible_conflicts": [{"summary": "Never retry a payment job", "relation": "contradicts"}]},
+        ]});
+        let with = render_initial_context(&data, "", true).expect("the conflict");
+        assert!(
+            with.contains("Retry three times") && with.contains("Never retry a payment job"),
+            "{with}"
+        );
+        // The decision without a conflict is named as it always was.
+        assert!(with.contains("Plain decision"), "{with}");
+    }
+
+    /// The remote-checks paragraph was 603 bytes; it says the same in 371.
+    #[test]
+    fn the_remote_checks_hint_keeps_what_it_asks_in_under_380_bytes() {
+        assert!(
+            CLAUDE_REMOTE_CHECKS_HINT.len() <= 380,
+            "{}",
+            CLAUDE_REMOTE_CHECKS_HINT.len()
+        );
+        for kept in [
+            "Remote checks (MachineStream) are on",
+            "as usual (chains and pipes are fine)",
+            "even with no toolchain here",
+            "`[ran remotely: N s]` stands: do not rerun it",
+            "`CONTEXTSTREAM_HOSTED_TOOLS=off` keeps a command here",
+        ] {
+            assert!(CLAUDE_REMOTE_CHECKS_HINT.contains(kept), "{kept}");
+        }
+    }
+
     #[test]
     fn a_linked_folder_gets_the_init_call_with_its_real_values() {
         let workspace = "550e8400-e29b-41d4-a716-446655440000";
@@ -1187,8 +1404,12 @@ mod tests {
             workspace_id: workspace.map(str::to_string),
             project_id: project.map(str::to_string),
         };
-        let line = linked_init_line("/work/gitea", &config(Some(workspace), Some(project)))
-            .expect("a linked folder");
+        let line = linked_init_line(
+            "/work/gitea",
+            &config(Some(workspace), Some(project)),
+            false,
+        )
+        .expect("a linked folder");
         assert!(
             line.contains(&format!(
                 "`mcp__contextstream__init(folder_path=\"/work/gitea\", workspace_id=\"{workspace}\", project_id=\"{project}\", context_hint=\"<the user's message>\")`"
@@ -1204,27 +1425,36 @@ mod tests {
             line.contains("a `git remote` call are not needed"),
             "{line}"
         );
+        // A session that loaded the rules gets the call and nothing around it.
+        let short = linked_init_line("/work/gitea", &config(Some(workspace), Some(project)), true)
+            .expect("a linked folder");
+        assert_eq!(
+            short,
+            format!(
+                "Start with: `mcp__contextstream__init(folder_path=\"/work/gitea\", workspace_id=\"{workspace}\", project_id=\"{project}\", context_hint=\"<the user's message>\")`. No `repository_url` or `git remote` call is needed."
+            )
+        );
 
         // Not linked, or ids that are not ids: the generic workflow stands alone.
         assert_eq!(
-            linked_init_line("/work/gitea", &config(Some(workspace), None)),
+            linked_init_line("/work/gitea", &config(Some(workspace), None), false),
             None
         );
         assert_eq!(
-            linked_init_line("/work/gitea", &config(None, Some(project))),
+            linked_init_line("/work/gitea", &config(None, Some(project)), false),
             None
         );
         assert_eq!(
-            linked_init_line("/work/gitea", &config(Some("<id>"), Some(project))),
+            linked_init_line("/work/gitea", &config(Some("<id>"), Some(project)), false),
             None
         );
         assert_eq!(
-            linked_init_line("", &config(Some(workspace), Some(project))),
+            linked_init_line("", &config(Some(workspace), Some(project)), false),
             None
         );
         // A folder name that would end the quoting is never written into a call.
         assert_eq!(
-            linked_init_line("/work/a\"b", &config(Some(workspace), Some(project))),
+            linked_init_line("/work/a\"b", &config(Some(workspace), Some(project)), false),
             None
         );
     }
@@ -1255,11 +1485,12 @@ mod tests {
         // The rule in one sentence, and nothing that makes the agent write
         // its commands differently.
         assert!(
-            claude_hint.contains("goes to the hosted runner only when this machine cannot run it, has shown it is slow here, or has no warm build cache for it"),
+            claude_hint
+                .contains("the hosted runner takes what this machine cannot run, runs slowly or has no warm build cache for"),
             "{claude_hint}"
         );
         assert!(
-            claude_hint.contains("chains with `&&` or `;` and pipes are fine"),
+            claude_hint.contains("as usual (chains and pipes are fine)"),
             "{claude_hint}"
         );
         assert!(

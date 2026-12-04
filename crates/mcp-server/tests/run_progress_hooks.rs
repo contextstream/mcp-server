@@ -804,14 +804,16 @@ fn a_local_servers_words_are_enough_to_start_keep_alive_and_end_a_run() {
     let session = Session::new("host-session-a", SESSION_A);
     let key = session.key(TICKET_A);
 
-    // A local server answers in text only: `init` names the session on a line.
+    // A local server answers in text only: `init` names the session on the
+    // scope line its text ends with.
     let identity = json!({"session": SESSION_A, "agent": session.agent()});
     sandbox.tool_words(
         &session,
         "init",
         json!({"folder_path": sandbox.repo}),
         &format!(
-            "Session ready for workspace: Testing\nResolved workspace_id: {WORKSPACE}\nLive progress identity (read by ContextStream's hooks; nothing for you to do): {identity}\n\n[ACCOUNT_CONTEXT]"
+            "Session ready for workspace: Testing\nResolved workspace_id: {WORKSPACE}\n\n[ACCOUNT_CONTEXT]\n\n{}",
+            words_scope_line(&identity)
         ),
     );
     sandbox.tool_words(
@@ -1189,7 +1191,8 @@ fn a_local_servers_words_are_enough_for_signs_of_life() {
         "init",
         json!({"folder_path": sandbox.repo}),
         &format!(
-            "Session ready for workspace: Testing\nResolved workspace_id: {WORKSPACE}\nLive progress identity (read by ContextStream's hooks; nothing for you to do): {identity}\n\n[ACCOUNT_CONTEXT]"
+            "Session ready for workspace: Testing\nResolved workspace_id: {WORKSPACE}\n\n[ACCOUNT_CONTEXT]\n\n{}",
+            words_scope_line(&identity)
         ),
     );
     let run_id = "66666666-6666-4666-8666-666666666666";
@@ -1806,4 +1809,16 @@ fn the_codex_hooks_send_and_write_nothing_as_shipped() {
         );
         assert!(!sandbox.state_dir().exists(), "{env:?}: state was written");
     }
+}
+
+/// The scope line a local server's `init` ends its text with, naming the
+/// test workspace and `identity` as the session's run identity.
+fn words_scope_line(identity: &Value) -> String {
+    mcp_tools::domains::scope_line::ScopeLine {
+        workspace_id: Some(WORKSPACE.to_string()),
+        progress: Some(identity.clone()),
+        ..Default::default()
+    }
+    .render()
+    .expect("a scope line")
 }

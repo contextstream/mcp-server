@@ -3907,7 +3907,7 @@ mod tests {
         ),
         (
             "init",
-            "78c147fd2ee34c808a5beae712d98750bb50ea2a00e04bdf407076464b78c5fc",
+            "1e39a5f053c429effeece07a41e269d3915c3944d7480636c3b126ca53732bb3",
         ),
         (
             "instruct",
@@ -5107,6 +5107,72 @@ mod tests {
             serde_json::to_vec_pretty(&surfaces).expect("serialize surfaces"),
         )
         .expect("write tool surfaces");
+    }
+
+    /// The definition of each tool loaded from the start (name, description
+    /// and input schema, as `tools/list` sends them) is read again by every
+    /// model call of every session. Each has a budget in o200k tokens for the
+    /// whole definition and for its description; 1.0.140's sizes are beside
+    /// them. Printed with `--nocapture`.
+    #[test]
+    fn each_always_loaded_tool_definition_stays_within_its_token_budget() {
+        // (tool, definition budget, description budget). 1.0.140 had
+        // search 805 / 127, session_capture 462 / 14, context 396 / 34 and
+        // init 395 / 43; init has since gained `detail`, and its two include
+        // arguments say what leaving them out does.
+        const BUDGETS: [(&str, usize, usize); 4] = [
+            ("context", 400, 36),
+            ("init", 426, 45),
+            ("search", 718, 90),
+            ("session_capture", 450, 14),
+        ];
+        let tokens = |text: &str| {
+            mcp_tools::wire_tokens::warm_o200k();
+            mcp_tools::wire_tokens::measure_utf8(text.as_bytes(), "tool_definition_budget")
+                .expect("the o200k tokenizer is warm")
+                .exact_tokens
+        };
+        let registry = test_registry(Config::default());
+        let tools = contextstream_tools_list(&registry, None);
+        assert_eq!(
+            BUDGETS.map(|(name, _, _)| name).to_vec(),
+            {
+                let mut loaded = ALWAYS_LOADED_TOOLS.to_vec();
+                loaded.sort_unstable();
+                loaded
+            },
+            "every always-loaded tool has a budget"
+        );
+        let mut over = Vec::new();
+        let mut total = 0;
+        for (name, definition_budget, description_budget) in BUDGETS {
+            let tool = tool_by_name(&tools, name);
+            let definition = serde_json::json!({
+                "name": tool["name"],
+                "description": tool["description"],
+                "inputSchema": tool["inputSchema"],
+            })
+            .to_string();
+            let definition_tokens = tokens(&definition);
+            let description_tokens = tokens(tool["description"].as_str().expect("description"));
+            total += definition_tokens;
+            println!(
+                "{name}: definition {definition_tokens} o200k tokens ({} bytes), description {description_tokens}\n{definition}",
+                definition.len()
+            );
+            if definition_tokens > definition_budget {
+                over.push(format!(
+                    "{name}: definition {definition_tokens} tokens, budget {definition_budget}"
+                ));
+            }
+            if description_tokens > description_budget {
+                over.push(format!(
+                    "{name}: description {description_tokens} tokens, budget {description_budget}"
+                ));
+            }
+        }
+        println!("always-loaded tool definitions: {total} o200k tokens");
+        assert!(over.is_empty(), "{}", over.join("\n"));
     }
 
     #[test]

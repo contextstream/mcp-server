@@ -1825,9 +1825,10 @@ pub fn run_key_for(given: Option<&str>, session: &str, ticket_id: Option<Uuid>) 
     run_key_of(given, session, ticket_id)
 }
 
-/// How `init`'s text names the session for ContextStream's hooks: this label,
-/// a colon, and the `run_progress` object on the same line. A local server's
-/// answers reach a hook as text only, so the hooks read it there.
+/// The label of the line on which earlier versions of `init` named the
+/// session for ContextStream's hooks. `init` no longer writes it: the run
+/// identity is the `progress` value of the scope line its text ends with
+/// (`super::scope_line`), the only line of that text the hooks read.
 pub const IDENTITY_LINE: &str =
     "Live progress identity (read by ContextStream's hooks; nothing for you to do)";
 

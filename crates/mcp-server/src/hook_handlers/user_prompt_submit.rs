@@ -485,8 +485,15 @@ pub async fn handle() -> Result<()> {
     } else {
         detect_editor(&input)
     };
-    // The person spoke: this session's waiting runs are at work again.
-    super::run_progress::prompt_submitted(&input, &extract_cwd(&input));
+    // The person spoke: this session's waiting runs are at work again. The
+    // record waits for the run's state within the hook's budget (Codex,
+    // Droid, Qwen Code, Gemini CLI, Copilot CLI and Kimi Code: as long as it
+    // takes, as before).
+    super::run_progress::prompt_submitted_within(
+        &input,
+        &extract_cwd(&input),
+        super::mid_run_notices::hook_state_wait(&input),
+    );
 
     if std::env::var("CONTEXTSTREAM_REMINDER_ENABLED")
         .map(|v| v == "false")
@@ -724,9 +731,16 @@ pub async fn handle() -> Result<()> {
     if codex {
         combined = super::session_start::without_claude_tool_prefix(&combined);
     }
+    // Everything this prompt would have carried is in the session already
+    // (the session-start hook printed it a moment ago): nothing is added.
+    // Only for Claude Code, whose session-start hook records what it printed;
+    // Codex, the clients with hook names of their own and the other editors
+    // are written their text as before.
+    let may_be_empty = matches!(editor, EditorFormat::Claude) && !codex && named.is_none();
+    let combined = Some(combined).filter(|text| !may_be_empty || !text.trim().is_empty());
     write_editor_output(
         editor,
-        Some(combined),
+        combined,
         credit_notice
             .as_ref()
             .map(super::credit_notice::user_message),

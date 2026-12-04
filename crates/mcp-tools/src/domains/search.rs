@@ -2197,6 +2197,7 @@ fn bounded_caveats(source: &Value, max_chars: usize) -> serde_json::Map<String, 
         "literal_match",
         "paths_note",
         "count_note",
+        "page_note",
         "searched_also",
         "linked_workspaces",
         "related_projects_skipped",
@@ -8866,18 +8867,26 @@ fn format_verified_keyword_line_row(
 /// What the first line of an exact-text answer that does not hold every row
 /// adds: the offset and limit of the next call. It asks for no more than one
 /// answer carries ([`EXACT_TEXT_FIRST_PAGE_ROWS`]), so the rest comes in one
-/// call only when it is that many or fewer, and the line says which.
-fn exact_rows_rest_clause(total: i64, next: i64) -> Option<String> {
+/// call only when it is that many or fewer, and the line says which. Only an
+/// answer whose total is exact says how many are left: a lower bound says
+/// at least that many, and a page lane says only that more rows may follow.
+fn exact_rows_rest_clause(lane: AnswerLane, total: i64, next: i64) -> Option<String> {
     let rest = total - next;
-    if rest <= 0 || next <= 0 {
+    if next <= 0 {
         return None;
     }
     let most = EXACT_TEXT_FIRST_PAGE_ROWS;
-    Some(if rest <= most {
-        format!("The other {rest}: offset={next}, limit={rest}.")
-    } else {
-        format!("The next {most} of the other {rest}: offset={next}, limit={most}.")
-    })
+    match lane {
+        AnswerLane::Page => Some(format!("More rows may follow: offset={next}.")),
+        _ if rest <= 0 => None,
+        _ if count_is_lower_bound(lane) => Some(format!(
+            "At least {rest} more: offset={next}, limit={most}."
+        )),
+        _ if rest <= most => Some(format!("The other {rest}: offset={next}, limit={rest}.")),
+        _ => Some(format!(
+            "The next {most} of the other {rest}: offset={next}, limit={most}."
+        )),
+    }
 }
 
 fn normalize_paths_output(result: &mut SearchResponse) {
@@ -8950,34 +8959,6 @@ fn normalize_paths_output(result: &mut SearchResponse) {
         .collect();
     result.total = Some(result.paths.len() as i64);
     result.count = Some(result.paths.len() as i64);
-}
-
-/// The indexed root of `project` for a local session in `session_folder`:
-/// from that folder upward, the nearest folder whose own
-/// `.contextstream/config.json` binds exactly that folder (its
-/// `checkout_root`) to `project`. The walk stops at the first folder that
-/// holds a `.git` entry (a directory, or the file of a worktree): unless that
-/// folder is itself the bound one, the root is not known, and `None` is
-/// returned. A line row's index path is relative to this root, never to a
-/// subfolder the session happens to be in.
-fn bound_checkout_root(session_folder: &str, project: Uuid) -> Option<PathBuf> {
-    let mut folder = PathBuf::from(session_folder.trim());
-    loop {
-        if folder_binds_project(&folder, project) {
-            return Some(folder);
-        }
-        if std::fs::symlink_metadata(folder.join(".git")).is_ok() || !folder.pop() {
-            return None;
-        }
-    }
-}
-
-/// Whether `folder` is bound to `project` exactly as `init` binds it: its own
-/// `.contextstream/config.json` names this folder and the project, and holds
-/// this machine's identity of the checkout (a copied, committed or linked
-/// config is refused).
-fn folder_binds_project(folder: &Path, project: Uuid) -> bool {
-    mcp_session::auto_init::checkout_binding_workspace(&folder.to_string_lossy(), project).is_some()
 }
 
 /// The answer as the verbose text shows it after its rows: the settled
@@ -11313,95 +11294,222 @@ fn strict_results_header(
     format!("{counted} for \"{query}\" ({mode}{timing})\n")
 }
 
-/// What the total of a `paths` answer of line rows counts: the literal
-/// scan pages such a request by file and totals files; refactor totals usage
-/// lines. The API's pattern lane (a one-token regex or glob sent to
-/// exhaustive) returns one page of rows at most: its total is the rows on
-/// that page, capped at the request's limit, with no next page, and most of
-/// them are not checked against the pattern. Its total is no count of matches.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PathsTotal {
-    Files,
-    /// `at_least`: the API marks the total as a lower bound (its scan
-    /// stopped at a budget).
-    UsageLines {
-        at_least: bool,
-    },
-    PatternPage,
+/// Which lane of the API produced an exhaustive or refactor answer, and what
+/// its total is worth, read from the answer itself (its account of a scan,
+/// its reasons, its lower-bound marks), never from the mode a request named.
+/// The refactor lane's own answer carries no mark of its own: it is the one
+/// that answers a bare identifier (the API keeps such a query on its lane)
+/// with no other lane's account.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AnswerLane {
+    /// The literal scan: its account (`literal_match`) and a scan reason.
+    /// `complete`: the account says every indexed file was read and the
+    /// count is not marked as a lower bound; `files`: the account's count of
+    /// the files that hold the text.
+    LiteralScan { complete: bool, files: Option<i64> },
+    /// The refactor lane's usage lines. `lower_bound`: the answer marks its
+    /// total as a lower bound (a `*_lower_bound` reason, a lower-bound count
+    /// or a cursor).
+    RefactorLines { lower_bound: bool },
+    /// One page of rows from the pattern lane or a ranked search (also a
+    /// refactor request the API rerouted to one): its total counts that page
+    /// at most, and its rows are not all checked against the query.
+    Page,
 }
 
-/// What a `count` answer of the pattern lane says of its number: the rows
-/// of its one page, capped at the request's limit, not all checked.
-const PATTERN_COUNT_NOTE: &str = "counted on one page of a pattern search, not all checked against the pattern; for every line, search the literal text in quotes with mode=\"exhaustive\" and output_format=\"count\"";
+/// The lane an exhaustive or refactor answer came from (see [`AnswerLane`]).
+fn answer_lane(result: &SearchResponse, executed_mode: SearchMode, query: &str) -> AnswerLane {
+    let reason = result.fallback_reason.as_deref().unwrap_or_default();
+    let scan_reason = reason.starts_with("exact_literal")
+        || reason.starts_with("literal_fragment")
+        || reason.starts_with("literal_scan");
+    if let Some(account) = result.literal_match.as_ref().filter(|_| scan_reason) {
+        let complete = account.get("complete").and_then(Value::as_bool) == Some(true)
+            && result.count_is_lower_bound != Some(true);
+        let files = account.get("files").and_then(Value::as_i64);
+        return AnswerLane::LiteralScan { complete, files };
+    }
+    if executed_mode == SearchMode::Refactor
+        && result.literal_match.is_none()
+        && is_api_bare_identifier(query)
+    {
+        let lower_bound = result.count_is_lower_bound == Some(true)
+            || result.next_cursor.is_some()
+            || reason
+                .split('+')
+                .any(|part| part.trim().ends_with("lower_bound"));
+        return AnswerLane::RefactorLines { lower_bound };
+    }
+    AnswerLane::Page
+}
 
-/// The first line of a `count` answer of the pattern lane: the rows it
-/// counted, and what they are.
-fn pattern_count_header(rows: i64, query: &str, mode: &str, query_time_ms: Option<i64>) -> String {
+/// The format a count sentence is for: rows (no format named, `minimal`,
+/// `full`), `paths` or `count`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CountFormat {
+    Rows,
+    Paths,
+    Count,
+}
+
+/// What a page lane says of itself after its count.
+const PAGE_LANE_NOTE: &str = "one page of rows, not all checked against the query; for every line, search the literal text in quotes with mode=\"exhaustive\"";
+
+/// [`PAGE_LANE_NOTE`] for a `count` answer.
+const PAGE_LANE_COUNT_NOTE: &str = "one page of rows, not all checked against the query; for every line, search the literal text in quotes with mode=\"exhaustive\" and output_format=\"count\"";
+
+/// What one count sentence is about.
+struct CountSentence<'a> {
+    lane: AnswerLane,
+    format: CountFormat,
+    /// The rows or paths the answer lists.
+    shown: usize,
+    /// The answer's total (a `count` answer: its count).
+    total: i64,
+    /// A `paths` answer whose paths the tool took from rows (the API paged
+    /// the request by line, not by file).
+    paths_from_rows: bool,
+    query: &'a str,
+    mode: &'a str,
+    query_time_ms: Option<i64>,
+}
+
+/// The one place that says how many an exhaustive or refactor answer holds,
+/// in every format, for the compact answer's first line (and so the complete
+/// answer's header): "in all", "every" and "N matches" only when the answer
+/// states its total complete and exact for the unit named; "at least" on a
+/// lower bound; "one page of rows, not all checked" on a page lane. Ends
+/// with a new line.
+fn count_sentence(sentence: &CountSentence<'_>) -> String {
+    let CountSentence {
+        lane,
+        format,
+        shown,
+        total,
+        paths_from_rows,
+        query,
+        mode,
+        query_time_ms,
+    } = *sentence;
     let timing = query_time_ms
         .map(|ms| format!(", {ms} ms"))
         .unwrap_or_default();
-    let noun = if rows == 1 { "row" } else { "rows" };
-    format!("{rows} {noun} for \"{query}\" ({mode}{timing}): {PATTERN_COUNT_NOTE}\n")
+    let place = format!("for \"{query}\" ({mode}{timing})");
+    let plural = |n: i64, one: &str, many: &str| {
+        if n == 1 {
+            one.to_string()
+        } else {
+            many.to_string()
+        }
+    };
+    let shown = shown as i64;
+    let exact = match lane {
+        AnswerLane::LiteralScan { complete, .. } => complete,
+        AnswerLane::RefactorLines { lower_bound } => !lower_bound,
+        AnswerLane::Page => false,
+    };
+    let at_least = if exact { "" } else { "at least " };
+    let line = match (lane, format) {
+        (AnswerLane::Page, CountFormat::Rows) => format!(
+            "{shown} {} {place}: {PAGE_LANE_NOTE}",
+            plural(shown, "row", "rows")
+        ),
+        (AnswerLane::Page, CountFormat::Paths) => format!(
+            "{shown} {} {place}: the files of {PAGE_LANE_NOTE}",
+            plural(shown, "file", "files")
+        ),
+        (AnswerLane::Page, CountFormat::Count) => format!(
+            "{total} {} {place}: counted on {PAGE_LANE_COUNT_NOTE}",
+            plural(total, "row", "rows")
+        ),
+        (_, CountFormat::Count) => {
+            let counted = format!("{total} {}", plural(total, "match", "matches"));
+            if exact {
+                format!("{counted} {place}")
+            } else {
+                format!("At least {counted} {place}")
+            }
+        }
+        (_, CountFormat::Rows) => {
+            if shown > 0 && shown < total {
+                format!("{shown} of {at_least}{total} results {place}")
+            } else {
+                format!("{at_least}{total} results {place}")
+            }
+        }
+        (AnswerLane::RefactorLines { .. }, CountFormat::Paths) => {
+            let lines = plural(total, "usage line", "usage lines");
+            let files = plural(shown, "file", "files");
+            if exact {
+                format!("{shown} {files} {place}, with {total} {lines} in all")
+            } else {
+                format!("{shown} {files} {place}, with at least {total} {lines}")
+            }
+        }
+        (AnswerLane::LiteralScan { files, .. }, CountFormat::Paths) => {
+            // The files holding the text: the scan's account says, else the
+            // total of a request the API paged by file.
+            match files.or((!paths_from_rows).then_some(total)) {
+                Some(files) if shown > 0 && shown < files => format!(
+                    "{shown} of {at_least}{files} {} {place}",
+                    plural(files, "file", "files")
+                ),
+                Some(files) => format!(
+                    "{at_least}{files} {} {place}",
+                    plural(files, "file", "files")
+                ),
+                None => {
+                    let lines = plural(total, "matching line", "matching lines");
+                    let files = plural(shown, "file", "files");
+                    if exact {
+                        format!("{shown} {files} {place}, with {total} {lines} in all")
+                    } else {
+                        format!("{shown} {files} {place}, with at least {total} {lines}")
+                    }
+                }
+            }
+        }
+    };
+    format!("{line}\n")
 }
 
-/// A note of the structured half, from a first-line note: a sentence.
-fn structured_note(note: &str) -> String {
-    let mut note = note.to_string();
+/// The complete answer's header for the same count: [`count_sentence`]
+/// after the mark the complete answer opens with.
+fn count_sentence_complete_answer(sentence: &CountSentence<'_>) -> String {
+    format!("\u{1f50d} {}:\n\n", count_sentence(sentence).trim_end())
+}
+
+/// What the structured half says beside the count: a page lane's note
+/// (`paths_note`, `count_note` or `page_note`) when the answer has rows.
+fn count_note(
+    lane: AnswerLane,
+    format: CountFormat,
+    has_rows: bool,
+) -> Option<(&'static str, String)> {
+    if lane != AnswerLane::Page || !has_rows {
+        return None;
+    }
+    let (key, note) = match format {
+        CountFormat::Paths => ("paths_note", format!("the files of {PAGE_LANE_NOTE}")),
+        CountFormat::Count => ("count_note", format!("counted on {PAGE_LANE_COUNT_NOTE}")),
+        CountFormat::Rows => ("page_note", PAGE_LANE_NOTE.to_string()),
+    };
+    let mut note = note;
     if let Some(first) = note.get_mut(..1) {
         first.make_ascii_uppercase();
     }
-    format!("{note}.")
+    Some((key, format!("{note}.")))
 }
 
-/// What a `paths` answer of the pattern lane says of itself.
-const PATTERN_PAGE_NOTE: &str = "the files of one page of a pattern search, whose rows are not all checked against the pattern; for every line, search the literal text in quotes with mode=\"exhaustive\"";
-
-/// The first line of a `paths` answer of exhaustive or refactor rows, one
-/// unit to a count: files against files ("5 of 12 files"), or the files it
-/// lists and, apart and named, what the total counts.
-fn line_rows_paths_header(
-    files: usize,
-    total: i64,
-    unit: PathsTotal,
-    query: &str,
-    mode: &str,
-    query_time_ms: Option<i64>,
-) -> String {
-    let timing = query_time_ms
-        .map(|ms| format!(", {ms} ms"))
-        .unwrap_or_default();
-    let file_noun = |n: i64| if n == 1 { "file" } else { "files" };
-    match unit {
-        PathsTotal::Files => {}
-        PathsTotal::UsageLines { at_least } => {
-            let noun = if total == 1 {
-                "usage line"
-            } else {
-                "usage lines"
-            };
-            let (before, after) = if at_least {
-                ("at least ", "")
-            } else {
-                ("", " in all")
-            };
-            return format!(
-                "{files} {} for \"{query}\" ({mode}{timing}), with {before}{total} {noun}{after}\n",
-                file_noun(files as i64)
-            );
-        }
-        PathsTotal::PatternPage => {
-            return format!(
-                "{files} {} for \"{query}\" ({mode}{timing}): {PATTERN_PAGE_NOTE}\n",
-                file_noun(files as i64)
-            );
-        }
-    }
-    let counted = if files > 0 && (files as i64) < total {
-        format!("{files} of {total} {}", file_noun(total))
-    } else {
-        format!("{total} {}", file_noun(total))
-    };
-    format!("{counted} for \"{query}\" ({mode}{timing})\n")
+/// Whether an answer's total is a lower bound, as its lane says.
+fn count_is_lower_bound(lane: AnswerLane) -> bool {
+    matches!(
+        lane,
+        AnswerLane::LiteralScan {
+            complete: false,
+            ..
+        } | AnswerLane::RefactorLines { lower_bound: true }
+    )
 }
 
 /// A compact answer with no rows: one line, and one hint at the mode that
@@ -16557,7 +16665,13 @@ impl SearchTool {
                     let root = if local_files_allowed {
                         resolved_project_id
                             .zip(session_folder_path.as_deref())
-                            .and_then(|(project, folder)| bound_checkout_root(folder, project))
+                            .and_then(|(project, folder)| {
+                                indexed_checkout_root(
+                                    Path::new(folder),
+                                    state.workspace_id,
+                                    project,
+                                )
+                            })
                             .map(|root| root.to_string_lossy().into_owned())
                     } else {
                         Some(fp.clone())
@@ -17313,6 +17427,9 @@ impl SearchTool {
             .as_deref()
             .map(|fmt| fmt.eq_ignore_ascii_case("paths"))
             .unwrap_or(false);
+        // Whether the API answered with paths (it paged the request by file)
+        // or the tool takes them from rows.
+        let api_sent_paths = !result.paths.is_empty();
         if requested_paths_output {
             if line_rows {
                 line_rows_paths_output(&mut result);
@@ -17410,27 +17527,41 @@ impl SearchTool {
         // `settle_line_rows` before either half is built.
         let exact_line_rows_text =
             matches!(executed_mode, SearchMode::Exhaustive | SearchMode::Refactor);
-        // A `paths` answer of line rows counts files, and what else its
-        // total counts apart.
-        let line_rows_paths = exact_line_rows_text && requested_paths_output && !count_only_output;
-        let paths_total = if executed_mode == SearchMode::Refactor {
-            PathsTotal::UsageLines {
-                at_least: result.count_is_lower_bound == Some(true)
-                    || result.fallback_reason.as_deref().is_some_and(|reason| {
-                        reason
-                            .split('+')
-                            .any(|part| part.trim().ends_with("lower_bound"))
-                    }),
-            }
-        } else if exact_rows_are_scanned_lines(&result, executed_mode, &input.query) {
-            PathsTotal::Files
+        // How many such an answer holds is said in one place, from the
+        // answer alone: the lane that answered and its marks
+        // (`count_sentence`), in every format and in both halves.
+        let line_lane =
+            exact_line_rows_text.then(|| answer_lane(&result, executed_mode, &input.query));
+        let count_format = if count_only_output {
+            CountFormat::Count
+        } else if requested_paths_output {
+            CountFormat::Paths
         } else {
-            PathsTotal::PatternPage
+            CountFormat::Rows
         };
-        // A `count` answer of the pattern lane counts one page's rows.
-        let pattern_count =
-            exact_line_rows_text && count_only_output && paths_total == PathsTotal::PatternPage;
-        let pattern_rows = result.count.or(result.total).unwrap_or(0).max(0);
+        let count_value = result.count.or(result.total).unwrap_or(0).max(0);
+        let answer_time = result.query_time_ms;
+        // `shown`: the rows the answer lists, or its paths for `paths`.
+        let count_words = |rows: usize, paths: usize| {
+            line_lane.map(|lane| CountSentence {
+                lane,
+                format: count_format,
+                shown: if count_format == CountFormat::Paths {
+                    paths
+                } else {
+                    rows
+                },
+                total: if count_format == CountFormat::Count {
+                    count_value
+                } else {
+                    total
+                },
+                paths_from_rows: !api_sent_paths,
+                query: &input.query,
+                mode: executed_mode.as_str(),
+                query_time_ms: answer_time,
+            })
+        };
         let line_row_display = match input.output_format.as_deref() {
             Some(format) if format.eq_ignore_ascii_case("full") => LineRowDisplay::Full,
             Some(_) => LineRowDisplay::Places,
@@ -17814,54 +17945,25 @@ impl SearchTool {
                     &timing,
                 ));
             } else if strict_answer {
-                let header = if pattern_count {
-                    pattern_count_header(
-                        pattern_rows,
-                        &input.query,
-                        executed_mode.as_str(),
-                        result.query_time_ms,
-                    )
-                } else if line_rows_paths {
-                    line_rows_paths_header(
-                        result.paths.len(),
-                        total,
-                        paths_total,
-                        &input.query,
-                        executed_mode.as_str(),
-                        result.query_time_ms,
-                    )
-                } else {
-                    strict_results_header(
-                        total,
-                        result.results.len().max(result.paths.len()),
-                        count_only_output,
-                        count_only_output && result.count_is_lower_bound == Some(true),
-                        &input.query,
-                        executed_mode.as_str(),
-                        result.query_time_ms,
-                    )
-                };
+                let header =
+                    if let Some(words) = count_words(result.results.len(), result.paths.len()) {
+                        count_sentence(&words)
+                    } else {
+                        strict_results_header(
+                            total,
+                            result.results.len().max(result.paths.len()),
+                            count_only_output,
+                            count_only_output && result.count_is_lower_bound == Some(true),
+                            &input.query,
+                            executed_mode.as_str(),
+                            result.query_time_ms,
+                        )
+                    };
                 strict_header_at = Some((text.len(), text.len() + header.len()));
                 text.push_str(&header);
-            } else if pattern_count {
-                let header = pattern_count_header(
-                    pattern_rows,
-                    &input.query,
-                    executed_mode.as_str(),
-                    result.query_time_ms,
-                );
-                text.push_str(&format!("\u{1f50d} {}:\n\n", header.trim_end()));
-            } else if line_rows_paths {
-                // The complete answer names each count's unit too.
-                let header = line_rows_paths_header(
-                    result.paths.len(),
-                    total,
-                    paths_total,
-                    &input.query,
-                    executed_mode.as_str(),
-                    result.query_time_ms,
-                );
-                text.push_str(&format!("\u{1f50d} {}:\n\n", header.trim_end()));
+            } else if let Some(words) = count_words(result.results.len(), result.paths.len()) {
+                // The complete answer says the same count.
+                text.push_str(&count_sentence_complete_answer(&words));
             } else {
                 text.push_str(&format!(
                     "\u{1f50d} {} results for \"{}\" ({} search{}):\n\n",
@@ -17943,9 +18045,7 @@ impl SearchTool {
                         // paths left out are: after these on a page that
                         // counts files, else on a smaller page.
                         let left = result.paths.len() - idx;
-                        if executed_mode == SearchMode::Exhaustive
-                            && paths_total == PathsTotal::PatternPage
-                        {
+                        if line_lane == Some(AnswerLane::Page) {
                             // The pattern lane pages by rows: no offset
                             // counted in files reaches these.
                             text.push_str(&format!(
@@ -18243,7 +18343,9 @@ impl SearchTool {
             // rows or paths it lists; an exact-text answer that does not hold
             // every row also says there the one call that returns the rest.
             let rest_clause = [
-                exact_rest_next.and_then(|next| exact_rows_rest_clause(total, next)),
+                line_lane.and_then(|lane| {
+                    exact_rest_next.and_then(|next| exact_rows_rest_clause(lane, total, next))
+                }),
                 exact_rows_cut_clause(exact_rows_cut, unfit_rows.len()),
             ]
             .into_iter()
@@ -18254,22 +18356,10 @@ impl SearchTool {
                 if text_listed.is_some() || rest_clause.is_some() {
                     let listed =
                         text_listed.unwrap_or(result.results.len().max(result.paths.len()));
-                    let mut header = if pattern_count {
-                        pattern_count_header(
-                            pattern_rows,
-                            &input.query,
-                            executed_mode.as_str(),
-                            result.query_time_ms,
-                        )
-                    } else if line_rows_paths {
-                        line_rows_paths_header(
-                            listed,
-                            total,
-                            paths_total,
-                            &input.query,
-                            executed_mode.as_str(),
-                            result.query_time_ms,
-                        )
+                    let paths_listed = text_listed.unwrap_or(result.paths.len());
+                    let rows_listed = text_listed.unwrap_or(result.results.len());
+                    let mut header = if let Some(words) = count_words(rows_listed, paths_listed) {
+                        count_sentence(&words)
                     } else {
                         strict_results_header(
                             total,
@@ -18373,14 +18463,18 @@ impl SearchTool {
         }
         // A pattern search's `paths` page says in the structured half too
         // that it is one page of rows not all checked.
-        if let Some(object) = structured.as_object_mut() {
-            if line_rows_paths && paths_total == PathsTotal::PatternPage {
-                let note = structured_note(PATTERN_PAGE_NOTE);
-                object.insert("paths_note".to_string(), Value::from(note));
+        // The structured half says what the count says: a page lane's note
+        // when the answer has rows, and that a total is a lower bound.
+        if let (Some(lane), Some(object)) = (line_lane, structured.as_object_mut()) {
+            let has_rows = match count_format {
+                CountFormat::Count => count_value > 0,
+                _ => !result.results.is_empty() || !result.paths.is_empty(),
+            };
+            if let Some((key, note)) = count_note(lane, count_format, has_rows) {
+                object.insert(key.to_string(), Value::from(note));
             }
-            if pattern_count {
-                let note = structured_note(PATTERN_COUNT_NOTE);
-                object.insert("count_note".to_string(), Value::from(note));
+            if count_is_lower_bound(lane) {
+                object.insert("count_is_lower_bound".to_string(), Value::Bool(true));
             }
         }
         if let (Some(hint), Some(object)) = (searched_as_text, structured.as_object_mut()) {

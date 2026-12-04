@@ -19125,6 +19125,7 @@ mod scope_widening_tests {
         ///   `foo.*`: the same page, the API having rerouted the request;
         ///   refactor `lockKey(`: a ranked page the API rerouted it to, its
         ///   total 40 and a next page, with a keyword literal account.
+        ///
         /// Rows hold the literal text; every answer took 9 ms.
         fn count_lanes_route(project: Uuid, workspace: Uuid) -> Route {
             const LOWER_BOUNDS: [&str; 4] = [

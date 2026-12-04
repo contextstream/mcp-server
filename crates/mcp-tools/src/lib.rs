@@ -31,49 +31,11 @@ pub mod wire_tokens;
 #[cfg(test)]
 pub mod testing;
 
-/// The mark of a process whose home is a test home. The test binary sets it
-/// when it takes its home ([`take_a_test_home`]); a child process a test
-/// starts inherits it and keeps the home the test gives it.
+/// A home of its own for the test binary, taken before any test runs.
 #[cfg(test)]
-pub const TEST_HOME_MARK: &str = "CONTEXTSTREAM_TEST_HOME";
-
-/// Before any test runs, the test binary takes a home of its own: a new
-/// folder under the system's temporary folder becomes `HOME` and
-/// `USERPROFILE`, so whatever a test writes under its home (the installation
-/// state the first request writes, a mapping, a cache) stays out of the home
-/// the run was started with. It runs before `main`, while the process has
-/// one thread, so no test reads the environment while it changes.
+mod test_home;
 #[cfg(test)]
-extern "C" fn take_a_test_home() {
-    if std::env::var_os(TEST_HOME_MARK).is_some() {
-        return;
-    }
-    let started = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or_default();
-    let home = std::env::temp_dir().join(format!(
-        "contextstream-test-home-{}-{started}",
-        std::process::id()
-    ));
-    if std::fs::create_dir_all(&home).is_err() {
-        return;
-    }
-    std::env::set_var("HOME", &home);
-    std::env::set_var("USERPROFILE", &home);
-    std::env::set_var(TEST_HOME_MARK, &home);
-}
-
-/// [`take_a_test_home`], run by the loader before `main`.
-#[cfg(test)]
-#[used]
-#[cfg_attr(
-    any(target_os = "linux", target_os = "android", target_os = "freebsd"),
-    link_section = ".init_array"
-)]
-#[cfg_attr(target_vendor = "apple", link_section = "__DATA,__mod_init_func")]
-#[cfg_attr(windows, link_section = ".CRT$XCU")]
-static TAKE_A_TEST_HOME: extern "C" fn() = take_a_test_home;
+pub use test_home::TEST_HOME_MARK;
 
 pub use atlas_flags::{gate_decision, AtlasProductGate};
 pub use registry::{RegisteredTool, ToolRegistry};

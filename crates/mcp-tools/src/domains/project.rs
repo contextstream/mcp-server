@@ -2690,8 +2690,10 @@ fn handled_as_index(mut result: ToolResult) -> ToolResult {
 }
 
 /// In the mcp-tools test binary a checkout is bound, or a mapping written or
-/// removed, only in a child process whose home is a temporary folder: a test
-/// that gets here otherwise fails at once, before it writes the real home.
+/// removed, only in a child process whose home is a temporary folder of its
+/// own: a test that gets here otherwise fails at once, before it writes the
+/// real home or the binary's own test home, which every test of the process
+/// shares (its path is the value of [`crate::TEST_HOME_MARK`]).
 #[cfg(test)]
 fn assert_a_test_home() {
     let home = if cfg!(windows) {
@@ -2699,12 +2701,15 @@ fn assert_a_test_home() {
     } else {
         std::env::var_os("HOME")
     };
+    let shared = std::env::var_os(crate::TEST_HOME_MARK);
     let canonical =
         |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let temp = canonical(&std::env::temp_dir());
     assert!(
-        home.map(std::path::PathBuf::from)
-            .is_some_and(|home| canonical(&home).starts_with(&temp)),
+        home != shared
+            && home
+                .map(std::path::PathBuf::from)
+                .is_some_and(|home| canonical(&home).starts_with(&temp)),
         "a test bound a checkout or wrote a mapping outside a child process whose home is a temporary folder"
     );
 }

@@ -1842,6 +1842,7 @@ async fn review10_only_the_restarted_owner_can_reclaim_and_confirm() {
             .args(["--exact", &test_name])
             .env_clear()
             .env("HOME", home.path())
+            .env(crate::TEST_HOME_MARK, home.path())
             .env(CASE, phase)
             .env("MCP_TEST_RESTART_FIXTURE", &fixture)
             .env("CODEX_THREAD_ID", session)

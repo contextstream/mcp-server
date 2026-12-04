@@ -770,7 +770,14 @@ fn should_start_local_init_index(tool_input: &Value, scope: &LocalIndexScope) ->
     explicit_auto_index || !indexed || is_stale
 }
 
-fn start_local_background_index(scope: &LocalIndexScope, cwd: &str) {
+/// Whether the background worker a hook branch starts for the tool
+/// `normalized_tool_name` runs as the selection catch-up.
+fn hook_index_selection_catch_up(normalized_tool_name: &str, scope: &LocalIndexScope) -> bool {
+    let _ = normalized_tool_name;
+    ContextStreamClient::local_index_awaits_selection_catch_up(&scope.folder_path)
+}
+
+fn start_local_background_index(scope: &LocalIndexScope, cwd: &str, selection_catch_up: bool) {
     if !Path::new(&scope.folder_path).is_dir() {
         return;
     }
@@ -809,6 +816,24 @@ fn start_local_background_index(scope: &LocalIndexScope, cwd: &str) {
         return;
     }
 
+    let mut command = local_background_index_command(scope, cwd, selection_catch_up);
+    if let Err(error) = command.spawn() {
+        tracing::debug!(
+            "failed to start local background index bridge for {}: {}",
+            scope.folder_path,
+            error
+        );
+    }
+}
+
+/// The `contextstream-mcp index --background` command a hook starts for
+/// `scope`; with `selection_catch_up`, its worker runs as the selection
+/// catch-up.
+fn local_background_index_command(
+    scope: &LocalIndexScope,
+    cwd: &str,
+    selection_catch_up: bool,
+) -> Command {
     let binary = current_binary_path().unwrap_or_else(|| "contextstream-mcp".to_string());
     let config = super::common::load_config(cwd);
 
@@ -837,17 +862,10 @@ fn start_local_background_index(scope: &LocalIndexScope, cwd: &str) {
     }
     // A working index an older file selection wrote: the worker catches it up
     // without a desktop notification.
-    if ContextStreamClient::local_index_awaits_selection_catch_up(&scope.folder_path) {
+    if selection_catch_up {
         command.env(crate::SELECTION_CATCH_UP_ENV, "1");
     }
-
-    if let Err(error) = command.spawn() {
-        tracing::debug!(
-            "failed to start local background index bridge for {}: {}",
-            scope.folder_path,
-            error
-        );
-    }
+    command
 }
 
 /// Install/refresh the managed git hooks for `folder_path` via a detached local
@@ -1193,13 +1211,15 @@ pub async fn handle() -> Result<()> {
                     if normalized_tool_name == "init"
                         && should_start_local_init_index(&tool_input, &scope)
                     {
-                        start_local_background_index(&scope, &cwd);
+                        let catch_up = hook_index_selection_catch_up("init", &scope);
+                        start_local_background_index(&scope, &cwd, catch_up);
                         write_stdout_json(&HookOutput::empty())?;
                         return Ok(());
                     }
 
                     if matches!(action.as_str(), "index" | "ingest_local") {
-                        start_local_background_index(&scope, &cwd);
+                        let catch_up = hook_index_selection_catch_up("project", &scope);
+                        start_local_background_index(&scope, &cwd, catch_up);
                         write_stdout_json(&HookOutput::empty())?;
                         return Ok(());
                     }
@@ -2035,6 +2055,63 @@ fn read_mcp_json_credentials(path: &Path) -> Option<(String, Option<String>)> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// Only the hook's `init` branch, one of the scans that wait for a ready
+    /// index, hands its worker the selection catch-up, and only for an index
+    /// awaiting it. The explicit `project(action="index"|"ingest_local")`
+    /// branch keeps the ordinary refresh, with its repair.
+    #[cfg(unix)]
+    #[test]
+    fn only_the_init_branch_hands_the_worker_the_catch_up() {
+        const CHILD: &str = "HOOK_SELECTION_CATCH_UP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "hook_handlers::post_tool_use::tests::only_the_init_branch_hands_the_worker_the_catch_up",
+                    "--nocapture",
+                ])
+                .env("HOME", home.path())
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let folder = dirs::home_dir().unwrap().join("checkout");
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = std::fs::canonicalize(folder).unwrap();
+        let project_id = Uuid::new_v4();
+        let scope = LocalIndexScope {
+            folder_path: folder.to_string_lossy().into_owned(),
+            workspace_id: None,
+            workspace_name: None,
+            project_id: Some(project_id),
+            project_name: None,
+        };
+        assert!(!hook_index_selection_catch_up("init", &scope), "no index");
+        // An index an older file selection wrote, a moment ago.
+        ContextStreamClient::write_index_status(&scope.folder_path, project_id);
+        assert!(hook_index_selection_catch_up("init", &scope));
+        assert!(!hook_index_selection_catch_up("project", &scope));
+
+        let carries = |command: &Command| {
+            command.get_envs().any(|(key, value)| {
+                key == std::ffi::OsStr::new(crate::SELECTION_CATCH_UP_ENV) && value.is_some()
+            })
+        };
+        let cwd = scope.folder_path.clone();
+        assert!(carries(&local_background_index_command(&scope, &cwd, true)));
+        assert!(!carries(&local_background_index_command(
+            &scope, &cwd, false
+        )));
+    }
 
     fn write_repo_config(repo_root: &Path, project_id: Uuid) -> Uuid {
         std::fs::create_dir_all(repo_root.join(".git")).unwrap();

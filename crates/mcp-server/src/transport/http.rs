@@ -8212,6 +8212,41 @@ mod tests {
                 "Validation error: linked_items[1].kind 'decision' is invalid; use one of: ticket",
                 "validation:invalid_value",
             ),
+            // ctxadmin, 2026-12-04 (ticket 24212726): every 400 the API answered was a bare
+            // http:400, so why was nowhere. The API's common reasons get fixed names (never the
+            // text, which can quote values); anything else stays the bare status.
+            (
+                "HTTP error (400): Repository access could not be verified",
+                "http:400:repository_link",
+            ),
+            (
+                "HTTP error (400): This project has no git repository",
+                "http:400:repository_link",
+            ),
+            (
+                "HTTP error (400): GitHub project missing both github_full_name in metadata and repository_url",
+                "http:400:repository_link",
+            ),
+            ("HTTP error (400): Invalid github_full_name format", "http:400:repository_link"),
+            (
+                "HTTP error (400): to_user_id must be a member of the workspace.",
+                "http:400:not_a_member",
+            ),
+            (
+                "HTTP error (400): clear_capsule cannot be combined with capsule_id.",
+                "http:400:conflicting_arguments",
+            ),
+            (
+                "HTTP error (400): Invalid `status` value `secret-done`. Allowed: draft, pending, accepted, completed, cancelled.",
+                "http:400:invalid_value",
+            ),
+            ("HTTP error (400): title must not be empty.", "http:400:missing_argument"),
+            (
+                "HTTP error (400): Could not parse capsule create request: missing field `secret`. Check field types and refer to the OpenAPI schema for the expected shape.",
+                "http:400:schema_mismatch",
+            ),
+            ("HTTP error (400): something the API says that is new", "http:400"),
+            ("HTTP error (500): Repository access could not be verified", "http:500"),
             ("HTTP error (403): workspace not accessible", "http:403"),
             ("Request timeout after 10 seconds", "timeout"),
             ("Invalid UUID: abc", "invalid_uuid"),

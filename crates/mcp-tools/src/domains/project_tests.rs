@@ -24,6 +24,20 @@ fn create_mock_session(client: &ContextStreamClient) -> Arc<mcp_session::Session
 async fn project_tool_with_http_sequence(
     responses: Vec<(&'static str, String)>,
 ) -> (ProjectTool, tokio::task::JoinHandle<Vec<String>>) {
+    let (client, config, server) = client_with_http_sequence(responses).await;
+    let session = Arc::new(mcp_session::SessionManager::new(client.clone(), config));
+    (ProjectTool::new(client, session), server)
+}
+
+/// A client whose API answers `responses` in order, one per connection; the
+/// server's handle gives back the requests it read.
+async fn client_with_http_sequence(
+    responses: Vec<(&'static str, String)>,
+) -> (
+    ContextStreamClient,
+    mcp_types::Config,
+    tokio::task::JoinHandle<Vec<String>>,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -59,8 +73,7 @@ async fn project_tool_with_http_sequence(
         ..Default::default()
     };
     let client = ContextStreamClient::new(config.clone());
-    let session = Arc::new(mcp_session::SessionManager::new(client.clone(), config));
-    (ProjectTool::new(client, session), server)
+    (client, config, server)
 }
 
 fn tool_result_text(result: &mcp_types::tool::ToolResult) -> &str {
@@ -185,6 +198,106 @@ async fn team_projects_calls_the_team_route_and_explains_a_non_team_account() {
             "{request}"
         );
     }
+}
+
+// ctxadmin, 2026-12-04 (ticket 24212726): an index request that the API answered
+// without starting a job said "Index job requires_repository_reconnect for project
+// <id>.": the API's own words, what the person has to do, were dropped.
+#[tokio::test]
+async fn an_index_that_needs_the_repository_reconnected_says_what_to_do() {
+    let project_id = uuid::Uuid::new_v4();
+    let message = "Reconnect GitHub to refresh acme/widgets into the hosted index.";
+    let (tool, server) = project_tool_with_http_sequence(vec![(
+        "200 OK",
+        json!({"project_id": project_id, "request_id": null, "status": "requires_repository_reconnect",
+               "provider": "github", "repository_full_name": "acme/widgets", "message": message})
+        .to_string(),
+    )])
+    .await;
+
+    let result = tool
+        .trigger_remote_index("index", project_id, None, None, false)
+        .await
+        .expect("an answer, not an error");
+    let text = tool_result_text(&result);
+    assert!(!result.is_error, "{text}");
+    assert!(text.contains(message), "{text}");
+    assert!(text.contains("Nothing was indexed"), "{text}");
+    assert!(text.contains("project(action=\"index\")"), "{text}");
+    assert!(!text.contains("Index job requires_repository_reconnect"), "{text}");
+    let requests = server.await.expect("project request server");
+    assert!(
+        requests[0].starts_with(&format!("POST /api/v1/projects/{project_id}/index ")),
+        "{}",
+        requests[0]
+    );
+}
+
+#[tokio::test]
+async fn an_index_that_needs_the_sync_bridge_says_how_to_connect_it() {
+    let project_id = uuid::Uuid::new_v4();
+    let (tool, server) = project_tool_with_http_sequence(vec![(
+        "200 OK",
+        json!({"project_id": project_id, "request_id": null, "status": "requires_sync_bridge",
+               "message": "Connect this local project to the managed sync bridge before refreshing."})
+        .to_string(),
+    )])
+    .await;
+
+    let result = tool
+        .trigger_remote_index("index", project_id, None, None, false)
+        .await
+        .expect("an answer, not an error");
+    let text = tool_result_text(&result);
+    assert!(!result.is_error, "{text}");
+    assert!(text.contains("sync bridge"), "{text}");
+    assert!(text.contains("doctor --repair"), "{text}");
+    assert!(!text.contains("Index job requires_sync_bridge"), "{text}");
+    server.await.expect("project request server");
+}
+
+#[tokio::test]
+async fn a_queued_index_still_names_its_job_status() {
+    let project_id = uuid::Uuid::new_v4();
+    let (tool, server) = project_tool_with_http_sequence(vec![(
+        "200 OK",
+        json!({"project_id": project_id, "job_id": uuid::Uuid::new_v4(), "status": "queued",
+               "source": "github", "message": "Indexing queued for GitHub repo acme/widgets"})
+        .to_string(),
+    )])
+    .await;
+
+    let result = tool
+        .trigger_remote_index("index", project_id, None, None, false)
+        .await
+        .expect("an answer");
+    let text = tool_result_text(&result);
+    assert!(!result.is_error, "{text}");
+    assert!(text.contains(&format!("Index job queued for project {project_id}")), "{text}");
+    server.await.expect("project request server");
+}
+
+// The older projects_index tool answers the same way.
+#[tokio::test]
+async fn projects_index_says_what_to_do_when_no_job_started() {
+    let project_id = uuid::Uuid::new_v4();
+    let message = "Reconnect GitHub to refresh acme/widgets into the hosted index.";
+    let (client, _config, server) = client_with_http_sequence(vec![(
+        "200 OK",
+        json!({"project_id": project_id, "status": "requires_repository_reconnect", "message": message})
+            .to_string(),
+    )])
+    .await;
+
+    let result = ProjectsIndexTool::new(client)
+        .execute(json!({"project_id": project_id.to_string()}))
+        .await
+        .expect("an answer, not an error");
+    let text = tool_result_text(&result);
+    assert!(!result.is_error, "{text}");
+    assert!(text.contains(message), "{text}");
+    assert!(!text.contains("Index job requires_repository_reconnect"), "{text}");
+    server.await.expect("project request server");
 }
 
 #[tokio::test]

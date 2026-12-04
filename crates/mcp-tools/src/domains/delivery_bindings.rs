@@ -69,18 +69,27 @@ impl FileLock {
     fn acquire(path: PathBuf) -> io::Result<Self> {
         let deadline = Instant::now() + Duration::from_millis(200);
         loop {
-            match Self::try_acquire(&path) {
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::NotFound
-                    ) && Instant::now() < deadline =>
-                {
+            let result = Self::try_acquire(&path);
+            #[cfg(test)]
+            if result.as_ref().is_err_and(Self::taken) {
+                lock_seam::found_taken(&path);
+            }
+            match result {
+                Err(e) if Self::taken(&e) && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(5))
                 }
                 result => return result,
             }
         }
+    }
+
+    /// Whether a try failed only because another holder has the lock (or let
+    /// go of it, removing the file, between this try's open and its lock).
+    fn taken(error: &io::Error) -> bool {
+        matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::NotFound
+        )
     }
 
     fn try_acquire(path: &std::path::Path) -> io::Result<Self> {
@@ -466,5 +475,57 @@ mod tests {
             );
         }
         panic!("timer must release the lock before the writer times out");
+    }
+}
+
+/// Test seam: what happens to a writer's thread right after a try at a lock
+/// found it taken, by the lock's path.
+#[cfg(test)]
+mod lock_seam {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    type Hooks = Mutex<HashMap<PathBuf, Box<dyn FnOnce() + Send>>>;
+
+    static HOOKS: LazyLock<Hooks> = LazyLock::new(Default::default);
+
+    /// Run `hook` once, right after the next try at `path` that finds it taken.
+    pub(super) fn after_next_taken_try(path: PathBuf, hook: impl FnOnce() + Send + 'static) {
+        HOOKS.lock().unwrap().insert(path, Box::new(hook));
+    }
+
+    pub(super) fn found_taken(path: &Path) {
+        let hook = HOOKS.lock().unwrap().remove(path);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod last_try_tests {
+    use super::*;
+
+    /// A writer's try finds the book's lock taken, its holder lets go just
+    /// after, and the writer's thread is then not run for longer than its
+    /// whole wait, as a busy host can do. The lock is free when the writer
+    /// looks at the clock again: it must take it, not give up on a try made
+    /// before the holder let go.
+    #[test]
+    fn a_writer_whose_wait_ran_out_while_its_thread_stalled_tries_once_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.lock");
+        let held = FileLock::acquire(path.clone()).unwrap();
+        lock_seam::after_next_taken_try(path.clone(), move || {
+            drop(held);
+            // Longer than the writer's 200 ms wait, however fast the host.
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let taken = FileLock::acquire(path.clone()).map(|_| ());
+        assert!(
+            taken.is_ok(),
+            "the writer gave up on a lock that was free when it did: {taken:?}"
+        );
     }
 }

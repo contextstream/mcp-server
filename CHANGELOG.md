@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.150
 
 - **An index request that started no job says why.** When the API started no job, `project(action="index")` on the hosted gateway, and `projects_index`, answered only "Index job requires_repository_reconnect for project <id>." (or `requires_sync_bridge`). They now show what the API says to do, such as "Reconnect GitHub to refresh <repo> into the hosted index.", or the sync bridge's setup steps. A job the API started still names its status.
 - **A failed call's telemetry names why the API refused it.** Every 400 the API answered was reported as a bare `http:400`. The API's common reasons now have fixed names: `http:400:repository_link`, `not_a_member`, `conflicting_arguments`, `invalid_value`, `missing_argument` and `schema_mismatch`. Only the name is sent, never the API's text, which can quote values. Anything else still reads `http:<status>`.

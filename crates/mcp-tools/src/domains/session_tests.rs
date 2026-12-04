@@ -8112,6 +8112,239 @@ mod init_scope_resolution_tests {
         );
     }
 
+    /// The catch-up of a working index after an upgrade (its entry written by
+    /// a release before the selection epoch), in review541's state: the
+    /// checkout is warm and unchanged, and its saved server proof was set
+    /// aside because a peer moved the project on. An init that does not index
+    /// says the index is ready, as it is, and keeps the saved proof. The first
+    /// init catches up quietly: no "Index update started" notice, nothing
+    /// sent, and the entry then records the current selection.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_catch_up_of_a_working_index_is_quiet_and_sends_nothing() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        const CHILD: &str = "SELECTION_CATCH_UP_STARTUP";
+        const TEST: &str =
+            "domains::session::tests::init_scope_resolution_tests::a_catch_up_of_a_working_index_is_quiet_and_sends_nothing";
+        const READY: &str = "\n\nProject index is ready. Semantic search is available.";
+
+        if let Ok(raw) = std::env::var(CHILD) {
+            let fixture: Value = serde_json::from_str(&raw).unwrap();
+            let phase = fixture["phase"].as_str().unwrap();
+            let project: Uuid = serde_json::from_value(fixture["project"].clone()).unwrap();
+            let workspace: Uuid = serde_json::from_value(fixture["workspace"].clone()).unwrap();
+            let root = dirs::home_dir().unwrap().join("checkout");
+            let folder = root.to_str().unwrap();
+            let mut config = TestFixtures::test_config();
+            config.api_url = fixture["api"].as_str().unwrap().to_owned();
+            let client = ContextStreamClient::new(config.clone());
+
+            if phase == "later" || phase == "catch_up" {
+                let session = Arc::new(SessionManager::new(client.clone(), config));
+                let mut arguments = json!({
+                    "folder_path": folder, "workspace_id": workspace,
+                    "project_id": project, "auto_update": false,
+                });
+                if phase == "later" {
+                    arguments["auto_index"] = json!(false);
+                }
+                let result = InitTool::new(client, session)
+                    .execute(arguments)
+                    .await
+                    .unwrap();
+                assert!(!result.is_error);
+                let notice = text_of(&result);
+                assert!(notice.contains(READY), "{phase}: {notice}");
+                assert!(
+                    !notice.contains("Local cache was empty"),
+                    "{phase}: {notice}"
+                );
+                assert!(
+                    !notice.contains("Index update started"),
+                    "{phase}: {notice}"
+                );
+                if phase == "catch_up" {
+                    tokio::time::timeout(Duration::from_secs(8), async {
+                        while !ContextStreamClient::is_project_indexed(folder) {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .expect("the catch-up did not record the current selection");
+                }
+                return;
+            }
+
+            if phase == "warm" {
+                std::fs::create_dir(&root).unwrap();
+                std::fs::write(root.join(".gitignore"), "/.contextstream/\n").unwrap();
+                std::fs::write(root.join("first.rs"), "fn first() {}\n").unwrap();
+                std::fs::write(root.join("second.rs"), "fn second() {}\n").unwrap();
+                let old_commit = (chrono::Utc::now() - chrono::Duration::hours(6)).to_rfc3339();
+                for args in [
+                    vec!["init", "-q"],
+                    vec!["add", "."],
+                    vec![
+                        "-c",
+                        "user.name=fixture",
+                        "-c",
+                        "user.email=fixture",
+                        "commit",
+                        "-qm",
+                        "fixture",
+                    ],
+                ] {
+                    assert!(std::process::Command::new("git")
+                        .current_dir(&root)
+                        .args(args)
+                        .env("GIT_AUTHOR_DATE", &old_commit)
+                        .env("GIT_COMMITTER_DATE", &old_commit)
+                        .status()
+                        .unwrap()
+                        .success());
+                }
+                mcp_session::auto_init::establish_folder_binding(
+                    folder,
+                    workspace,
+                    "fixture",
+                    Some(project),
+                    None,
+                )
+                .await
+                .unwrap();
+            } else if phase == "advance" {
+                std::fs::write(root.join("first.rs"), "fn changed_in_peer() {}\n").unwrap();
+            }
+
+            let result = client
+                .ingest_local(IngestLocalParams {
+                    path: folder.to_owned(),
+                    project_id: Some(project),
+                    workspace_id: Some(workspace),
+                    origin: Some("watch".into()),
+                    background: Some(true),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(result["scan_complete"], true);
+            return;
+        }
+
+        let (project, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+        let generation = Arc::new(AtomicU64::new(0));
+        let server_generation = generation.clone();
+        let mock = ScopeMock::spawn(move |line, body| {
+            if line.starts_with("POST ") && line.ends_with("/files/ingest") {
+                server_generation.fetch_add(1, Ordering::SeqCst);
+                let files = body["files"].as_array().map_or(0, Vec::len);
+                (200, json!({"committed": true, "files_indexed": files}))
+            } else if line.contains("/index/status?") {
+                (200, json!({
+                    "attestation_version": 1, "project_id": project, "workspace_id": workspace,
+                    "project_active": true, "workspace_active": true,
+                    "consistency": "primary", "view": "attestation", "committed": true,
+                    "project_index_state": "ready",
+                    "committed_generation": server_generation.load(Ordering::SeqCst),
+                    "last_successful_commit_at": chrono::Utc::now().to_rfc3339(),
+                    "indexed_files": 2, "committed_manifest_digest": "a".repeat(64),
+                    "committed_manifest_algorithm": "sha256", "committed_manifest_file_count": 2,
+                    "qdrant_primary_lsn": 42,
+                }))
+            } else if line == format!("GET /api/v1/projects/{project}") {
+                (200, project_json(project, workspace, "fixture"))
+            } else if line.starts_with(&format!("GET /api/v1/workspaces/{workspace}")) {
+                (200, workspace_json(workspace, "fixture"))
+            } else if line.starts_with("POST /api/v1/session/init") {
+                (200, init_answer(workspace, project, "fixture"))
+            } else if line.starts_with("POST /api/v1/graph/ingest/") {
+                (200, json!({}))
+            } else {
+                (404, json!({"error": "not found"}))
+            }
+        }).await;
+
+        let unchanged_home = tempfile::tempdir().unwrap();
+        let peer_home = tempfile::tempdir().unwrap();
+        let start = |home: &std::path::Path, phase| {
+            let fixture = json!({
+                "project": project, "workspace": workspace, "phase": phase,
+                "api": format!("http://{}", mock.address),
+            });
+            let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", TEST, "--nocapture"])
+                .env("HOME", home)
+                .env("USERPROFILE", home)
+                .env(CHILD, fixture.to_string())
+                .env("CONTEXTSTREAM_GIT_CAPTURE", "off")
+                .kill_on_drop(true);
+            async move {
+                let output = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success(),
+                    "{phase}: {stdout}\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                stdout.into_owned()
+            }
+        };
+
+        start(peer_home.path(), "warm").await;
+        start(unchanged_home.path(), "warm").await;
+        start(peer_home.path(), "advance").await;
+        start(unchanged_home.path(), "scan").await;
+
+        let folder = unchanged_home
+            .path()
+            .join("checkout")
+            .canonicalize()
+            .unwrap();
+        let folder = folder.to_str().unwrap();
+        let index = unchanged_home
+            .path()
+            .join(".contextstream/indexed-projects.json");
+        let read_index =
+            || serde_json::from_slice::<Value>(&std::fs::read(&index).unwrap()).unwrap();
+        // The entry as a release before the selection epoch left it.
+        let mut state = read_index();
+        let entry = state["projects"][folder].as_object_mut().unwrap();
+        entry.remove("selection_epoch");
+        std::fs::write(&index, serde_json::to_vec(&state).unwrap()).unwrap();
+        let before = read_index()["projects"][folder].clone();
+        assert!(before["server_index_attestation"].is_null());
+        assert!(before["last_verified_server_index_attestation"].is_string());
+        let sent_before = generation.load(Ordering::SeqCst);
+
+        start(unchanged_home.path(), "later").await;
+        let later = read_index()["projects"][folder].clone();
+        assert_eq!(
+            later["last_verified_server_index_attestation"],
+            before["last_verified_server_index_attestation"],
+            "an init that does not index keeps the saved proof"
+        );
+        assert!(later.get("selection_epoch").is_none());
+
+        start(unchanged_home.path(), "catch_up").await;
+        assert_eq!(
+            generation.load(Ordering::SeqCst),
+            sent_before,
+            "the catch-up of an unchanged checkout sends nothing"
+        );
+        let caught_up = read_index()["projects"][folder].clone();
+        assert_eq!(
+            caught_up["selection_epoch"],
+            json!(mcp_client::client::LOCAL_INDEX_SELECTION_EPOCH)
+        );
+        assert_eq!(
+            caught_up["last_verified_server_index_attestation"],
+            before["last_verified_server_index_attestation"]
+        );
+    }
+
     #[tokio::test]
     async fn an_all_zero_workspace_id_is_ignored_not_sent_to_the_api() {
         let workspace_id = Uuid::new_v4();

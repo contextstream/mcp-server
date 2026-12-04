@@ -1803,7 +1803,8 @@ async fn review541_retirement_preserves_a_receiptless_lost_post() {
 /// Commits a checkout's files as go-gitea/gitea has them: `/custom/*` ignores
 /// the folder `custom/conf`, whose `app.example.ini` is tracked and is
 /// re-included by a negation that Git ignore rules alone never reach. A
-/// release before the selection epoch never sent that file.
+/// release before the selection epoch never sent that file; it did send
+/// `docs/readme.md`, which sorts after it.
 fn commit_gitea_custom_shape(root: &Path) {
     std::fs::write(
         root.join(".gitignore"),
@@ -1816,6 +1817,8 @@ fn commit_gitea_custom_shape(root: &Path) {
         "[server]\nHTTP_PORT = 3000\n",
     )
     .unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::write(root.join("docs/readme.md"), DOCS_README).unwrap();
     let git = |args: &[&str]| {
         let status = std::process::Command::new("git")
             .args(["-c", "user.email=indexer@example.invalid", "-c", "user.name=Indexer"])
@@ -1830,19 +1833,30 @@ fn commit_gitea_custom_shape(root: &Path) {
             .unwrap();
         assert!(status.success(), "git {args:?}");
     };
-    git(&["add", "lib.rs", ".gitignore"]);
+    git(&["add", "lib.rs", ".gitignore", "docs/readme.md"]);
     git(&["add", "-f", "custom/conf/app.example.ini"]);
     git(&["commit", "-qm", "the gitea shape"]);
 }
 
+/// The contents of `docs/readme.md` in the gitea shape.
+const DOCS_README: &str = "# Docs\n";
+
+/// The file caps the automatic scans run with: a session's first init and
+/// the index keeper's seed (20,000), the keeper's incremental refresh (500),
+/// and the background worker the hook for hosted MCP starts (none).
+const SESSION_INIT_CAP: Option<usize> = Some(20_000);
+const KEEPER_INCREMENTAL_CAP: Option<usize> = Some(500);
+const HOOK_WORKER_CAP: Option<usize> = None;
+
 /// What the automatic scans do (session start, the index keeper's seed, the
 /// first init in an edited folder): scan the checkout unless its local index
-/// is ready. Whether it scanned.
+/// is ready, with that scan's file cap. Whether it scanned.
 async fn scan_unless_ready(
     server: &FakeServer,
     root: &Path,
     project_id: Uuid,
     workspace_id: Uuid,
+    max_files: Option<usize>,
 ) -> bool {
     if ContextStreamClient::is_project_indexed(root.to_str().unwrap()) {
         return false;
@@ -1854,6 +1868,7 @@ async fn scan_unless_ready(
             project_id: Some(project_id),
             workspace_id: Some(workspace_id),
             background: Some(true),
+            max_files,
             ..Default::default()
         })
         .await
@@ -1914,7 +1929,7 @@ async fn an_index_from_an_older_selection_is_scanned_once_for_the_files_it_left_
         )
         .await;
 
-        assert!(scan_unless_ready(&server, &root, project_id, workspace_id).await);
+        assert!(scan_unless_ready(&server, &root, project_id, workspace_id, SESSION_INIT_CAP).await);
         let sent = uploaded_paths(&server);
         assert!(
             sent.iter().any(|path| path == "custom/conf/app.example.ini"),
@@ -1927,7 +1942,7 @@ async fn an_index_from_an_older_selection_is_scanned_once_for_the_files_it_left_
         assert!(ContextStreamClient::is_project_indexed(&folder));
 
         let uploads = server.uploads().len();
-        assert!(!scan_unless_ready(&server, &root, project_id, workspace_id).await);
+        assert!(!scan_unless_ready(&server, &root, project_id, workspace_id, SESSION_INIT_CAP).await);
         assert_eq!(server.uploads().len(), uploads, "one scan, not one per start");
     })
     .await;
@@ -1951,8 +1966,240 @@ async fn an_index_from_the_current_selection_sends_nothing_extra() {
         assert!(ContextStreamClient::is_project_indexed(&folder));
         let server = FakeServer::start(project_id, workspace_id, FakeIndex::default()).await;
 
-        assert!(!scan_unless_ready(&server, &root, project_id, workspace_id).await);
+        assert!(!scan_unless_ready(&server, &root, project_id, workspace_id, SESSION_INIT_CAP).await);
         assert!(server.uploads().is_empty(), "{:?}", server.uploads());
+    })
+    .await;
+}
+
+/// A checkout bound for indexing whose local index entry an older release
+/// wrote (its selection epoch is older than the current one), and the paths
+/// of `files` that the fake server already holds with the same bytes.
+struct CatchUpFixture {
+    _home: tempfile::TempDir,
+    root: std::path::PathBuf,
+    project: Uuid,
+    workspace: Uuid,
+}
+
+impl CatchUpFixture {
+    /// The fixture checkout, with the gitea shape when `gitea`, whose hash
+    /// manifest holds `indexed` (the files an older release sent) and whose
+    /// entry records an older selection epoch.
+    fn new(gitea: bool, indexed: &[(&str, &str)]) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        let project = Uuid::new_v4();
+        let workspace = Uuid::new_v4();
+        let root = initialize_bound_ingest_fixture(home.path(), project, workspace).unwrap();
+        if gitea {
+            commit_gitea_custom_shape(&root);
+        }
+        let scope = bound_manifest_scope(&root, project, workspace);
+        ContextStreamClient::write_hash_manifest(
+            &scope,
+            &indexed
+                .iter()
+                .map(|(path, content)| (path.to_string(), ContextStreamClient::sha256_hex(content)))
+                .collect::<std::collections::HashMap<String, String>>(),
+        );
+        let fixture = Self { _home: home, root, project, workspace };
+        fixture.set_entry(|entry| {
+            entry.insert(
+                "selection_epoch".to_string(),
+                json!(LOCAL_INDEX_SELECTION_EPOCH - 1),
+            );
+        });
+        fixture
+    }
+
+    fn folder(&self) -> String {
+        self.root.to_string_lossy().into_owned()
+    }
+
+    fn set_entry(&self, change: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+        ContextStreamClient::mutate_index_status_entry(&self.folder(), self.project, change);
+    }
+
+    /// The server proof the fake server gives while it holds `files` files
+    /// at generation 0.
+    fn server_proof(&self, files: usize) -> String {
+        let mut status = primary_attestation_fixture(self.project, self.workspace, 0, 'c');
+        status["indexed_files"] = json!(files);
+        ContextStreamClient::committed_index_attestation(&status).unwrap()
+    }
+}
+
+/// The gitea shape's files that the older release sent, with their bytes.
+fn files_an_older_release_sent() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("lib.rs", "pub fn ready() -> bool { true }\n"),
+        (".gitignore", "/custom/*\n!/custom/conf/app.example.ini\n"),
+        ("docs/readme.md", DOCS_README),
+    ]
+}
+
+/// An older release's capped scan can stop mid-pass, with its saved position
+/// past `custom/conf/app.example.ini`, a file that release never selected.
+/// The catch-up after the upgrade, with the production caps, does not resume
+/// that pass: it starts a fresh one, sends the file, and only then records
+/// the current selection.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn an_older_release_pass_in_progress_does_not_hide_the_left_out_file() {
+    with_test_clock(async {
+        let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+        for cap in [SESSION_INIT_CAP, KEEPER_INCREMENTAL_CAP] {
+            let sent_before = files_an_older_release_sent();
+            let f = CatchUpFixture::new(true, &sent_before);
+            // The server holds what the older release sent, and the entry its
+            // proof, so nothing but the left-out file differs.
+            let proof = f.server_proof(sent_before.len());
+            f.set_entry(|entry| {
+                entry.insert("server_index_attestation".to_string(), json!(proof));
+            });
+            // The older release's pass, in the shape v1.0.134 saved it: its
+            // position and the paths of its earlier pages.
+            let guard =
+                ContextStreamClient::local_checkout_guard(&f.folder(), f.project, f.workspace)
+                    .unwrap();
+            let cursor_scope =
+                ContextStreamClient::scan_cursor_scope(f.project, f.workspace, guard.as_deref());
+            let cursor = ContextStreamClient::scan_cursor_path(&f.folder(), &cursor_scope).unwrap();
+            std::fs::create_dir_all(cursor.parent().unwrap()).unwrap();
+            std::fs::write(
+                &cursor,
+                json!({"version": 3, "cursor": "docs/readme.md", "valid": true,
+                       "applied_receipt_id": null})
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                ContextStreamClient::scan_epoch_seen_path(&cursor),
+                "\".gitignore\"\n\"docs/readme.md\"\n",
+            )
+            .unwrap();
+            let server = FakeServer::start(
+                f.project,
+                f.workspace,
+                FakeIndex {
+                    files: sent_before
+                        .iter()
+                        .map(|(path, content)| (path.to_string(), content.to_string()))
+                        .collect(),
+                    ..FakeIndex::default()
+                },
+            )
+            .await;
+            assert!(!ContextStreamClient::is_project_indexed(&f.folder()));
+
+            assert!(scan_unless_ready(&server, &f.root, f.project, f.workspace, cap).await);
+            let sent = uploaded_paths(&server);
+            assert!(
+                sent.iter().any(|path| path == "custom/conf/app.example.ini"),
+                "cap {cap:?}: the left-out file is sent before the selection is recorded: {sent:?}"
+            );
+            assert!(ContextStreamClient::is_project_indexed(&f.folder()), "cap {cap:?}");
+        }
+    })
+    .await;
+}
+
+/// The catch-up of an index whose saved server proof is stale finds nothing
+/// to send: it records the current selection and sends nothing, with the
+/// session's cap and with the hook worker's (none). It does not repair the
+/// index by sending every file again.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_catch_up_with_nothing_to_send_records_the_selection_without_resending() {
+    with_test_clock(async {
+        let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+        for cap in [SESSION_INIT_CAP, HOOK_WORKER_CAP] {
+            let lib = ("lib.rs", "pub fn ready() -> bool { true }\n");
+            // The fixture's entry holds a proof the server no longer gives.
+            let f = CatchUpFixture::new(false, &[lib]);
+            let server = FakeServer::start(
+                f.project,
+                f.workspace,
+                FakeIndex {
+                    files: BTreeMap::from([(lib.0.to_string(), lib.1.to_string())]),
+                    ..FakeIndex::default()
+                },
+            )
+            .await;
+            assert!(!ContextStreamClient::is_project_indexed(&f.folder()));
+
+            assert!(scan_unless_ready(&server, &f.root, f.project, f.workspace, cap).await);
+            assert!(
+                server.uploads().is_empty(),
+                "cap {cap:?}: an unchanged file is not sent again: {:?}",
+                server.uploads()
+            );
+            assert!(ContextStreamClient::is_project_indexed(&f.folder()), "cap {cap:?}");
+            assert!(!scan_unless_ready(&server, &f.root, f.project, f.workspace, cap).await);
+        }
+    })
+    .await;
+}
+
+/// A catch-up whose server job outlasts the wait returns with the job still
+/// running. The next run finds it settled and complete, and records the
+/// current selection without walking the checkout again; no third run scans.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_catch_up_whose_server_job_outlasts_the_wait_is_recorded_when_it_settles() {
+    with_test_clock(async {
+        let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+        struct SoftWait(Option<std::ffi::OsString>);
+        impl Drop for SoftWait {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("CONTEXTSTREAM_INGEST_SOFT_WAIT_SECONDS", value),
+                    None => std::env::remove_var("CONTEXTSTREAM_INGEST_SOFT_WAIT_SECONDS"),
+                }
+            }
+        }
+        let _soft_wait = SoftWait(std::env::var_os("CONTEXTSTREAM_INGEST_SOFT_WAIT_SECONDS"));
+        // The shortest wait the client allows.
+        std::env::set_var("CONTEXTSTREAM_INGEST_SOFT_WAIT_SECONDS", "10");
+        let sent_before = files_an_older_release_sent();
+        let f = CatchUpFixture::new(true, &sent_before);
+        let server = FakeServer::start(
+            f.project,
+            f.workspace,
+            FakeIndex {
+                files: sent_before
+                    .iter()
+                    .map(|(path, content)| (path.to_string(), content.to_string()))
+                    .collect(),
+                next_job: Some(Uuid::new_v4()),
+                ..FakeIndex::default()
+            },
+        )
+        .await;
+
+        assert!(scan_unless_ready(&server, &f.root, f.project, f.workspace, SESSION_INIT_CAP).await);
+        let sent = uploaded_paths(&server);
+        assert!(sent.iter().any(|path| path == "custom/conf/app.example.ini"), "{sent:?}");
+        assert!(
+            !ContextStreamClient::is_project_indexed(&f.folder()),
+            "the job is still running"
+        );
+
+        server.index.lock().unwrap().job_completed = true;
+        assert!(scan_unless_ready(&server, &f.root, f.project, f.workspace, SESSION_INIT_CAP).await);
+        assert_eq!(uploaded_paths(&server), sent, "the settled run sends nothing");
+        assert!(
+            ContextStreamClient::is_project_indexed(&f.folder()),
+            "the run that settled the complete catch-up records the selection"
+        );
+        assert!(
+            !scan_unless_ready(&server, &f.root, f.project, f.workspace, SESSION_INIT_CAP).await,
+            "no third walk"
+        );
     })
     .await;
 }

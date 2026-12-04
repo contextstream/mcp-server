@@ -11966,6 +11966,18 @@ mod scope_widening_tests {
         }
     }
 
+    /// An IPv6 address is no `::`-qualified name, and the colon that ends a
+    /// qualified name is no part of its anchors.
+    #[test]
+    fn an_ipv6_address_is_no_name_and_a_trailing_colon_is_dropped() {
+        use crate::domains::search::{extract_symbol_anchor_terms, looks_like_symbol_anchor_query};
+        assert!(!looks_like_symbol_anchor_query("fe80::a1b2"));
+        assert_eq!(
+            extract_symbol_anchor_terms("Foo::barBaz:"),
+            vec!["foo::barbaz".to_string(), "barbaz".to_string()]
+        );
+    }
+
     /// A pasted Rust panic that names a `::` path is searched by hybrid with
     /// no mode named, as before: its words and their meaning.
     #[test]

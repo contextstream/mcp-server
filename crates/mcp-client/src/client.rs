@@ -260,6 +260,13 @@ const SCAN_POLICY_EPOCH: u8 = 1;
 /// later run is recorded then.
 pub const LOCAL_INDEX_SELECTION_EPOCH: u64 = 1;
 
+/// The `origin` of the selection catch-up: a scan started by one of the scans
+/// that wait for a ready index (a session's first init, the hook that
+/// indexes for hosted MCP, `setup --yes`) because the folder's index awaits
+/// it. Only such a run takes the catch-up's quiet path; every other refresh
+/// behaves as before.
+pub const SELECTION_CATCH_UP_ORIGIN: &str = "selection_catch_up";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ScannedLocalFileFingerprint {
     fingerprint: LocalFileFingerprint,

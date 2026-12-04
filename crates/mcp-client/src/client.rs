@@ -750,6 +750,18 @@ fn too_large_examples(too_large: &[(String, u64)]) -> Vec<String> {
 static PROJECT_INGESTS_IN_FLIGHT: OnceLock<Mutex<std::collections::HashSet<Uuid>>> =
     OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam: a stand-in for git (its program and leading arguments) that
+    /// the reads of a checkout's Git state run on this thread.
+    static GIT_READ_STAND_IN: std::cell::RefCell<
+        Option<(std::ffi::OsString, Vec<std::ffi::OsString>)>,
+    > = const { std::cell::RefCell::new(None) };
+    /// Test seam: how long those reads wait for git on this thread.
+    static GIT_READ_WAIT_STAND_IN: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
 #[derive(Debug)]
 struct ProjectIngestLease {
     project_id: Uuid,
@@ -12285,12 +12297,33 @@ impl ContextStreamClient {
         }
     }
 
+    /// The program, with its leading arguments, that reads a checkout's Git
+    /// state: git, or a test's stand-in on the test's thread.
+    fn git_read_command() -> (std::ffi::OsString, Vec<std::ffi::OsString>) {
+        #[cfg(test)]
+        if let Some(stand_in) = GIT_READ_STAND_IN.with(|stand_in| stand_in.borrow().clone()) {
+            return stand_in;
+        }
+        ("git".into(), Vec::new())
+    }
+
+    /// How long a read of a checkout's Git state waits for git.
+    fn git_read_wait() -> Duration {
+        #[cfg(test)]
+        if let Some(wait) = GIT_READ_WAIT_STAND_IN.with(std::cell::Cell::get) {
+            return wait;
+        }
+        Duration::from_millis(300)
+    }
+
     fn bounded_git_output(root: &str, args: &[&str]) -> Option<Vec<u8>> {
         use std::process::Stdio;
 
-        let mut child = Command::new("git")
+        let (program, leading) = Self::git_read_command();
+        let mut child = Command::new(program)
             // Reading a checkout never takes its index lock (ticket 1c22b5c1).
             .env("GIT_OPTIONAL_LOCKS", "0")
+            .args(leading)
             .args(args)
             .current_dir(root)
             .stdin(Stdio::null())
@@ -12298,7 +12331,7 @@ impl ContextStreamClient {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+        let deadline = std::time::Instant::now() + Self::git_read_wait();
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -28458,6 +28491,11 @@ mod tests {
 
     mod git_tracked_ignore {
         include!("git_tracked_ignore_tests.rs");
+    }
+
+    #[cfg(unix)]
+    mod git_read_wait {
+        include!("git_read_wait_tests.rs");
     }
 
     #[tokio::test]

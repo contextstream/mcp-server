@@ -213,7 +213,8 @@ const STOP_GRACE: Duration = Duration::from_secs(3);
 /// blocks the thread everything else is on. They are watched before this returns, however late
 /// that thread starts: they are registered here, on the runtime the thread then runs, and a
 /// signal that comes before the thread does waits for it. The stream used to open after a fixed
-/// wait for the thread to register them, unwatched whenever a busy host started it later.
+/// wait for the thread to register them, unwatched whenever a busy host started it later. On
+/// Windows, Ctrl-C and Ctrl-Break are watched the same way.
 fn stop_on_signal() -> frames::Stop {
     let (stopper, stop) = frames::stop_switch();
     REMOTE_IN_FLIGHT.store(true, Ordering::SeqCst);
@@ -303,10 +304,56 @@ impl StopSignals {
     }
 }
 
-#[cfg(not(unix))]
+/// The console events that ask this process to stop: Ctrl-C and Ctrl-Break.
+#[cfg(windows)]
+struct StopSignals {
+    ctrl_c: Option<tokio::signal::windows::CtrlC>,
+    ctrl_break: Option<tokio::signal::windows::CtrlBreak>,
+}
+
+#[cfg(windows)]
+impl StopSignals {
+    /// Watch them from now on: each is watched as soon as it is created, as
+    /// on Unix. One that cannot be watched keeps its own action.
+    fn watch() -> Self {
+        let signals = Self {
+            ctrl_c: tokio::signal::windows::ctrl_c().ok(),
+            ctrl_break: tokio::signal::windows::ctrl_break().ok(),
+        };
+        #[cfg(test)]
+        stop_seam::WATCHES.fetch_add(1, Ordering::SeqCst);
+        signals
+    }
+
+    /// The first one that comes.
+    async fn first(&mut self) -> i32 {
+        async fn ctrl_c(signal: &mut Option<tokio::signal::windows::CtrlC>) {
+            match signal {
+                Some(signal) => {
+                    signal.recv().await;
+                }
+                None => std::future::pending().await,
+            }
+        }
+        async fn ctrl_break(signal: &mut Option<tokio::signal::windows::CtrlBreak>) {
+            match signal {
+                Some(signal) => {
+                    signal.recv().await;
+                }
+                None => std::future::pending().await,
+            }
+        }
+        tokio::select! {
+            () = ctrl_c(&mut self.ctrl_c) => 2,
+            () = ctrl_break(&mut self.ctrl_break) => 21,
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 struct StopSignals;
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl StopSignals {
     fn watch() -> Self {
         #[cfg(test)]

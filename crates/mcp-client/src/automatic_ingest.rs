@@ -400,10 +400,14 @@ pub(super) fn read_with_manifest(
 ) -> Result<(HashManifestData, CheckoutIngestState)> {
     let manifest = ContextStreamClient::hash_manifest_path(scope)
         .ok_or_else(|| Error::Validation("Could not locate local ingest state".into()))?;
+    // A manifest that could not be read puts the caller off; read as empty, it
+    // would make every file of the checkout look new.
     access(scope, |state| {
-        let data = ContextStreamClient::read_hash_manifest_data_unlocked(&manifest, scope);
-        ((data, std::mem::take(state)), false)
-    })
+        let read = ContextStreamClient::try_read_hash_manifest_data_unlocked(&manifest, scope)
+            .map(|data| (data, std::mem::take(state)));
+        (read, false)
+    })?
+    .map_err(|error| state_error(&format!("could not read the hash manifest: {error}")))
 }
 
 pub(super) fn record_probe(scope: &HashManifestScope, verified: bool) -> Result<()> {

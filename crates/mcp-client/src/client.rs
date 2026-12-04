@@ -354,6 +354,17 @@ impl LocalFileFingerprint {
     }
 }
 
+/// What a checkout's hash manifest file holds, once read.
+enum ManifestOnDisk {
+    /// A manifest of this checkout and workspace that this release takes.
+    Accepted(HashManifestData),
+    /// No manifest yet.
+    Absent,
+    /// A file this release does not take as the checkout's manifest: another
+    /// version or scope, or damaged.
+    Unaccepted,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct HashManifestData {
     hashes: std::collections::HashMap<String, String>,
@@ -4908,7 +4919,11 @@ impl ContextStreamClient {
             return false;
         };
         Self::with_local_state_lock(&path, || {
-            let mut data = Self::read_hash_manifest_data_unlocked(&path, &scope);
+            // A manifest that could not be read is not written over: the
+            // caller keeps the upload's receipt and records it later.
+            let Ok(mut data) = Self::try_read_hash_manifest_data_unlocked(&path, &scope) else {
+                return false;
+            };
             for deleted in deleted_paths {
                 data.hashes.remove(deleted);
                 data.fingerprints.remove(deleted);
@@ -13893,17 +13908,42 @@ impl ContextStreamClient {
         })
     }
 
-    /// Read one checkout/workspace manifest; the caller holds its lock. The
-    /// updates other writers left for it ([`Self::pending_manifest_patches`])
-    /// are applied, oldest first, and written in before their files go.
+    /// Read one checkout/workspace manifest; the caller holds its lock. A
+    /// manifest that cannot be read is empty here; the product reads through
+    /// [`Self::try_read_hash_manifest_data_unlocked`], which says so.
+    #[cfg(test)]
     fn read_hash_manifest_data_unlocked(
         path: &Path,
         scope: &HashManifestScope,
     ) -> HashManifestData {
-        let mut data = Self::read_hash_manifest_file(path, scope);
+        Self::try_read_hash_manifest_data_unlocked(path, scope).unwrap_or_default()
+    }
+
+    /// Read one checkout/workspace manifest; the caller holds its lock. `Err`
+    /// when the file could not be read (an IO error other than its absence):
+    /// what it records is not known, and nothing may be written over it.
+    ///
+    /// The updates other writers left for it ([`Self::pending_manifest_patches`])
+    /// are applied, oldest first, and written in before their files go, but
+    /// only on top of a manifest that was read (or that does not exist yet):
+    /// written over one that was not, they would replace every entry with
+    /// their own few, and the next scan would send the rest of the checkout
+    /// again.
+    fn try_read_hash_manifest_data_unlocked(
+        path: &Path,
+        scope: &HashManifestScope,
+    ) -> std::io::Result<HashManifestData> {
+        let mut data = match Self::read_manifest_on_disk(path, scope)? {
+            ManifestOnDisk::Accepted(data) => data,
+            ManifestOnDisk::Absent => HashManifestData::default(),
+            // Read, but not a manifest this release takes (another version,
+            // another scope, damaged): empty, as before, and the updates stay
+            // for a manifest that is one.
+            ManifestOnDisk::Unaccepted => return Ok(HashManifestData::default()),
+        };
         let pending = Self::pending_manifest_patches(path);
         if pending.is_empty() {
-            return data;
+            return Ok(data);
         }
         let mut applied = false;
         for patch in pending.iter().filter_map(|(_, patch)| patch.as_ref()) {
@@ -13917,7 +13957,7 @@ impl ContextStreamClient {
                 let _ = std::fs::remove_file(file);
             }
         }
-        data
+        Ok(data)
     }
 
     fn read_manifest_text(path: &Path) -> std::io::Result<String> {
@@ -13932,12 +13972,29 @@ impl ContextStreamClient {
         std::fs::read_to_string(path)
     }
 
+    #[cfg(test)]
     fn read_hash_manifest_file(path: &Path, scope: &HashManifestScope) -> HashManifestData {
-        let Ok(content) = Self::read_manifest_text(path) else {
-            return Default::default();
+        match Self::read_manifest_on_disk(path, scope) {
+            Ok(ManifestOnDisk::Accepted(data)) => data,
+            _ => HashManifestData::default(),
+        }
+    }
+
+    /// What the manifest file at `path` holds for `scope`; `Err` when it
+    /// could not be read.
+    fn read_manifest_on_disk(
+        path: &Path,
+        scope: &HashManifestScope,
+    ) -> std::io::Result<ManifestOnDisk> {
+        let content = match Self::read_manifest_text(path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ManifestOnDisk::Absent)
+            }
+            Err(error) => return Err(error),
         };
         let Ok(manifest) = serde_json::from_str::<ScopedHashManifest>(&content) else {
-            return Default::default();
+            return Ok(ManifestOnDisk::Unaccepted);
         };
         if !matches!(manifest.version, 2 | 3)
             || manifest.project_id != scope.project_id
@@ -13949,9 +14006,9 @@ impl ContextStreamClient {
                 "Ignoring hash manifest whose checkout/workspace scope does not match {}",
                 path.display()
             );
-            return Default::default();
+            return Ok(ManifestOnDisk::Unaccepted);
         }
-        HashManifestData {
+        Ok(ManifestOnDisk::Accepted(HashManifestData {
             hashes: manifest.hashes,
             // Unmarked version-3 files came from the former exact-stat policy,
             // which could admit a recent same-tick rewrite. Preserve hashes,
@@ -13966,7 +14023,7 @@ impl ContextStreamClient {
             } else {
                 Default::default()
             },
-        }
+        }))
     }
 
     #[cfg(test)]
@@ -14041,8 +14098,9 @@ impl ContextStreamClient {
     fn read_hash_manifest_data(scope: &HashManifestScope) -> Option<HashManifestData> {
         let path = Self::hash_manifest_path(scope)?;
         Self::with_local_state_lock(&path, || {
-            Self::read_hash_manifest_data_unlocked(&path, scope)
+            Self::try_read_hash_manifest_data_unlocked(&path, scope).ok()
         })
+        .flatten()
     }
 
     /// Where updates of the manifest at `manifest` wait when its lock could
@@ -14230,11 +14288,14 @@ impl ContextStreamClient {
     ) -> Option<HashManifestData> {
         let path = Self::hash_manifest_path(scope)?;
         let merged = Self::with_local_state_lock(&path, || {
-            let latest = Self::read_hash_manifest_data_unlocked(&path, scope);
+            // A manifest that could not be read is not written over: the
+            // delta is kept for the next writer instead.
+            let latest = Self::try_read_hash_manifest_data_unlocked(&path, scope).ok()?;
             let merged = Self::merge_hash_manifest_data_three_way_values(base, desired, latest);
             Self::write_hash_manifest_data_unlocked(&path, scope, &merged);
-            merged
-        });
+            Some(merged)
+        })
+        .flatten();
         if merged.is_none()
             && !Self::keep_manifest_patch_for_next_writer(
                 &path,
@@ -14314,7 +14375,9 @@ impl ContextStreamClient {
             return false;
         };
         Self::with_local_state_lock(&path, || {
-            let mut latest = Self::read_hash_manifest_data_unlocked(&path, scope);
+            let Ok(mut latest) = Self::try_read_hash_manifest_data_unlocked(&path, scope) else {
+                return false;
+            };
             Self::apply_manifest_patch_entries(&mut latest, patch);
             Self::write_hash_manifest_data_unlocked_checked(&path, scope, &latest).is_ok()
         })
@@ -14336,7 +14399,7 @@ impl ContextStreamClient {
         let Some(path) = Self::hash_manifest_path(scope) else {
             return false;
         };
-        Self::with_local_state_lock(&path, || {
+        let reset = Self::with_local_state_lock(&path, || {
             // A reset trusts nothing recorded before it, updates other writers
             // left included.
             Self::discard_pending_manifest_patches(&path)
@@ -14347,7 +14410,11 @@ impl ContextStreamClient {
                 )
                 .is_ok()
         })
-        .unwrap_or(false)
+        .unwrap_or(false);
+        if !reset {
+            warn!("Could not reset a checkout's local hash manifest; the receipt that asks for it is kept, and the next run tries again");
+        }
+        reset
     }
 
     fn invalidate_hash_manifest_data_three_way(
@@ -14431,7 +14498,9 @@ impl ContextStreamClient {
             return false;
         };
         Self::with_local_state_lock(&path, || {
-            let mut data = Self::read_hash_manifest_data_unlocked(&path, scope);
+            let Ok(mut data) = Self::try_read_hash_manifest_data_unlocked(&path, scope) else {
+                return false;
+            };
             Self::apply_hash_manifest_delta(&mut data.hashes, files, deleted_paths);
             for deleted_path in deleted_paths {
                 data.fingerprints.remove(deleted_path);

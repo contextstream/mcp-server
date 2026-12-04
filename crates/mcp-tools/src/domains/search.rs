@@ -3654,7 +3654,8 @@ fn symbol_token_is_meaningful(part: &str, qualified: bool) -> bool {
 }
 
 /// Whether a token is a `::`-qualified name: two or more parts, each an
-/// identifier (`Session::Save`, `Net::HTTP`, `tokio::spawn`).
+/// identifier (`Session::Save`, `Net::HTTP`, `tokio::spawn`), and not an
+/// IPv6 address (`fe80::a1b2`, every part hexadecimal).
 fn is_qualified_symbol_name(token: &str) -> bool {
     let parts: Vec<&str> = token.split("::").collect();
     parts.len() >= 2
@@ -3665,25 +3666,35 @@ fn is_qualified_symbol_name(token: &str) -> bool {
                 .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
                 && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
         })
+        && !parts
+            .iter()
+            .all(|part| part.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 fn extract_symbol_anchor_terms(query: &str) -> Vec<String> {
     let mut terms = Vec::new();
     let mut current = String::new();
+    // A `::`-qualified name counts (whole, and by the case of its parts)
+    // only when it is the whole query: `Session::Save`, `` `tokio::spawn` ``,
+    // `store/repo.go::SharedHelper`. In a message, a log line or a question
+    // it is one word among others, and refactor, which is sent the whole
+    // query, cannot look it up there.
+    let one_word = !normalized_symbol_retry_query(query).contains(char::is_whitespace);
 
     let push_token = |token: &str, out: &mut Vec<String>| {
         // A `::`-qualified name is an anchor whole; its parts are read as
         // written (case tells a camelCase part apart). Anchors are kept
         // lowercased, as rows are matched against them.
         let name = token.trim_matches(':');
-        let qualified = is_qualified_symbol_name(name);
+        let qualified = one_word && is_qualified_symbol_name(name);
         if qualified {
             let whole = name.to_lowercase();
             if !out.contains(&whole) {
                 out.push(whole);
             }
         }
-        for part in token.split("::") {
+        let parts = if qualified { name } else { token };
+        for part in parts.split("::") {
             let part = part.trim();
             let normalized = part.to_lowercase();
             if symbol_token_is_meaningful(part, qualified) && !out.contains(&normalized) {

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.148
 
 - **Files an older release left out of a local index are sent after the upgrade.** Releases before 1.0.135 skipped tracked files that a Git ignore rule matches, such as a tracked `config/local/settings.example.ini` inside a folder that a `/config/*` rule excludes. An index those releases wrote less than 48 hours earlier still counted as up to date, so the scans that skip an up-to-date index (a session's first `init`, the hook that indexes for hosted MCP, `setup --yes`) did not run, and those files stayed out until the next scan of the whole checkout. A local index now records which file selection the complete scan that wrote it used. An index from an older selection, including every index written before this release, no longer counts as up to date, so the next of those scans catches it up: once, or once per page on a checkout larger than the scan's file cap, and again after a run that was deferred. It sends only new or changed files, here the files the older release left out; when nothing is new or changed, it sends no file. The selection is versioned again whenever a release starts sending files it used to skip.
 

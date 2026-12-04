@@ -3476,6 +3476,10 @@ impl ToolHandler for InitTool {
             if let Some(pid) = resolved_project_id {
                 if std::path::Path::new(folder_path).is_dir() {
                     let indexed = ContextStreamClient::is_project_indexed(folder_path);
+                    // A working index an older file selection wrote: one scan
+                    // sends the files the current selection adds.
+                    let selection_catch_up =
+                        ContextStreamClient::local_index_awaits_selection_catch_up(folder_path);
                     let index_age_hours = ContextStreamClient::local_index_age_hours(folder_path);
                     let is_stale = index_age_hours
                         .map(|hours| hours >= STALE_THRESHOLD_HOURS)
@@ -3502,6 +3506,8 @@ impl ToolHandler for InitTool {
                             "local_changes"
                         } else if indexed {
                             "aging"
+                        } else if selection_catch_up {
+                            "selection"
                         } else {
                             "missing"
                         };
@@ -3827,7 +3833,11 @@ impl ToolHandler for InitTool {
         }
 
         // Add index status notification
-        if ingest_triggered {
+        if ingest_triggered && ingest_reason == Some("selection") {
+            // The index works; the catch-up scan only adds the files an older
+            // release left out, and needs no notice of its own.
+            text.push_str("\n\nProject index is ready. Semantic search is available.");
+        } else if ingest_triggered {
             let notice = if ingest_reason == Some("stale") {
                 "\n\nIndex refresh started in background because local index was stale (>48h).\nYou can keep working and check status with `project(action=\"index_status\")`."
             } else if ingest_reason == Some("local_changes") {
@@ -3839,7 +3849,12 @@ impl ToolHandler for InitTool {
             };
             text.push_str(notice);
         } else if let Some(ref folder_path) = folder_path_owned {
-            if ContextStreamClient::is_project_indexed(folder_path) {
+            // An index awaiting its selection catch-up works and is tracked
+            // locally: neither "not indexed" nor a backfill that would drop
+            // its saved server proof.
+            if ContextStreamClient::is_project_indexed(folder_path)
+                || ContextStreamClient::local_index_awaits_selection_catch_up(folder_path)
+            {
                 text.push_str("\n\nProject index is ready. Semantic search is available.");
             } else {
                 // Local indexed-projects.json doesn't track this folder

@@ -83,6 +83,11 @@ struct ScanEpochState {
     cursor: String,
     valid: bool,
     applied_receipt_id: Option<Uuid>,
+    /// The file selection the pass began under ([`LOCAL_INDEX_SELECTION_EPOCH`]);
+    /// 0 for a pass an older release saved. Only a pass of the current
+    /// selection is resumed: an older one never visited the files the current
+    /// selection adds before its position.
+    selection_epoch: u64,
 }
 
 /// Stable local scope for a checkout hash manifest.
@@ -247,8 +252,12 @@ const SCAN_POLICY_EPOCH: u8 = 1;
 /// (`selection_epoch` in `indexed-projects.json`); an entry with an older
 /// epoch, or written before the field existed, is not ready, so the next
 /// automatic scan runs once and sends the files the older selection left out.
-/// That scan is an ordinary one: it compares every file with the hash
-/// manifest and sends only the files that are new or changed.
+/// That scan compares every file with the hash manifest and sends only the
+/// files that are new or changed; when it finds nothing to send it records
+/// the epoch and repairs nothing. A capped pass saved under an older epoch is
+/// not resumed (a fresh pass starts), and a scan's pending receipt carries
+/// the epoch it ran under, so a complete scan whose server jobs settle on a
+/// later run is recorded then.
 pub const LOCAL_INDEX_SELECTION_EPOCH: u64 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -384,6 +393,11 @@ struct PendingScanPageReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     job_paths: Option<std::collections::BTreeMap<Uuid, Vec<String>>>,
     created_at: String,
+    /// The file selection of the scan that sealed this receipt; 0 for one an
+    /// older release sealed. A complete scan of the current selection whose
+    /// jobs settle on a later run records that selection then.
+    #[serde(default)]
+    selection_epoch: u64,
 }
 
 struct BatchReceiptContext<'a> {
@@ -2786,6 +2800,10 @@ impl ContextStreamClient {
                     .get("applied_receipt_id")
                     .and_then(serde_json::Value::as_str)
                     .and_then(|value| Uuid::parse_str(value).ok()),
+                selection_epoch: parsed
+                    .get("selection_epoch")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
             });
         }
         // Legacy cursor files did not journal prior-page paths, so they can
@@ -2794,6 +2812,7 @@ impl ContextStreamClient {
             cursor: value.to_string(),
             valid: false,
             applied_receipt_id: None,
+            selection_epoch: 0,
         })
     }
 
@@ -2878,7 +2897,14 @@ impl ContextStreamClient {
         }
     }
 
-    fn apply_scan_cursor_update_once(update: &ScanCursorUpdate, receipt_id: Option<Uuid>) -> bool {
+    /// Apply a scan's position change. `selection_epoch` is the file selection
+    /// the scan ran under: a receipt an older release sealed keeps its own, so
+    /// its pass is not resumed as one of the current selection.
+    fn apply_scan_cursor_update_once(
+        update: &ScanCursorUpdate,
+        receipt_id: Option<Uuid>,
+        selection_epoch: u64,
+    ) -> bool {
         use std::io::Write as _;
 
         let Some(path) = Self::scan_cursor_update_path(update) else {
@@ -2948,6 +2974,7 @@ impl ContextStreamClient {
                         "cursor": value,
                         "valid": valid,
                         "applied_receipt_id": receipt_id.map(|value| value.to_string()),
+                        "selection_epoch": selection_epoch,
                     });
                     serde_json::to_vec(&state)
                         .ok()
@@ -2962,7 +2989,7 @@ impl ContextStreamClient {
     }
 
     fn apply_scan_cursor_update(update: &ScanCursorUpdate) {
-        let _ = Self::apply_scan_cursor_update_once(update, None);
+        let _ = Self::apply_scan_cursor_update_once(update, None, LOCAL_INDEX_SELECTION_EPOCH);
     }
 
     fn reset_scan_cursor_update(update: &ScanCursorUpdate) {
@@ -3178,6 +3205,7 @@ impl ContextStreamClient {
                 preserve_manifest_on_failure: true,
                 job_paths: Some(Default::default()),
                 created_at: Utc::now().to_rfc3339(),
+                selection_epoch: 0,
             });
             if receipt.manifest_scope != *scope || receipt.checkout_guard != guard {
                 return Err(Error::Validation(
@@ -3219,6 +3247,7 @@ impl ContextStreamClient {
             current.manifest_patch = manifest_patch;
             current.cursor_update = cursor_update;
             current.scan_complete = scan_complete;
+            current.selection_epoch = LOCAL_INDEX_SELECTION_EPOCH;
             Ok((Some(current.clone()), Some(current)))
         })
     }
@@ -3287,6 +3316,7 @@ impl ContextStreamClient {
             if !Self::apply_scan_cursor_update_once(
                 &receipt.cursor_update,
                 Some(receipt.receipt_id),
+                receipt.selection_epoch,
             ) {
                 return Err("could not commit pending scan cursor".to_string());
             }
@@ -8644,6 +8674,11 @@ impl ContextStreamClient {
                 Self::clear_server_index_attestation(folder_path, project_id);
             }
         }
+        // A complete scan of the current selection, whose jobs outlasted the
+        // run that sent them, now covers the checkout.
+        if receipt.scan_complete && receipt.selection_epoch >= LOCAL_INDEX_SELECTION_EPOCH {
+            Self::record_selection_epoch(folder_path, project_id);
+        }
         Ok(PendingScanReceiptReconcile::Applied {
             scan_complete: receipt.scan_complete,
         })
@@ -9023,6 +9058,9 @@ impl ContextStreamClient {
             expected_workspace_id,
             initial_checkout_guard.as_deref(),
         )?;
+        // Whether this run catches up an index an older file selection wrote:
+        // read before anything in this run changes the entry.
+        let selection_catch_up = Self::local_index_awaits_selection_catch_up(&params.path);
         Self::register_hash_manifest_scope(&params.path, &manifest_scope);
 
         let include_media = params.include_media.unwrap_or(false);
@@ -9671,6 +9709,51 @@ impl ContextStreamClient {
                     "content_bytes_read": content_bytes_read,
                     "metadata_reused_files": reused_files,
                     "scan_complete": scan_complete && cached_fingerprints_stable,
+                    "committed": true,
+                    "pending_jobs": 0,
+                    "server_generation_verified": false,
+                    "message": "No changes to the checkout's committed content"
+                });
+                Self::add_rejected_report(&mut result, &manifest_scope, &Default::default()).await;
+                return Ok(result);
+            }
+
+            // The catch-up of an index an older selection wrote scanned every
+            // file of the current selection and found nothing to send: the
+            // index holds them all. Record the selection, and leave the entry
+            // and the saved server proof as they were, as a run that did not
+            // catch up would have; repairing would send every file again.
+            if selection_catch_up && scan_complete && cached_fingerprints_stable {
+                let desired_manifest = HashManifestData {
+                    hashes: new_hashes,
+                    fingerprints: new_fingerprints,
+                };
+                let _ = Self::merge_hash_manifest_data_three_way(
+                    &manifest_scope,
+                    &manifest_base_data,
+                    &desired_manifest,
+                );
+                Self::apply_scan_cursor_update(&scan.cursor_update);
+                Self::record_selection_epoch(&params.path, project_id);
+                on_progress(IngestProgressEvent::Complete {
+                    files_uploaded: 0,
+                    files_indexed: 0,
+                    total_files,
+                    skipped_files: skipped,
+                });
+                let mut result = serde_json::json!({
+                    "status": "success",
+                    "files_indexed": 0,
+                    "files_skipped": skipped,
+                    "files_compacted": compacted_files,
+                    "files_deferred": 0,
+                    "files_too_large": scan.too_large.len(),
+                    "files_too_large_examples": too_large_examples(&scan.too_large),
+                    "total_files": total_files,
+                    "files_hashed": content_files_read,
+                    "content_bytes_read": content_bytes_read,
+                    "metadata_reused_files": reused_files,
+                    "scan_complete": true,
                     "committed": true,
                     "pending_jobs": 0,
                     "server_generation_verified": false,
@@ -12889,6 +12972,26 @@ impl ContextStreamClient {
             .is_some_and(|epoch| epoch >= LOCAL_INDEX_SELECTION_EPOCH)
     }
 
+    /// Whether a folder's local index is fresh but was written under an older
+    /// file selection: the index works, and one scan is due to send the files
+    /// the current selection adds. Read-only.
+    pub fn local_index_awaits_selection_catch_up(folder_path: &str) -> bool {
+        Self::best_local_index_entry(folder_path).is_some_and(|(_, info)| {
+            Self::index_entry_is_ready(&info) && !Self::index_entry_covers_current_selection(&info)
+        })
+    }
+
+    /// Record that a complete scan under the current file selection covers the
+    /// folder, and change nothing else in its entry.
+    fn record_selection_epoch(folder_path: &str, project_id: Uuid) {
+        Self::mutate_index_status_entry(folder_path, project_id, |entry| {
+            entry.insert(
+                "selection_epoch".to_string(),
+                serde_json::json!(LOCAL_INDEX_SELECTION_EPOCH),
+            );
+        });
+    }
+
     fn index_entry_is_recently_started(info: &serde_json::Value) -> bool {
         Self::index_entry_age_secs(info, "indexing_started_at")
             .map(|secs| secs <= LOCAL_INDEXING_STARTED_TRACK_SECS)
@@ -14522,9 +14625,13 @@ impl ContextStreamClient {
         let mut policy_deleted_paths = Vec::new();
         let mut too_large: Vec<(String, u64)> = Vec::new();
         let cursor_path = Self::scan_cursor_path(root_path, cursor_scope);
+        // A pass begun under an older file selection is not resumed: a fresh
+        // pass starts, so the files the current selection adds before the old
+        // position are visited before the pass can count as complete.
         let existing_epoch = (max_files != usize::MAX)
             .then(|| Self::read_scan_epoch(cursor_path.as_deref()))
-            .flatten();
+            .flatten()
+            .filter(|state| state.selection_epoch >= LOCAL_INDEX_SELECTION_EPOCH);
         let existing_cursor = existing_epoch.as_ref().map(|state| state.cursor.as_str());
         let prior_epoch_valid = existing_epoch
             .as_ref()
@@ -31453,6 +31560,7 @@ mod tests {
             preserve_manifest_on_failure: false,
             job_paths: None,
             created_at: Utc::now().to_rfc3339(),
+            selection_epoch: 0,
         };
         (receipt_path, receipt)
     }
@@ -31918,6 +32026,7 @@ mod tests {
             preserve_manifest_on_failure: false,
             job_paths: None,
             created_at: Utc::now().to_rfc3339(),
+            selection_epoch: 0,
         };
         let receipt_path =
             ContextStreamClient::pending_scan_receipt_path(&root_text, project_id, workspace_id)

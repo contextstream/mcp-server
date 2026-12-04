@@ -14,6 +14,11 @@
 #[path = "../build_metadata.rs"]
 mod build_metadata_tests;
 
+/// Set by the hook that indexes for hosted MCP when it starts the background
+/// worker to catch up a working index an older file selection wrote: the
+/// worker then reports on the desktop only a failure.
+pub const SELECTION_CATCH_UP_ENV: &str = "CONTEXTSTREAM_INDEX_CATCH_UP";
+
 pub mod acceleration;
 pub mod account_tool;
 pub mod agentic_telemetry;

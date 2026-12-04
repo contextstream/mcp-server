@@ -835,6 +835,11 @@ fn start_local_background_index(scope: &LocalIndexScope, cwd: &str) {
     if let Some(project_id) = scope.project_id {
         command.env("CONTEXTSTREAM_PROJECT_ID", project_id.to_string());
     }
+    // A working index an older file selection wrote: the worker catches it up
+    // without a desktop notification.
+    if ContextStreamClient::local_index_awaits_selection_catch_up(&scope.folder_path) {
+        command.env(crate::SELECTION_CATCH_UP_ENV, "1");
+    }
 
     if let Err(error) = command.spawn() {
         tracing::debug!(

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.144
 
 - **Release downloads come from `https://cs.contextstream.io/mcp`, the release bucket's own domain, not its rate-limited `r2.dev` address.** That address is Cloudflare's development address for a bucket, and downloads from it often crawled: from one host, 10 of 25 downloads of the 44.8 MB 1.0.142 binary ran at 0.1 to 1 MB/s, taking from 44 s to over two minutes. The npm launcher gives up on a download after 30 s and `contextstream-mcp update` on Windows after 120 s, so both could fail. The same file from the bucket's own domain took 0.3 to 0.9 s each time. This covers `update`'s version check and its Windows download, the npm launcher, the version checks of `help` and `session`, `release-install.sh` and the release's own check of the published files. On Linux and macOS, `update` runs the installer from contextstream.io, which changes separately.
 

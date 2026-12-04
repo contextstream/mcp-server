@@ -14006,18 +14006,6 @@ impl ContextStreamClient {
         std::fs::read(path)
     }
 
-    fn read_manifest_text(path: &Path) -> std::io::Result<String> {
-        #[cfg(test)]
-        if failing_manifest_reads()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(path)
-        {
-            return Err(std::io::Error::other("a read this test made fail"));
-        }
-        std::fs::read_to_string(path)
-    }
-
     #[cfg(test)]
     fn read_hash_manifest_file(path: &Path, scope: &HashManifestScope) -> HashManifestData {
         match Self::read_manifest_on_disk(path, scope) {
@@ -14032,14 +14020,17 @@ impl ContextStreamClient {
         path: &Path,
         scope: &HashManifestScope,
     ) -> std::io::Result<ManifestOnDisk> {
-        let content = match Self::read_manifest_text(path) {
+        // Only a read that fails is an error. Bytes that were read but are
+        // not text, or not a manifest, read as empty, as before: the next
+        // scan sends the checkout and writes a sound manifest over them.
+        let content = match Self::read_state_bytes(path) {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(ManifestOnDisk::Absent)
             }
             Err(error) => return Err(error),
         };
-        let Ok(manifest) = serde_json::from_str::<ScopedHashManifest>(&content) else {
+        let Ok(manifest) = serde_json::from_slice::<ScopedHashManifest>(&content) else {
             return Ok(ManifestOnDisk::Unaccepted);
         };
         if !matches!(manifest.version, 2 | 3)

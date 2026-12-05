@@ -24538,9 +24538,6 @@ pub struct SessionCaptureParams {
     pub is_personal: Option<bool>,
 }
 
-/// True for a request that carries captured text: a POST, PUT or PATCH with
-/// a body to a memory event or decision route (an event update is a PUT).
-/// Reads, lists and deletes there carry none.
 /// An API error as the request logger writes it: its status and code, and the API's whole error
 /// only for a request that `carried` nothing (no body, no query string). The API's error can
 /// repeat what a request carried: captured text, a search's pattern ("Invalid pattern query:
@@ -24553,6 +24550,9 @@ fn api_error_for_log(error: &Error, status: reqwest::StatusCode, carried: bool) 
     }
 }
 
+/// True for a request that carries captured text: a POST, PUT or PATCH with
+/// a body to a memory event or decision route (an event update is a PUT).
+/// Reads, lists and deletes there carry none.
 fn carries_capture(method: &str, api_path: &str, has_body: bool) -> bool {
     let path = api_path.split('?').next().unwrap_or(api_path);
     has_body

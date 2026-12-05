@@ -8720,7 +8720,12 @@ fn format_result_line(
         Some("document") => "[doc] ",
         Some("memory_event") => "[memory] ",
         Some("knowledge_node") => "[node] ",
-        _ => "",
+        // A memory row whose metadata names no kind says it in its breadcrumb.
+        _ => match item.breadcrumb.as_deref() {
+            Some(breadcrumb) if breadcrumb.starts_with("memory_event") => "[memory] ",
+            Some(breadcrumb) if breadcrumb.starts_with("knowledge_node") => "[node] ",
+            _ => "",
+        },
     };
 
     let language = item.language.as_deref().or_else(|| {
@@ -19184,10 +19189,21 @@ impl SearchTool {
                     ),
                 }
             } else {
-                let (code_results, memory_results): (Vec<_>, Vec<_>) = result
+                // The rows in the API's order. With memory asked for, a memory
+                // row is listed where the API ranked it, numbered among the
+                // code rows and labelled as memory: the API places the best
+                // memory row it holds no lower than third, and a section after
+                // every code row numbered it last on a full page.
+                let listed_results: Vec<&mcp_types::api::SearchResult> = result
                     .results
                     .iter()
-                    .partition(|item| !is_memory_result(item));
+                    .filter(|item| include_memory || !is_memory_result(item))
+                    .collect();
+                let code_results: Vec<&mcp_types::api::SearchResult> = listed_results
+                    .iter()
+                    .copied()
+                    .filter(|item| !is_memory_result(item))
+                    .collect();
 
                 // Show content snippets by default so agents can act on results
                 // directly without falling back to Grep/Read. Only suppress for
@@ -19225,8 +19241,21 @@ impl SearchTool {
                     .filter(|item| row_local_source(item.metadata.as_ref()).is_none())
                     .collect();
                 let show_scores = scores_follow_order(&api_scored);
-                for (display, item) in code_results.iter().enumerate() {
+                for (display, item) in listed_results.iter().enumerate() {
                     let position = page_offset as usize + display + 1;
+                    if is_memory_result(item) {
+                        // A memory row's score is on its own scale: it is
+                        // listed by its place, without one, and none of the
+                        // code rows' labels apply to it.
+                        let mut unscored = (*item).clone();
+                        unscored.score = None;
+                        lines.push((
+                            format_result_line(position, &unscored, show_content),
+                            api_row_of_result(item),
+                        ));
+                        place_lines.push(None);
+                        continue;
+                    }
                     let scored =
                         if show_scores && row_local_source(item.metadata.as_ref()).is_none() {
                             std::borrow::Cow::Borrowed(*item)
@@ -19352,8 +19381,8 @@ impl SearchTool {
                         .map(|(line, _)| line)
                         .collect()
                 };
-                let omitted_rows = code_results.len() - printed.len();
-                let mut idx = printed.len();
+                let omitted_rows = listed_results.len() - printed.len();
+                let idx = printed.len();
                 if omitted_rows > 0 {
                     text_listed = Some(printed.len());
                 }
@@ -19367,7 +19396,7 @@ impl SearchTool {
                     }
                     text.push_str(&format!(
                         "… +{} more result(s) omitted to stay within the output budget. Paginate with offset={}, or use output_format=\"paths\"/\"minimal\".\n",
-                        code_results.len() - printed.len(),
+                        listed_results.len() - printed.len(),
                         next_offset
                     ));
                 } else {
@@ -19418,22 +19447,6 @@ impl SearchTool {
                                 text.push('\n');
                             }
                         }
-                    }
-                }
-
-                // Format memory results in a separate section
-                if include_memory && !memory_results.is_empty() && text.len() < output_budget {
-                    text.push_str("\n--- Memory Context ---\n");
-                    for item in &memory_results {
-                        if text.len() >= output_budget {
-                            break;
-                        }
-                        idx += 1;
-                        text.push_str(&format_result_line(
-                            page_offset as usize + idx,
-                            item,
-                            show_content,
-                        ));
                     }
                 }
             }

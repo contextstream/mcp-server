@@ -1693,9 +1693,15 @@ pub fn record_process_start() {
 /// Replace the current process with the updated binary.
 /// Uses Unix exec() which preserves stdin/stdout file descriptors,
 /// keeping the MCP stdio pipe alive across the update.
-/// The binary to exec after an update. Not adjusted yet.
+/// The binary to exec after an update: on Linux, once the update has renamed
+/// the new binary over the running one, current_exe() names
+/// "<path> (deleted)", which does not exist; the new file is at `<path>`.
 fn binary_to_exec(current_exe: std::path::PathBuf) -> std::path::PathBuf {
-    current_exe
+    let stripped = current_exe
+        .to_string_lossy()
+        .strip_suffix(" (deleted)")
+        .map(std::path::PathBuf::from);
+    stripped.unwrap_or(current_exe)
 }
 
 fn exec_updated_binary() {

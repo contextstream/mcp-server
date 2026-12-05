@@ -1823,12 +1823,50 @@ fn auto_update_result(status: Option<i32>, stderr: &str) -> AutoUpdateResult {
 /// succeed until the person acts).
 static AUTO_UPDATE_REFUSAL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
-/// Keep a refusal in `contextstream_dir` for later processes. Not kept yet.
-fn store_auto_update_refusal(_contextstream_dir: &std::path::Path, _reason: &str) {}
+/// Where a refusal is kept for later processes, in the ContextStream folder.
+const AUTO_UPDATE_REFUSAL_FILE: &str = "auto-update-refusal.json";
+/// How long a kept refusal holds: after a day the auto-update tries again (the
+/// person may have fixed the folder without updating).
+const AUTO_UPDATE_REFUSAL_TTL_SECS: u64 = 24 * 60 * 60;
 
-/// A refusal a process of this version kept in `contextstream_dir`. None yet.
-fn stored_auto_update_refusal(_contextstream_dir: &std::path::Path) -> Option<String> {
-    None
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// Keep a refusal in `contextstream_dir`, with this version and the time, so
+/// a new process's first `init` says it and does not run the update again.
+fn store_auto_update_refusal(contextstream_dir: &std::path::Path, reason: &str) {
+    let kept = serde_json::json!({
+        "version": mcp_types::config::VERSION,
+        "reason": reason,
+        "at": unix_now_secs(),
+    });
+    if std::fs::create_dir_all(contextstream_dir).is_ok() {
+        let _ = std::fs::write(
+            contextstream_dir.join(AUTO_UPDATE_REFUSAL_FILE),
+            kept.to_string(),
+        );
+    }
+}
+
+/// A refusal a process of this version kept in `contextstream_dir` less than
+/// a day ago.
+fn stored_auto_update_refusal(contextstream_dir: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(contextstream_dir.join(AUTO_UPDATE_REFUSAL_FILE)).ok()?;
+    let kept: serde_json::Value = serde_json::from_str(&text).ok()?;
+    if kept.get("version").and_then(|value| value.as_str()) != Some(mcp_types::config::VERSION) {
+        return None;
+    }
+    let at = kept.get("at").and_then(|value| value.as_u64())?;
+    if unix_now_secs().saturating_sub(at) >= AUTO_UPDATE_REFUSAL_TTL_SECS {
+        return None;
+    }
+    kept.get("reason")
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
 }
 
 /// Keep a refusal for the next notices.
@@ -1906,6 +1944,10 @@ fn start_auto_update() -> AutoUpdateStart {
         let updated = auto_update_binary(std::env::current_exe().ok());
         let mut cmd = Command::new(&updated);
         cmd.args(["update", "--force"]);
+        // This server's own auto-update: that release's `update --force` then
+        // knows it is not a server up to 1.0.151's (which removes the copy its
+        // PATH runs after a success).
+        cmd.env(mcp_types::config::SERVER_AUTO_UPDATE_ENV, "1");
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

@@ -3648,7 +3648,11 @@ async fn run_update(check_only: bool, force: bool, remote: bool, allow_sudo: boo
         .timeout(std::time::Duration::from_secs(10))
         .build()?;
 
-    let latest_url = release_binary_url("", "version.json");
+    let latest_url = latest_version_url_from(
+        std::env::var("CONTEXTSTREAM_RELEASE_BASE_URL")
+            .ok()
+            .as_deref(),
+    );
     let latest =
         match fetch_release_file(&client, &latest_url, std::time::Duration::from_secs(10)).await {
             Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -3903,6 +3907,12 @@ fn checksums_base_from(value: Option<&str>) -> String {
     } else {
         MCP_RELEASE_BASE_URL.to_string()
     }
+}
+
+/// Where the latest release's version.json is read from, for the value of
+/// CONTEXTSTREAM_RELEASE_BASE_URL: the same place as the release.
+fn latest_version_url_from(value: Option<&str>) -> String {
+    release_url_at(&release_base_from(value), "", "version.json")
 }
 
 fn release_url_at(base: &str, version: &str, file_name: &str) -> String {
@@ -5093,8 +5103,6 @@ mod tests {
         assert!(!args.contains(&UPDATE_PROJECT_RULES_ARGS));
     }
 
-    /// The release bucket through its own domain: its r2.dev address is rate-limited, and a
-    /// download from it often ran at 0.1 to 1 MB/s, slower than this update's 120 s allow.
     #[test]
     fn a_mirror_serves_the_release_but_its_checksums_come_from_the_bucket() {
         // A mirror named in CONTEXTSTREAM_RELEASE_BASE_URL could serve any
@@ -5136,8 +5144,44 @@ mod tests {
             );
         }
         assert_eq!(release_base_from(None), MCP_RELEASE_BASE_URL);
+        // The mirror does not pick the release either: version.json comes from
+        // the bucket, so a mirror cannot name an older genuine release.
+        assert_eq!(
+            latest_version_url_from(Some("https://mirror.example/mcp")),
+            format!("{MCP_RELEASE_BASE_URL}/latest/version.json")
+        );
+        assert_eq!(
+            latest_version_url_from(Some("file:///srv/release")),
+            "file:///srv/release/latest/version.json"
+        );
     }
 
+    #[test]
+    fn update_takes_an_explicit_allow_downgrade_flag() {
+        assert!(
+            Cli::try_parse_from([
+                "contextstream-mcp",
+                "update",
+                "--force",
+                "--allow-downgrade"
+            ])
+            .is_ok(),
+            "update must take --allow-downgrade"
+        );
+    }
+
+    #[test]
+    fn what_users_can_read_names_no_cloud_provider() {
+        // The owner's rule: nothing users can inspect names the providers the
+        // service runs on (the `about` text, the comments of this public file).
+        let source = include_str!("main.rs");
+        for name in [concat!("Cloud", "flare"), concat!("r2", ".dev")] {
+            assert!(!source.contains(name), "main.rs names {name}");
+        }
+    }
+
+    /// The release bucket through its own domain: its r2.dev address is rate-limited, and a
+    /// download from it often ran at 0.1 to 1 MB/s, slower than this update's 120 s allow.
     #[test]
     fn release_binary_url_pins_manifest_version() {
         assert_eq!(

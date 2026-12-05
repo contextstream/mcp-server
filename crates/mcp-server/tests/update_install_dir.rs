@@ -758,12 +758,25 @@ fn auto_update_run(
     release: &Path,
     marked: bool,
 ) -> std::process::Output {
+    update_run(own, home, path, release, marked, &[])
+}
+
+/// [`auto_update_run`] with more arguments after `update --force`.
+fn update_run(
+    own: &Path,
+    home: &Path,
+    path: &std::ffi::OsStr,
+    release: &Path,
+    marked: bool,
+    more: &[&str],
+) -> std::process::Output {
     let tmp = home.parent().unwrap().join("tmp");
     std::fs::create_dir_all(&tmp).expect("tmp");
     let dead_proxy = "http://127.0.0.1:9";
     let mut command = std::process::Command::new(own);
     command
         .args(["update", "--force"])
+        .args(more)
         .env_clear()
         .env("HOME", home)
         .env("PATH", path)
@@ -860,4 +873,44 @@ fn a_servers_own_auto_update_to_a_newer_release_installs_it_and_succeeds() {
 
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert_eq!(version(&own), format!("{BINARY} 99.0.0"), "{stderr}");
+}
+
+#[test]
+fn a_forced_update_never_installs_an_older_release_unless_asked() {
+    // The release folder names a release older than the binary (a mirror's
+    // pick, or a release taken back): `update --force` installs nothing and
+    // says how to ask for it.
+    let root = tempfile::tempdir().expect("root");
+    let (home, own, path) = this_release_in_home(root.path());
+    let release = fake_release(root.path(), "0.0.1");
+    let before = std::fs::metadata(&own).expect("binary").len();
+
+    let output = auto_update_run(&own, &home, &path, &release, false);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(
+        output.status.code(),
+        Some(mcp_types::config::UPDATE_REFUSED_EXIT_CODE),
+        "{stderr}"
+    );
+    assert!(stderr.contains("--allow-downgrade"), "{stderr}");
+    assert!(!stderr.contains("Downloading"), "{stderr}");
+    assert_eq!(
+        std::fs::metadata(&own).expect("binary").len(),
+        before,
+        "{stderr}"
+    );
+}
+
+#[test]
+fn asked_to_an_update_installs_an_older_release() {
+    let root = tempfile::tempdir().expect("root");
+    let (home, own, path) = this_release_in_home(root.path());
+    let release = fake_release(root.path(), "0.0.1");
+
+    let output = update_run(&own, &home, &path, &release, true, &["--allow-downgrade"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(version(&own), format!("{BINARY} 0.0.1"), "{stderr}");
 }

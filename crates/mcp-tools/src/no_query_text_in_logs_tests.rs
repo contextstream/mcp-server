@@ -566,7 +566,14 @@ fn names_a_path(name: &str) -> bool {
 }
 
 /// The log macros that write at info or above.
-const INFO_OR_ABOVE: &[&str] = &["info", "warn", "error", "info_span", "warn_span", "error_span"];
+const INFO_OR_ABOVE: &[&str] = &[
+    "info",
+    "warn",
+    "error",
+    "info_span",
+    "warn_span",
+    "error_span",
+];
 
 /// Whether the log macro `name`, called with `arguments`, writes at info or above: `event!` and
 /// `span!` name their level first.
@@ -892,7 +899,10 @@ fn the_check_finds_a_querys_text_and_lets_its_length_through() {
     assert_eq!(leaks(r#"debug!("hit: key={}", key);"#).len(), 1);
     assert_eq!(leaks(r#"debug!(k = %scope.hash, "x");"#).len(), 1);
     assert_eq!(leaks(r#"debug!("{}", fingerprint);"#).len(), 1);
-    assert_eq!(leaks(r#"debug!(%reason, key = question.key, "x");"#).len(), 0);
+    assert_eq!(
+        leaks(r#"debug!(%reason, key = question.key, "x");"#).len(),
+        0
+    );
     // A name a `let` binds to a query's value, or to a key made from one, in that `let`'s block.
     let bound = |line: &str| {
         let source = format!("fn f() {{\n    {line}\n    debug!(\"x {{}}\", v);\n}}\n");

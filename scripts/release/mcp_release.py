@@ -169,8 +169,9 @@ def http(method, url, data=None, headers=None, attempts=4, timeout=120, shown=No
     headers.setdefault("User-Agent", "contextstream-mcp-release")
     last = None
     for attempt in range(attempts):
-        request = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
+            # Built inside the block, so a URL urllib cannot parse is refused without its message, which quotes it.
+            request = urllib.request.Request(url, data=data, method=method, headers=headers)
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 return response.status, response.read()
         except urllib.error.HTTPError as error:
@@ -795,7 +796,10 @@ def cmd_publish(args):
             say(stage="publish", result="DRY_RUN_OK", version=version, commit=commit,
                 notes=len(changelog_section((ROOT / "CHANGELOG.md").read_text(), version)))
             return
-        # The bucket's secrets are read and checked before anything is published: a missing one fails here, with no tag.
+        # Every secret is read and checked before anything is published: a missing one fails here, with no tag and no
+        # upload. A dry run reads none (above): it publishes nothing, and the release workflow gives it no secrets.
+        secret("MCP_RELEASE_GITHUB_TOKEN")
+        secret("MCP_RELEASE_NPM_TOKEN")
         bucket = Bucket()
         ensure_tag(version, commit)
         publish_bucket(dist, version, version in npm_document().get("versions", {}), bucket)

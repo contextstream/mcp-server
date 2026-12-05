@@ -732,16 +732,42 @@ fn check_index_status(folder_path: &str) -> IndexInfo {
 // Context Fetching
 // ============================================================================
 
+/// `GET /api/v1/context` for the session-start sections, for this folder's
+/// project when its config names one: the API then answers that project's
+/// lessons, decisions, plans and tasks (and those marked for the whole
+/// workspace). Without a project it answers the workspace's plans, tasks and
+/// decisions and no lessons at all, so a session in one project was shown
+/// every other project's plans and tasks (ticket f2ef22bd: two plans and five
+/// tasks of another project, about 260 tokens in each model call of a measured
+/// session) and none of its own lessons.
+pub(super) fn initial_context_url(
+    api_url: &str,
+    workspace_id: Option<&str>,
+    project_id: Option<&str>,
+) -> String {
+    let mut url = format!(
+        "{api_url}/api/v1/context?include_rules=true&include_lessons=true&include_decisions=true&include_plans=true&limit=5"
+    );
+    if let Some(id) = workspace_id {
+        url.push_str(&format!("&workspace_id={id}"));
+    }
+    // Only an id the API can read: a malformed one would fail the request.
+    if let Some(id) = project_id
+        .map(str::trim)
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+    {
+        url.push_str(&format!("&project_id={id}"));
+    }
+    url
+}
+
 /// The startup context from `GET /api/v1/context`, as the API answered it.
 async fn fetch_initial_context(config: &ApiConfig) -> Option<Value> {
-    let mut url = format!(
-        "{}/api/v1/context?include_rules=true&include_lessons=true&include_decisions=true&include_plans=true&limit=5",
-        config.api_url
+    let url = initial_context_url(
+        &config.api_url,
+        config.workspace_id.as_deref(),
+        config.project_id.as_deref(),
     );
-
-    if let Some(ref ws_id) = config.workspace_id {
-        url.push_str(&format!("&workspace_id={}", ws_id));
-    }
 
     let client = super::api_http_client();
     let response = client
@@ -1392,6 +1418,35 @@ mod tests {
         ] {
             assert!(CLAUDE_REMOTE_CHECKS_HINT.contains(kept), "{kept}");
         }
+    }
+
+    /// Ticket f2ef22bd: the session-start sections are the folder's project's.
+    /// Without `project_id` the API answers every project's plans and tasks
+    /// and no lessons.
+    #[test]
+    fn the_session_start_sections_are_asked_for_the_folders_project() {
+        let workspace = "550e8400-e29b-41d4-a716-446655440000";
+        let project = "11111111-1111-4111-8111-111111111111";
+        let api = "https://api.example.invalid";
+        assert_eq!(
+            initial_context_url(api, Some(workspace), Some(project)),
+            format!("{api}/api/v1/context?include_rules=true&include_lessons=true&include_decisions=true&include_plans=true&limit=5&workspace_id={workspace}&project_id={project}")
+        );
+        // No project, or one that is not an id: the workspace's sections, as before.
+        for project in [None, Some(""), Some("web-app"), Some("<id>")] {
+            let url = initial_context_url(api, Some(workspace), project);
+            assert!(
+                url.ends_with(&format!("&workspace_id={workspace}")),
+                "{url}"
+            );
+            assert!(!url.contains("project_id="), "{url}");
+        }
+        assert!(!initial_context_url(api, None, None).contains("_id="));
+        // An id with spaces around it is the id.
+        assert!(
+            initial_context_url(api, None, Some(&format!(" {project}\n")))
+                .ends_with(&format!("&project_id={project}"))
+        );
     }
 
     #[test]

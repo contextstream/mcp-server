@@ -9106,6 +9106,61 @@ mod scope_widening_tests {
         assert_eq!(structured["results"][2]["id"], decision, "{structured}");
     }
 
+    /// A minimal answer (the caller asked for `output_format: "minimal"`)
+    /// carries no breadcrumb: the API's memory row says what it is by its
+    /// `memory://` location. It is labelled as memory and shows no code score,
+    /// as a full row is. (From the cold review of the memory order; the
+    /// minimal rows are shaped as the API sends them.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_minimal_memory_row_is_known_by_its_location() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let decision = "33333333-3333-4333-8333-333333333333";
+        let code = |path: &str, score: f64| {
+            json!({"location": format!("{path}:1"), "file_path": path, "start_line": 1,
+                   "snippet": "func CheckPullMergeable(ctx context.Context) error {", "score": score,
+                   "project_id": project})
+        };
+        let rows = vec![
+            code("services/pull/merge.go", 1.0),
+            code("services/pull/protection.go", 0.98),
+            json!({"location": format!("memory://memory_event/{decision}"), "file_path": "",
+                   "start_line": 0, "snippet": "Branch protection \"Require linear history\" blocks merge and rebase-merge",
+                   "score": 0.83, "project_id": project, "id": decision}),
+            code("services/pull/check.go", 0.95),
+        ];
+        let served = json!({"success": true, "data": {"results": rows, "total": 4}}).to_string();
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains("/search/") {
+                return (200, served.clone());
+            }
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let result = tool
+            .execute(json!({
+                "query": "When we added the \"Require linear history\" option to branch protection, can a force merge get around it, and why did we decide that?",
+                "mode": "hybrid",
+                "limit": 4,
+                "output_format": "minimal",
+                "include_memory": true,
+            }))
+            .await
+            .unwrap();
+        let text = text_of(&result);
+        let line = text
+            .lines()
+            .find(|line| line.contains("memory://"))
+            .unwrap_or_else(|| panic!("the memory row is listed: {text}"));
+        assert!(line.contains("[memory]"), "labelled as memory: {line}");
+        assert!(!line.contains('%'), "no code score: {line}");
+    }
+
     /// #222: a literal that lives only in a minified bundle or `dist/` file is
     /// found by the exact modes, and no mode lets "[LITERAL] found" be followed
     /// by an empty result.

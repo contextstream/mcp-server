@@ -17866,10 +17866,10 @@ mod scope_widening_tests {
         );
     }
 
-    /// The header of an answer that goes out as its text alone does not
-    /// repeat the caller's query, and a routine switch from semantic to
-    /// hybrid is said by the mode the header names, not by a note. An
-    /// answer of rows with their code keeps both.
+    /// The header of a places answer does not repeat the caller's query,
+    /// and in an answer that goes out as its text alone a routine switch from
+    /// semantic to hybrid is said by the mode the header names, not by a
+    /// note. An answer of rows with their code keeps both.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_header_of_a_text_answer_names_no_query_and_no_routine_switch() {
         let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
@@ -17897,7 +17897,9 @@ mod scope_widening_tests {
             ),
             "{text}"
         );
-        let text = ask(json!({"query": "quasar_tune", "mode": "exhaustive"})).await;
+        let text = ask(json!({"query": "quasar_tune", "mode": "exhaustive",
+                              "output_format": "minimal"}))
+        .await;
         assert!(text.starts_with("1 result (exhaustive, 57 ms)"), "{text}");
         assert!(!text.contains("\"quasar_tune\""), "{text}");
 

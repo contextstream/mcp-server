@@ -1112,6 +1112,26 @@ pub fn retire_stale_runtime_evidence(
     )
 }
 
+/// The records [`retire_stale_runtime_evidence`] would retire, read only (a
+/// repair's dry run lists them).
+pub fn stale_runtime_evidence(
+    harness_id: HarnessId,
+    current: CurrentHarnessVersions<'_>,
+) -> std::io::Result<Vec<HarnessReadinessEvidence>> {
+    let Some(ledger) = read_harness_readiness()? else {
+        return Ok(Vec::new());
+    };
+    Ok(ledger
+        .evidence
+        .into_iter()
+        .filter(|evidence| {
+            evidence.harness_id == harness_id
+                && recorded_by_running_harness(evidence)
+                && evidence_is_stale(evidence, current)
+        })
+        .collect())
+}
+
 pub fn has_evidence_for(ledger: &HarnessReadinessLedger, harnesses: &[HarnessId]) -> bool {
     let harnesses: HashSet<HarnessId> = harnesses.iter().copied().collect();
     ledger

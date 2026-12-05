@@ -8,7 +8,7 @@ use mcp_types::HarnessId;
 use serde_json::Value;
 use std::fs::{File, Metadata};
 use std::io::{Read, Take};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::common::{extract_cwd, load_config, post_memory_event};
 use super::{read_stdin_json, write_stdout_json, HookOutput};
@@ -126,6 +126,43 @@ fn loaded_contextstream_rules_hash(input: &Value) -> std::io::Result<Option<Stri
     Ok(managed_block_hash(&content))
 }
 
+/// Whether loading rules of bundle `rules_hash` from `file` is `loaded`
+/// readiness evidence. Rules of the current bundle are, from any file. Rules
+/// of another bundle are only from the editor's global rules file
+/// (`global_rules`), which `doctor --repair` and `update-rules --scope global`
+/// rewrite. An older bundle left in a project's rules file is not: it made
+/// doctor's readiness check fail after the repair it suggests, which does not
+/// touch project files, and again in every session in that project. A
+/// project's rules are its own check (`rules_project`, whose fix is
+/// `update-rules --scope project` run in that project). With no current
+/// bundle known, every load counts, as before.
+fn records_loaded_evidence(
+    file: &Path,
+    rules_hash: &str,
+    current: Option<&str>,
+    global_rules: &[PathBuf],
+) -> bool {
+    if current.is_none_or(|current| current == rules_hash) {
+        return true;
+    }
+    let file = canonical(file);
+    global_rules.iter().any(|global| canonical(global) == file)
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The global rules files `doctor --repair` keeps for Claude Code.
+fn claude_global_rules_files() -> Vec<PathBuf> {
+    let editor = crate::setup::editors::Editor::ClaudeCode;
+    editor
+        .rules_path(None)
+        .into_iter()
+        .chain(editor.legacy_rules_paths(None))
+        .collect()
+}
+
 fn exact_instruction_load_harness(input: &Value) -> Option<HarnessId> {
     match super::compliance::exact_hook_harness(Some(input)) {
         Some(HarnessId::ClaudeCode) => Some(HarnessId::ClaudeCode),
@@ -143,6 +180,14 @@ fn record_loaded_evidence(input: &Value) {
     };
     match loaded_contextstream_rules_hash(input) {
         Ok(Some(rules_hash)) => {
+            let file = Path::new(input["file_path"].as_str().unwrap_or_default());
+            let current = mcp_types::rules_hash::canonical_rules_hash();
+            if !records_loaded_evidence(file, &rules_hash, current, &claude_global_rules_files()) {
+                tracing::debug!(
+                    "InstructionsLoaded: an older ContextStream bundle in a project's rules file is not readiness evidence"
+                );
+                return;
+            }
             if let Err(error) = mcp_client::harness_readiness::record_direct_instruction_load(
                 harness_id,
                 &rules_hash,
@@ -210,6 +255,26 @@ mod tests {
             "file_path": path,
             "load_reason": "session_start"
         })
+    }
+
+    // After `doctor --repair`, a session that loads a project's rules file
+    // written by an older release must not turn the readiness check red again:
+    // the repair does not touch project files.
+    #[test]
+    fn an_older_bundle_is_evidence_only_from_the_global_rules_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let global = temp.path().join("home").join("CLAUDE.md");
+        let project = temp.path().join("project").join("CLAUDE.md");
+        for path in [&global, &project] {
+            std::fs::create_dir_all(path.parent().unwrap()).expect("folder");
+            std::fs::write(path, "rules\n").expect("rules");
+        }
+        let globals = vec![global.clone()];
+        let current = Some("30fb6ec9fc0b234b");
+        assert!(records_loaded_evidence(&project, "30fb6ec9fc0b234b", current, &globals));
+        assert!(records_loaded_evidence(&global, "0123456789abcdef", current, &globals));
+        assert!(!records_loaded_evidence(&project, "0123456789abcdef", current, &globals));
+        assert!(records_loaded_evidence(&project, "0123456789abcdef", None, &globals));
     }
 
     #[test]

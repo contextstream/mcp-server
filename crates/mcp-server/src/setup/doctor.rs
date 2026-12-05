@@ -1474,6 +1474,18 @@ fn check_hook_file_has_owned_contextstream(
 }
 
 /// Run scoped filesystem checks for one editor (no network).
+/// A project file the rules no longer live in that still holds a
+/// ContextStream block (an older release wrote it there).
+fn legacy_project_block(editor: &Editor, project: &Path) -> Option<PathBuf> {
+    editor
+        .legacy_cleanup_only_rules_paths(Some(project))
+        .into_iter()
+        .find(|path| {
+            std::fs::read_to_string(path)
+                .is_ok_and(|content| content_has_owned_contextstream_rules(&content))
+        })
+}
+
 fn check_editor_surfaces(
     editor: &Editor,
     project_path: Option<&Path>,
@@ -1554,6 +1566,21 @@ fn check_editor_surfaces(
                             editor.id()
                         ),
                     );
+                }
+                // A ContextStream block an older release left in a project file
+                // the rules no longer live in (Claude Code's project CLAUDE.md):
+                // every session in this project loads it. Only the person's own
+                // `update-rules --scope project` here takes it out.
+                if check.status == CheckStatus::Pass {
+                    if let Some(left) = legacy_project_block(editor, project) {
+                        check = SurfaceCheck::problem(
+                            "rules_project",
+                            CheckStatus::Warn,
+                            "an older release's ContextStream block is still in a project file the rules no longer live in",
+                            Some(&left),
+                            &fix,
+                        );
+                    }
                 }
                 checks.push(check);
             }
@@ -3011,6 +3038,19 @@ fn repair_managed_git_hooks(
 
 const READINESS_RETIRED_ACTION: &str =
     "retired readiness evidence the harness recorded under an older teaching, config or rules";
+const READINESS_WOULD_RETIRE_ACTION: &str =
+    "would retire readiness evidence the harness recorded under an older teaching, config or rules";
+
+/// Whether a repair of `targets` would retire anything (a dry run's preview).
+fn superseded_readiness_exists(targets: &[Editor]) -> bool {
+    targets.iter().any(|editor| {
+        mcp_client::harness_readiness::stale_runtime_evidence(
+            editor.harness_id(),
+            current_versions(editor),
+        )
+        .is_ok_and(|stale| !stale.is_empty())
+    })
+}
 
 /// The readiness check fails on any stale record, and suggests this repair.
 /// The repair rewrites each target's managed config and rules, which record
@@ -3114,16 +3154,22 @@ async fn run_repairs(options: &DoctorOptions, targets: &[Editor]) -> DoctorRepai
         let _ = crate::watch::request_sync_bridge_reload();
     }
     let mut readiness_change = None;
-    if !options.dry_run && crate::readiness_evidence_writes_enabled() {
+    if crate::readiness_evidence_writes_enabled() {
         operations.push("readiness");
-        let (retired, readiness_failures) = retire_superseded_readiness(targets);
-        failures.extend(readiness_failures);
+        let (retired, action) = if options.dry_run {
+            let would_retire = superseded_readiness_exists(targets);
+            (would_retire, READINESS_WOULD_RETIRE_ACTION)
+        } else {
+            let (retired, readiness_failures) = retire_superseded_readiness(targets);
+            failures.extend(readiness_failures);
+            (retired, READINESS_RETIRED_ACTION)
+        };
         if retired {
             readiness_change = Some(RepairChange {
                 path: mcp_client::harness_readiness::harness_readiness_path()
                     .display()
                     .to_string(),
-                action: READINESS_RETIRED_ACTION,
+                action,
             });
         }
     }
@@ -5278,7 +5324,18 @@ mod tests {
             .unwrap_or_else(|error| error.into_inner());
         crate::setup::install_canonical_rules_hash();
         let temp = tempfile::tempdir().expect("tempdir");
-        let previous_home = std::env::var_os("HOME");
+        // HOME and installation persistence come back even when an assertion
+        // below fails, so the later tests of this binary run in the real home.
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("HOME", value),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os("HOME"));
         std::env::set_var("HOME", temp.path());
         mcp_client::activation::set_installation_state_persistence_enabled(true);
         mcp_client::activation::replace_configured_clients(&["claude".to_string()])
@@ -5320,6 +5377,12 @@ mod tests {
             .expect("taught again");
         assert_eq!(check().status, CheckStatus::Fail);
 
+        // A dry run previews the retirement and changes nothing.
+        let ledger_path = readiness::harness_readiness_path();
+        let before = std::fs::read(&ledger_path).expect("ledger bytes");
+        assert!(superseded_readiness_exists(&[editor]));
+        assert_eq!(std::fs::read(&ledger_path).expect("ledger bytes"), before);
+
         // The repair now also retires what Claude Code recorded under the older bundle.
         let (retired, failures) = retire_superseded_readiness(&[editor]);
         assert!(retired);
@@ -5346,13 +5409,9 @@ mod tests {
                 HarnessReadinessStage::Practicing,
             ]
         );
-        // A second repair finds nothing more to retire.
+        // A second repair finds nothing more to retire, and a dry run says so.
         assert_eq!(retire_superseded_readiness(&[editor]), (false, Vec::new()));
-
-        match previous_home {
-            Some(value) => std::env::set_var("HOME", value),
-            None => std::env::remove_var("HOME"),
-        }
+        assert!(!superseded_readiness_exists(&[editor]));
     }
 
     #[test]

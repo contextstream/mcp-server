@@ -835,7 +835,7 @@ class LatestFilesAreNeverCached(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def http(self, method, url, data=None, headers=None, attempts=4, timeout=120):
+    def http(self, method, url, data=None, headers=None, attempts=4, timeout=120, shown=None):
         key = urllib.parse.unquote(urllib.parse.urlsplit(url).path)[len("/releases/"):]
         self.requests.append((method, key, dict(headers or {})))
         if method == "PUT":

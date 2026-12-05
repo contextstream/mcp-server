@@ -193,8 +193,8 @@ pub async fn handle() -> Result<()> {
         output_text.push('\n');
     }
     if let Some(line) = linked_init_line(&cwd, &config, lean) {
-        // Opt-in prototype (ticket f2ef22bd): the prompt hook runs init with
-        // the first message; the call stays named for when its note is missing.
+        // Opt-in prototype (ticket f2ef22bd): init runs with the first
+        // message; the call stays named for when the note is missing.
         let line = if super::hook_init::enabled()
             && !codex
             && named.is_none()
@@ -425,9 +425,9 @@ fn linked_init_line(cwd: &str, config: &ApiConfig, rules_loaded: bool) -> Option
     })
 }
 
-/// The init line when the prompt hook runs init itself
-/// (`hook_init::enabled`): the model waits for the hook's note and calls
-/// init only when it is missing.
+/// The init line when the prototype has `init` run with the first message
+/// (`hook_init::enabled`): the model waits for the prompt hook's note and
+/// calls init only when it is missing.
 fn with_hook_init(line: &str) -> String {
     format!(
         "ContextStream runs init with your first message and opens its note with {}; only if that note is missing: {line}",

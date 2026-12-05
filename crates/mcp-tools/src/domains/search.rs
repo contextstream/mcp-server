@@ -16665,7 +16665,7 @@ impl SearchTool {
             && input.file_types.as_ref().is_none_or(Vec::is_empty);
         if use_search_cache {
             if let Some((cached_text, cached_structured)) = search_cache().get(&cache_key) {
-                tracing::debug!("search cache hit: key={}", cache_key);
+                tracing::debug!("search cache hit");
                 record_stage("cache", Value::from("hit"));
                 // The cache holds ordinary answers only (a graph answer
                 // returns before it is kept). A request the graph could not

@@ -13168,7 +13168,7 @@ impl ToolHandler for SessionRecallTool {
                     && cached_structured.get("doc_matches").is_none()
                     && cached_structured.get("decision_matches").is_none()
                 {
-                    tracing::debug!("recall cache hit: key={}", cache_key);
+                    tracing::debug!("recall cache hit");
                     let marked = format!(
                     "[RECALL_CACHED] Same recall query as the previous identical call (<{}s ago); \
                      returning cached result. Change the query/toggles to refresh.\n\n{}",

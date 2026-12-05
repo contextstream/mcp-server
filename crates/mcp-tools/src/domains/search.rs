@@ -145,6 +145,12 @@ fn git_output_cache() -> &'static Mutex<HashMap<(String, String), CachedGitOutpu
 }
 
 fn run_git_output_bounded(folder: &str, args: &[&str]) -> Option<Vec<u8>> {
+    run_git_output_until(folder, args, Instant::now() + Duration::from_millis(300))
+}
+
+/// A git read that is killed, giving `None`, when it has not finished by
+/// `deadline`.
+fn run_git_output_until(folder: &str, args: &[&str], deadline: Instant) -> Option<Vec<u8>> {
     use std::process::Stdio;
 
     let mut child = Command::new("git")
@@ -155,14 +161,13 @@ fn run_git_output_bounded(folder: &str, args: &[&str]) -> Option<Vec<u8>> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let started = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 let output = child.wait_with_output().ok()?;
                 return status.success().then_some(output.stdout);
             }
-            Ok(None) if started.elapsed() < Duration::from_millis(300) => {
+            Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Ok(None) => {
@@ -12590,14 +12595,15 @@ struct StrictAnswer<'a> {
 }
 
 /// A git read for a decision that must be current: one at most 2 s old,
-/// else one made now within the 300 ms bound (and kept for the next caller).
-/// `None` when git fails or the read does not finish in time. Never the
+/// else one made now that must finish by `deadline` (and kept for the next
+/// caller). `None` when git fails or the read does not finish in time. Never the
 /// older read [`cached_git_output`] can give while it refreshes: a change
 /// made since then would not show.
 fn current_git_output(
     folder_path: &str,
     kind: &'static str,
     args: &'static [&'static str],
+    deadline: Instant,
 ) -> Option<Vec<u8>> {
     let folder = std::fs::canonicalize(folder_path)
         .unwrap_or_else(|_| PathBuf::from(folder_path))
@@ -12613,7 +12619,7 @@ fn current_git_output(
         }
     }
     let read_at = Instant::now();
-    let stdout = run_git_output_bounded(&folder, args);
+    let stdout = run_git_output_until(&folder, args, deadline);
     if let Ok(mut cache) = git_output_cache().lock() {
         let newer = cache
             .get(&key)
@@ -12639,7 +12645,21 @@ fn current_git_output(
 /// nothing of this checkout's own to confirm. False when it has changes,
 /// when the read does not finish in 300 ms, when the folder is no git
 /// checkout, or when this process may not read it.
+#[cfg(test)]
 fn checkout_is_clean(folder: Option<&str>, local_files_allowed: bool) -> bool {
+    checkout_is_clean_by(
+        folder,
+        local_files_allowed,
+        Instant::now() + Duration::from_millis(300),
+    )
+}
+
+/// [`checkout_is_clean`], its git read finished by `deadline`.
+fn checkout_is_clean_by(
+    folder: Option<&str>,
+    local_files_allowed: bool,
+    deadline: Instant,
+) -> bool {
     let Some(folder) = folder.filter(|folder| local_files_allowed && Path::new(folder).is_dir())
     else {
         return false;
@@ -12648,36 +12668,37 @@ fn checkout_is_clean(folder: Option<&str>, local_files_allowed: bool) -> bool {
         folder,
         "status",
         &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+        deadline,
     )
     .is_some_and(|stdout| stdout.is_empty())
 }
 
-/// Whether a checkout's HEAD is the commit the index holds: the API's
-/// `indexed_commit` when it says, else a HEAD that is on a branch and neither
-/// ahead of nor diverged from its upstream (behind is the upstream's own
-/// history). False when HEAD is detached, has no upstream, or git cannot
-/// say in time: a clean checkout on another commit still differs from the
-/// index.
+/// Whether a checkout's HEAD is the commit the index holds, as the API
+/// names it (`index_trust.source_commit_sha`). False when the API names
+/// none: a branch level with its own upstream is usually not what the index
+/// holds, one behind it may be older than the index, and the upstream ref is
+/// never fetched, so nothing says HEAD is the indexed commit and the note
+/// stays. False too when git cannot say in time.
+#[cfg(test)]
 fn head_is_indexed_commit(folder: &str, indexed_commit: Option<&str>) -> bool {
-    if let Some(indexed) = indexed_commit.map(str::trim).filter(|sha| !sha.is_empty()) {
-        return current_git_output(folder, "head", &["rev-parse", "HEAD"])
-            .is_some_and(|head| String::from_utf8_lossy(&head).trim() == indexed);
-    }
-    // `<behind>\t<ahead>` of HEAD against its upstream; git fails for a
-    // detached HEAD or a branch with no upstream.
-    current_git_output(
+    head_is_indexed_commit_by(
         folder,
-        "upstream_counts",
-        &["rev-list", "--left-right", "--count", "@{upstream}...HEAD"],
+        indexed_commit,
+        Instant::now() + Duration::from_millis(300),
     )
-    .and_then(|counts| {
-        let counts = String::from_utf8_lossy(&counts).to_string();
-        let mut parts = counts.split_whitespace();
-        let _behind: u64 = parts.next()?.parse().ok()?;
-        let ahead: u64 = parts.next()?.parse().ok()?;
-        Some(ahead == 0)
-    })
-    .unwrap_or(false)
+}
+
+/// [`head_is_indexed_commit`], its git read finished by `deadline`.
+fn head_is_indexed_commit_by(
+    folder: &str,
+    indexed_commit: Option<&str>,
+    deadline: Instant,
+) -> bool {
+    let Some(indexed) = indexed_commit.map(str::trim).filter(|sha| !sha.is_empty()) else {
+        return false;
+    };
+    current_git_output(folder, "head", &["rev-parse", "HEAD"], deadline)
+        .is_some_and(|head| String::from_utf8_lossy(&head).trim() == indexed)
 }
 
 /// The service did not say it searched the checkout the caller named.
@@ -20071,9 +20092,11 @@ impl SearchTool {
                 .as_ref()
                 .and_then(|trust| trust.source_commit_sha.clone());
             tokio::task::spawn_blocking(move || {
-                checkout_is_clean(folder.as_deref(), true)
+                // The two git reads share one 300 ms deadline.
+                let deadline = Instant::now() + Duration::from_millis(300);
+                checkout_is_clean_by(folder.as_deref(), true, deadline)
                     && folder.as_deref().is_some_and(|folder| {
-                        head_is_indexed_commit(folder, indexed_commit.as_deref())
+                        head_is_indexed_commit_by(folder, indexed_commit.as_deref(), deadline)
                     })
             })
             .await

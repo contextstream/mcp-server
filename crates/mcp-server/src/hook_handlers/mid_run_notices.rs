@@ -2797,6 +2797,41 @@ mod tests {
         }
     }
 
+    /// The mapping a folder falls back to is its own, never a parent
+    /// folder's: a folder whose nearest config binds no project is not bound
+    /// to the project `mappings.json` gives the parent folder.
+    #[test]
+    fn a_config_that_binds_no_project_takes_no_parent_folders_mapping() {
+        let workspace = "11111111-1111-4111-8111-111111111111";
+        let (mapped_workspace, mapped_project) = (
+            "33333333-3333-4333-8333-333333333333",
+            "44444444-4444-4444-8444-444444444444",
+        );
+        let root = tempfile::tempdir().expect("a folder");
+        let parent = root.path().join("monorepo");
+        let child = parent.join("tools");
+        std::fs::create_dir_all(child.join(".contextstream")).unwrap();
+        std::fs::write(
+            child.join(".contextstream").join("config.json"),
+            serde_json::json!({"workspace_id": workspace}).to_string(),
+        )
+        .unwrap();
+        let parent_path = std::fs::canonicalize(&parent)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let mappings = serde_json::json!({"mappings": [{
+            "path": parent_path,
+            "workspace_id": mapped_workspace,
+            "project_id": mapped_project,
+        }]});
+        assert_eq!(
+            checkout_binding_with(&child, || Some(mappings), |_: &str| false),
+            None,
+            "the folder took its parent folder's mapped project"
+        );
+    }
+
     #[test]
     fn scratch_and_temp_paths_are_detected_without_false_positives() {
         assert!(is_scratch_or_temp_path(

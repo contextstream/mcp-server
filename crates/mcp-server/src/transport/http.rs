@@ -2129,6 +2129,7 @@ fn toolset_cache_label(toolset: Toolset) -> &'static str {
         Toolset::Light => "light",
         Toolset::Standard => "standard",
         Toolset::Complete => "complete",
+        Toolset::Lean => "lean",
     }
 }
 

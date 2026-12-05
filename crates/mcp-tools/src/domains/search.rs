@@ -1478,6 +1478,11 @@ fn search_text_output_budget() -> usize {
 /// the rows and for the text's JSON escaping. Within it the text's own cut
 /// fires (with its header and offset) and the final size cut never has to
 /// cut text.
+/// The text budget of an answer that goes out as its text alone (stub).
+fn search_text_alone_row_budget() -> usize {
+    search_text_row_budget()
+}
+
 fn search_text_row_budget() -> usize {
     const TEXT_ENVELOPE_RESERVE: usize = 3_000;
     let wire = search_tool_result_wire_budget();
@@ -13110,6 +13115,21 @@ fn breadcrumb_past_path(breadcrumb: &str, file_path: &str) -> Option<String> {
         .then(|| parts[at + 1..].join(" > "))
 }
 
+/// The commit the index holds, to compare a checkout's HEAD with (stub).
+fn indexed_commit_of(trust: &mcp_types::api::SearchIndexTrustEnvelope) -> Option<String> {
+    trust.source_commit_sha.clone()
+}
+
+/// Whether an exhaustive answer says anything of a checkout (stub).
+fn checkout_clause_applies(_folder_known: bool, _service_confirmed: bool) -> bool {
+    true
+}
+
+/// A statement as a text-alone answer says it (stub).
+fn text_alone_statement(statement: &str) -> String {
+    statement.to_string()
+}
+
 /// Whether an exhaustive answer is complete for the checkout as it is now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CheckoutCurrency {
@@ -13121,6 +13141,8 @@ enum CheckoutCurrency {
     Changed,
     /// The checkout's HEAD is another commit than the indexed one.
     OtherCommit,
+    /// The service confirmed it holds this checkout as synced (stub).
+    Synced,
     /// Nobody can tell (a hosted session the service did not confirm).
     Unknown,
 }
@@ -13153,6 +13175,7 @@ fn currency_words(currency: CheckoutCurrency) -> &'static str {
         CheckoutCurrency::Changed => "this checkout's uncommitted changes were not searched",
         CheckoutCurrency::OtherCommit => "this checkout's HEAD is not the indexed commit",
         CheckoutCurrency::Unknown => "not known whether this checkout matches the index",
+        CheckoutCurrency::Synced => "not known whether this checkout matches the index",
     }
 }
 

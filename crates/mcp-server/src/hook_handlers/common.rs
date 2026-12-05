@@ -152,8 +152,15 @@ pub(crate) fn scope_ids(
     folder_scope: Option<(Option<String>, Option<String>)>,
 ) -> (Option<String>, Option<String>) {
     let (folder_workspace_id, folder_project_id) = folder_scope.unwrap_or_default();
+    // The same workspace however its id is written (a UUID in either case).
     let same_workspace = match (&env_workspace_id, &folder_workspace_id) {
-        (Some(env), Some(folder)) => env.trim() == folder.trim(),
+        (Some(env), Some(folder)) => match (
+            uuid::Uuid::parse_str(env.trim()),
+            uuid::Uuid::parse_str(folder.trim()),
+        ) {
+            (Ok(env), Ok(folder)) => env == folder,
+            _ => env.trim() == folder.trim(),
+        },
         _ => true,
     };
     let workspace_id = env_workspace_id.or(folder_workspace_id);

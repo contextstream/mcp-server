@@ -19292,10 +19292,10 @@ mod scope_widening_tests {
     }
 
     /// An exhaustive answer of lines whose literal account is routine says
-    /// it in one short line: its counts, and whether that is every match in
-    /// this checkout as it is now (here a hosted session the service did not
-    /// confirm, so it says that is not known); a routine miss in one line.
-    /// The complete answer keeps the API's statement.
+    /// it in one short line: its counts, and that every indexed file was
+    /// checked (this session names no checkout, so nothing is said of one);
+    /// a routine miss in one line. The complete answer keeps the API's
+    /// statement.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_answer_of_lines_says_a_routine_literal_account_in_one_short_line() {
         let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
@@ -19319,16 +19319,19 @@ mod scope_widening_tests {
             text.contains("src/a.rs:3  let n = quasar_tune();\n"),
             "{text}"
         );
+        // This session names no checkout: no clause about one (round-3
+        // review, S5).
         assert!(
             text.contains(
-                "[LITERAL] 1 line(s) in 1 file(s) contain the text in the indexed commit; not known whether this checkout matches the index.\n"
+                "[LITERAL] 1 line(s) in 1 file(s) contain the text; every indexed file was checked.\n"
             ),
             "{text}"
         );
         assert!(!text.contains("git grep"), "{text}");
+        assert!(!text.contains("checkout"), "{text}");
         let text = ask(json!({"query": "QvZkNoSuchToken58217", "mode": "exhaustive"})).await;
         assert!(
-            text.starts_with("No results (exhaustive, 50 ms): no indexed file has it; not known whether this checkout matches the index.\n"),
+            text.starts_with("No results (exhaustive, 50 ms): no indexed file has it.\n"),
             "{text}"
         );
         for absent in ["[LITERAL]", "No literal matches", "git grep"] {

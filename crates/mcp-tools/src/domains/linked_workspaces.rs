@@ -533,8 +533,9 @@ mod tests {
         assert!(text.contains(
             "\n[LINKED_WORKSPACES] Also searched the workspaces linked to this one: Product (1 shown)."
         ));
-        assert!(text
-            .ends_with("  src/upload.rs:42  pub fn handle_upload(  · from Product, project api\n"));
+        assert!(text.ends_with(
+            "  src/upload.rs:42  pub fn handle_upload(  · from Product (workspace_id w-1), project api\n"
+        ));
         assert_eq!(structured["linked_results"][0]["workspace_id"], "w-1");
         assert_eq!(structured["linked_results"][0]["project_name"], "api");
         assert_eq!(structured["linked_workspaces"][0]["name"], "Product");
@@ -559,8 +560,9 @@ mod tests {
         assert!(text.contains("[LINKED_WORKSPACES] Also found in linked workspaces"));
         // The row's content starts at line 42 with an empty line: the text
         // is on the next one.
-        assert!(text
-            .ends_with("  src/upload.rs:43  pub fn handle_upload(  · from Product, project api\n"));
+        assert!(text.ends_with(
+            "  src/upload.rs:43  pub fn handle_upload(  · from Product (workspace_id w-1), project api\n"
+        ));
         assert_eq!(structured["linked_results"][0]["start_line"], 43);
 
         // A row that does not hold the query is not shown, whatever its

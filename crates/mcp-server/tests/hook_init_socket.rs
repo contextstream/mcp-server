@@ -6,7 +6,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -295,5 +295,37 @@ fn an_init_the_api_holds_does_not_hold_the_prompt_hook() {
         took < Duration::from_secs(10),
         "the prompt hook waited {took:?} for a held init: {:?}",
         seen.lock().unwrap()
+    );
+}
+
+/// Two servers of one session (one started again, or configured twice): the newer one binds the
+/// socket, and the older one, when it ends, leaves the newer one's socket where it is.
+#[test]
+fn a_server_that_ends_leaves_a_newer_servers_socket() {
+    let (url, _) = api(Duration::ZERO, Vec::new());
+    let home = bound_folder();
+    let socket = socket(home.path());
+    let mut older = Server::start(home.path(), &url);
+    wait_for(&socket);
+    let older_socket = std::fs::metadata(&socket).unwrap().ino();
+    let _newer = Server::start(home.path(), &url);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while std::fs::metadata(&socket).map(|meta| meta.ino()).ok() == Some(older_socket) {
+        assert!(Instant::now() < deadline, "no newer server listened");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let newer_socket = std::fs::metadata(&socket).unwrap().ino();
+
+    // The client closes the older server, as it does when it starts one again.
+    drop(older.stdin.take());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while older.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the older server did not end");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        std::fs::metadata(&socket).map(|meta| meta.ino()).ok(),
+        Some(newer_socket),
+        "the older server removed the newer server's socket"
     );
 }

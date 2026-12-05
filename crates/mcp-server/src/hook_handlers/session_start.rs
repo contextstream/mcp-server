@@ -193,6 +193,17 @@ pub async fn handle() -> Result<()> {
         output_text.push('\n');
     }
     if let Some(line) = linked_init_line(&cwd, &config, lean) {
+        // Opt-in prototype (ticket f2ef22bd): init runs with the first
+        // message; the call stays named for when the note is missing.
+        let line = if super::hook_init::enabled()
+            && !codex
+            && named.is_none()
+            && !super::input_is_cursor(&input)
+        {
+            with_hook_init(&line)
+        } else {
+            line
+        };
         output_text.push('\n');
         output_text.push_str(&line);
         output_text.push('\n');
@@ -464,6 +475,16 @@ fn linked_init_line(cwd: &str, config: &ApiConfig, rules_loaded: bool) -> Option
             "This folder is linked to a project. Start with exactly this call: {call}. With the project id, `repository_url` and a `git remote` call are not needed."
         )
     })
+}
+
+/// The init line when the prototype has `init` run with the first message
+/// (`hook_init::enabled`): the model waits for the prompt hook's note and
+/// calls init only when it is missing.
+fn with_hook_init(line: &str) -> String {
+    format!(
+        "ContextStream runs init with your first message and opens its note with {}; only if that note is missing: {line}",
+        super::hook_init::NOTE_TAG
+    )
 }
 
 const CURSOR_REMOTE_CHECKS_HINT: &str = "\n\n⚡ Remote checks (MachineStream) are enabled for this account: wrap supported test, lint, type-check, and build shell commands with `contextstream-mcp run -- <command>` (e.g. `contextstream-mcp run -- npm test`).";
@@ -1547,6 +1568,17 @@ mod tests {
             assert!(EXHAUSTIVE_COMPLETE_RULE.contains(condition), "{condition}");
         }
         assert!(EXHAUSTIVE_COMPLETE_RULE.len() < 500);
+    }
+
+    /// Ticket f2ef22bd prototype: with the prompt hook running init, the
+    /// session-start line still names the call, for when the note is missing.
+    #[test]
+    fn the_hook_init_line_keeps_the_call_for_a_missing_note() {
+        let call = "Start with: `mcp__contextstream__init(folder_path=\"/work/example-app\")`.";
+        let line = with_hook_init(call);
+        assert!(line.contains(super::super::hook_init::NOTE_TAG), "{line}");
+        assert!(line.contains("only if that note is missing"), "{line}");
+        assert!(line.ends_with(call), "{line}");
     }
 
     #[test]

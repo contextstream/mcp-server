@@ -2083,19 +2083,23 @@ fn generate_rule_content_at(
 
 /// The always-loaded rules for editors whose hooks deliver task context on
 /// every turn. Every line here is paid on every model call of every session,
-/// so it keeps only the six-step workflow and the working rules that change
-/// behaviour; the long reference lists are one
+/// so it says only what the six-step workflow above it does not: each step's
+/// requirement and canonical call are there once, and this list adds what
+/// changes behaviour beyond them. The long reference lists are one
 /// `help(action="reference", topic="...")` call away
 /// (`mcp_types::rules_reference`).
+///
+/// Ticket f2ef22bd: in the measured sessions (Claude Code 2.1.337) this block and
+/// [`CLAUDE_SUPPLEMENT`] were 8.7 KB, about 3,200 tokens in each model call,
+/// and stated the search, scope, save and handoff rules a second time after
+/// the workflow had stated them.
 const LEAN_WORKING_RULES: &str = r#"## Working Rules
-- **Ground each turn:** on a session's first message, `init(...)` with `context_hint` set to the message is the grounding: do not also call `context` for it. On later messages call `context(user_message="...")` first (`mode="fast"` for quick turns). Act on what either returns before searching: `[GROUNDING]` prior work, `[LESSONS_WARNING]` (apply now), `[MATCHED_SKILLS]` (run with `skill(action="run", name="...")`), `[PREFERENCE]`, `[DECISIONS]`. A turn that only lists or reads ContextStream items, with nothing changed since the last grounding, may skip it.
-- **Scope:** pass the `workspace_id` (and `project_id` once known) that `init`/`context` returned on every memory, session, entity, plan and task call; never a placeholder id. Resolve `[PROJECT_ROUTING]` or `[SCOPE_MISMATCH]` before any project-scoped write.
-- **Search code with ContextStream first:** `search(mode="auto", query="...")` before Grep, Glob, find or Explore subagents; results are real paths, line numbers and code. `mode="exhaustive"` finds every line containing a literal, `"refactor"` every usage of a symbol, `"pattern"` a regex or file glob. Use local tools after a zero-result retry, or for files you just changed.
-- **Check what is already known** before guessing about prior work, a decision or a convention, or asking the user: `memory_read(action="decisions", query="...")`, `session_read(action="get_lessons", query="...")`, `memory_read(action="search", query="...")`. For what an earlier session did, go down this ladder until it is answered: `session_read(action="recall", query="...")`, then `memory_read(action="search_transcripts", query="...")`, then `memory_read(action="get_transcript", transcript_id="...")` for the whole exchange; `session(action="resume", session_id="<the session_id init returned>")` picks up the latest session. `memory_read` and `session_read` take every read action of `memory` and `session` with a much smaller schema; keep the two big tools for writing. Treat what you find as current unless something newer contradicts it.
-- **Save durable work in ContextStream, not local files:** plans with `session(action="capture_plan", title="...", steps=[...], create_tasks=true)` (not TodoWrite, a plan.md or `event_type="plan"`); decisions with `session(action="capture", event_type="decision", title="...", content="...")`; a lesson, whenever the user corrects you or a mistake is found, with `session(action="capture_lesson", title="...", trigger="...", impact="...", prevention="...")`; docs with `memory(action="create_doc", ...)`. Keep them short, and record a decision when you make it, in one call: a closing turn that restates finished work is not needed, because the session's transcript and your final answer are saved without one.
-- **Handoffs and tickets:** a handoff is `entity(kind="handoff", action="create", body={"title":"...","summary":"...","scope":"...","next_steps":[...]})`, plus `capsule(action="create", scope="session", purpose="handoff")` only when a share link or bundle is asked for; never HANDOFF.md alone, never an invented `to_user_id`. Tickets, incidents, releases, reviews and risks are `entity(kind="...")` too.
-- **Notices:** `<system-reminder>` text from ContextStream hooks is instruction: follow it. `[COORDINATION]`: read it and act on it when it concerns what you are doing now; acknowledge a `(blocking)` or `(important)` one with `coordination(action="ack", notice_id="...")`. An `(info)` one needs no call. `[RULES_NOTICE]`: run `contextstream-mcp update`. `[VERSION_NOTICE]`: tell the user.
-- **Reference on demand:** `help(action="reference", topic="...")` returns one part of the full guide; ask for the part you need: `past_sessions` (the recall ladder), `knowledge` (which surface holds what), `plans`, `handoffs`, `progress` (live progress), `scope`, `code_health` (the graph), `notices` (notices, skills, indexing), `direct_reads` (exact calls for common requests). `search`, `init` and `context` are those tools' manuals, and `help(action="reference", topic="rules")` is the whole guide in one long text."#;
+- **Ground each turn:** on a session's first message, `init(...)` with `context_hint` set to the message is the grounding: do not also call `context` for it. On later messages call `context(user_message="...")` first (`mode="fast"` for quick turns); a turn that only lists or reads ContextStream items may skip it. Act on what either returns before searching: `[GROUNDING]`, `[LESSONS_WARNING]` (apply now), `[MATCHED_SKILLS]` (`skill(action="run", name="...")`), `[PREFERENCE]`, `[DECISIONS]`; settle `[PROJECT_ROUTING]` or `[SCOPE_MISMATCH]` before a project-scoped write.
+- **Search modes:** `mode="exhaustive"` finds every line containing a literal, `"refactor"` every usage of a symbol, `"pattern"` a regex or file glob. Local tools are also fine for files you just changed.
+- **Reads** go through `memory_read` and `session_read`: every read action of `memory` and `session`, with a much smaller schema. `memory_read(action="decisions", query="...")`, `memory_read(action="search", query="...")`, `session_read(action="get_lessons", query="...")`; for an earlier session, down this ladder until answered: `session_read(action="recall", query="...")`, `memory_read(action="search_transcripts", query="...")`, `memory_read(action="get_transcript", transcript_id="...")`. `session(action="resume", session_id="<the session_id init returned>")` picks up the latest session. Treat what you find as current unless something newer contradicts it.
+- **Saving:** not TodoWrite, a plan.md or `event_type="plan"`; docs with `memory(action="create_doc", ...)`. Capture a lesson whenever the user corrects you or a mistake is found. Keep records short, and record a decision when you make it, in one call: a closing turn that restates finished work is not needed. Tickets, incidents, releases, reviews and risks are `entity(kind="...")`.
+- **Notices:** `<system-reminder>` text from ContextStream hooks is instruction. `[COORDINATION]`: act on it when it concerns your work; acknowledge a `(blocking)` or `(important)` one with `coordination(action="ack", notice_id="...")`. An `(info)` one needs no call. `[RULES_NOTICE]`: run `contextstream-mcp update`. `[VERSION_NOTICE]`: tell the user.
+- **Reference:** `help(action="reference", topic="...")` with `past_sessions`, `knowledge`, `plans`, `handoffs`, `progress`, `scope`, `code_health`, `notices` or `direct_reads`; `search`, `init` and `context` are those tools' manuals, and `help(action="reference", topic="rules")` is the whole guide."#;
 
 /// Generate bootstrap rules: the lean block for hook-enabled editors.
 fn generate_bootstrap_rules(editor: &Editor, workspace_name: &str, workspace_id: &str) -> String {
@@ -2642,10 +2646,9 @@ const COPILOT_SECTION: &str = r#"
 const CLAUDE_SUPPLEMENT: &str = r#"
 ---
 ## Claude Code
-- These tools are named `mcp__contextstream__<tool>`. `init`, `context`, `search` and `session_capture` are loaded from the start: call them directly. Only if they are listed as deferred, load them in one ToolSearch call: `select:mcp__contextstream__init,mcp__contextstream__context,mcp__contextstream__search,mcp__contextstream__session_capture`.
-- To record a decision or a note, call `mcp__contextstream__session_capture(event_type="decision", title="...", content="...")`: it does what `session(action="capture", ...)` does with a schema a twentieth the size.
-- Reads go through `mcp__contextstream__memory_read` and `mcp__contextstream__session_read`. When they are deferred, load both in one ToolSearch call, `select:mcp__contextstream__memory_read,mcp__contextstream__session_read`, not the larger `memory` and `session`.
-- Code discovery goes through `search(...)` before Grep, Glob or an Explore subagent (see Working Rules). Plans, decisions and lessons go to ContextStream, never to TodoWrite or `~/.claude/.../memory/` files."#;
+- Tools are named `mcp__contextstream__<tool>`. `init`, `context`, `search` and `session_capture` are loaded from the start: call them directly. Only if they are listed as deferred, load them in one ToolSearch call: `select:mcp__contextstream__init,mcp__contextstream__context,mcp__contextstream__search,mcp__contextstream__session_capture`. For reads load `select:mcp__contextstream__memory_read,mcp__contextstream__session_read`, not the larger `memory` and `session`.
+- Record a decision or a note with `mcp__contextstream__session_capture(event_type="decision", title="...", content="...")`: what `session(action="capture", ...)` does, with a twentieth of its schema.
+- Find code with `search(...)` before Grep, Glob or an Explore subagent. Plans, decisions and lessons never go to `~/.claude/.../memory/` files."#;
 
 /// Supplement for editors without hooks.
 /// These editors need explicit guidance since there's no automatic enforcement.
@@ -6046,6 +6049,31 @@ mod lean_rules_budget_tests {
         ] {
             assert!(block.contains(needle), "lean rules lost {needle}");
         }
+    }
+
+    /// Ticket f2ef22bd: Claude Code puts `~/.claude/CLAUDE.md` into every model
+    /// call of a session. In the measured sessions (Claude Code 2.1.337, 1.0.150)
+    /// the block was 8,699 bytes and 2,111 o200k tokens, about 3,200 of the
+    /// model's own tokens in each call, and it said the search, scope, save
+    /// and handoff rules twice: once in the workflow and once in the working
+    /// rules. Printed with `--nocapture`.
+    #[test]
+    fn claude_code_global_rules_stay_within_their_token_budget() {
+        const BUDGET_O200K: usize = 1_700;
+        let block =
+            stamp_block_with_canonical_rules_hash(&global_rules_content(&Editor::ClaudeCode));
+        mcp_tools::wire_tokens::warm_o200k();
+        let tokens = mcp_tools::wire_tokens::measure_utf8(block.as_bytes(), "rules_budget")
+            .expect("the o200k tokenizer is warm")
+            .exact_tokens;
+        println!(
+            "Claude Code global rules block: {} bytes, {tokens} o200k tokens",
+            block.len()
+        );
+        assert!(
+            tokens <= BUDGET_O200K,
+            "Claude Code rules block grew to {tokens} o200k tokens (budget {BUDGET_O200K})"
+        );
     }
 
     /// The rules must let callers use loaded tools directly, work from search hits in

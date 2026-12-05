@@ -8225,7 +8225,7 @@ impl MemoryTool {
                             return Ok(ToolResult::with_structured(
                                 format!("[ARCHIVE] error: {}", error),
                                 serde_json::json!({
-                                    "stages_used": ["r2_archive"],
+                                    "stages_used": ["archive"],
                                     "error": error.to_string(),
                                     "results": [],
                                 }),
@@ -8293,7 +8293,7 @@ impl MemoryTool {
                                 "score": hit.score,
                                 "degraded": hit.degraded,
                                 "note": hit.note,
-                                "origin": "r2_archive",
+                                "origin": "archive",
                             })
                         })
                         .collect();
@@ -8301,7 +8301,7 @@ impl MemoryTool {
                     return Ok(ToolResult::with_structured(
                         header,
                         serde_json::json!({
-                            "stages_used": ["r2_archive"],
+                            "stages_used": ["archive"],
                             "available": true,
                             "query": query_text,
                             "elapsed_ms": elapsed_ms,
@@ -8332,7 +8332,7 @@ impl MemoryTool {
                         return Ok(ToolResult::with_structured(
                             note,
                             serde_json::json!({
-                                "stages_used": ["r2_archive"],
+                                "stages_used": ["archive"],
                                 "available": false,
                                 "results": [],
                                 "marker": "[ARCHIVE]",

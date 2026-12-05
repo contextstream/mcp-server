@@ -26,13 +26,13 @@ TAG = "b" * 40
 
 def state(**overrides):
     base = {"npm": False, "npm_latest": "1.0.29", "github": "absent", "github_latest": "v1.0.29", "registry": False,
-            "r2_commit": None, "r2_latest": "1.0.29"}
+            "bucket_commit": None, "bucket_latest": "1.0.29"}
     base.update(overrides)
     return base
 
 
 DONE = state(npm=True, npm_latest="1.0.30", github="published", github_latest="v1.0.30", registry=True,
-             r2_commit=TAG, r2_latest="1.0.30")
+             bucket_commit=TAG, bucket_latest="1.0.30")
 
 
 class _Done:
@@ -138,7 +138,7 @@ class Decide(unittest.TestCase):
         self.assertEqual(release.decide("1.0.30", "release", TAG, HEAD, DONE, explicit=False)[:2], (False, False))
 
     def test_a_dispatch_for_a_version_that_is_no_longer_latest_does_nothing(self):
-        newer = {**DONE, "npm_latest": "1.0.31", "r2_latest": "1.0.31"}
+        newer = {**DONE, "npm_latest": "1.0.31", "bucket_latest": "1.0.31"}
         ship, build, _, reason = release.decide("1.0.30", "release", TAG, HEAD, newer, explicit=True)
         self.assertEqual((ship, build), (False, False))
         self.assertIn("1.0.31", reason)
@@ -153,19 +153,19 @@ class Decide(unittest.TestCase):
         import inspect
         self.assertIn("explicit=dispatched()", inspect.getsource(release.cmd_plan))
 
-    def test_a_bundle_on_r2_is_reused_not_rebuilt(self):
-        partial = state(r2_commit=TAG, r2_latest="1.0.30", github="draft")
+    def test_a_bundle_in_the_bucket_is_reused_not_rebuilt(self):
+        partial = state(bucket_commit=TAG, bucket_latest="1.0.30", github="draft")
         self.assertEqual(release.decide("1.0.30", "release", TAG, HEAD, partial)[:3], (True, False, TAG))
 
     def test_each_missing_channel_resumes(self):
-        for missing in ({"npm": False}, {"registry": False}, {"github": "draft"}, {"r2_latest": "1.0.29"}):
+        for missing in ({"npm": False}, {"registry": False}, {"github": "draft"}, {"bucket_latest": "1.0.29"}):
             with self.subTest(missing=missing):
                 ship, build, commit, _ = release.decide("1.0.30", "release", TAG, HEAD, {**DONE, **missing})
                 self.assertEqual((ship, build, commit), (True, False, TAG))
 
-    def test_an_r2_bundle_from_another_commit_is_refused(self):
+    def test_a_bucket_bundle_from_another_commit_is_refused(self):
         with self.assertRaises(release.Refused):
-            release.decide("1.0.30", "release", TAG, HEAD, state(r2_commit=HEAD))
+            release.decide("1.0.30", "release", TAG, HEAD, state(bucket_commit=HEAD))
 
     def test_a_version_below_npm_latest_is_refused(self):
         with self.assertRaises(release.Refused):
@@ -331,8 +331,8 @@ class Binaries(unittest.TestCase):
             release.check_binaries("fetch-bundle", self.dist, "0" * 64)
         reason = str(refused.exception)
         self.assertIn("a run started again with the same expectation is refused again", reason)
-        self.assertIn("To publish the bundle R2 holds, start the release without an expectation", reason)
-        self.assertNotIn("new dry run", reason, "a dry run cannot change the bundle R2 holds")
+        self.assertIn("To publish the bundle the bucket holds, start the release without an expectation", reason)
+        self.assertNotIn("new dry run", reason, "a dry run cannot change the bundle the bucket holds")
 
     def bad_expectations(self):
         """Values an operator can pass that are not the digest a run printed. None of them may switch the check off."""
@@ -359,12 +359,12 @@ class Binaries(unittest.TestCase):
                 self.assertNotIn("expected", json.loads(out.getvalue().splitlines()[0]))
 
     def test_assemble_and_fetch_bundle_refuse_a_bad_expectation_given_on_the_command_line(self):
-        # The path a run takes: the option's value arrives through argparse. fetch-bundle's R2 and the release contract
+        # The path a run takes: the option's value arrives through argparse. fetch-bundle's bucket reads and the release contract
         # are stand-ins; neither command may get past the check.
         for command in ("assemble", "fetch-bundle"):
             for label, given in self.bad_expectations().items():
                 with self.subTest(command=command, label=label), \
-                        mock.patch.object(release, "r2_public", lambda key: (self.dist / key.rsplit("/", 1)[1]).read_bytes()
+                        mock.patch.object(release, "bucket_public", lambda key: (self.dist / key.rsplit("/", 1)[1]).read_bytes()
                                           if key.rsplit("/", 1)[1] in release.BINARIES else b"{}"), \
                         mock.patch.object(release.contract, "verify_release_files") as verified, \
                         mock.patch.object(release, "check_darwin") as darwin, \
@@ -412,16 +412,17 @@ class Binaries(unittest.TestCase):
 
 
 class FetchBundle(unittest.TestCase):
-    """A run that takes its bundle from R2 (a resume) checks the six binaries R2 serves against the expectation, before
+    """A run that takes its bundle from the bucket (a resume) checks the six binaries the bucket serves against the
+    expectation, before
     the bundle is verified and long before publish."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.dist = Path(self._tmp.name) / "dist"
-        self.r2 = {"v1.0.30/" + name: b"R2's " + name.encode() for name in release.PAYLOAD}
+        self.bucket = {"v1.0.30/" + name: b"bucket's " + name.encode() for name in release.PAYLOAD}
         self.asked, self.verified = [], []
-        for name, stand_in in (("r2_public", lambda key: (self.asked.append(key), self.r2.get(key))[1]),):
+        for name, stand_in in (("bucket_public", lambda key: (self.asked.append(key), self.bucket.get(key))[1]),):
             patch = mock.patch.object(release, name, stand_in)
             patch.start()
             self.addCleanup(patch.stop)
@@ -430,7 +431,7 @@ class FetchBundle(unittest.TestCase):
         self.addCleanup(patch.stop)
 
     def digest(self):
-        lines = sorted("%s  %s\n" % (hashlib.sha256(self.r2["v1.0.30/" + name]).hexdigest(), name) for name in release.BINARIES)
+        lines = sorted("%s  %s\n" % (hashlib.sha256(self.bucket["v1.0.30/" + name]).hexdigest(), name) for name in release.BINARIES)
         return hashlib.sha256("".join(lines).encode()).hexdigest()
 
     def run_it(self, *more):
@@ -439,12 +440,12 @@ class FetchBundle(unittest.TestCase):
     def test_it_downloads_the_nine_files_prints_the_digest_and_verifies_the_bundle(self):
         code, lines = self.run_it()
         self.assertEqual(code, 0)
-        self.assertEqual(sorted(self.asked), sorted(self.r2))
+        self.assertEqual(sorted(self.asked), sorted(self.bucket))
         self.assertEqual({path.name: path.read_bytes() for path in self.dist.iterdir()},
-                         {name: self.r2["v1.0.30/" + name] for name in release.PAYLOAD})
+                         {name: self.bucket["v1.0.30/" + name] for name in release.PAYLOAD})
         self.assertEqual([{key: value for key, value in line.items() if key != "at"} for line in lines],
                          [{"stage": "fetch-bundle", "binaries": self.digest()},
-                          {"stage": "fetch-bundle", "version": "1.0.30", "commit": HEAD, "source": "R2 mcp/v1.0.30"}])
+                          {"stage": "fetch-bundle", "version": "1.0.30", "commit": HEAD, "source": "bucket mcp/v1.0.30"}])
         self.assertEqual(self.verified, [(self.dist, "1.0.30", HEAD)])
 
     def test_the_expected_bundle_goes_on(self):
@@ -459,21 +460,21 @@ class FetchBundle(unittest.TestCase):
         self.assertEqual((lines[0]["binaries"], lines[0]["expected"]), (self.digest(), "0" * 64))
         self.assertEqual([line["stage"] for line in lines], ["fetch-bundle", "fetch-bundle"])
         self.assertIn(self.digest(), lines[1]["error"])
-        self.assertIn("To publish the bundle R2 holds, start the release without an expectation", lines[1]["error"])
+        self.assertIn("To publish the bundle the bucket holds, start the release without an expectation", lines[1]["error"])
         self.assertEqual(self.verified, [], "the refusal comes before the bundle is verified")
 
-    def test_one_changed_binary_on_r2_is_another_bundle(self):
+    def test_one_changed_binary_in_the_bucket_is_another_bundle(self):
         expected = self.digest()
-        self.r2["v1.0.30/" + release.BINARIES[-1]] += b"\0"
+        self.bucket["v1.0.30/" + release.BINARIES[-1]] += b"\0"
         code, lines = self.run_it("--expect-binaries", expected)
         self.assertEqual(code, 1)
         self.assertEqual(self.verified, [])
 
-    def test_a_file_r2_lacks_is_refused(self):
-        del self.r2["v1.0.30/version.json"]
+    def test_a_file_the_bucket_lacks_is_refused(self):
+        del self.bucket["v1.0.30/version.json"]
         code, lines = self.run_it("--expect-binaries", self.digest())
         self.assertEqual(code, 1)
-        self.assertIn("R2 has no v1.0.30/version.json", lines[-1]["error"])
+        self.assertIn("the bucket has no v1.0.30/version.json", lines[-1]["error"])
 
 
 class AssembleGoesOn(unittest.TestCase):
@@ -711,8 +712,47 @@ class CompiledInFilesAreTracked(unittest.TestCase):
         )
 
 
+class TheBucketsFormerNames(unittest.TestCase):
+    """The release workflow's bucket secrets and its probe step keep their former names until they are renamed: the
+    script reads each secret under its new name, else its former one, and runs the probe under both names."""
+
+    NEW = {"MCP_RELEASE_BUCKET_URL": "https://new.example.invalid/b", "MCP_RELEASE_BUCKET_ACCESS_KEY_ID": "new-id",
+           "MCP_RELEASE_BUCKET_SECRET_ACCESS_KEY": "new-key"}
+    FORMER = {"MCP_RELEASE_R2_BUCKET_URL": "https://former.example.invalid/b", "MCP_RELEASE_R2_ACCESS_KEY_ID": "former-id",
+              "MCP_RELEASE_R2_SECRET_ACCESS_KEY": "former-key"}
+
+    def bucket(self, environment):
+        with mock.patch.dict(release.os.environ, environment, clear=True):
+            bucket = release.Bucket()
+        return bucket.base, bucket.key_id, bucket.key
+
+    def test_the_new_names_are_read(self):
+        self.assertEqual(self.bucket(self.NEW), ("https://new.example.invalid/b", "new-id", "new-key"))
+
+    def test_the_former_names_are_read_when_the_new_ones_are_not_set(self):
+        self.assertEqual(self.bucket(self.FORMER), ("https://former.example.invalid/b", "former-id", "former-key"))
+
+    def test_a_new_name_wins_over_its_former_one(self):
+        self.assertEqual(self.bucket({**self.FORMER, **self.NEW}), ("https://new.example.invalid/b", "new-id", "new-key"))
+
+    def test_without_either_name_the_new_one_is_asked_for(self):
+        with self.assertRaises(release.Refused) as refused:
+            self.bucket({})
+        self.assertIn("MCP_RELEASE_BUCKET_URL is not set", str(refused.exception))
+
+    def test_every_name_is_a_secret_name(self):
+        for name in [*self.NEW, *self.FORMER]:
+            self.assertIn(name, release.SECRET_NAMES)
+
+    def test_the_probe_runs_under_both_names(self):
+        for command in ("bucket-probe", "r2-probe"):
+            with self.subTest(command=command), mock.patch.object(release, "cmd_bucket_probe") as probe:
+                self.assertEqual(release.main([command]), 0)
+                probe.assert_called_once()
+
+
 class LatestFilesAreNeverCached(unittest.TestCase):
-    """The public route to the bucket, https://cs.contextstream.io/mcp, is a Cloudflare zone, and Cloudflare keeps an .exe
+    """The public route to the bucket, https://cs.contextstream.io/mcp, is a CDN zone, which keeps an .exe
     for an hour unless the object says otherwise. mcp/latest/ is replaced at every release, so its objects carry
     Cache-Control: no-cache, no-store, must-revalidate, as ContextCode's cs/latest/ objects do (they answer
     cf-cache-status BYPASS). Without it latest/contextstream-mcp-win-x64.exe stayed the previous release's for up to an
@@ -733,11 +773,11 @@ class LatestFilesAreNeverCached(unittest.TestCase):
         self.objects = {"mcp/latest/" + name: b"1.0.30 " + name.encode() for name in release.PAYLOAD}
         self.objects["mcp/latest/version.json"] = json.dumps({"version": "1.0.30"}).encode()
         self.requests = []
-        environment = {"MCP_RELEASE_R2_BUCKET_URL": self.BASE, "MCP_RELEASE_R2_ACCESS_KEY_ID": "AKIDEXAMPLE",
-                       "MCP_RELEASE_R2_SECRET_ACCESS_KEY": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"}
+        environment = {"MCP_RELEASE_BUCKET_URL": self.BASE, "MCP_RELEASE_BUCKET_ACCESS_KEY_ID": "AKIDEXAMPLE",
+                       "MCP_RELEASE_BUCKET_SECRET_ACCESS_KEY": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"}
         for patch in (mock.patch.dict(release.os.environ, environment),
                       mock.patch.object(release, "http", self.http),
-                      mock.patch.object(release, "r2_public", lambda path: (self.dist / Path(path).name).read_bytes()),
+                      mock.patch.object(release, "bucket_public", lambda path: (self.dist / Path(path).name).read_bytes()),
                       mock.patch.object(release.time, "sleep", lambda seconds: None)):
             patch.start()
             self.addCleanup(patch.stop)
@@ -756,7 +796,7 @@ class LatestFilesAreNeverCached(unittest.TestCase):
         return headers["Authorization"].split("SignedHeaders=", 1)[1].split(",", 1)[0]
 
     def test_every_latest_upload_says_no_store_and_signs_it(self):
-        printed(release.publish_r2, self.dist, "1.0.31", False)
+        printed(release.publish_bucket, self.dist, "1.0.31", False)
         puts = [(key, headers) for method, key, headers in self.requests if method == "PUT"]
         latest = [(key, headers) for key, headers in puts if key.startswith("mcp/latest/")]
         self.assertEqual(sorted(key for key, _ in latest), sorted("mcp/latest/" + name for name in release.PAYLOAD))
@@ -766,7 +806,7 @@ class LatestFilesAreNeverCached(unittest.TestCase):
                 self.assertEqual(self.signed_headers(headers), "cache-control;" + self.PLAIN)
 
     def test_versioned_uploads_and_reads_are_as_before(self):
-        printed(release.publish_r2, self.dist, "1.0.31", False)
+        printed(release.publish_bucket, self.dist, "1.0.31", False)
         versioned = [(key, headers) for method, key, headers in self.requests if method == "PUT" and key.startswith("mcp/v1.0.31/")]
         self.assertEqual(len(versioned), len(release.PAYLOAD))
         for method, key, headers in [("PUT", key, headers) for key, headers in versioned] + \
@@ -776,7 +816,7 @@ class LatestFilesAreNeverCached(unittest.TestCase):
                 self.assertEqual(self.signed_headers(headers), self.PLAIN)
 
     @unittest.skipUnless(importlib.util.find_spec("botocore"), "botocore is not installed")
-    def test_the_signature_is_the_one_aws_sigv4_computes(self):
+    def test_the_signature_is_the_one_botocore_computes(self):
         from botocore.auth import S3SigV4Auth
         from botocore.awsrequest import AWSRequest
         from botocore.credentials import Credentials

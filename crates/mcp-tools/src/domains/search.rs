@@ -11345,6 +11345,8 @@ fn strict_results_header(
         format!("{at_least}{total} {noun}")
     } else if shown > 0 && (shown as i64) < total {
         format!("{shown} of {total} results")
+    } else if total == 1 {
+        "1 result".to_string()
     } else {
         format!("{total} results")
     };
@@ -11717,7 +11719,10 @@ fn count_sentence(sentence: &CountSentence<'_>) -> String {
             if shown > 0 && shown < total {
                 format!("{shown} of {at_least}{total} results {place}")
             } else {
-                format!("{at_least}{total} results {place}")
+                format!(
+                    "{at_least}{total} {} {place}",
+                    plural(total, "result", "results")
+                )
             }
         }
         (AnswerLane::RefactorLines { .. }, CountFormat::Paths) => {
@@ -12008,6 +12013,189 @@ fn strict_literal_match(literal: &Value, mode: SearchMode) -> Option<Value> {
 /// The most characters of one caveat in a compact answer. A longer one is
 /// cut and ends in an ellipsis.
 const STRICT_CAVEAT_MAX_CHARS: usize = 700;
+
+/// The API's `fallback_reason` parts that name the ordinary way an answer is
+/// made, not a fault: the exact scan answered an identifier before the
+/// ranking did, the text match ran because the ranking had no row, rows
+/// that hold the text were added from the literal scan, a ranking rule or a
+/// filter applied. The API sets `fallback_used` for each of them; nothing in
+/// them changes how far the rows can be trusted, so the compact answer does
+/// not say them. A reason not on this list (an index that could not answer,
+/// a timeout, a pattern that was not run, a reason the API adds later) is
+/// said. The complete answer (`explain: true`) keeps every reason.
+const ROUTINE_FALLBACK_REASONS: &[&str] = &[
+    "postgres_identifier_hedge",
+    "identifier_fuzzy_suppressed",
+    "postgres_ilike_fallback",
+    "bm25_identifier_local_expansion",
+    "bm25_identifier_assist",
+    "identifier_local_expansion",
+    "literal_supplement",
+    "exact_literal",
+    "exact_literal_seed",
+    "exact_literal_authority_hit",
+    "pattern_exact_literal_seed",
+    "pattern_exact_literal_authority_hit",
+    "pattern_bm25_backfill",
+    "pattern_authoritative_empty",
+    "regex_lines",
+    "glob_paths",
+    "pattern_text",
+    "result_deduplication",
+    "generated_artifact_filter",
+    "memory_path_demotion",
+    "auth_code_rerank",
+    "ui_bugfix_rerank",
+    "backend_trace_seed",
+    "bm25_primary",
+    "session_recall_hit",
+];
+
+/// Whether a fallback the API reports is only the ordinary way its answer
+/// was made: every `+`-joined part of the reason is on
+/// [`ROUTINE_FALLBACK_REASONS`]. A missing or empty reason is not routine:
+/// nobody can say what it was.
+fn fallback_is_routine(reason: Option<&str>) -> bool {
+    let Some(reason) = reason.map(str::trim).filter(|reason| !reason.is_empty()) else {
+        return false;
+    };
+    reason
+        .split('+')
+        .map(str::trim)
+        .all(|part| ROUTINE_FALLBACK_REASONS.contains(&part))
+}
+
+/// A compact answer whose rows are places only: `minimal` (where each row
+/// is) and `paths` (the files). These are strict: no `query` echoed in the
+/// structured half, a miss in one line, a routine literal account in its
+/// counts and one short line, scores to three significant digits.
+/// `explain: true` and `full` keep the complete answer.
+fn format_is_places(format: Option<&str>) -> bool {
+    format.is_some_and(|format| {
+        format.eq_ignore_ascii_case("minimal") || format.eq_ignore_ascii_case("paths")
+    })
+}
+
+/// A compact answer that lists no row's text: `minimal`, `paths` and
+/// `count`. The graph's alerts about the matched files are advice for
+/// reading the code; such an answer leaves them to the complete one.
+fn format_lists_no_text(format: Option<&str>) -> bool {
+    format_is_places(format) || format.is_some_and(|format| format.eq_ignore_ascii_case("count"))
+}
+
+/// Whether the API's literal account is routine: a complete check of the
+/// whole query, in its own case, with nothing left unrun. It found the text
+/// or proved it absent. Anything else is a caveat and keeps the API's
+/// statement in every format.
+fn literal_account_is_routine(literal: &Value) -> bool {
+    literal.get("complete").and_then(Value::as_bool) == Some(true)
+        && literal.get("whole_query").and_then(Value::as_bool) != Some(false)
+        && literal.get("case_sensitive").and_then(Value::as_bool) != Some(false)
+        && literal
+            .get("incomplete_reason")
+            .is_none_or(|reason| reason.is_null())
+        && literal
+            .get("regex_not_run")
+            .is_none_or(|reason| reason.is_null())
+}
+
+/// What the API's statement says lies outside the index (files over 5 MiB
+/// are never indexed): the sentence that names them, as the API wrote it.
+/// It is all that stands between "no indexed file holds the text" and the
+/// files nobody searched, so a routine account cut to its counts keeps it.
+fn literal_not_searched(statement: &str) -> Option<String> {
+    let at = statement.find("5 MiB")?;
+    let start = statement[..at].rfind(". ").map_or(0, |dot| dot + 2);
+    let end = statement[at..]
+        .find(". ")
+        .map_or(statement.len(), |dot| at + dot + 1);
+    let sentence = statement[start..end].trim();
+    (!sentence.is_empty()).then(|| sentence.to_string())
+}
+
+/// A routine literal account of a `minimal` or `paths` answer: its counts
+/// and what lies outside the index, without the statement (the text says it
+/// in one line, [`places_literal_line`]). Any other account is kept whole.
+fn places_literal_match(mut compact: Value, literal: &Value) -> Value {
+    if !literal_account_is_routine(literal) {
+        return compact;
+    }
+    if let Some(object) = compact.as_object_mut() {
+        let statement = object.remove("statement");
+        if let Some(sentence) = statement
+            .as_ref()
+            .and_then(Value::as_str)
+            .and_then(literal_not_searched)
+        {
+            object.insert("not_searched".to_string(), Value::from(sentence));
+        }
+    }
+    compact
+}
+
+/// The one line a `minimal` or `paths` answer gives a routine literal
+/// account: how many lines and files hold the text (or that none does),
+/// that every indexed file was checked, and what lies outside the index.
+/// (An absence in an answer with no rows is said on its no-results line,
+/// [`places_no_results_text`].)
+fn places_literal_line(compact: &Value) -> String {
+    let found = compact.get("found").and_then(Value::as_bool) == Some(true);
+    let counted = match (
+        compact.get("lines").and_then(Value::as_i64),
+        compact.get("files").and_then(Value::as_i64),
+    ) {
+        _ if !found => "No indexed file contains the text".to_string(),
+        (Some(lines), Some(files)) => {
+            format!("{lines} line(s) in {files} file(s) contain the text")
+        }
+        (Some(lines), None) => format!("{lines} line(s) contain the text"),
+        (None, Some(files)) => format!("{files} file(s) contain the text"),
+        (None, None) => "Indexed files contain the text".to_string(),
+    };
+    let mut line = format!("[LITERAL] {counted}; every indexed file was checked.");
+    if let Some(sentence) = compact.get("not_searched").and_then(Value::as_str) {
+        line.push(' ');
+        line.push_str(sentence);
+    }
+    line
+}
+
+/// A `minimal` or `paths` answer with no rows: one line, without an echo of
+/// the query or a hint. With a routine literal account that proved the text
+/// absent (`absence`), the line says so, and what lies outside the index.
+fn places_no_results_text(
+    mode: SearchMode,
+    query_time_ms: Option<i64>,
+    absence: Option<&Value>,
+) -> String {
+    let timing = query_time_ms
+        .map(|ms| format!(", {ms} ms"))
+        .unwrap_or_default();
+    let mut line = format!("No results ({}{timing})", mode.as_str());
+    match absence {
+        Some(compact) => {
+            line.push_str(": no indexed file has it.");
+            if let Some(sentence) = compact.get("not_searched").and_then(Value::as_str) {
+                line.push(' ');
+                line.push_str(sentence);
+            }
+        }
+        None => line.push('.'),
+    }
+    line.push('\n');
+    line
+}
+
+/// A score of a `minimal` row, to three significant digits: enough to tell
+/// rows apart, rank-fusion scores such as 0.0163 and 0.0158 included.
+fn places_score(score: f64) -> f64 {
+    if !score.is_finite() || score == 0.0 {
+        return score;
+    }
+    let digits = 2 - score.abs().log10().floor() as i32;
+    let scale = 10f64.powi(digits);
+    (score * scale).round() / scale
+}
 
 /// Decides whether a row from a linked workspace or a related project is a
 /// match of the query, from the row's own text. Those rows are ranked inside
@@ -12509,8 +12697,11 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
     ] {
         object.remove(key);
     }
-    // A fallback the server used is said; that none was used is not.
-    if !json_is(object.get("fallback_used"), true) {
+    // A fallback the server used is said; that none was used is not, and
+    // neither is one that is only the ordinary way the answer was made.
+    let fallback_said = json_is(object.get("fallback_used"), true)
+        && !fallback_is_routine(object.get("fallback_reason").and_then(Value::as_str));
+    if !fallback_said {
         object.remove("fallback_used");
         object.remove("fallback_reason");
     }
@@ -12626,6 +12817,15 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
     let format = answer.output_format.unwrap_or_default();
     let paths_answer = format.eq_ignore_ascii_case("paths");
     let count_answer = format.eq_ignore_ascii_case("count");
+    let places = format_is_places(answer.output_format);
+    // A places answer does not echo the query: the call that asked holds it
+    // (its text's first line still names it).
+    if places {
+        object.remove("query");
+    }
+    if format_lists_no_text(answer.output_format) {
+        object.remove("graph_signals");
+    }
     for key in [
         "linked_workspaces",
         "linked_results",
@@ -12648,6 +12848,11 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
     match object.remove("literal_match") {
         Some(literal) if literal.is_object() => {
             if let Some(compact) = strict_literal_match(&literal, answer.executed_mode) {
+                let compact = if places {
+                    places_literal_match(compact, &literal)
+                } else {
+                    compact
+                };
                 object.insert("literal_match".to_string(), compact);
             }
         }
@@ -12705,8 +12910,19 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
         let top = scores.iter().copied().fold(f64::MIN, f64::max);
         let bottom = scores.iter().copied().fold(f64::MAX, f64::min);
         let with_score = ranked && scores.len() >= 2 && top > 0.0 && (top - bottom) >= top * 0.2;
+        let minimal = format.eq_ignore_ascii_case("minimal");
         for row in rows.iter_mut() {
             *row = strict_result_row(row, answer, with_score);
+            // A `minimal` row's score, to three significant digits.
+            if let Some(score) = row
+                .get_mut("score")
+                .filter(|_| minimal)
+                .filter(|score| score.is_f64())
+            {
+                if let Some(rounded) = score.as_f64().map(places_score) {
+                    *score = Value::from(rounded);
+                }
+            }
         }
     }
 
@@ -12891,7 +13107,12 @@ fn strict_trust_notices(compact: &Value) -> Vec<String> {
 /// what there is to say of each other source: a linked workspace with no
 /// match, one that was not read, rows that are not shown. "No match" is
 /// said only of a source the API returned nothing for.
-fn searched_also_line(related_without_match: usize, notes: &[String]) -> Option<String> {
+/// In a places answer (`places`) the line ends with the hint alone.
+fn searched_also_line(
+    related_without_match: usize,
+    notes: &[String],
+    places: bool,
+) -> Option<String> {
     let mut parts = Vec::new();
     match related_without_match {
         0 => {}
@@ -12904,9 +13125,11 @@ fn searched_also_line(related_without_match: usize, notes: &[String]) -> Option<
     }
     let mut line = format!("Also searched: {}.", parts.join("; "));
     if notes.iter().any(|note| note.contains("not shown")) {
-        line.push_str(
-            " Rows not shown were returned for the query but their text here does not show a match; explain: true lists them.",
-        );
+        line.push_str(if places {
+            " explain: true lists the rows not shown."
+        } else {
+            " Rows not shown did not show a match in their text; explain: true lists them."
+        });
     }
     Some(line)
 }
@@ -12971,9 +13194,22 @@ fn append_related_project_results_in_format(
     let format = format.map(|format| format.trim().to_ascii_lowercase());
     let list_rows = format.as_deref() != Some("count");
     let row_text = !matches!(format.as_deref(), Some("count" | "paths" | "minimal"));
+    // `minimal` and `paths` are places only: the section is its projects and
+    // rows, without the bounded-lookup advice of a search that ran in the
+    // mode it was asked in, or the closing hint.
+    let places = matches!(format.as_deref(), Some("paths" | "minimal"));
+    let note_of = |section: &RelatedProjectHits| {
+        section
+            .fallback
+            .as_deref()
+            .map(str::trim)
+            .filter(|why| !(places && *why == BOUNDED_IDENTIFIER_NOTE))
+            .map(str::to_string)
+    };
     let mut listed = String::new();
     let mut payload = Vec::new();
     let mut notes = Vec::new();
+    let (mut not_shown_projects, mut not_shown_rows) = (0usize, 0usize);
     for section in sections {
         let mut rows = String::new();
         let mut hits = Vec::new();
@@ -13026,10 +13262,16 @@ fn append_related_project_results_in_format(
         }
         let not_shown = section.hits.len() - hits.len();
         if not_shown > 0 && list_rows {
-            notes.push(format!(
-                "related project {}: {not_shown} row(s) not shown",
-                section.project.name
-            ));
+            if places {
+                // A places answer counts them in one note, below.
+                not_shown_projects += 1;
+                not_shown_rows += not_shown;
+            } else {
+                notes.push(format!(
+                    "related project {}: {not_shown} row(s) not shown",
+                    section.project.name
+                ));
+            }
         }
         // Rows were returned and none is listed: the note above says so.
         if list_rows && verifier.is_some() && hits.is_empty() && !section.hits.is_empty() {
@@ -13041,14 +13283,12 @@ fn append_related_project_results_in_format(
             String::new()
         };
         // A project that answered from a fallback says so beside its rows.
-        let answered = section
-            .fallback
-            .as_deref()
+        let answered = note_of(section)
             .map(|why| {
                 format!(
                     " [answered by {}: {}]",
                     section.executed_mode.as_str(),
-                    truncate_json_string(why.trim(), 200)
+                    truncate_json_string(&why, 200)
                 )
             })
             .unwrap_or_default();
@@ -13063,21 +13303,32 @@ fn append_related_project_results_in_format(
             "total": section.total,
             "results": hits,
         });
-        if let Some(why) = section.fallback.as_deref() {
+        if let Some(why) = note_of(section) {
             entry["mode"] = Value::from(section.executed_mode.as_str());
-            entry["mode_note"] = Value::from(truncate_json_string(why.trim(), 200));
+            entry["mode_note"] = Value::from(truncate_json_string(&why, 200));
         }
         payload.push(entry);
     }
     if !payload.is_empty() {
-        text.push_str(
-            "\n[RELATED_PROJECTS] Also found in related projects of this session (the primary project's results come first):\n",
-        );
-        text.push_str(&listed);
-        text.push_str("Search one related project fully with project_id=<its id>.\n");
+        if places {
+            text.push_str("\n[RELATED_PROJECTS] Also found in related projects:\n");
+            text.push_str(&listed);
+        } else {
+            text.push_str(
+                "\n[RELATED_PROJECTS] Also found in related projects of this session (the primary project's results come first):\n",
+            );
+            text.push_str(&listed);
+            text.push_str("Search one related project fully with project_id=<its id>.\n");
+        }
         if let Some(object) = structured.as_object_mut() {
             object.insert("related_project_results".to_string(), Value::Array(payload));
         }
+    }
+    if not_shown_projects > 0 {
+        notes.push(format!(
+            "{not_shown_projects} related project{} ({not_shown_rows} row(s) not shown)",
+            if not_shown_projects == 1 { "" } else { "s" }
+        ));
     }
     notes
 }
@@ -17862,6 +18113,20 @@ impl SearchTool {
         // the index, the budget, a literal scan that is not the whole story)
         // stays before them, so a cut for size takes rows first.
         let strict_answer = search_answer_is_strict(&input);
+        // The format the compact answer is shaped for, also when the caller
+        // named none: the one the structured half is given (`StrictAnswer`).
+        let strict_format: Option<String> = input
+            .output_format
+            .clone()
+            .or_else(|| requested_paths_output.then(|| "paths".to_string()))
+            .or_else(|| {
+                base_params
+                    .output_format
+                    .clone()
+                    .filter(|_| !exact_line_rows)
+            });
+        // `minimal` and `paths`: places only, said strictly.
+        let places_answer = strict_answer && format_is_places(strict_format.as_deref());
         // Every exhaustive and refactor answer is a line-row answer, whatever
         // format was asked and however it came about; it goes through
         // `settle_line_rows` before either half is built.
@@ -17931,17 +18196,36 @@ impl SearchTool {
         if executed_mode == SearchMode::Keyword {
             keep_verified_keyword_line_texts(&mut result);
         }
-        let strict_literal_line = result
+        // A places answer's routine literal account: its counts and what lies
+        // outside the index, said in one short line.
+        let places_literal = result
             .literal_match
             .as_ref()
-            .filter(|_| strict_answer)
-            .and_then(|literal| strict_literal_match(literal, executed_mode))
+            .filter(|literal| places_answer && literal_account_is_routine(literal))
             .and_then(|literal| {
-                literal
-                    .get("statement")
-                    .and_then(Value::as_str)
-                    .map(|statement| format!("[LITERAL] {statement}"))
+                strict_literal_match(literal, executed_mode)
+                    .map(|compact| places_literal_match(compact, literal))
             });
+        // A routine absence: in an answer with no rows it is said on the
+        // no-results line, in place of a [LITERAL] line.
+        let places_absence = places_literal
+            .as_ref()
+            .filter(|compact| compact.get("found").and_then(Value::as_bool) != Some(true));
+        let strict_literal_line = match places_literal.as_ref() {
+            Some(_) if no_hits && !scope_invalid && places_absence.is_some() => None,
+            Some(compact) => Some(places_literal_line(compact)),
+            None => result
+                .literal_match
+                .as_ref()
+                .filter(|_| strict_answer)
+                .and_then(|literal| strict_literal_match(literal, executed_mode))
+                .and_then(|literal| {
+                    literal
+                        .get("statement")
+                        .and_then(Value::as_str)
+                        .map(|statement| format!("[LITERAL] {statement}"))
+                }),
+        };
 
         // High-priority routing/scope/budget banners always render, even in
         // concise mode — suppressing them is how agents end up trusting
@@ -18146,6 +18430,12 @@ impl SearchTool {
                 // any row: no absence is said.
                 text.push_str(&note);
                 text.push('\n');
+            } else if let Some(absence) = places_absence {
+                // A places answer that proved the text absent: one line.
+                let headline =
+                    places_no_results_text(executed_mode, result.query_time_ms, Some(absence));
+                strict_miss_headline = Some((text.len(), text.len() + headline.len()));
+                text.push_str(&headline);
             } else if let Some(message) = literal_page
                 .then(|| literal_empty_page_message(&result))
                 .flatten()
@@ -18205,8 +18495,11 @@ impl SearchTool {
                     .unwrap_or_default();
 
                 if strict_answer {
-                    let headline =
-                        strict_no_results_text(&input.query, executed_mode, result.query_time_ms);
+                    let headline = if places_answer {
+                        places_no_results_text(executed_mode, result.query_time_ms, None)
+                    } else {
+                        strict_no_results_text(&input.query, executed_mode, result.query_time_ms)
+                    };
                     // Where the miss is said: another source may still
                     // return rows, and then it is said of this project only.
                     strict_miss_headline = Some((text.len(), text.len() + headline.len()));
@@ -18794,7 +19087,13 @@ impl SearchTool {
                 "Use graph(action=\"dependencies|impact|usages|call_path\") for deeper analysis.\n",
             );
         }
-        if let Some(signals_block) = format_search_graph_signals(&result.graph_signals) {
+        // The graph's alerts are advice for reading the code: an answer that
+        // lists no row's text (`minimal`, `paths`, `count`) leaves them to the
+        // complete one.
+        let signals_shown = !(strict_answer && format_lists_no_text(strict_format.as_deref()));
+        if let Some(signals_block) =
+            format_search_graph_signals(&result.graph_signals).filter(|_| signals_shown)
+        {
             text.push_str(&signals_block);
         }
         if let Some(footer) = health_footer.as_deref() {
@@ -19368,7 +19667,7 @@ impl SearchTool {
         // What else was searched, in a line: what held no match, what was
         // not read, and how many returned rows are not shown.
         let searched_also = strict_answer
-            .then(|| searched_also_line(related_without_match, &searched_notes))
+            .then(|| searched_also_line(related_without_match, &searched_notes, places_answer))
             .flatten();
         if let Some(line) = searched_also.as_deref() {
             if searched_notes.iter().any(|note| source_was_not_read(note)) {
@@ -19463,14 +19762,7 @@ impl SearchTool {
                     // Exact-text rows asked the API for `minimal` rows for
                     // their lines: the answer's format is still unnamed. An
                     // answer of paths is one, also when no format was named.
-                    output_format: input
-                        .output_format
-                        .as_deref()
-                        .or(requested_paths_output.then_some("paths"))
-                        .or(base_params
-                            .output_format
-                            .as_deref()
-                            .filter(|_| !exact_line_rows)),
+                    output_format: strict_format.as_deref(),
                     project_id: resolved_project_id.map(|id| id.to_string()),
                     searched_also,
                     checkout_note: checkout_note.as_deref(),
@@ -19645,7 +19937,7 @@ const SEARCH_MODE_DESCRIPTION: &str = "Search mode; omit for auto. exhaustive: e
 
 /// Complete tool reference, served by `help(action="reference", topic="search")`
 /// rather than on every tool listing.
-pub(crate) const SEARCH_TOOL_REFERENCE: &str = "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\nModes and what each guarantees:\n- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Each row is `path:line  <the line>`: the line trimmed, or a window of 120 characters around the match of a longer line (wider only for a wider match); with output_format='full' or include_content=true, the whole line up to 600 characters (a longer line: the 600 characters around the match). With no output_format named, up to 50 rows come in the first answer (a search_limit set to other than setup's default of 15 instead), and one that holds fewer than all says on its first line the offset and limit of the next call. A row's line is shown only when the tool verified on it the text as asked (a line the index cut is checked on the part sent); any other row, and every row of a pattern search, is its place only. output_format='minimal' gives the places only, 'paths' lists the files, 'count' gives the line total (a pattern search: the rows of its one page). `literal_match.statement` says what was checked. Zero results there means no indexed file contains the text: grep on the same commit finds nothing more (only uncommitted local edits differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n- pattern: regex/glob over paths and content.\n- semantic: by meaning; hybrid: meaning plus words.\n- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment. Several plain words that are in the code as written lead the answer; words that describe a concept keep the ranking by meaning. To search text exactly as written, put it in quotes or use mode='exhaustive'.\n- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol; a bare identifier's usages each with its line), team (cross-project), crawl (deep multi-source).\nConfidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; a row the server checked and found without the text carries `metadata.literal_match: 'none'` (marked in the text when another row holds the text); `confidence: 'low'` on an exact-text answer says the server found its top row does not hold the text, or did not check it; a low score alone does not set it. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\nCallers from the code graph: in auto mode, the questions \"who calls X\", \"what calls X\", \"callers of X\", \"find callers of X\", \"where is X called (from)\" and \"where do we call X\", with X written as code (`parse()`, `handle_request`, `CheckPullMergeable`, or a graph id such as `store/repo.go::Repo.Save`), are answered from the code graph of the session's own project when it can say for sure: each caller with its file and the line where the caller is defined (`source: 'code_graph'`), and the `offset` to ask for more. On a local checkout the graph is asked only when the checkout's own config binds its root to that project (linking the folder or indexing it writes that; a git worktree or a submodule inside another checkout is a checkout of its own), and the answer's paths are relative to that root. Everything else is the ordinary search, as is a request that names another project, a format other than 'minimal', `explain: true` or content.\n\nThe answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic.";
+pub(crate) const SEARCH_TOOL_REFERENCE: &str = "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\nModes and what each guarantees:\n- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Each row is `path:line  <the line>`: the line trimmed, or a window of 120 characters around the match of a longer line (wider only for a wider match); with output_format='full' or include_content=true, the whole line up to 600 characters (a longer line: the 600 characters around the match). With no output_format named, up to 50 rows come in the first answer (a search_limit set to other than setup's default of 15 instead), and one that holds fewer than all says on its first line the offset and limit of the next call. A row's line is shown only when the tool verified on it the text as asked (a line the index cut is checked on the part sent); any other row, and every row of a pattern search, is its place only. output_format='minimal' gives the places only, 'paths' lists the files, 'count' gives the line total (a pattern search: the rows of its one page). `literal_match.statement` says what was checked; in 'minimal' and 'paths' a routine check (every indexed file, the whole text in its own case) is its counts (`found`, `complete`, `lines`, `files`, and `not_searched` for files outside the index). Zero results there means no indexed file contains the text: grep on the same commit finds nothing more (only uncommitted local edits differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n- pattern: regex/glob over paths and content.\n- semantic: by meaning; hybrid: meaning plus words.\n- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment. Several plain words that are in the code as written lead the answer; words that describe a concept keep the ranking by meaning. To search text exactly as written, put it in quotes or use mode='exhaustive'.\n- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol; a bare identifier's usages each with its line), team (cross-project), crawl (deep multi-source).\nConfidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; a row the server checked and found without the text carries `metadata.literal_match: 'none'` (marked in the text when another row holds the text); `confidence: 'low'` on an exact-text answer says the server found its top row does not hold the text, or did not check it; a low score alone does not set it. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\nCallers from the code graph: in auto mode, the questions \"who calls X\", \"what calls X\", \"callers of X\", \"find callers of X\", \"where is X called (from)\" and \"where do we call X\", with X written as code (`parse()`, `handle_request`, `CheckPullMergeable`, or a graph id such as `store/repo.go::Repo.Save`), are answered from the code graph of the session's own project when it can say for sure: each caller with its file and the line where the caller is defined (`source: 'code_graph'`), and the `offset` to ask for more. On a local checkout the graph is asked only when the checkout's own config binds its root to that project (linking the folder or indexing it writes that; a git worktree or a submodule inside another checkout is a checkout of its own), and the answer's paths are relative to that root. Everything else is the ordinary search, as is a request that names another project, a format other than 'minimal', `explain: true` or content.\n\nThe answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback that is not the ordinary way of an answer, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. 'minimal' and 'paths' are places only: no graph alerts, no `query` echoed in the structured answer, and a miss in one line. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic.";
 
 #[async_trait]
 impl ToolHandler for SearchTool {

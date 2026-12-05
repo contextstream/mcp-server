@@ -3,7 +3,7 @@
 Releases go only through the maintainers' release controller: their own release tooling, outside this repository. A
 run goes end to end with no person in the loop. The logic in this repository lives in:
 
-- `scripts/release/mcp_release.py`: plan, assemble, publish, verify, the hosted wait and the R2 probe;
+- `scripts/release/mcp_release.py`: plan, assemble, publish, verify, the hosted wait and the bucket probe;
 - `scripts/release/gate.sh`: the gate;
 - `scripts/release/build.sh`: the builds.
 
@@ -28,7 +28,7 @@ flowchart TD
   M["merge to main<br/>(prepare MCP X.Y.Z)"] --> S["a maintainer starts the release run<br/>(mode release, on main)"]
   S --> P{"plan<br/>is vX.Y.Z out on<br/>every channel?"}
   P -- "yes" --> N["nothing to do"]
-  P -- "no, R2 already holds<br/>the complete bundle" --> F["fetch the bundle from R2"]
+  P -- "no, the bucket already holds<br/>the complete bundle" --> F["fetch the bundle from the bucket"]
   P -- "no" --> G1["gate: rust<br/>fmt, clippy, tests, smoke"]
   P -- "no" --> G2["gate: checks<br/>audit, deny, contract,<br/>boundary, script and npm tests"]
   P -- "no" --> B["six builds in parallel<br/>linux x64 / x64-accel / arm64,<br/>windows x64, darwin arm64 / x64"]
@@ -37,7 +37,7 @@ flowchart TD
   B --> A
   A --> T["annotated tag vX.Y.Z"]
   F --> T
-  T --> R["R2 mcp/vX.Y.Z (immutable),<br/>then mcp/latest"]
+  T --> R["bucket mcp/vX.Y.Z (immutable),<br/>then mcp/latest"]
   R --> D["GitHub draft release<br/>with the nine assets"]
   D --> NPM["npm @contextstream/mcp-server"]
   NPM --> REG["MCP Registry<br/>io.github.contextstream/mcp-server"]
@@ -52,7 +52,7 @@ flowchart TD
 ### Jobs
 
 1. **plan** (2 CPUs, a few seconds) reads the version at `main`'s head and checks what every public channel
-   holds for it: npm, the MCP Registry, the GitHub release, R2 `mcp/vX.Y.Z/` and `mcp/latest/`.
+   holds for it: npm, the MCP Registry, the GitHub release, the release bucket's `mcp/vX.Y.Z/` and `mcp/latest/`.
    - A version that is out everywhere ships nothing, so a run started on an already released version costs one small job.
    - A version older than npm `latest` is refused.
    - If tag `vX.Y.Z` exists, the tag's commit is the release, whatever `main` holds since.
@@ -78,11 +78,11 @@ flowchart TD
    - the version string.
 4. **publish** (4 CPUs) assembles the bundle, then does the following in this order:
    1. Assembles the bundle with syft and the release contract: `sbom.spdx.json` (the crates in `Cargo.lock`, under `contextstream-mcp` and the release version), `version.json` and `checksums.txt`.
-      Or, on a resume, fetches the bundle from R2.
+      Or, on a resume, fetches the bundle from the release bucket.
       Either way it first prints one digest over the six binaries, and a run that was told which digest to expect
       stops here when it finds another ("A release reuses its dry run's build", below).
    2. Pushes the annotated tag `vX.Y.Z`.
-   3. Writes R2 `mcp/vX.Y.Z/`, with `version.json` last, then `mcp/latest/`. Every object is read back.
+   3. Writes the release bucket's `mcp/vX.Y.Z/`, with `version.json` last, then `mcp/latest/`. Every object is read back.
    4. Creates a GitHub draft with the nine assets and checks their sha256 digests.
    5. Publishes to npm with `--provenance=false`.
    6. Publishes to the MCP Registry: the GitHub token is exchanged for a registry token, which must grant
@@ -90,11 +90,11 @@ flowchart TD
    7. Publishes the GitHub release as Latest.
    8. Checks every channel from outside:
       - npm `latest` and its integrity against `npm pack`;
-      - a fresh `npm install` that downloads and runs the R2 binary;
+      - a fresh `npm install` that downloads and runs the binary from the release bucket;
       - `npm audit signatures`;
       - the registry entry is active and latest;
       - GitHub Latest and its asset digests;
-      - all nine files under R2 `vX.Y.Z/` and `latest/`.
+      - all nine files under the release bucket's `vX.Y.Z/` and `latest/`.
 5. **hosted** waits up to 75 minutes for `https://mcp.contextstream.io/health` to report the version.
    - The private deployment notices the new GitHub Latest on its own, within about 5 minutes. It verifies the release
      identity, builds and smoke-tests the gateway image, pins it and rolls it.
@@ -121,7 +121,7 @@ README.
 A maintainer starts it from the release tooling on `main`, with mode `dry-run`.
 
 It gates, builds and assembles the bundle, runs `npm publish --dry-run` and `mcp-publisher validate`, and publishes
-nothing. Dispatched on `main`, it also proves the R2 key: it puts, lists, reads and deletes a probe object under
+nothing. Dispatched on `main`, it also proves the bucket key: it puts, lists, reads and deletes a probe object under
 `mcp/.release-probe/` (`mcp_release.py r2-probe`). Any run that is not a clean checkout of `main` is a dry run,
 whatever mode it asks for: a branch, or a local run with a patch.
 
@@ -147,9 +147,9 @@ binaries do not build reproducibly. So a release can be held to its dry run's bi
    <digest>`; the release tooling passes it through). The assemble line of that run then carries `"expected"` too:
    that field is the proof that the expectation arrived.
 
-With an expectation, `assemble` refuses any other six binaries before it writes a file, and long before the tag, R2,
-GitHub, npm or the registry are touched: the run publishes nothing. A resume, which takes its bundle from R2
-(`fetch-bundle`), compares the six binaries R2 serves in the same way.
+With an expectation, `assemble` refuses any other six binaries before it writes a file, and long before the tag, the bucket,
+GitHub, npm or the registry are touched: the run publishes nothing. A resume, which takes its bundle from the bucket
+(`fetch-bundle`), compares the six binaries the bucket serves in the same way.
 
 - **The expectation is exactly 64 lowercase hex digits.** Anything else that is passed (a blank value, a space or a
   line end around the digest, upper case, 63 or 65 digits, a prefix) is refused. It is never read as "no check".
@@ -173,10 +173,10 @@ needs cleaning up first.
 Every step skips what is already done with the same bytes, and stops at different bytes:
 
 - **The tag** fixes the commit. Later commits on `main` are not released until the next version.
-- **R2 `mcp/vX.Y.Z/` with its `version.json`** marks a complete bundle. A re-run builds nothing and publishes those
+- **The bucket's `mcp/vX.Y.Z/` with its `version.json`** marks a complete bundle. A re-run builds nothing and publishes those
   bytes. The builds are not byte-reproducible, so this is what keeps a resume consistent.
   - Before `version.json` is written, a re-run may replace a partial upload. Once npm has the version it may not.
-- **npm, the registry entry, GitHub assets and R2 objects** that already exist must match, or the run stops.
+- **npm, the registry entry, GitHub assets and bucket objects** that already exist must match, or the run stops.
 - **`mcp/latest/`** never moves to an older version.
 - **An expectation that was not met** published nothing, so nothing is half done: see "After a refusal" above.
 
@@ -184,8 +184,8 @@ A bad artifact that is already public is never replaced: fix forward with the ne
 
 ## Secrets
 
-These are secrets of the release tooling, limited to this repository, branch `main` and the release workflow. The publish step of a release gets them, and the R2 probe of a dry run on
-`main` gets the three R2 ones. None is printed, written to a file or passed on a command line.
+These are secrets of the release tooling, limited to this repository, branch `main` and the release workflow. The publish step of a release gets them, and the bucket probe of a dry run on
+`main` gets the three bucket ones. None is printed, written to a file or passed on a command line.
 
 | Secret | Used for |
 |---|---|
@@ -202,7 +202,7 @@ These are secrets of the release tooling, limited to this repository, branch `ma
 | gate | rust 2 min 28 s, checks 17 s, side by side |
 | builds | linux x64 4 min 26 s, x64-accel 4 min 1 s, arm64 4 min 53 s, Windows 4 min 32 s; darwin 6 min 38 s (arm64) and 6 min 58 s (x64) cold, 3 min 38 s with the compile cache |
 | tag | 1 s |
-| R2 | 67 s, including the wait for the public route |
+| release bucket | 67 s, including the wait for the public route |
 | GitHub draft with nine assets | 12 s |
 | npm publish until readable | 86 s |
 | MCP Registry | 2 s |

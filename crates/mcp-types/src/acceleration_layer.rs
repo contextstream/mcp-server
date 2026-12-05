@@ -315,7 +315,9 @@ pub struct WarmCacheLookup {
 pub enum WarmCacheLayer {
     Redis,
     Postgres,
-    R2,
+    /// Object storage. "r2" is the name the API gives this layer.
+    #[serde(rename = "r2")]
+    ObjectStore,
     StalePostgres,
 }
 

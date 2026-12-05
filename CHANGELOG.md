@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A server's own auto-update never refuses a latest release older than its binary** (a release taken back, or a release folder that holds an older one). It installs nothing and succeeds, so the server no longer keeps a refusal for a day or shows `--allow-downgrade` advice in its notice.
+- **`--allow-downgrade` needs `--force`.** `contextstream-mcp update --allow-downgrade` alone is a usage error (status 2); before, it printed that it would install the older release and then said it was already up to date.
+- **An HTML error page from the network edge is summarized as `edge error <code>: <reason> (<host>)`**, with its ray id. The summary no longer names the provider whose page it is.
+
 These changes shipped in 1.0.153 and were left out of its notes.
 
 - **Claude Code sessions carry less ContextStream text in every model call.** Claude Code sends the rules in `~/.claude/CLAUDE.md`, the project's `.claude/rules/contextstream.md`, the four tool definitions it loads from the start and the session-start text with every model call of a session. Together these are about 740 o200k tokens smaller per call, plus what the session-start sections no longer carry:
@@ -109,7 +113,7 @@ These changes shipped in 1.0.153 and were left out of its notes.
 
 ## 1.0.144
 
-- **Release downloads come from `https://cs.contextstream.io/mcp`, the release bucket's own domain, not its rate-limited `r2.dev` address.** That address is Cloudflare's development address for a bucket, and downloads from it often crawled: from one host, 10 of 25 downloads of the 44.8 MB 1.0.142 binary ran at 0.1 to 1 MB/s, taking from 44 s to over two minutes. The npm launcher gives up on a download after 30 s and `contextstream-mcp update` on Windows after 120 s, so both could fail. The same file from the bucket's own domain took 0.3 to 0.9 s each time. This covers `update`'s version check and its Windows download, the npm launcher, the version checks of `help` and `session`, `release-install.sh` and the release's own check of the published files. On Linux and macOS, `update` runs the installer from contextstream.io, which changes separately.
+- **Release downloads come from `https://cs.contextstream.io/mcp`, the release bucket's own domain, not its rate-limited development address.** Downloads from that address often crawled: from one host, 10 of 25 downloads of the 44.8 MB 1.0.142 binary ran at 0.1 to 1 MB/s, taking from 44 s to over two minutes. The npm launcher gives up on a download after 30 s and `contextstream-mcp update` on Windows after 120 s, so both could fail. The same file from the bucket's own domain took 0.3 to 0.9 s each time. This covers `update`'s version check and its Windows download, the npm launcher, the version checks of `help` and `session`, `release-install.sh` and the release's own check of the published files. On Linux and macOS, `update` runs the installer from contextstream.io, which changes separately.
 
 ## 1.0.143
 
@@ -1229,7 +1233,7 @@ These changes shipped in 1.0.153 and were left out of its notes.
   (`x-contextstream-tenant-home-region`) is relayed for every region the API
   can name, `us-virginia` and `us-oregon` included. It was parsed with the
   three-name vocabulary the edge uses to suggest a home for a new tenant, so
-  the home of every tenant on the AWS regions was dropped and the edge never
+  the home of every tenant on those two regions was dropped and the edge never
   learned it: an Oregon-homed tenant's calls kept going to the default
   (Virginia) origin. The suggestion for new tenants is unchanged.
 - `contextstream-mcp update` installs where the running binary lives when that
@@ -1741,7 +1745,7 @@ change. No dependency changes.
   restore the old behavior with `CONTEXTSTREAM_HTTP_LOCAL_FILES=allow` (339f5d5).
 - Hosted gateway: it never replaces its own binary. When a client's `init`
   reported a newer version, the `session` tool's self-update could replace a
-  gateway's pinned release with whatever npm or R2 called latest. `contextstream-mcp
+  gateway's pinned release with whatever npm or the release bucket called latest. `contextstream-mcp
   http` now turns runtime self-update off, as `CONTEXTSTREAM_DISABLE_SELF_UPDATE`
   already did for the npm launcher (ddcae54).
 - Hosted gateway: each request keeps its own tool surface. The tool-surface
@@ -2029,8 +2033,7 @@ changes (87d6488).
   the structured text. The text itself is unchanged (3241462).
 - `testing/adoption` adds `persistence_adoption.py`, which measures the share of
   an agent's durable saves that went to local files, and `search_adoption.py` now
-  reads Codex code-mode `exec` calls. `scripts/ovh-cargo.sh` defaults to
-  ovh-desktop (a63d160, ffab454).
+  reads Codex code-mode `exec` calls (a63d160, ffab454).
 
 ## 1.0.16
 

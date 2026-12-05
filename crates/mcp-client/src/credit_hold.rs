@@ -566,7 +566,7 @@ mod tests {
         assert_eq!(parse_credit_amounts(plain), (Some(20), Some(3)));
         let batch = "batch 6b0e (+12 jobs): job 1f2a: insufficient credits for raw ingest: required=20, available=14";
         assert_eq!(parse_credit_amounts(batch), (Some(20), Some(14)));
-        assert_eq!(parse_credit_amounts("R2 fetch failed"), (None, None));
+        assert_eq!(parse_credit_amounts("object fetch failed"), (None, None));
     }
 
     #[test]
@@ -583,7 +583,7 @@ mod tests {
         assert!(!job_failed_for_credits(&json!({
             "status": "failed",
             "error_code": "INTERNAL",
-            "error_message": "R2 fetch failed: service error"
+            "error_message": "object fetch failed: service error"
         })));
         assert!(!job_failed_for_credits(&json!({"status": "completed"})));
     }

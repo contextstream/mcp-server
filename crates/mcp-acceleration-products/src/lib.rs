@@ -3,7 +3,8 @@
 //! This crate is compiled only behind `mcp-server`'s
 //! `remote-acceleration` feature. It must never depend on `mongodb` or
 //! `bson`; providers call ContextStream server APIs backed by
-//! Postgres, Redis, R2, search storage, relationship storage, and Cloudflare.
+//! Postgres, Redis, object storage, search storage, relationship storage, and
+//! the edge.
 
 pub mod analytics;
 pub mod archive;

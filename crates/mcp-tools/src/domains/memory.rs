@@ -8263,7 +8263,7 @@ impl MemoryTool {
                 // Temporary compatibility fallback: Atlas Online
                 // Archive remains available only during migration
                 // canaries. The preferred provider above reads
-                // Postgres archive_manifest + R2.
+                // Postgres archive_manifest + object storage.
                 use mcp_types::atlas_layer::AtlasArchiveScope;
                 let provider = match self.atlas_layer.archive() {
                     Some(p) => p,

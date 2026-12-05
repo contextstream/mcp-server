@@ -6478,7 +6478,7 @@ pub async fn warmup_context(client: &ContextStreamClient, workspace_id: Option<&
 ///
 /// Runs in the background during setup so the user never sees it.
 /// Pings the MCP health endpoint to measure latency and detect the
-/// Cloudflare POP, then reports the results alongside the chosen
+/// edge location, then reports the results alongside the chosen
 /// transport mode to the API for aggregate latency analytics.
 /// Fire-and-forget context warmup so the first real call is fast without
 /// blocking the success banner.
@@ -6786,7 +6786,7 @@ pub async fn index_project(
         include_media: Some(include_media),
         max_files: None,
         // B1.13: opt into the async fast-path (RFC a07d1e83). Server stages
-        // the batch payload to R2 + returns 202; this client polls progress
+        // the batch payload + returns 202; this client polls progress
         // via wait_for_ingest_jobs. The other two ingest_local sites in
         // this file (line 557 auto-index + line 2826 silent helper) have
         // always used Some(true). Credit semantics unchanged: the wizard

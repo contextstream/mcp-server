@@ -15,7 +15,7 @@ compatibility layer. The optional `remote-acceleration` feature depends only on
 `mcp-acceleration-products`; CI asserts that the dependency graph contains no
 `mongodb` or `bson` packages.
 
-Public GitHub releases, R2 objects, npm packages, and MCP Registry metadata are
+Public GitHub releases, release bucket objects, npm packages, and MCP Registry metadata are
 all produced from the same protected public tag. Private production automation
 may consume a verified public artifact digest, but it is not a publication
 source.

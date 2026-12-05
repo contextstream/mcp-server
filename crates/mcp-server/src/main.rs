@@ -647,7 +647,7 @@ enum Commands {
 
         /// With --force, install the latest release even when it is older than
         /// this binary. Without it, update never replaces a newer binary.
-        #[arg(long)]
+        #[arg(long, requires = "force")]
         allow_downgrade: bool,
     },
 
@@ -3710,6 +3710,27 @@ async fn run_update(
             return Ok(());
         }
         let is_older = is_version_newer(current, &latest);
+        if marked_servers_auto_update && !is_newer && !(is_older && allow_downgrade) {
+            // The binary on disk, which runs this update, is already the
+            // latest release (the server restarted, or another process
+            // updated its copy), or newer than it (a release taken back, or a
+            // release folder that holds an older one): nothing to download,
+            // and nothing to refuse, since the server never asked for an
+            // older release.
+            // Success lets the server restart into it.
+            if is_older {
+                update_ok(format!(
+                    "v{current} is newer than the latest release, v{latest}, so it stays installed"
+                ));
+            } else {
+                update_ok(format!(
+                    "v{current} is already installed; the server restarts into it"
+                ));
+            }
+            refresh_editor_integrations_after_update(remote_flow, refresh_project_rules).await?;
+            update_ok("Update check complete");
+            return Ok(());
+        }
         if is_older && allow_downgrade {
             update_step(format!(
                 "Install v{} (older than v{}, as --allow-downgrade asked)",
@@ -3724,18 +3745,6 @@ async fn run_update(
                  update --force --allow-downgrade"
             ))
             .into());
-        }
-        if marked_servers_auto_update && !is_newer && !(is_older && allow_downgrade) {
-            // The binary on disk, which runs this update, is already the
-            // latest release (the server restarted, or another process
-            // updated its copy): nothing to download. Success lets the server
-            // restart into it.
-            update_ok(format!(
-                "v{current} is already installed; the server restarts into it"
-            ));
-            refresh_editor_integrations_after_update(remote_flow, refresh_project_rules).await?;
-            update_ok("Update check complete");
-            return Ok(());
         }
         if older_servers_auto_update && !is_newer && !(is_older && allow_downgrade) {
             return Err(update_install::LeftForRestart(format!(
@@ -5200,6 +5209,12 @@ mod tests {
             ])
             .is_ok(),
             "update must take --allow-downgrade"
+        );
+        // Without --force, plain `update` never installs anything not newer, so
+        // the flag would change nothing: a usage error, not a silent no-op.
+        assert!(
+            Cli::try_parse_from(["contextstream-mcp", "update", "--allow-downgrade"]).is_err(),
+            "--allow-downgrade needs --force"
         );
     }
 

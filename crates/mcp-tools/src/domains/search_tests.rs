@@ -22446,7 +22446,8 @@ mod related_search_linked_tests {
         };
 
         let outcome =
-            search_one_related_project(client, SearchMode::Keyword, base, query, project).await;
+            search_one_related_project(client, SearchMode::Keyword, base, query, None, project)
+                .await;
 
         let (_, body) = requests
             .recv_timeout(std::time::Duration::from_secs(2))

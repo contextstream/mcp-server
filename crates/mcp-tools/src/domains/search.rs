@@ -10715,12 +10715,15 @@ struct RelatedProjectHits {
 }
 
 /// One labelled search of one related project. Failures, timeouts, invalid
-/// scopes and empty results are `None`.
+/// scopes and empty results are `None`. `keyword_name`: the name a routed
+/// callers question asks about, which its keyword search looks for, as the
+/// primary search's does.
 async fn search_one_related_project(
     client: ContextStreamClient,
     requested_mode: SearchMode,
     base_params: SearchParams,
     query: String,
+    keyword_name: Option<String>,
     project: crate::domains::working_set::RelatedProject,
 ) -> RelatedSearchOutcome {
     let mut params = base_params;
@@ -10738,7 +10741,14 @@ async fn search_one_related_project(
     params.linked = Some(false);
     let outcome = tokio::time::timeout(
         RELATED_SEARCH_TIMEOUT,
-        run_search_for_mode(&client, requested_mode, params, &query, None, false),
+        run_search_for_mode(
+            &client,
+            requested_mode,
+            params,
+            &query,
+            keyword_name.as_deref(),
+            false,
+        ),
     )
     .await;
     match outcome {
@@ -10874,11 +10884,13 @@ impl RelatedSearchPass {
         requested_mode: SearchMode,
         base_params: &SearchParams,
         query: &str,
+        keyword_name: Option<&str>,
         primary: Uuid,
     ) -> Self {
         let client = client.clone();
         let base_params = base_params.clone();
         let query = query.to_string();
+        let keyword_name = keyword_name.map(str::to_string);
         Self::spawn(primary, async move {
             let related =
                 crate::domains::working_set::related_projects_for(&client, primary).await?;
@@ -10892,6 +10904,7 @@ impl RelatedSearchPass {
                             requested_mode,
                             base_params.clone(),
                             query.clone(),
+                            keyword_name.clone(),
                             project,
                         ))
                     })
@@ -16466,6 +16479,7 @@ impl SearchTool {
                     requested_mode,
                     &base_params,
                     &input.query,
+                    callers_keyword_name.as_deref(),
                     primary,
                 )
             });
@@ -19297,6 +19311,7 @@ impl SearchTool {
                     requested_mode,
                     &base_params,
                     &input.query,
+                    callers_keyword_name.as_deref(),
                     primary_id,
                 ),
             };

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **The Agent Coach Kit for Codex Cloud uploads every file to `api.contextstream.io`** (`coach.py` 0.5.0). A file over 8 MiB went to a short-lived link on the storage service's own host, which `coach.py` printed and the environment had to allow. It now goes to a link on `api.contextstream.io`, in one request up to 64 MiB and in parts of 64 MiB above that, each part sent again on its own if it fails, read from the file one part at a time. The upload sends the kit's own User-Agent and never the API key. When the API answers a link on any other host, `coach.py` still uploads there and calls it only ContextStream's file storage. A file can be up to 500 MiB, as before.
+
 ## 1.0.155
 
 - **A `minimal`, `paths` or `count` search answer, and an exhaustive or refactor answer of lines, is its text alone.** Claude Code, VS Code and Codex hand the model the structured part of a result whenever there is one and drop the text, so the model read every row as JSON, with its keys, and the wire carried each row twice. These answers now go out without `structuredContent` on the hosted gateway, as stdio has always sent them: the text holds every row (a page cut for size, now with the whole size budget, says where the next one starts), the paging, the literal account and every caveat. A five-row `minimal` answer takes about half the bytes and a quarter fewer tokens to read; an exhaustive answer about a quarter fewer tokens. The search tool declares no output schema, so a result without a structured part is a complete MCP result.

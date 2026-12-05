@@ -334,6 +334,38 @@ pub(crate) fn structure_question(query: &str) -> Option<StructureQuestion> {
         })
 }
 
+/// Whether a query is asked in one of the callers phrasings (its name aside).
+/// The auto mode searches only a callers question in keyword mode
+/// (`recommend_search_mode`): a question of what a change breaks, which the
+/// graph is asked too, keeps hybrid, which ranked it best.
+pub(crate) fn asks_callers(query: &str) -> bool {
+    let asked = query.trim().trim_end_matches(['?', '.']).trim_end();
+    CALLERS_PHRASINGS.iter().any(|(before, after)| {
+        asked.len() > before.len() + after.len()
+            && asked
+                .get(..before.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(before))
+            && asked
+                .get(asked.len() - after.len()..)
+                .is_some_and(|end| end.eq_ignore_ascii_case(after))
+    })
+}
+
+/// The name a callers question asks about, as lines of code write it: the
+/// function's own name, the last part of a graph id (`svc/server.go::handle`),
+/// a member (`Repo.Save`) or a path (`a::b`). The auto mode's keyword search
+/// for a routed callers question looks for it: no line holds the question as
+/// written (cold review of the keyword route, R-M1).
+pub(crate) fn callers_keyword_name(query: &str) -> Option<String> {
+    if !asks_callers(query) {
+        return None;
+    }
+    let question = structure_question(query)?;
+    let name = question.target.rsplit("::").next()?;
+    let name = name.rsplit('.').next()?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 /// Why the graph gave no answer, as a measurement reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GraphFallback {

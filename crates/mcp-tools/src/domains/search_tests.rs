@@ -3879,7 +3879,7 @@ mod auto_mode_tests {
         };
 
         let (response, executed_mode, note) =
-            run_search_for_mode(&client, SearchMode::Hybrid, params, query, false)
+            run_search_for_mode(&client, SearchMode::Hybrid, params, query, None, false)
                 .await
                 .expect("semantic replacement should succeed");
 
@@ -3928,7 +3928,7 @@ mod auto_mode_tests {
         };
 
         let (response, executed_mode, note) =
-            run_search_for_mode(&client, SearchMode::Keyword, params, query, false)
+            run_search_for_mode(&client, SearchMode::Keyword, params, query, None, false)
                 .await
                 .expect("normalized keyword search should succeed");
 
@@ -3980,7 +3980,7 @@ mod auto_mode_tests {
         };
 
         let (response, executed_mode, note) =
-            run_search_for_mode(&client, SearchMode::Keyword, params, query, false)
+            run_search_for_mode(&client, SearchMode::Keyword, params, query, None, false)
                 .await
                 .expect("exhaustive literal fallback should succeed");
 
@@ -4037,7 +4037,7 @@ mod auto_mode_tests {
         };
 
         let (response, executed_mode, note) =
-            run_search_for_mode(&client, SearchMode::Keyword, params, query, false)
+            run_search_for_mode(&client, SearchMode::Keyword, params, query, None, false)
                 .await
                 .expect("bounded identifier keyword request should succeed");
 
@@ -4085,7 +4085,7 @@ mod auto_mode_tests {
         };
 
         let (response, executed_mode, note) =
-            run_search_for_mode(&client, SearchMode::Keyword, params, query, false)
+            run_search_for_mode(&client, SearchMode::Keyword, params, query, None, false)
                 .await
                 .expect("bounded identifier miss should succeed");
 
@@ -14729,6 +14729,353 @@ mod scope_widening_tests {
         assert_eq!(usages_posts(&server).len(), 1);
     }
 
+    /// A callers question about a function written as code, the question the
+    /// code graph answers, is searched in keyword mode whenever the ordinary
+    /// search answers it (the graph cannot serve, gives no answer, or its
+    /// rows are followed by the ordinary ones): keyword ranks the lines that
+    /// hold the name. Replayed on the recorded answers of a search benchmark
+    /// on go-gitea, hybrid put the first caller of `CheckPullMergeable`
+    /// second and none of `SanitizeRefPattern`'s on its page; keyword put
+    /// them first and second, and no other of its eight callers questions
+    /// moved. Every other question keeps its mode: ones the graph is not
+    /// asked (a file, a name in capitals, words) and questions about what a
+    /// change breaks, which hybrid ranks best there.
+    #[test]
+    fn a_callers_question_written_as_code_is_searched_in_keyword_mode() {
+        use crate::domains::search::recommend_search_mode;
+        for query in [
+            "who calls CheckPullMergeable",
+            "who calls SanitizeRefPattern?",
+            "what calls handle_request",
+            "callers of parse_config",
+            "find callers of getPullWorkingLockKey",
+            "where is handle_request called?",
+            "Where is CheckPullMergeable called from",
+            "where do we call parse_config()",
+            "who calls parse()",
+            "who calls svc/server.go::handle_request",
+            "who calls `store/repo.go::Repo.Save()`",
+        ] {
+            let (mode, reason) = recommend_search_mode(query, None);
+            assert_eq!(mode, SearchMode::Keyword, "{query}: {reason}");
+        }
+        for query in NOT_CALLERS_QUESTIONS {
+            let (_, reason) = recommend_search_mode(query, None);
+            assert!(!reason.contains("callers question"), "{query}: {reason}");
+        }
+        // A question of what a change breaks keeps its mode even when the
+        // graph is asked it (feat/search-graph-impact parses it as an impact
+        // question): only a callers question is searched by keyword.
+        for query in [
+            "what breaks if I change CheckPullMergeable",
+            "impact of changing handle_request",
+            "what would break if we change handle_request",
+            "who depends on getPullWorkingLockKey",
+        ] {
+            let (mode, reason) = recommend_search_mode(query, None);
+            assert_ne!(mode, SearchMode::Keyword, "{query}: {reason}");
+            assert!(!reason.contains("callers question"), "{query}: {reason}");
+        }
+        // A workspace that searches by crawl keeps it.
+        let (mode, _) = recommend_search_mode("who calls CheckPullMergeable", Some("crawl"));
+        assert_eq!(mode, SearchMode::Crawl);
+    }
+
+    /// A stand-in API for a callers question the graph does not answer (it is
+    /// being built): its keyword search answers the whole sentence as no line
+    /// holds it (`confidence: low`, the top row checked and without it), and
+    /// the name with a row that holds it; `keyword_rows` is how many rows the
+    /// keyword search gives for the name.
+    fn callers_fallback_server(
+        workspace: Uuid,
+        project: Uuid,
+        sentence: &'static str,
+        keyword_rows: usize,
+    ) -> RoutedServer {
+        let api = graph_fixture();
+        let row = json!({"id": "a", "file_path": "docs/ranked_one.md", "start_line": 3,
+                         "content": "a ranked row", "score": 0.9});
+        RoutedServer::spawn_concurrent(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/graph/") && line.contains("/status") {
+                return (200, api.status("running"));
+            }
+            if line.contains("/search/keyword") {
+                let sent: Value = serde_json::from_str(body).unwrap_or_default();
+                if sent["query"] == sentence {
+                    let mut checked = row.clone();
+                    checked["metadata"] = json!({"literal_match": "none"});
+                    return (
+                        200,
+                        json!({"results": [checked], "total": 1, "confidence": "low"}).to_string(),
+                    );
+                }
+                let rows: Vec<Value> = (0..keyword_rows)
+                    .map(|_| {
+                        let mut held = row.clone();
+                        held["metadata"] = json!({"literal_match": "exact"});
+                        held
+                    })
+                    .collect();
+                return (
+                    200,
+                    json!({"results": rows, "total": keyword_rows}).to_string(),
+                );
+            }
+            if line.contains("/search/") {
+                return (200, json!({"results": [row], "total": 1}).to_string());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }))
+    }
+
+    /// The searches a take sent: each one's endpoint and body.
+    fn searches_sent(server: &RoutedServer) -> Vec<(String, Value)> {
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(line, _)| line.contains("/search/"))
+            .map(|(line, body)| {
+                (
+                    line.split_whitespace().nth(1).unwrap_or("").to_string(),
+                    serde_json::from_str(body).unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    /// Review of the keyword route (R-M1): a callers question the graph does
+    /// not answer was searched by keyword as written, so the API checked the
+    /// sentence literally and the answer opened with "no indexed file
+    /// contains this text" and "[CONFIDENCE] Low" above better rows. The
+    /// keyword search looks for the name the question asks about: the
+    /// function's own name, also out of a graph id or a member.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_routed_callers_question_is_searched_by_keyword_for_its_name() {
+        for (sentence, name) in [
+            ("who calls handle_request", "handle_request"),
+            ("who calls svc/server.go::handle_request", "handle_request"),
+            ("where is Repo.Save() called", "Save"),
+        ] {
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let server = callers_fallback_server(workspace, project, sentence, 1);
+            let tool = hosted_graph_tool(&server, workspace, project).await;
+            let take = take(&tool, &server, json!({"query": sentence})).await;
+            assert!(take.ordinary(), "{sentence}: {}", take.text);
+            let searches = searches_sent(&server);
+            let keyword: Vec<&Value> = searches
+                .iter()
+                .filter(|(path, _)| path.contains("/search/keyword"))
+                .map(|(_, body)| body)
+                .collect();
+            assert_eq!(keyword.len(), 1, "{sentence}: {searches:?}");
+            assert_eq!(keyword[0]["query"], name, "{sentence}");
+            assert!(
+                !take.text.contains("[CONFIDENCE] Low"),
+                "{sentence}: {}",
+                take.text
+            );
+            assert!(
+                !take.text.contains("No indexed file contains this text"),
+                "{sentence}: {}",
+                take.text
+            );
+        }
+        // Asked for keyword by name, the search is the caller's own literal.
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let sentence = "who calls handle_request";
+        let server = callers_fallback_server(workspace, project, sentence, 1);
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        let _ = take(
+            &tool,
+            &server,
+            json!({"query": sentence, "mode": "keyword"}),
+        )
+        .await;
+        let searches = searches_sent(&server);
+        let first_keyword = searches
+            .iter()
+            .find(|(path, _)| path.contains("/search/keyword"))
+            .map(|(_, body)| body["query"].clone());
+        assert_eq!(first_keyword, Some(json!(sentence)), "{searches:?}");
+    }
+
+    /// The related projects of the session's project are searched beside it
+    /// in the same mode: a routed callers question's related searches look
+    /// for its name too, not the sentence (the same API check would open
+    /// their section with "no indexed file contains this text").
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_routed_callers_question_searches_related_projects_for_its_name() {
+        let (workspace, project, related) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let api = graph_fixture();
+        let row = json!({"id": "a", "file_path": "docs/ranked_one.md", "start_line": 3,
+                         "content": "a ranked row", "score": 0.9});
+        let server = RoutedServer::spawn_concurrent(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}/working-set")) {
+                return (
+                    200,
+                    json!({"primary": {"project_id": project, "project_name": "p"},
+                           "related": [{"project_id": related, "project_name": "rel"}]})
+                    .to_string(),
+                );
+            }
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/graph/") && line.contains("/status") {
+                return (200, api.status("running"));
+            }
+            if line.contains("/search/") {
+                return (200, json!({"results": [row], "total": 1}).to_string());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        let sentence = "who calls handle_request";
+        let _ = take(&tool, &server, json!({"query": sentence})).await;
+        let keyword: Vec<(String, Value)> = searches_sent(&server)
+            .into_iter()
+            .filter(|(path, _)| path.contains("/search/keyword"))
+            .collect();
+        let related_queries: Vec<Value> = keyword
+            .iter()
+            .filter(|(_, body)| body["project_id"] == json!(related.to_string()))
+            .map(|(_, body)| body["query"].clone())
+            .collect();
+        assert!(!related_queries.is_empty(), "{keyword:?}");
+        assert!(
+            related_queries
+                .iter()
+                .all(|query| query == "handle_request"),
+            "{related_queries:?}"
+        );
+    }
+
+    /// Review R2-S2, end to end: with the API's own literal check (a keyword
+    /// search finds the lines that hold its text, and no line holds the
+    /// sentence), a related project's rows that hold the name a routed
+    /// callers question asks about reach the answer. Sent the sentence, that
+    /// project answered nothing, where hybrid had given it rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_related_projects_rows_for_a_routed_callers_name_reach_the_answer() {
+        let (workspace, project, related) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let api = graph_fixture();
+        let server = RoutedServer::spawn_concurrent(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}/working-set")) {
+                return (
+                    200,
+                    json!({"primary": {"project_id": project, "project_name": "p"},
+                           "related": [{"project_id": related, "project_name": "gateway"}]})
+                    .to_string(),
+                );
+            }
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/graph/") && line.contains("/status") {
+                return (200, api.status("running"));
+            }
+            if line.contains("/search/keyword") {
+                let sent: Value = serde_json::from_str(body).unwrap_or_default();
+                if sent["query"] != "handle_request" {
+                    return (200, json!({"results": [], "total": 0}).to_string());
+                }
+                let (path, content) = if sent["project_id"] == json!(related.to_string()) {
+                    (
+                        "src/proxy.rs",
+                        "    let reply = handle_request(req).await?;",
+                    )
+                } else {
+                    ("src/server.rs", "    handle_request(&mut conn)?;")
+                };
+                let row = json!({"id": path, "file_path": path, "start_line": 12,
+                                 "content": content, "score": 0.9,
+                                 "metadata": {"literal_match": "exact"}});
+                return (200, json!({"results": [row], "total": 1}).to_string());
+            }
+            if line.contains("/search/") {
+                return (200, json!({"results": [], "total": 0}).to_string());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        let take = take(&tool, &server, json!({"query": "who calls handle_request"})).await;
+        assert!(take.text.contains("src/server.rs"), "{}", take.text);
+        assert!(
+            take.text
+                .contains("let reply = handle_request(req).await?;"),
+            "the related project's row is in the answer: {}",
+            take.text
+        );
+    }
+
+    /// Review R2-S1: the compact answer keeps a mode note only when another
+    /// mode answered, so the note that says which name a routed callers
+    /// question was searched for never reached the text, under a header that
+    /// quotes the question while the rows are the name's. The note is kept
+    /// for this rule, once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_routed_callers_answer_says_which_name_it_searched() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let sentence = "who calls handle_request";
+        let server = callers_fallback_server(workspace, project, sentence, 1);
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        let routed = take(&tool, &server, json!({"query": sentence})).await;
+        assert!(routed.ordinary(), "{}", routed.text);
+        let note =
+            "Searched keyword for `handle_request`, the name the callers question asks about.";
+        assert_eq!(routed.text.matches(note).count(), 1, "{}", routed.text);
+        // Asked for keyword by name, nothing was searched in its place.
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = callers_fallback_server(workspace, project, sentence, 1);
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        let asked = take(
+            &tool,
+            &server,
+            json!({"query": sentence, "mode": "keyword"}),
+        )
+        .await;
+        assert!(
+            !asked.text.contains("Searched keyword for"),
+            "{}",
+            asked.text
+        );
+    }
+
+    /// Review R-S1: a keyword search that finds nothing retries by meaning
+    /// for a question routed by meaning; a routed callers question kept that
+    /// retry only while it went to hybrid. It keeps it: when the name is in
+    /// no line, the sentence is searched by meaning.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_routed_callers_question_whose_name_is_nowhere_retries_by_meaning() {
+        use crate::domains::search::should_retry_keyword_with_semantic;
+        assert!(should_retry_keyword_with_semantic(
+            "who calls CheckPullMergeable"
+        ));
+        assert!(should_retry_keyword_with_semantic(
+            "how does the merge check decide what to block"
+        ));
+        assert!(!should_retry_keyword_with_semantic("handle_request"));
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let sentence = "who calls handle_request";
+        let server = callers_fallback_server(workspace, project, sentence, 0);
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        let take = take(&tool, &server, json!({"query": sentence})).await;
+        let searches = searches_sent(&server);
+        let semantic: Vec<&Value> = searches
+            .iter()
+            .filter(|(path, _)| path.contains("/search/semantic"))
+            .map(|(_, body)| body)
+            .collect();
+        assert_eq!(semantic.len(), 1, "{searches:?}");
+        assert_eq!(semantic[0]["query"], sentence);
+        assert!(take.ordinary(), "{}", take.text);
+    }
+
     /// Ordinary questions about files, settings and products, and the same
     /// names under the phrasings that do ask the graph.
     const NOT_CALLERS_QUESTIONS: &[&str] = &[
@@ -23153,6 +23500,315 @@ mod scope_widening_tests {
             }
         }
     }
+
+    /// Cold review of the keyword route for callers questions
+    /// (fix/auto-routes-callers 39a044e2): which questions it takes, which
+    /// it leaves, and what the ordinary search then sends.
+    mod review_auto_routes_callers {
+        use super::*;
+        use crate::domains::search::{recommend_search_mode, should_retry_keyword_with_semantic};
+        use crate::domains::search_structure::{asks_callers, structure_question};
+
+        const CALLERS_REASON: &str = "callers question";
+
+        /// The phrasings of feat/search-graph-impact's impact questions, each
+        /// with a name written as code.
+        const IMPACT_QUESTIONS: &[&str] = &[
+            "what breaks if I change handle_request",
+            "what breaks if we change handle_request",
+            "what would break if I change handle_request",
+            "what would break if we change handle_request",
+            "what breaks if I change the signature of handle_request",
+            "what would break if I change the signature of handle_request",
+            "what breaks if I modify handle_request",
+            "what would break if I modify handle_request",
+            "what breaks if handle_request changes",
+            "what would break if handle_request changed",
+            "what does changing handle_request break",
+            "what depends on handle_request",
+            "who depends on handle_request",
+            "impact of changing handle_request",
+            "the impact of changing handle_request",
+            "what is the impact of changing handle_request",
+            "what's the impact of changing handle_request",
+            "impact of modifying handle_request",
+            "what is affected by changing handle_request",
+            "what is affected if I change handle_request",
+        ];
+
+        /// Questions in words, about files or names in capitals, after a
+        /// callers phrasing.
+        const PROSE_AFTER_CALLERS_PHRASINGS: &[&str] = &[
+            "who calls the police",
+            "what calls for a rewrite here",
+            "where is the meeting called",
+            "callers of the API",
+            "who calls README",
+            "callers of config.go",
+            "where do we call home",
+            "who calls MAX_RETRIES",
+        ];
+
+        /// Every callers phrasing, in any case and with a trailing `?`, with
+        /// a name written as code, goes to keyword.
+        #[test]
+        fn review_every_callers_phrasing_with_a_code_name_goes_to_keyword() {
+            for phrasing in [
+                "who calls {}",
+                "what calls {}",
+                "callers of {}",
+                "find callers of {}",
+                "where is {} called",
+                "where is {} called from",
+                "where do we call {}",
+                "Who calls {}?",
+                "WHERE IS {} CALLED FROM?",
+            ] {
+                for name in ["handle_request", "parse()", "CheckPullMergeable"] {
+                    let query = phrasing.replace("{}", name);
+                    let (mode, reason) = recommend_search_mode(&query, None);
+                    assert_eq!(mode, SearchMode::Keyword, "{query}: {reason}");
+                    assert!(reason.contains(CALLERS_REASON), "{query}: {reason}");
+                    assert!(asks_callers(&query), "{query}");
+                }
+            }
+        }
+
+        /// Words, files and capitals after a callers phrasing keep their mode.
+        #[test]
+        fn review_prose_after_a_callers_phrasing_keeps_its_mode() {
+            for query in PROSE_AFTER_CALLERS_PHRASINGS {
+                let (_, reason) = recommend_search_mode(query, None);
+                assert!(!reason.contains(CALLERS_REASON), "{query}: {reason}");
+            }
+        }
+
+        /// Product and setting names written like code are callers questions
+        /// to the parser (as they are for the graph), so they go to keyword.
+        #[test]
+        fn review_product_names_after_a_callers_phrasing_go_to_keyword() {
+            for query in [
+                "who calls OpenSSL",
+                "who calls GitHub",
+                "callers of max_retries",
+                "what calls node_modules",
+            ] {
+                let (mode, reason) = recommend_search_mode(query, None);
+                assert_eq!(mode, SearchMode::Keyword, "{query}: {reason}");
+                assert!(reason.contains(CALLERS_REASON), "{query}: {reason}");
+            }
+        }
+
+        /// No impact phrasing is a callers phrasing, so impact questions keep
+        /// their mode on a merge in either order, and after impact questions
+        /// move to the usages request: the rule reads the phrasing only.
+        #[test]
+        fn review_no_impact_phrasing_is_a_callers_phrasing() {
+            for query in IMPACT_QUESTIONS {
+                assert!(!asks_callers(query), "{query}");
+                let (_, reason) = recommend_search_mode(query, None);
+                assert!(!reason.contains(CALLERS_REASON), "{query}: {reason}");
+            }
+        }
+
+        /// Every question in a callers phrasing with a name written as code
+        /// is parsed and asks for callers; no question in words is parsed.
+        /// (It holds on a merge with the impact branch too, where impact
+        /// questions are parsed and ask for no callers.)
+        #[test]
+        fn review_every_parsed_callers_phrasing_asks_for_callers() {
+            for phrasing in ["who calls {}", "callers of {}", "where is {} called from"] {
+                for name in ["handle_request", "OpenSSL", "Repo.Save()", "a/b.go::F"] {
+                    let query = phrasing.replace("{}", name);
+                    assert!(structure_question(&query).is_some(), "{query}");
+                    assert!(asks_callers(&query), "{query}");
+                }
+            }
+            for query in PROSE_AFTER_CALLERS_PHRASINGS {
+                assert!(structure_question(query).is_none(), "{query}");
+            }
+        }
+
+        /// Keyword mode retries by meaning when it finds nothing for a
+        /// question routed to semantic or hybrid, and for a callers question
+        /// routed to keyword, whose name may be in no line (R-S1).
+        #[test]
+        fn review_a_callers_question_keeps_keyword_modes_retry_by_meaning() {
+            assert!(should_retry_keyword_with_semantic(
+                "who calls CheckPullMergeable"
+            ));
+            assert!(should_retry_keyword_with_semantic(
+                "how does the merge check decide what to block"
+            ));
+            assert!(!should_retry_keyword_with_semantic("handle_request"));
+        }
+
+        /// A stand-in whose keyword search answers as the recorded API does:
+        /// text no line holds (the whole question) is `confidence: low` with
+        /// the top row checked and without it; a name some line holds is a
+        /// row that holds it.
+        fn keyword_by_text_server(project: Uuid, workspace: Uuid) -> RoutedServer {
+            let api = graph_fixture();
+            let row = json!({"id": "a", "file_path": "docs/ranked_one.md", "start_line": 3,
+                             "content": "a ranked row", "score": 0.9});
+            RoutedServer::spawn_concurrent(Box::new(move |line, body| {
+                if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                    return (200, project_body(project, workspace));
+                }
+                if line.contains("/graph/") && line.contains("/status") {
+                    return (200, api.status("running"));
+                }
+                if line.contains("/search/keyword") {
+                    let sent: Value = serde_json::from_str(body).unwrap_or_default();
+                    let text = sent["query"].as_str().unwrap_or_default();
+                    let mut checked = row.clone();
+                    if text.contains(' ') {
+                        checked["metadata"] = json!({"literal_match": "none"});
+                        return (
+                            200,
+                            json!({"results": [checked], "total": 1, "confidence": "low"})
+                                .to_string(),
+                        );
+                    }
+                    checked["metadata"] = json!({"literal_match": "exact"});
+                    return (200, json!({"results": [checked], "total": 1}).to_string());
+                }
+                if line.contains("/search/") {
+                    return (200, json!({"results": [row], "total": 1}).to_string());
+                }
+                (404, json!({"error": "not found"}).to_string())
+            }))
+        }
+
+        /// The keyword searches a server got: each one's text.
+        fn keyword_texts(server: &RoutedServer) -> Vec<String> {
+            server
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(line, _)| line.contains("/search/keyword"))
+                .map(|(_, body)| {
+                    let sent: Value = serde_json::from_str(body).unwrap_or_default();
+                    sent["query"].as_str().unwrap_or_default().to_string()
+                })
+                .collect()
+        }
+
+        /// When the graph does not answer a callers question (here: it is
+        /// being built), the ordinary search goes to keyword for the name the
+        /// question asks about, says so in one line, and the answer carries no
+        /// low-confidence line; no hybrid search is sent.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn review_a_callers_question_the_graph_does_not_answer_is_searched_by_keyword() {
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let server = keyword_by_text_server(project, workspace);
+            let tool = hosted_graph_tool(&server, workspace, project).await;
+            let take = take(&tool, &server, json!({"query": "who calls handle_request"})).await;
+            assert!(take.ordinary(), "{}", take.text);
+            assert_eq!(keyword_texts(&server), ["handle_request"]);
+            assert!(
+                !server
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(line, _)| line.contains("/search/hybrid")),
+                "a hybrid search was sent"
+            );
+            assert!(!take.text.contains("[CONFIDENCE] Low"), "{}", take.text);
+            // The header still quotes the question, so the note that says
+            // which name was searched is kept although keyword answered as
+            // asked (review R2-S1; this test said it was left out).
+            let note =
+                "Searched keyword for `handle_request`, the name the callers question asks about.";
+            assert!(take.text.contains(note), "{}", take.text);
+            assert!(
+                take.text.contains("for \"who calls handle_request\""),
+                "{}",
+                take.text
+            );
+            let explained = take_explained(&tool, &server).await;
+            println!(
+                "REVIEW-NOTE default={} explain={}",
+                take.text.contains(note),
+                explained.contains(note)
+            );
+        }
+
+        /// The same question with `explain: true` (the complete answer).
+        async fn take_explained(tool: &SearchTool, server: &RoutedServer) -> String {
+            take(
+                tool,
+                server,
+                json!({"query": "who calls handle_request", "explain": true}),
+            )
+            .await
+            .text
+        }
+
+        /// The name a routed callers question's keyword search looks for, on
+        /// inputs written in every way a name can be.
+        #[test]
+        fn review_the_keyword_name_of_tricky_callers_questions() {
+            use crate::domains::search_structure::callers_keyword_name;
+            for (query, name) in [
+                (
+                    "who calls svc/server.go::handle_request",
+                    Some("handle_request"),
+                ),
+                ("who calls store/repo.go::Repo.Save", Some("Save")),
+                ("where is Repo.Save() called", Some("Save")),
+                ("callers of scope::dedup", Some("dedup")),
+                ("who calls route.ts::GET", Some("GET")),
+                ("WHO CALLS handle_request?", Some("handle_request")),
+                ("who calls handle_request.", Some("handle_request")),
+                ("who calls `parse_config`", Some("parse_config")),
+                ("who calls größe_berechnen", Some("größe_berechnen")),
+                ("who calls naïveSort", Some("naïveSort")),
+                // A name in a script without case (CJK) reads as a name in
+                // capitals only, which the parser never takes as code.
+                ("who calls 日本語_関数", None),
+                // A one-letter name is searched as it is.
+                ("who calls a()", Some("a")),
+                // Quotes around the name or the whole question, generics,
+                // three-part members, kebab-case and empty paths are no
+                // callers question written as code.
+                ("who calls \"handle_request\"", None),
+                ("\"who calls handle_request\"", None),
+                ("who calls Vec<T>::push", None),
+                ("who calls parse::<u32>()", None),
+                ("who calls HashMap::<K, V>::new", None),
+                ("who calls Foo.bar.baz", None),
+                ("who calls my-func", None),
+                ("who calls ::handle", None),
+                ("what breaks if I change handle_request", None),
+            ] {
+                assert_eq!(callers_keyword_name(query).as_deref(), name, "{query}");
+            }
+        }
+
+        /// A question quoted whole is searched as that literal, and a quoted
+        /// name inside a callers question by the name.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn review_quotes_decide_what_keyword_searches() {
+            for (query, sent) in [
+                ("\"who calls handle_request\"", "who calls handle_request"),
+                ("who calls `handle_request`", "handle_request"),
+            ] {
+                let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+                let server = keyword_by_text_server(project, workspace);
+                let tool = hosted_graph_tool(&server, workspace, project).await;
+                let _ = take(&tool, &server, json!({"query": query})).await;
+                let texts = keyword_texts(&server);
+                assert_eq!(
+                    texts.first().map(String::as_str),
+                    Some(sent),
+                    "{query}: {texts:?}"
+                );
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -24124,6 +24780,7 @@ mod stage_timing_tests {
                 SearchMode::Keyword,
                 params,
                 "unique_stage_literal",
+                None,
                 false,
             ))
             .await;
@@ -24172,6 +24829,7 @@ mod stage_timing_tests {
                 SearchMode::Keyword,
                 params,
                 "unique_stage_literal",
+                None,
                 false,
             ))
             .await;
@@ -24230,6 +24888,7 @@ mod stage_timing_tests {
                     SearchMode::Keyword,
                     params,
                     "unique_stage_literal",
+                    None,
                     false,
                 ) => Ok(answered),
                 () = cut_off => Err(()),
@@ -24343,7 +25002,8 @@ mod related_search_linked_tests {
         };
 
         let outcome =
-            search_one_related_project(client, SearchMode::Keyword, base, query, project).await;
+            search_one_related_project(client, SearchMode::Keyword, base, query, None, project)
+                .await;
 
         let (_, body) = requests
             .recv_timeout(std::time::Duration::from_secs(2))
@@ -24385,6 +25045,7 @@ mod strict_answer_tests {
             searched_also: None,
             checkout_note: None,
             checkout_clean: false,
+            callers_name: None,
         }
     }
 
@@ -24530,6 +25191,7 @@ mod strict_answer_tests {
                 searched_also: None,
                 checkout_note: None,
                 checkout_clean: false,
+                callers_name: None,
             },
         );
         assert!(compact.get("active_index_repair").is_some(), "{compact}");
@@ -24839,6 +25501,7 @@ mod strict_answer_tests {
                 searched_also: Some("Also searched 2 related projects: no match.".to_string()),
                 checkout_note: None,
                 checkout_clean: false,
+                callers_name: None,
             },
         );
         assert_eq!(compact["mode"], "semantic");

@@ -4715,6 +4715,21 @@ fn recommend_search_mode(query: &str, default_mode: Option<&str>) -> (SearchMode
         );
     }
 
+    // The callers question the code graph answers (search_structure.rs):
+    // when the ordinary search answers it (the graph cannot serve or has no
+    // answer, and in the rows below a graph answer), keyword ranks the lines
+    // that hold the name; hybrid ranked the callers lower. Only a callers
+    // question: one of what a change breaks, which the graph may be asked
+    // too, keeps its mode.
+    if crate::domains::search_structure::structure_question(trimmed).is_some()
+        && crate::domains::search_structure::asks_callers(trimmed)
+    {
+        return (
+            SearchMode::Keyword,
+            "Detected a callers question about a function written as code; keyword ranks the lines that call it.",
+        );
+    }
+
     if prefers_hybrid_for_code_location_query(trimmed) {
         return (
             SearchMode::Hybrid,
@@ -10722,12 +10737,15 @@ struct RelatedProjectHits {
 }
 
 /// One labelled search of one related project. Failures, timeouts, invalid
-/// scopes and empty results are `None`.
+/// scopes and empty results are `None`. `keyword_name`: the name a routed
+/// callers question asks about, which its keyword search looks for, as the
+/// primary search's does.
 async fn search_one_related_project(
     client: ContextStreamClient,
     requested_mode: SearchMode,
     base_params: SearchParams,
     query: String,
+    keyword_name: Option<String>,
     project: crate::domains::working_set::RelatedProject,
 ) -> RelatedSearchOutcome {
     let mut params = base_params;
@@ -10745,7 +10763,14 @@ async fn search_one_related_project(
     params.linked = Some(false);
     let outcome = tokio::time::timeout(
         RELATED_SEARCH_TIMEOUT,
-        run_search_for_mode(&client, requested_mode, params, &query, false),
+        run_search_for_mode(
+            &client,
+            requested_mode,
+            params,
+            &query,
+            keyword_name.as_deref(),
+            false,
+        ),
     )
     .await;
     match outcome {
@@ -10881,11 +10906,13 @@ impl RelatedSearchPass {
         requested_mode: SearchMode,
         base_params: &SearchParams,
         query: &str,
+        keyword_name: Option<&str>,
         primary: Uuid,
     ) -> Self {
         let client = client.clone();
         let base_params = base_params.clone();
         let query = query.to_string();
+        let keyword_name = keyword_name.map(str::to_string);
         Self::spawn(primary, async move {
             let related =
                 crate::domains::working_set::related_projects_for(&client, primary).await?;
@@ -10899,6 +10926,7 @@ impl RelatedSearchPass {
                             requested_mode,
                             base_params.clone(),
                             query.clone(),
+                            keyword_name.clone(),
                             project,
                         ))
                     })
@@ -12591,6 +12619,10 @@ struct StrictAnswer<'a> {
     /// change ([`checkout_is_clean`]) and its HEAD the commit the index holds
     /// ([`head_is_indexed_commit`]).
     checkout_clean: bool,
+    /// The name a callers question the tool routed to keyword asks about:
+    /// the note that its search looked for the name is kept, whatever mode
+    /// answered.
+    callers_name: Option<&'a str>,
 }
 
 /// A git read for a decision that must be current: one at most 2 s old,
@@ -12982,13 +13014,20 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
     }
     // What the tool itself did to get this answer: another mode answered
     // because the first failed or timed out, the checkout was not confirmed.
-    if let Some(note) = explainability
+    let fallback_note = explainability
         .as_ref()
         .and_then(|explain| explain.get("fallback_note"))
         .and_then(Value::as_str)
-        .filter(|note| !note.trim().is_empty())
-        .filter(|_| answer.executed_mode != answer.requested_mode)
+        .filter(|note| !note.trim().is_empty());
+    if let Some(note) = fallback_note.filter(|_| answer.executed_mode != answer.requested_mode) {
+        object.insert("mode_note".to_string(), Value::from(note));
+    } else if let Some(note) = answer
+        .callers_name
+        .map(callers_name_note)
+        .filter(|note| fallback_note.is_some_and(|said| said.contains(note.as_str())))
     {
+        // Keyword answered as asked, for the name a routed callers question
+        // asks about while the header quotes the question: the note says so.
         object.insert("mode_note".to_string(), Value::from(note));
     }
     // The files changed in this checkout since the index was built: how
@@ -13611,11 +13650,22 @@ fn append_related_project_results_in_format(
     notes
 }
 
+/// The note of a routed callers question's keyword search: which name it
+/// looked for. The compact answer keeps it even when keyword answered as
+/// asked, since the header quotes the question and the rows are the name's.
+fn callers_name_note(name: &str) -> String {
+    format!("Searched keyword for `{name}`, the name the callers question asks about.")
+}
+
+/// `keyword_name`: the name a callers question the auto mode routed to
+/// keyword asks about (`search_structure::callers_keyword_name`); the keyword
+/// search looks for it instead of the question as written.
 async fn run_search_for_mode(
     client: &ContextStreamClient,
     requested_mode: SearchMode,
     params: SearchParams,
     original_query: &str,
+    keyword_name: Option<&str>,
     allow_broad_fallbacks: bool,
 ) -> Result<(SearchResponse, SearchMode, Option<String>)> {
     let normalized_retry_query = normalized_symbol_retry_query(original_query);
@@ -13752,11 +13802,15 @@ async fn run_search_for_mode(
             let mut keyword_params = params.clone();
             if let Some(literal) = quoted_keyword_literal.as_ref() {
                 keyword_params.query = literal.clone();
+            } else if let Some(name) = keyword_name {
+                keyword_params.query = name.to_string();
             }
             let attempt =
                 execute_api_search_attempt(client, SearchMode::Keyword, keyword_params).await?;
             let note = if quoted_keyword_literal.is_some() {
                 Some("Normalized surrounding quotes before exact keyword search.".to_string())
+            } else if let Some(name) = keyword_name {
+                Some(callers_name_note(name))
             } else if bounded_identifier_keyword_path {
                 Some(BOUNDED_IDENTIFIER_NOTE.to_string())
             } else {
@@ -14246,12 +14300,15 @@ fn should_prefer_semantic_results(
     semantic_top > hybrid_top + adaptive_semantic_switch_improvement(query)
 }
 
-/// Whether keyword mode should retry semantic search on zero results.
+/// Whether keyword mode should retry semantic search on zero results: for a
+/// question routed by meaning, and for a callers question routed to keyword,
+/// whose name may be in no line (the question is asked by meaning then; cold
+/// review of the keyword route, R-S1).
 fn should_retry_keyword_with_semantic(query: &str) -> bool {
     matches!(
         recommend_search_mode(query, None).0,
         SearchMode::Semantic | SearchMode::Hybrid
-    )
+    ) || crate::domains::search_structure::callers_keyword_name(query).is_some()
 }
 
 /// Whether keyword mode should retry symbol-oriented modes on zero results.
@@ -16846,6 +16903,14 @@ impl SearchTool {
             && mode_auto_selected
             && !is_identifier_query(&input.query)
             && !looks_like_symbol_anchor_query(&input.query);
+        // A callers question the auto mode sent to keyword is searched for the
+        // name it asks about: no line holds the question as written, and the
+        // API's literal check of the sentence would open the answer with "no
+        // indexed file contains this text" (cold review of the keyword route,
+        // R-M1). Asked for keyword by name, the search is the caller's text.
+        let callers_keyword_name = (mode_auto_selected && requested_mode == SearchMode::Keyword)
+            .then(|| crate::domains::search_structure::callers_keyword_name(&input.query))
+            .flatten();
         // Cross-project working set: the related projects of the project this
         // search will most likely resolve to are searched beside the primary
         // search, not after it, so the answer waits for them at most
@@ -17052,6 +17117,7 @@ impl SearchTool {
                     requested_mode,
                     &base_params,
                     &input.query,
+                    callers_keyword_name.as_deref(),
                     primary,
                 )
             });
@@ -17110,6 +17176,7 @@ impl SearchTool {
                 requested_mode,
                 params,
                 &input.query,
+                callers_keyword_name.as_deref(),
                 allow_broad_fallbacks,
             )
             .await
@@ -17208,6 +17275,7 @@ impl SearchTool {
                 requested_mode,
                 workspace_params,
                 &input.query,
+                callers_keyword_name.as_deref(),
                 allow_broad_fallbacks,
             )
             .await
@@ -18227,6 +18295,7 @@ impl SearchTool {
                     escalation_mode,
                     retry_params,
                     &input.query,
+                    None,
                     false,
                 )
                 .await
@@ -19928,6 +19997,7 @@ impl SearchTool {
                     requested_mode,
                     &base_params,
                     &input.query,
+                    callers_keyword_name.as_deref(),
                     primary_id,
                 ),
             };
@@ -20164,6 +20234,7 @@ impl SearchTool {
                     searched_also,
                     checkout_note: checkout_note.as_deref(),
                     checkout_clean,
+                    callers_name: callers_keyword_name.as_deref(),
                 },
             )
         } else {

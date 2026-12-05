@@ -1159,11 +1159,23 @@ mod tests {
             let explicit_cmds = ["go vet ./...", "go test ./pkg/...", "go test ./..."];
             let mut hits = 0;
             let mut samples = Vec::new();
-            let worker_module = mcd_py
-                .ancestors()
-                .nth(4)
+            // The microcompiler Worker's module: deploy/<edge>/<name>-microcompiler/src/worker.ts.
+            let deploy = mcd_py.ancestors().nth(4).unwrap().join("deploy");
+            let worker_module = std::fs::read_dir(&deploy)
                 .unwrap()
-                .join("deploy/cloudflare/cloudflare-microcompiler/src/worker.ts");
+                .flatten()
+                .filter_map(|edge| std::fs::read_dir(edge.path()).ok())
+                .flatten()
+                .flatten()
+                .map(|worker| worker.path())
+                .filter(|worker| {
+                    worker
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().ends_with("-microcompiler"))
+                })
+                .map(|worker| worker.join("src/worker.ts"))
+                .find(|module| module.is_file())
+                .expect("the sibling checkout's microcompiler Worker module");
             for cmd in explicit_cmds {
                 let after_save = saved.elapsed();
                 assert!(after_save >= std::time::Duration::from_secs(5));

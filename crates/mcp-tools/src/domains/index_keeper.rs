@@ -195,8 +195,8 @@ pub struct IndexKeeper {
     last_registry_prune: Mutex<Option<Instant>>,
     last_duplicate_merge: Mutex<Option<Instant>>,
     /// MongoDB-free acceleration layer. The Signal provider emits
-    /// non-canonical file-change hints to server telemetry/Cloudflare
-    /// Pipelines; tool correctness never depends on these events.
+    /// non-canonical file-change hints to server telemetry
+    /// pipelines; tool correctness never depends on these events.
     acceleration_layer: AccelerationLayer,
     /// Atlas product layer retained only as a compatibility fallback
     /// while the migration is canaried.

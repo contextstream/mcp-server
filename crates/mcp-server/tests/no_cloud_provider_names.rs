@@ -46,6 +46,7 @@ const USER_CONTENT_FIXTURES: &[&str] = &[
 const REGION_VOCABULARY: &[&str] = &[
     "crates/mcp-client/src/client.rs",
     "crates/mcp-server/src/transport/http.rs",
+    "crates/mcp-types/src/config.rs",
 ];
 
 fn allowed(name: &str, path: &str, line: &str) -> bool {

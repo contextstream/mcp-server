@@ -1307,7 +1307,7 @@ tokio::task_local! {
     /// The tenant home region the API named on the responses made inside the
     /// current request (`x-contextstream-tenant-home-region`), with the scope
     /// tokens the same response named. The HTTP transport publishes them on
-    /// its own response so the Cloudflare MCP gateway can remember the
+    /// its own response so the MCP gateway at the edge can remember the
     /// caller's home and lead the caller's next calls with the origin holding
     /// the tenant's primary.
     static TASK_TENANT_HOME: std::cell::RefCell<Option<CapturedTenantHome>>;
@@ -1315,7 +1315,7 @@ tokio::task_local! {
 
 /// Response header in which the API names, as `<kind>=<16 hex>` tokens, the
 /// workspaces or projects whose own home is the published tenant home. The
-/// Cloudflare MCP gateway learns a scoped call's home only when this names
+/// MCP gateway at the edge learns a scoped call's home only when this names
 /// that call's scope. Mirrors TENANT_HOME_SCOPE_HEADER in the API's region
 /// module.
 pub const TENANT_HOME_SCOPE_HEADER: &str = "x-contextstream-tenant-home-scope";
@@ -1373,13 +1373,13 @@ pub(crate) fn observe_tenant_home_header(headers: &reqwest::header::HeaderMap) {
 }
 
 /// Every home region the API can name (`Region::ALL` in the API's region
-/// module) and the Cloudflare MCP gateway can route to (`ORIGIN_NAMES` in its
+/// module) and the MCP gateway at the edge can route to (`ORIGIN_NAMES` in its
 /// Worker). This is deliberately not `NearestRegion`: that type is the edge's
 /// suggestion for homing a NEW tenant and stays limited to the regions open
 /// for that, while a tenant home relayed here only lets the edge send an
 /// existing tenant's next calls to where its data already lives. Parsing the
 /// home through `NearestRegion` dropped `us-virginia` and `us-oregon`, so the
-/// gateway published no home for any tenant on the AWS regions and every
+/// gateway published no home for any tenant on those two regions and every
 /// Oregon-homed MCP call stayed on the default (Virginia) origin.
 const TENANT_HOME_REGIONS: [&str; 6] = [
     "ovh-west",
@@ -1590,9 +1590,9 @@ mod tenant_home_capture_tests {
     }
 
     #[tokio::test]
-    async fn every_home_the_api_names_is_captured_including_the_aws_regions() {
+    async fn every_home_the_api_names_is_captured_including_the_us_regions() {
         // us-oregon and us-virginia were dropped before (parsed as the edge's
-        // NearestRegion), so no AWS-homed tenant's home ever reached the edge.
+        // NearestRegion), so no home in either region ever reached the edge.
         for home in [
             "ovh-west",
             "ovh-east",
@@ -12146,8 +12146,8 @@ impl ContextStreamClient {
         // (>500 KB or >20 files) routinely exceed 30s server-side even though
         // the server-side worker job that the response references runs fine —
         // see RFC a07d1e83 ("Async ingest fast-path"). 60s is the soft ceiling
-        // both the legacy sync path (Phase 2/3 server-side R2 uploads + DB
-        // upsert) and the new fast path (R2 staging write + 202) comfortably
+        // both the legacy sync path (Phase 2/3 server-side storage uploads + DB
+        // upsert) and the new fast path (staging write + 202) comfortably
         // fit under. Long-running follow-up is handled by `wait_for_ingest_jobs`.
         // A payer that was just refused for credits is not asked again by anything
         // automatic until its recheck time: the answer is the same and every ask
@@ -15907,7 +15907,7 @@ impl ContextStreamClient {
     /// private-key block that starts a line and is followed by its base64 body
     /// (not the header quoted inside a string or a doc), a service-account JSON
     /// that carries its `private_key`, and an AWS access key id next to a
-    /// `secret` (an id alone is an identifier, and AWS's documented
+    /// `secret` (an id alone is an identifier, and the documented
     /// `...EXAMPLE` ids are not keys). The filename list cannot see these (#425).
     pub fn secret_content_reason(content: &str) -> Option<&'static str> {
         if Self::has_private_key_block(content) {
@@ -27044,14 +27044,14 @@ fn sanitized_http_error_text(status: u16, content_type: &str, body: &str) -> Str
             .map(|(host, detail)| (host.trim(), detail.trim()));
 
         let mut message = if let Some((host, detail)) = host_and_detail {
-            format!("Cloudflare {} ({})", detail, host)
+            format!("edge error {} ({})", detail, host)
         } else if let Some(title) = title {
             format!("HTTP {} error: {}", status, title)
         } else {
             format!("HTTP {} error: HTML error response", status)
         };
 
-        if let Some(ray_id) = extract_cloudflare_ray_id(trimmed) {
+        if let Some(ray_id) = extract_ray_id(trimmed) {
             message.push_str(&format!("; ray_id={}", ray_id));
         }
 
@@ -27082,9 +27082,9 @@ fn extract_html_title(body: &str) -> Option<String> {
     Some(body[start..end].to_string())
 }
 
-fn extract_cloudflare_ray_id(body: &str) -> Option<String> {
+fn extract_ray_id(body: &str) -> Option<String> {
     let text = strip_html_tags(body);
-    let marker = "Cloudflare Ray ID:";
+    let marker = "Ray ID:";
     let start = text.find(marker)? + marker.len();
     let value = text[start..]
         .split_whitespace()
@@ -30288,7 +30288,7 @@ mod tests {
             vec![raw_response(
                 "200 OK",
                 "",
-                r#"{"status":"failed","phase":"failed","error_message":"R2 fetch failed: service error","files_total":20,"files_processed":0}"#,
+                r#"{"status":"failed","phase":"failed","error_message":"object fetch failed: service error","files_total":20,"files_processed":0}"#,
             )],
             Duration::from_millis(1_500),
         )

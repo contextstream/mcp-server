@@ -672,8 +672,8 @@ impl TrafficClass {
 /// region vocabulary crosses the boundary; anything else is dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NearestRegion {
-    OvhWest,
-    OvhEast,
+    West,
+    East,
     EuAms,
 }
 
@@ -682,8 +682,8 @@ impl NearestRegion {
 
     pub fn from_header_value(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "ovh-west" => Some(Self::OvhWest),
-            "ovh-east" => Some(Self::OvhEast),
+            "ovh-west" => Some(Self::West),
+            "ovh-east" => Some(Self::East),
             "eu-ams" => Some(Self::EuAms),
             _ => None,
         }
@@ -691,8 +691,8 @@ impl NearestRegion {
 
     pub const fn as_header_value(self) -> &'static str {
         match self {
-            Self::OvhWest => "ovh-west",
-            Self::OvhEast => "ovh-east",
+            Self::West => "ovh-west",
+            Self::East => "ovh-east",
             Self::EuAms => "eu-ams",
         }
     }

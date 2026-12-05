@@ -1396,6 +1396,57 @@ async fn a_snapshot_that_cannot_be_finished_ends_the_call_though_it_may_already_
 }
 
 #[tokio::test]
+async fn turning_remote_checks_on_while_machinestream_is_coming_soon_says_so_and_sends_nothing() {
+    // Owner, 2026-12-04: "MCP and contextcode should not allow enabling and if tried should say coming soon".
+    let (url, seen) = stub(Arc::new(move |method, path, _body| {
+        let value = match (method, path) {
+            ("GET", "/mcp/hosted-tools/enabled") => json!({
+                "tool":"check", "enabled":false, "available":false, "more_engines":false, "coming_soon":true,
+                "coming_soon_message":"MachineStream is coming soon. Remote checks can't be turned on yet."
+            }),
+            ("PUT", "/mcp/hosted-tools/enabled") => {
+                return (403, json!({"error":{"code":"FORBIDDEN","message":"MachineStream is coming soon. Remote checks can't be turned on yet."}}).to_string())
+            }
+            ("GET", "/mcp/hosted-tools") => json!({"tools":[]}),
+            _ => return (404, "{}".into()),
+        };
+        (200, value.to_string())
+    }))
+    .await;
+    let config = mcp_types::Config {
+        api_url: url.clone(),
+        api_key: Some(uuid::Uuid::new_v4().to_string()),
+        default_workspace_id: Some(WORKSPACE.parse().unwrap()),
+        ..TestFixtures::test_config()
+    };
+    let client = ContextStreamClient::new(config.clone());
+    let session = SessionManager::new(client.clone(), config);
+    let result =
+        crate::domains::remote_checks::session_action(&client, &session, None, Some(true), None)
+            .await
+            .unwrap();
+    assert!(result.is_error);
+    let said = serde_json::to_string(&result).unwrap();
+    assert!(said.contains("MachineStream is coming soon."), "{said}");
+    assert!(!said.contains("unavailable for this account"), "{said}");
+    let puts = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.method == "PUT")
+        .count();
+    assert_eq!(puts, 0, "nothing was sent to turn it on");
+    // Reading the setting still works and says coming soon.
+    let read = crate::domains::remote_checks::settings(&client, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        read.coming_soon_words(),
+        Some("MachineStream is coming soon. Remote checks can't be turned on yet.")
+    );
+}
+
+#[tokio::test]
 async fn remote_checks_setting_refreshes_the_callers_listing_and_hook_hints() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let enabled = AtomicBool::new(false);
@@ -1405,6 +1456,10 @@ async fn remote_checks_setting_refreshes_the_callers_listing_and_hook_hints() {
                 let on = body["enabled"].as_bool().unwrap();
                 enabled.store(on, Ordering::SeqCst);
                 json!({"tool":"check", "enabled":on, "available":true, "more_engines":true})
+            }
+            // As the API answers it: the tool action reads it before turning remote checks on (coming soon).
+            ("GET", "/mcp/hosted-tools/enabled") => {
+                json!({"tool":"check", "enabled":enabled.load(Ordering::SeqCst), "available":true, "more_engines":true})
             }
             ("GET", "/mcp/hosted-tools") if enabled.load(Ordering::SeqCst) => {
                 json!({"tools":[{"name":"check","description":"Remote checks","input_schema":{"type":"object"},

@@ -134,6 +134,35 @@ async fn indexed_languages(
     Some(ProjectLanguages::detect(&names, &state.languages))
 }
 
+/// The answer to a request to turn remote checks on while MachineStream is coming soon (owner, 2026-12-04: "MCP and
+/// contextcode should not allow enabling and if tried should say coming soon"): the API's words, said instead of
+/// sending the request. `None` for any other request, or when the status cannot be read (the request then goes on as
+/// before, and the API refuses it itself while MachineStream is coming soon).
+pub async fn coming_soon_refusal(
+    client: &ContextStreamClient,
+    enabled: Option<bool>,
+) -> Option<String> {
+    if enabled != Some(true) {
+        return None;
+    }
+    client
+        .remote_checks()
+        .await
+        .ok()?
+        .coming_soon_words()
+        .map(str::to_string)
+}
+
+/// What a refused request to turn remote checks on says: the API's words when they say MachineStream is coming soon,
+/// else that remote checks are unavailable for this account, as before.
+pub fn refused_words(message: &str) -> String {
+    if message.contains("coming soon") && message.len() <= 300 {
+        message.trim().to_string()
+    } else {
+        "Remote checks are unavailable for this account.".to_string()
+    }
+}
+
 pub fn report(state: &RemoteChecks, project: Option<&ProjectLanguages>) -> Value {
     let mut data = json!(state);
     data["project_languages"] = json!(project);
@@ -150,12 +179,15 @@ pub(super) async fn session_action(
     let workspace = super::slipstream::listing_workspace(client, session)
         .await
         .map(|id| id.to_string());
+    if let Some(words) = coming_soon_refusal(client, enabled).await {
+        return Ok(ToolResult::error(words));
+    }
     let state = match settings(client, workspace.as_deref(), enabled, more).await {
-        Err(Error::Http { status: 403, .. }) => {
-            return Ok(ToolResult::error(
-                "Remote checks are unavailable for this account.",
-            ))
-        }
+        Err(Error::Http {
+            status: 403,
+            message,
+            ..
+        }) => return Ok(ToolResult::error(refused_words(&message))),
         other => other?,
     };
     let session = session.state().await;

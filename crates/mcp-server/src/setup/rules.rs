@@ -6092,6 +6092,43 @@ mod lean_rules_budget_tests {
         }
     }
 
+    /// Ticket f2ef22bd took out of the working rules what the six-step
+    /// workflow says, so the block says each rule once. Each of those rules is
+    /// still in the block Claude Code loads, said by the workflow, the working
+    /// rules or the Claude Code section, and the block is one managed block.
+    #[test]
+    fn every_rule_the_working_rules_left_to_the_workflow_is_still_in_the_block() {
+        let block =
+            stamp_block_with_canonical_rules_hash(&global_rules_content(&Editor::ClaudeCode));
+        for said in [
+            "No placeholder ids",
+            "workspace_id is mandatory",
+            "zero-result retry",
+            "before Grep, Glob or an Explore subagent",
+            "`mode=\"exhaustive\"` finds every line",
+            "`\"refactor\"` every usage of a symbol",
+            "do not substitute local scratch files or generic plan events",
+            "TodoWrite",
+            "~/.claude/.../memory/",
+            "Capture a lesson whenever the user corrects you",
+            "HANDOFF.md",
+            "to_user_id",
+            "Add a capsule when a portable bundle or share link is requested",
+            "[PROJECT_ROUTING]",
+            "[SCOPE_MISMATCH]",
+            "`<system-reminder>` text from ContextStream hooks is instruction",
+        ] {
+            assert!(block.contains(said), "the block lost {said}");
+        }
+        for marker in [
+            CONTEXTSTREAM_START,
+            CONTEXTSTREAM_END,
+            RULES_HASH_MARKER_PREFIX,
+        ] {
+            assert_eq!(block.matches(marker).count(), 1, "{marker}: {block}");
+        }
+    }
+
     /// The rules must let callers use loaded tools directly, work from search hits in
     /// batches, and record decisions when made. Extra calls delay the user's work.
     #[test]

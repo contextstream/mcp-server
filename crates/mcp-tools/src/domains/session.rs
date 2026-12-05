@@ -618,16 +618,17 @@ fn spawn_init_background_ingest(
         mcp_session::auto_init::checkout_binding_workspace(&folder_path, project_id)
     else {
         tracing::warn!(
-            "skipping auto-index for {}: checkout binding does not authorize project {}",
-            folder_path,
-            project_id
+            path_chars = folder_path.chars().count(),
+            %project_id,
+            "skipping auto-index: the checkout binding does not authorize the project"
         );
         return false;
     };
     if workspace_id.is_some_and(|hinted| hinted != bound_workspace_id) {
         tracing::warn!(
-            "skipping auto-index for {}: checkout binding and session workspace disagree",
-            folder_path
+            path_chars = folder_path.chars().count(),
+            %project_id,
+            "skipping auto-index: the checkout binding and the session workspace disagree"
         );
         return false;
     }
@@ -640,12 +641,16 @@ fn spawn_init_background_ingest(
         &mcp_client::IngestRootOptions::from_env(),
     ) {
         Ok(assessment) => {
-            for warning in assessment.warnings {
-                tracing::warn!("auto-index root warning for {}: {}", folder_path, warning);
+            for kind in assessment.warning_kinds {
+                tracing::warn!(
+                    path_chars = folder_path.chars().count(),
+                    kind,
+                    "auto-index root warning"
+                );
             }
         }
         Err(rejection) => {
-            tracing::warn!("skipping auto-index: {}", rejection.message());
+            tracing::warn!("skipping auto-index: {}", rejection.log_text());
             return false;
         }
     }
@@ -664,7 +669,8 @@ fn spawn_init_background_ingest(
         reroot: None,
         rebuild_unchanged: None,
     };
-    let path_for_log = folder_path.clone();
+    // The folder's path is the user's own: logs carry its length.
+    let path_chars = folder_path.chars().count();
     let path_for_success = folder_path.clone();
     let path_for_rollback = folder_path;
     tokio::spawn(async move {
@@ -672,18 +678,19 @@ fn spawn_init_background_ingest(
             Ok(project) => project,
             Err(error) => {
                 tracing::warn!(
-                    "auto-index skipped for {} because project validation failed: {}",
-                    path_for_log,
-                    error
+                    path_chars,
+                    %project_id,
+                    %error,
+                    "auto-index skipped because project validation failed"
                 );
                 return;
             }
         };
         if project.workspace_id != Some(bound_workspace_id) {
             tracing::warn!(
-                "auto-index skipped for {} because project {} ownership is missing or belongs to a different workspace",
-                path_for_log,
-                project_id
+                path_chars,
+                %project_id,
+                "auto-index skipped because the project's ownership is missing or belongs to a different workspace"
             );
             return;
         }
@@ -700,21 +707,23 @@ fn spawn_init_background_ingest(
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
                 tracing::info!(
-                    "auto-index completed: {} files indexed from {}",
+                    path_chars,
+                    %project_id,
                     files_indexed,
-                    path_for_log
+                    "auto-index completed"
                 );
             }
             // Another refresh of the project is already running (this process's,
             // or the sync bridge's): nothing failed, it does the work (#367).
             Err(e) if mcp_client::client::is_ingest_in_progress_error(&e) => {
                 tracing::debug!(
-                    "auto-index for {} joined a refresh already running for the project",
-                    path_for_log
+                    path_chars,
+                    %project_id,
+                    "auto-index joined a refresh already running for the project"
                 );
             }
             Err(e) => {
-                tracing::error!("auto-index failed for {}: {}", path_for_log, e);
+                tracing::error!(path_chars, %project_id, error = %e, "auto-index failed");
                 // A failed catch-up leaves the working index it catches up.
                 if !selection_catch_up {
                     ContextStreamClient::clear_index_status(&path_for_rollback);
@@ -2049,17 +2058,17 @@ fn verify_binary_path_after_auto_update(
 
     if resolved_canonical == expected_canonical {
         tracing::info!(
-            "Auto-update PATH verification passed: {}",
-            resolved.display()
+            path_chars = resolved.as_os_str().len(),
+            "Auto-update PATH verification passed"
         );
         return;
     }
 
     tracing::warn!(
-        "After the auto-update, PATH runs '{}' instead of the updated '{}'. Both were left as \
-         they are; `contextstream-mcp update` lists every copy on the PATH.",
-        resolved.display(),
-        expected_install
+        path_chars = resolved.as_os_str().len(),
+        expected_path_chars = expected_install.chars().count(),
+        "After the auto-update, PATH runs another contextstream-mcp than the updated one. Both were \
+         left as they are; `contextstream-mcp update` lists every copy on the PATH."
     );
 }
 
@@ -2913,7 +2922,7 @@ impl ToolHandler for InitTool {
         tracing::debug!(
             target: "init_diag",
             force,
-            folder_path = ?input.folder_path,
+            folder_path_chars = ?input.folder_path.as_deref().map(|path| path.chars().count()),
             requested_ws = ?workspace_id,
             requested_proj = ?project_id,
             "[INIT_DIAG] start"
@@ -3131,7 +3140,7 @@ impl ToolHandler for InitTool {
                         target: "init_diag",
                         resolved_proj = %resolved_project_id,
                         resolved_name = %resolved_project_name,
-                        folder_path = %folder_path,
+                        folder_path_chars = folder_path.chars().count(),
                         "[INIT_DIAG] fallback_matched"
                     );
                     project_id = Some(resolved_project_id);
@@ -3139,7 +3148,7 @@ impl ToolHandler for InitTool {
                 } else {
                     tracing::debug!(
                         target: "init_diag",
-                        folder_path = %folder_path,
+                        folder_path_chars = folder_path.chars().count(),
                         "[INIT_DIAG] fallback_no_match"
                     );
                 }

@@ -9268,8 +9268,8 @@ impl ContextStreamClient {
                 )));
             }
             tracing::info!(
-                "HTTP mode without local path access — delegating ingest to co-located API server for path: {}",
-                params.path
+                path_chars = params.path.chars().count(),
+                "HTTP mode without local path access: delegating ingest to the co-located API server"
             );
             return self
                 .ingest_from_path(project_id, expected_workspace_id, &params)

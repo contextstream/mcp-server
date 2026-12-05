@@ -1786,7 +1786,10 @@ fn exec_updated_binary() {
         }
     }
 
-    info!("Applying in-session update: exec {}", binary.display());
+    info!(
+        path_chars = binary.as_os_str().len(),
+        "Applying in-session update: exec the new binary"
+    );
 
     #[cfg(unix)]
     {

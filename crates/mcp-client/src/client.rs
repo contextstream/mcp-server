@@ -20119,6 +20119,27 @@ impl ContextStreamClient {
         self.post_once("/graph/usages", body).await
     }
 
+    /// What changing a function's signature breaks, from the graph's
+    /// impact analysis (`change_type` `modify_signature`: its direct
+    /// callers), sent once: no retry and no replay (the route charges
+    /// before it answers, unless it answers from its cache). The request is
+    /// the one the graph tool's impact action sends for a function, so the
+    /// two share the API's cached answer.
+    pub async fn graph_impact_once(
+        &self,
+        target_id: &str,
+        project_id: Uuid,
+    ) -> Result<serde_json::Value> {
+        let body = serde_json::json!({
+            "change_type": "modify_signature",
+            "target_id": target_id,
+            "element_name": target_id,
+            "project_id": project_id,
+            "target": {"id": target_id, "type": "function"},
+        });
+        self.post_once("/graph/impact-analysis", body).await
+    }
+
     /// Find contradictions in decisions.
     /// When `node_id` is provided, queries `GET /graph/knowledge/contradictions/{node_id}`.
     /// When `node_id` is omitted, queries `POST /graph/contradictions` for workspace/project-wide

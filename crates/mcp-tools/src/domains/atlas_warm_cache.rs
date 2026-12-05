@@ -166,11 +166,10 @@ pub async fn try_lookup_accelerated(
 
 /// The key an answer is kept under in the shared warm cache: one store for every gateway of
 /// a region, read and written under the gateway's own token, that gives a row to any lookup
-/// naming its key. An answer that depends on who reads it
-/// ([`AtlasWarmCacheKind::same_for_every_reader`]) is kept under its reader's key, never
-/// under its scope's alone, and is not kept at all without a reader. An answer that is the
-/// same for every reader is the code graph's, of one project: it is kept for that project
-/// only.
+/// naming its key. An answer that depends on who reads it (every kind today:
+/// [`AtlasWarmCacheKind::same_for_every_reader`]) is kept under its reader's key, never under
+/// its scope's alone, and is not kept at all without a reader. A kind whose answer depends
+/// on nothing about who asks would be kept for its project only.
 fn shared_store_cache_key(
     kind: AtlasWarmCacheKind,
     scope: &AtlasFederationScope,
@@ -707,24 +706,37 @@ pub fn scope_hash_for_memory_events_page(
     limit: Option<i64>,
 ) -> String {
     let limit = limit.map(|limit| limit.to_string());
-    let mut request = Vec::new();
-    for (name, value) in [("event_type", event_type), ("limit", limit.as_deref())] {
-        request.extend_from_slice(&(name.len() as u32).to_be_bytes());
-        request.extend_from_slice(name.as_bytes());
-        match value {
-            Some(value) => {
-                request.push(1);
-                request.extend_from_slice(&(value.len() as u64).to_be_bytes());
-                request.extend_from_slice(value.as_bytes());
-            }
-            None => request.push(0),
-        }
-    }
     format!(
         "{}:page:{}",
         scope_hash_for_memory_events_hot(workspace_id, project_id),
-        super::search::sha256_hex_bytes(&request)
+        request_digest(&[("event_type", event_type), ("limit", limit.as_deref())])
     )
+}
+
+/// A code-graph query's target with every request parameter that changes its answer, for
+/// [`scope_hash_for_graph_query`]: `<target>|<sha256 of the named parameters>`. Two requests
+/// share a key only when they ask the same thing of the same target.
+pub fn graph_query_target(target: &str, parameters: &[(&str, Option<&str>)]) -> String {
+    format!("{target}|{}", request_digest(parameters))
+}
+
+/// SHA-256 of named request fields, each length-framed, so no two different requests (or a
+/// missing field and an empty one) hash alike.
+fn request_digest(fields: &[(&str, Option<&str>)]) -> String {
+    let mut framed = Vec::new();
+    for (name, value) in fields {
+        framed.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        framed.extend_from_slice(name.as_bytes());
+        match value {
+            Some(value) => {
+                framed.push(1);
+                framed.extend_from_slice(&(value.len() as u64).to_be_bytes());
+                framed.extend_from_slice(value.as_bytes());
+            }
+            None => framed.push(0),
+        }
+    }
+    super::search::sha256_hex_bytes(&framed)
 }
 
 /// A5's `refresh-subgraph-snapshot` trigger keys per-workspace
@@ -1358,7 +1370,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_code_graph_answer_is_shared_by_the_readers_of_its_project_only() {
+    async fn a_code_graph_answer_is_kept_for_its_reader_only() {
         let store = std::sync::Arc::new(KeyedStore::default());
         let layer: AccelerationLayer = std::sync::Arc::new(KeyedLayer(store.clone()));
         let atlas = mcp_types::atlas_layer::noop_layer();
@@ -1366,7 +1378,6 @@ mod tests {
         let workspace = Uuid::from_u128(0x4380_0311);
         let project = Uuid::from_u128(0x4380_0312);
         for reader in ["graph-reader-a", "graph-reader-b"] {
-            crate::domains::caller_access::remember_for_test(reader, workspace, None, true);
             crate::domains::caller_access::remember_for_test(
                 reader,
                 workspace,
@@ -1374,66 +1385,54 @@ mod tests {
                 true,
             );
         }
-        let scope = |project_id: Option<Uuid>| AtlasFederationScope {
+        let scope = || AtlasFederationScope {
             workspace_id: workspace,
-            project_id,
-            scope_hash: scope_hash_for_graph_query(workspace, project_id, "impact", "fn_foo"),
+            project_id: Some(project),
+            scope_hash: scope_hash_for_graph_query(workspace, Some(project), "impact", "fn_foo"),
             user_scope: current_user_scope_token(),
         };
-
-        mcp_client::run_with_caller_cache_identity("graph-reader-a".to_string(), || async {
-            // A project's code graph is one for all its readers...
-            put_accelerated_in_background(
-                layer.clone(),
-                atlas.clone(),
-                AtlasWarmCacheKind::SubgraphSnapshot,
-                scope(Some(project)),
-                serde_json::json!({"impact": []}),
-            );
-            // ...and nothing is kept for a code-graph answer without a project.
-            put_accelerated_in_background(
-                layer.clone(),
-                atlas.clone(),
-                AtlasWarmCacheKind::SubgraphSnapshot,
-                scope(None),
-                serde_json::json!({"impact": []}),
-            );
-        })
-        .await;
-        until_puts(&store, 1).await;
-
-        let shared =
-            mcp_client::run_with_caller_cache_identity("graph-reader-b".to_string(), || async {
-                try_lookup_accelerated(
-                    &client,
-                    &layer,
-                    &atlas,
-                    AtlasWarmCacheKind::SubgraphSnapshot,
-                    scope(Some(project)),
-                    0,
-                )
-                .await
+        // The API takes the graph tier from each caller's own plan, so two readers of one
+        // project can be given different code-graph answers, or one of them none.
+        for (written, kind) in [
+            AtlasWarmCacheKind::SubgraphSnapshot,
+            AtlasWarmCacheKind::DependencyResult,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(!kind.same_for_every_reader());
+            mcp_client::run_with_caller_cache_identity("graph-reader-a".to_string(), || async {
+                put_accelerated_in_background(
+                    layer.clone(),
+                    atlas.clone(),
+                    kind,
+                    scope(),
+                    serde_json::json!({"impact": []}),
+                );
             })
             .await;
-        assert!(
-            shared.is_some(),
-            "the project's readers share its code graph"
-        );
-        let unscoped =
-            mcp_client::run_with_caller_cache_identity("graph-reader-b".to_string(), || async {
-                try_lookup_accelerated(
-                    &client,
-                    &layer,
-                    &atlas,
-                    AtlasWarmCacheKind::SubgraphSnapshot,
-                    scope(None),
-                    0,
-                )
-                .await
-            })
+            until_puts(&store, written + 1).await;
+
+            let own = mcp_client::run_with_caller_cache_identity(
+                "graph-reader-a".to_string(),
+                || async {
+                    try_lookup_accelerated(&client, &layer, &atlas, kind, scope(), 0).await
+                },
+            )
             .await;
-        assert!(unscoped.is_none());
-        assert_eq!(store.rows.lock().unwrap().len(), 1);
+            assert!(own.is_some(), "{kind:?}: the reader's own repeat is served");
+            let other = mcp_client::run_with_caller_cache_identity(
+                "graph-reader-b".to_string(),
+                || async {
+                    try_lookup_accelerated(&client, &layer, &atlas, kind, scope(), 0).await
+                },
+            )
+            .await;
+            assert!(
+                other.is_none(),
+                "{kind:?}: one reader's code-graph answer was served to another"
+            );
+        }
     }
 
     #[test]

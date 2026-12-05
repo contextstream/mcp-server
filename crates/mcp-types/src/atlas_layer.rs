@@ -691,14 +691,20 @@ impl AtlasWarmCacheKind {
     }
 
     /// Whether an answer of this kind is the same for every caller who may
-    /// read its project, so that one row can serve them all. Only the code
-    /// graph's are: the API answers a code-graph query for one project and
-    /// the same way for each of its readers. Every other kind holds what the
-    /// API answers per reader (their personal items, the projects open to
-    /// them), and the warm cache keeps it under that reader's own key. A new
-    /// kind is per reader until it is listed here.
+    /// read its scope, so that one row could serve them all. None is, so the
+    /// warm cache keeps every answer under its reader's own key:
+    /// - memory, decisions, lessons, docs, the knowledge graph (`graph_related`)
+    ///   and the rest are answered per reader: their own personal items, the
+    ///   projects open to them;
+    /// - even the code graph's answers differ by reader: the API takes the graph
+    ///   tier from each caller's own plan (a demo workspace gives it per user),
+    ///   refuses some queries below the full tier and builds others differently,
+    ///   so a shared row would give one reader an answer the API refuses another.
+    ///
+    /// A kind is listed here only when its answer depends on nothing about who
+    /// asks.
     pub fn same_for_every_reader(&self) -> bool {
-        matches!(self, Self::SubgraphSnapshot | Self::DependencyResult)
+        false
     }
 
     /// True for cache rows derived from the relationship storage project graph.

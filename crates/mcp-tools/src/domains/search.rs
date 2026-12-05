@@ -10643,6 +10643,24 @@ fn graph_answer_project(
     })
 }
 
+/// Why [`graph_answer_project`] gave no project for a session whose scope
+/// was neither replaced nor corrected: the session has no project of its
+/// own, the request named another, the search goes to another first, or
+/// the session's checkout is another project's.
+fn graph_project_miss(
+    own: Option<Uuid>,
+    asked: Option<Uuid>,
+    searched_first: Option<Uuid>,
+) -> crate::domains::search_structure::GraphFallback {
+    use crate::domains::search_structure::GraphFallback;
+    match own {
+        None => GraphFallback::NoSessionProject,
+        Some(own) if asked.is_some_and(|asked| asked != own) => GraphFallback::OtherProject,
+        Some(own) if searched_first != Some(own) => GraphFallback::SearchedElsewhere,
+        Some(_) => GraphFallback::CheckoutProject,
+    }
+}
+
 /// A graph answer that fits the answer's size limit whole: at most `limit`
 /// callers, as many as fit with every field, and as many of the matched
 /// definitions as leave room for one. The size cut is asked before the

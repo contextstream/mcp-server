@@ -17459,6 +17459,64 @@ mod scope_widening_tests {
         assert!(text_of(&explained).contains("[GRAPH_SIGNALS]"));
     }
 
+    /// A query that reads as a regex, searched by keyword, is searched as
+    /// text: the regex was not run, and the answer never says the text is
+    /// absent from the code as if it had been (the class of bug a literal
+    /// search of a regex once had). A `minimal` or `paths` miss keeps the
+    /// API's statement whole.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_places_miss_of_a_regex_searched_as_text_keeps_its_warning() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let warning = "Every committed indexed file was checked, like `git grep -F -n`, for the query as text. No indexed file contains these exact characters. The query reads as a regular expression, and this was a search for the text itself: the regex was not run, so this says nothing about what the regex matches. Search it with mode=pattern to run the regex.";
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({
+                        "results": [], "paths": [], "total": 0, "query_time_ms": 45,
+                        "fallback_used": true, "fallback_reason": "postgres_ilike_fallback",
+                        "literal_match": {"found": false, "complete": true, "lines": 0, "files": 0,
+                            "case_sensitive": true, "whole_query": true, "regex_not_run": null,
+                            "text": "fn \\w+ZqNoSuchRegex\\(", "query": "fn \\w+ZqNoSuchRegex\\(",
+                            "statement": warning},
+                    })
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        for format in ["minimal", "paths"] {
+            let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(
+                    json!({"query": "fn \\w+ZqNoSuchRegex\\(", "mode": "keyword",
+                                    "output_format": format}),
+                )
+            })
+            .await
+            .expect("the search answers");
+            let text = text_of(&result);
+            let structured = result.structured_content.clone().unwrap();
+            assert!(!text.contains("no indexed file has it"), "{format}: {text}");
+            assert!(
+                text.contains(
+                    "the regex was not run, so this says nothing about what the regex matches"
+                ),
+                "{format}: {text}"
+            );
+            assert_eq!(
+                structured["literal_match"]["statement"], warning,
+                "{format}: {structured}"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn search_served_by_another_project_says_so_and_labels_its_rows() {
         let (workspace, project, related) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
@@ -23335,6 +23393,109 @@ mod strict_answer_tests {
                 strict_trust_notices(&compact),
                 ["[FALLBACK] The server answered from a fallback (postgres_ilike_fallback+keyword_timeout)."]
             );
+        }
+    }
+
+    /// The text match (`postgres_ilike_fallback`) is the ordinary way a miss
+    /// is made: the ranking had no row, the text match found none either.
+    /// An answer whose rows came from it is said, in every compact format:
+    /// the API gives the same reason when its ranking could not be read at
+    /// all, and the rows are then the weaker text match's.
+    #[test]
+    fn a_text_match_that_answered_with_rows_is_said() {
+        for format in [None, Some("minimal"), Some("paths"), Some("count")] {
+            let mut answered = complete_answer();
+            answered["fallback_used"] = json!(true);
+            answered["fallback_reason"] = json!("postgres_ilike_fallback");
+            if format == Some("paths") {
+                answered["paths"] = json!(["src/a.rs", "src/b.rs"]);
+            }
+            let compact = strict_search_structured(answered, &answer(SearchMode::Keyword, format));
+            assert_eq!(compact["fallback_used"], true, "{format:?}: {compact}");
+            assert_eq!(
+                strict_trust_notices(&compact),
+                ["[FALLBACK] The server answered from a fallback (postgres_ilike_fallback)."],
+                "{format:?}"
+            );
+
+            let mut missed = complete_answer();
+            missed["fallback_used"] = json!(true);
+            missed["fallback_reason"] = json!("postgres_ilike_fallback");
+            missed["results"] = json!([]);
+            missed["total"] = json!(0);
+            missed["has_more"] = json!(false);
+            let compact = strict_search_structured(missed, &answer(SearchMode::Keyword, format));
+            assert!(
+                compact.get("fallback_used").is_none(),
+                "{format:?}: {compact}"
+            );
+            assert_eq!(strict_trust_notices(&compact), Vec::<String>::new());
+        }
+    }
+
+    /// Only the API's routine wording is a routine literal account. A check
+    /// whose statement says anything else keeps it in `minimal` and `paths`:
+    /// a query that reads as a regex searched as text (the regex was not
+    /// run), a regex scan, rows from files above the committed index
+    /// generation. Each routine shape is still cut to its counts.
+    #[test]
+    fn only_the_routine_wording_is_a_routine_literal_account() {
+        let coverage = "Every committed indexed file was checked, like `git grep -F -n`.";
+        let account = |found: bool, lines: i64, files: i64, statement: String| {
+            json!({"found": found, "complete": true, "lines": lines, "files": files,
+                   "case_sensitive": true, "whole_query": true, "regex_not_run": null,
+                   "text": "q", "statement": statement})
+        };
+        let not_routine = [
+            account(false, 0, 0, "Every committed indexed file was checked, like `git grep -F -n`, for the query as text. No indexed file contains these exact characters. The query reads as a regular expression, and this was a search for the text itself: the regex was not run, so this says nothing about what the regex matches. Search it with mode=pattern to run the regex.".to_string()),
+            account(false, 0, 0, "Every committed indexed file was checked against this regex, like `rg -n` (case-sensitive unless the regex says (?i); a match never spans lines). No line of any indexed file matches it.".to_string()),
+            account(true, 4, 2, "Every committed indexed file was checked against this regex, like `rg -n` (case-sensitive unless the regex says (?i); a match never spans lines). 4 line(s) in 2 file(s) match it; one row per matching line, with its true line number.".to_string()),
+            account(true, 3, 2, "No committed indexed file holds the text; these rows are from files indexed above the committed generation (an index written without a commit of its generation), all of which were checked. 3 line(s) in 2 file(s) contain the text exactly (case-sensitive); one row per matching line, with its true line number.".to_string()),
+            // Counts that do not agree with the statement.
+            account(true, 3, 2, format!("{coverage} 4 line(s) in 2 file(s) contain the text exactly (case-sensitive); one row per matching line, with its true line number.")),
+            // A sentence the routine shape does not have.
+            account(true, 3, 2, format!("{coverage} 3 line(s) in 2 file(s) contain the text exactly (case-sensitive); one row per matching line, with its true line number. Something else.")),
+        ];
+        for literal in &not_routine {
+            assert!(!literal_account_is_routine(literal), "{literal}");
+            for format in ["minimal", "paths"] {
+                let mut complete = complete_answer();
+                complete["literal_match"] = literal.clone();
+                let compact =
+                    strict_search_structured(complete, &answer(SearchMode::Keyword, Some(format)));
+                assert_eq!(
+                    compact["literal_match"]["statement"], literal["statement"],
+                    "{format}: {compact}"
+                );
+            }
+        }
+        let rows_notes = [
+            "rows that contain it come first (metadata.literal_match), then files the ranking missed, then rows without it (score below 0.5)",
+            "one row per matching line, with its true line number",
+            "one path per file, without line numbers (output_format=minimal gives each matching line with its number)",
+        ];
+        let tails = [
+            "",
+            " 17 files over 5 MiB were not indexed and not searched.",
+            " 1 file over 5 MiB was not indexed and not searched.",
+            " Files over 5 MiB are never indexed, and this project's count of them is not known yet.",
+        ];
+        for tail in tails {
+            for note in rows_notes {
+                let found = account(true, 3, 2, format!(
+                    "{coverage} 3 line(s) in 2 file(s) contain the text exactly (case-sensitive); {note}.{tail}"
+                ));
+                assert!(literal_account_is_routine(&found), "{found}");
+            }
+            let absent = account(
+                false,
+                0,
+                0,
+                format!(
+                "{coverage} No indexed file contains this text, exactly or ignoring case.{tail}"
+            ),
+            );
+            assert!(literal_account_is_routine(&absent), "{absent}");
         }
     }
 

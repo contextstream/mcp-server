@@ -474,10 +474,10 @@ fn the_check_finds_a_logged_path_and_lets_its_length_through() {
     assert_eq!(leaks(r#"error!("failed in {root}");"#).len(), 1);
     assert!(leaks(r#"info!(path_chars = folder_path.chars().count(), "done");"#).is_empty());
     assert!(leaks(r#"info!(path_chars = binary.as_os_str().len(), "exec");"#).is_empty());
-    assert!(
-        leaks(r#"warn!(file = %path.file_name().unwrap_or_default().to_string_lossy(), "x");"#)
-            .is_empty()
-    );
+    assert!(leaks(
+        r#"warn!(file = %path.file_name().unwrap_or_default().to_string_lossy(), "x");"#
+    )
+    .is_empty());
     assert!(leaks(r#"debug!("watching {}", folder);"#).is_empty());
     assert!(leaks(r#"warn!("hooks for {}: {}", editor.display_name(), e);"#).is_empty());
 }

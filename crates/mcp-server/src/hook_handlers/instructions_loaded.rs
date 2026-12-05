@@ -271,10 +271,30 @@ mod tests {
         }
         let globals = vec![global.clone()];
         let current = Some("30fb6ec9fc0b234b");
-        assert!(records_loaded_evidence(&project, "30fb6ec9fc0b234b", current, &globals));
-        assert!(records_loaded_evidence(&global, "0123456789abcdef", current, &globals));
-        assert!(!records_loaded_evidence(&project, "0123456789abcdef", current, &globals));
-        assert!(records_loaded_evidence(&project, "0123456789abcdef", None, &globals));
+        assert!(records_loaded_evidence(
+            &project,
+            "30fb6ec9fc0b234b",
+            current,
+            &globals
+        ));
+        assert!(records_loaded_evidence(
+            &global,
+            "0123456789abcdef",
+            current,
+            &globals
+        ));
+        assert!(!records_loaded_evidence(
+            &project,
+            "0123456789abcdef",
+            current,
+            &globals
+        ));
+        assert!(records_loaded_evidence(
+            &project,
+            "0123456789abcdef",
+            None,
+            &globals
+        ));
     }
 
     #[test]

@@ -88,7 +88,11 @@ fn loaded(home: &Path) -> Option<String> {
 
 /// Claude Code loads `file` in a session: its InstructionsLoaded hook runs.
 fn session_loads(home: &Path, file: &Path) {
-    let args = ["hook", "instructions-loaded", "--contextstream-managed-hook=v1"];
+    let args = [
+        "hook",
+        "instructions-loaded",
+        "--contextstream-managed-hook=v1",
+    ];
     let mut child = command(home, home, &args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -131,7 +135,14 @@ fn the_suggested_repair_turns_readiness_green_and_an_older_project_file_keeps_it
     let home = temp.path();
 
     // Setup's steps for Claude Code: MCP config, global rules, hooks.
-    let setup = ["doctor", "--repair", "--scope", "global", "--editors", "claude"];
+    let setup = [
+        "doctor",
+        "--repair",
+        "--scope",
+        "global",
+        "--editors",
+        "claude",
+    ];
     let output = run(home, home, &setup);
     let global = home.join(".claude").join("CLAUDE.md");
     let Some(current) = marker(&global) else {

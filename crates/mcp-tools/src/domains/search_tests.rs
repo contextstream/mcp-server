@@ -9028,7 +9028,7 @@ mod scope_widening_tests {
             .await
             .unwrap();
         let text = text_of(&plain);
-        assert!(text.contains("1 results for"), "{text}");
+        assert!(text.contains("1 result for"), "{text}");
         assert!(!text.contains(REGEX_UNCHECKED_ROW_LABEL), "{text}");
     }
 
@@ -9819,14 +9819,14 @@ mod scope_widening_tests {
         assert!(header_at < first_row_at, "{text}");
         assert!(text.contains("\nMore: offset=5\n"), "{text}");
         // The three linked rows were returned for the query and their text
-        // does not show a match: they are counted, not called "no match".
+        // does not show a match: they are counted, not called "no match"
+        // (a `minimal` answer gives the hint alone).
         assert!(
             text.contains(
-                "\nAlso searched: linked workspace Product (3 row(s) not shown). Rows not shown"
+                "\nAlso searched: linked workspace Product (3 row(s) not shown). explain: true lists the rows not shown.\n"
             ),
             "{text}"
         );
-        assert!(text.contains("explain: true lists them"), "{text}");
         assert!(!text.contains("no match"), "{text}");
         assert!(!text.contains("notes/plan_"), "{text}");
 
@@ -17246,6 +17246,192 @@ mod scope_widening_tests {
         );
     }
 
+    /// What the hosted gateway sends for one search answer: the JSON-RPC
+    /// response with the call's title, its text and its structured half.
+    fn gateway_wire_bytes(result: &ToolResult) -> usize {
+        let context = crate::wire_tokens::WireResponseContext::http_jsonrpc(
+            Some(json!(1473)),
+            Some("Searching ContextStream index".to_string()),
+            Some("\u{2315}".to_string()),
+        );
+        crate::wire_tokens::canonical_tool_result_bytes(result, &context)
+            .expect("the answer serializes")
+            .len()
+    }
+
+    /// The size bar, end to end on the hosted gateway: five `minimal`
+    /// rows in at most 1.5 KB on the wire and a `paths` answer with no row in
+    /// at most 400 bytes, with every row the API sent. A routine fallback and
+    /// the graph's alerts are not in them; what lies outside the index is.
+    /// `explain: true` still gives all of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_places_answer_fits_its_size_bar() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let rows = [
+            ("models/user/user.go", 1164, 1.0),
+            ("routers/api/v1/user/helper.go", 15, 0.6675366163253784),
+            ("routers/web/user/avatar.go", 29, 0.6596662402153015),
+            ("routers/api/packages/chef/auth.go", 106, 0.6544752717018127),
+            ("services/auth/reverseproxy.go", 62, 0.6645219326019287),
+        ];
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                if body.contains("ZzQxNoSuchIdentifier9713") {
+                    return (
+                        200,
+                        json!({
+                            "results": [], "paths": [], "total": 0, "query_time_ms": 25,
+                            "query": "ZzQxNoSuchIdentifier9713",
+                            "fallback_used": true, "fallback_reason": "postgres_ilike_fallback",
+                            "literal_match": {"found": false, "complete": true, "lines": 0, "files": 0,
+                                "case_sensitive": true, "whole_query": true,
+                                "text": "ZzQxNoSuchIdentifier9713", "query": "ZzQxNoSuchIdentifier9713",
+                                "statement": "Every committed indexed file was checked, like `git grep -F -n`. No indexed file contains this text, exactly or ignoring case."},
+                        })
+                        .to_string(),
+                    );
+                }
+                let results: Vec<Value> = rows
+                    .iter()
+                    .map(|(path, line, score)| {
+                        json!({"id": "", "file_path": path, "start_line": line, "score": score,
+                               "metadata": {"literal_match": "exact"}})
+                    })
+                    .collect();
+                return (
+                    200,
+                    json!({
+                        "results": results, "total": 19, "has_more": true, "next_offset": 5,
+                        "query": "GetUserByName", "query_time_ms": 20,
+                        "fallback_used": true, "fallback_reason": "postgres_identifier_hedge+literal_supplement",
+                        "graph_signals": [{"file_path": "routers/api/v1/user/helper.go", "kind": "untested_hub",
+                            "severity": "high", "summary": "risk 26/100 (5 downstream dependents · 0 covering TESTED_BY edges)"}],
+                        "literal_match": {"found": true, "complete": true, "lines": 74, "files": 55,
+                            "case_sensitive": true, "whole_query": true, "text": "GetUserByName", "query": "GetUserByName",
+                            "statement": "Every committed indexed file was checked, like `git grep -F -n`. 74 line(s) in 55 file(s) contain the text exactly (case-sensitive); rows that contain it come first (metadata.literal_match), then files the ranking missed, then rows without it (score below 0.5). 17 files over 5 MiB were not indexed and not searched."},
+                    })
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let minimal = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "GetUserByName", "mode": "keyword",
+                                "output_format": "minimal", "limit": 5}))
+        })
+        .await
+        .expect("the search answers");
+        let text = text_of(&minimal);
+        let structured = minimal.structured_content.clone().unwrap();
+        let wire = gateway_wire_bytes(&minimal);
+        assert!(wire <= 1_500, "{wire} bytes: {text}\n{structured}");
+        assert!(
+            text.starts_with(
+                "5 of 19 results for \"GetUserByName\" (keyword, 20 ms)\n1. models/user/user.go:1164 100%\n2. routers/api/v1/user/helper.go:15 67%\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("More: offset=5\n"), "{text}");
+        assert!(
+            text.contains("[LITERAL] 74 line(s) in 55 file(s) contain the text; every indexed file was checked. 17 files over 5 MiB were not indexed and not searched.\n"),
+            "{text}"
+        );
+        for absent in ["[FALLBACK]", "[GRAPH_SIGNALS]", "rows that contain it"] {
+            assert!(!text.contains(absent), "{absent} in {text}");
+        }
+        for absent in ["query", "fallback_used", "fallback_reason", "graph_signals"] {
+            assert!(structured.get(absent).is_none(), "{absent} in {structured}");
+        }
+        // Every row the API sent, each where it was (in the order the tool
+        // ranks a keyword page, as before).
+        let mut places: Vec<(String, i64)> = structured["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["file_path"].as_str().unwrap().to_string(),
+                    row["start_line"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(structured["results"][1]["score"], 0.668, "{structured}");
+        places.sort();
+        let mut sent: Vec<(String, i64)> = rows
+            .iter()
+            .map(|(path, line, _)| (path.to_string(), *line as i64))
+            .collect();
+        sent.sort();
+        assert_eq!(places, sent);
+        assert_eq!(
+            structured["literal_match"],
+            json!({"found": true, "complete": true, "lines": 74, "files": 55,
+                   "not_searched": "17 files over 5 MiB were not indexed and not searched."})
+        );
+        assert_eq!(structured["next_offset"], 5);
+        assert_eq!(structured["total"], 19);
+
+        let empty = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(
+                json!({"query": "ZzQxNoSuchIdentifier9713", "mode": "keyword",
+                                "output_format": "paths"}),
+            )
+        })
+        .await
+        .expect("the search answers");
+        let text = text_of(&empty);
+        let structured = empty.structured_content.clone().unwrap();
+        let wire = gateway_wire_bytes(&empty);
+        assert!(wire <= 400, "{wire} bytes: {text}\n{structured}");
+        assert!(
+            text.starts_with("No results (keyword, 25 ms): no indexed file has it.\n"),
+            "{text}"
+        );
+        for absent in [
+            "[LITERAL]",
+            "[FALLBACK]",
+            "ZzQxNoSuchIdentifier9713",
+            "Try mode=",
+        ] {
+            assert!(!text.contains(absent), "{absent} in {text}");
+        }
+        assert_eq!(
+            structured["literal_match"],
+            json!({"found": false, "complete": true})
+        );
+        assert_eq!(structured["paths"], json!([]));
+        assert_eq!(structured["total"], 0);
+        for absent in ["query", "fallback_used", "fallback_reason"] {
+            assert!(structured.get(absent).is_none(), "{absent} in {structured}");
+        }
+
+        // The complete answer keeps all of it.
+        let explained = mcp_client::run_with_auth_override(key_only_auth(), || {
+            tool.execute(json!({"query": "GetUserByName", "mode": "keyword",
+                                "output_format": "minimal", "limit": 5, "explain": true}))
+        })
+        .await
+        .expect("the search answers");
+        let complete = explained.structured_content.clone().unwrap();
+        assert_eq!(complete["fallback_used"], true, "{complete}");
+        assert!(complete["graph_signals"].is_array(), "{complete}");
+        assert_eq!(complete["query"], "GetUserByName");
+        assert!(
+            complete["literal_match"]["statement"]
+                .as_str()
+                .is_some_and(|statement| statement.contains("rows that contain it come first")),
+            "{complete}"
+        );
+        assert!(text_of(&explained).contains("[GRAPH_SIGNALS]"));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn search_served_by_another_project_says_so_and_labels_its_rows() {
         let (workspace, project, related) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
@@ -22297,6 +22483,8 @@ mod strict_answer_tests {
         complete["project_index_state"] = json!("indexing");
         complete["hot_path_hint"]["active"] = json!(true);
         complete["fallback_used"] = json!(true);
+        // A fallback that is not the ordinary way of an answer.
+        complete["fallback_reason"] = json!("lexical_index_unavailable");
         complete["scope_reason"] = json!("no_index_for_scope");
         complete["session_dirty_files"] = json!({"count": 14, "files": [
             {"absolute_path": "/home/someone/repo/src/a.rs", "display_path": "src/a.rs", "modified_at": "2026-01-01T00:00:00Z", "exists": true},
@@ -23032,13 +23220,18 @@ mod strict_answer_tests {
         );
         assert!(strict_no_results_text("x", SearchMode::Keyword, None)
             .ends_with("Try mode=\"semantic\" if you do not know the exact text.\n"));
-        assert_eq!(searched_also_line(0, &[]), None);
+        assert_eq!(searched_also_line(0, &[], false), None);
         assert_eq!(
-            searched_also_line(2, &["linked workspace Product (no match)".to_string()]).unwrap(),
+            searched_also_line(
+                2,
+                &["linked workspace Product (no match)".to_string()],
+                false
+            )
+            .unwrap(),
             "Also searched: 2 related projects (no match); linked workspace Product (no match)."
         );
         assert_eq!(
-            searched_also_line(1, &[]).unwrap(),
+            searched_also_line(1, &[], false).unwrap(),
             "Also searched: 1 related project (no match)."
         );
         let not_shown = searched_also_line(
@@ -23047,12 +23240,15 @@ mod strict_answer_tests {
                 "related project api: 3 row(s) not shown".to_string(),
                 "linked workspace Design (not read in time)".to_string(),
             ],
+            false,
         )
         .unwrap();
         assert!(not_shown.starts_with(
             "Also searched: related project api: 3 row(s) not shown; linked workspace Design (not read in time)."
         ));
-        assert!(not_shown.contains("explain: true lists them"));
+        assert!(not_shown.ends_with(
+            " Rows not shown did not show a match in their text; explain: true lists them."
+        ));
     }
 
     #[test]
@@ -23067,5 +23263,333 @@ mod strict_answer_tests {
         input.output_format = None;
         input.explain = Some(true);
         assert!(!search_answer_is_strict(&input));
+    }
+
+    /// A fallback that is only the ordinary way the API makes an answer (the
+    /// exact scan answered an identifier, the text match ran because the
+    /// ranking had no row, rows were added from the literal scan) is not a
+    /// diagnostic; a fault, a reason nobody knows, or none at all is said.
+    #[test]
+    fn only_a_fallback_that_is_not_routine_is_said() {
+        for routine in [
+            "postgres_identifier_hedge",
+            "postgres_identifier_hedge+literal_supplement",
+            "postgres_ilike_fallback",
+            " bm25_identifier_local_expansion + result_deduplication ",
+        ] {
+            assert!(fallback_is_routine(Some(routine)), "{routine}");
+        }
+        for said in [
+            "lexical_index_unavailable",
+            "keyword_timeout",
+            "invalid_pattern_literal_fallback",
+            "postgres_identifier_hedge+project_manifest_validation_unavailable",
+            "literal_fragment",
+            "",
+        ] {
+            assert!(!fallback_is_routine(Some(said)), "{said}");
+        }
+        assert!(!fallback_is_routine(None));
+
+        for format in [None, Some("minimal"), Some("paths"), Some("count")] {
+            let mut complete = complete_answer();
+            complete["fallback_used"] = json!(true);
+            complete["fallback_reason"] = json!("postgres_identifier_hedge+literal_supplement");
+            let compact = strict_search_structured(complete, &answer(SearchMode::Keyword, format));
+            assert!(compact.get("fallback_used").is_none(), "{compact}");
+            assert!(compact.get("fallback_reason").is_none(), "{compact}");
+            assert_eq!(strict_trust_notices(&compact), Vec::<String>::new());
+
+            let mut fault = complete_answer();
+            fault["fallback_used"] = json!(true);
+            fault["fallback_reason"] = json!("postgres_ilike_fallback+keyword_timeout");
+            let compact = strict_search_structured(fault, &answer(SearchMode::Keyword, format));
+            assert_eq!(
+                strict_trust_notices(&compact),
+                ["[FALLBACK] The server answered from a fallback (postgres_ilike_fallback+keyword_timeout)."]
+            );
+        }
+    }
+
+    /// `minimal` and `paths` are places only: no echo of the query, no graph
+    /// alerts, a routine literal account cut to its counts (with what lies
+    /// outside the index), a `minimal` score to three significant digits.
+    /// `count` leaves the alerts out too; the default answer keeps all of it.
+    #[test]
+    fn a_places_answer_is_strict() {
+        let routine = json!({
+            "found": true, "complete": true, "lines": 74, "files": 55, "case_sensitive": true,
+            "whole_query": true, "text": "GetUserByName", "query": "GetUserByName", "scan_ms": 9,
+            "statement": "Every committed indexed file was checked, like `git grep -F -n`. 74 line(s) in 55 file(s) contain the text exactly (case-sensitive); rows that contain it come first (metadata.literal_match), then files the ranking missed, then rows without it (score below 0.5). 17 files over 5 MiB were not indexed and not searched.",
+        });
+        let with = |literal: &Value| {
+            let mut complete = complete_answer();
+            complete["literal_match"] = literal.clone();
+            complete["graph_signals"] = json!([{"file_path": "src/a.rs", "kind": "untested_hub",
+                "severity": "high", "summary": "risk 26/100"}]);
+            complete["results"] = json!([
+                {"file_path": "src/a.rs", "start_line": 10, "score": 1.0},
+                {"file_path": "src/b.rs", "start_line": 20, "score": 0.6675366163253784},
+            ]);
+            complete
+        };
+
+        let minimal = strict_search_structured(
+            with(&routine),
+            &answer(SearchMode::Keyword, Some("minimal")),
+        );
+        assert!(minimal.get("query").is_none(), "{minimal}");
+        assert!(minimal.get("graph_signals").is_none(), "{minimal}");
+        assert_eq!(
+            minimal["literal_match"],
+            json!({"found": true, "complete": true, "lines": 74, "files": 55,
+                   "not_searched": "17 files over 5 MiB were not indexed and not searched."})
+        );
+        // Every row stays, each where it was; the score is cut to what tells
+        // rows apart.
+        assert_eq!(
+            minimal["results"],
+            json!([
+                {"file_path": "src/a.rs", "start_line": 10, "score": 1.0},
+                {"file_path": "src/b.rs", "start_line": 20, "score": 0.668},
+            ])
+        );
+        assert_eq!(minimal["query_time_ms"], 21);
+        assert_eq!(minimal["total"], 9);
+        assert_eq!(minimal["next_offset"], 2);
+
+        let paths =
+            strict_search_structured(with(&routine), &answer(SearchMode::Keyword, Some("paths")));
+        assert!(paths.get("query").is_none(), "{paths}");
+        assert!(paths.get("graph_signals").is_none(), "{paths}");
+        assert!(paths["literal_match"].get("statement").is_none(), "{paths}");
+
+        let count =
+            strict_search_structured(with(&routine), &answer(SearchMode::Keyword, Some("count")));
+        assert!(count.get("graph_signals").is_none(), "{count}");
+        assert_eq!(count["query"], "handle_upload");
+        assert!(count["literal_match"]["statement"].is_string(), "{count}");
+
+        // The default answer keeps the query, the alerts, the statement and
+        // the scores as the API gave them.
+        let default = strict_search_structured(with(&routine), &answer(SearchMode::Keyword, None));
+        assert_eq!(default["query"], "handle_upload");
+        assert!(default["graph_signals"].is_array(), "{default}");
+        assert_eq!(default["literal_match"]["statement"], routine["statement"]);
+        assert_eq!(default["results"][1]["score"], 0.6675366163253784);
+
+        // A caveat keeps the API's statement in every format: an incomplete
+        // scan, a fragment, a match that ignored case.
+        for (key, value) in [
+            ("complete", json!(false)),
+            ("whole_query", json!(false)),
+            ("case_sensitive", json!(false)),
+            ("regex_not_run", json!("it holds a line break")),
+        ] {
+            let mut caveat = routine.clone();
+            caveat[key] = value;
+            assert!(!literal_account_is_routine(&caveat), "{key}");
+            let minimal = strict_search_structured(
+                with(&caveat),
+                &answer(SearchMode::Keyword, Some("minimal")),
+            );
+            assert!(
+                minimal["literal_match"]["statement"].is_string(),
+                "{key}: {minimal}"
+            );
+            assert!(minimal["literal_match"].get("not_searched").is_none());
+        }
+
+        // A routine absence: found and complete, nothing else.
+        let absent = json!({
+            "found": false, "complete": true, "lines": 0, "files": 0, "case_sensitive": true,
+            "whole_query": true, "text": "x",
+            "statement": "Every committed indexed file was checked, like `git grep -F -n`. No indexed file contains this text, exactly or ignoring case.",
+        });
+        let paths =
+            strict_search_structured(with(&absent), &answer(SearchMode::Keyword, Some("paths")));
+        assert_eq!(
+            paths["literal_match"],
+            json!({"found": false, "complete": true})
+        );
+    }
+
+    /// A related project's section in a places answer: its projects and
+    /// rows, without the bounded-lookup advice of a search that ran in the
+    /// mode it was asked in, or the closing hint. Another note is kept, and
+    /// the default answer keeps all of it.
+    #[test]
+    fn a_places_answer_lists_related_rows_without_routine_notes() {
+        let section = |fallback: &str| RelatedProjectHits {
+            executed_mode: SearchMode::Keyword,
+            fallback: Some(fallback.to_string()),
+            project: crate::domains::working_set::RelatedProject {
+                id: Uuid::nil(),
+                name: "api".to_string(),
+            },
+            total: 15,
+            hits: vec![row("src/lib.rs", 5, Some("fn handle_upload() {}"))],
+        };
+        let verifier = RowVerifier::new("handle_upload", SearchMode::Keyword);
+        let render = |sections: &[RelatedProjectHits], format: Option<&str>| {
+            let mut text = String::new();
+            let mut structured = json!({});
+            append_related_project_results_in_format(
+                &mut text,
+                &mut structured,
+                sections,
+                Some(&verifier),
+                format,
+            );
+            (text, structured)
+        };
+        let bounded = [section(BOUNDED_IDENTIFIER_NOTE)];
+        for format in ["minimal", "paths"] {
+            let (text, structured) = render(&bounded, Some(format));
+            assert_eq!(
+                text,
+                "\n[RELATED_PROJECTS] Also found in related projects:\n  api (00000000-0000-0000-0000-000000000000): 15 hit(s), 1 shown here\n    src/lib.rs:5\n",
+                "{format}"
+            );
+            let listed = &structured["related_project_results"][0];
+            assert!(listed.get("mode_note").is_none(), "{structured}");
+            assert_eq!(
+                listed["results"],
+                json!([{"file_path": "src/lib.rs", "start_line": 5}])
+            );
+        }
+        let (text, structured) = render(&bounded, None);
+        assert!(text.contains("[answered by keyword: Bounded identifier lookup"));
+        assert!(text.contains("Search one related project fully"));
+        assert_eq!(
+            structured["related_project_results"][0]["mode_note"],
+            BOUNDED_IDENTIFIER_NOTE
+        );
+        let other = [section(
+            "Hybrid search exceeded 6s; semantic results shown instead.",
+        )];
+        let (text, structured) = render(&other, Some("minimal"));
+        assert!(text.contains("[answered by keyword: Hybrid search exceeded 6s"));
+        assert!(structured["related_project_results"][0]["mode_note"].is_string());
+
+        // Rows not shown are counted in one note in a places answer, one note
+        // per project in the default answer.
+        let unmatched = |name: &str| RelatedProjectHits {
+            executed_mode: SearchMode::Keyword,
+            fallback: None,
+            project: crate::domains::working_set::RelatedProject {
+                id: Uuid::nil(),
+                name: name.to_string(),
+            },
+            total: 5,
+            hits: vec![
+                row("src/a.rs", 1, Some("#!/usr/bin/env bash")),
+                row("src/b.rs", 2, Some("fn other() {}")),
+            ],
+        };
+        let sections = [
+            unmatched("ops"),
+            unmatched("web"),
+            section(BOUNDED_IDENTIFIER_NOTE),
+        ];
+        let notes_of = |format: Option<&str>| {
+            append_related_project_results_in_format(
+                &mut String::new(),
+                &mut json!({}),
+                &sections,
+                Some(&verifier),
+                format,
+            )
+        };
+        assert_eq!(
+            notes_of(Some("minimal")),
+            vec!["2 related projects (4 row(s) not shown)".to_string()]
+        );
+        assert_eq!(
+            notes_of(None),
+            vec![
+                "related project ops: 2 row(s) not shown".to_string(),
+                "related project web: 2 row(s) not shown".to_string(),
+            ]
+        );
+        assert_eq!(
+            searched_also_line(1, &notes_of(Some("paths")), true).unwrap(),
+            "Also searched: 1 related project (no match); 2 related projects (4 row(s) not shown). explain: true lists the rows not shown."
+        );
+    }
+
+    /// What lies outside the index is the sentence of the API's statement
+    /// that names the files over 5 MiB, as the API wrote it.
+    #[test]
+    fn what_lies_outside_the_index_is_kept_as_written() {
+        assert_eq!(
+            literal_not_searched("Every committed indexed file was checked, like `git grep -F -n`. 2 line(s) in 1 file(s) contain the text exactly (case-sensitive). 17 files over 5 MiB were not indexed and not searched.")
+                .as_deref(),
+            Some("17 files over 5 MiB were not indexed and not searched.")
+        );
+        assert_eq!(
+            literal_not_searched("Every committed indexed file was checked. No indexed file contains this text, exactly or ignoring case. 1 file over 5 MiB was not indexed and not listed.")
+                .as_deref(),
+            Some("1 file over 5 MiB was not indexed and not listed.")
+        );
+        assert_eq!(
+            literal_not_searched(&format!(
+                "Every committed indexed file was checked. No indexed file contains this text. {} Something else.",
+                "Files over 5 MiB are never indexed, and this project's count of them is not known yet."
+            ))
+            .as_deref(),
+            Some("Files over 5 MiB are never indexed, and this project's count of them is not known yet.")
+        );
+        assert_eq!(
+            literal_not_searched("Every committed indexed file was checked. 2 line(s) contain it."),
+            None
+        );
+    }
+
+    #[test]
+    fn a_minimal_score_has_three_significant_digits() {
+        assert_eq!(places_score(0.6675366163253784), 0.668);
+        assert_eq!(places_score(1.0), 1.0);
+        assert_eq!(places_score(0.4900000095367432), 0.49);
+        // Rank-fusion scores stay apart.
+        assert_eq!(places_score(0.0163), 0.0163);
+        assert_eq!(places_score(0.01584), 0.0158);
+        assert_eq!(places_score(12.3456), 12.3);
+        assert_eq!(places_score(0.0), 0.0);
+        assert_eq!(
+            serde_json::to_string(&json!(places_score(0.24337905645370483))).unwrap(),
+            "0.243"
+        );
+    }
+
+    /// The lines of a places answer: the literal account in one line, a miss
+    /// in one line without an echo of the query.
+    #[test]
+    fn the_lines_of_a_places_answer() {
+        assert_eq!(
+            strict_results_header(1, 1, false, false, "x", "pattern", None),
+            "1 result for \"x\" (pattern)\n"
+        );
+        assert_eq!(
+            places_literal_line(&json!({"found": true, "complete": true, "lines": 74, "files": 55,
+                "not_searched": "17 files over 5 MiB were not indexed and not searched."})),
+            "[LITERAL] 74 line(s) in 55 file(s) contain the text; every indexed file was checked. 17 files over 5 MiB were not indexed and not searched."
+        );
+        assert_eq!(
+            places_literal_line(&json!({"found": false, "complete": true})),
+            "[LITERAL] No indexed file contains the text; every indexed file was checked."
+        );
+        assert_eq!(
+            places_no_results_text(
+                SearchMode::Keyword,
+                Some(25),
+                Some(&json!({"found": false, "complete": true}))
+            ),
+            "No results (keyword, 25 ms): no indexed file has it.\n"
+        );
+        assert_eq!(
+            places_no_results_text(SearchMode::Semantic, Some(40), None),
+            "No results (semantic, 40 ms).\n"
+        );
     }
 }

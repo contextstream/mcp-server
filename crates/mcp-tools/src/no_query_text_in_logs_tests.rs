@@ -8,7 +8,9 @@
 //! `query.text`; nor a key made from one: a name in [`QUERY_KEY_NAMES`] (`cache_key`, `scope_hash`, `key`, `hash`,
 //! ...) or a digest of a query (`digest(&req.query)`), since a hash of a query and the fields beside it can be
 //! guessed back; nor an API request's URL, path or body, a name in [`REQUEST_NAMES`] (`url`, `api_path`,
-//! `body_json`, ...), since a GET's query string and a body carry the query. Its length (`.chars().count()`,
+//! `body_json`, ...), since a GET's query string and a body carry the query; nor the API's error to a request,
+//! which can repeat the query, other than its `.code()` or through `api_error_for_log` (which keeps its text only
+//! for a request that carried nothing). Its length (`.chars().count()`,
 //! `.len()`) and whether there is one (`.is_some()`, `.is_empty()`) may be logged. It reads where a value comes
 //! from, so `query.workspace_id` is not a query and `query_chars = query.chars().count()` is allowed. Text a person
 //! wrote is kept out of logs at debug and trace too: someone may raise the level while looking into a problem.
@@ -296,16 +298,18 @@ fn without_literals(rhs: &str) -> String {
 }
 
 /// Whether a `let`'s value is a query, a key made from one, or a request that carries one: the
-/// name itself, a cache key or scope hash built for it, or a digest or `format!` that takes it.
+/// name itself, a cache key or scope hash built for it, a digest or `format!` that takes it, or
+/// the API's error to a request (which can repeat the query: "Invalid pattern query: '<query>'").
 fn query_value(rhs: &str) -> bool {
-    static MADE: std::sync::OnceLock<[regex::Regex; 2]> = std::sync::OnceLock::new();
-    let [built, folded] = MADE.get_or_init(|| {
+    static MADE: std::sync::OnceLock<[regex::Regex; 3]> = std::sync::OnceLock::new();
+    let [built, folded, refusal] = MADE.get_or_init(|| {
         [
             regex::Regex::new(r"^\s*&?\s*[\w:]*(?:cache_key\w*|scope_hash_for_\w*)\s*\(").unwrap(),
             regex::Regex::new(
                 r"^\s*&?\s*(?:format!|[A-Za-z0-9_:]*(?:sha256|digest|hash|fnv)[A-Za-z0-9_]*\s*\()",
             )
             .unwrap(),
+            regex::Regex::new(r"^\s*&?\s*(?:self\s*\.\s*)?[\w:]*parse_error\w*\s*\(").unwrap(),
         ]
     });
     let code = without_literals(rhs);
@@ -313,7 +317,7 @@ fn query_value(rhs: &str) -> bool {
         !NOT_FROM_A_QUERY.contains(&name.as_str()) && from_query(last_segment(&name))
     });
     let folds_a_query = folded.is_match(&code) && !query_values(rhs, &[]).is_empty();
-    named || built.is_match(&code) || folds_a_query
+    named || built.is_match(&code) || refusal.is_match(&code) || folds_a_query
 }
 
 /// The last segment of a dotted name (`query` of `input.query`).
@@ -384,7 +388,7 @@ fn query_values(arguments: &str, bound: &[&str]) -> Vec<String> {
             regex::Regex::new(r#"(?s)"(?:[^"\\]|\\.)*""#).unwrap(),
             regex::Regex::new(r"\b[A-Za-z_][A-Za-z0-9_.]*\s*=([^=]|$)").unwrap(),
             regex::Regex::new(
-                r"(?:[A-Za-z_][A-Za-z0-9_.]*(?:\.(?:as_str|as_deref|trim)\(\))*\.(?:len|is_empty|is_some|is_none)\(\))|(?:[A-Za-z_][A-Za-z0-9_.]*(?:\.(?:as_str|as_deref|trim)\(\))*\.chars\(\)\.count\(\))",
+                r"(?:\bapi_error_for_log\s*\([^()]*\))|(?:[A-Za-z_][A-Za-z0-9_.]*(?:\.(?:as_str|as_deref|trim)\(\))*\.(?:len|is_empty|is_some|is_none|code)\(\))|(?:[A-Za-z_][A-Za-z0-9_.]*(?:\.(?:as_str|as_deref|trim)\(\))*\.chars\(\)\.count\(\))",
             )
             .unwrap(),
             regex::Regex::new(

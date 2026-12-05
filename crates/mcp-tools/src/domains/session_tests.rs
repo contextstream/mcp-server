@@ -51,6 +51,20 @@ fn the_check_after_an_auto_update_never_removes_a_copy() {
     assert!(updated.exists());
 }
 
+#[test]
+fn the_auto_update_never_asks_for_sudo() {
+    // A guard by reading: `start_auto_update` builds its command inline in a
+    // spawned task, so no test can run it. It must stay `update --force`; with
+    // --sudo a background update could replace a root-owned binary through
+    // passwordless sudo, as the installer script used to.
+    let source = include_str!("session.rs");
+    assert!(source.contains(r#"cmd.args(["update", "--force"]);"#));
+    assert!(
+        !source.contains("\"--sudo\""),
+        "the background auto-update must never pass --sudo"
+    );
+}
+
 // ============================================================================
 // Test Helpers
 // ============================================================================

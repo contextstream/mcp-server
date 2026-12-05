@@ -17994,6 +17994,71 @@ mod scope_widening_tests {
         }
     }
 
+    /// Delta review of the -2 fixes: the same note on a miss. A routine
+    /// absence of a `minimal` or `paths` answer is said on its one no-results
+    /// line; the note past the routine wording (here after the line on files
+    /// over 5 MiB) is said there too, and kept in `literal_match.note`, with
+    /// the 5 MiB line in `not_searched`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_a_trimmed_query_note_on_a_routine_miss_is_said() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let note = "The spaces at the ends of the query were not searched for (the text searched was `absent_marker`). To search for them, put the query in quotes: a quoted query is searched with its quote marks first, and for the text inside them, spaces included, when no file holds it with the marks.";
+        let statement = format!(
+            "Every committed indexed file was checked, like `git grep -F -n`. No indexed file contains this text, exactly or ignoring case. 2 files over 5 MiB were not indexed and not searched. {note}"
+        );
+        let answer = json!({
+            "results": [], "total": 0, "query_time_ms": 5,
+            "fallback_used": true, "fallback_reason": "exact_literal",
+            "literal_match": {"found": false, "complete": true, "lines": 0, "files": 0,
+                "case_sensitive": true, "whole_query": true, "regex_not_run": null,
+                "routine": true, "text": "absent_marker", "query": "absent_marker ",
+                "statement": statement},
+        })
+        .to_string();
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                return (200, answer.clone());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        for format in ["minimal", "paths"] {
+            let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(
+                    json!({"query": "absent_marker ", "mode": "exhaustive", "output_format": format}),
+                )
+            })
+            .await
+            .expect("the search answers");
+            let text = text_of(&result);
+            let structured = result.structured_content.clone().unwrap();
+            assert!(text.contains("no indexed file has it."), "{format}: {text}");
+            assert!(
+                text.contains("the text searched was `absent_marker`"),
+                "{format}: {text}"
+            );
+            assert_eq!(
+                structured["literal_match"]["note"], note,
+                "{format}: {structured}"
+            );
+            assert_eq!(
+                structured["literal_match"]["not_searched"],
+                "2 files over 5 MiB were not indexed and not searched.",
+                "{format}: {structured}"
+            );
+            assert!(
+                structured["literal_match"].get("statement").is_none(),
+                "{format}: {structured}"
+            );
+        }
+    }
+
     /// A query that reads as a regex, searched by keyword, is searched as
     /// text: the regex was not run, and the answer never says the text is
     /// absent from the code as if it had been (the class of bug a literal

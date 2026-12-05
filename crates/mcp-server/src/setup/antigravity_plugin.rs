@@ -150,8 +150,8 @@ pub(crate) fn write_skill(files: &SkillFiles) -> Result<bool> {
         let text = read_optional(path)?;
         if text.as_deref().is_some_and(|text| !skill_is_owned(text)) {
             tracing::warn!(
-                "Leaving the contextstream skill as it is: ContextStream did not write {}.",
-                path.display()
+                file = %path.file_name().unwrap_or_default().to_string_lossy(),
+                "Leaving the contextstream skill as it is: ContextStream did not write it."
             );
             return Ok(false);
         }

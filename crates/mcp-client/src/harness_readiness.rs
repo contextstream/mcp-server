@@ -1039,6 +1039,99 @@ pub fn remove_harnesses(harnesses: &[HarnessId]) -> std::io::Result<EvidenceWrit
     )
 }
 
+/// Whether only the harness itself can refresh this observation: what it
+/// recorded while it ran (its MCP connection, the rules it loaded, init or
+/// context, its practice). Setup and `doctor --repair` rewrite the managed
+/// MCP config and rules and record `configured` and `taught` themselves.
+fn recorded_by_running_harness(evidence: &HarnessReadinessEvidence) -> bool {
+    !matches!(
+        evidence.source,
+        ReadinessEvidenceSource::ManagedMcpConfig | ReadinessEvidenceSource::ManagedRules
+    )
+}
+
+fn retire_stale_runtime_evidence_at(
+    path: &Path,
+    installation_id: Uuid,
+    harness_id: HarnessId,
+    current: CurrentHarnessVersions<'_>,
+    now: DateTime<Utc>,
+) -> std::io::Result<EvidenceWriteOutcome> {
+    let _lock = lock_state(path)?;
+    let Some((original, mut ledger)) = read_ledger_at(path)? else {
+        return Ok(EvidenceWriteOutcome::Unchanged);
+    };
+    if ledger.installation_id != installation_id {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "Harness readiness installation id does not match {}",
+                path.display()
+            ),
+        ));
+    }
+    let before = ledger.evidence.len();
+    ledger.evidence.retain(|evidence| {
+        !(evidence.harness_id == harness_id
+            && recorded_by_running_harness(evidence)
+            && evidence_is_stale(evidence, current))
+    });
+    if ledger.evidence.len() == before {
+        return Ok(EvidenceWriteOutcome::Unchanged);
+    }
+    ledger.updated_at = now.max(ledger.updated_at).max(ledger.created_at);
+    write_ledger_at(path, &ledger, Some(&original))?;
+    Ok(EvidenceWriteOutcome::Updated)
+}
+
+/// Retire what a harness recorded while it ran under an older teaching,
+/// managed config or rules bundle, once `doctor --repair` has rewritten its
+/// config and rules.
+///
+/// Reading the ledger only presents such records as `stale`, and doctor fails
+/// on any stale record. The repair it suggests rewrites the config and rules
+/// and records fresh `configured` and `taught` evidence, but an observation
+/// such as the rules hash Claude Code last loaded is recorded again only when
+/// the harness next loads them. Left in place, it kept doctor failing right
+/// after the repair it had asked for. Once retired, that stage is simply not
+/// yet observed for the current bundle, as after a fresh setup, until the
+/// harness records it again. Current records and setup's own records are kept.
+pub fn retire_stale_runtime_evidence(
+    harness_id: HarnessId,
+    current: CurrentHarnessVersions<'_>,
+) -> std::io::Result<EvidenceWriteOutcome> {
+    let Some(installation_id) = crate::activation::existing_installation_id()? else {
+        return Ok(EvidenceWriteOutcome::Unchanged);
+    };
+    retire_stale_runtime_evidence_at(
+        &harness_readiness_path(),
+        installation_id,
+        harness_id,
+        current,
+        Utc::now(),
+    )
+}
+
+/// The records [`retire_stale_runtime_evidence`] would retire, read only (a
+/// repair's dry run lists them).
+pub fn stale_runtime_evidence(
+    harness_id: HarnessId,
+    current: CurrentHarnessVersions<'_>,
+) -> std::io::Result<Vec<HarnessReadinessEvidence>> {
+    let Some(ledger) = read_harness_readiness()? else {
+        return Ok(Vec::new());
+    };
+    Ok(ledger
+        .evidence
+        .into_iter()
+        .filter(|evidence| {
+            evidence.harness_id == harness_id
+                && recorded_by_running_harness(evidence)
+                && evidence_is_stale(evidence, current)
+        })
+        .collect())
+}
+
 pub fn has_evidence_for(ledger: &HarnessReadinessLedger, harnesses: &[HarnessId]) -> bool {
     let harnesses: HashSet<HarnessId> = harnesses.iter().copied().collect();
     ledger
@@ -1524,6 +1617,108 @@ mod tests {
         assert_eq!(ledger.installation_id, installation_id);
         assert!(ledger.evidence.is_empty());
         assert!(state_lock_path(&path).is_file());
+    }
+
+    #[test]
+    fn a_repair_retires_only_stale_records_the_running_harness_made() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join(HARNESS_READINESS_FILE_NAME);
+        let installation_id = Uuid::new_v4();
+        let older_rules = "0123456789abcdef";
+        let current_rules = "fedcba9876543210";
+        let current = CurrentHarnessVersions {
+            teaching_version: HARNESS_TEACHING_VERSION,
+            managed_config_version: Some("2"),
+            rules_hash: Some(current_rules),
+        };
+        let evidence = |harness_id, stage, source, rules_hash: Option<&str>| {
+            let mut evidence = HarnessReadinessEvidence::new(
+                harness_id,
+                stage,
+                ReadinessEvidenceStatus::Verified,
+                source,
+                Utc::now(),
+            );
+            evidence.teaching_version = Some(HARNESS_TEACHING_VERSION.to_string());
+            evidence.rules_hash = rules_hash.map(str::to_string);
+            evidence
+        };
+        for record in [
+            configured(HarnessId::ClaudeCode, "2"),
+            // A setup record the repair itself rewrites: not retired here.
+            evidence(
+                HarnessId::ClaudeCode,
+                HarnessReadinessStage::Taught,
+                ReadinessEvidenceSource::ManagedRules,
+                Some(older_rules),
+            ),
+            // The rules Claude Code loaded under the older bundle: retired.
+            evidence(
+                HarnessId::ClaudeCode,
+                HarnessReadinessStage::Loaded,
+                ReadinessEvidenceSource::InstructionsLoadedHook,
+                Some(older_rules),
+            ),
+            // Current runtime evidence: kept.
+            evidence(
+                HarnessId::ClaudeCode,
+                HarnessReadinessStage::Practicing,
+                ReadinessEvidenceSource::ComplianceCheck,
+                None,
+            ),
+            // Another harness's stale grounding: not this repair's.
+            {
+                let mut grounded = evidence(
+                    HarnessId::Codex,
+                    HarnessReadinessStage::Grounded,
+                    ReadinessEvidenceSource::ContextTool,
+                    None,
+                );
+                grounded.teaching_version = Some("harness_teaching_v1".to_string());
+                grounded
+            },
+        ] {
+            record_evidence_at(&path, installation_id, record, Utc::now()).unwrap();
+        }
+
+        let retire = |installation_id| {
+            retire_stale_runtime_evidence_at(
+                &path,
+                installation_id,
+                HarnessId::ClaudeCode,
+                current,
+                Utc::now(),
+            )
+        };
+        assert!(
+            retire(Uuid::new_v4()).is_err(),
+            "another installation's ledger"
+        );
+        assert_eq!(
+            retire(installation_id).unwrap(),
+            EvidenceWriteOutcome::Updated
+        );
+        let (_, ledger) = read_ledger_at(&path).unwrap().unwrap();
+        let left: Vec<_> = ledger
+            .evidence
+            .iter()
+            .map(|evidence| (evidence.harness_id, evidence.stage))
+            .collect();
+        assert_eq!(
+            left,
+            vec![
+                (HarnessId::ClaudeCode, HarnessReadinessStage::Configured),
+                (HarnessId::ClaudeCode, HarnessReadinessStage::Taught),
+                (HarnessId::ClaudeCode, HarnessReadinessStage::Practicing),
+                (HarnessId::Codex, HarnessReadinessStage::Grounded),
+            ]
+        );
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(
+            retire(installation_id).unwrap(),
+            EvidenceWriteOutcome::Unchanged
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[test]

@@ -1086,7 +1086,11 @@ pub async fn uninstall(
             match git_hooks::uninstall_git_hooks(&repo) {
                 Ok(()) => println!("  {} managed git hooks in {}", CHECK, repo.display()),
                 Err(e) => {
-                    warn!("Could not remove git hooks from {}: {}", repo.display(), e);
+                    warn!(
+                        path_chars = repo.as_os_str().len(),
+                        error = %e,
+                        "Could not remove managed git hooks from a repository"
+                    );
                     failures.push(format!("managed git hooks in {}: {e}", repo.display()));
                 }
             }
@@ -1598,7 +1602,11 @@ pub fn refresh_existing_mcp_config_credentials(api_key: &str, replaced_key: Opti
             }
             Ok(false) => {}
             Err(error) => {
-                warn!("Could not refresh API key in {}: {}", path.display(), error);
+                warn!(
+                    file = %path.file_name().unwrap_or_default().to_string_lossy(),
+                    %error,
+                    "Could not refresh the API key in an editor config"
+                );
                 eprintln!(
                     "Warning: could not refresh API key in {}: {}",
                     path.display(),
@@ -6787,6 +6795,7 @@ pub async fn index_project(
         background: Some(true),
         origin: Some("setup_wizard".to_string()),
         reroot: None,
+        rebuild_unchanged: None,
     };
 
     let result = client
@@ -7078,6 +7087,7 @@ pub async fn index_project_background(
             background: Some(true),
             origin: background_worker_origin(),
             reroot: None,
+            rebuild_unchanged: None,
         })
         .await?;
 

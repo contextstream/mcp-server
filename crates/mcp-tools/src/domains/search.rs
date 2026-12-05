@@ -735,7 +735,7 @@ async fn validated_checkout_content_workspace(
     else {
         tracing::warn!(
             operation,
-            path = %folder_path,
+            path_chars = folder_path.chars().count(),
             project_id = %project_id,
             "automatic search ingest skipped because the checkout binding is missing or invalid"
         );
@@ -744,7 +744,7 @@ async fn validated_checkout_content_workspace(
     if workspace_id.is_some_and(|hinted| hinted != bound_workspace_id) {
         tracing::warn!(
             operation,
-            path = %folder_path,
+            path_chars = folder_path.chars().count(),
             project_id = %project_id,
             workspace_id = %bound_workspace_id,
             "automatic search ingest skipped because workspace scopes conflict"
@@ -7301,7 +7301,7 @@ async fn maybe_repair_active_index_before_search(
         delta.files.is_empty() && delta.deleted_paths.is_empty() && delta.rejected_paths > 0
     }) {
         tracing::warn!(
-            path = %folder_path,
+            path_chars = folder_path.chars().count(),
             project_id = %project_id,
             "search preflight skipped because every changed path failed canonical containment"
         );
@@ -7360,7 +7360,7 @@ async fn maybe_repair_active_index_before_search(
         != Some(bound_workspace_id)
     {
         tracing::warn!(
-            path = %folder_path,
+            path_chars = folder_path.chars().count(),
             project_id = %project_id,
             "search preflight exact repair skipped because checkout identity changed while reading payloads"
         );
@@ -7521,6 +7521,7 @@ fn spawn_active_index_background_retry(
                 background: Some(true),
                 origin: Some(origin.to_string()),
                 reroot: None,
+                rebuild_unchanged: None,
             };
             let runtime = tokio::runtime::Handle::current();
             let blocking_result = tokio::task::spawn_blocking(move || {
@@ -14189,7 +14190,7 @@ fn local_enrichment_unavailable_warning_for_response(
     // The structured scope fields already convey index usability silently.
     let Some(session_folder) = readable_session_folder else {
         tracing::debug!(
-            folder = %diagnostic.folder_path,
+            path_chars = diagnostic.folder_path.chars().count(),
             kind = %diagnostic.kind,
             "suppressing LOCAL_ENRICHMENT_UNAVAILABLE: process has no local view of the project"
         );
@@ -14355,7 +14356,7 @@ fn spawn_targeted_reingest(
                 != Some(bound_workspace_id)
             {
                 tracing::warn!(
-                    path = %path_for_log,
+                    path_chars = path_for_log.chars().count(),
                     project_id = %project_id,
                     "targeted search repair skipped because checkout identity changed while reading the payload"
                 );
@@ -16664,7 +16665,7 @@ impl SearchTool {
             && input.file_types.as_ref().is_none_or(Vec::is_empty);
         if use_search_cache {
             if let Some((cached_text, cached_structured)) = search_cache().get(&cache_key) {
-                tracing::debug!("search cache hit: key={}", cache_key);
+                tracing::debug!("search cache hit");
                 record_stage("cache", Value::from("hit"));
                 // The cache holds ordinary answers only (a graph answer
                 // returns before it is kept). A request the graph could not
@@ -20128,6 +20129,7 @@ impl SearchTool {
         crate::domains::scope::log_mcp_request(
             "search",
             &format!("search_{}", executed_mode.as_str()),
+            executed_mode.as_str(),
             workspace_id,
             resolved_project_id,
             &input.query,

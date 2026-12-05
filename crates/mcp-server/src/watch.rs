@@ -631,7 +631,24 @@ fn hosted_refresh_ack_detail(result: &Value, summary: &Value) -> Option<&'static
     }
 }
 
-fn hosted_refresh_ingest_params(target: &WatchTarget, force: bool) -> IngestLocalParams {
+/// The refresh requests a person made: `project(action="index"|"ingest_local")`
+/// through the hosted MCP. A forced one asks the server to rebuild unchanged
+/// files; a forced refresh made for any other reason (a sync bridge's first
+/// refresh of a checkout, `bridge.enrollment`) only scans the checkout
+/// completely.
+fn refresh_rebuilds_unchanged(claim: &SyncBridgeRefreshClaim) -> bool {
+    let asked = matches!(
+        claim.reason.as_deref(),
+        Some("project.index" | "project.ingest_local")
+    );
+    claim.force && asked
+}
+
+fn hosted_refresh_ingest_params(
+    target: &WatchTarget,
+    force: bool,
+    rebuild_unchanged: bool,
+) -> IngestLocalParams {
     IngestLocalParams {
         path: target.folder_path.clone(),
         workspace_id: target.workspace_id,
@@ -647,6 +664,7 @@ fn hosted_refresh_ingest_params(target: &WatchTarget, force: bool) -> IngestLoca
         background: Some(true),
         origin: Some("hosted_refresh".to_string()),
         reroot: None,
+        rebuild_unchanged: Some(rebuild_unchanged),
     }
 }
 
@@ -720,8 +738,13 @@ async fn process_hosted_refresh_claim(
         }
     });
 
+    let rebuild_unchanged = refresh_rebuilds_unchanged(&claim);
     let result = client
-        .ingest_local(hosted_refresh_ingest_params(&target, claim.force))
+        .ingest_local(hosted_refresh_ingest_params(
+            &target,
+            claim.force,
+            rebuild_unchanged,
+        ))
         .await;
     let _ = done_tx.send(true);
     let _ = renewal.await;
@@ -1385,6 +1408,7 @@ fn watch_ingest_params(target: &WatchTarget) -> IngestLocalParams {
         background: Some(true),
         origin: Some(WATCH_ORIGIN.to_string()),
         reroot: None,
+        rebuild_unchanged: None,
     }
 }
 
@@ -1453,8 +1477,9 @@ async fn flush_project(
         || !watch_target_matches_checkout_config(target)
     {
         tracing::warn!(
-            "watch: skipped {} because its root, checkout binding, or API ownership is not current",
-            target.folder_path
+            project_id = %target.project_id,
+            path_chars = target.folder_path.chars().count(),
+            "watch: skipped a checkout because its root, checkout binding, or API ownership is not current"
         );
         return WatchFlushOutcome::NotSent(None);
     }
@@ -1613,9 +1638,10 @@ async fn flush_project_full(
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0);
             tracing::info!(
-                "watch: re-ingested {} via full scan ({} file(s) changed)",
-                target.folder_path,
-                files
+                project_id = %target.project_id,
+                path_chars = target.folder_path.chars().count(),
+                files,
+                "watch: re-ingested a checkout by a full scan"
             );
             let committed = result
                 .get("committed")
@@ -1705,8 +1731,9 @@ async fn flush_project_targeted(
     // the uncached API ownership check after receiving this prepared payload.
     if !validate_watch_root(root) || !watch_target_matches_checkout_config(target) {
         tracing::warn!(
-            "watch: discarded prepared delta for {} because scope changed during payload construction",
-            target.folder_path
+            project_id = %target.project_id,
+            path_chars = target.folder_path.chars().count(),
+            "watch: discarded a prepared delta because the scope changed while it was built"
         );
         let _ = dirty_drain::cancel_pending_submission(&target.folder_path, &reservation);
         return WatchFlushOutcome::NotSent(None);
@@ -1754,10 +1781,11 @@ async fn flush_project_targeted(
             let remaining = (!remaining.paths.is_empty()).then_some(remaining);
             if outcome.submitted {
                 tracing::info!(
-                    "watch: targeted ingest for {} ({} indexed, {} pending job(s))",
-                    target.folder_path,
-                    outcome.files_indexed,
-                    outcome.job_ids.len(),
+                    project_id = %target.project_id,
+                    path_chars = target.folder_path.chars().count(),
+                    files_indexed = outcome.files_indexed,
+                    pending_jobs = outcome.job_ids.len(),
+                    "watch: targeted ingest"
                 );
                 WatchFlushOutcome::Sent(remaining)
             } else {
@@ -1888,7 +1916,7 @@ fn record_watch_flush_outcome(
             if released.is_some_and(|hold| hold.refused()) {
                 tracing::info!(
                     project_id = %target.project_id,
-                    path = %target.folder_path,
+                    path_chars = target.folder_path.chars().count(),
                     "watch: ingest accepted again; sync resumed for this checkout"
                 );
             }
@@ -1970,19 +1998,19 @@ fn log_ingest_hold(target: &WatchTarget, failure: IngestFailure, streak: u32, de
     match failure {
         IngestFailure::Denied if streak == 1 => tracing::warn!(
             project_id = %target.project_id,
-            path = %target.folder_path,
+            path_chars = target.folder_path.chars().count(),
             "watch: this account has no write access to the project, so sync for this checkout is paused. Local changes stay queued; rechecking in {minutes} min or after a bridge reload"
         ),
         IngestFailure::Unauthorized if streak == 1 => tracing::warn!(
             project_id = %target.project_id,
-            path = %target.folder_path,
+            path_chars = target.folder_path.chars().count(),
             "watch: the API rejected the saved credentials, so sync is paused. Run `contextstream-mcp setup` to sign in again; rechecking in {minutes} min"
         ),
         // The person is told once by the hooks (`mcp_client::credit_hold`); the
         // log line is the first refusal of a hold only, not every recheck.
         IngestFailure::OutOfCredits if streak == 1 => tracing::warn!(
             project_id = %target.project_id,
-            path = %target.folder_path,
+            path_chars = target.folder_path.chars().count(),
             "watch: the account is out of credits, so sync for this checkout is paused. Local changes stay queued and nothing is lost; add credits or upgrade at https://contextstream.io/pricing. Rechecking in {minutes} min, then less often"
         ),
         IngestFailure::RateLimited { .. } => tracing::info!(
@@ -2315,7 +2343,7 @@ pub async fn run_watch() -> Result<()> {
                         let persisted = dirty_drain::mark_watch_force_full(&target.folder_path);
                         tracing::warn!(
                             project_id = %target.project_id,
-                            path = %path.display(),
+                            path_chars = path.as_os_str().len(),
                             persisted,
                             "watch: could not retain an exact dirty version; requiring a full rescan"
                         );
@@ -2623,7 +2651,7 @@ fn run_catch_up(queue: &mut CatchUpQueue, targets: &[WatchTarget]) {
     for folder in ready {
         let marked = dirty_drain::mark_watch_force_full(&folder);
         tracing::info!(
-            folder = %folder,
+            path_chars = folder.chars().count(),
             marked,
             "watch: scheduled one catch-up scan for a newly monitored, already indexed checkout"
         );
@@ -3132,7 +3160,7 @@ mod tests {
             project_id: pid_a(),
             workspace_id: Some(ws()),
         };
-        let params = hosted_refresh_ingest_params(&target, true);
+        let params = hosted_refresh_ingest_params(&target, true, false);
 
         assert_eq!(params.path, target.folder_path);
         assert_eq!(params.project_id, Some(target.project_id));
@@ -3142,6 +3170,46 @@ mod tests {
         assert_eq!(params.background, Some(true));
         assert_eq!(params.origin.as_deref(), Some("hosted_refresh"));
         assert_eq!(params.reroot, None);
+        assert_eq!(params.rebuild_unchanged, Some(false));
+    }
+
+    // A forced `project(action="index"|"ingest_local")` through the hosted MCP
+    // asks the server to rebuild unchanged files; a sync bridge's first
+    // refresh of a checkout is forced only to scan it completely, and must not
+    // make the account pay to embed the whole checkout again.
+    #[test]
+    fn only_a_forced_refresh_a_person_asked_for_rebuilds_unchanged_files() {
+        let claim = |force: bool, reason: Option<&str>| SyncBridgeRefreshClaim {
+            request_id: "request-1".to_string(),
+            checkout_id: "checkout-v1:44444444-4444-4444-8444-444444444444".to_string(),
+            project_id: pid_a(),
+            workspace_id: ws(),
+            lease_token: "lease-1".to_string(),
+            force,
+            reason: reason.map(str::to_string),
+            expires_at: None,
+        };
+        assert!(refresh_rebuilds_unchanged(&claim(
+            true,
+            Some("project.index")
+        )));
+        assert!(refresh_rebuilds_unchanged(&claim(
+            true,
+            Some("project.ingest_local")
+        )));
+        assert!(!refresh_rebuilds_unchanged(&claim(
+            true,
+            Some("bridge.enrollment")
+        )));
+        assert!(!refresh_rebuilds_unchanged(&claim(true, None)));
+        assert!(!refresh_rebuilds_unchanged(&claim(
+            false,
+            Some("project.index")
+        )));
+        assert!(!refresh_rebuilds_unchanged(&claim(
+            true,
+            Some("search.checkout_scope_refresh")
+        )));
     }
 
     #[test]

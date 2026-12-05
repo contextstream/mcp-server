@@ -147,6 +147,17 @@ impl IngestRootRejection {
     }
 }
 
+impl IngestRootRejection {
+    /// [`Self::message`] without the folder, for a log line.
+    pub fn log_text(&self) -> String {
+        format!(
+            "refused an ingest root because {}; set {}=1 to opt in",
+            self.reason.describe(),
+            ALLOW_BROAD_INGEST_ENV
+        )
+    }
+}
+
 impl std::fmt::Display for IngestRootRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message())
@@ -208,8 +219,12 @@ fn is_truthy(value: &str) -> bool {
 /// non-fatal warnings the caller should surface or log.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IngestRootAssessment {
-    /// Non-fatal warnings (e.g. a missing repository marker).
+    /// Non-fatal warnings (e.g. a missing repository marker). Each names the
+    /// folder, so it is for the person, not for a log line.
     pub warnings: Vec<String>,
+    /// What each warning is about, without the folder (`no_repository_marker`):
+    /// what a log line may carry.
+    pub warning_kinds: Vec<&'static str>,
 }
 
 impl IngestRootAssessment {
@@ -251,6 +266,7 @@ pub fn validate_ingest_root(
             normalized.display(),
             REPO_MARKERS.join(", ")
         ));
+        assessment.warning_kinds.push("no_repository_marker");
     }
     Ok(assessment)
 }

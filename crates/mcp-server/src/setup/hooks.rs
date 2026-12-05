@@ -1154,9 +1154,9 @@ pub fn count_claude_auto_memory_files() -> (usize, usize) {
 pub(super) fn warn_on_nonstandard_syntax(loaded: &safe_edit::LoadedConfig, path: &Path) {
     if loaded.nonstandard_syntax {
         warn!(
-            "{} contains comments or trailing commas. ContextStream preserves them, \
-             but the editor itself may not parse this file.",
-            path.display()
+            file = %path.file_name().unwrap_or_default().to_string_lossy(),
+            "a settings file contains comments or trailing commas. ContextStream preserves them, \
+             but the editor itself may not parse this file."
         );
     }
 }

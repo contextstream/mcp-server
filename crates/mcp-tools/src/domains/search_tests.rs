@@ -14494,6 +14494,64 @@ mod scope_widening_tests {
         );
     }
 
+    /// Review R2-S2, end to end: with the API's own literal check (a keyword
+    /// search finds the lines that hold its text, and no line holds the
+    /// sentence), a related project's rows that hold the name a routed
+    /// callers question asks about reach the answer. Sent the sentence, that
+    /// project answered nothing, where hybrid had given it rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_related_projects_rows_for_a_routed_callers_name_reach_the_answer() {
+        let (workspace, project, related) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let api = graph_fixture();
+        let server = RoutedServer::spawn_concurrent(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}/working-set")) {
+                return (
+                    200,
+                    json!({"primary": {"project_id": project, "project_name": "p"},
+                           "related": [{"project_id": related, "project_name": "gateway"}]})
+                    .to_string(),
+                );
+            }
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/graph/") && line.contains("/status") {
+                return (200, api.status("running"));
+            }
+            if line.contains("/search/keyword") {
+                let sent: Value = serde_json::from_str(body).unwrap_or_default();
+                if sent["query"] != "handle_request" {
+                    return (200, json!({"results": [], "total": 0}).to_string());
+                }
+                let (path, content) = if sent["project_id"] == json!(related.to_string()) {
+                    (
+                        "src/proxy.rs",
+                        "    let reply = handle_request(req).await?;",
+                    )
+                } else {
+                    ("src/server.rs", "    handle_request(&mut conn)?;")
+                };
+                let row = json!({"id": path, "file_path": path, "start_line": 12,
+                                 "content": content, "score": 0.9,
+                                 "metadata": {"literal_match": "exact"}});
+                return (200, json!({"results": [row], "total": 1}).to_string());
+            }
+            if line.contains("/search/") {
+                return (200, json!({"results": [], "total": 0}).to_string());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        let take = take(&tool, &server, json!({"query": "who calls handle_request"})).await;
+        assert!(take.text.contains("src/server.rs"), "{}", take.text);
+        assert!(
+            take.text
+                .contains("let reply = handle_request(req).await?;"),
+            "the related project's row is in the answer: {}",
+            take.text
+        );
+    }
+
     /// Review R-S1: a keyword search that finds nothing retries by meaning
     /// for a question routed by meaning; a routed callers question kept that
     /// retry only while it went to hybrid. It keeps it: when the name is in

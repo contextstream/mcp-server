@@ -9814,7 +9814,7 @@ mod scope_widening_tests {
             "{text}"
         );
         let header_at = text
-            .find("5 of 32 results for \"handle_upload\" (keyword, 21 ms)\n")
+            .find("5 of 32 results (keyword, 21 ms)\n")
             .unwrap_or_else(|| panic!("{text}"));
         let first_row_at = text
             .find("src/upload/part_1.rs:10")
@@ -17343,7 +17343,7 @@ mod scope_widening_tests {
         assert!(wire <= 1_500, "{wire} bytes: {text}\n{structured}");
         assert!(
             text.starts_with(
-                "5 of 19 results for \"GetUserByName\" (keyword, 20 ms)\n1. models/user/user.go:1164 100%\n2. routers/api/v1/user/helper.go:15 67%\n"
+                "5 of 19 results (keyword, 20 ms)\n1. models/user/user.go:1164 100%\n2. routers/api/v1/user/helper.go:15 67%\n"
             ),
             "{text}"
         );
@@ -17897,11 +17897,15 @@ mod scope_widening_tests {
             ),
             "{text}"
         );
+        // An exhaustive answer's count sentence keeps the query: its first
+        // line is also where its rest is said.
         let text = ask(json!({"query": "quasar_tune", "mode": "exhaustive",
                               "output_format": "minimal"}))
         .await;
-        assert!(text.starts_with("1 result (exhaustive, 57 ms)"), "{text}");
-        assert!(!text.contains("\"quasar_tune\""), "{text}");
+        assert!(
+            text.starts_with("1 result for \"quasar_tune\" (exhaustive, 57 ms)"),
+            "{text}"
+        );
 
         let question = "where is the api handler for users defined";
         let text = ask(json!({"query": question, "mode": "semantic",
@@ -23311,11 +23315,11 @@ mod strict_answer_tests {
             strict_search_structured(complete_answer(), &answer(SearchMode::Keyword, None));
         assert_eq!(
             compact,
+            // No query (the call holds it) and no time taken (the text's
+            // first line says it).
             json!({
                 "has_more": true,
                 "next_offset": 2,
-                "query": "handle_upload",
-                "query_time_ms": 21,
                 "results": [
                     {"file_path": "src/a.rs", "start_line": 10},
                     {"file_path": "src/b.rs", "start_line": 20},
@@ -23680,10 +23684,7 @@ mod strict_answer_tests {
         count["has_more"] = json!(false);
         let compact =
             strict_search_structured(count, &answer(SearchMode::Exhaustive, Some("count")));
-        assert_eq!(
-            compact,
-            json!({"count": 9, "query": "handle_upload", "query_time_ms": 21})
-        );
+        assert_eq!(compact, json!({"count": 9}));
 
         // A paths answer with no path is an empty list of paths, not rows.
         let none = strict_search_structured(
@@ -23700,10 +23701,7 @@ mod strict_answer_tests {
         total_only["has_more"] = json!(false);
         let compact =
             strict_search_structured(total_only, &answer(SearchMode::Exhaustive, Some("count")));
-        assert_eq!(
-            compact,
-            json!({"count": 9, "query": "handle_upload", "query_time_ms": 21})
-        );
+        assert_eq!(compact, json!({"count": 9}));
     }
 
     #[test]
@@ -24419,7 +24417,7 @@ mod strict_answer_tests {
                 {"file_path": "src/b.rs", "start_line": 20, "score": 0.6675},
             ])
         );
-        assert_eq!(minimal["query_time_ms"], 21);
+        assert!(minimal.get("query_time_ms").is_none(), "{minimal}");
         assert_eq!(minimal["total"], 9);
         assert_eq!(minimal["next_offset"], 2);
 

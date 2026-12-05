@@ -2565,7 +2565,6 @@ struct PreparedRequest {
     config: Config,
     auth: Option<AuthOverride>,
     api_path: String,
-    url: String,
     options: RequestOptions,
     is_write: bool,
     resend_unsafe: bool,
@@ -5871,7 +5870,6 @@ impl ContextStreamClient {
             config,
             auth,
             api_path,
-            url,
             options,
             is_write,
             resend_unsafe,
@@ -5891,35 +5889,39 @@ impl ContextStreamClient {
             config,
             auth,
             api_path,
-            url,
             options,
             is_write,
             resend_unsafe,
             review_cred_only,
             capture_route,
         } = request;
-        // Captured text, the caller's own and personal ones included, is
-        // kept out of the logs: its size is logged, and an error the API
-        // answers it with by its status and code.
+        // A request is logged by its path without the query string, and its
+        // body by its size: a GET's query string and a body carry what
+        // someone searched with or asked (a search's query, context's
+        // message, captured text, a file's content). An error the API answers
+        // is logged by its status and code, since it can repeat them.
         let capture = capture_route && body.is_some();
         let effective_auth = auth.as_ref();
+        let route = api_path
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .to_string();
 
         // Add body
         if let Some(ref b) = body {
             if review_cred_only {
-                debug!("{} (review-credential mode)", api_path);
-            } else if capture {
+                debug!("{} (review-credential mode)", route);
+            } else {
                 debug!(
                     "{} body: {} bytes",
-                    url,
+                    route,
                     serde_json::to_vec(b).map_or(0, |bytes| bytes.len())
                 );
-            } else if let Ok(body_json) = serde_json::to_value(b) {
-                debug!("{} body: {}", url, body_json);
             }
             req = req.json(b);
         } else {
-            debug!("{} (no body)", url);
+            debug!("{} (no body)", route);
         }
 
         // Default 30s for most API calls; 10s for agent writes. Long-running
@@ -6081,12 +6083,12 @@ impl ContextStreamClient {
             let error = self
                 .parse_error_for_mode(response, review_cred_only, capture)
                 .await;
-            if capture {
-                // An API's refusal can repeat the captured text it refuses.
-                debug!("Error response for {}: {} {:?}", url, status, error.code());
-            } else {
-                debug!("Error response: {:?}", error);
-            }
+            debug!(
+                "Error response for {}: {} {:?}",
+                route,
+                status,
+                error.code()
+            );
 
             // A resend whose first attempt is still running is answered 409
             // after a short wait: ask again with the same key, and if it is

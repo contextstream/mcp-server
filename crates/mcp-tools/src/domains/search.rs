@@ -20128,6 +20128,7 @@ impl SearchTool {
         crate::domains::scope::log_mcp_request(
             "search",
             &format!("search_{}", executed_mode.as_str()),
+            executed_mode.as_str(),
             workspace_id,
             resolved_project_id,
             &input.query,

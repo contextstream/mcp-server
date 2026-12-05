@@ -23338,6 +23338,28 @@ mod strict_answer_tests {
         }
     }
 
+    /// The API answers a keyword search from its text match
+    /// (`postgres_ilike_fallback`) both when the ranking had no row and when
+    /// the ranking could not be read at all (its BM25 leg failed: the index
+    /// unreachable or missing). A reason part that names the failure beside
+    /// the text match is said in every compact format, so naming it in the
+    /// API is all it takes for the failure to reach the caller.
+    #[test]
+    fn a_failed_ranking_named_beside_the_text_match_is_said() {
+        for format in [None, Some("minimal"), Some("paths"), Some("count")] {
+            let mut failed = complete_answer();
+            failed["fallback_used"] = json!(true);
+            failed["fallback_reason"] = json!("bm25_unavailable+postgres_ilike_fallback");
+            let compact = strict_search_structured(failed, &answer(SearchMode::Keyword, format));
+            assert_eq!(compact["fallback_used"], true, "{format:?}: {compact}");
+            assert_eq!(
+                strict_trust_notices(&compact),
+                ["[FALLBACK] The server answered from a fallback (bm25_unavailable+postgres_ilike_fallback)."],
+                "{format:?}"
+            );
+        }
+    }
+
     /// `minimal` and `paths` are places only: no echo of the query, no graph
     /// alerts, a routine literal account cut to its counts (with what lies
     /// outside the index), a `minimal` score to three significant digits.

@@ -4975,6 +4975,7 @@ mod tests {
             mcp_types::config::Toolset::Light,
             mcp_types::config::Toolset::Standard,
             mcp_types::config::Toolset::Complete,
+            mcp_types::config::Toolset::Lean,
         ] {
             for consolidated_mode in [true, false] {
                 for (router_mode, tool_surface_profile) in [
@@ -5134,6 +5135,67 @@ mod tests {
             serde_json::to_vec_pretty(&surfaces).expect("serialize surfaces"),
         )
         .expect("write tool surfaces");
+    }
+
+    /// Ticket f2ef22bd: the lean toolset (opt-in, `CONTEXTSTREAM_TOOLSET=lean`
+    /// or the header `X-ContextStream-Toolset: lean`) lists what an agent's
+    /// session calls. Claude Code lists the name of every tool it does not
+    /// load in each model call: 41 names in the measured sessions of the hosted
+    /// `complete` toolset.
+    #[test]
+    fn the_lean_toolset_lists_what_a_session_calls() {
+        let lean = |consolidated_mode: bool| {
+            listed_names(&contextstream_tools_list(
+                &test_registry(Config {
+                    toolset: mcp_types::config::Toolset::Lean,
+                    consolidated_mode,
+                    ..Config::default()
+                }),
+                None,
+            ))
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+        };
+        let complete = listed_names(&contextstream_tools_list(
+            &test_registry(Config {
+                toolset: mcp_types::config::Toolset::Complete,
+                consolidated_mode: true,
+                ..Config::default()
+            }),
+            None,
+        ))
+        .len();
+        for consolidated_mode in [true, false] {
+            let names = lean(consolidated_mode);
+            for always in ALWAYS_LOADED_TOOLS {
+                assert!(
+                    names.iter().any(|name| name == always),
+                    "{always}: {names:?}"
+                );
+            }
+            for needed in [
+                "memory_read",
+                "session_read",
+                "memory",
+                "session",
+                "entity",
+                "graph_read",
+                "help",
+            ] {
+                assert!(
+                    names.iter().any(|name| name == needed),
+                    "{needed}: {names:?}"
+                );
+            }
+            assert!(names.len() <= 20, "{} tools: {names:?}", names.len());
+            println!(
+                "lean (consolidated {consolidated_mode}): {} tools, complete: {complete}: {names:?}",
+                names.len()
+            );
+        }
+        assert!(complete > 30, "{complete}");
+        assert_eq!("lean".parse(), Ok(mcp_types::config::Toolset::Lean));
     }
 
     /// The definition of each tool loaded from the start (name, description

@@ -8472,22 +8472,25 @@ mod duplicate_collapse_output_tests {
     fn text_rendering_says_also_in_n_other_files() {
         let item = search_result(collapsed_row(5, copy_locations()));
 
+        // The row's code comes first, under its place; its copies are its
+        // last line, never where its code starts.
         let full = format_result_line(1, &item, true);
-        assert!(
-            full.starts_with(&format!(
-                "1. {REPRESENTATIVE}:127 [python] 100%\n   identical chunk also in 5 other files: {}, {}, {}, +2 more\n",
+        assert_eq!(
+            full,
+            format!(
+                "1. {REPRESENTATIVE}:127 [python] 100%\n   def request(self, method, path, body=None):\n       ...\n   identical chunk also in 5 other files: {}, {}, {}, +2 more\n",
                 expected_compact_labels()[0],
                 expected_compact_labels()[1],
                 expected_compact_labels()[2],
-            )),
-            "{full}"
+            ),
         );
 
+        // A row without its code says its copies on its own line.
         let minimal = format_result_line(1, &item, false);
         assert_eq!(
             minimal,
             format!(
-                "1. {REPRESENTATIVE}:127 [python] 100%\n   identical chunk also in 5 other files\n"
+                "1. {REPRESENTATIVE}:127 [python] 100% (identical chunk also in 5 other files)\n"
             )
         );
 
@@ -8505,18 +8508,18 @@ mod duplicate_collapse_output_tests {
             ],
         ));
         assert!(format_result_line(1, &same_file, false)
-            .contains("identical chunk also in 2 other locations\n"));
+            .contains("(identical chunk also in 2 other locations)\n"));
 
         // On a hosted session the result itself is rooted at the checkout
         // while the API lists its copies repo-relative.
         let mut rooted = same_file.clone();
         rooted.file_path = Some(format!("/srv/checkouts/acme-web/{REPRESENTATIVE}"));
         assert!(format_result_line(1, &rooted, false)
-            .contains("identical chunk also in 2 other locations\n"));
+            .contains("(identical chunk also in 2 other locations)\n"));
         let mut rooted_distinct = item.clone();
         rooted_distinct.file_path = rooted.file_path.clone();
         assert!(format_result_line(1, &rooted_distinct, false)
-            .contains("identical chunk also in 5 other files\n"));
+            .contains("(identical chunk also in 5 other files)\n"));
 
         let plain = search_result(plain_row(1));
         assert!(!format_result_line(1, &plain, true).contains("identical chunk"));
@@ -19098,6 +19101,440 @@ mod scope_widening_tests {
                 structured["literal_match"].get("statement").is_none(),
                 "{format}: {structured}"
             );
+        }
+    }
+
+    /// The mock API of the answer-size tests below: five keyword rows for
+    /// `GetUserByName`, a keyword miss for `ZzQxNoSuchIdentifier9713`, one
+    /// exhaustive line for `quasar_tune` and an exhaustive miss for
+    /// `QvZkNoSuchToken58217`, each literal account in the API's routine
+    /// wording and flagged so.
+    fn answer_size_server(project: Uuid, workspace: Uuid) -> RoutedServer {
+        RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if !line.contains("/search/") {
+                return (404, json!({"error": "not found"}).to_string());
+            }
+            let answer = if body.contains("ZzQxNoSuchIdentifier9713") {
+                json!({
+                    "results": [], "paths": [], "total": 0, "query_time_ms": 25,
+                    "literal_match": {"found": false, "complete": true, "lines": 0, "files": 0,
+                        "case_sensitive": true, "whole_query": true, "routine": true,
+                        "text": "ZzQxNoSuchIdentifier9713",
+                        "statement": "Every committed indexed file was checked, like `git grep -F -n`. No indexed file contains this text, exactly or ignoring case."},
+                })
+            } else if body.contains("QvZkNoSuchToken58217") {
+                json!({
+                    "results": [], "total": 0, "query_time_ms": 50,
+                    "fallback_used": false, "fallback_reason": "exact_literal",
+                    "literal_match": {"found": false, "complete": true, "lines": 0, "files": 0,
+                        "case_sensitive": true, "whole_query": true, "routine": true,
+                        "text": "QvZkNoSuchToken58217",
+                        "statement": "Every committed indexed file was checked, like `git grep -F -n`. No indexed file contains this text, exactly or ignoring case."},
+                })
+            } else if body.contains("WidgetRegistry") {
+                // Rows with their code, by meaning: none holds the words
+                // (`WidgetRegistryMixed`: the first does).
+                let code = "func addDefaultHeaders(req *http.Request, secret []byte) error {\n\tvar signatureSHA1 string\n\tvar signatureSHA256 string\n\tif len(secret) > 0 {\n\t\tsig1 := hmac.New(sha1.New, secret)\n\t\tsig256 := hmac.New(sha256.New, secret)\n\t}\n\treturn nil\n}";
+                let first_check = if body.contains("WidgetRegistryMixed") {
+                    json!({"literal_match": "fragment"})
+                } else {
+                    json!({"literal_match": "none", "literal_verified": false})
+                };
+                json!({
+                    "results": [
+                        {"id": "", "file_path": "services/webhook/deliver.go", "start_line": 96,
+                         "breadcrumb": "services > webhook > deliver.go > fn addDefaultHeaders",
+                         "content": code, "score": 0.800000011920929, "metadata": first_check},
+                        {"id": "", "file_path": "models/git/protected_branch.go", "start_line": 196,
+                         "breadcrumb": "models > git > protected_branch.go",
+                         "content": code, "score": 0.5924242734909058,
+                         "metadata": {"literal_match": "none", "literal_verified": false}},
+                        {"id": "", "file_path": "routers/web/repo/setting/webhook.go", "start_line": 346,
+                         "breadcrumb": "Webhook settings > giteaHookParams",
+                         "content": code, "score": 0.31, "metadata": null},
+                    ],
+                    "total": 3, "query": "WidgetRegistry", "query_time_ms": 33,
+                })
+            } else if body.contains("quasar_tune") {
+                json!({
+                    "results": [
+                        {"location": "src/a.rs:3", "file_path": "src/a.rs", "start_line": 3,
+                         "snippet": "    let n = quasar_tune();", "score": 1.0},
+                    ],
+                    "total": 1, "query_time_ms": 57,
+                    "fallback_used": false, "fallback_reason": "exact_literal",
+                    "literal_match": {"found": true, "complete": true, "lines": 1, "files": 1,
+                        "case_sensitive": true, "whole_query": true, "routine": true,
+                        "text": "quasar_tune",
+                        "statement": "Every committed indexed file was checked, like `git grep -F -n`. 1 line(s) in 1 file(s) contain the text exactly (case-sensitive); one row per matching line, with its true line number."},
+                })
+            } else {
+                let rows = [
+                    ("models/user/user.go", 1164, 1.0),
+                    ("routers/api/v1/user/helper.go", 15, 0.6675366163253784),
+                    ("routers/web/user/avatar.go", 29, 0.6596662402153015),
+                    ("routers/api/packages/chef/auth.go", 106, 0.6544752717018127),
+                    ("services/auth/reverseproxy.go", 62, 0.6645219326019287),
+                ];
+                let results: Vec<Value> = rows
+                    .iter()
+                    .map(|(path, line, score)| {
+                        json!({"id": "", "file_path": path, "start_line": line, "score": score,
+                               "content": "func GetUserByName(ctx context.Context, name string) (*User, error) {",
+                               "metadata": {"literal_match": "exact"}})
+                    })
+                    .collect();
+                json!({
+                    "results": results, "total": 19, "has_more": true, "next_offset": 5,
+                    "query": "GetUserByName", "query_time_ms": 20,
+                    "literal_match": {"found": true, "complete": true, "lines": 74, "files": 55,
+                        "case_sensitive": true, "whole_query": true, "routine": true,
+                        "text": "GetUserByName",
+                        "statement": "Every committed indexed file was checked, like `git grep -F -n`. 74 line(s) in 55 file(s) contain the text exactly (case-sensitive); rows that contain it come first (metadata.literal_match), then files the ranking missed, then rows without it (score below 0.5)."},
+                })
+            };
+            (200, answer.to_string())
+        }))
+    }
+
+    /// A `minimal`, `paths` or `count` answer, and an exhaustive or refactor
+    /// answer of lines, goes out as its text alone: Claude Code, VS Code and
+    /// Codex hand the model the structured part whenever there is one, and
+    /// the text of such an answer already holds every row, the paging, the
+    /// literal account and every caveat. stdio has always sent it so. An
+    /// answer of rows with their code keeps its structured part (it holds
+    /// more of each row's code than the text's preview), and so does the
+    /// complete answer (`explain: true`, `full`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_of_places_or_lines_goes_out_as_its_text_alone() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = answer_size_server(project, workspace);
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let ask = |arguments: Value| {
+            let tool = &tool;
+            async move {
+                mcp_client::run_with_auth_override(key_only_auth(), || tool.execute(arguments))
+                    .await
+                    .expect("the search answers")
+            }
+        };
+        let http = |result: &ToolResult| {
+            crate::wire_tokens::tool_result_payload(
+                result,
+                &crate::wire_tokens::WireResponseContext::http_jsonrpc(
+                    Some(json!(1)),
+                    Some("Searching ContextStream index".to_string()),
+                    Some("\u{2315}".to_string()),
+                ),
+            )
+        };
+        let text_alone = [
+            json!({"query": "GetUserByName", "mode": "keyword", "output_format": "minimal", "limit": 5}),
+            json!({"query": "GetUserByName", "mode": "keyword", "output_format": "paths", "limit": 5}),
+            json!({"query": "GetUserByName", "mode": "keyword", "output_format": "count"}),
+            json!({"query": "ZzQxNoSuchIdentifier9713", "mode": "keyword", "output_format": "paths"}),
+            json!({"query": "quasar_tune", "mode": "exhaustive"}),
+            json!({"query": "QvZkNoSuchToken58217", "mode": "exhaustive"}),
+            json!({"query": "quasar_tune", "mode": "refactor", "output_format": "paths"}),
+        ];
+        for arguments in text_alone {
+            let result = ask(arguments.clone()).await;
+            assert!(
+                result.text_is_the_answer(),
+                "{arguments}: {}",
+                text_of(&result)
+            );
+            let payload = http(&result);
+            assert!(
+                payload.get("structuredContent").is_none(),
+                "{arguments}: {payload}"
+            );
+            assert!(!text_of(&result).is_empty(), "{arguments}");
+        }
+        // The size bar on the wire, now that the text is all of it.
+        let minimal = ask(json!({"query": "GetUserByName", "mode": "keyword",
+                                 "output_format": "minimal", "limit": 5}))
+        .await;
+        let wire = gateway_wire_bytes(&minimal);
+        assert!(wire <= 700, "{wire} bytes: {}", text_of(&minimal));
+        let miss = ask(
+            json!({"query": "ZzQxNoSuchIdentifier9713", "mode": "keyword",
+                              "output_format": "paths"}),
+        )
+        .await;
+        let wire = gateway_wire_bytes(&miss);
+        assert!(wire <= 320, "{wire} bytes: {}", text_of(&miss));
+
+        let keeps_its_structured_part = [
+            json!({"query": "GetUserByName", "mode": "keyword"}),
+            json!({"query": "GetUserByName", "mode": "keyword", "output_format": "minimal",
+                   "limit": 5, "explain": true}),
+            json!({"query": "GetUserByName", "mode": "keyword", "output_format": "full"}),
+            json!({"query": "quasar_tune", "mode": "exhaustive", "explain": true}),
+        ];
+        for arguments in keeps_its_structured_part {
+            let result = ask(arguments.clone()).await;
+            assert!(!result.text_is_the_answer(), "{arguments}");
+            assert!(
+                http(&result)["structuredContent"].is_object(),
+                "{arguments}: {}",
+                http(&result)
+            );
+        }
+    }
+
+    /// An exhaustive answer of lines whose literal account is routine says
+    /// it in the short line a `minimal` answer uses (its counts, and that
+    /// every indexed file was checked), and a routine miss in one line. The
+    /// complete answer keeps the API's statement.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_of_lines_says_a_routine_literal_account_in_one_short_line() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = answer_size_server(project, workspace);
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let ask = |arguments: Value| {
+            let tool = &tool;
+            async move {
+                let result =
+                    mcp_client::run_with_auth_override(key_only_auth(), || tool.execute(arguments))
+                        .await
+                        .expect("the search answers");
+                text_of(&result)
+            }
+        };
+        let text = ask(json!({"query": "quasar_tune", "mode": "exhaustive"})).await;
+        assert!(
+            text.contains("src/a.rs:3  let n = quasar_tune();\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "[LITERAL] 1 line(s) in 1 file(s) contain the text; every indexed file was checked.\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("git grep"), "{text}");
+        let text = ask(json!({"query": "QvZkNoSuchToken58217", "mode": "exhaustive"})).await;
+        assert!(
+            text.starts_with("No results (exhaustive, 50 ms): no indexed file has it.\n"),
+            "{text}"
+        );
+        for absent in ["[LITERAL]", "No literal matches", "git grep"] {
+            assert!(!text.contains(absent), "{absent} in {text}");
+        }
+        let text =
+            ask(json!({"query": "quasar_tune", "mode": "exhaustive", "explain": true})).await;
+        assert!(text.contains("like `git grep -F -n`"), "{text}");
+    }
+
+    /// The header of an answer that goes out as its text alone does not
+    /// repeat the caller's query, and a routine switch from semantic to
+    /// hybrid is said by the mode the header names, not by a note. An
+    /// answer of rows with their code keeps both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_header_of_a_text_answer_names_no_query_and_no_routine_switch() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = answer_size_server(project, workspace);
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let ask = |arguments: Value| {
+            let tool = &tool;
+            async move {
+                let result =
+                    mcp_client::run_with_auth_override(key_only_auth(), || tool.execute(arguments))
+                        .await
+                        .expect("the search answers");
+                text_of(&result)
+            }
+        };
+        let text = ask(json!({"query": "GetUserByName", "mode": "keyword",
+                              "output_format": "minimal", "limit": 5}))
+        .await;
+        assert!(
+            text.starts_with(
+                "5 of 19 results (keyword, 20 ms)\n1. models/user/user.go:1164 100%\n"
+            ),
+            "{text}"
+        );
+        let text = ask(json!({"query": "quasar_tune", "mode": "exhaustive"})).await;
+        assert!(text.starts_with("1 result (exhaustive, 57 ms)"), "{text}");
+        assert!(!text.contains("\"quasar_tune\""), "{text}");
+
+        let question = "where is the api handler for users defined";
+        let text = ask(json!({"query": question, "mode": "semantic",
+                              "output_format": "minimal", "limit": 5}))
+        .await;
+        assert!(text.contains("(hybrid, 20 ms)"), "{text}");
+        assert!(!text.contains("Semantic mode query looked like"), "{text}");
+        assert!(!text.contains(question), "{text}");
+        // Rows with their code keep the query and the note.
+        let text = ask(json!({"query": question, "mode": "semantic", "limit": 5})).await;
+        assert!(text.contains(question), "{text}");
+        assert!(text.contains("Semantic mode query looked like"), "{text}");
+    }
+
+    /// A compact answer of rows with their code keeps its structured part,
+    /// without what says nothing a caller acts on: the caller's query and the
+    /// time taken (the text's header says both), a row's mark that it lacks
+    /// the words when no row of the page holds them (rows found by meaning),
+    /// a score's digits past the fourth, and the part of a breadcrumb that
+    /// repeats the row's path. The complete answer keeps all of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rows_with_their_code_carry_no_routine_keys() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = answer_size_server(project, workspace);
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let ask = |arguments: Value| {
+            let tool = &tool;
+            async move {
+                let result =
+                    mcp_client::run_with_auth_override(key_only_auth(), || tool.execute(arguments))
+                        .await
+                        .expect("the search answers");
+                assert!(!result.text_is_the_answer(), "{}", text_of(&result));
+                result
+                    .structured_content
+                    .clone()
+                    .expect("structured answer")
+            }
+        };
+        let structured = ask(json!({"query": "WidgetRegistry", "mode": "hybrid"})).await;
+        for absent in ["query", "query_time_ms", "structured_budget"] {
+            assert!(structured.get(absent).is_none(), "{absent} in {structured}");
+        }
+        let rows = structured["results"].as_array().expect("rows");
+        assert_eq!(rows.len(), 3, "{structured}");
+        assert_eq!(
+            rows[0]["breadcrumb"], "fn addDefaultHeaders",
+            "{structured}"
+        );
+        assert!(rows[1].get("breadcrumb").is_none(), "{structured}");
+        assert_eq!(rows[2]["breadcrumb"], "Webhook settings > giteaHookParams");
+        assert_eq!(rows[0]["score"], 0.8, "{structured}");
+        assert_eq!(rows[1]["score"], 0.5924, "{structured}");
+        for row in rows {
+            assert!(row.get("metadata").is_none(), "{row}");
+            assert!(row["content"].as_str().unwrap().contains("sig256"), "{row}");
+        }
+        // Where a row of the page holds the words, the others' mark tells
+        // them apart, once.
+        let structured = ask(json!({"query": "WidgetRegistryMixed", "mode": "hybrid"})).await;
+        let rows = structured["results"].as_array().expect("rows");
+        assert_eq!(
+            rows[0]["metadata"],
+            json!({"literal_match": "fragment"}),
+            "{structured}"
+        );
+        assert_eq!(
+            rows[1]["metadata"],
+            json!({"literal_match": "none"}),
+            "{structured}"
+        );
+        assert!(rows[2].get("metadata").is_none(), "{structured}");
+        // The complete answer.
+        let complete =
+            ask(json!({"query": "WidgetRegistry", "mode": "hybrid", "explain": true})).await;
+        assert_eq!(complete["query"], "WidgetRegistry", "{complete}");
+        let rows = complete["results"].as_array().expect("rows");
+        assert_eq!(
+            rows[0]["breadcrumb"],
+            "services > webhook > deliver.go > fn addDefaultHeaders"
+        );
+        assert_eq!(rows[0]["score"], 0.800000011920929);
+    }
+
+    /// The structured budget's report is said only when it left rows out;
+    /// a cut of row text shows in the rows themselves.
+    #[test]
+    fn a_compact_answer_reports_its_budget_only_when_rows_were_left_out() {
+        let mut cut = json!({"results": [], "structured_budget": {"applied": true,
+            "byte_limit": 16000, "bytes_before": 16001, "bytes_after": 12082,
+            "result_rows_omitted": 0}});
+        drop_routine_budget_report(&mut cut);
+        assert!(cut.get("structured_budget").is_none(), "{cut}");
+        let mut left_out = json!({"results": [], "structured_budget": {"applied": true,
+            "byte_limit": 16000, "bytes_before": 30000, "bytes_after": 15900,
+            "result_rows_omitted": 4}});
+        drop_routine_budget_report(&mut left_out);
+        assert_eq!(left_out["structured_budget"]["result_rows_omitted"], 4);
+    }
+
+    /// With the full-code-rows setting (a gateway setting, or a header per
+    /// connection), a compact answer's first rows carry all of their code
+    /// and later rows the short preview the text shows; every row keeps its
+    /// place. Off by default; the complete answer is never cut.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn later_rows_carry_a_preview_when_the_setting_says_so() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = answer_size_server(project, workspace);
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let ask = |arguments: Value, rows: Option<usize>| {
+            let tool = &tool;
+            async move {
+                let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                    mcp_client::run_with_config_override(
+                        mcp_types::config::ConfigOverride {
+                            search_full_code_rows: rows,
+                            ..Default::default()
+                        },
+                        || tool.execute(arguments),
+                    )
+                })
+                .await
+                .expect("the search answers");
+                result
+                    .structured_content
+                    .clone()
+                    .expect("structured answer")
+            }
+        };
+        let preview = "func addDefaultHeaders(req *http.Request, secret []byte) error {\n\tvar signatureSHA1 string\n\tvar signatureSHA256 string\n\tif len(secret) > 0 {";
+        let structured = ask(
+            json!({"query": "WidgetRegistry", "mode": "hybrid"}),
+            Some(1),
+        )
+        .await;
+        let rows = structured["results"].as_array().expect("rows");
+        assert_eq!(rows.len(), 3, "{structured}");
+        assert!(
+            rows[0]["content"].as_str().unwrap().contains("sig256"),
+            "{structured}"
+        );
+        assert_eq!(rows[1]["content"], preview, "{structured}");
+        assert_eq!(rows[2]["content"], preview, "{structured}");
+        assert_eq!(rows[2]["start_line"], 346);
+        // Off: every row all of it.
+        for off in [None, Some(0)] {
+            let structured = ask(json!({"query": "WidgetRegistry", "mode": "hybrid"}), off).await;
+            for row in structured["results"].as_array().expect("rows") {
+                assert!(row["content"].as_str().unwrap().contains("sig256"), "{row}");
+            }
+        }
+        // The complete answer is never cut.
+        let complete = ask(
+            json!({"query": "WidgetRegistry", "mode": "hybrid", "explain": true}),
+            Some(1),
+        )
+        .await;
+        for row in complete["results"].as_array().expect("rows") {
+            assert!(row["content"].as_str().unwrap().contains("sig256"), "{row}");
         }
     }
 

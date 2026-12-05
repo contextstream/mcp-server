@@ -17368,7 +17368,7 @@ mod scope_widening_tests {
                 )
             })
             .collect();
-        assert_eq!(structured["results"][1]["score"], 0.668, "{structured}");
+        assert_eq!(structured["results"][1]["score"], 0.6675, "{structured}");
         places.sort();
         let mut sent: Vec<(String, i64)> = rows
             .iter()
@@ -23362,7 +23362,7 @@ mod strict_answer_tests {
             "postgres_ilike_fallback",
             " bm25_identifier_local_expansion + result_deduplication ",
         ] {
-            assert!(fallback_is_routine(Some(routine)), "{routine}");
+            assert!(fallback_is_routine(Some(routine), false), "{routine}");
         }
         for said in [
             "lexical_index_unavailable",
@@ -23372,9 +23372,16 @@ mod strict_answer_tests {
             "literal_fragment",
             "",
         ] {
-            assert!(!fallback_is_routine(Some(said)), "{said}");
+            assert!(!fallback_is_routine(Some(said), false), "{said}");
         }
-        assert!(!fallback_is_routine(None));
+        assert!(!fallback_is_routine(None, false));
+        // The text match is routine on a miss only.
+        assert!(fallback_is_routine(Some("postgres_identifier_hedge"), true));
+        assert!(!fallback_is_routine(Some("postgres_ilike_fallback"), true));
+        assert!(!fallback_is_routine(
+            Some("bm25_identifier_local_expansion+postgres_ilike_fallback"),
+            true
+        ));
 
         for format in [None, Some("minimal"), Some("paths"), Some("count")] {
             let mut complete = complete_answer();
@@ -23523,7 +23530,7 @@ mod strict_answer_tests {
 
     /// `minimal` and `paths` are places only: no echo of the query, no graph
     /// alerts, a routine literal account cut to its counts (with what lies
-    /// outside the index), a `minimal` score to three significant digits.
+    /// outside the index), a `minimal` score to four significant digits.
     /// `count` leaves the alerts out too; the default answer keeps all of it.
     #[test]
     fn a_places_answer_is_strict() {
@@ -23561,7 +23568,7 @@ mod strict_answer_tests {
             minimal["results"],
             json!([
                 {"file_path": "src/a.rs", "start_line": 10, "score": 1.0},
-                {"file_path": "src/b.rs", "start_line": 20, "score": 0.668},
+                {"file_path": "src/b.rs", "start_line": 20, "score": 0.6675},
             ])
         );
         assert_eq!(minimal["query_time_ms"], 21);
@@ -23757,19 +23764,27 @@ mod strict_answer_tests {
     }
 
     #[test]
-    fn a_minimal_score_has_three_significant_digits() {
-        assert_eq!(places_score(0.6675366163253784), 0.668);
+    fn a_minimal_score_has_four_significant_digits() {
+        assert_eq!(places_score(0.6675366163253784), 0.6675);
         assert_eq!(places_score(1.0), 1.0);
         assert_eq!(places_score(0.4900000095367432), 0.49);
-        // Rank-fusion scores stay apart.
+        // Neighbouring scores stay apart, rank-fusion scores too.
+        assert_ne!(places_score(0.42787), places_score(0.42779));
+        assert_ne!(places_score(0.9997), places_score(1.0));
         assert_eq!(places_score(0.0163), 0.0163);
-        assert_eq!(places_score(0.01584), 0.0158);
-        assert_eq!(places_score(12.3456), 12.3);
+        assert_eq!(places_score(0.01584), 0.01584);
+        assert_eq!(places_score(12.3456), 12.35);
         assert_eq!(places_score(0.0), 0.0);
-        assert_eq!(
-            serde_json::to_string(&json!(places_score(0.24337905645370483))).unwrap(),
-            "0.243"
-        );
+        for (score, written) in [
+            (0.24337905645370483, "0.2434"),
+            (12345.6, "12350.0"),
+            (123.456789, "123.5"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&json!(places_score(score))).unwrap(),
+                written
+            );
+        }
     }
 
     /// The lines of a places answer: the literal account in one line, a miss

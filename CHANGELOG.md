@@ -1,7 +1,15 @@
 # Changelog
 
-## Unreleased
+## 1.0.152
 
+- **Upgrading a system-wide install.** A copy in a folder that belongs to root, such as an editor's `/usr/local/bin/contextstream-mcp`, stays on 1.0.151 until you update it, because the background auto-update never uses sudo. To update it, run this once in a terminal:
+
+  ```sh
+  curl -fsSL https://contextstream.io/scripts/mcp.sh | CONTEXTSTREAM_INSTALL_DIR=/usr/local/bin bash -s -- --sudo
+  ```
+
+  From 1.0.152 on, `contextstream-mcp update --sudo` does the same.
+- **CI scripts should run plain `contextstream-mcp update`.** Without `--sudo` it never uses sudo: it installs into the folder the running binary lives in, and when that folder belongs to root it installs nothing and exits with status 3.
 - **A `minimal` or `paths` search answer is its places, and about a third smaller.** A five-row `minimal` answer was 1.5 to 2.9 KB and a `paths` answer with no row 0.9 to 1.5 KB, much of it notes that said nothing was wrong. On a project with no related projects or linked workspaces, five rows now take about 1.0 to 1.4 KB and a miss under 400 bytes. On a project with related projects and a linked workspace, whose notes on those sources stay, a miss takes about 0.6 to 0.8 KB and ten `minimal` rows about 2.3 KB. No row the API sends is left out, and each keeps its place.
   - A fallback is said only when it is one. The API reports the ordinary ways it makes an answer as fallbacks: the exact scan answered an identifier before the ranking (`postgres_identifier_hedge`), the text match ran because the ranking had no row (`postgres_ilike_fallback`), rows that hold the text were added from the literal scan (`literal_supplement`), and other ranking rules and filters. The compact answer (no `output_format`, `minimal`, `paths`, `count`) no longer prints `[FALLBACK]` or sends `fallback_used` and `fallback_reason` for these, in any format. The text match is routine on a miss only: the API gives the same reason when its ranking could not be read at all, so an answer whose rows came from the text match still says so. A fault (an index that could not answer, a timeout, a pattern that was not run) and any reason the tool does not know are said as before.
   - `minimal`, `paths` and `count` leave out the graph's `[GRAPH_SIGNALS]` alerts on the matched files, which are advice for reading the code; the default answer keeps them. (The API already sent none for `paths` and `count`, and now sends none for `minimal` unless the search asks with `explain: true`, which the tool now sends to the API when its caller asks for the complete answer.)

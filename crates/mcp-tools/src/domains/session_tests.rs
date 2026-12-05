@@ -16,6 +16,41 @@ fn self_update_is_off_on_the_hosted_gateway_and_under_a_launcher() {
     assert!(!self_update_disabled_for(false, Some("0")));
 }
 
+#[cfg(unix)]
+#[test]
+fn the_check_after_an_auto_update_never_removes_a_copy() {
+    use std::os::unix::fs::PermissionsExt;
+    // The test binary runs under a temporary home of its own (test_home.rs),
+    // so these copies are under "the home folder" without touching the real one.
+    let home = dirs::home_dir().expect("the test home");
+    assert_eq!(
+        std::env::var_os(crate::TEST_HOME_MARK).map(std::path::PathBuf::from),
+        Some(home.clone())
+    );
+    let folder = tempfile::tempdir_in(&home).expect("folder");
+    let copy = |path: std::path::PathBuf, version: &str| {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\necho 'contextstream-mcp {version}'\n"),
+        )
+        .expect("copy");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    };
+    // The PATH runs an older copy under the home folder, not the one updated.
+    let shadowing = copy(folder.path().join(".local/bin/contextstream-mcp"), "1.0.0");
+    let updated = copy(folder.path().join("bin/contextstream-mcp"), "9.9.9");
+
+    verify_binary_path_after_auto_update(Some(shadowing.clone()), &updated.to_string_lossy());
+
+    assert!(
+        shadowing.exists(),
+        "the check after an auto-update never removes a copy it did not install"
+    );
+    assert!(updated.exists());
+}
+
 // ============================================================================
 // Test Helpers
 // ============================================================================

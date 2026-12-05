@@ -3556,30 +3556,16 @@ fn running_binary_dir() -> Option<std::path::PathBuf> {
     Some(dir)
 }
 
-fn dir_is_writable(dir: &std::path::Path) -> bool {
-    let probe = dir.join(format!(".contextstream-write-probe-{}", std::process::id()));
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-    {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
-    }
-}
-
 /// Where an update should install so it replaces the binary that is running:
 /// its own directory when this user can write there. Otherwise the installer
 /// decides (its default, then a per-user directory when sudo is unavailable),
 /// and an explicit `CONTEXTSTREAM_INSTALL_DIR` is inherited unchanged.
 fn update_install_dir() -> Option<std::path::PathBuf> {
-    if std::env::var_os("CONTEXTSTREAM_INSTALL_DIR").is_some_and(|dir| !dir.is_empty()) {
-        return None;
+    use mcp_server::update_install::{plan_install, InstallPlan, RealDirs, UpdateEnvironment};
+    match plan_install(&UpdateEnvironment::current(false), &RealDirs) {
+        InstallPlan::Installer { dir } => dir,
+        _ => None,
     }
-    running_binary_dir().filter(|dir| dir_is_writable(dir))
 }
 
 /// Directories the installer can have written to, most specific first.
@@ -3623,117 +3609,48 @@ fn binary_name() -> &'static str {
 }
 
 /// After an update, verify the PATH-resolved binary matches the expected install
-/// location. If a stale copy shadows the new install, attempt to remove it
-/// (user-writable) or warn the user (system paths).
+/// location. A stale copy under the home folder that shadows the new install
+/// is removed (see `update_install::check_path_after_install`).
 /// Returns the verified version string from the resolved binary, or None on failure.
 fn verify_and_fix_binary_path(expected_install: &str, expected_version: &str) -> Option<String> {
-    let expected_install = expected_install.to_string();
-    let resolved = match which::which("contextstream-mcp") {
-        Ok(p) => p,
-        Err(_) => {
-            eprintln!(
-                "Warning: contextstream-mcp not found on PATH after install. \
-                 Ensure {} is in your PATH.",
-                std::path::Path::new(&expected_install)
-                    .parent()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "the install directory".to_string())
-            );
-            return None;
-        }
+    use mcp_server::update_install::{check_path_after_install, UpdateEnvironment};
+    let expected_path = std::path::Path::new(expected_install);
+    let check = check_path_after_install(
+        expected_path,
+        expected_version,
+        &UpdateEnvironment::current(false),
+    );
+    let Some(first) = check.first else {
+        eprintln!(
+            "Warning: contextstream-mcp not found on PATH after install. \
+             Ensure {} is in your PATH.",
+            expected_path
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "the install directory".to_string())
+        );
+        return None;
     };
-
-    let expected_path = std::path::Path::new(&expected_install);
-
-    // Canonicalize both paths to handle symlinks
-    let resolved_canonical = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
-    let expected_canonical =
-        std::fs::canonicalize(expected_path).unwrap_or_else(|_| expected_path.to_path_buf());
-
-    if resolved_canonical == expected_canonical {
-        return query_binary_version(&resolved.to_string_lossy());
+    if check.first_is_installed {
+        return first.version;
     }
-
-    // PATH resolves to a different binary. Another copy of the same release
-    // is not stale and must never be removed.
-    let resolved_str = resolved.to_string_lossy();
-    if !expected_version.is_empty() {
-        if let Some(version) = query_binary_version(&resolved_str) {
-            if version.contains(expected_version) {
-                return Some(version);
-            }
-        }
+    if !expected_version.is_empty()
+        && first
+            .version
+            .as_deref()
+            .is_some_and(|version| version.contains(expected_version))
+    {
+        return first.version;
     }
     eprintln!(
         "Warning: PATH resolves contextstream-mcp to '{}' instead of '{}'.",
-        resolved_str, expected_install
+        first.path.display(),
+        expected_install
     );
-
-    if is_user_home_path(&resolved) {
-        eprintln!(
-            "Removing stale binary at '{}' (shadows the updated install)...",
-            resolved_str
-        );
-        match std::fs::remove_file(&resolved) {
-            Ok(()) => {
-                eprintln!("Removed stale binary successfully.");
-                // Re-verify after removal
-                match which::which("contextstream-mcp") {
-                    Ok(new_resolved) => {
-                        let new_canonical = std::fs::canonicalize(&new_resolved)
-                            .unwrap_or_else(|_| new_resolved.clone());
-                        if new_canonical == expected_canonical {
-                            eprintln!(
-                                "PATH now correctly resolves to '{}'.",
-                                new_resolved.display()
-                            );
-                            return query_binary_version(&new_resolved.to_string_lossy());
-                        }
-                        eprintln!(
-                            "Warning: After removal, PATH still resolves to '{}'. \
-                             Multiple stale copies may exist. Run: type -a contextstream-mcp",
-                            new_resolved.display()
-                        );
-                    }
-                    Err(_) => {
-                        eprintln!(
-                            "Warning: contextstream-mcp no longer found on PATH after \
-                             removing stale copy. Ensure the install directory is in your PATH."
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!(
-                    "Could not remove stale binary at '{}': {}.\n\
-                     To fix manually, run:\n  rm '{}'\n  hash -r",
-                    resolved_str, e, resolved_str
-                );
-            }
-        }
-    } else {
-        eprintln!(
-            "A stale binary at '{}' is shadowing the updated install at '{}'.\n\
-             To fix, remove the stale binary and refresh your shell.",
-            resolved_str, expected_install
-        );
-    }
-
-    // Even if we couldn't fix shadowing, query the expected install path directly
     if expected_path.exists() {
-        return query_binary_version(&expected_install);
+        return query_binary_version(expected_install);
     }
-
     None
-}
-
-/// Check if a path is inside the user's home directory.
-fn is_user_home_path(path: &std::path::Path) -> bool {
-    if let Some(home) = dirs::home_dir() {
-        return path.starts_with(&home);
-    }
-    let s = path.to_string_lossy();
-    s.contains("/.local/bin/") || s.contains("/.cargo/bin/")
 }
 
 /// Query the version of a specific binary by absolute path.
@@ -4949,48 +4866,17 @@ mod tests {
         assert!(flag.get_env().is_none());
     }
 
-    #[cfg(unix)]
     #[test]
-    fn update_check_keeps_a_shadowing_copy_of_the_new_release() {
-        use std::os::unix::fs::PermissionsExt;
-        // HOME and PATH are process-wide; any env-changing test here takes this lock.
-        static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _env = ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let home = tempdir().expect("home");
-        let fake = |dir: &std::path::Path, version: &str| {
-            std::fs::create_dir_all(dir).expect("dir");
-            let path = dir.join("contextstream-mcp");
-            std::fs::write(
-                &path,
-                format!("#!/bin/sh\necho 'contextstream-mcp {version}'\n"),
-            )
-            .expect("fake binary");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-            path
-        };
-        // The installer fell back to ~/.local/bin, which PATH resolves first;
-        // the check expected another directory holding the same release.
-        let user_copy = fake(&home.path().join(".local/bin"), "9.9.9");
-        let expected = fake(&home.path().join("system/bin"), "9.9.9");
-        let (old_home, old_path) = (std::env::var_os("HOME"), std::env::var_os("PATH"));
-        std::env::set_var("HOME", home.path());
-        std::env::set_var("PATH", home.path().join(".local/bin"));
-
-        let verified = verify_and_fix_binary_path(&expected.to_string_lossy(), "9.9.9");
-
-        match old_home {
-            Some(value) => std::env::set_var("HOME", value),
-            None => std::env::remove_var("HOME"),
-        }
-        match old_path {
-            Some(value) => std::env::set_var("PATH", value),
-            None => std::env::remove_var("PATH"),
-        }
-        assert_eq!(verified.as_deref(), Some("contextstream-mcp 9.9.9"));
+    fn update_takes_an_explicit_sudo_flag() {
+        // sudo is used only for a root-owned folder, and only when asked for
+        // (tests/update_install_dir.rs); without the flag `update` parses as
+        // before.
+        assert!(Cli::try_parse_from(["contextstream-mcp", "update"]).is_ok());
         assert!(
-            user_copy.exists(),
-            "a copy of the new release must never be removed"
+            Cli::try_parse_from(["contextstream-mcp", "update", "--sudo"]).is_ok(),
+            "update must take --sudo"
         );
+        assert!(Cli::try_parse_from(["contextstream-mcp", "update", "--force", "--sudo"]).is_ok());
     }
 
     #[test]

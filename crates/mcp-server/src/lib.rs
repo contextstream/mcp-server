@@ -40,6 +40,7 @@ pub mod server;
 pub use mcp_session::session_model_cache;
 pub mod setup;
 pub mod transport;
+pub mod update_install;
 pub mod watch;
 
 pub use hooks::{HookContext, HookManager, HookResult, HookType, HooksConfig};

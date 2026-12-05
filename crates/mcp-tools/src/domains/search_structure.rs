@@ -397,6 +397,9 @@ pub(crate) enum GraphFallback {
     NoCredits,
     /// The account has a payment due (402 `PAYMENT_REQUIRED`).
     PaymentDue,
+    /// The graph refused the request for another reason than the plan
+    /// (403).
+    Refused,
 }
 
 impl GraphFallback {
@@ -428,6 +431,7 @@ impl GraphFallback {
             Self::NotInPlan => "not_in_plan",
             Self::NoCredits => "no_credits",
             Self::PaymentDue => "payment_due",
+            Self::Refused => "refused",
         }
     }
 }
@@ -544,6 +548,7 @@ impl GraphMiss {
             NotInPlan => "the code graph is not in this account's plan".to_string(),
             NoCredits => "the account has no credits left for a graph request".to_string(),
             PaymentDue => "the account has a payment due".to_string(),
+            Refused => "the graph refused this request".to_string(),
             Stale => "the graph is older than the code index, or being rebuilt".to_string(),
             StatusUnread => "the graph's build status could not be read in time".to_string(),
             Error => "the graph request failed".to_string(),
@@ -2423,6 +2428,7 @@ mod tests {
                 "the account has no credits left for a graph request",
             ),
             (PaymentDue, "the account has a payment due"),
+            (Refused, "the graph refused this request"),
             (
                 NotCertain,
                 "the graph's answer does not say for sure what the change reaches",
@@ -2536,6 +2542,11 @@ mod tests {
         assert_eq!(graph_failed(&due), GraphFallback::PaymentDue);
         let plan = mcp_types::Error::PlanRestriction("graph".to_string());
         assert_eq!(graph_failed(&plan), GraphFallback::NotInPlan);
+        // Any other 403 is a refusal, not the plan.
+        assert_eq!(
+            graph_failed(&error(403, "You do not have access to this project")),
+            GraphFallback::Refused
+        );
         assert_eq!(
             graph_failed(&error(500, "internal error")),
             GraphFallback::Error

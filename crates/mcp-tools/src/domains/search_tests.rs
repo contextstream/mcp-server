@@ -23081,35 +23081,39 @@ mod scope_widening_tests {
             assert_eq!(impact_posts_of(&server), before + 1);
         }
 
-        /// Any 403 is said to be the plan, a refusal of access to the
-        /// project included.
+        /// A 403 is said to be the plan only when it is the usages route's
+        /// own plan refusal; any other 403 (no access to the project, say)
+        /// is said to be a refused request, never the plan.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn review_any_403_is_said_to_be_the_plan() {
-            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
-            let server = stand_in(
-                project,
-                workspace,
-                (0, "completed"),
+        async fn review_a_403_is_said_to_be_the_plan_only_when_it_says_so() {
+            for (body, line) in [
                 (
-                    0,
-                    403,
-                    json!({"error": "You do not have access to this project"}).to_string(),
+                    "You do not have access to this project",
+                    "No code graph answer for `handle_request`: the graph refused this request.",
                 ),
-            );
-            let tool = hosted_graph_tool(&server, workspace, project).await;
-            let take = take(
-                &tool,
-                &server,
-                json!({"query": "what breaks if I change handle_request"}),
-            )
-            .await;
-            assert!(take.ordinary(), "{}", take.text);
-            assert!(
-                take.text
-                    .contains("the code graph is not in this account's plan."),
-                "{}",
-                take.text
-            );
+                (
+                    "Graph usages are disabled by the current configuration",
+                    "No code graph answer for `handle_request`: the code graph is not in this account's plan.",
+                ),
+            ] {
+                let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+                let server = stand_in(
+                    project,
+                    workspace,
+                    (0, "completed"),
+                    (0, 403, json!({"error": body}).to_string()),
+                );
+                let tool = hosted_graph_tool(&server, workspace, project).await;
+                let take = take(
+                    &tool,
+                    &server,
+                    json!({"query": "what breaks if I change handle_request"}),
+                )
+                .await;
+                assert!(take.ordinary(), "{body}: {}", take.text);
+                assert!(take.text.contains(line), "{body}: {}", take.text);
+                assert_eq!(impact_posts_of(&server), 1, "{body}");
+            }
         }
 
         /// The new phrasings take only a name written as code: words after

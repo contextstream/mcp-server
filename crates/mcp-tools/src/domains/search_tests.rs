@@ -23491,6 +23491,47 @@ mod literal_contract_tests {
         assert!(literal_empty_page_message(&SearchResponse::default()).is_none());
     }
 
+    /// Ticket f2ef22bd: `search` is in every model call of a Claude Code
+    /// session, so the arguments an agent hardly ever passes are named by type
+    /// alone. They stay declared (read, normalized, never noted as not read),
+    /// and the manual says what each does.
+    #[test]
+    fn rarely_passed_search_arguments_are_named_without_a_description() {
+        let client = create_mock_client();
+        let session = create_mock_session(&client);
+        let ik = create_mock_index_keeper(&client, &session);
+        let schema = SearchTool::new(client, session, ik, mcp_types::atlas_layer::noop_layer())
+            .input_schema();
+        let props = schema["properties"].as_object().unwrap();
+        let named_only = [
+            "tokenizer",
+            "explain",
+            "content_max_chars",
+            "exact_match_boost",
+            "include_vcs",
+        ];
+        for name in named_only {
+            let property = &props[name];
+            assert!(property.get("type").is_some(), "{name}: {property}");
+            assert!(
+                property.get("description").is_none(),
+                "{name} has a description again: {property}"
+            );
+            assert!(
+                SEARCH_TOOL_REFERENCE.contains(&format!("`{name}`")),
+                "the manual lost {name}"
+            );
+        }
+        for (name, property) in props {
+            if !named_only.contains(&name.as_str()) {
+                assert!(
+                    property.get("description").is_some(),
+                    "{name} lost its description"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_tool_text_states_what_exhaustive_guarantees() {
         assert!(SEARCH_TOOL_DESCRIPTION.chars().count() <= 1024);

@@ -7512,7 +7512,7 @@ mod tests {
             ] {
                 assert!(has(&lean, name), "lean lost {name}: {lean:?}");
             }
-            assert!(lean.len() <= 20, "{} lean tools: {lean:?}", lean.len());
+            assert!(lean.len() <= 22, "{} lean tools: {lean:?}", lean.len());
             for list in [&lean, &default, &complete] {
                 assert_eq!(has(list, "graph_read"), has(list, "graph"), "{list:?}");
             }

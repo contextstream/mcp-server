@@ -242,35 +242,32 @@ fn the_prompt_hook_calls_no_init_of_its_own_unless_turned_on_and_keeps_to_its_bu
         (text, took, routes(seen, from))
     };
 
-    // Off, and on with an API that refuses everything: the init the hook runs is the only
-    // difference in what it asks, and a refused init prints nothing.
+    // Off, and on with no server for the session (the server runs the hook's init since review M1
+    // of ticket f2ef22bd): the hook steps aside, asks the API nothing more, prints what it prints
+    // off, and does not wait.
     let (url, seen) = api(Duration::ZERO, Vec::new());
     let (off, _, asked_off) = run(&url, &seen, &[]);
-    let (refused, _, asked_on) = run(&url, &seen, &on);
-    let init_routes: Vec<String> = asked_on
-        .iter()
-        .filter(|asked| !asked_off.contains(*asked))
-        .cloned()
-        .collect();
-    assert!(
-        !init_routes.is_empty(),
-        "turned on, the prompt hook asked nothing more: {asked_on:?}"
-    );
+    let (stepped_aside, took, asked_on) = run(&url, &seen, &on);
     assert!(
         asked_off
             .iter()
             .all(|asked| !asked.contains("/session/init")),
         "off, the prompt hook ran init: {asked_off:?}"
     );
-    assert!(!refused.contains("[CONTEXTSTREAM INIT]"), "{refused}");
-    assert_eq!(refused, off, "a failed hook init prints nothing");
-
-    // On, with an API that holds every request of that init for 20 s: the hook does not wait.
-    let (url, seen) = api(Duration::from_secs(20), init_routes.clone());
-    let (slow, took, _) = run(&url, &seen, &on);
-    assert!(!slow.contains("[CONTEXTSTREAM INIT]"), "{slow}");
+    assert_eq!(
+        asked_on, asked_off,
+        "with no server the hook asks nothing more"
+    );
+    assert!(
+        !stepped_aside.contains("[CONTEXTSTREAM INIT]"),
+        "{stepped_aside}"
+    );
+    assert_eq!(
+        stepped_aside, off,
+        "with no server the hook prints what it prints off"
+    );
     assert!(
         took < Duration::from_secs(15),
-        "the prompt hook waited {took:?} for a slow init ({init_routes:?})"
+        "the prompt hook waited {took:?} with no server"
     );
 }

@@ -560,24 +560,37 @@ fn resolve_local_checkout_binding(candidate_path: &Path) -> Option<(String, Stri
         return None;
     }
 
-    // 1. Walk up looking for `.contextstream/config.json`.
+    // 1. Walk up to the nearest `.contextstream/config.json` that names a
+    //    workspace or a project: it decides, as for every hook's scope
+    //    (`common::hook_scope`). A config that names only a workspace binds its
+    //    folder to no project, so a parent folder's project is not this one's.
     let mut dir = canonical.clone();
     for _ in 0..10 {
         let dir_str = dir.to_string_lossy().to_string();
         let cfg_path = dir.join(".contextstream").join("config.json");
         if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
             if let Ok(cfg) = serde_json::from_str::<Value>(&raw) {
-                let proj = cfg
-                    .get("project_id")
-                    .and_then(Value::as_str)
-                    .and_then(|s| Uuid::parse_str(s.trim()).ok());
-                let ws = cfg
-                    .get("workspace_id")
-                    .and_then(Value::as_str)
-                    .and_then(|s| Uuid::parse_str(s.trim()).ok())
-                    .or_else(|| proj.and_then(|pid| checkout_binding_workspace(&dir_str, pid)));
-                if let (Some(ws_id), Some(proj_id)) = (ws, proj) {
-                    return Some((ws_id.to_string(), proj_id.to_string(), dir_str));
+                let names_scope = ["workspace_id", "project_id"].iter().any(|key| {
+                    cfg.get(*key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.trim().is_empty())
+                });
+                if names_scope {
+                    let proj = cfg
+                        .get("project_id")
+                        .and_then(Value::as_str)
+                        .and_then(|s| Uuid::parse_str(s.trim()).ok());
+                    let ws = cfg
+                        .get("workspace_id")
+                        .and_then(Value::as_str)
+                        .and_then(|s| Uuid::parse_str(s.trim()).ok())
+                        .or_else(|| proj.and_then(|pid| checkout_binding_workspace(&dir_str, pid)));
+                    return match (ws, proj) {
+                        (Some(ws_id), Some(proj_id)) => {
+                            Some((ws_id.to_string(), proj_id.to_string(), dir_str))
+                        }
+                        _ => None,
+                    };
                 }
             }
         }

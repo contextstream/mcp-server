@@ -5898,10 +5898,11 @@ impl ContextStreamClient {
         // A request is logged by its path without the query string, and its
         // body by its size: a GET's query string and a body carry what
         // someone searched with or asked (a search's query, context's
-        // message, captured text, a file's content). An error the API answers
-        // a request carrying captured text with is logged by its status and
-        // code, since it can repeat that text.
+        // message, captured text, a file's content). The API's error can
+        // repeat them, so it is logged in full only for a request that
+        // carried neither (`api_error_for_log`).
         let capture = capture_route && body.is_some();
+        let carried = body.is_some() || api_path.contains('?');
         let effective_auth = auth.as_ref();
         let route = api_path
             .split(['?', '#'])
@@ -6084,17 +6085,11 @@ impl ContextStreamClient {
             let error = self
                 .parse_error_for_mode(response, review_cred_only, capture)
                 .await;
-            if capture {
-                // An API's refusal can repeat the captured text it refuses.
-                debug!(
-                    "Error response for {}: {} {:?}",
-                    route,
-                    status,
-                    error.code()
-                );
-            } else {
-                debug!("Error response: {:?}", error);
-            }
+            debug!(
+                "Error response for {}: {}",
+                route,
+                api_error_for_log(&error, status, carried)
+            );
 
             // A resend whose first attempt is still running is answered 409
             // after a short wait: ask again with the same key, and if it is
@@ -24546,6 +24541,18 @@ pub struct SessionCaptureParams {
 /// True for a request that carries captured text: a POST, PUT or PATCH with
 /// a body to a memory event or decision route (an event update is a PUT).
 /// Reads, lists and deletes there carry none.
+/// An API error as the request logger writes it: its status and code, and the API's whole error
+/// only for a request that `carried` nothing (no body, no query string). The API's error can
+/// repeat what a request carried: captured text, a search's pattern ("Invalid pattern query:
+/// '<query>'").
+fn api_error_for_log(error: &Error, status: reqwest::StatusCode, carried: bool) -> String {
+    if carried {
+        format!("{status} {:?}", error.code())
+    } else {
+        format!("{status} {error:?}")
+    }
+}
+
 fn carries_capture(method: &str, api_path: &str, has_body: bool) -> bool {
     let path = api_path.split('?').next().unwrap_or(api_path);
     has_body
@@ -33826,6 +33833,22 @@ mod tests {
         assert_eq!(paths, vec!["added.rs"], "{body}");
         assert!(body.get("force").is_none(), "{body}");
         assert!(body.get("rebuild_unchanged").is_none(), "{body}");
+    }
+
+    #[test]
+    fn an_api_error_is_logged_in_full_only_for_a_request_that_carried_nothing() {
+        let error = Error::Http {
+            status: 400,
+            message: "Invalid pattern query: 'what a person typed'".to_string(),
+            code: ErrorCode::BadRequest,
+            source: None,
+        };
+        let status = reqwest::StatusCode::BAD_REQUEST;
+        let carried = api_error_for_log(&error, status, true);
+        assert!(!carried.contains("what a person typed"), "{carried}");
+        assert!(carried.starts_with("400 Bad Request"), "{carried}");
+        let bare = api_error_for_log(&error, status, false);
+        assert!(bare.contains("what a person typed"), "{bare}");
     }
 
     #[test]

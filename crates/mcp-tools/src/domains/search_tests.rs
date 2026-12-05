@@ -19447,10 +19447,13 @@ mod scope_widening_tests {
             places_literal_line(&found, Some(Current)),
             "[LITERAL] 6 line(s) in 4 file(s) contain the text in the indexed commit; the index is this checkout's HEAD, with no uncommitted changes. 297 tracked files left out by ignore rules were not indexed and not searched."
         );
+        // Nobody said what lies outside the index: the answer says files
+        // outside it were not searched, in words the opt-in exhaustive rule
+        // reads (delta review of round 3).
         let not_said = json!({"found": true, "complete": true, "lines": 6, "files": 4});
         assert_eq!(
             places_literal_line(&not_said, Some(Current)),
-            "[LITERAL] 6 line(s) in 4 file(s) contain the text in the indexed commit; the index is this checkout's HEAD, with no uncommitted changes."
+            "[LITERAL] 6 line(s) in 4 file(s) contain the text in the indexed commit; the index is this checkout's HEAD, with no uncommitted changes. Files outside the index were not counted and not searched."
         );
         let nothing = json!({"found": true, "complete": true, "lines": 6, "files": 4,
             "nothing_left_out": true});
@@ -19465,7 +19468,7 @@ mod scope_widening_tests {
         let absent = json!({"found": false, "complete": true});
         assert_eq!(
             places_no_results_text(SearchMode::Exhaustive, Some(9), Some(&absent), Some(Current)),
-            "No results (exhaustive, 9 ms): no indexed file has it; the index is this checkout's HEAD, with no uncommitted changes.\n"
+            "No results (exhaustive, 9 ms): no indexed file has it; the index is this checkout's HEAD, with no uncommitted changes. Files outside the index were not counted and not searched.\n"
         );
         let absent_nothing = json!({"found": false, "complete": true, "nothing_left_out": true});
         assert_eq!(

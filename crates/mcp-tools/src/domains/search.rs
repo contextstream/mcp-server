@@ -12446,6 +12446,10 @@ fn places_literal_line(compact: &Value, currency: Option<CheckoutCurrency>) -> S
             line.push_str(sentence);
         }
     }
+    if says_outside_index_not_searched(compact, currency) {
+        line.push(' ');
+        line.push_str(OUTSIDE_INDEX_NOT_SEARCHED);
+    }
     line
 }
 
@@ -12482,6 +12486,10 @@ fn places_no_results_text(
                     line.push(' ');
                     line.push_str(sentence);
                 }
+            }
+            if says_outside_index_not_searched(compact, currency) {
+                line.push(' ');
+                line.push_str(OUTSIDE_INDEX_NOT_SEARCHED);
             }
         }
         None => line.push('.'),
@@ -13195,6 +13203,28 @@ fn text_alone_statement(statement: &str) -> String {
     statement.replace(" (metadata.literal_match)", "")
 }
 
+/// What an exhaustive answer that matches this checkout (`Current`,
+/// `Synced`) says when the API has not said nothing lies outside the index
+/// and no line names what does: files may lie outside it (an ignored-file
+/// count nobody reported) and were not searched. In the words the opt-in
+/// exhaustive rule of the session-start text reads ("not searched"), so an
+/// agent checks locally then.
+const OUTSIDE_INDEX_NOT_SEARCHED: &str =
+    "Files outside the index were not counted and not searched.";
+
+/// Whether an exhaustive answer that matches this checkout must say that
+/// files outside the index were not searched ([`OUTSIDE_INDEX_NOT_SEARCHED`]).
+fn says_outside_index_not_searched(compact: &Value, currency: Option<CheckoutCurrency>) -> bool {
+    matches!(
+        currency,
+        Some(CheckoutCurrency::Current | CheckoutCurrency::Synced)
+    ) && compact.get("nothing_left_out").and_then(Value::as_bool) != Some(true)
+        && compact
+            .get("not_searched")
+            .and_then(Value::as_str)
+            .is_none()
+}
+
 /// Whether an exhaustive answer is complete for the checkout as it is now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CheckoutCurrency {
@@ -13205,7 +13235,7 @@ enum CheckoutCurrency {
     /// The checkout has uncommitted changes the index does not hold.
     Changed,
     /// The checkout has uncommitted changes, and the service confirmed it
-    /// holds this checkout as synced (stub).
+    /// holds this checkout as synced: the sync bridge may have synced them.
     ChangedSynced,
     /// The checkout's HEAD is another commit than the indexed one.
     OtherCommit,
@@ -13224,7 +13254,11 @@ fn checkout_currency(
     service_confirmed: bool,
 ) -> CheckoutCurrency {
     if worktree_dirty == Some(true) || changed_files_seen {
-        CheckoutCurrency::Changed
+        if service_confirmed {
+            CheckoutCurrency::ChangedSynced
+        } else {
+            CheckoutCurrency::Changed
+        }
     } else if commit_match == Some(false) {
         CheckoutCurrency::OtherCommit
     } else if commit_match == Some(true) && worktree_dirty == Some(false) {
@@ -13245,7 +13279,9 @@ fn currency_words(currency: CheckoutCurrency) -> &'static str {
             "the index is this checkout's HEAD, with no uncommitted changes"
         }
         CheckoutCurrency::Changed => "this checkout's uncommitted changes were not searched",
-        CheckoutCurrency::ChangedSynced => "this checkout's uncommitted changes were not searched",
+        CheckoutCurrency::ChangedSynced => {
+            "this checkout's uncommitted changes may not have been searched"
+        }
         CheckoutCurrency::OtherCommit => "this checkout's HEAD is not the indexed commit",
         CheckoutCurrency::Unknown => "not known whether this checkout matches the index",
         CheckoutCurrency::Synced => "the service confirmed it holds this checkout as synced",

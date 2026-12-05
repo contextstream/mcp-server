@@ -1783,7 +1783,14 @@ async fn run_command(command: Option<Commands>) -> Result<()> {
         }) => {
             if let Err(e) = run_update(check, force, remote, sudo).await {
                 eprintln!("Update failed: {}", e);
-                std::process::exit(1);
+                // A refusal (the person has to act) has its own status, so the
+                // background auto-update does not run it again.
+                let refused = e.downcast_ref::<update_install::UpdateRefused>().is_some();
+                std::process::exit(if refused {
+                    mcp_types::config::UPDATE_REFUSED_EXIT_CODE
+                } else {
+                    1
+                });
             }
         }
 
@@ -3606,6 +3613,9 @@ async fn run_update(check_only: bool, force: bool, remote: bool, allow_sudo: boo
 
     let current = mcp_types::config::VERSION;
     update_banner(current);
+    if let Some(note) = update_install::sudo_flag_note(cfg!(windows), allow_sudo) {
+        update_warn(note);
+    }
     let remote_flow = remote;
     let refresh_project_rules = std::env::current_dir()
         .ok()
@@ -3705,11 +3715,13 @@ async fn run_update(check_only: bool, force: bool, remote: bool, allow_sudo: boo
                     dir.display()
                 ));
             }
-            update_install::InstallPlan::Refuse { message, .. } => anyhow::bail!("{message}"),
+            update_install::InstallPlan::Refuse { message, .. } => {
+                return Err(update_install::UpdateRefused(message.clone()).into());
+            }
         }
         update_detail("Downloading binary");
         let bytes = download_release_binary(&client, &latest).await?;
-        update_install::install_release(&plan, &bytes)?
+        update_install::install_release_checked(&plan, &bytes, &latest)?
     };
 
     // Which copy the PATH runs now. Every other copy is listed and left as it
@@ -3865,6 +3877,22 @@ async fn download_release_binary(client: &reqwest::Client, version: &str) -> Res
             bytes.len()
         );
     }
+    // The release publishes the SHA-256 of every binary beside them.
+    let checksums_url = release_binary_url(version, "checksums.txt");
+    let checksums = client
+        .get(&checksums_url)
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await?;
+    if !checksums.status().is_success() {
+        anyhow::bail!(
+            "Could not read the release's checksums: HTTP {} from {}",
+            checksums.status(),
+            checksums_url
+        );
+    }
+    let checksums = checksums.text().await?;
+    update_install::verify_release(&bytes, file_name, &checksums)?;
     Ok(bytes.to_vec())
 }
 
@@ -3885,7 +3913,10 @@ async fn download_and_install_binary(client: &reqwest::Client, version: &str) ->
     // missing or half-written file that every hook would then fail on (#296).
     // A leftover from the older rename-aside scheme is tidied up first.
     let _ = std::fs::remove_file(install_path.with_extension("old.exe"));
-    setup::install_binary_bytes(&install_path, &bytes).map_err(|e| {
+    setup::install_binary_bytes_checked(&install_path, &bytes, |reported| {
+        update_install::check_reported_version(reported, version)
+    })
+    .map_err(|e| {
         anyhow::anyhow!(
             "Failed to install binary at {}: {:#}. \
              If the binary is locked by a running MCP server, \

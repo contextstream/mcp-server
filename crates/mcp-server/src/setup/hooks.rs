@@ -435,6 +435,16 @@ fn prepare_staged_binary(_staged: &Path) {}
 /// that every hook would then fail on. Returns the version the new binary
 /// reports.
 pub fn install_binary_bytes(target: &Path, bytes: &[u8]) -> Result<String> {
+    install_binary_bytes_checked(target, bytes, |_| Ok(()))
+}
+
+/// [`install_binary_bytes`], where `accept` is given the version line the
+/// staged binary reports and can refuse it before anything is replaced.
+pub fn install_binary_bytes_checked(
+    target: &Path,
+    bytes: &[u8],
+    accept: impl FnOnce(&str) -> Result<()>,
+) -> Result<String> {
     use std::io::Write;
 
     let target_dir = target.parent().ok_or_else(|| {
@@ -476,9 +486,11 @@ pub fn install_binary_bytes(target: &Path, bytes: &[u8]) -> Result<String> {
             .with_context(|| format!("Could not sync staged binary {}", staged.display()))?;
         drop(file);
         prepare_staged_binary(&staged);
-        verify_binary_runs(&staged).context(
+        let version = verify_binary_runs(&staged).context(
             "The downloaded ContextStream binary failed validation; the existing binary was left untouched",
-        )
+        )?;
+        accept(&version)?;
+        Ok(version)
     })();
     let version = match staged_result {
         Ok(version) => version,
@@ -725,7 +737,16 @@ fn ensure_managed_binary_installed_with_report(report_success: bool) -> Result<P
             return Ok(target);
         }
     }
-    if newer_managed_copy(&target, mcp_types::config::VERSION).is_some() {
+    if let Some(newer) = newer_managed_copy(&target, mcp_types::config::VERSION) {
+        if report_success && !super::ui::is_quiet() {
+            eprintln!(
+                "{}{} Kept {} ({newer}): it is newer than this binary, v{}",
+                super::ui::GUTTER,
+                super::ui::ui().mark(super::ui::Mark::Ok),
+                target.display(),
+                mcp_types::config::VERSION
+            );
+        }
         return Ok(target);
     }
 
@@ -745,10 +766,27 @@ fn ensure_managed_binary_installed_with_report(report_success: bool) -> Result<P
     }
 }
 
-/// The version line of the copy at `target` when it is newer than
-/// `running_version`. Not compared yet.
-fn newer_managed_copy(_target: &Path, _running_version: &str) -> Option<String> {
-    None
+/// The version line of the copy at `target` when it reports a newer release
+/// than `running_version`: `update` may have put it there while an older copy
+/// comes first on the PATH, and that copy must not put its own version back.
+fn newer_managed_copy(target: &Path, running_version: &str) -> Option<String> {
+    fn release(text: &str) -> Option<(u64, u64, u64)> {
+        text.split_whitespace().find_map(|token| {
+            let mut parts = token.trim_start_matches('v').split('.');
+            let release = (
+                parts.next()?.parse().ok()?,
+                parts.next()?.parse().ok()?,
+                parts.next()?.parse().ok()?,
+            );
+            parts.next().is_none().then_some(release)
+        })
+    }
+    if !target.is_file() {
+        return None;
+    }
+    let running = release(running_version)?;
+    let reported = verify_binary_runs(target).ok()?;
+    (release(&reported)? > running).then_some(reported)
 }
 
 fn existing_binary_runs(target: &Path) -> bool {

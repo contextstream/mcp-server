@@ -1782,50 +1782,90 @@ enum AutoUpdateStart {
 enum AutoUpdateResult {
     Completed,
     /// It installed nothing and says what the person has to run.
-    #[allow(dead_code)]
     Refused(String),
     /// It failed; the text is what to log of its output.
     Failed(String),
 }
 
-/// How an update that exited with `status` and wrote `stderr` ended.
-fn auto_update_result(status: Option<i32>, stderr: &str) -> AutoUpdateResult {
-    if status == Some(0) {
-        return AutoUpdateResult::Completed;
-    }
-    AutoUpdateResult::Failed(
-        stderr
-            .chars()
-            .take(200)
-            .collect::<String>()
-            .trim()
-            .to_string(),
-    )
+/// How much of a failed update's stderr is logged: its end, where the reason
+/// is (its progress lines come first).
+const AUTO_UPDATE_LOG_TAIL_CHARS: usize = 1000;
+
+/// The last `limit` characters of `text`, trimmed.
+fn text_tail(text: &str, limit: usize) -> String {
+    let count = text.chars().count();
+    text.chars()
+        .skip(count.saturating_sub(limit))
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
+/// How an update that exited with `status` and wrote `stderr` ended. A
+/// refusal (UPDATE_REFUSED_EXIT_CODE) keeps what `update` said after
+/// "Update failed: ", which names the copy and the command to run.
+fn auto_update_result(status: Option<i32>, stderr: &str) -> AutoUpdateResult {
+    match status {
+        Some(0) => AutoUpdateResult::Completed,
+        Some(code) if code == mcp_types::config::UPDATE_REFUSED_EXIT_CODE => {
+            let reason = stderr
+                .rsplit_once("Update failed: ")
+                .map(|(_, reason)| reason.trim().to_string())
+                .unwrap_or_else(|| text_tail(stderr, AUTO_UPDATE_LOG_TAIL_CHARS));
+            AutoUpdateResult::Refused(reason)
+        }
+        _ => AutoUpdateResult::Failed(text_tail(stderr, AUTO_UPDATE_LOG_TAIL_CHARS)),
+    }
+}
+
+/// The refusal an auto-update gave in this process: kept so the next notice
+/// says what to run, and so the refused update is not run again (it cannot
+/// succeed until the person acts).
+static AUTO_UPDATE_REFUSAL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
 /// Keep a refusal for the next notices.
-fn remember_auto_update_refusal(_reason: &str) {}
+fn remember_auto_update_refusal(reason: &str) {
+    if let Ok(mut kept) = AUTO_UPDATE_REFUSAL.get_or_init(|| Mutex::new(None)).lock() {
+        *kept = Some(reason.to_string());
+    }
+}
 
 /// The refusal an earlier auto-update gave, if any.
 fn auto_update_refusal() -> Option<String> {
-    None
+    AUTO_UPDATE_REFUSAL
+        .get()
+        .and_then(|kept| kept.lock().ok().and_then(|kept| kept.clone()))
 }
 
-/// The binary the auto-update runs.
-fn auto_update_binary(_current_exe: Option<std::path::PathBuf>) -> std::path::PathBuf {
-    std::path::PathBuf::from("contextstream-mcp")
+/// The binary the auto-update runs: the one that is running, so the update
+/// replaces it in its own folder, as `update` does (on Linux a binary
+/// replaced while it ran is named "<path> (deleted)"); `contextstream-mcp` on
+/// the PATH only when the running one cannot be named.
+fn auto_update_binary(current_exe: Option<std::path::PathBuf>) -> std::path::PathBuf {
+    match current_exe {
+        Some(path) => {
+            let stripped = path
+                .to_string_lossy()
+                .strip_suffix(" (deleted)")
+                .map(std::path::PathBuf::from);
+            stripped.unwrap_or(path)
+        }
+        None => std::path::PathBuf::from("contextstream-mcp"),
+    }
 }
 
 /// The `[VERSION_NOTICE]` line for what asking for an auto-update did.
 fn auto_update_notice(start: &AutoUpdateStart) -> String {
     match start {
-        AutoUpdateStart::NotStarted => {
-            "[VERSION_NOTICE] Auto-update already in progress.".to_string()
-        }
-        AutoUpdateStart::Started | AutoUpdateStart::Refused(_) => {
+        AutoUpdateStart::Started => {
             "[VERSION_NOTICE] Auto-update started in background. It will apply automatically."
                 .to_string()
         }
+        AutoUpdateStart::NotStarted => "[VERSION_NOTICE] Auto-update already in progress.".to_string(),
+        AutoUpdateStart::Refused(reason) => format!(
+            "[VERSION_NOTICE] A newer release is available, but the auto-update did not install it and will not try again in this session. {}",
+            reason.split_whitespace().collect::<Vec<_>>().join(" ")
+        ),
     }
 }
 
@@ -1845,10 +1885,10 @@ fn start_auto_update() -> AutoUpdateStart {
     }
 
     tokio::spawn(async move {
-        // The copy the update runs, and so updates in its own folder. It is
-        // never given --sudo: an auto-update never uses sudo.
-        let updated = which::which("contextstream-mcp").ok();
-        let mut cmd = Command::new(auto_update_binary(std::env::current_exe().ok()));
+        // The binary that is running, so the update replaces it in its own
+        // folder. It is never given --sudo: an auto-update never uses sudo.
+        let updated = auto_update_binary(std::env::current_exe().ok());
+        let mut cmd = Command::new(&updated);
         cmd.args(["update", "--force"]);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1863,12 +1903,11 @@ fn start_auto_update() -> AutoUpdateStart {
                     tracing::info!(
                         "Auto-update completed successfully. Will exec new binary on next request boundary."
                     );
-                    if let Some(updated) = &updated {
-                        verify_binary_path_after_auto_update(
-                            which::which("contextstream-mcp").ok(),
-                            &updated.to_string_lossy(),
-                        );
-                    }
+                    // Say so when the PATH runs another copy than the one updated.
+                    verify_binary_path_after_auto_update(
+                        which::which("contextstream-mcp").ok(),
+                        &updated.to_string_lossy(),
+                    );
                     AUTO_UPDATE_COMPLETED.store(true, Ordering::SeqCst);
                 } else {
                     let stderr = String::from_utf8_lossy(&output.stderr);

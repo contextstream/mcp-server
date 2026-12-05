@@ -9171,8 +9171,17 @@ fn memory_kind_prefix(text: &str) -> Option<&'static str> {
 /// The kind of memory row `item` is, from its breadcrumb (`memory_event >
 /// decision`), or from its `memory://<kind>/<id>` location when it has no
 /// breadcrumb, as a minimal answer's rows have none; a `memory://` location of
-/// any other kind is a memory event. None for any other row.
+/// any other kind is a memory event. None for any other row, and for every
+/// row with a file path: a memory row has none, while a code row's breadcrumb
+/// is its path, which may start with a folder named `memory_events/`.
 fn memory_row_kind(item: &mcp_types::api::SearchResult) -> Option<&'static str> {
+    if item
+        .file_path
+        .as_deref()
+        .is_some_and(|path| !path.trim().is_empty())
+    {
+        return None;
+    }
     if let Some(kind) = item.breadcrumb.as_deref().and_then(memory_kind_prefix) {
         return Some(kind);
     }

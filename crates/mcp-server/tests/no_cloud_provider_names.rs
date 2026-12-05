@@ -18,6 +18,9 @@ fn names() -> Vec<(&'static str, String)> {
         ("storage", ["r", "2"].concat()),
         ("cloud", ["a", "ws"].concat()),
         ("host", ["o", "vh"].concat()),
+        ("edge-cli", ["wrang", "ler"].concat()),
+        ("vendor", ["ama", "zon"].concat()),
+        ("vendor-host", ["ama", "zon", "aws"].concat()),
     ]
 }
 
@@ -37,7 +40,8 @@ const ALLOWANCES: &[Allowance] = &[
     Allowance {
         paths: &[""],
         name: "cloud",
-        with: &[".aws", "access key", "documented example"],
+        // The folder, never a host: the character before its dot is not a letter or digit.
+        with: &["~/.aws", "/.aws", "\".aws", "`.aws", " .aws/", "access key", "documented example"],
         why: "a user's own cloud credentials: the credential folder the client never reads, and the access keys \
               its secret filters look for",
     },
@@ -108,6 +112,16 @@ const ALLOWANCES: &[Allowance] = &[
         with: &["access_key_id", "secret_access_key", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"],
         why: "the S3 protocol's standard credential names, which sccache reads for any S3-compatible cache a \
               self-hosted build passes",
+    },
+    Allowance {
+        paths: &[
+            "CHANGELOG.md",
+            "scripts/release/build.sh",
+            "scripts/release/test_build_script.py",
+        ],
+        name: "vendor",
+        with: &["Amazon Linux"],
+        why: "a Linux distribution the binaries run on",
     },
     // Values the API sends or reads, which only the API can rename.
     Allowance {

@@ -141,6 +141,43 @@ fn the_auto_update_runs_the_binary_that_is_running() {
     );
 }
 
+#[test]
+fn a_refusal_is_kept_for_the_next_process_of_this_version_for_a_day() {
+    let dir = tempfile::tempdir().expect("dir");
+    let reason = "This contextstream-mcp runs from /usr/local/bin, but it belongs to root. To update the copy there with sudo, run: /usr/local/bin/contextstream-mcp update --sudo";
+    assert_eq!(stored_auto_update_refusal(dir.path()), None);
+    store_auto_update_refusal(dir.path(), reason);
+    assert_eq!(
+        stored_auto_update_refusal(dir.path()).as_deref(),
+        Some(reason)
+    );
+
+    // Kept by another version, or more than a day ago: not this process's.
+    let file = std::fs::read_dir(dir.path())
+        .expect("folder")
+        .map(|entry| entry.expect("entry").path())
+        .find(|path| path.is_file())
+        .expect("the kept refusal");
+    let mut kept: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).expect("read")).expect("json");
+    kept["version"] = json!("0.0.1");
+    std::fs::write(&file, kept.to_string()).expect("write");
+    assert_eq!(stored_auto_update_refusal(dir.path()), None);
+    kept["version"] = json!(mcp_types::config::VERSION);
+    kept["at"] = json!(1);
+    std::fs::write(&file, kept.to_string()).expect("write");
+    assert_eq!(stored_auto_update_refusal(dir.path()), None);
+}
+
+#[test]
+fn the_auto_update_marks_itself_as_a_servers_own() {
+    // A guard by reading, like the_auto_update_never_asks_for_sudo: the update
+    // command a server runs as its auto-update carries the mark, so that
+    // release's `update --force` knows it is not a server up to 1.0.151's.
+    let source = include_str!("session.rs");
+    assert!(source.contains("cmd.env(mcp_types::config::SERVER_AUTO_UPDATE_ENV, \"1\");"));
+}
+
 // ============================================================================
 // Test Helpers
 // ============================================================================

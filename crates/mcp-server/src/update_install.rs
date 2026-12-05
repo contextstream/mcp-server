@@ -478,6 +478,17 @@ fn install_with_sudo(
     Ok(target)
 }
 
+/// The copy the PATH runs, when a server up to 1.0.151 would remove it after
+/// its auto-update reports success: under the home folder and not
+/// `old_expected` (the one place those servers expected the binary). Not
+/// worked out yet.
+pub fn path_copy_an_older_server_would_remove(
+    _env: &UpdateEnvironment,
+    _old_expected: &Path,
+) -> Option<PathBuf> {
+    None
+}
+
 /// A copy of the binary on the PATH and the version it reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathCopy {

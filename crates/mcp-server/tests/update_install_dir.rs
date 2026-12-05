@@ -827,23 +827,37 @@ fn an_older_servers_auto_update_to_a_newer_release_keeps_it_and_is_not_a_success
 }
 
 #[test]
-fn a_servers_own_marked_auto_update_reinstalls_and_succeeds() {
+fn a_servers_own_auto_update_of_the_release_it_runs_downloads_nothing_and_succeeds() {
+    // A server of this release restarted, or the copy it runs was updated by
+    // another process: the binary on disk, which runs this update, is already
+    // the latest release. Its own (marked) `update --force` downloads nothing
+    // and succeeds, so the server restarts into it.
     let root = tempfile::tempdir().expect("root");
     let (home, own, path) = this_release_in_home(root.path());
     let release = fake_release(root.path(), env!("CARGO_PKG_VERSION"));
+    let before = std::fs::metadata(&own).expect("binary").len();
 
     let output = auto_update_run(&own, &home, &path, &release, true);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert_eq!(output.status.code(), Some(0), "{stderr}");
-    // `--force` reinstalled the release from the release folder.
+    assert!(!stderr.contains("Downloading"), "{stderr}");
     assert_eq!(
-        version(&own),
-        format!("{BINARY} {}", env!("CARGO_PKG_VERSION")),
+        std::fs::metadata(&own).expect("binary").len(),
+        before,
         "{stderr}"
     );
-    assert!(
-        std::fs::metadata(&own).expect("binary").len() < 10_000,
-        "{stderr}"
-    );
+}
+
+#[test]
+fn a_servers_own_auto_update_to_a_newer_release_installs_it_and_succeeds() {
+    let root = tempfile::tempdir().expect("root");
+    let (home, own, path) = this_release_in_home(root.path());
+    let release = fake_release(root.path(), "99.0.0");
+
+    let output = auto_update_run(&own, &home, &path, &release, true);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(version(&own), format!("{BINARY} 99.0.0"), "{stderr}");
 }

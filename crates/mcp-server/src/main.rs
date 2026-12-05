@@ -3863,20 +3863,38 @@ const MCP_RELEASE_BASE_URL: &str = "https://cs.contextstream.io/mcp";
 /// file:// folder laid out like the bucket, for offline tests. Any other value
 /// is ignored.
 fn release_base_url() -> String {
-    std::env::var("CONTEXTSTREAM_RELEASE_BASE_URL")
-        .ok()
+    release_base_from(
+        std::env::var("CONTEXTSTREAM_RELEASE_BASE_URL")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// [`release_base_url`] for the value of CONTEXTSTREAM_RELEASE_BASE_URL.
+fn release_base_from(value: Option<&str>) -> String {
+    value
         .map(|url| url.trim().trim_end_matches('/').to_string())
         .filter(|url| url.starts_with("https://") || url.starts_with("file://"))
         .unwrap_or_else(|| MCP_RELEASE_BASE_URL.to_string())
 }
 
-fn release_binary_url(version: &str, file_name: &str) -> String {
+/// Where `checksums.txt` is read from, for the value of
+/// CONTEXTSTREAM_RELEASE_BASE_URL: the same place as the release.
+fn checksums_base_from(value: Option<&str>) -> String {
+    release_base_from(value)
+}
+
+fn release_url_at(base: &str, version: &str, file_name: &str) -> String {
     let channel = if version.is_empty() {
         "latest".to_string()
     } else {
         format!("v{version}")
     };
-    format!("{}/{channel}/{file_name}", release_base_url())
+    format!("{base}/{channel}/{file_name}")
+}
+
+fn release_binary_url(version: &str, file_name: &str) -> String {
+    release_url_at(&release_base_url(), version, file_name)
 }
 
 /// A release file: read from a file:// folder, or over HTTPS.
@@ -3949,7 +3967,15 @@ async fn download_release_binary(client: &reqwest::Client, version: &str) -> Res
         );
     }
     // The release publishes the SHA-256 of every binary beside them.
-    let checksums_url = release_binary_url(version, "checksums.txt");
+    let checksums_url = release_url_at(
+        &checksums_base_from(
+            std::env::var("CONTEXTSTREAM_RELEASE_BASE_URL")
+                .ok()
+                .as_deref(),
+        ),
+        version,
+        "checksums.txt",
+    );
     let checksums = fetch_release_file(client, &checksums_url, std::time::Duration::from_secs(30))
         .await
         .map_err(|error| anyhow::anyhow!("Could not read the release's checksums: {error:#}"))?;
@@ -5048,6 +5074,49 @@ mod tests {
 
     /// The release bucket through its own domain: its r2.dev address is rate-limited, and a
     /// download from it often ran at 0.1 to 1 MB/s, slower than this update's 120 s allow.
+    #[test]
+    fn a_mirror_serves_the_release_but_its_checksums_come_from_the_bucket() {
+        // A mirror named in CONTEXTSTREAM_RELEASE_BASE_URL could serve any
+        // binary; the checksum it is checked against is the release's own.
+        assert_eq!(
+            release_base_from(Some("https://mirror.example/mcp/")),
+            "https://mirror.example/mcp"
+        );
+        assert_eq!(
+            checksums_base_from(Some("https://mirror.example/mcp")),
+            MCP_RELEASE_BASE_URL
+        );
+        // A folder laid out like the bucket (offline tests) has both.
+        assert_eq!(
+            release_base_from(Some("file:///srv/release")),
+            "file:///srv/release"
+        );
+        assert_eq!(
+            checksums_base_from(Some("file:///srv/release")),
+            "file:///srv/release"
+        );
+        // Only https:// and an absolute file:/// path count.
+        for ignored in [
+            "file://srv/release",
+            "file://host/srv/release",
+            "http://mirror.example/mcp",
+            "ftp://mirror.example/mcp",
+            "",
+        ] {
+            assert_eq!(
+                release_base_from(Some(ignored)),
+                MCP_RELEASE_BASE_URL,
+                "{ignored}"
+            );
+            assert_eq!(
+                checksums_base_from(Some(ignored)),
+                MCP_RELEASE_BASE_URL,
+                "{ignored}"
+            );
+        }
+        assert_eq!(release_base_from(None), MCP_RELEASE_BASE_URL);
+    }
+
     #[test]
     fn release_binary_url_pins_manifest_version() {
         assert_eq!(

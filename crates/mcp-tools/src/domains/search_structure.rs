@@ -334,6 +334,23 @@ pub(crate) fn structure_question(query: &str) -> Option<StructureQuestion> {
         })
 }
 
+/// Whether a query is asked in one of the callers phrasings (its name aside).
+/// The auto mode searches only a callers question in keyword mode
+/// (`recommend_search_mode`): a question of what a change breaks, which the
+/// graph is asked too, keeps hybrid, which ranked it best.
+pub(crate) fn asks_callers(query: &str) -> bool {
+    let asked = query.trim().trim_end_matches(['?', '.']).trim_end();
+    CALLERS_PHRASINGS.iter().any(|(before, after)| {
+        asked.len() > before.len() + after.len()
+            && asked
+                .get(..before.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(before))
+            && asked
+                .get(asked.len() - after.len()..)
+                .is_some_and(|end| end.eq_ignore_ascii_case(after))
+    })
+}
+
 /// Why the graph gave no answer, as a measurement reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GraphFallback {

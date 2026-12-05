@@ -1020,3 +1020,27 @@ fn asked_to_an_update_installs_an_older_release() {
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert_eq!(version(&own), format!("{BINARY} 0.0.1"), "{stderr}");
 }
+
+#[test]
+fn a_servers_own_auto_update_that_meets_an_older_latest_does_nothing() {
+    // The latest release is older than the server's binary (a release taken
+    // back): the server's own update is a no-op that succeeds. No refusal,
+    // which the server would keep for a day and show with --allow-downgrade
+    // advice it never asked for.
+    let root = tempfile::tempdir().expect("root");
+    let (home, own, path) = this_release_in_home(root.path());
+    let release = fake_release(root.path(), "0.0.1");
+    let before = std::fs::metadata(&own).expect("binary").len();
+
+    let output = auto_update_run(&own, &home, &path, &release, true);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("--allow-downgrade"), "{stderr}");
+    assert!(!stderr.contains("Downloading"), "{stderr}");
+    assert_eq!(
+        std::fs::metadata(&own).expect("binary").len(),
+        before,
+        "{stderr}"
+    );
+}

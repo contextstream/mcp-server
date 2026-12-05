@@ -37476,15 +37476,21 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_http_error_body_summarizes_cloudflare_html() {
+    fn sanitize_http_error_body_summarizes_an_edge_error_page() {
+        // An edge's error page: "<host> | <code>: <reason>" in its title and a
+        // "Ray ID:" line. The message names the code and the host, never the
+        // provider whose page it is.
         let html = r#"<!DOCTYPE html>
-<html><head><title>mcp-origin-dallas.contextstream.io | 521: Web server is down</title></head>
-<body><span>Cloudflare Ray ID: <strong>9ffbf46b2586b2dc</strong></span></body></html>"#;
+<html><head><title>mcp-origin.example.com | 521: Web server is down</title></head>
+<body><span>Ray ID: <strong>9ffbf46b2586b2dc</strong></span></body></html>"#;
 
         let message = sanitize_http_error_body(521, "text/html; charset=UTF-8", html);
 
-        assert!(message.contains("Cloudflare 521: Web server is down"));
-        assert!(message.contains("mcp-origin-dallas.contextstream.io"));
+        assert!(
+            message.contains("edge error 521: Web server is down"),
+            "{message}"
+        );
+        assert!(message.contains("mcp-origin.example.com"));
         assert!(message.contains("ray_id=9ffbf46b2586b2dc"));
         assert!(!message.contains("<!DOCTYPE html>"));
         assert!(!message.contains("<html>"));

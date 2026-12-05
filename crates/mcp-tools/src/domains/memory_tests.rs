@@ -4917,3 +4917,367 @@ mod update_visibility_and_team_listing_tests {
         assert_eq!(prop["type"], "boolean");
     }
 }
+
+/// `memory(action="list_events")` keeps its first page in the warm cache: one store for
+/// every gateway of a region, read and written under the gateway's own token. The API
+/// answers a listing with what its caller may read: their own personal events and the
+/// events of the projects open to them. An answer kept for one member is never another
+/// member's answer.
+mod list_events_warm_cache_reader_tests {
+    use super::{MemoryTool, TestFixtures, ToolHandler};
+    use crate::domains::caller_access::remember_for_test;
+    use mcp_client::ContextStreamClient;
+    use mcp_session::SessionManager;
+    use mcp_types::acceleration_layer::{
+        AccelerationLayer, McpAccelerationLayer, WarmCacheError, WarmCacheHit, WarmCacheLayer,
+        WarmCacheLookup, WarmCacheProvider, WarmCachePut,
+    };
+    use mcp_types::tool::{ContentItem, ToolResult};
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use uuid::Uuid;
+
+    const WORKSPACE: &str = "11111111-2222-4333-8444-555555555555";
+    const OPEN_PROJECT: &str = "33333333-3333-4333-8333-333333333333";
+    const RESTRICTED_PROJECT: &str = "66666666-6666-4666-8666-666666666666";
+
+    /// The warm cache as a gateway sees it: one row per scope, model and cache key (the
+    /// store's primary key), given to any lookup that names the same four. It cannot tell
+    /// who reads: the gateway asks it under its own token.
+    #[derive(Default)]
+    struct SharedStore {
+        rows: Mutex<HashMap<(String, Uuid, String, String), Value>>,
+        lookups: AtomicUsize,
+        hits: AtomicUsize,
+        puts: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl WarmCacheProvider for SharedStore {
+        async fn get_read_model(
+            &self,
+            lookup: WarmCacheLookup,
+        ) -> Result<Option<WarmCacheHit>, WarmCacheError> {
+            self.lookups.fetch_add(1, SeqCst);
+            let key = (
+                lookup.scope.scope_type,
+                lookup.scope.scope_id,
+                lookup.model,
+                lookup.cache_key,
+            );
+            let row = self.rows.lock().unwrap().get(&key).cloned();
+            Ok(row.map(|payload| {
+                self.hits.fetch_add(1, SeqCst);
+                WarmCacheHit {
+                    payload,
+                    served_from: WarmCacheLayer::Postgres,
+                    cache_hit: true,
+                    stale: false,
+                    generation: Some(1),
+                    source_generation: Some(1),
+                    etag: None,
+                    freshness: Value::Null,
+                }
+            }))
+        }
+
+        async fn put_read_model(&self, put: WarmCachePut) -> Result<(), WarmCacheError> {
+            let key = (
+                put.scope.scope_type,
+                put.scope.scope_id,
+                put.model,
+                put.cache_key,
+            );
+            self.rows.lock().unwrap().insert(key, put.payload);
+            self.puts.fetch_add(1, SeqCst);
+            Ok(())
+        }
+    }
+
+    struct Layer(Arc<SharedStore>);
+
+    impl McpAccelerationLayer for Layer {
+        fn has_connection(&self) -> bool {
+            true
+        }
+
+        fn is_enabled(&self) -> bool {
+            true
+        }
+
+        fn warm_cache(&self) -> Option<Arc<dyn WarmCacheProvider>> {
+            Some(self.0.clone())
+        }
+    }
+
+    fn event(id: u128, title: &str, event_type: &str, project: &str, personal: bool) -> Value {
+        json!({
+            "id": Uuid::from_u128(id).to_string(),
+            "workspace_id": WORKSPACE,
+            "project_id": project,
+            "title": title,
+            "content": format!("{title}."),
+            "event_type": event_type,
+            "is_personal": personal,
+            "created_at": "2026-12-01T10:00:00Z",
+            "occurred_at": "2026-12-01T10:00:00Z",
+        })
+    }
+
+    fn query_param<'a>(path: &'a str, name: &str) -> Option<&'a str> {
+        path.split_once('?')?.1.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == name).then_some(value)
+        })
+    }
+
+    /// The API. Each member's key gets that member's events, as the API's read rules give
+    /// them, narrowed by the type and limit asked for. Anything else is answered empty.
+    async fn api(views: Vec<(&'static str, Vec<Value>)>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the API");
+        let url = format!("http://{}", listener.local_addr().expect("API address"));
+        let views = Arc::new(views);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let views = views.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buffer = [0u8; 8192];
+                    while !raw.windows(4).any(|end| end == b"\r\n\r\n") {
+                        match socket.read(&mut buffer).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => raw.extend_from_slice(&buffer[..read]),
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+                    let path = request.split(' ').nth(1).unwrap_or_default().to_string();
+                    let listing = format!("/api/v1/memory/events/workspace/{WORKSPACE}");
+                    let member = views
+                        .iter()
+                        .find(|(key, _)| request.contains(&format!("x-api-key: {key}\r\n")));
+                    let data = match member {
+                        Some((_, events)) if path.split('?').next() == Some(listing.as_str()) => {
+                            let mut items: Vec<Value> = events
+                                .iter()
+                                .filter(|event| {
+                                    query_param(&path, "event_type")
+                                        .is_none_or(|kind| event["event_type"] == kind)
+                                })
+                                .cloned()
+                                .collect();
+                            if let Some(limit) =
+                                query_param(&path, "limit").and_then(|limit| limit.parse().ok())
+                            {
+                                items.truncate(limit);
+                            }
+                            let total = items.len();
+                            json!({
+                                "items": items,
+                                "total": total,
+                                "page": 1,
+                                "per_page": 20,
+                                "total_pages": 1,
+                            })
+                        }
+                        _ => json!({}),
+                    };
+                    let body = json!({"success": true, "data": data}).to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        url
+    }
+
+    /// One gateway, with the warm cache on.
+    fn gateway(api_url: String, store: &Arc<SharedStore>) -> MemoryTool {
+        let mut config = TestFixtures::test_config();
+        config.api_url = api_url;
+        config.api_key = None;
+        config.default_workspace_id = None;
+        config.default_project_id = None;
+        let client = ContextStreamClient::new(config.clone());
+        let session = Arc::new(SessionManager::new(client.clone(), config));
+        let layer: AccelerationLayer = Arc::new(Layer(store.clone()));
+        MemoryTool::with_acceleration(client, session, mcp_types::atlas_layer::noop_layer(), layer)
+    }
+
+    /// A member's call, with their own cache identity and their own key, as the hosted
+    /// transport sets them.
+    async fn call_as(tool: &MemoryTool, member: &str, input: Value) -> ToolResult {
+        let auth = mcp_types::AuthOverride {
+            api_key: Some(format!("{member}-key")),
+            ..Default::default()
+        };
+        mcp_client::run_with_caller_cache_identity(format!("csuc:v2:k:{member}"), || {
+            mcp_client::run_with_auth_override(auth, || tool.execute(input))
+        })
+        .await
+        .expect("list_events answers")
+    }
+
+    /// Everything the member is shown: the text and the structured answer.
+    fn shown(result: &ToolResult) -> String {
+        let mut shown = String::new();
+        for item in &result.content {
+            if let ContentItem::Text { text } = item {
+                shown.push_str(text);
+            }
+        }
+        if let Some(structured) = &result.structured_content {
+            shown.push_str(&structured.to_string());
+        }
+        shown
+    }
+
+    fn from_warm_cache(result: &ToolResult) -> bool {
+        result.content.iter().any(
+            |item| matches!(item, ContentItem::Text { text } if text.starts_with("[WARM_CACHE]")),
+        )
+    }
+
+    /// The write-back runs on a task of its own: it is waited for, a minute at most, which
+    /// only catches one that never comes.
+    async fn until_written(store: &SharedStore, puts: usize) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while store.puts.load(SeqCst) < puts && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(store.puts.load(SeqCst), puts, "the write-back landed");
+    }
+
+    #[tokio::test]
+    async fn a_members_cached_list_is_never_another_members_answer() {
+        let workspace: Uuid = WORKSPACE.parse().unwrap();
+        let restricted: Uuid = RESTRICTED_PROJECT.parse().unwrap();
+        let shared = event(
+            1,
+            "Shared release checklist",
+            "manual_note",
+            OPEN_PROJECT,
+            false,
+        );
+        // Member A's own personal note, and a note of a project member B is not in.
+        let personal = event(
+            2,
+            "Member A personal note",
+            "manual_note",
+            OPEN_PROJECT,
+            true,
+        );
+        let restricted_note = event(
+            3,
+            "Restricted project roadmap",
+            "manual_note",
+            RESTRICTED_PROJECT,
+            false,
+        );
+        let api_url = api(vec![
+            (
+                "list-events-member-a-key",
+                vec![personal, restricted_note, shared.clone()],
+            ),
+            ("list-events-member-b-key", vec![shared]),
+        ])
+        .await;
+        let store = Arc::new(SharedStore::default());
+        let tool = gateway(api_url, &store);
+        // Both were checked to read the workspace; B was refused the restricted project.
+        remember_for_test("csuc:v2:k:list-events-member-a", workspace, None, true);
+        remember_for_test("csuc:v2:k:list-events-member-b", workspace, None, true);
+        remember_for_test(
+            "csuc:v2:k:list-events-member-b",
+            workspace,
+            Some(restricted),
+            false,
+        );
+        let list = json!({"action": "list_events", "workspace_id": WORKSPACE});
+
+        // A's first call is answered by the API with A's events, and written back.
+        let first = call_as(&tool, "list-events-member-a", list.clone()).await;
+        assert!(!from_warm_cache(&first));
+        assert!(shown(&first).contains("Member A personal note"));
+        until_written(&store, 1).await;
+
+        // A's next call is served from the cache: the speed it is kept for.
+        let again = call_as(&tool, "list-events-member-a", list.clone()).await;
+        assert!(from_warm_cache(&again), "{}", shown(&again));
+        assert!(shown(&again).contains("Member A personal note"));
+
+        // B's call is B's own answer: never A's personal note, nor the note of a project
+        // B cannot read.
+        let other = call_as(&tool, "list-events-member-b", list).await;
+        let seen = shown(&other);
+        assert!(
+            !seen.contains("Member A personal note"),
+            "member B was shown member A's personal note: {seen}"
+        );
+        assert!(
+            !seen.contains("Restricted project roadmap"),
+            "member B was shown a note of a project they cannot read: {seen}"
+        );
+        assert!(seen.contains("Shared release checklist"), "{seen}");
+        assert!(!from_warm_cache(&other));
+        assert_eq!(store.hits.load(SeqCst), 1, "only A's own repeat was a hit");
+        assert_eq!(store.lookups.load(SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_cached_narrower_list_is_not_the_answer_to_a_wider_one() {
+        let workspace: Uuid = WORKSPACE.parse().unwrap();
+        let api_url = api(vec![(
+            "list-events-shape-member-key",
+            vec![
+                event(11, "Kept lesson", "lesson", OPEN_PROJECT, false),
+                event(12, "Planning note", "manual_note", OPEN_PROJECT, false),
+                event(13, "Release note", "manual_note", OPEN_PROJECT, false),
+            ],
+        )])
+        .await;
+        let store = Arc::new(SharedStore::default());
+        let tool = gateway(api_url, &store);
+        remember_for_test("csuc:v2:k:list-events-shape-member", workspace, None, true);
+
+        // One lesson, asked for by type and limit, is written back...
+        let lessons = call_as(
+            &tool,
+            "list-events-shape-member",
+            json!({
+                "action": "list_events",
+                "workspace_id": WORKSPACE,
+                "event_type": "lesson",
+                "limit": 1,
+            }),
+        )
+        .await;
+        assert!(
+            shown(&lessons).contains("Kept lesson"),
+            "{}",
+            shown(&lessons)
+        );
+        until_written(&store, 1).await;
+
+        // ...and is not the answer to the list of every type.
+        let all = call_as(
+            &tool,
+            "list-events-shape-member",
+            json!({"action": "list_events", "workspace_id": WORKSPACE}),
+        )
+        .await;
+        let seen = shown(&all);
+        assert!(
+            seen.contains("Planning note") && seen.contains("Release note"),
+            "the list of every type was answered with the earlier list of one lesson: {seen}"
+        );
+    }
+}

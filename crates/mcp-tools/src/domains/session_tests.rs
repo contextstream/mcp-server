@@ -4002,6 +4002,10 @@ mod schema_tests {
         SessionDeltaTool, SessionRecallTool, SessionRememberTool, SessionSmartSearchTool,
         SessionTool, UpdatePlanTool,
     };
+    use super::{
+        CONTEXT_ARGUMENTS_BY_NAME_ONLY, CONTEXT_TOOL_REFERENCE, INIT_ARGUMENTS_BY_NAME_ONLY,
+        INIT_TOOL_REFERENCE,
+    };
 
     #[test]
     fn test_init_tool_schema() {
@@ -4020,6 +4024,59 @@ mod schema_tests {
         assert!(props.contains_key("context_hint"));
         assert!(props.contains_key("auto_update"));
         assert!(props.contains_key("is_post_compact"));
+    }
+
+    /// Ticket f2ef22bd: `init` and `context` are in every model call of a
+    /// Claude Code session, so the arguments only a program passes are given
+    /// by name and type alone. They stay declared (read, normalized, never
+    /// noted as "Not read"), and each manual says what they do.
+    #[test]
+    fn rarely_passed_init_and_context_arguments_are_named_without_a_description() {
+        let client = create_mock_client();
+        let session = create_mock_session();
+        let init = InitTool::new(client.clone(), session.clone()).input_schema();
+        let ik = create_mock_index_keeper();
+        let context = ContextTool::new(client, session, ik, mcp_types::atlas_layer::noop_layer())
+            .input_schema();
+        for (tool, schema, names, manual) in [
+            (
+                "init",
+                &init,
+                &INIT_ARGUMENTS_BY_NAME_ONLY[..],
+                INIT_TOOL_REFERENCE,
+            ),
+            (
+                "context",
+                &context,
+                &CONTEXT_ARGUMENTS_BY_NAME_ONLY[..],
+                CONTEXT_TOOL_REFERENCE,
+            ),
+        ] {
+            let props = schema["properties"].as_object().unwrap();
+            for name in names {
+                let property = props
+                    .get(*name)
+                    .unwrap_or_else(|| panic!("{tool} no longer declares {name}"));
+                assert!(property.get("type").is_some(), "{tool}.{name}: {property}");
+                assert!(
+                    property.get("description").is_none(),
+                    "{tool}.{name} has a description again: {property}"
+                );
+                assert!(
+                    manual.contains(&format!("- {name}:")),
+                    "{tool} manual lost {name}"
+                );
+            }
+            // Every other argument keeps its description.
+            for (name, property) in props {
+                if !names.contains(&name.as_str()) {
+                    assert!(
+                        property.get("description").is_some(),
+                        "{tool}.{name} lost its description"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

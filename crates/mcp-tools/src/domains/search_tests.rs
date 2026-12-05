@@ -14302,12 +14302,18 @@ mod scope_widening_tests {
             let (_, reason) = recommend_search_mode(query, None);
             assert!(!reason.contains("callers question"), "{query}: {reason}");
         }
+        // A question of what a change breaks keeps its mode even when the
+        // graph is asked it (feat/search-graph-impact parses it as an impact
+        // question): only a callers question is searched by keyword.
         for query in [
             "what breaks if I change CheckPullMergeable",
             "impact of changing handle_request",
+            "what would break if we change handle_request",
+            "who depends on getPullWorkingLockKey",
         ] {
             let (mode, reason) = recommend_search_mode(query, None);
             assert_ne!(mode, SearchMode::Keyword, "{query}: {reason}");
+            assert!(!reason.contains("callers question"), "{query}: {reason}");
         }
         // A workspace that searches by crawl keeps it.
         let (mode, _) = recommend_search_mode("who calls CheckPullMergeable", Some("crawl"));

@@ -12537,28 +12537,101 @@ struct StrictAnswer<'a> {
     searched_also: Option<String>,
     /// Why the answer may not hold this checkout's own edits, if it may not.
     checkout_note: Option<&'a str>,
-    /// The checkout the answer is about has no uncommitted change, by its
-    /// cached git status ([`checkout_is_clean`]).
+    /// The checkout the answer is about is the index's: no uncommitted
+    /// change ([`checkout_is_clean`]) and its HEAD the commit the index holds
+    /// ([`head_is_indexed_commit`]).
     checkout_clean: bool,
 }
 
-/// Whether the checkout an answer is about has no uncommitted change, by its
-/// cached git status (`git status --porcelain`, untracked files included,
-/// read in the background and kept a few seconds): only then has the
-/// service nothing of this checkout's own to confirm. False when it has
-/// changes, when its status is not known yet (the first read is still
-/// running), when the folder is no git checkout, or when this process may
-/// not read it.
-fn checkout_is_clean(folder: Option<&str>, local_files_allowed: bool) -> bool {
-    folder
-        .filter(|_| local_files_allowed)
-        .and_then(|folder| read_git_dirty_file_snapshot(folder).1)
-        == Some(false)
+/// A git read for a decision that must be current: one at most 2 s old,
+/// else one made now within the 300 ms bound (and kept for the next caller).
+/// `None` when git fails or the read does not finish in time. Never the
+/// older read [`cached_git_output`] can give while it refreshes: a change
+/// made since then would not show.
+fn current_git_output(
+    folder_path: &str,
+    kind: &'static str,
+    args: &'static [&'static str],
+) -> Option<Vec<u8>> {
+    let folder = std::fs::canonicalize(folder_path)
+        .unwrap_or_else(|_| PathBuf::from(folder_path))
+        .to_string_lossy()
+        .to_string();
+    let key = (folder.clone(), kind.to_string());
+    if let Ok(cache) = git_output_cache().lock() {
+        if let Some(entry) = cache
+            .get(&key)
+            .filter(|entry| entry.refreshed_at.elapsed() <= Duration::from_secs(2))
+        {
+            return entry.stdout.clone();
+        }
+    }
+    let read_at = Instant::now();
+    let stdout = run_git_output_bounded(&folder, args);
+    if let Ok(mut cache) = git_output_cache().lock() {
+        let newer = cache
+            .get(&key)
+            .is_some_and(|entry| entry.refreshed_at > read_at);
+        if !newer {
+            let in_flight = cache.get(&key).is_some_and(|entry| entry.in_flight);
+            cache.insert(
+                key,
+                CachedGitOutput {
+                    stdout: stdout.clone(),
+                    refreshed_at: read_at,
+                    in_flight,
+                },
+            );
+        }
+    }
+    stdout
 }
 
-/// Whether a checkout's HEAD is the commit the index holds (not decided yet).
-fn head_is_indexed_commit(_folder: &str, _indexed_commit: Option<&str>) -> bool {
-    true
+/// Whether the checkout an answer is about has no uncommitted change, by its
+/// git status (`git status --porcelain`, untracked files included), read now
+/// or at most 2 s ago ([`current_git_output`]): only then has the service
+/// nothing of this checkout's own to confirm. False when it has changes,
+/// when the read does not finish in 300 ms, when the folder is no git
+/// checkout, or when this process may not read it.
+fn checkout_is_clean(folder: Option<&str>, local_files_allowed: bool) -> bool {
+    let Some(folder) = folder.filter(|folder| local_files_allowed && Path::new(folder).is_dir())
+    else {
+        return false;
+    };
+    current_git_output(
+        folder,
+        "status",
+        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+    )
+    .is_some_and(|stdout| stdout.is_empty())
+}
+
+/// Whether a checkout's HEAD is the commit the index holds: the API's
+/// `indexed_commit` when it says, else a HEAD that is on a branch and neither
+/// ahead of nor diverged from its upstream (behind is the upstream's own
+/// history). False when HEAD is detached, has no upstream, or git cannot
+/// say in time: a clean checkout on another commit still differs from the
+/// index.
+fn head_is_indexed_commit(folder: &str, indexed_commit: Option<&str>) -> bool {
+    if let Some(indexed) = indexed_commit.map(str::trim).filter(|sha| !sha.is_empty()) {
+        return current_git_output(folder, "head", &["rev-parse", "HEAD"])
+            .is_some_and(|head| String::from_utf8_lossy(&head).trim() == indexed);
+    }
+    // `<behind>\t<ahead>` of HEAD against its upstream; git fails for a
+    // detached HEAD or a branch with no upstream.
+    current_git_output(
+        folder,
+        "upstream_counts",
+        &["rev-list", "--left-right", "--count", "@{upstream}...HEAD"],
+    )
+    .and_then(|counts| {
+        let counts = String::from_utf8_lossy(&counts).to_string();
+        let mut parts = counts.split_whitespace();
+        let _behind: u64 = parts.next()?.parse().ok()?;
+        let ahead: u64 = parts.next()?.parse().ok()?;
+        Some(ahead == 0)
+    })
+    .unwrap_or(false)
 }
 
 /// The service did not say it searched the checkout the caller named.
@@ -19895,6 +19968,30 @@ impl SearchTool {
                     .collect::<Vec<_>>(),
             ),
         );
+        // Whether this checkout is the index's: asked of git only when the
+        // answer would otherwise say the service did not confirm it, off the
+        // async workers, from a status read now (or at most 2 s ago).
+        let checkout_unconfirmed = structured
+            .pointer("/scope_reliability/reason")
+            .and_then(Value::as_str)
+            == Some("checkout_not_attested");
+        let checkout_clean = if strict_answer && checkout_unconfirmed && local_files_allowed {
+            let folder = folder_path.clone();
+            let indexed_commit = result
+                .index_trust
+                .as_ref()
+                .and_then(|trust| trust.source_commit_sha.clone());
+            tokio::task::spawn_blocking(move || {
+                checkout_is_clean(folder.as_deref(), true)
+                    && folder.as_deref().is_some_and(|folder| {
+                        head_is_indexed_commit(folder, indexed_commit.as_deref())
+                    })
+            })
+            .await
+            .unwrap_or(false)
+        } else {
+            false
+        };
         let structured = if strict_answer {
             strict_search_structured(
                 structured,
@@ -19909,7 +20006,7 @@ impl SearchTool {
                     project_id: resolved_project_id.map(|id| id.to_string()),
                     searched_also,
                     checkout_note: checkout_note.as_deref(),
-                    checkout_clean: checkout_is_clean(folder_path.as_deref(), local_files_allowed),
+                    checkout_clean,
                 },
             )
         } else {

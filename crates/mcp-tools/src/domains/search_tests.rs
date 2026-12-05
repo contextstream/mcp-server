@@ -17605,6 +17605,70 @@ mod scope_widening_tests {
         }
     }
 
+    /// Delta review, round 2: `explain: true` keeps every diagnostic in
+    /// every format, through the tool: the graph's alerts, a routine literal
+    /// account's whole statement and the API's `routine` flag, a routine
+    /// fallback's reason, and the query.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_explain_keeps_every_diagnostic_in_every_format() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let statement = "Every committed indexed file was checked, like `git grep -F -n`. 1 line(s) in 1 file(s) contain the text exactly (case-sensitive); rows that contain it come first (metadata.literal_match), then files the ranking missed, then rows without it (score below 0.5).";
+        let answer = json!({
+            "results": [{"id": "a", "file_path": "src/a.rs", "start_line": 4,
+                         "content": "fn load_widget_rows() {}", "score": 0.9}],
+            "total": 1, "query_time_ms": 12,
+            "fallback_used": true, "fallback_reason": "postgres_identifier_hedge",
+            "literal_match": {"found": true, "complete": true, "lines": 1, "files": 1,
+                "case_sensitive": true, "whole_query": true, "regex_not_run": null,
+                "routine": true, "text": "load_widget_rows", "query": "load_widget_rows",
+                "statement": statement},
+            "graph_signals": [{"file_path": "src/a.rs", "kind": "hotspot",
+                "severity": "high", "summary": "risk 54/100"}],
+        })
+        .to_string();
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                return (200, answer.clone());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        for format in [None, Some("minimal"), Some("paths"), Some("count")] {
+            let mut input =
+                json!({"query": "load_widget_rows", "mode": "keyword", "explain": true});
+            if let Some(format) = format {
+                input["output_format"] = json!(format);
+            }
+            let result =
+                mcp_client::run_with_auth_override(key_only_auth(), || tool.execute(input.clone()))
+                    .await
+                    .expect("the search answers");
+            let text = text_of(&result);
+            let structured = result.structured_content.clone().unwrap();
+            assert!(text.contains("[GRAPH_SIGNALS]"), "{format:?}: {text}");
+            assert!(
+                structured.get("graph_signals").is_some(),
+                "{format:?}: {structured}"
+            );
+            assert_eq!(
+                structured["literal_match"]["statement"], statement,
+                "{format:?}: {structured}"
+            );
+            assert_eq!(structured["literal_match"]["routine"], true, "{format:?}");
+            assert_eq!(
+                structured["fallback_reason"], "postgres_identifier_hedge",
+                "{format:?}: {structured}"
+            );
+            assert_eq!(structured["query"], "load_widget_rows", "{format:?}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn search_served_by_another_project_says_so_and_labels_its_rows() {
         let (workspace, project, related) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
@@ -23890,6 +23954,57 @@ mod strict_answer_tests {
         let plain = plain.path().to_string_lossy().into_owned();
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(!checkout_is_clean(Some(&plain), true));
+    }
+
+    /// Delta review of the answer-size branches, round 2. A clean checkout
+    /// drops the note that the service did not confirm it searched this
+    /// checkout's uncommitted changes, so "clean" must not come from a
+    /// status read made before the checkout changed. The status cache
+    /// answers from a read up to 30 seconds old while it reads again in the
+    /// background (`cached_git_output`, `allow_stale`): a file changed three
+    /// seconds after a clean read, with no call in between, is still read
+    /// as clean, and the next search drops the note.
+    #[test]
+    fn review_a_checkout_changed_since_its_last_status_read_is_not_clean() {
+        let git = |folder: &std::path::Path, arguments: &[&str]| {
+            std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(folder)
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+        };
+        let temp = tempfile::tempdir().unwrap();
+        if !git(temp.path(), &["init", "-q"]) {
+            return;
+        }
+        std::fs::write(temp.path().join("a.txt"), "one\n").unwrap();
+        assert!(git(temp.path(), &["add", "a.txt"]));
+        assert!(git(
+            temp.path(),
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-qm",
+                "one"
+            ]
+        ));
+        let folder = temp.path().to_string_lossy().into_owned();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !checkout_is_clean(Some(&folder), true) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(checkout_is_clean(Some(&folder), true), "read as clean");
+        // The checkout changes; the next search comes three seconds later.
+        std::fs::write(temp.path().join("a.txt"), "two\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert!(
+            !checkout_is_clean(Some(&folder), true),
+            "a checkout with an uncommitted change is not clean"
+        );
     }
 
     /// A related project's section in a places answer: its projects and

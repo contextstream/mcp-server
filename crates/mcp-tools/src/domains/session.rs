@@ -1765,23 +1765,90 @@ fn maybe_schedule_version_manifest_check() {
     }
 }
 
-fn start_auto_update() -> bool {
+/// What asking for an auto-update did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AutoUpdateStart {
+    /// An update was started in the background.
+    Started,
+    /// None was started: one is running, or a launcher manages this runtime.
+    NotStarted,
+    /// None was started: an earlier one refused, and said what the person has
+    /// to run instead.
+    Refused(String),
+}
+
+/// How a background `contextstream-mcp update --force` ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AutoUpdateResult {
+    Completed,
+    /// It installed nothing and says what the person has to run.
+    #[allow(dead_code)]
+    Refused(String),
+    /// It failed; the text is what to log of its output.
+    Failed(String),
+}
+
+/// How an update that exited with `status` and wrote `stderr` ended.
+fn auto_update_result(status: Option<i32>, stderr: &str) -> AutoUpdateResult {
+    if status == Some(0) {
+        return AutoUpdateResult::Completed;
+    }
+    AutoUpdateResult::Failed(
+        stderr
+            .chars()
+            .take(200)
+            .collect::<String>()
+            .trim()
+            .to_string(),
+    )
+}
+
+/// Keep a refusal for the next notices.
+fn remember_auto_update_refusal(_reason: &str) {}
+
+/// The refusal an earlier auto-update gave, if any.
+fn auto_update_refusal() -> Option<String> {
+    None
+}
+
+/// The binary the auto-update runs.
+fn auto_update_binary(_current_exe: Option<std::path::PathBuf>) -> std::path::PathBuf {
+    std::path::PathBuf::from("contextstream-mcp")
+}
+
+/// The `[VERSION_NOTICE]` line for what asking for an auto-update did.
+fn auto_update_notice(start: &AutoUpdateStart) -> String {
+    match start {
+        AutoUpdateStart::NotStarted => {
+            "[VERSION_NOTICE] Auto-update already in progress.".to_string()
+        }
+        AutoUpdateStart::Started | AutoUpdateStart::Refused(_) => {
+            "[VERSION_NOTICE] Auto-update started in background. It will apply automatically."
+                .to_string()
+        }
+    }
+}
+
+fn start_auto_update() -> AutoUpdateStart {
     if self_update_disabled() {
         tracing::info!("auto-update skipped because this runtime is managed by its launcher");
-        return false;
+        return AutoUpdateStart::NotStarted;
+    }
+    if let Some(reason) = auto_update_refusal() {
+        return AutoUpdateStart::Refused(reason);
     }
     if AUTO_UPDATE_IN_PROGRESS
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        return false;
+        return AutoUpdateStart::NotStarted;
     }
 
     tokio::spawn(async move {
         // The copy the update runs, and so updates in its own folder. It is
         // never given --sudo: an auto-update never uses sudo.
         let updated = which::which("contextstream-mcp").ok();
-        let mut cmd = Command::new("contextstream-mcp");
+        let mut cmd = Command::new(auto_update_binary(std::env::current_exe().ok()));
         cmd.args(["update", "--force"]);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1805,16 +1872,21 @@ fn start_auto_update() -> bool {
                     AUTO_UPDATE_COMPLETED.store(true, Ordering::SeqCst);
                 } else {
                     let stderr = String::from_utf8_lossy(&output.stderr);
-                    let stderr_preview = stderr.chars().take(200).collect::<String>();
-                    tracing::warn!(
-                        "Auto-update failed with status {}: {}",
-                        output
-                            .status
-                            .code()
-                            .map(|code| code.to_string())
-                            .unwrap_or_else(|| "unknown".to_string()),
-                        stderr_preview.trim()
-                    );
+                    let status = output
+                        .status
+                        .code()
+                        .map(|code| code.to_string())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    match auto_update_result(output.status.code(), &stderr) {
+                        AutoUpdateResult::Refused(reason) => {
+                            tracing::warn!("Auto-update refused (status {status}): {reason}");
+                            remember_auto_update_refusal(&reason);
+                        }
+                        AutoUpdateResult::Failed(shown) => {
+                            tracing::warn!("Auto-update failed with status {status}: {shown}");
+                        }
+                        AutoUpdateResult::Completed => {}
+                    }
                 }
             }
             Ok(Err(error)) => {
@@ -1831,7 +1903,7 @@ fn start_auto_update() -> bool {
         AUTO_UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
     });
 
-    true
+    AutoUpdateStart::Started
 }
 
 /// After an auto-update, whether the PATH still runs the copy the update
@@ -3120,16 +3192,7 @@ impl ToolHandler for InitTool {
                     .and_then(|value| value.as_str());
 
                 if normalize_upgrade_command(upgrade_command).is_some() {
-                    let started = start_auto_update();
-                    if started {
-                        auto_update_note = Some(
-                            "[VERSION_NOTICE] Auto-update started in background. It will apply automatically."
-                                .to_string(),
-                        );
-                    } else {
-                        auto_update_note =
-                            Some("[VERSION_NOTICE] Auto-update already in progress.".to_string());
-                    }
+                    auto_update_note = Some(auto_update_notice(&start_auto_update()));
                 } else {
                     auto_update_note = Some(
                         "[VERSION_NOTICE] Update available, but auto-update command was not in the allowlist. Run `contextstream-mcp update` manually."

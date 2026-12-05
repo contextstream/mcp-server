@@ -66,6 +66,10 @@ pub trait DirAccess {
     fn writable(&self, dir: &Path) -> bool;
     /// Whether `dir` belongs to root.
     fn owned_by_root(&self, dir: &Path) -> bool;
+    /// Whether `dir` belongs to this user.
+    fn owned_by_this_user(&self, _dir: &Path) -> bool {
+        false
+    }
 }
 
 /// The file system as it is.
@@ -229,6 +233,28 @@ fn shell_word(path: &Path) -> String {
     } else {
         format!("'{}'", text.replace('\'', r"'\''"))
     }
+}
+
+/// Check the release `bytes` of `file_name` against the release's
+/// `checksums.txt`. Not checked yet: every download is accepted.
+pub fn verify_release(_bytes: &[u8], _file_name: &str, _checksums: &str) -> anyhow::Result<()> {
+    Ok(())
+}
+
+/// [`install_release`], for a release that should report `expected_version`.
+/// The version is not checked yet.
+pub fn install_release_checked(
+    plan: &InstallPlan,
+    bytes: &[u8],
+    _expected_version: &str,
+) -> anyhow::Result<PathBuf> {
+    install_release(plan, bytes)
+}
+
+/// What `update` says about `--sudo` on a platform that has no sudo. Nothing
+/// yet.
+pub fn sudo_flag_note(_windows: bool, _allow_sudo: bool) -> Option<&'static str> {
+    None
 }
 
 /// Install the release `bytes` as `plan` says and return the installed

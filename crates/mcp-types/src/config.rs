@@ -11,6 +11,12 @@ pub const DEFAULT_API_URL: &str = "https://api.contextstream.io";
 /// MCP server version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The exit status of `contextstream-mcp update` when it installed nothing
+/// because the person has to act (a folder it may not write without
+/// `--sudo`, say), as opposed to a failure that may pass. The background
+/// auto-update does not run such an update again.
+pub const UPDATE_REFUSED_EXIT_CODE: i32 = 3;
+
 /// The search limit setup writes into every client it configures: into a
 /// local server's `CONTEXTSTREAM_SEARCH_LIMIT` and a hosted client's
 /// `X-ContextStream-Search-Limit` header. A search that sees this value

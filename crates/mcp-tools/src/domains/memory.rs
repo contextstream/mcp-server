@@ -977,12 +977,15 @@ fn paging_footer(result: &Value, offset: Option<i64>, limit: Option<i64>) -> Str
 }
 
 /// One line per transcript a search matched (#390): title, id, client, when
-/// it started and its size, then the first message that holds the query.
+/// it started and its size, then the first message that holds the query, or,
+/// for a query no message holds word for word (a question), the passages that
+/// hold its parts ([`question_passages`]).
 fn format_transcript_matches(result: &Value, query: &str, offset: usize) -> String {
     let Some(items) = extract_collection_array(result) else {
         return String::new();
     };
     let needle = query.trim().to_lowercase();
+    let parts = question_parts(query);
     let mut text = String::new();
     // The page is at most TRANSCRIPT_SEARCH_MAX rows, numbered by position.
     for (i, item) in items.iter().enumerate() {
@@ -1015,9 +1018,460 @@ fn format_transcript_matches(result: &Value, query: &str, offset: usize) -> Stri
             });
         if let Some(snippet) = snippet {
             text.push_str(&format!("\n   …{}…", snippet.trim()));
+        } else {
+            let contents: Vec<&str> = item
+                .get("messages")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|message| message.get("content").and_then(Value::as_str))
+                .collect();
+            for passage in question_passages(&contents, &parts) {
+                text.push_str(&format!("\n   …{}…", passage.trim()));
+            }
         }
     }
     text
+}
+
+/// Words that say nothing about what a conversation held: English function
+/// words, question words, and the words a person uses to point at a past
+/// conversation. The API's transcript search drops the same words when it
+/// looks up a question by its parts.
+const QUESTION_STOPWORDS: &[&str] = &[
+    "a",
+    "about",
+    "above",
+    "after",
+    "again",
+    "against",
+    "ago",
+    "all",
+    "also",
+    "am",
+    "an",
+    "and",
+    "any",
+    "are",
+    "as",
+    "at",
+    "be",
+    "because",
+    "been",
+    "before",
+    "being",
+    "below",
+    "between",
+    "both",
+    "but",
+    "by",
+    "can",
+    "chat",
+    "conversation",
+    "could",
+    "did",
+    "discuss",
+    "discussed",
+    "do",
+    "does",
+    "doing",
+    "done",
+    "down",
+    "during",
+    "each",
+    "earlier",
+    "either",
+    "else",
+    "ever",
+    "every",
+    "few",
+    "for",
+    "from",
+    "further",
+    "get",
+    "gets",
+    "got",
+    "had",
+    "has",
+    "have",
+    "having",
+    "he",
+    "her",
+    "here",
+    "hers",
+    "him",
+    "his",
+    "how",
+    "i",
+    "if",
+    "in",
+    "into",
+    "is",
+    "it",
+    "its",
+    "itself",
+    "just",
+    "last",
+    "let",
+    "like",
+    "made",
+    "make",
+    "many",
+    "may",
+    "me",
+    "might",
+    "more",
+    "most",
+    "much",
+    "must",
+    "my",
+    "need",
+    "needed",
+    "no",
+    "nor",
+    "not",
+    "now",
+    "of",
+    "off",
+    "on",
+    "once",
+    "one",
+    "only",
+    "or",
+    "other",
+    "our",
+    "ours",
+    "out",
+    "over",
+    "own",
+    "please",
+    "previous",
+    "previously",
+    "recall",
+    "remember",
+    "same",
+    "session",
+    "sessions",
+    "shall",
+    "she",
+    "should",
+    "so",
+    "some",
+    "such",
+    "talk",
+    "talked",
+    "than",
+    "that",
+    "the",
+    "their",
+    "theirs",
+    "them",
+    "then",
+    "there",
+    "these",
+    "they",
+    "this",
+    "those",
+    "through",
+    "to",
+    "today",
+    "too",
+    "transcript",
+    "transcripts",
+    "under",
+    "until",
+    "up",
+    "upon",
+    "us",
+    "very",
+    "was",
+    "we",
+    "were",
+    "what",
+    "when",
+    "where",
+    "whether",
+    "which",
+    "while",
+    "who",
+    "whom",
+    "whose",
+    "why",
+    "will",
+    "with",
+    "within",
+    "without",
+    "would",
+    "yes",
+    "yesterday",
+    "yet",
+    "you",
+    "your",
+    "yours",
+];
+
+/// At most this many parts of a question are looked for.
+const QUESTION_PARTS_MAX: usize = 12;
+/// A passage starts this many characters before the part it was found by.
+const QUESTION_PASSAGE_LEAD_CHARS: usize = 40;
+/// A passage is at most this many characters.
+const QUESTION_PASSAGE_CHARS: usize = 280;
+/// At most this many passages per transcript, and per message.
+const QUESTION_PASSAGES_MAX: usize = 3;
+const QUESTION_PASSAGES_PER_MESSAGE: usize = 2;
+
+/// One part of a question: a quoted phrase (its words in order) or a content
+/// word, which a word of ASCII letters and digits matches by its stem.
+#[derive(Debug, Clone, PartialEq)]
+struct QuestionPart {
+    words: Vec<String>,
+    prefix: bool,
+}
+
+/// A word's stem, when the word is ASCII letters and digits and the stem keeps
+/// four characters: one ending of `ing`, `ed`, `es` or `s` comes off, then a
+/// final `e` ("merge", "merged" and "merging" all give `merg`).
+fn question_stem(word: &str) -> Option<String> {
+    if !word
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut stem = word;
+    for (suffix, min_len) in [("ing", 6), ("ed", 5), ("es", 5), ("s", 4)] {
+        if stem.len() >= min_len
+            && stem.ends_with(suffix)
+            && !(suffix == "s" && stem.ends_with("ss"))
+        {
+            stem = &stem[..stem.len() - suffix.len()];
+            break;
+        }
+    }
+    if stem.len() >= 5 && stem.ends_with('e') {
+        stem = &stem[..stem.len() - 1];
+    }
+    (stem.len() >= 4).then(|| stem.to_string())
+}
+
+fn question_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// The parts of `query`: its quoted phrases first, then its content words.
+fn question_parts(query: &str) -> Vec<QuestionPart> {
+    let mut phrases = Vec::new();
+    let mut bare = String::new();
+    let mut quoted = String::new();
+    let mut in_quote = false;
+    for ch in query.chars().take(1024) {
+        if matches!(ch, '"' | '\u{201c}' | '\u{201d}') {
+            if in_quote {
+                phrases.push(std::mem::take(&mut quoted));
+            }
+            in_quote = !in_quote;
+            bare.push(' ');
+            continue;
+        }
+        if in_quote {
+            quoted.push(ch);
+        } else {
+            bare.push(ch);
+        }
+    }
+    if in_quote {
+        bare.push(' ');
+        bare.push_str(&quoted);
+    }
+    let mut parts: Vec<QuestionPart> = Vec::new();
+    let mut push = |part: QuestionPart| {
+        if parts.len() < QUESTION_PARTS_MAX && !parts.contains(&part) {
+            parts.push(part);
+        }
+    };
+    for phrase in phrases {
+        let words = question_words(&phrase);
+        if !words.is_empty() {
+            push(QuestionPart {
+                words,
+                prefix: false,
+            });
+        }
+    }
+    for word in question_words(&bare) {
+        if word.chars().count() < 2 || QUESTION_STOPWORDS.contains(&word.as_str()) {
+            continue;
+        }
+        push(match question_stem(&word) {
+            Some(stem) => QuestionPart {
+                words: vec![stem],
+                prefix: true,
+            },
+            None => QuestionPart {
+                words: vec![word],
+                prefix: false,
+            },
+        });
+    }
+    parts
+}
+
+/// Where `part` is in `lowered` (the text, ASCII lower-cased, so its byte
+/// offsets are the text's): each place as a byte range, at most 16. A word
+/// starts where a letter or digit follows something else; an exact word also
+/// ends so.
+fn question_part_places(lowered: &str, part: &QuestionPart) -> Vec<(usize, usize)> {
+    let bytes = lowered.as_bytes();
+    let alnum = |at: usize| bytes.get(at).is_some_and(|b| b.is_ascii_alphanumeric());
+    let word_at = |at: usize, word: &str, exact: bool| -> Option<usize> {
+        if !lowered.get(at..)?.starts_with(word) || (at > 0 && alnum(at - 1)) {
+            return None;
+        }
+        let end = at + word.len();
+        (!exact || !alnum(end)).then_some(end)
+    };
+    let Some(first) = part.words.first() else {
+        return Vec::new();
+    };
+    let mut places = Vec::new();
+    let mut from = 0;
+    while let Some(found) = lowered
+        .get(from..)
+        .and_then(|rest| rest.find(first.as_str()))
+    {
+        let at = from + found;
+        from = at + first.len().max(1);
+        let single = part.words.len() == 1;
+        let Some(mut end) = word_at(at, first, !(single && part.prefix)) else {
+            continue;
+        };
+        let mut whole = true;
+        for word in &part.words[1..] {
+            let mut next = end;
+            while next < bytes.len() && !alnum(next) {
+                next += 1;
+            }
+            match (next > end).then(|| word_at(next, word, true)).flatten() {
+                Some(word_end) => end = word_end,
+                None => {
+                    whole = false;
+                    break;
+                }
+            }
+        }
+        if whole {
+            places.push((at, end));
+            if places.len() == 16 {
+                break;
+            }
+        }
+    }
+    places
+}
+
+/// The passages chosen in one message: its index, how many of the question's
+/// parts they hold, and their byte ranges.
+struct MessagePassages {
+    message: usize,
+    held: usize,
+    windows: Vec<(usize, usize)>,
+}
+
+/// The passages of a transcript's messages that hold the parts of a question
+/// (`parts`), in the conversation's order: in each message, the passage that
+/// holds the most of them, and a second one where it holds parts the first
+/// does not; the messages whose passages hold the most parts, at least two
+/// (one for a question of one part), at most [`QUESTION_PASSAGES_MAX`]
+/// passages in all. Each passage is one line of at most
+/// [`QUESTION_PASSAGE_CHARS`] characters.
+fn question_passages(contents: &[&str], parts: &[QuestionPart]) -> Vec<String> {
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let needed = parts.len().min(2);
+    let mut chosen_by_message: Vec<MessagePassages> = Vec::new();
+    for (message, content) in contents.iter().enumerate() {
+        let lowered = content.to_ascii_lowercase();
+        let places: Vec<Vec<(usize, usize)>> = parts
+            .iter()
+            .map(|part| question_part_places(&lowered, part))
+            .collect();
+        let window_at = |at: usize| -> (usize, usize) {
+            let start = content[..at]
+                .char_indices()
+                .rev()
+                .nth(QUESTION_PASSAGE_LEAD_CHARS - 1)
+                .map_or(0, |(index, _)| index);
+            let end = content[start..]
+                .char_indices()
+                .nth(QUESTION_PASSAGE_CHARS)
+                .map_or(content.len(), |(index, _)| start + index);
+            (start, end)
+        };
+        let held = |start: usize, end: usize| -> Vec<usize> {
+            places
+                .iter()
+                .enumerate()
+                .filter(|(_, at)| at.iter().any(|(s, e)| *s >= start && *e <= end))
+                .map(|(part, _)| part)
+                .collect()
+        };
+        let mut windows: Vec<(usize, usize)> = Vec::new();
+        let mut covered: Vec<usize> = Vec::new();
+        while windows.len() < QUESTION_PASSAGES_PER_MESSAGE {
+            let best = places
+                .iter()
+                .flatten()
+                .map(|(at, _)| window_at(*at))
+                .filter(|(start, end)| windows.iter().all(|(s, e)| end <= s || start >= e))
+                .map(|(start, end)| {
+                    let new = held(start, end)
+                        .into_iter()
+                        .filter(|part| !covered.contains(part))
+                        .count();
+                    (new, start, end)
+                })
+                .filter(|(new, _, _)| *new > 0)
+                .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+            let Some((_, start, end)) = best else {
+                break;
+            };
+            for part in held(start, end) {
+                if !covered.contains(&part) {
+                    covered.push(part);
+                }
+            }
+            windows.push((start, end));
+        }
+        if covered.len() >= needed {
+            chosen_by_message.push(MessagePassages {
+                message,
+                held: covered.len(),
+                windows,
+            });
+        }
+    }
+    chosen_by_message.sort_by(|a, b| b.held.cmp(&a.held).then(a.message.cmp(&b.message)));
+    let mut passages: Vec<(usize, usize, usize)> = Vec::new();
+    for MessagePassages {
+        message, windows, ..
+    } in chosen_by_message
+    {
+        for (start, end) in windows {
+            if passages.len() == QUESTION_PASSAGES_MAX {
+                break;
+            }
+            passages.push((message, start, end));
+        }
+    }
+    passages.sort();
+    passages
+        .into_iter()
+        .map(|(message, start, end)| one_line(&contents[message][start..end]))
+        .collect()
 }
 
 /// A create the server answered with nothing (an empty body, `{}` or null)

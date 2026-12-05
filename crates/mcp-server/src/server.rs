@@ -5150,7 +5150,10 @@ mod tests {
         const BUDGETS: [(&str, usize, usize); 4] = [
             ("context", 400, 36),
             ("init", 426, 45),
-            ("search", 718, 90),
+            // 1.0.151's search was 714; its rarely passed arguments are now
+            // named without a description and its mode text names what
+            // changes the choice of mode (ticket f2ef22bd).
+            ("search", 600, 90),
             ("session_capture", 450, 14),
         ];
         let tokens = |text: &str| {

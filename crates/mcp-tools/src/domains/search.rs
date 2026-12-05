@@ -20331,7 +20331,11 @@ impl SearchTool {
 const SEARCH_TOOL_DESCRIPTION: &str = "Search the indexed codebase for code and files. This is the ONLY tool for codebase/file search: use it before Grep, Glob, find or Explore subagents; results carry real paths, line numbers and code. Do NOT use memory(search) or session(smart_search) for code; docs, decisions and lessons are in memory(action=\"search\"). `mode` lists the modes. Manual: help(action=\"reference\", topic=\"search\").";
 
 /// What each search mode does, advertised on the `mode` parameter.
-const SEARCH_MODE_DESCRIPTION: &str = "Search mode; omit for auto. exhaustive: every line containing the literal text, like `git grep -F -n` (zero results = no indexed file has it). keyword: ranked exact text. pattern: regex or file glob. semantic: by meaning; hybrid: meaning plus words. refactor: every usage of a symbol. guided: evidence plus navigation (pass intent). team: across projects. crawl: deep multi-source.";
+///
+/// It names what changes an agent's choice of mode; hybrid, team and crawl
+/// are in the enum and in the manual (ticket f2ef22bd: this definition is in
+/// every model call of a Claude Code session).
+const SEARCH_MODE_DESCRIPTION: &str = "Search mode; omit for auto. exhaustive: every line containing the literal text, like `git grep -F -n` (zero results = no indexed file has it). keyword: ranked exact text. pattern: regex or file glob. semantic: by meaning. refactor: every usage of a symbol. guided: evidence plus navigation (pass intent).";
 
 /// Complete tool reference, served by `help(action="reference", topic="search")`
 /// rather than on every tool listing.
@@ -20348,6 +20352,7 @@ pub(crate) const SEARCH_TOOL_REFERENCE: &str = concat!(
     "Confidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; a row the server checked and found without the text carries `metadata.literal_match: 'none'` (marked in the text when another row holds the text); `confidence: 'low'` on an exact-text answer says the server found its top row does not hold the text, or did not check it; a low score alone does not set it. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\n",
     "Callers from the code graph: in auto mode, the questions \"who calls X\", \"what calls X\", \"callers of X\", \"find callers of X\", \"where is X called (from)\" and \"where do we call X\", with X written as code (`parse()`, `handle_request`, `CheckPullMergeable`, or a graph id such as `store/repo.go::Repo.Save`), are answered from the code graph of the session's own project (the one init bound, else the one the connection's headers name) when it can say for sure: each caller with its file and the line where the caller is defined (`source: 'code_graph'`), and the `offset` to ask for more. The questions \"what breaks if I change X\", \"what would break if I change X\", \"what depends on X\", \"impact of changing X\" and close phrasings are answered the same way from the graph's usages: X's direct callers (functions, and files that call it from their top level), each with its file and line, the matched definition, and one line on what the walk did (one level; callers of callers are not checked); when the graph cannot answer, one line says why before the ordinary search. On a local checkout the graph is asked only when the checkout's own config binds its root to that project (linking the folder or indexing it writes that; a git worktree or a submodule inside another checkout is a checkout of its own), and the answer's paths are relative to that root. Everything else is the ordinary search, as is a request that names another project, a format other than 'minimal', `explain: true` or content.\n\n",
     "The answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback that is not the ordinary way of an answer, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. 'minimal' and 'paths' are places only: no graph alerts, no `query` echoed in the structured answer, and a miss in one line. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic.",
+    "\n\nArguments the tool definition names without a description: `tokenizer` (the encoding the wire budget is counted in, e.g. o200k_base; alias `encoding`), `explain` (true: the complete answer with every diagnostic), `content_max_chars` (the most characters of content per row), `exact_match_boost` (how much an exact match lifts a row, default 2.0) and `include_vcs` (also search the linked repositories' pull requests, issues and code; automatic when the query names them).",
 );
 
 #[async_trait]
@@ -20370,6 +20375,12 @@ impl ToolHandler for SearchTool {
         })
     }
 
+    /// `search` is loaded in every model call of a Claude Code session
+    /// (`ALWAYS_LOADED_TOOLS` in mcp-server), so the arguments an agent
+    /// hardly ever passes (`tokenizer`, `explain`, `content_max_chars`,
+    /// `exact_match_boost`, `include_vcs`) are given by name and type alone:
+    /// still declared and read, and the manual says what each does (ticket
+    /// f2ef22bd).
     fn input_schema(&self) -> Value {
         let mut schema = SchemaBuilder::new()
             .description("Search the indexed codebase")
@@ -20400,11 +20411,6 @@ impl ToolHandler for SearchTool {
                 "The task, for mode='guided' (at most 2000 characters).",
                 false,
             )
-            .string(
-                "tokenizer",
-                "Tokenizer encoding for wire-budget accounting, e.g. o200k_base. Alias: encoding.",
-                false,
-            )
             .uuid("workspace_id", "Workspace ID", false)
             .uuid("project_id", "Project ID", false)
             .integer(
@@ -20424,35 +20430,15 @@ impl ToolHandler for SearchTool {
                 "Include memory and doc matches (default false in a project)",
                 false,
             )
-            .boolean(
-                "include_vcs",
-                "Also search linked repositories' PRs, issues and code (automatic when the query names them).",
-                false,
-            )
             .string_enum(
                 "output_format",
                 "Response format. Unset: compact rows with their content; a literal exhaustive search, and refactor of a bare identifier, give `path:line  <the line>` rows, and a how-many question a count. minimal: path:line rows. paths: file paths. count: the number found. full: complete rows and every diagnostic.",
                 &["full", "paths", "minimal", "count"],
                 false,
             )
-            .boolean(
-                "explain",
-                "true returns the complete answer with every diagnostic (index and scope state, mode selection, unverified linked and related rows). Default false: results first, and a diagnostic only when something is abnormal.",
-                false,
-            )
             .integer(
                 "context_lines",
                 "Lines of context around matches (like grep -C)",
-                false,
-            )
-            .integer(
-                "content_max_chars",
-                "Max characters of content per result",
-                false,
-            )
-            .number(
-                "exact_match_boost",
-                "Boost factor for exact matches (default: 2.0)",
                 false,
             )
             .integer("offset", "Offset for pagination", false)
@@ -20461,6 +20447,19 @@ impl ToolHandler for SearchTool {
                 "next_cursor from a refactor search: pass it back unchanged with the same query and scope.",
                 false,
             )
+            .property("tokenizer", serde_json::json!({"type": "string"}), false)
+            .property("explain", serde_json::json!({"type": "boolean"}), false)
+            .property(
+                "content_max_chars",
+                serde_json::json!({"type": "integer"}),
+                false,
+            )
+            .property(
+                "exact_match_boost",
+                serde_json::json!({"type": "number"}),
+                false,
+            )
+            .property("include_vcs", serde_json::json!({"type": "boolean"}), false)
             .build();
         schema["properties"]["query"]["maxLength"] = Value::from(SEARCH_QUERY_MAX_CHARS);
         schema

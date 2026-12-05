@@ -17517,6 +17517,94 @@ mod scope_widening_tests {
         }
     }
 
+    /// Delta review of the answer-size branch, end to end through the tool
+    /// (not only `strict_search_structured`): a keyword answer the API made
+    /// with its text match (`postgres_ilike_fallback`) says so in the text and
+    /// the structured answer when it has rows, in every compact format; a miss
+    /// made the same way says nothing; and a miss whose reason names a failed
+    /// ranking beside the text match (`bm25_unavailable+...`) is said.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_a_text_match_is_said_with_rows_and_a_named_failure_always() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let rows = json!([
+            {"id": "a", "file_path": "src/a.rs", "start_line": 4,
+             "content": "fn load_widget_rows() {}", "score": 0.9},
+            {"id": "b", "file_path": "src/b.rs", "start_line": 9,
+             "content": "load_widget_rows();", "score": 0.4},
+        ]);
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                let (results, total, reason) = if body.contains("NoRowsFailed") {
+                    (json!([]), 0, "bm25_unavailable+postgres_ilike_fallback")
+                } else if body.contains("NoRows") {
+                    (json!([]), 0, "postgres_ilike_fallback")
+                } else {
+                    (rows.clone(), 2, "postgres_ilike_fallback")
+                };
+                return (
+                    200,
+                    json!({"results": results, "total": total, "query_time_ms": 12,
+                           "fallback_used": true, "fallback_reason": reason})
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let ask = |query: &'static str, format: Option<&'static str>| {
+            let mut input = json!({"query": query, "mode": "keyword"});
+            if let Some(format) = format {
+                input["output_format"] = json!(format);
+            }
+            input
+        };
+        for format in [None, Some("minimal"), Some("paths"), Some("count")] {
+            for (query, reason) in [
+                ("load_widget_rows", Some("postgres_ilike_fallback")),
+                ("load_widget_NoRows", None),
+                (
+                    "load_widget_NoRowsFailed",
+                    Some("bm25_unavailable+postgres_ilike_fallback"),
+                ),
+            ] {
+                let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                    tool.execute(ask(query, format))
+                })
+                .await
+                .expect("the search answers");
+                let text = text_of(&result);
+                let structured = result.structured_content.clone().unwrap();
+                match reason {
+                    Some(reason) => {
+                        assert!(
+                            text.contains(&format!(
+                                "[FALLBACK] The server answered from a fallback ({reason})."
+                            )),
+                            "{format:?} {query}: {text}"
+                        );
+                        assert_eq!(
+                            structured["fallback_reason"], reason,
+                            "{format:?} {query}: {structured}"
+                        );
+                    }
+                    None => {
+                        assert!(!text.contains("[FALLBACK]"), "{format:?} {query}: {text}");
+                        assert!(
+                            structured.get("fallback_used").is_none(),
+                            "{format:?} {query}: {structured}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn search_served_by_another_project_says_so_and_labels_its_rows() {
         let (workspace, project, related) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());

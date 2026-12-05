@@ -10,6 +10,8 @@ npm-debug.log*
 .env
 .env.*
 !.env.example
+# Any *.env file (for example a copy of a key file): never commit it, and never send it to a remote build or test run.
+*.env
 .mcp.json
 .contextstream/
 .codex/

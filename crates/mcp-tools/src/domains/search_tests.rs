@@ -24083,6 +24083,62 @@ mod strict_answer_tests {
         }
     }
 
+    /// An API that says whether its statement is routine wording
+    /// (`literal_match.routine`) decides it: true cuts the account to its
+    /// counts whatever the wording (and keeps the line on files over 5 MiB),
+    /// false keeps the statement even in the routine wording. Only an API
+    /// that does not say is matched sentence by sentence.
+    #[test]
+    fn the_api_flag_decides_whether_a_literal_account_is_routine() {
+        let routine_wording = "Every committed indexed file was checked, like `git grep -F -n`. 3 line(s) in 2 file(s) contain the text exactly (case-sensitive); one row per matching line, with its true line number.";
+        let account = |routine: Option<bool>, statement: &str| {
+            let mut literal = json!({"found": true, "complete": true, "lines": 3, "files": 2,
+                "case_sensitive": true, "whole_query": true, "text": "q",
+                "statement": statement});
+            if let Some(routine) = routine {
+                literal["routine"] = json!(routine);
+            }
+            literal
+        };
+        let minimal_of = |literal: &Value| {
+            let mut complete = complete_answer();
+            complete["literal_match"] = literal.clone();
+            strict_search_structured(complete, &answer(SearchMode::Keyword, Some("minimal")))
+                ["literal_match"]
+                .clone()
+        };
+
+        let reworded = account(
+            Some(true),
+            "All 2 indexed files were read; 3 lines hold the text. 4 files over 5 MiB were not indexed and not searched.",
+        );
+        assert!(literal_account_is_routine(&reworded));
+        assert_eq!(
+            minimal_of(&reworded),
+            json!({"found": true, "complete": true, "lines": 3, "files": 2,
+                   "not_searched": "4 files over 5 MiB were not indexed and not searched."})
+        );
+
+        let said_not = account(Some(false), routine_wording);
+        assert!(!literal_account_is_routine(&said_not));
+        assert_eq!(minimal_of(&said_not)["statement"], routine_wording);
+
+        let unsaid = account(None, routine_wording);
+        assert!(literal_account_is_routine(&unsaid));
+        assert!(minimal_of(&unsaid).get("statement").is_none());
+        let unsaid_other = account(
+            None,
+            "All 2 indexed files were read; 3 lines hold the text.",
+        );
+        assert!(!literal_account_is_routine(&unsaid_other));
+
+        // The flag stands for the wording only: a check that is not complete
+        // is not routine whatever it says.
+        let mut incomplete = account(Some(true), routine_wording);
+        incomplete["complete"] = json!(false);
+        assert!(!literal_account_is_routine(&incomplete));
+    }
+
     /// The API answers a keyword search from its text match
     /// (`postgres_ilike_fallback`) both when the ranking had no row and when
     /// the ranking could not be read at all (its BM25 leg failed: the index

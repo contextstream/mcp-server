@@ -100,7 +100,29 @@ impl DirAccess for RealDirs {
     fn owned_by_root(&self, _dir: &Path) -> bool {
         false
     }
+
+    #[cfg(unix)]
+    fn owned_by_this_user(&self, dir: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        std::fs::metadata(dir).is_ok_and(|metadata| metadata.uid() == euid)
+    }
 }
+
+/// `update` installed nothing because the person has to act; the message says
+/// what to run. `update` exits with
+/// [`mcp_types::config::UPDATE_REFUSED_EXIT_CODE`] for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateRefused(pub String);
+
+impl std::fmt::Display for UpdateRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UpdateRefused {}
 
 /// Where and how an update installs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +148,28 @@ pub enum InstallPlan {
 /// when `--sudo` was passed and sudo is on the PATH. In every other case it
 /// installs nothing and says what to run.
 pub fn plan_install(env: &UpdateEnvironment, dirs: &impl DirAccess) -> InstallPlan {
+    if let Some(dir) = env
+        .install_dir_env
+        .as_ref()
+        .filter(|dir| !dir.is_absolute())
+    {
+        // Resolved against the folder the update runs in, which for the
+        // auto-update is the editor's project: never what was meant.
+        let example = env
+            .home
+            .as_ref()
+            .map(|home| home.join(".local").join("bin").display().to_string())
+            .unwrap_or_else(|| "/usr/local/bin".to_string());
+        return InstallPlan::Refuse {
+            dir: Some(dir.clone()),
+            message: format!(
+                "{INSTALL_DIR_ENV} is {}, which is not an absolute path, so the update installed \
+                 nothing and did not use sudo. Set it to an absolute path, such as {example}, \
+                 then run the update again.",
+                dir.display()
+            ),
+        };
+    }
     let running_dir = env.running_exe.as_deref().and_then(Path::parent);
     let dir = match (&env.install_dir_env, running_dir) {
         (Some(dir), _) => dir.clone(),
@@ -146,6 +190,7 @@ pub fn plan_install(env: &UpdateEnvironment, dirs: &impl DirAccess) -> InstallPl
     }
     let exists = dirs.exists(&dir);
     let owned_by_root = exists && dirs.owned_by_root(&dir);
+    let owned_by_this_user = exists && !owned_by_root && dirs.owned_by_this_user(&dir);
     if owned_by_root && env.allow_sudo {
         if let Some(sudo) = &env.sudo {
             return InstallPlan::Sudo {
@@ -154,27 +199,47 @@ pub fn plan_install(env: &UpdateEnvironment, dirs: &impl DirAccess) -> InstallPl
             };
         }
     }
-    let message = refusal(env, &dir, exists, owned_by_root);
+    let owner = if !exists {
+        Owner::Nobody
+    } else if owned_by_root {
+        Owner::Root
+    } else if owned_by_this_user {
+        Owner::ThisUser
+    } else {
+        Owner::AnotherUser
+    };
+    let message = refusal(env, &dir, owner);
     InstallPlan::Refuse {
         dir: Some(dir),
         message,
     }
 }
 
-/// Why an update installed nothing into `dir`, and what to run instead.
-fn refusal(env: &UpdateEnvironment, dir: &Path, exists: bool, owned_by_root: bool) -> String {
+/// Who a folder the update cannot write belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    /// It does not exist (and this user cannot create it).
+    Nobody,
+    Root,
+    ThisUser,
+    AnotherUser,
+}
+
+/// Why an update installed nothing into `dir`, and what to run instead. It
+/// never says to run the whole update as root: its editor refresh would then
+/// write root's files into this user's home.
+fn refusal(env: &UpdateEnvironment, dir: &Path, owner: Owner) -> String {
     let shown = dir.display();
     let named = if env.install_dir_env.is_some() {
         format!("{INSTALL_DIR_ENV} names {shown}")
     } else {
         format!("This contextstream-mcp runs from {shown}")
     };
-    let state = if !exists {
-        "it does not exist and this user cannot create it"
-    } else if owned_by_root {
-        "it belongs to root and this user cannot write to it"
-    } else {
-        "it belongs to another user and this user cannot write to it"
+    let state = match owner {
+        Owner::Nobody => "it does not exist and this user cannot create it",
+        Owner::Root => "it belongs to root and this user cannot write to it",
+        Owner::ThisUser => "it belongs to this user, who cannot write to it",
+        Owner::AnotherUser => "it belongs to another user and this user cannot write to it",
     };
     let update = format!(
         "{} update",
@@ -186,24 +251,38 @@ fn refusal(env: &UpdateEnvironment, dir: &Path, exists: bool, owned_by_root: boo
     let mut lines = vec![format!(
         "{named}, but {state}, so the update installed nothing and did not use sudo."
     )];
-    if owned_by_root {
-        lines.push(match (&env.sudo, env.allow_sudo) {
+    let sudo_only_for_root =
+        || "--sudo is used only for a folder that belongs to root.".to_string();
+    match owner {
+        Owner::Root => lines.push(match (&env.sudo, env.allow_sudo) {
             (Some(_), _) => format!("To update the copy there with sudo, run: {update} --sudo"),
-            (None, true) => format!(
-                "--sudo was given, but sudo is not available here: run `{update}` as root to \
-                 update the copy there."
-            ),
-            (None, false) => format!(
-                "sudo is not available here: run `{update}` as root to update the copy there."
-            ),
-        });
-    } else if exists {
-        if env.allow_sudo {
-            lines.push("--sudo is used only for a folder that belongs to root.".to_string());
+            (None, true) => {
+                "--sudo was given, but sudo is not available here, so the copy there cannot be \
+                 updated from this account."
+                    .to_string()
+            }
+            (None, false) => {
+                "sudo is not available here, so the copy there cannot be updated from this \
+                 account."
+                    .to_string()
+            }
+        }),
+        Owner::ThisUser => {
+            if env.allow_sudo {
+                lines.push(sudo_only_for_root());
+            }
+            lines.push(format!(
+                "Make it writable (chmod u+w {}), then run the update again.",
+                shell_word(dir)
+            ));
         }
-        lines.push(format!("Ask the folder's owner to run `{update}`."));
-    } else {
-        lines.push(format!("Create {shown}, then run the update again."));
+        Owner::AnotherUser => {
+            if env.allow_sudo {
+                lines.push(sudo_only_for_root());
+            }
+            lines.push(format!("Ask the folder's owner to run `{update}`."));
+        }
+        Owner::Nobody => lines.push(format!("Create {shown}, then run the update again.")),
     }
     lines.push(match env.home.as_ref() {
         Some(home) => {
@@ -236,57 +315,114 @@ fn shell_word(path: &Path) -> String {
 }
 
 /// Check the release `bytes` of `file_name` against the release's
-/// `checksums.txt`. Not checked yet: every download is accepted.
-pub fn verify_release(_bytes: &[u8], _file_name: &str, _checksums: &str) -> anyhow::Result<()> {
+/// `checksums.txt` (lines of `<sha256>  <file>`, as the release writes them).
+/// It catches a truncated or corrupt download and the wrong file; it is no
+/// defence against a release bucket someone else controls.
+pub fn verify_release(bytes: &[u8], file_name: &str, checksums: &str) -> anyhow::Result<()> {
+    use sha2::Digest;
+    let published = checksums.lines().find_map(|line| {
+        let (sum, name) = line.split_once("  ")?;
+        let sum = sum.trim();
+        (name.trim_start_matches('*') == file_name
+            && sum.len() == 64
+            && sum.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| sum.to_ascii_lowercase())
+    });
+    let Some(published) = published else {
+        anyhow::bail!(
+            "The release's checksums.txt has no checksum for {file_name}, so the download was not \
+             installed."
+        );
+    };
+    let actual = hex::encode(sha2::Sha256::digest(bytes));
+    if actual != published {
+        anyhow::bail!(
+            "The download of {file_name} does not match the release's checksum (sha256 {actual}, \
+             published {published}), so it was not installed. Run the update again."
+        );
+    }
     Ok(())
 }
 
-/// [`install_release`], for a release that should report `expected_version`.
-/// The version is not checked yet.
+/// Whether a binary that reports `reported` (`contextstream-mcp 1.0.63`) is
+/// the release `expected`; any binary passes when `expected` is empty.
+pub fn check_reported_version(reported: &str, expected: &str) -> anyhow::Result<()> {
+    if expected.trim().is_empty() || reports_version(reported, expected) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "The downloaded binary reports \"{reported}\", not v{}, so it was not installed.",
+        expected.trim().trim_start_matches('v')
+    )
+}
+
+/// [`install_release`], for a release that must report `expected_version`
+/// (when not empty) before it replaces anything.
 pub fn install_release_checked(
     plan: &InstallPlan,
     bytes: &[u8],
-    _expected_version: &str,
+    expected_version: &str,
 ) -> anyhow::Result<PathBuf> {
-    install_release(plan, bytes)
+    let accept = |reported: &str| check_reported_version(reported, expected_version);
+    match plan {
+        InstallPlan::User { dir } => {
+            let target = dir.join(binary_name());
+            crate::setup::install_binary_bytes_checked(&target, bytes, accept)?;
+            Ok(target)
+        }
+        InstallPlan::Sudo { dir, sudo } => install_with_sudo(dir, sudo, bytes, accept),
+        InstallPlan::Refuse { message, .. } => Err(UpdateRefused(message.clone()).into()),
+    }
 }
 
-/// What `update` says about `--sudo` on a platform that has no sudo. Nothing
-/// yet.
-pub fn sudo_flag_note(_windows: bool, _allow_sudo: bool) -> Option<&'static str> {
-    None
+/// What `update` says about `--sudo` where there is no sudo.
+pub fn sudo_flag_note(windows: bool, allow_sudo: bool) -> Option<&'static str> {
+    (windows && allow_sudo).then_some(
+        "--sudo has no effect on Windows: the update installs for this user, in \
+         %LOCALAPPDATA%\\ContextStream.",
+    )
 }
 
 /// Install the release `bytes` as `plan` says and return the installed
 /// binary's path. It writes only that binary (and its own staging files,
 /// which it removes); no other copy is touched.
 pub fn install_release(plan: &InstallPlan, bytes: &[u8]) -> anyhow::Result<PathBuf> {
-    match plan {
-        InstallPlan::User { dir } => {
-            let target = dir.join(binary_name());
-            crate::setup::install_binary_bytes(&target, bytes)?;
-            Ok(target)
-        }
-        InstallPlan::Sudo { dir, sudo } => install_with_sudo(dir, sudo, bytes),
-        InstallPlan::Refuse { message, .. } => anyhow::bail!("{message}"),
-    }
+    install_release_checked(plan, bytes, "")
 }
 
-/// Stage the release as this user and prove it runs, then copy it into `dir`
-/// and move it over the old binary through `sudo`, so the old binary is
-/// replaced in one step and never left half written. Without a terminal sudo
-/// is told not to prompt (`-n`), so it fails instead of waiting for a
-/// password nobody can type.
-fn install_with_sudo(dir: &Path, sudo: &Path, bytes: &[u8]) -> anyhow::Result<PathBuf> {
+/// The name of root's temporary copy beside the binary. One name, so a
+/// `--sudo` update that was killed between the copy and the move leaves a
+/// file the next one writes over and moves into place.
+const SUDO_STAGING_NAME: &str = ".contextstream-mcp.contextstream.sudo-tmp";
+
+/// Stage the release as this user, in a folder only this user can open, and
+/// prove it runs and reports the expected version; then have root copy it
+/// beside the old binary and move it over it, so the old binary is replaced in
+/// one step and never left half written. Each path follows `--`, and no shell
+/// reads them. Without a terminal sudo is told not to prompt (`-n`), so it
+/// fails instead of waiting for a password nobody can type.
+fn install_with_sudo(
+    dir: &Path,
+    sudo: &Path,
+    bytes: &[u8],
+    accept: impl FnOnce(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<PathBuf> {
     use anyhow::Context;
     use std::io::IsTerminal;
 
-    let staging = tempfile::Builder::new()
-        .prefix("contextstream-update-")
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("contextstream-update-");
+    // Root copies from here: nobody else may be able to swap the checked file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let staging = builder
         .tempdir()
         .context("Could not create a staging folder for the update")?;
     let staged = staging.path().join(binary_name());
-    crate::setup::install_binary_bytes(&staged, bytes).with_context(|| {
+    crate::setup::install_binary_bytes_checked(&staged, bytes, accept).with_context(|| {
         format!(
             "Could not stage the release in {}",
             staging.path().display()
@@ -294,11 +430,7 @@ fn install_with_sudo(dir: &Path, sudo: &Path, bytes: &[u8]) -> anyhow::Result<Pa
     })?;
 
     let target = dir.join(binary_name());
-    let temporary = dir.join(format!(
-        ".{}.contextstream.tmp.{}",
-        binary_name(),
-        std::process::id()
-    ));
+    let temporary = dir.join(SUDO_STAGING_NAME);
     let prompt = std::io::stdin().is_terminal();
     let run = |args: &[&OsStr]| -> anyhow::Result<()> {
         let mut command = std::process::Command::new(sudo);
@@ -311,7 +443,7 @@ fn install_with_sudo(dir: &Path, sudo: &Path, bytes: &[u8]) -> anyhow::Result<Pa
         if !status.success() {
             let shown: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
             anyhow::bail!(
-                "`{} {}` failed ({status}); nothing in {} was changed by this update",
+                "`{} {}` failed ({status}); the binary in {} was not replaced",
                 sudo.display(),
                 shown.join(" "),
                 dir.display()
@@ -319,20 +451,28 @@ fn install_with_sudo(dir: &Path, sudo: &Path, bytes: &[u8]) -> anyhow::Result<Pa
         }
         Ok(())
     };
+    let end_of_options = OsStr::new("--");
     run(&[
         OsStr::new("install"),
         OsStr::new("-m"),
         OsStr::new("755"),
+        end_of_options,
         staged.as_os_str(),
         temporary.as_os_str(),
     ])?;
     if let Err(error) = run(&[
         OsStr::new("mv"),
         OsStr::new("-f"),
+        end_of_options,
         temporary.as_os_str(),
         target.as_os_str(),
     ]) {
-        let _ = run(&[OsStr::new("rm"), OsStr::new("-f"), temporary.as_os_str()]);
+        let _ = run(&[
+            OsStr::new("rm"),
+            OsStr::new("-f"),
+            end_of_options,
+            temporary.as_os_str(),
+        ]);
         return Err(error);
     }
     Ok(target)

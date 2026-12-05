@@ -5955,54 +5955,52 @@ impl MemoryTool {
                 // Lookup respects a 50ms hard cap; on miss/error we
                 // fall through to the primary call unchanged.
                 //
-                // Cache scope: workspace + project (no event_type or
-                // limit slicing — the warm cache always holds the
-                // newest 200 events per workspace, and the handler
-                // applies caller filters in memory below).
-                let warm_workspace = workspace_id;
-                // The warm cache holds the newest events: a later page
+                // The API answers a listing with what its caller may
+                // read: their own personal events and the events of the
+                // projects open to them, of the type and number asked
+                // for. So a page is kept for its request (type and limit
+                // are in the key) and for its reader only: the warm cache
+                // keys it by `user_scope`, and keeps nothing for a caller
+                // without one. Kept under the workspace's key alone, it
+                // was every member's answer for 30 s. A later page
                 // neither reads nor writes it (#411).
                 let first_page = input.offset.unwrap_or(0) <= 0;
-                let mut served_from_cache = false;
-                let mut cache_age_ms: Option<u64> = None;
-                let cached_result = if let Some(ws) = warm_workspace.filter(|_| first_page) {
-                    let scope = mcp_types::atlas_layer::AtlasFederationScope {
+                let warm_scope = workspace_id.filter(|_| first_page).map(|ws| {
+                    mcp_types::atlas_layer::AtlasFederationScope {
                         workspace_id: ws,
                         project_id,
-                        scope_hash: super::atlas_warm_cache::scope_hash_for_memory_events_hot(
+                        scope_hash: super::atlas_warm_cache::scope_hash_for_memory_events_page(
                             ws,
                             project_id,
+                            input.event_type.as_deref(),
+                            input.limit,
                         ),
-                        // memory_events_hot is the workspace-shared
-                        // 24h hot bundle written by the
-                        // pipeline-memory-events-hot stream
-                        // pipeline; key matches the pipeline so
-                        // user_scope is intentionally absent here.
-                        user_scope: None,
-                    };
-                    super::atlas_warm_cache::try_lookup_accelerated(
-                        &self.client,
-                        &self.acceleration_layer,
-                        &self.atlas_layer,
-                        mcp_types::atlas_layer::AtlasWarmCacheKind::MemoryEventsHot,
-                        scope,
-                        130, // primary baseline ms — list_events 134ms p95
-                    )
-                    .await
-                } else {
-                    None
+                        user_scope: super::atlas_warm_cache::current_user_scope_token(),
+                    }
+                });
+                let mut served_from_cache = false;
+                let mut cache_age_ms: Option<u64> = None;
+                let cached_result = match warm_scope.clone() {
+                    Some(scope) => {
+                        super::atlas_warm_cache::try_lookup_accelerated(
+                            &self.client,
+                            &self.acceleration_layer,
+                            &self.atlas_layer,
+                            mcp_types::atlas_layer::AtlasWarmCacheKind::MemoryEventsHot,
+                            scope,
+                            130, // primary baseline ms — list_events 134ms p95
+                        )
+                        .await
+                    }
+                    None => None,
                 };
 
                 let raw_result = if let Some(bundle) = cached_result {
                     served_from_cache = true;
                     cache_age_ms = bundle.age_ms;
-                    // The cached bundle is the newest events unfiltered;
-                    // the caller's type and limit apply here (#410).
-                    let mut payload = bundle.payload;
-                    if let Some(event_type) = input.event_type.as_deref() {
-                        mcp_client::filter_memory_events_by_type(&mut payload, event_type, input.limit);
-                    }
-                    payload
+                    // This reader's own answer to this same request: its
+                    // type and limit were applied when it was kept (#410).
+                    bundle.payload
                 } else {
                     let primary = match mcp_client::with_list_offset(
                         input.offset,
@@ -6028,17 +6026,8 @@ impl MemoryTool {
                         Err(err) => return Err(err),
                     };
                     // Best-effort write-back so the next pod in this
-                    // region serves it from cache.
-                    if let Some(ws) = warm_workspace.filter(|_| first_page) {
-                        let scope = mcp_types::atlas_layer::AtlasFederationScope {
-                            workspace_id: ws,
-                            project_id,
-                            scope_hash:
-                                super::atlas_warm_cache::scope_hash_for_memory_events_hot(
-                                    ws, project_id,
-                                ),
-                            user_scope: None,
-                        };
+                    // region serves this reader's same request from cache.
+                    if let Some(scope) = warm_scope {
                         super::atlas_warm_cache::put_accelerated_in_background(
                             self.acceleration_layer.clone(),
                             self.atlas_layer.clone(),

@@ -116,9 +116,13 @@ impl ToolHandler for GraphRelatedTool {
 
         // Cache (workspace, project, node, depth, relation_types) in
         // RelatedNodes (2-min TTL). Lookup hard-capped at 50ms; miss
-        // = primary unchanged.
+        // = primary unchanged. The API answers with the knowledge nodes
+        // its caller may read (their own personal nodes, the projects
+        // open to them), so the answer is kept for its reader only: the
+        // warm cache keys it by `user_scope`.
         let cache_depth = input.max_depth;
         let cache_relations = input.relation_types.clone();
+        let reader = crate::domains::atlas_warm_cache::current_user_scope_token();
         let cached_related = if let Some(ws) = scope.workspace_id {
             let fed_scope = mcp_types::atlas_layer::AtlasFederationScope {
                 workspace_id: ws,
@@ -130,7 +134,7 @@ impl ToolHandler for GraphRelatedTool {
                     cache_depth,
                     cache_relations.as_deref(),
                 ),
-                user_scope: None,
+                user_scope: reader.clone(),
             };
             crate::domains::atlas_warm_cache::try_lookup_accelerated(
                 &self.client,
@@ -161,7 +165,7 @@ impl ToolHandler for GraphRelatedTool {
                         cache_depth,
                         cache_relations.as_deref(),
                     ),
-                    user_scope: None,
+                    user_scope: reader,
                 };
                 crate::domains::atlas_warm_cache::put_accelerated_in_background(
                     self.acceleration_layer.clone(),

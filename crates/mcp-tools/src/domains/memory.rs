@@ -996,7 +996,6 @@ fn format_transcript_matches(result: &Value, query: &str, offset: usize) -> Stri
             .flatten()
             .filter_map(|message| message.get("content").and_then(Value::as_str))
             .collect();
-        let scanned = transcript_scan_pieces(&contents);
         let field = |key: &str| one_line(item.get(key).and_then(Value::as_str).unwrap_or(""));
         text.push_str(&format!(
             "\n{}. **{}** (id: {}) — {}, {}, {} messages",
@@ -1009,7 +1008,10 @@ fn format_transcript_matches(result: &Value, query: &str, offset: usize) -> Stri
                 .and_then(Value::as_u64)
                 .unwrap_or(0)
         ));
-        let snippet = scanned.iter().find_map(|content| {
+        // A literal is looked for in every message (one plain find each): it
+        // is often in the middle of a long conversation, in a tool's output or
+        // an error.
+        let snippet = contents.iter().find_map(|content| {
             let at = content.to_lowercase().find(&needle)?;
             // Lowercasing can move byte offsets; a miss starts at 0.
             let start = content.get(..at).map_or(0, |before| {
@@ -1021,7 +1023,9 @@ fn format_transcript_matches(result: &Value, query: &str, offset: usize) -> Stri
         if let Some(snippet) = snippet {
             text.push_str(&format!("\n   …{}…", snippet.trim()));
         } else {
-            for passage in question_passages(&scanned, &parts) {
+            // A question's passages weigh windows in every message they read,
+            // so they read at most TRANSCRIPT_MATCH_SCAN_BYTES of it.
+            for passage in question_passages(&transcript_scan_pieces(&contents), &parts) {
                 text.push_str(&format!("\n   …{}…", passage.trim()));
             }
         }
@@ -1029,15 +1033,16 @@ fn format_transcript_matches(result: &Value, query: &str, offset: usize) -> Stri
     text
 }
 
-/// The most of a transcript's messages a match's excerpt is looked for in, in
-/// bytes: half from the conversation's start and half from its end, where its
-/// request and its closing summary are, so a transcript of up to this size is
-/// read whole. The API answers whole transcripts: a page of ten 1 MB
-/// transcripts whose messages are full of a question's parts took 2.6 s to
-/// excerpt in a test build, reading all 10 MB.
+/// The most of a transcript's messages a question's passages are looked for
+/// in, in bytes: half from the conversation's start and half from its end,
+/// where its request and its closing summary are, so a transcript of up to
+/// this size is read whole. The API answers whole transcripts: a page of ten
+/// 1 MB transcripts whose messages are full of a question's parts took 2.6 s
+/// to excerpt in a test build, weighing windows in all 10 MB. A literal is
+/// still looked for in every message.
 const TRANSCRIPT_MATCH_SCAN_BYTES: usize = 128 * 1024;
 
-/// What a match reads of `contents` (a transcript's messages), in the
+/// What a question's passages read of `contents` (a transcript's messages), in the
 /// conversation's order: the messages from the start while they fit half of
 /// [`TRANSCRIPT_MATCH_SCAN_BYTES`], then the messages from the end while they
 /// fit the other half, the last message of each half cut at a character

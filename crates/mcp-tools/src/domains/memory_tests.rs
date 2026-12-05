@@ -3889,12 +3889,12 @@ mod transcript_match_tests {
         assert!(elapsed < std::time::Duration::from_secs(20), "{elapsed:?}");
     }
 
-    /// The API answers whole transcripts, and a match reads at most
-    /// `TRANSCRIPT_MATCH_SCAN_BYTES` of one: its first half from the start
-    /// (the request) and its second from the end (the closing summary). A
-    /// long conversation's request and closing still give their passages; a
-    /// message in its middle is not read, while a transcript within the
-    /// budget is read whole.
+    /// The API answers whole transcripts, and a question's passages read at
+    /// most `TRANSCRIPT_MATCH_SCAN_BYTES` of one: its first half from the
+    /// start (the request) and its second from the end (the closing summary).
+    /// A long conversation's request and closing still give their passages; a
+    /// message in its middle is not read for them, while a transcript within
+    /// the budget is read whole. (A literal is looked for everywhere.)
     #[test]
     fn a_match_reads_a_long_transcript_at_its_start_and_its_end() {
         let filler = "Rename the cache directory and rerun the build. ".repeat(100);

@@ -8752,25 +8752,36 @@ fn format_result_line(
         .unwrap_or_default();
 
     let mut line = format!(
-        "{}. {}{}{}{}{}\n",
+        "{}. {}{}{}{}{}",
         index, kind_tag, location, lang_tag, score_str, exact_only_tag
     );
-    if let Some(duplicates) = duplicate_locations_text_line(item, show_content) {
-        line.push_str(&duplicates);
-    }
-
+    let mut preview_lines = String::new();
     if show_content {
         if let Some(content) = item.content.as_deref() {
             let trimmed = content.trim();
             if !trimmed.is_empty() && !trimmed.starts_with("File: ") {
                 // Show a compact content preview (first ~3 lines, max 300 chars)
-                let preview: String = trimmed.chars().take(300).collect();
-                let preview_lines: Vec<&str> = preview.lines().take(4).collect();
-                let preview_text = preview_lines.join("\n");
-                line.push_str("   ");
-                line.push_str(&preview_text.replace('\n', "\n   "));
-                line.push('\n');
+                preview_lines.push_str("   ");
+                preview_lines.push_str(&code_preview(trimmed).replace('\n', "\n   "));
+                preview_lines.push('\n');
             }
+        }
+    }
+    // A row's identical copies are its last line, after its code; a row
+    // without its code says them on its place line. Never where its code
+    // would start.
+    match duplicate_locations_text_line(item, show_content) {
+        Some(duplicates) if !preview_lines.is_empty() => {
+            line.push('\n');
+            line.push_str(&preview_lines);
+            line.push_str(&duplicates);
+        }
+        Some(duplicates) => {
+            line.push_str(&format!(" ({})\n", duplicates.trim()));
+        }
+        None => {
+            line.push('\n');
+            line.push_str(&preview_lines);
         }
     }
 
@@ -11418,6 +11429,9 @@ fn strict_results_header(
     } else {
         format!("{total} results")
     };
+    if query.is_empty() {
+        return format!("{counted} ({mode}{timing})\n");
+    }
     format!("{counted} for \"{query}\" ({mode}{timing})\n")
 }
 
@@ -11750,7 +11764,12 @@ fn count_sentence(sentence: &CountSentence<'_>) -> String {
     let timing = query_time_ms
         .map(|ms| format!(", {ms} ms"))
         .unwrap_or_default();
-    let place = format!("for \"{query}\" ({mode}{timing})");
+    // An answer that goes out as its text alone does not repeat the query.
+    let place = if query.is_empty() {
+        format!("({mode}{timing})")
+    } else {
+        format!("for \"{query}\" ({mode}{timing})")
+    };
     let line = match (lane, format) {
         (AnswerLane::Page { .. }, CountFormat::Rows) => format!(
             "{shown} {} {place}: {PAGE_LANE_NOTE}",
@@ -12267,13 +12286,19 @@ fn left_out_sentence_is_routine(sentence: &str) -> bool {
 /// It is all that stands between "no indexed file holds the text" and the
 /// files nobody searched, so a routine account cut to its counts keeps it.
 fn literal_not_searched(statement: &str) -> Option<String> {
-    let at = statement.find("5 MiB")?;
-    let start = statement[..at].rfind(". ").map_or(0, |dot| dot + 2);
-    let end = statement[at..]
-        .find(". ")
-        .map_or(statement.len(), |dot| at + dot + 1);
-    let sentence = statement[start..end].trim();
-    (!sentence.is_empty()).then(|| sentence.to_string())
+    let mut said = Vec::new();
+    let mut rest = statement;
+    while !rest.is_empty() {
+        let end = rest.find(". ").map_or(rest.len(), |dot| dot + 1);
+        let sentence = rest[..end].trim();
+        // Files over 5 MiB, and tracked files the client's ignore rules left
+        // out: the API's lines about what lies outside the index.
+        if sentence.contains("5 MiB") || sentence.contains("left out by ignore rules") {
+            said.push(sentence);
+        }
+        rest = rest[end..].trim_start();
+    }
+    (!said.is_empty()).then(|| said.join(" "))
 }
 
 /// What a routine account's statement says past the routine wording and its
@@ -12317,12 +12342,13 @@ fn places_literal_match(mut compact: Value, literal: &Value) -> Value {
     compact
 }
 
-/// The one line a `minimal` or `paths` answer gives a routine literal
-/// account: how many lines and files hold the text (or that none does),
-/// that every indexed file was checked, and what lies outside the index.
-/// (An absence in an answer with no rows is said on its no-results line,
-/// [`places_no_results_text`].)
-fn places_literal_line(compact: &Value) -> String {
+/// The one line a `minimal` or `paths` answer, or an answer of lines, gives
+/// a routine literal account: how many lines and files hold the text (or
+/// that none does), that every indexed file was checked, and what lies
+/// outside the index. An exhaustive answer (`currency`) says whether that is
+/// every match in this checkout as it is now. (An absence in an answer with
+/// no rows is said on its no-results line, [`places_no_results_text`].)
+fn places_literal_line(compact: &Value, currency: Option<CheckoutCurrency>) -> String {
     let found = compact.get("found").and_then(Value::as_bool) == Some(true);
     let counted = match (
         compact.get("lines").and_then(Value::as_i64),
@@ -12336,7 +12362,19 @@ fn places_literal_line(compact: &Value) -> String {
         (None, Some(files)) => format!("{files} file(s) contain the text"),
         (None, None) => "Indexed files contain the text".to_string(),
     };
-    let mut line = format!("[LITERAL] {counted}; every indexed file was checked.");
+    let mut line = match currency {
+        Some(CheckoutCurrency::Current) if found => {
+            format!(
+                "[LITERAL] All {counted}; {}.",
+                currency_words(CheckoutCurrency::Current)
+            )
+        }
+        Some(currency) => format!(
+            "[LITERAL] {counted} in the indexed commit; {}.",
+            currency_words(currency)
+        ),
+        None => format!("[LITERAL] {counted}; every indexed file was checked."),
+    };
     for key in ["not_searched", "note"] {
         if let Some(sentence) = compact.get(key).and_then(Value::as_str) {
             line.push(' ');
@@ -12353,6 +12391,7 @@ fn places_no_results_text(
     mode: SearchMode,
     query_time_ms: Option<i64>,
     absence: Option<&Value>,
+    currency: Option<CheckoutCurrency>,
 ) -> String {
     let timing = query_time_ms
         .map(|ms| format!(", {ms} ms"))
@@ -12360,7 +12399,17 @@ fn places_no_results_text(
     let mut line = format!("No results ({}{timing})", mode.as_str());
     match absence {
         Some(compact) => {
-            line.push_str(": no indexed file has it.");
+            match currency {
+                Some(CheckoutCurrency::Current) => line.push_str(&format!(
+                    ": no file has it; {}.",
+                    currency_words(CheckoutCurrency::Current)
+                )),
+                Some(currency) => line.push_str(&format!(
+                    ": no indexed file has it; {}.",
+                    currency_words(currency)
+                )),
+                None => line.push_str(": no indexed file has it."),
+            }
             for key in ["not_searched", "note"] {
                 if let Some(sentence) = compact.get(key).and_then(Value::as_str) {
                     line.push(' ');
@@ -12641,6 +12690,11 @@ struct StrictAnswer<'a> {
     /// the note that its search looked for the name is kept, whatever mode
     /// answered.
     callers_name: Option<&'a str>,
+    /// The answer goes out as its text alone (places, a count, lines).
+    text_only: bool,
+    /// How many first rows carry all of their code
+    /// ([`mcp_types::Config::search_full_code_rows`]); `None`: every row.
+    full_code_rows: Option<usize>,
 }
 
 /// A git read for a decision that must be current: one at most 2 s old,
@@ -12811,7 +12865,12 @@ fn row_local_source(metadata: Option<&Value>) -> Option<&str> {
 /// check against the query says so (`unverified`). `location` repeats the
 /// file and line, and `id` and the rest of the metadata are the index's
 /// own; they stay in the complete answer.
-fn strict_result_row(row: &Value, answer: &StrictAnswer<'_>, with_score: bool) -> Value {
+fn strict_result_row(
+    row: &Value,
+    answer: &StrictAnswer<'_>,
+    with_score: bool,
+    lacks_tells_apart: bool,
+) -> Value {
     let Some(source) = row.as_object() else {
         return row.clone();
     };
@@ -12881,6 +12940,23 @@ fn strict_result_row(row: &Value, answer: &StrictAnswer<'_>, with_score: bool) -
             }
         }
     }
+    // A breadcrumb says what the row's path does not.
+    let past_path = match (
+        compact.get("breadcrumb").and_then(Value::as_str),
+        compact.get("file_path").and_then(Value::as_str),
+    ) {
+        (Some(breadcrumb), Some(path)) => breadcrumb_past_path(breadcrumb, path),
+        _ => None,
+    };
+    match past_path {
+        Some(rest) if rest.is_empty() => {
+            compact.remove("breadcrumb");
+        }
+        Some(rest) => {
+            compact.insert("breadcrumb".to_string(), Value::from(rest));
+        }
+        None => {}
+    }
     // The line, wherever the API put it.
     if !compact.contains_key("start_line") {
         if let Some(line) = metadata
@@ -12921,13 +12997,10 @@ fn strict_result_row(row: &Value, answer: &StrictAnswer<'_>, with_score: bool) -
             kept.insert("literal_verified".to_string(), Value::Bool(false));
             compact.insert("unverified".to_string(), Value::Bool(true));
         }
-        RowCheck::Lacks
-            if metadata
-                .and_then(|metadata| metadata.get("literal_verified"))
-                .and_then(Value::as_bool)
-                == Some(false) =>
-        {
-            kept.insert("literal_verified".to_string(), Value::Bool(false));
+        // Checked and found without the words: said once (`literal_match:
+        // "none"`), and only where another row of the page holds them.
+        RowCheck::Lacks if !lacks_tells_apart => {
+            kept.remove("literal_match");
         }
         RowCheck::Lacks | RowCheck::Holds | RowCheck::Unknown => {}
     }
@@ -12953,7 +13026,98 @@ fn strict_result_row(row: &Value, answer: &StrictAnswer<'_>, with_score: bool) -
 
 /// A compact answer's structured budget report, kept only when the budget
 /// left rows out (a cut of a row's text shows in the row itself).
-fn drop_routine_budget_report(_structured: &mut Value) {}
+fn drop_routine_budget_report(structured: &mut Value) {
+    let Some(object) = structured.as_object_mut() else {
+        return;
+    };
+    let left_rows_out = object
+        .get("structured_budget")
+        .and_then(|report| report.get("result_rows_omitted"))
+        .and_then(Value::as_u64)
+        .is_some_and(|rows| rows > 0);
+    if !left_rows_out {
+        object.remove("structured_budget");
+    }
+}
+
+/// The note of a routine switch from semantic to hybrid (a question about
+/// where code is): an answer that is its text names the mode that ran
+/// instead.
+const SEMANTIC_PREFERS_HYBRID_NOTE: &str = "Semantic mode query looked like a code-location/bugfix question; used hybrid for faster and more precise code retrieval.";
+
+/// The private key a cached answer that is its text alone carries, so a
+/// repeat goes out as its text too. Removed before the answer leaves.
+const TEXT_ONLY_CACHE_KEY: &str = "_text_is_the_answer";
+
+/// A row's code as the text previews it: its first four lines, at most 300
+/// characters, trimmed.
+fn code_preview(content: &str) -> String {
+    let preview: String = content.trim().chars().take(300).collect();
+    preview.lines().take(4).collect::<Vec<_>>().join("\n")
+}
+
+/// What a breadcrumb says past the row's own path: `services > webhook >
+/// deliver.go > fn addDefaultHeaders` of `services/webhook/deliver.go` is
+/// `fn addDefaultHeaders` (empty for the file itself). `None` when its
+/// first parts are not the path's own, and then it is kept whole.
+fn breadcrumb_past_path(breadcrumb: &str, file_path: &str) -> Option<String> {
+    let parts: Vec<&str> = breadcrumb.split(" > ").map(str::trim).collect();
+    let path: Vec<&str> = file_path
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    let (file_name, directories) = path.split_last()?;
+    let at = parts.iter().position(|part| part == file_name)?;
+    directories
+        .ends_with(&parts[..at])
+        .then(|| parts[at + 1..].join(" > "))
+}
+
+/// Whether an exhaustive answer is complete for the checkout as it is now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckoutCurrency {
+    /// The index is the checkout: its HEAD is the indexed commit with no
+    /// uncommitted change (by its git status), or the service confirmed it
+    /// searched this checkout's own state.
+    Current,
+    /// The checkout has uncommitted changes the index does not hold.
+    Changed,
+    /// The checkout's HEAD is another commit than the indexed one.
+    OtherCommit,
+    /// Nobody can tell (a hosted session the service did not confirm).
+    Unknown,
+}
+
+fn checkout_currency(
+    worktree_dirty: Option<bool>,
+    changed_files_seen: bool,
+    commit_match: Option<bool>,
+    service_confirmed: bool,
+) -> CheckoutCurrency {
+    if worktree_dirty == Some(true) || changed_files_seen {
+        CheckoutCurrency::Changed
+    } else if commit_match == Some(false) {
+        CheckoutCurrency::OtherCommit
+    } else if (commit_match == Some(true) && worktree_dirty == Some(false)) || service_confirmed {
+        CheckoutCurrency::Current
+    } else {
+        CheckoutCurrency::Unknown
+    }
+}
+
+/// The words an exhaustive answer's literal line ends with: complete for
+/// this checkout, or why a caller should check again. `of_rows`: said of
+/// lines found (else of a miss).
+fn currency_words(currency: CheckoutCurrency) -> &'static str {
+    match currency {
+        CheckoutCurrency::Current => {
+            "the index is this checkout's HEAD, with no uncommitted changes"
+        }
+        CheckoutCurrency::Changed => "this checkout's uncommitted changes were not searched",
+        CheckoutCurrency::OtherCommit => "this checkout's HEAD is not the indexed commit",
+        CheckoutCurrency::Unknown => "not known whether this checkout matches the index",
+    }
+}
 
 /// The compact answer made from the complete one: the results, how many
 /// there are and where the next page starts, the mode that ran when it is
@@ -13041,7 +13205,13 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
         .and_then(|explain| explain.get("fallback_note"))
         .and_then(Value::as_str)
         .filter(|note| !note.trim().is_empty());
-    if let Some(note) = fallback_note.filter(|_| answer.executed_mode != answer.requested_mode) {
+    // A routine switch from semantic to hybrid in an answer that is its text:
+    // the header names the mode that ran.
+    let routine_switch = |note: &&str| answer.text_only && *note == SEMANTIC_PREFERS_HYBRID_NOTE;
+    if let Some(note) = fallback_note
+        .filter(|_| answer.executed_mode != answer.requested_mode)
+        .filter(|note| !routine_switch(note))
+    {
         object.insert("mode_note".to_string(), Value::from(note));
     } else if let Some(note) = answer
         .callers_name
@@ -13157,11 +13327,10 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
     let paths_answer = format.eq_ignore_ascii_case("paths");
     let count_answer = format.eq_ignore_ascii_case("count");
     let places = format_is_places(answer.output_format);
-    // A places answer does not echo the query: the call that asked holds it
-    // (its text's first line still names it).
-    if places {
-        object.remove("query");
-    }
+    // A compact answer does not echo the query (the call that asked holds
+    // it) nor the time taken (the text's first line says it).
+    object.remove("query");
+    object.remove("query_time_ms");
     if format_lists_no_text(answer.output_format) {
         object.remove("graph_signals");
     }
@@ -13249,17 +13418,24 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
         let top = scores.iter().copied().fold(f64::MIN, f64::max);
         let bottom = scores.iter().copied().fold(f64::MAX, f64::min);
         let with_score = ranked && scores.len() >= 2 && top > 0.0 && (top - bottom) >= top * 0.2;
-        let minimal = format.eq_ignore_ascii_case("minimal");
-        for row in rows.iter_mut() {
-            *row = strict_result_row(row, answer, with_score);
-            // A `minimal` row's score, to four significant digits.
-            if let Some(score) = row
-                .get_mut("score")
-                .filter(|_| minimal)
-                .filter(|score| score.is_f64())
-            {
+        // A row's mark that it lacks the words tells it apart only from a row
+        // of the page that holds them (as the text marks it).
+        let lacks_tells_apart = rows
+            .iter()
+            .any(|row| row_check(row.get("metadata")) == RowCheck::Holds);
+        for (index, row) in rows.iter_mut().enumerate() {
+            *row = strict_result_row(row, answer, with_score, lacks_tells_apart);
+            // A score to four significant digits.
+            if let Some(score) = row.get_mut("score").filter(|score| score.is_f64()) {
                 if let Some(rounded) = score.as_f64().map(places_score) {
                     *score = Value::from(rounded);
+                }
+            }
+            // Past the first rows the setting names, a row's code is the
+            // preview the text shows.
+            if answer.full_code_rows.is_some_and(|first| index >= first) {
+                if let Some(Value::String(content)) = row.get_mut("content") {
+                    *content = code_preview(content);
                 }
             }
         }
@@ -13808,10 +13984,7 @@ async fn run_search_for_mode(
                 (
                     attempt,
                     SearchMode::Hybrid,
-                    Some(
-                        "Semantic mode query looked like a code-location/bugfix question; used hybrid for faster and more precise code retrieval."
-                            .to_string(),
-                    ),
+                    Some(SEMANTIC_PREFERS_HYBRID_NOTE.to_string()),
                 )
             } else {
                 let attempt =
@@ -16685,7 +16858,11 @@ impl SearchTool {
             && input.cursor.is_none()
             && input.file_types.as_ref().is_none_or(Vec::is_empty);
         if use_search_cache {
-            if let Some((cached_text, cached_structured)) = search_cache().get(&cache_key) {
+            if let Some((cached_text, mut cached_structured)) = search_cache().get(&cache_key) {
+                let text_only = cached_structured
+                    .as_object_mut()
+                    .and_then(|object| object.remove(TEXT_ONLY_CACHE_KEY))
+                    .is_some();
                 tracing::debug!("search cache hit");
                 record_stage("cache", Value::from("hit"));
                 // The cache holds ordinary answers only (a graph answer
@@ -16739,10 +16916,12 @@ impl SearchTool {
                     record_guided_total_latency(&result, budget);
                     return Ok(result);
                 }
-                return Ok(apply_search_wire_tokenizer(
-                    cached_result,
-                    &wire_tokenizer_policy,
-                ));
+                let result = apply_search_wire_tokenizer(cached_result, &wire_tokenizer_policy);
+                return Ok(if text_only {
+                    result.mark_text_is_the_answer()
+                } else {
+                    result
+                });
             }
         }
         if requested_mode == SearchMode::Guided {
@@ -18594,6 +18773,29 @@ impl SearchTool {
         // `settle_line_rows` before either half is built.
         let exact_line_rows_text =
             matches!(executed_mode, SearchMode::Exhaustive | SearchMode::Refactor);
+        // A compact answer of lines: its literal account and a miss are said
+        // as a places answer says them.
+        let line_answer = strict_answer && exact_line_rows_text;
+        // A compact answer whose text holds all of it (places, a count, or
+        // lines) goes out as its text alone: clients that hand the model the
+        // structured part whenever there is one then hand it the text.
+        let text_only_answer =
+            strict_answer && (places_answer || count_only_output || exact_line_rows_text);
+        // Its header names no query: the call that asked holds it.
+        let header_query: &str = if text_only_answer { "" } else { &input.query };
+        // Whether an exhaustive answer is complete for this checkout as it
+        // is now: said on its literal line, so a caller knows whether to
+        // check again.
+        let currency = (executed_mode == SearchMode::Exhaustive).then(|| {
+            checkout_currency(
+                local_git_worktree_dirty,
+                local_changes_detected,
+                index_trust_diagnostics
+                    .as_ref()
+                    .and_then(|trust| trust.checks.commit_match),
+                checkout_scope_requested && checkout_scope_confirmed,
+            )
+        });
         // How many such an answer holds is said in one place, from the
         // answer alone: the lane that answered and its marks
         // (`count_sentence`), in every format and in both halves.
@@ -18625,7 +18827,7 @@ impl SearchTool {
                     total
                 },
                 paths_from_rows: !api_sent_paths,
-                query: &input.query,
+                query: header_query,
                 mode: executed_mode.as_str(),
                 query_time_ms: answer_time,
             })
@@ -18663,7 +18865,7 @@ impl SearchTool {
         let places_literal = result
             .literal_match
             .as_ref()
-            .filter(|literal| places_answer && literal_account_is_routine(literal))
+            .filter(|literal| (places_answer || line_answer) && literal_account_is_routine(literal))
             .and_then(|literal| {
                 strict_literal_match(literal, executed_mode)
                     .map(|compact| places_literal_match(compact, literal))
@@ -18675,7 +18877,7 @@ impl SearchTool {
             .filter(|compact| compact.get("found").and_then(Value::as_bool) != Some(true));
         let strict_literal_line = match places_literal.as_ref() {
             Some(_) if no_hits && !scope_invalid && places_absence.is_some() => None,
-            Some(compact) => Some(places_literal_line(compact)),
+            Some(compact) => Some(places_literal_line(compact, currency)),
             None => result
                 .literal_match
                 .as_ref()
@@ -18894,8 +19096,12 @@ impl SearchTool {
                 text.push('\n');
             } else if let Some(absence) = places_absence {
                 // A places answer that proved the text absent: one line.
-                let headline =
-                    places_no_results_text(executed_mode, result.query_time_ms, Some(absence));
+                let headline = places_no_results_text(
+                    executed_mode,
+                    result.query_time_ms,
+                    Some(absence),
+                    currency,
+                );
                 strict_miss_headline = Some((text.len(), text.len() + headline.len()));
                 text.push_str(&headline);
             } else if let Some(message) = literal_page
@@ -18957,8 +19163,8 @@ impl SearchTool {
                     .unwrap_or_default();
 
                 if strict_answer {
-                    let headline = if places_answer {
-                        places_no_results_text(executed_mode, result.query_time_ms, None)
+                    let headline = if places_answer || line_answer {
+                        places_no_results_text(executed_mode, result.query_time_ms, None, None)
                     } else {
                         strict_no_results_text(&input.query, executed_mode, result.query_time_ms)
                     };
@@ -19058,7 +19264,7 @@ impl SearchTool {
                             result.results.len().max(result.paths.len()),
                             count_only_output,
                             count_only_output && result.count_is_lower_bound == Some(true),
-                            &input.query,
+                            header_query,
                             executed_mode.as_str(),
                             result.query_time_ms,
                         )
@@ -19503,7 +19709,7 @@ impl SearchTool {
                             listed,
                             count_only_output,
                             count_only_output && result.count_is_lower_bound == Some(true),
-                            &input.query,
+                            header_query,
                             executed_mode.as_str(),
                             result.query_time_ms,
                         )
@@ -20266,6 +20472,8 @@ impl SearchTool {
                     checkout_note: checkout_note.as_deref(),
                     checkout_clean,
                     callers_name: callers_keyword_name.as_deref(),
+                    text_only: text_only_answer,
+                    full_code_rows: config.search_full_code_rows.filter(|rows| *rows > 0),
                 },
             )
         } else {
@@ -20300,7 +20508,10 @@ impl SearchTool {
                 }),
             );
         }
-        let (text, structured) = budget_search_tool_payload(text, structured);
+        let (text, mut structured) = budget_search_tool_payload(text, structured);
+        if strict_answer {
+            drop_routine_budget_report(&mut structured);
+        }
         record_stage_ms("handler_ms", handler_started.elapsed());
 
         // Store in warm cache so the next identical non-local call can
@@ -20311,13 +20522,22 @@ impl SearchTool {
             && graph_note.is_none()
             && search_answer_is_cacheable(&result)
         {
-            put_search_cache(cache_key.clone(), (text.clone(), structured.clone()));
+            let mut cached = structured.clone();
+            if let Some(object) = cached.as_object_mut().filter(|_| text_only_answer) {
+                object.insert(TEXT_ONLY_CACHE_KEY.to_string(), Value::Bool(true));
+            }
+            put_search_cache(cache_key.clone(), (text.clone(), cached));
         }
 
-        Ok(apply_search_wire_tokenizer(
+        let result = apply_search_wire_tokenizer(
             bounded_existing_search_tool_result(ToolResult::with_structured(text, structured)),
             &wire_tokenizer_policy,
-        ))
+        );
+        Ok(if text_only_answer {
+            result.mark_text_is_the_answer()
+        } else {
+            result
+        })
     }
 
     fn guided_emergency_wire_policy(&self, input: &SearchInput) -> SearchWireTokenizerPolicy {

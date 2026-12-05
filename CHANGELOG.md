@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **CI jobs and scripts should run plain `contextstream-mcp update`.** Without a terminal, `contextstream-mcp update --force` is taken for the auto-update of a server up to 1.0.151 (see below): it then reinstalls nothing and can exit with status 4. Plain `update` installs a newer release and succeeds, and says "Already up to date" otherwise.
+- **A release mirror's binaries are checked against the release's own checksums.** With an `https://` mirror in `CONTEXTSTREAM_RELEASE_BASE_URL`, `update` reads the binary from the mirror but `checksums.txt` from the release bucket. Only `https://` addresses and absolute `file:///` folders are taken; anything else is ignored.
+- **A refused auto-update is remembered for the binary that was refused**, not for every copy of its version: another copy, in a folder of its own, still updates.
+- **A server's own auto-update downloads nothing when the binary on disk is already the latest release** (the server restarted, or another process updated its copy); it succeeds, and the server restarts into it.
+
 ## 1.0.152
 
 - **Upgrading a system-wide install.** A copy in a folder that belongs to root, such as an editor's `/usr/local/bin/contextstream-mcp`, stays on 1.0.151 until you update it, because the background auto-update never uses sudo. To update it, run this once in a terminal:

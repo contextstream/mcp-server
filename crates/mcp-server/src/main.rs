@@ -3621,9 +3621,11 @@ async fn run_update(check_only: bool, force: bool, remote: bool, allow_sudo: boo
     // and is not where it expected the binary, whatever its version: so it
     // never gets a reinstall of the release already installed, and never a
     // success it would answer that way.
+    let marked_servers_auto_update =
+        std::env::var_os(mcp_types::config::SERVER_AUTO_UPDATE_ENV).is_some();
     let older_servers_auto_update = force
         && !check_only
-        && std::env::var_os(mcp_types::config::SERVER_AUTO_UPDATE_ENV).is_none()
+        && !marked_servers_auto_update
         && !std::io::stdin().is_terminal()
         && !std::io::stdout().is_terminal()
         && !std::io::stderr().is_terminal();
@@ -3686,6 +3688,18 @@ async fn run_update(check_only: bool, force: bool, remote: bool, allow_sudo: boo
             } else {
                 update_ok(format!("Already on latest version (v{})", current));
             }
+            return Ok(());
+        }
+        if marked_servers_auto_update && !is_newer {
+            // The binary on disk, which runs this update, is already the
+            // latest release (the server restarted, or another process
+            // updated its copy): nothing to download. Success lets the server
+            // restart into it.
+            update_ok(format!(
+                "v{current} is already installed; the server restarts into it"
+            ));
+            refresh_editor_integrations_after_update(remote_flow, refresh_project_rules).await?;
+            update_ok("Update check complete");
             return Ok(());
         }
         if older_servers_auto_update && !is_newer {
@@ -3859,9 +3873,9 @@ fn post_update_refresh_skipped_note(latest: &str) -> String {
 const MCP_RELEASE_BASE_URL: &str = "https://cs.contextstream.io/mcp";
 
 /// The release bucket, or CONTEXTSTREAM_RELEASE_BASE_URL (as the installer
-/// script reads it) when that names an https:// address, a mirror, or a
-/// file:// folder laid out like the bucket, for offline tests. Any other value
-/// is ignored.
+/// script reads it) when that names an https:// address, a mirror, or an
+/// absolute file:/// folder laid out like the bucket, for offline tests. Any
+/// other value is ignored.
 fn release_base_url() -> String {
     release_base_from(
         std::env::var("CONTEXTSTREAM_RELEASE_BASE_URL")
@@ -3874,14 +3888,21 @@ fn release_base_url() -> String {
 fn release_base_from(value: Option<&str>) -> String {
     value
         .map(|url| url.trim().trim_end_matches('/').to_string())
-        .filter(|url| url.starts_with("https://") || url.starts_with("file://"))
+        .filter(|url| url.starts_with("https://") || url.starts_with("file:///"))
         .unwrap_or_else(|| MCP_RELEASE_BASE_URL.to_string())
 }
 
 /// Where `checksums.txt` is read from, for the value of
-/// CONTEXTSTREAM_RELEASE_BASE_URL: the same place as the release.
+/// CONTEXTSTREAM_RELEASE_BASE_URL: the release bucket, so a mirror's binary is
+/// checked against the release's own checksums; a file:/// folder (offline
+/// tests) has its own.
 fn checksums_base_from(value: Option<&str>) -> String {
-    release_base_from(value)
+    let base = release_base_from(value);
+    if base.starts_with("file:///") {
+        base
+    } else {
+        MCP_RELEASE_BASE_URL.to_string()
+    }
 }
 
 fn release_url_at(base: &str, version: &str, file_name: &str) -> String {

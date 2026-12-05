@@ -19387,6 +19387,21 @@ mod scope_widening_tests {
             places_no_results_text(SearchMode::Keyword, Some(9), Some(&absent), None),
             "No results (keyword, 9 ms): no indexed file has it.\n"
         );
+        // A routine account cut to its counts keeps the API's line on
+        // tracked files ignore rules left out as a line on what lies outside
+        // the index, not as a note beside it, and the note it does not know.
+        let statement = "Every committed indexed file was checked, like `git grep -F -n`. 6 line(s) in 4 file(s) contain the text exactly (case-sensitive); one row per matching line, with its true line number. 297 tracked files left out by ignore rules were not indexed and not searched.";
+        let literal = json!({"found": true, "complete": true, "lines": 6, "files": 4,
+            "case_sensitive": true, "whole_query": true, "routine": true, "statement": statement});
+        let compact = places_literal_match(
+            json!({"found": true, "complete": true, "lines": 6, "files": 4, "statement": statement}),
+            &literal,
+        );
+        assert_eq!(
+            compact,
+            json!({"found": true, "complete": true, "lines": 6, "files": 4,
+                   "not_searched": "297 tracked files left out by ignore rules were not indexed and not searched."})
+        );
         // Both of the API's lines about what lies outside the index.
         assert_eq!(
             literal_not_searched("Every committed indexed file was checked, like `git grep -F -n`. 6 line(s) in 4 file(s) contain the text exactly (case-sensitive); one row per matching line, with its true line number. 17 files over 5 MiB were not indexed and not searched. 297 tracked files left out by ignore rules were not indexed and not searched.").as_deref(),

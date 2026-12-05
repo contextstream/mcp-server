@@ -12260,10 +12260,28 @@ fn routine_wording_rest<'a>(statement: &'a str, literal: &Value) -> Option<&'a s
 /// indexed: how many were not indexed and not searched (or listed), or that
 /// their count is not known yet.
 fn left_out_sentence_is_routine(sentence: &str) -> bool {
-    if sentence
-        == "Files over 5 MiB are never indexed, and this project's count of them is not known yet."
+    if [
+        "Files over 5 MiB are never indexed, and this project's count of them is not known yet.",
+        "Tracked files left out by ignore rules are never indexed; this project's count of them is not known yet.",
+        "Files over 5 MiB and tracked files left out by ignore rules are never indexed; this project's counts of them are not known yet.",
+    ]
+    .contains(&sentence)
     {
         return true;
+    }
+    if let Some((count, rest)) = sentence.split_once(' ') {
+        if let Ok(count) = count.parse::<u64>() {
+            let (noun, verb) = if count == 1 {
+                ("tracked file", "was")
+            } else {
+                ("tracked files", "were")
+            };
+            if rest
+                == format!("{noun} left out by ignore rules {verb} not indexed and not searched.")
+            {
+                return true;
+            }
+        }
     }
     let Some((count, rest)) = sentence.split_once(' ') else {
         return false;
@@ -12750,30 +12768,49 @@ fn current_git_output(
 /// checkout, or when this process may not read it.
 #[cfg(test)]
 fn checkout_is_clean(folder: Option<&str>, local_files_allowed: bool) -> bool {
-    checkout_is_clean_by(
-        folder,
-        local_files_allowed,
-        Instant::now() + Duration::from_millis(300),
-    )
+    folder
+        .filter(|_| local_files_allowed)
+        .and_then(|folder| checkout_status_now(folder, Instant::now() + Duration::from_millis(300)))
+        == Some(true)
 }
 
-/// [`checkout_is_clean`], its git read finished by `deadline`.
-fn checkout_is_clean_by(
-    folder: Option<&str>,
-    local_files_allowed: bool,
-    deadline: Instant,
-) -> bool {
-    let Some(folder) = folder.filter(|folder| local_files_allowed && Path::new(folder).is_dir())
-    else {
-        return false;
-    };
+/// Whether a checkout has no uncommitted change by its git status read now
+/// or at most 2 s ago ([`current_git_output`]), finished by `deadline`;
+/// `None` when the folder is no git checkout or git does not answer in time.
+fn checkout_status_now(folder: &str, deadline: Instant) -> Option<bool> {
+    if !Path::new(folder).is_dir() {
+        return None;
+    }
     current_git_output(
         folder,
         "status",
         &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
         deadline,
     )
-    .is_some_and(|stdout| stdout.is_empty())
+    .map(|stdout| stdout.is_empty())
+}
+
+/// A checkout's state as git says it now (or at most 2 s ago), read off the
+/// async workers: whether it has no uncommitted change (`None` when git did
+/// not answer in time or the folder is no checkout) and whether its HEAD is
+/// the commit the index holds ([`head_is_indexed_commit`]).
+async fn checkout_state_now(
+    folder: Option<String>,
+    indexed_commit: Option<String>,
+) -> (Option<bool>, bool) {
+    let Some(folder) = folder else {
+        return (None, false);
+    };
+    tokio::task::spawn_blocking(move || {
+        // The two git reads share one 300 ms deadline.
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let clean = checkout_status_now(&folder, deadline);
+        let head = clean.is_some()
+            && head_is_indexed_commit_by(&folder, indexed_commit.as_deref(), deadline);
+        (clean, head)
+    })
+    .await
+    .unwrap_or((None, false))
 }
 
 /// Whether a checkout's HEAD is the commit the index holds, as the API
@@ -18793,13 +18830,25 @@ impl SearchTool {
         // Whether an exhaustive answer is complete for this checkout as it
         // is now: said on its literal line, so a caller knows whether to
         // check again.
+        // This checkout's state, read now (never the older cached status a
+        // search's drift check may use): what an exhaustive answer says of
+        // the checkout, and whether a clean one drops the unconfirmed note.
+        let indexed_commit = result
+            .index_trust
+            .as_ref()
+            .and_then(|trust| trust.source_commit_sha.clone());
+        let checkout_state =
+            if strict_answer && local_files_allowed && executed_mode == SearchMode::Exhaustive {
+                Some(checkout_state_now(folder_path.clone(), indexed_commit.clone()).await)
+            } else {
+                None
+            };
         let currency = (executed_mode == SearchMode::Exhaustive).then(|| {
+            let (clean, head_matches) = checkout_state.unwrap_or((None, false));
             checkout_currency(
-                local_git_worktree_dirty,
+                clean.map(|clean| !clean),
                 local_changes_detected,
-                index_trust_diagnostics
-                    .as_ref()
-                    .and_then(|trust| trust.checks.commit_match),
+                clean.filter(|clean| *clean).map(|_| head_matches),
                 checkout_scope_requested && checkout_scope_confirmed,
             )
         });
@@ -20458,21 +20507,11 @@ impl SearchTool {
             .and_then(Value::as_str)
             == Some("checkout_not_attested");
         let checkout_clean = if strict_answer && checkout_unconfirmed && local_files_allowed {
-            let folder = folder_path.clone();
-            let indexed_commit = result
-                .index_trust
-                .as_ref()
-                .and_then(|trust| trust.source_commit_sha.clone());
-            tokio::task::spawn_blocking(move || {
-                // The two git reads share one 300 ms deadline.
-                let deadline = Instant::now() + Duration::from_millis(300);
-                checkout_is_clean_by(folder.as_deref(), true, deadline)
-                    && folder.as_deref().is_some_and(|folder| {
-                        head_is_indexed_commit_by(folder, indexed_commit.as_deref(), deadline)
-                    })
-            })
-            .await
-            .unwrap_or(false)
+            let (clean, head_matches) = match checkout_state {
+                Some(state) => state,
+                None => checkout_state_now(folder_path.clone(), indexed_commit.clone()).await,
+            };
+            clean == Some(true) && head_matches
         } else {
             false
         };

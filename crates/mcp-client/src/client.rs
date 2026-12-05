@@ -5899,7 +5899,8 @@ impl ContextStreamClient {
         // body by its size: a GET's query string and a body carry what
         // someone searched with or asked (a search's query, context's
         // message, captured text, a file's content). An error the API answers
-        // is logged by its status and code, since it can repeat them.
+        // a request carrying captured text with is logged by its status and
+        // code, since it can repeat that text.
         let capture = capture_route && body.is_some();
         let effective_auth = auth.as_ref();
         let route = api_path
@@ -6083,12 +6084,17 @@ impl ContextStreamClient {
             let error = self
                 .parse_error_for_mode(response, review_cred_only, capture)
                 .await;
-            debug!(
-                "Error response for {}: {} {:?}",
-                route,
-                status,
-                error.code()
-            );
+            if capture {
+                // An API's refusal can repeat the captured text it refuses.
+                debug!(
+                    "Error response for {}: {} {:?}",
+                    route,
+                    status,
+                    error.code()
+                );
+            } else {
+                debug!("Error response: {:?}", error);
+            }
 
             // A resend whose first attempt is still running is answered 409
             // after a short wait: ask again with the same key, and if it is

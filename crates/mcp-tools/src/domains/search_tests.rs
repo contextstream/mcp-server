@@ -19348,9 +19348,10 @@ mod scope_widening_tests {
     }
 
     /// An exhaustive answer of lines whose literal account is routine says
-    /// it in the short line a `minimal` answer uses (its counts, and that
-    /// every indexed file was checked), and a routine miss in one line. The
-    /// complete answer keeps the API's statement.
+    /// it in one short line: its counts, and whether that is every match in
+    /// this checkout as it is now (here a hosted session the service did not
+    /// confirm, so it says that is not known); a routine miss in one line.
+    /// The complete answer keeps the API's statement.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_answer_of_lines_says_a_routine_literal_account_in_one_short_line() {
         let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
@@ -19376,14 +19377,14 @@ mod scope_widening_tests {
         );
         assert!(
             text.contains(
-                "[LITERAL] 1 line(s) in 1 file(s) contain the text; every indexed file was checked.\n"
+                "[LITERAL] 1 line(s) in 1 file(s) contain the text in the indexed commit; not known whether this checkout matches the index.\n"
             ),
             "{text}"
         );
         assert!(!text.contains("git grep"), "{text}");
         let text = ask(json!({"query": "QvZkNoSuchToken58217", "mode": "exhaustive"})).await;
         assert!(
-            text.starts_with("No results (exhaustive, 50 ms): no indexed file has it.\n"),
+            text.starts_with("No results (exhaustive, 50 ms): no indexed file has it; not known whether this checkout matches the index.\n"),
             "{text}"
         );
         for absent in ["[LITERAL]", "No literal matches", "git grep"] {
@@ -19392,6 +19393,63 @@ mod scope_widening_tests {
         let text =
             ask(json!({"query": "quasar_tune", "mode": "exhaustive", "explain": true})).await;
         assert!(text.contains("like `git grep -F -n`"), "{text}");
+    }
+
+    /// An exhaustive answer says plainly when it is every match in this
+    /// checkout as it is now (its HEAD is the indexed commit and it has no
+    /// uncommitted change, or the service confirmed it searched this
+    /// checkout), and else in a few words why a caller should check again.
+    #[test]
+    fn an_exhaustive_answer_says_whether_it_is_complete_for_this_checkout() {
+        use CheckoutCurrency::*;
+        assert_eq!(
+            checkout_currency(Some(false), false, Some(true), false),
+            Current
+        );
+        assert_eq!(checkout_currency(None, false, None, true), Current);
+        assert_eq!(
+            checkout_currency(Some(true), false, Some(true), true),
+            Changed
+        );
+        assert_eq!(
+            checkout_currency(Some(false), true, Some(true), false),
+            Changed
+        );
+        assert_eq!(
+            checkout_currency(Some(false), false, Some(false), true),
+            OtherCommit
+        );
+        assert_eq!(checkout_currency(None, false, None, false), Unknown);
+        assert_eq!(checkout_currency(Some(false), false, None, false), Unknown);
+        let found = json!({"found": true, "complete": true, "lines": 6, "files": 4,
+            "not_searched": "297 tracked files left out by ignore rules were not indexed and not searched."});
+        assert_eq!(
+            places_literal_line(&found, Some(Current)),
+            "[LITERAL] All 6 line(s) in 4 file(s) contain the text; the index is this checkout's HEAD, with no uncommitted changes. 297 tracked files left out by ignore rules were not indexed and not searched."
+        );
+        assert_eq!(
+            places_literal_line(&found, Some(Changed)),
+            "[LITERAL] 6 line(s) in 4 file(s) contain the text in the indexed commit; this checkout's uncommitted changes were not searched. 297 tracked files left out by ignore rules were not indexed and not searched."
+        );
+        let absent = json!({"found": false, "complete": true});
+        assert_eq!(
+            places_no_results_text(SearchMode::Exhaustive, Some(9), Some(&absent), Some(Current)),
+            "No results (exhaustive, 9 ms): no file has it; the index is this checkout's HEAD, with no uncommitted changes.\n"
+        );
+        assert_eq!(
+            places_no_results_text(SearchMode::Exhaustive, Some(9), Some(&absent), Some(OtherCommit)),
+            "No results (exhaustive, 9 ms): no indexed file has it; this checkout's HEAD is not the indexed commit.\n"
+        );
+        // Another mode's places answer keeps its words.
+        assert_eq!(
+            places_no_results_text(SearchMode::Keyword, Some(9), Some(&absent), None),
+            "No results (keyword, 9 ms): no indexed file has it.\n"
+        );
+        // Both of the API's lines about what lies outside the index.
+        assert_eq!(
+            literal_not_searched("Every committed indexed file was checked, like `git grep -F -n`. 6 line(s) in 4 file(s) contain the text exactly (case-sensitive); one row per matching line, with its true line number. 17 files over 5 MiB were not indexed and not searched. 297 tracked files left out by ignore rules were not indexed and not searched.").as_deref(),
+            Some("17 files over 5 MiB were not indexed and not searched. 297 tracked files left out by ignore rules were not indexed and not searched.")
+        );
     }
 
     /// The header of an answer that goes out as its text alone does not
@@ -25692,6 +25750,8 @@ mod strict_answer_tests {
             checkout_note: None,
             checkout_clean: false,
             callers_name: None,
+            text_only: false,
+            full_code_rows: None,
         }
     }
 
@@ -25838,6 +25898,8 @@ mod strict_answer_tests {
                 checkout_note: None,
                 checkout_clean: false,
                 callers_name: None,
+                text_only: false,
+                full_code_rows: None,
             },
         );
         assert!(compact.get("active_index_repair").is_some(), "{compact}");
@@ -26178,6 +26240,8 @@ mod strict_answer_tests {
                 checkout_note: None,
                 checkout_clean: false,
                 callers_name: None,
+                text_only: false,
+                full_code_rows: None,
             },
         );
         assert_eq!(compact["mode"], "semantic");
@@ -27325,23 +27389,24 @@ mod strict_answer_tests {
         );
         assert_eq!(
             places_literal_line(&json!({"found": true, "complete": true, "lines": 74, "files": 55,
-                "not_searched": "17 files over 5 MiB were not indexed and not searched."})),
+                "not_searched": "17 files over 5 MiB were not indexed and not searched."}), None),
             "[LITERAL] 74 line(s) in 55 file(s) contain the text; every indexed file was checked. 17 files over 5 MiB were not indexed and not searched."
         );
         assert_eq!(
-            places_literal_line(&json!({"found": false, "complete": true})),
+            places_literal_line(&json!({"found": false, "complete": true}), None),
             "[LITERAL] No indexed file contains the text; every indexed file was checked."
         );
         assert_eq!(
             places_no_results_text(
                 SearchMode::Keyword,
                 Some(25),
-                Some(&json!({"found": false, "complete": true}))
+                Some(&json!({"found": false, "complete": true})),
+                None
             ),
             "No results (keyword, 25 ms): no indexed file has it.\n"
         );
         assert_eq!(
-            places_no_results_text(SearchMode::Semantic, Some(40), None),
+            places_no_results_text(SearchMode::Semantic, Some(40), None, None),
             "No results (semantic, 40 ms).\n"
         );
     }

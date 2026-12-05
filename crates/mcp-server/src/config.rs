@@ -176,6 +176,13 @@ fn load_config_with_credentials(require_credentials: bool) -> Result<Config> {
     let search_limit_configured = configured_search_limit.is_some();
     let search_limit = configured_search_limit.unwrap_or(10);
 
+    // How many first rows of a compact search answer carry all of their code
+    // (unset or 0: every row).
+    let search_full_code_rows = std::env::var("CONTEXTSTREAM_SEARCH_FULL_CODE_ROWS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|rows| *rows > 0);
+
     let search_max_chars = std::env::var("CONTEXTSTREAM_SEARCH_MAX_CHARS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -260,7 +267,7 @@ fn load_config_with_credentials(require_credentials: bool) -> Result<Config> {
         search_limit,
         search_limit_configured,
         search_max_chars,
-        search_full_code_rows: None,
+        search_full_code_rows,
         transcripts_enabled,
         hook_transcripts_enabled,
         tool_surface_profile,

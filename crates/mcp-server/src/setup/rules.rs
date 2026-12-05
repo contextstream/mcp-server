@@ -831,7 +831,7 @@ fn project_rules_header_content(
 ) -> String {
     let global = global_rules_display(editor);
     let content = format!(
-        "{start}\n{marker}\n# Workspace: {workspace}\n# Project: {project}\n# Workspace ID: {workspace_id}\n\nThis project uses ContextStream: use the workspace and project above with `init(...)` and `context(...)`.\nThe full ContextStream rules are not repeated here. They are in {global}, which {editor_name} loads in every session, in this project and outside it.\nIf your instructions hold no ContextStream rules block from {global}, run `contextstream-mcp update-rules --scope=all` in a terminal to restore it.\n{end}\n",
+        "{start}\n{marker}\n# Workspace: {workspace}\n# Project: {project}\n# Workspace ID: {workspace_id}\n\nThis project uses ContextStream with the workspace and project above, in `init(...)` and `context(...)`. The rules are in {global}, which {editor_name} loads in every session; if your instructions hold no ContextStream rules block from it, run `contextstream-mcp update-rules --scope=all` in a terminal.\n{end}\n",
         start = CONTEXTSTREAM_START,
         marker = PROJECT_HEADER_MARKER,
         workspace = workspace_name.unwrap_or(DEFAULT_WORKSPACE_NAME),

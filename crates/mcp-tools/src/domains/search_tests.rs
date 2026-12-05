@@ -14552,6 +14552,39 @@ mod scope_widening_tests {
         );
     }
 
+    /// Review R2-S1: the compact answer keeps a mode note only when another
+    /// mode answered, so the note that says which name a routed callers
+    /// question was searched for never reached the text, under a header that
+    /// quotes the question while the rows are the name's. The note is kept
+    /// for this rule, once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_routed_callers_answer_says_which_name_it_searched() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let sentence = "who calls handle_request";
+        let server = callers_fallback_server(workspace, project, sentence, 1);
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        let routed = take(&tool, &server, json!({"query": sentence})).await;
+        assert!(routed.ordinary(), "{}", routed.text);
+        let note =
+            "Searched keyword for `handle_request`, the name the callers question asks about.";
+        assert_eq!(routed.text.matches(note).count(), 1, "{}", routed.text);
+        // Asked for keyword by name, nothing was searched in its place.
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = callers_fallback_server(workspace, project, sentence, 1);
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        let asked = take(
+            &tool,
+            &server,
+            json!({"query": sentence, "mode": "keyword"}),
+        )
+        .await;
+        assert!(
+            !asked.text.contains("Searched keyword for"),
+            "{}",
+            asked.text
+        );
+    }
+
     /// Review R-S1: a keyword search that finds nothing retries by meaning
     /// for a question routed by meaning; a routed callers question kept that
     /// retry only while it went to hybrid. It keeps it: when the name is in

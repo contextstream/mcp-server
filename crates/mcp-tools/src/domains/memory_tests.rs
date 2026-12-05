@@ -3852,6 +3852,142 @@ mod transcript_match_tests {
         );
     }
 
+    /// What the passages cost on a heavy page: ten transcripts of 200 messages
+    /// of about 5 KB, every message full of the question's parts (each part
+    /// found at its 16 places), so every window is weighed. Printed for the
+    /// review; bounded generously for an unoptimized test build.
+    #[test]
+    fn the_passages_of_a_heavy_page_stay_bounded() {
+        let salad =
+            "the merge check function in branch protection must enforce the force merge style; \
+                     database migration change history linear require option around decide added ";
+        let message = salad.repeat(5_000 / salad.len() + 1);
+        let messages: Vec<serde_json::Value> = (0..200)
+            .map(|i| json!({"role": if i % 2 == 0 { "user" } else { "assistant" }, "content": message}))
+            .collect();
+        let items: Vec<serde_json::Value> = (0..10)
+            .map(|i| {
+                json!({"id": format!("t{i}"), "title": "Transcript", "client_name": "claude-code",
+                       "started_at": "2026-12-02T11:49:46Z", "message_count": 200, "messages": messages})
+            })
+            .collect();
+        let body = json!({ "items": items });
+        let started = std::time::Instant::now();
+        let text = format_transcript_matches(&body, QUESTION, 0);
+        let elapsed = started.elapsed();
+        println!(
+            "REVIEW passages: 10 transcripts x 200 messages x {} bytes ({} MB) in {elapsed:?}; {} bytes of text",
+            message.len(),
+            10 * 200 * message.len() / 1_000_000,
+            text.len()
+        );
+        assert!(
+            text.len() < 10 * 1_200,
+            "at most three bounded passages a match: {}",
+            text.len()
+        );
+        assert!(elapsed < std::time::Duration::from_secs(20), "{elapsed:?}");
+    }
+
+    /// The API answers whole transcripts, and a question's passages read at
+    /// most `TRANSCRIPT_MATCH_SCAN_BYTES` of one: its first half from the
+    /// start (the request) and its second from the end (the closing summary).
+    /// A long conversation's request and closing still give their passages; a
+    /// message in its middle is not read for them, while a transcript within
+    /// the budget is read whole. (A literal is looked for everywhere.)
+    #[test]
+    fn a_match_reads_a_long_transcript_at_its_start_and_its_end() {
+        let filler = "Rename the cache directory and rerun the build. ".repeat(100);
+        let middle = "In the middle: a force merge around the rule is refused as well.";
+        let long_with = |first: &str, last: &str| {
+            let mut messages = vec![json!({"role": "user", "content": first})];
+            for i in 0..300 {
+                messages.push(
+                    json!({"role": if i % 2 == 0 { "assistant" } else { "user" },
+                                     "content": filler}),
+                );
+            }
+            messages.insert(150, json!({"role": "assistant", "content": middle}));
+            messages.push(json!({"role": "assistant", "content": last}));
+            transcript(serde_json::Value::Array(messages))
+        };
+
+        let text = format_transcript_matches(&long_with(PROMPT, CLOSING), QUESTION, 0);
+        assert!(
+            text.contains("every way of merging a pull request must respect it"),
+            "{text}"
+        );
+        assert!(text.contains("a force merge cannot bypass it"), "{text}");
+
+        let text = format_transcript_matches(&long_with(&filler, &filler), QUESTION, 0);
+        assert!(
+            !text.lines().any(|line| line.trim_start().starts_with('…')),
+            "the middle of a long transcript is not read: {text}"
+        );
+
+        let short = transcript(json!([
+            {"role": "user", "content": filler},
+            {"role": "assistant", "content": middle},
+            {"role": "user", "content": filler}
+        ]));
+        let text = format_transcript_matches(&short, QUESTION, 0);
+        assert!(text.contains("a force merge around the rule"), "{text}");
+    }
+
+    #[test]
+    fn a_match_reads_at_most_its_budget_and_cuts_on_a_character() {
+        use super::{transcript_scan_pieces, TRANSCRIPT_MATCH_SCAN_BYTES};
+        let a = "a".repeat(100_000);
+        let b = "b".repeat(100_000);
+        let pieces = transcript_scan_pieces(&[a.as_str(), "middle", b.as_str()]);
+        assert_eq!(pieces.len(), 2, "the middle message is not read");
+        assert!(pieces[0].starts_with('a') && pieces[1].starts_with('b'));
+        assert_eq!(
+            pieces.iter().map(|piece| piece.len()).sum::<usize>(),
+            TRANSCRIPT_MATCH_SCAN_BYTES
+        );
+        // Three bytes a character: the cut lands on a character boundary.
+        let euros = "€".repeat(40_000);
+        let pieces = transcript_scan_pieces(&[euros.as_str()]);
+        assert_eq!(pieces.len(), 1);
+        assert!(pieces[0].len() <= TRANSCRIPT_MATCH_SCAN_BYTES / 2);
+        assert!(pieces[0].len() > TRANSCRIPT_MATCH_SCAN_BYTES / 2 - 3);
+        assert!(pieces[0].chars().all(|c| c == '€'));
+        // Within the budget, every message is read, in order.
+        let pieces = transcript_scan_pieces(&["one", "two", "three"]);
+        assert_eq!(pieces, ["one", "two", "three"]);
+    }
+
+    /// Review: a literal query's excerpt is found wherever the transcript holds
+    /// it. The scan budget bounds the question passages' cost; the literal
+    /// match was always a plain find over every message, and a long
+    /// conversation's middle (a tool's output, an error message) is where a
+    /// literal often is.
+    #[test]
+    fn review_a_literal_in_the_middle_of_a_long_transcript_still_gives_its_excerpt() {
+        let filler = "Rename the cache directory and rerun the build. ".repeat(100);
+        let mut messages = vec![json!({"role": "user", "content": filler})];
+        for i in 0..300 {
+            messages.push(
+                json!({"role": if i % 2 == 0 { "assistant" } else { "user" }, "content": filler}),
+            );
+        }
+        messages.insert(
+            150,
+            json!({"role": "assistant", "content": "In the middle: a force merge around the rule is refused as well."}),
+        );
+        let text = format_transcript_matches(
+            &transcript(serde_json::Value::Array(messages)),
+            "force merge around the rule",
+            0,
+        );
+        println!("REVIEW literal middle: {text}");
+        assert!(
+            text.contains("a force merge around the rule is refused"),
+            "{text}"
+        );
+    }
+
     /// A transcript that holds none of the question's parts, or only one,
     /// shows no passage.
     #[test]

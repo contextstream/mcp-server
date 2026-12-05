@@ -5898,10 +5898,13 @@ mod auto_mode_tests {
                     file_path: Some("deleted.rs".into()),
                     ..Default::default()
                 },
+                // A memory row as the API sends it: no file path, its kind in
+                // its breadcrumb.
                 SearchResult {
                     id: "mem".into(),
-                    file_path: Some("knowledge_node/abc".into()),
-                    breadcrumb: Some("knowledge_node:abc".into()),
+                    file_path: Some(String::new()),
+                    breadcrumb: Some("knowledge_node > fact".into()),
+                    location: Some("memory://knowledge_node/abc".into()),
                     ..Default::default()
                 },
             ],
@@ -9104,6 +9107,61 @@ mod scope_widening_tests {
         assert!(!text.contains("--- Memory Context ---"), "{text}");
         let structured = result.structured_content.as_ref().unwrap();
         assert_eq!(structured["results"][2]["id"], decision, "{structured}");
+    }
+
+    /// A minimal answer (the caller asked for `output_format: "minimal"`)
+    /// carries no breadcrumb: the API's memory row says what it is by its
+    /// `memory://` location. It is labelled as memory and shows no code score,
+    /// as a full row is. (From the cold review of the memory order; the
+    /// minimal rows are shaped as the API sends them.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_minimal_memory_row_is_known_by_its_location() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let decision = "33333333-3333-4333-8333-333333333333";
+        let code = |path: &str, score: f64| {
+            json!({"location": format!("{path}:1"), "file_path": path, "start_line": 1,
+                   "snippet": "func CheckPullMergeable(ctx context.Context) error {", "score": score,
+                   "project_id": project})
+        };
+        let rows = vec![
+            code("services/pull/merge.go", 1.0),
+            code("services/pull/protection.go", 0.98),
+            json!({"location": format!("memory://memory_event/{decision}"), "file_path": "",
+                   "start_line": 0, "snippet": "Branch protection \"Require linear history\" blocks merge and rebase-merge",
+                   "score": 0.83, "project_id": project, "id": decision}),
+            code("services/pull/check.go", 0.95),
+        ];
+        let served = json!({"success": true, "data": {"results": rows, "total": 4}}).to_string();
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains("/search/") {
+                return (200, served.clone());
+            }
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        let result = tool
+            .execute(json!({
+                "query": "When we added the \"Require linear history\" option to branch protection, can a force merge get around it, and why did we decide that?",
+                "mode": "hybrid",
+                "limit": 4,
+                "output_format": "minimal",
+                "include_memory": true,
+            }))
+            .await
+            .unwrap();
+        let text = text_of(&result);
+        let line = text
+            .lines()
+            .find(|line| line.contains("memory://"))
+            .unwrap_or_else(|| panic!("the memory row is listed: {text}"));
+        assert!(line.contains("[memory]"), "labelled as memory: {line}");
+        assert!(!line.contains('%'), "no code score: {line}");
     }
 
     /// #222: a literal that lives only in a minified bundle or `dist/` file is
@@ -25542,6 +25600,36 @@ mod strict_answer_tests {
         );
     }
 
+    /// A memory row of a `minimal` answer has no breadcrumb: it is known by
+    /// its `memory://` location, as in the text, and keeps its text as a
+    /// memory row does. A row without a path that is not memory still carries
+    /// none.
+    #[test]
+    fn a_minimal_memory_row_known_by_its_location_keeps_its_text() {
+        let decision = "33333333-3333-4333-8333-333333333333";
+        let mut complete = complete_answer();
+        complete["results"] = json!([
+            {"location": format!("memory://memory_event/{decision}"), "file_path": "",
+             "start_line": 0, "snippet": "Require linear history blocks merge and rebase-merge",
+             "score": 0.83, "id": decision},
+            {"location": "notes/outline", "file_path": "", "start_line": 0,
+             "snippet": "not a memory row", "score": 0.5},
+        ]);
+        let compact =
+            strict_search_structured(complete, &answer(SearchMode::Hybrid, Some("minimal")));
+        let rows = compact["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{compact}");
+        assert_eq!(
+            rows[0]["snippet"], "Require linear history blocks merge and rebase-merge",
+            "{compact}"
+        );
+        assert_eq!(
+            rows[0]["location"],
+            format!("memory://memory_event/{decision}")
+        );
+        assert!(rows[1].get("snippet").is_none(), "{compact}");
+    }
+
     #[test]
     fn a_graph_signal_keeps_its_line() {
         let mut complete = complete_answer();
@@ -26818,6 +26906,96 @@ mod strict_answer_tests {
         assert_eq!(
             places_no_results_text(SearchMode::Semantic, Some(40), None),
             "No results (semantic, 40 ms).\n"
+        );
+    }
+}
+
+/// A minimal answer's rows have no breadcrumb: a memory row is known by its
+/// `memory://<kind>/<id>` location, which also names its kind for its label.
+#[test]
+fn a_memory_rows_kind_is_read_from_its_breadcrumb_or_its_location() {
+    let row = |breadcrumb: Option<&str>, location: Option<&str>| SearchResult {
+        id: "row".to_string(),
+        file_path: Some(String::new()),
+        breadcrumb: breadcrumb.map(str::to_string),
+        location: location.map(str::to_string),
+        ..Default::default()
+    };
+    let id = "33333333-3333-4333-8333-333333333333";
+    for (item, kind, tag) in [
+        (
+            row(Some("memory_event > decision"), None),
+            Some("memory_event"),
+            "[memory] ",
+        ),
+        (
+            row(Some("knowledge_node > fact"), None),
+            Some("knowledge_node"),
+            "[node] ",
+        ),
+        (
+            row(None, Some(&format!("memory://memory_event/{id}"))),
+            Some("memory_event"),
+            "[memory] ",
+        ),
+        (
+            row(None, Some(&format!("memory://knowledge_node/{id}"))),
+            Some("knowledge_node"),
+            "[node] ",
+        ),
+        (
+            row(None, Some(&format!("memory://other/{id}"))),
+            Some("memory_event"),
+            "[memory] ",
+        ),
+        (row(None, Some("src/memory.rs:4")), None, ""),
+        (row(None, None), None, ""),
+    ] {
+        assert_eq!(memory_row_kind(&item), kind, "{item:?}");
+        assert_eq!(is_memory_result(&item), kind.is_some());
+        let line = format_result_line(1, &item, false);
+        assert!(line.starts_with(&format!("1. {tag}")), "{line}");
+        if tag.is_empty() {
+            assert!(
+                !line.contains("[memory]") && !line.contains("[node]"),
+                "{line}"
+            );
+        }
+    }
+}
+
+/// Review: a code row is never a memory row, whatever its directory is called.
+/// A breadcrumb is the row's path (`services > pull > check.go > check`), so a
+/// top-level directory named `memory_events/` or `knowledge_nodes/` gives one
+/// that starts like a memory row's; without include_memory such a row would be
+/// taken out of a code search as "memory-only".
+#[test]
+fn review_a_code_row_in_a_directory_named_like_memory_is_not_memory() {
+    for (path, breadcrumb) in [
+        ("memory_events/store.go", "memory_events > store.go > store"),
+        (
+            "knowledge_nodes/graph.rs",
+            "knowledge_nodes > graph.rs > fn walk",
+        ),
+        ("memory_event.rs", "memory_event.rs > fn save"),
+    ] {
+        let item = SearchResult {
+            id: "row".to_string(),
+            file_path: Some(path.to_string()),
+            breadcrumb: Some(breadcrumb.to_string()),
+            location: Some(format!("{path}:1")),
+            ..Default::default()
+        };
+        let line = format_result_line(1, &item, false);
+        println!(
+            "REVIEW code row {path}: memory={} line={}",
+            is_memory_result(&item),
+            line.trim_end()
+        );
+        assert!(!is_memory_result(&item), "{path} is code");
+        assert!(
+            !line.contains("[memory]") && !line.contains("[node]"),
+            "{line}"
         );
     }
 }

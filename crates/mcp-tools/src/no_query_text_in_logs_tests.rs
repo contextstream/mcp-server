@@ -9,6 +9,11 @@
 //! be logged. It reads where a value comes from, so `query.workspace_id` is not a query and
 //! `query_chars = query.chars().count()` is allowed. Text a person wrote is kept out of logs at debug and trace too:
 //! someone may raise the level while looking into a problem.
+//!
+//! The second check: no `info!`, `warn!` or `error!` takes a local path, a name in [`PATH_NAMES`]
+//! (`folder_path`, `path_for_log`, `{path}` in a message, ...) or any `.display()`. Its length
+//! (`.chars().count()`, `.len()`, `.as_os_str().len()`) and its file name (`.file_name()`) may be
+//! logged. A path may still be logged at debug.
 
 use std::path::{Path, PathBuf};
 
@@ -248,7 +253,13 @@ fn query_text_logged(text: &str) -> Vec<String> {
         }
         let close = closing(bytes, bang + 1);
         let arguments = &text[bang + 2..close.saturating_sub(1)];
-        let leveled = arguments.trim_start().trim_start_matches("tracing::");
+        // `event!(target: "...", Level::INFO, ...)`: the level follows the target.
+        let leveled = arguments.trim_start();
+        let leveled = match leveled.strip_prefix("target:") {
+            Some(rest) => rest.split_once(',').map_or(rest, |(_, after)| after),
+            None => leveled,
+        };
+        let leveled = leveled.trim_start().trim_start_matches("tracing::");
         if matches!(name, "event" | "span") && !leveled.starts_with("Level::") {
             continue;
         }
@@ -319,6 +330,156 @@ fn query_text_logged(text: &str) -> Vec<String> {
         }
     }
     found
+}
+
+/// Names whose value is a local file or folder path.
+const PATH_NAMES: &[&str] = &[
+    "path",
+    "folder_path",
+    "folder",
+    "root",
+    "path_for_log",
+    "cwd",
+    "checkout_root",
+    "local_root",
+];
+
+/// The log macros that write at info or above.
+const INFO_OR_ABOVE: &[&str] = &["info", "warn", "error"];
+
+/// Each path value `arguments` (an `info!`, `warn!` or `error!` call's) takes.
+fn path_values(arguments: &str) -> Vec<String> {
+    use std::sync::OnceLock;
+    static PATTERNS: OnceLock<[regex::Regex; 5]> = OnceLock::new();
+    let [literal, field_name, length, path, inline] = PATTERNS.get_or_init(|| {
+        [
+            regex::Regex::new(r#"(?s)"(?:[^"\\]|\\.)*""#).unwrap(),
+            regex::Regex::new(r"\b[A-Za-z_][A-Za-z0-9_.]*\s*=([^=]|$)").unwrap(),
+            regex::Regex::new(
+                r"(?:[A-Za-z_][A-Za-z0-9_.]*\.as_os_str\(\)\.len\(\))|(?:[A-Za-z_][A-Za-z0-9_.]*\.file_name\(\)(?:\.[a-z_]+\(\))*)|(?:[A-Za-z_][A-Za-z0-9_.]*(?:\.(?:as_str|as_deref|trim)\(\))*\.(?:len|is_empty|is_some|is_none)\(\))|(?:[A-Za-z_][A-Za-z0-9_.]*(?:\.(?:as_str|as_deref|trim)\(\))*\.chars\(\)\.count\(\))",
+            )
+            .unwrap(),
+            regex::Regex::new(
+                r"[A-Za-z_][A-Za-z0-9_]*(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*(?:\(\))?)*",
+            )
+            .unwrap(),
+            regex::Regex::new(r"\{([A-Za-z_][A-Za-z0-9_]*)(?::[^}]*)?\}").unwrap(),
+        ]
+    });
+    let mut found = Vec::new();
+    for message in literal.find_iter(arguments) {
+        for capture in inline.captures_iter(message.as_str()) {
+            if PATH_NAMES.contains(&&capture[1]) {
+                found.push(format!("{{{}}}", &capture[1]));
+            }
+        }
+    }
+    let code = literal.replace_all(arguments, "\"\"");
+    let code = field_name.replace_all(&code, "$1");
+    let code = length.replace_all(&code, "0");
+    for value in path.find_iter(&code) {
+        let before = code[..value.start()].trim_end();
+        let after = code[value.end()..].trim_start();
+        if after.starts_with('!') || after.starts_with("::") || before.ends_with("::") {
+            continue;
+        }
+        let mut segments: Vec<String> = value
+            .as_str()
+            .split('.')
+            .map(|segment| segment.split_whitespace().collect())
+            .collect();
+        if after.starts_with('(') {
+            segments.pop();
+        }
+        let shown = segments.iter().any(|segment| segment == "display()");
+        let field = segments
+            .iter()
+            .rev()
+            .find(|segment| !segment.ends_with("()"));
+        if shown || field.is_some_and(|field| PATH_NAMES.contains(&field.as_str())) {
+            found.push(value.as_str().split_whitespace().collect());
+        }
+    }
+    found
+}
+
+/// Every `info!`, `warn!` or `error!` outside test code in `text` that takes a local path, as
+/// `line: what`.
+fn paths_logged(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let tests = test_regions(text);
+    let in_test = |at: usize| {
+        tests
+            .iter()
+            .any(|(start, end)| (*start..*end).contains(&at))
+    };
+    let line_of = |at: usize| text[..at].matches('\n').count() + 1;
+    let mut found = Vec::new();
+    for (bang, _) in text.match_indices("!(") {
+        let start = text[..bang]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(0, |at| at + 1);
+        let name = &text[start..bang];
+        if !INFO_OR_ABOVE.contains(&name) || in_test(bang) {
+            continue;
+        }
+        let close = closing(bytes, bang + 1);
+        let arguments = &text[bang + 2..close.saturating_sub(1)];
+        for value in path_values(arguments) {
+            found.push(format!("{}: {name}! takes {value}", line_of(bang)));
+        }
+    }
+    found
+}
+
+#[test]
+fn no_crate_logs_a_local_path_at_info_or_above() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut leaks = Vec::new();
+    for path in &production_sources() {
+        let text = std::fs::read_to_string(path).expect("a source file");
+        let shown = path
+            .strip_prefix(&root)
+            .unwrap_or(path)
+            .display()
+            .to_string();
+        leaks.extend(
+            paths_logged(&text)
+                .into_iter()
+                .map(|leak| format!("{shown}:{leak}")),
+        );
+    }
+    assert!(
+        leaks.is_empty(),
+        "{} log line(s) at info or above take a local path; log its length \
+         (`path_chars = path.chars().count()`) or its file name instead:\n{}",
+        leaks.len(),
+        leaks.join("\n")
+    );
+}
+
+/// The path check itself: what it finds and what it lets through.
+#[test]
+fn the_check_finds_a_logged_path_and_lets_its_length_through() {
+    let leaks = paths_logged;
+    assert_eq!(
+        leaks(r#"warn!("auto-index failed for {}: {}", path_for_log, e);"#).len(),
+        1
+    );
+    assert_eq!(leaks(r#"info!(path = %folder_path, "done");"#).len(), 1);
+    assert_eq!(
+        leaks(r#"warn!("{} has comments", settings.display());"#).len(),
+        1
+    );
+    assert_eq!(leaks(r#"error!("failed in {root}");"#).len(), 1);
+    assert!(leaks(r#"info!(path_chars = folder_path.chars().count(), "done");"#).is_empty());
+    assert!(leaks(r#"info!(path_chars = binary.as_os_str().len(), "exec");"#).is_empty());
+    assert!(
+        leaks(r#"warn!(file = %path.file_name().unwrap_or_default().to_string_lossy(), "x");"#)
+            .is_empty()
+    );
+    assert!(leaks(r#"debug!("watching {}", folder);"#).is_empty());
+    assert!(leaks(r#"warn!("hooks for {}: {}", editor.display_name(), e);"#).is_empty());
 }
 
 #[test]
@@ -430,6 +591,11 @@ fn the_check_finds_a_querys_text_and_lets_its_length_through() {
     assert!(
         leaks("#[cfg(test)]\nmod tests {\n    fn f() { info!(\"{}\", request.query); }\n}\n")
             .is_empty()
+    );
+    // A target comes before the level.
+    assert_eq!(
+        leaks(r#"tracing::event!(target: "t", Level::INFO, "q {}", request.query);"#).len(),
+        1
     );
     // The rollout log this crate wrote before.
     assert_eq!(

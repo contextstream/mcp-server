@@ -14126,11 +14126,40 @@ mod scope_widening_tests {
         key: &str,
         input: Value,
     ) -> GraphTake {
-        let before = server.requests.lock().unwrap().len();
         let auth = mcp_types::config::AuthOverride {
             api_key: Some(key.to_string()),
             ..Default::default()
         };
+        take_with(tool, server, auth, input).await
+    }
+
+    /// [`take`], on a connection whose headers name `workspace` and
+    /// `project` (the hosted gateway puts them in the request's auth
+    /// override, beside the key).
+    async fn take_scoped(
+        tool: &SearchTool,
+        server: &RoutedServer,
+        workspace: Uuid,
+        project: Uuid,
+        input: Value,
+    ) -> GraphTake {
+        let auth = mcp_types::config::AuthOverride {
+            api_key: Some("test-key".to_string()),
+            workspace_id: Some(workspace),
+            project_id: Some(project),
+            ..Default::default()
+        };
+        take_with(tool, server, auth, input).await
+    }
+
+    /// [`take`], asked with `auth` as the request's auth override.
+    async fn take_with(
+        tool: &SearchTool,
+        server: &RoutedServer,
+        auth: mcp_types::config::AuthOverride,
+        input: Value,
+    ) -> GraphTake {
+        let before = server.requests.lock().unwrap().len();
         let (result, stages) = mcp_client::stage_timings::run_collecting_stages(
             mcp_client::run_with_auth_override(auth, || tool.execute(input.clone())),
         )
@@ -14434,6 +14463,130 @@ mod scope_widening_tests {
         }
     }
 
+    /// A session no init bound, whose project comes only from the
+    /// connection's headers (as a hosted setup writes them), is that
+    /// project's: a callers question is answered from its graph, with one
+    /// usages request for that project. Naming the headers' own project or
+    /// workspace changes nothing; naming another project is the ordinary
+    /// search, and the call's stages say why.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_scoped_only_by_its_headers_gets_the_graph_answer() {
+        let (workspace, project, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut api = graph_fixture();
+        api.projects = vec![other];
+        let server = graph_server(project, workspace, Arc::new(api), "completed");
+        let (tool, session) = gateway_tool(&server.base_url);
+        assert_eq!(session.state().await.project_id, None);
+        for input in [
+            json!({"query": "who calls handle_request"}),
+            json!({"query": "who calls handle_request", "project_id": project.to_string()}),
+            json!({"query": "who calls handle_request", "workspace_id": workspace.to_string()}),
+        ] {
+            let take = take_scoped(&tool, &server, workspace, project, input.clone()).await;
+            assert!(take.graph_answered(), "{input}: {}", take.text);
+            assert_eq!(take.stages["graph_outcome"], json!("answered"), "{input}");
+            assert_eq!(take.sent.len(), 1, "{input}: {:?}", take.sent);
+            assert_eq!(take.sent[0]["target_id"], "handle_request", "{input}");
+            assert_eq!(take.sent[0]["project_id"], project.to_string(), "{input}");
+        }
+        let before = graph_posts(&server);
+        let take = take_scoped(
+            &tool,
+            &server,
+            workspace,
+            project,
+            json!({"query": "who calls route_all", "project_id": other.to_string()}),
+        )
+        .await;
+        assert!(take.ordinary(), "{}", take.text);
+        assert_eq!(take.stages["graph_outcome"], json!("other_project"));
+        assert_eq!(take.stages["graph_billed"], json!(0));
+        assert_eq!(graph_posts(&server), before);
+    }
+
+    /// A hosted call that keeps no session between requests carries its
+    /// scope in the headers of each: questions asked each on a session of
+    /// its own, which nothing bound, are each answered from the graph.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hosted_calls_with_no_session_between_them_get_the_graph_answer() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = graph_server(project, workspace, Arc::new(graph_fixture()), "completed");
+        for (query, target) in [
+            ("who calls handle_request", "handle_request"),
+            ("who calls parse()", "parse"),
+            ("who calls handle_request", "handle_request"),
+        ] {
+            let (tool, _session) = gateway_tool(&server.base_url);
+            let take = take_scoped(&tool, &server, workspace, project, json!({"query": query})).await;
+            assert!(take.graph_answered(), "{query}: {}", take.text);
+            assert_eq!(take.stages["graph_outcome"], json!("answered"), "{query}");
+            assert_eq!(take.sent.len(), 1, "{query}");
+            assert_eq!(take.sent[0]["target_id"], target, "{query}");
+        }
+    }
+
+    /// A callers question the graph is not asked records why in the call's
+    /// stages, with nothing charged: a session with no project at all (none
+    /// bound, none in the headers), a request for what a graph answer does
+    /// not hold, and another project named.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_callers_question_the_graph_is_not_asked_records_why() {
+        let (workspace, project, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut api = graph_fixture();
+        api.projects = vec![other];
+        let server = graph_server(project, workspace, Arc::new(api), "completed");
+        let (tool, session) = gateway_tool(&server.base_url);
+        session.update_scope(Some(workspace), None, None).await;
+        let no_project = take(&tool, &server, json!({"query": "who calls handle_request"})).await;
+        assert!(
+            !no_project.text.contains("From the code graph"),
+            "{}",
+            no_project.text
+        );
+        assert_eq!(
+            no_project.stages["graph_outcome"],
+            json!("no_session_project")
+        );
+        assert_eq!(no_project.stages["graph_billed"], json!(0));
+
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        for (input, why) in [
+            (
+                json!({"query": "who calls handle_request", "mode": "keyword"}),
+                "request_shape",
+            ),
+            (
+                json!({"query": "who calls handle_request", "output_format": "paths"}),
+                "request_shape",
+            ),
+            (
+                json!({"query": "who calls handle_request", "include_content": true}),
+                "request_shape",
+            ),
+            (
+                json!({"query": "who calls handle_request", "project_id": other.to_string()}),
+                "other_project",
+            ),
+        ] {
+            let asked = take(&tool, &server, input.clone()).await;
+            assert!(
+                !asked.text.contains("From the code graph"),
+                "{input}: {}",
+                asked.text
+            );
+            assert_eq!(asked.stages["graph_outcome"], json!(why), "{input}");
+            assert_eq!(asked.stages["graph_billed"], json!(0), "{input}");
+        }
+        assert_eq!(graph_requests(&server), Vec::new());
+        // A question that is no callers question records nothing of the
+        // graph.
+        let other_use = take(&tool, &server, json!({"query": "who uses handle_request"})).await;
+        assert!(other_use.stages.get("graph_outcome").is_none());
+    }
+
     /// A question written as the graph's id is answered for that one
     /// function, and only when the graph matched it by that id.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -14594,6 +14747,28 @@ mod scope_widening_tests {
                 None
             );
         }
+    }
+
+    /// Why no project was found for a graph answer, as the call's stages
+    /// say it.
+    #[test]
+    fn a_session_project_miss_is_named() {
+        use crate::domains::search_structure::GraphFallback::*;
+        let (own, other) = (Uuid::new_v4(), Uuid::new_v4());
+        assert_eq!(graph_project_miss(None, None, Some(own)), NoSessionProject);
+        assert_eq!(
+            graph_project_miss(Some(own), Some(other), Some(other)),
+            OtherProject
+        );
+        assert_eq!(
+            graph_project_miss(Some(own), None, Some(other)),
+            SearchedElsewhere
+        );
+        assert_eq!(graph_project_miss(Some(own), None, None), SearchedElsewhere);
+        assert_eq!(
+            graph_project_miss(Some(own), Some(own), Some(own)),
+            CheckoutProject
+        );
     }
 
     /// A search tool on a local checkout of the project, bound to it as
@@ -14939,10 +15114,13 @@ mod scope_widening_tests {
             input[field] = json!(named);
             let take = take(&tool, &server, input).await;
             assert!(take.ordinary(), "{field} {named:?}: {}", take.text);
+            // Not asked, and the stages say why.
+            let why = take.stages["graph_outcome"].as_str().unwrap_or_default();
             assert!(
-                take.stages.get("graph_outcome").is_none(),
-                "{field} {named:?}"
+                ["other_project", "other_workspace", "scope_corrected"].contains(&why),
+                "{field} {named:?}: {why}"
             );
+            assert_eq!(take.stages["graph_billed"], json!(0), "{field} {named:?}");
             assert_eq!(graph_requests(&server).len(), before, "{field} {named:?}");
         }
     }

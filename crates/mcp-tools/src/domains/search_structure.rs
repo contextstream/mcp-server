@@ -218,6 +218,24 @@ pub(crate) enum GraphFallback {
     /// The checkout has edits the index has not seen: the graph is not
     /// asked.
     LocalEdits,
+    /// The request asks for what a graph answer does not hold (a mode, a
+    /// format, content, a filter): the graph is not asked.
+    RequestShape,
+    /// The session has no project of its own: none bound, none in the
+    /// connection's headers. The graph is not asked.
+    NoSessionProject,
+    /// The request names another workspace than the session's.
+    OtherWorkspace,
+    /// The scope step corrected what the request named.
+    ScopeCorrected,
+    /// The search goes to a local twin of the project.
+    LocalTwin,
+    /// The request names another project than the session's.
+    OtherProject,
+    /// The search goes to another project first.
+    SearchedElsewhere,
+    /// The session's checkout is another project's.
+    CheckoutProject,
 }
 
 impl GraphFallback {
@@ -235,6 +253,14 @@ impl GraphFallback {
             Self::DoesNotFit => "does_not_fit",
             Self::RootUnknown => "root_unknown",
             Self::LocalEdits => "local_edits",
+            Self::RequestShape => "request_shape",
+            Self::NoSessionProject => "no_session_project",
+            Self::OtherWorkspace => "other_workspace",
+            Self::ScopeCorrected => "scope_corrected",
+            Self::LocalTwin => "local_twin",
+            Self::OtherProject => "other_project",
+            Self::SearchedElsewhere => "searched_elsewhere",
+            Self::CheckoutProject => "checkout_project",
         }
     }
 }
@@ -300,7 +326,17 @@ impl GraphMiss {
             })
         };
         match self.why {
-            GraphFallback::Unaddressable => None,
+            // Not a question the graph is asked, for this request or this
+            // session: nothing is said of it.
+            GraphFallback::Unaddressable
+            | GraphFallback::RequestShape
+            | GraphFallback::NoSessionProject
+            | GraphFallback::OtherWorkspace
+            | GraphFallback::ScopeCorrected
+            | GraphFallback::LocalTwin
+            | GraphFallback::OtherProject
+            | GraphFallback::SearchedElsewhere
+            | GraphFallback::CheckoutProject => None,
             GraphFallback::Stale => (offset > 0).then(|| NOT_CURRENT.to_string()),
             GraphFallback::StatusUnread
             | GraphFallback::LocalPaths
@@ -1343,9 +1379,23 @@ mod tests {
                 assert_eq!(miss.said(100).as_deref(), Some(no_answer), "{why:?}");
             }
         }
-        for offset in [0, 100] {
-            assert_eq!(GraphMiss::from(Unaddressable).said(offset), None);
-            assert_eq!(noted(Unaddressable).said(offset), None);
+        // A question the graph is not asked, for this request or this
+        // session, says nothing of the graph.
+        for why in [
+            Unaddressable,
+            RequestShape,
+            NoSessionProject,
+            OtherWorkspace,
+            ScopeCorrected,
+            LocalTwin,
+            OtherProject,
+            SearchedElsewhere,
+            CheckoutProject,
+        ] {
+            for offset in [0, 100] {
+                assert_eq!(GraphMiss::from(why).said(offset), None, "{why:?}");
+                assert_eq!(noted(why).said(offset), None, "{why:?}");
+            }
         }
         for why in [NoCallers, End, NotCertain] {
             for offset in [0, 100] {

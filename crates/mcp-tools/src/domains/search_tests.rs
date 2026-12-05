@@ -22992,6 +22992,151 @@ mod scope_widening_tests {
                 takes[1].text.len()
             );
         }
+
+        /// One usages request per impact question and per page, the same
+        /// for a question asked again (the client keeps no answer; the API's
+        /// cache decides the charge), and never an impact analysis.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn review_one_usages_request_per_impact_question_and_page() {
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let server = graph_server(project, workspace, Arc::new(graph_fixture()), "completed");
+            let tool = hosted_graph_tool(&server, workspace, project).await;
+            let mut sent = 0;
+            for input in [
+                json!({"query": "what breaks if I change handle_request"}),
+                json!({"query": "what breaks if I change handle_request"}),
+                json!({"query": "what breaks if I change HundredFn", "limit": 10}),
+                json!({"query": "what breaks if I change HundredFn", "limit": 10, "offset": 10}),
+            ] {
+                let take = take(&tool, &server, input.clone()).await;
+                assert!(take.graph_answered(), "{input}: {}", take.text);
+                sent += 1;
+                assert_eq!(impact_posts_of(&server), sent, "{input}");
+                assert_eq!(take.stages["graph_billed"], json!("possible"), "{input}");
+            }
+            // A paged impact answer says it is not complete, and a whole one
+            // that it is.
+            let first = take(
+                &tool,
+                &server,
+                json!({"query": "what breaks if I change HundredFn", "limit": 10}),
+            )
+            .await;
+            assert_eq!(first.structured["direct_callers_complete"], false);
+            assert_eq!(first.structured["walk"]["cut"], Value::Null);
+            assert!(first.structured.get("complete").is_none());
+        }
+
+        /// A 404 the graph gives while its status says it is not current is
+        /// not remembered: once the graph is current the name is asked, and
+        /// only that answer is kept for the minute.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn review_a_miss_under_a_graph_not_current_is_not_remembered() {
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let current = Arc::new(AtomicBool::new(false));
+            let flag = current.clone();
+            let api = graph_fixture();
+            let not_found = json!({"error": "\"OpenSSL\" is not in this project's code graph: no function, type, module or file has that id, path or name."}).to_string();
+            let server = RoutedServer::spawn_concurrent(Box::new(move |line, _body| {
+                if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                    return (200, project_body(project, workspace));
+                }
+                if line.contains("/graph/") && line.contains("/status") {
+                    let status = if flag.load(Ordering::SeqCst) {
+                        "completed"
+                    } else {
+                        "running"
+                    };
+                    return (200, api.status(status));
+                }
+                if line.contains("/graph/usages") {
+                    return (404, not_found.clone());
+                }
+                if line.contains("/graph/impact-analysis") {
+                    return (400, json!({"error": "not for search"}).to_string());
+                }
+                if line.contains("/search/") {
+                    return (
+                        200,
+                        json!({"results": [{"id": "a", "file_path": "docs/ranked_one.md",
+                                            "start_line": 3, "content": "a ranked row",
+                                            "score": 0.9}], "total": 1})
+                        .to_string(),
+                    );
+                }
+                (404, json!({"error": "not found"}).to_string())
+            }));
+            let tool = hosted_graph_tool(&server, workspace, project).await;
+            let ask = || take(&tool, &server, json!({"query": "what depends on OpenSSL"}));
+            let building = ask().await;
+            assert_eq!(building.stages["graph_outcome"], json!("stale"));
+            current.store(true, Ordering::SeqCst);
+            crate::domains::search_structure::age_graph_status(project);
+            let before = impact_posts_of(&server);
+            let built = ask().await;
+            assert_eq!(built.stages["graph_outcome"], json!("unknown_target"));
+            assert_eq!(impact_posts_of(&server), before + 1);
+            let again = ask().await;
+            assert_eq!(again.stages["graph_outcome"], json!("unknown_target"));
+            assert_eq!(impact_posts_of(&server), before + 1);
+        }
+
+        /// Any 403 is said to be the plan, a refusal of access to the
+        /// project included.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn review_any_403_is_said_to_be_the_plan() {
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let server = stand_in(
+                project,
+                workspace,
+                (0, "completed"),
+                (
+                    0,
+                    403,
+                    json!({"error": "You do not have access to this project"}).to_string(),
+                ),
+            );
+            let tool = hosted_graph_tool(&server, workspace, project).await;
+            let take = take(
+                &tool,
+                &server,
+                json!({"query": "what breaks if I change handle_request"}),
+            )
+            .await;
+            assert!(take.ordinary(), "{}", take.text);
+            assert!(
+                take.text
+                    .contains("the code graph is not in this account's plan."),
+                "{}",
+                take.text
+            );
+        }
+
+        /// The new phrasings take only a name written as code: words after
+        /// them are no question.
+        #[test]
+        fn review_new_impact_phrasings_take_only_code() {
+            for query in [
+                "what will break if I change my mind",
+                "if I change jobs, what breaks",
+                "blast radius of changing teams",
+                "what breaks when I change the oil",
+                "what might break if I remove the cover",
+                "what's affected by changing the weather",
+                "what could break if I rename the project",
+                "what breaks if I change the Login function",
+            ] {
+                assert_eq!(structure_question(query), None, "{query}");
+            }
+            for query in [
+                "What can break if I rename handle_request?",
+                "If I change handle_request, what breaks?",
+                "what would break if I deleted the handle_request method",
+                "blast radius of changing CheckPullMergeable",
+            ] {
+                assert!(impact_target(query).is_some(), "{query}");
+            }
+        }
     }
 }
 

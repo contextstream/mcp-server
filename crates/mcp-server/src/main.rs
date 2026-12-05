@@ -919,7 +919,7 @@ Environment variables:
   CONTEXTSTREAM_JWT          JWT for authentication (alternative to API key)
   CONTEXTSTREAM_WORKSPACE_ID Optional default workspace ID
   CONTEXTSTREAM_PROJECT_ID   Optional default project ID
-  CONTEXTSTREAM_TOOLSET      Tool mode: light|standard|complete (default: standard)
+  CONTEXTSTREAM_TOOLSET      Tool mode: light|standard|complete|lean (default: standard)
   CONTEXTSTREAM_LOG_LEVEL    Log level: quiet|normal|verbose (default: quiet)
   CONTEXTSTREAM_VSCODE_MCP_MODE  VS Code/Copilot setup mode: auto|remote|local (local is recovery-only)
   CONTEXTSTREAM_ALLOW_LOCAL_MCP  Allow explicit local MCP recovery mode when set to 1/true

@@ -3045,20 +3045,23 @@ const LIGHT_TOOLS: &[&str] = &[
 /// model call; in the measured sessions (ticket f2ef22bd) that was 41 names, about
 /// 550 tokens a call. The four tools Claude Code loads from the start, the
 /// read tools, the write tools the rules name (plans, lessons, decisions,
-/// handoffs and tickets), the code graph (whose read twin needs it listed),
-/// project indexing, notices and the reference.
+/// handoffs and tickets), live progress (the rules ask for it), the code
+/// graph (whose read twin needs it listed), project indexing, notices and the
+/// reference.
 pub(crate) const LEAN_TOOLS: &[&str] = &[
     "init",
     "context",
     "search",
     "session_capture",
     "session_capture_lesson",
+    "capture_plan",
     "memory_read",
     "session_read",
     "memory",
     "session",
     "entity",
     "capsule",
+    "progress",
     // `graph_read` is listed only where `graph` is (`read_only::register_read_only_twins`).
     "graph",
     "graph_read",

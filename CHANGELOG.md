@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.154
 
 - **A server's own auto-update never refuses a latest release older than its binary** (a release taken back, or a release folder that holds an older one). It installs nothing and succeeds, so the server no longer keeps a refusal for a day or shows `--allow-downgrade` advice in its notice.
 - **`--allow-downgrade` needs `--force`.** `contextstream-mcp update --allow-downgrade` alone is a usage error (status 2); before, it printed that it would install the older release and then said it was already up to date.

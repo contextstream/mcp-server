@@ -12854,15 +12854,20 @@ fn strict_result_row(row: &Value, answer: &StrictAnswer<'_>, with_score: bool) -
         .and_then(Value::as_str)
         .is_some_and(|path| !path.trim().is_empty());
     if !has_path {
-        // A memory row is left as it is. Any other row without a path is
-        // known by its location, which it keeps; in `minimal` it carries no
-        // text, as a row with a path does not.
+        // A memory row is left as it is: one whose breadcrumb says so, or,
+        // in `minimal`, which has no breadcrumb, whose location is
+        // `memory://<kind>/<id>` (as `memory_row_kind` knows it). Any other
+        // row without a path is known by its location, which it keeps; in
+        // `minimal` it carries no text, as a row with a path does not.
         let memory = source
             .get("breadcrumb")
             .and_then(Value::as_str)
-            .is_some_and(|crumb| {
-                crumb.starts_with("memory_event") || crumb.starts_with("knowledge_node")
-            });
+            .and_then(memory_kind_prefix)
+            .is_some()
+            || source
+                .get("location")
+                .and_then(Value::as_str)
+                .is_some_and(|location| location.trim().starts_with("memory://"));
         let mut kept = source.clone();
         if kept
             .get("file_path")

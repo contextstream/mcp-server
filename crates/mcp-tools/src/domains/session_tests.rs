@@ -65,6 +65,82 @@ fn the_auto_update_never_asks_for_sudo() {
     );
 }
 
+/// What `contextstream-mcp update --force` writes to stderr when it refuses:
+/// its progress lines first, the reason last.
+fn refused_update_stderr() -> String {
+    let banner = "\n  CONTEXTSTREAM UPDATE  current v1.0.151\n\n  ▸ Version check\n    Fetching latest release metadata\n  ✓ Latest release: v1.0.152\n  ▸ Install v1.0.152\n    Updating from v1.0.151\n";
+    format!(
+        "{banner}Update failed: This contextstream-mcp runs from /usr/local/bin, but it belongs to root and this user cannot write to it, so the update installed nothing and did not use sudo.\nTo update the copy there with sudo, run: /usr/local/bin/contextstream-mcp update --sudo\nOr install a copy for this user only: CONTEXTSTREAM_INSTALL_DIR=/home/user/.local/bin /usr/local/bin/contextstream-mcp update, and put /home/user/.local/bin first on your PATH.\n"
+    )
+}
+
+#[test]
+fn a_refused_auto_update_is_told_apart_and_keeps_its_reason() {
+    let stderr = refused_update_stderr();
+    match auto_update_result(Some(mcp_types::config::UPDATE_REFUSED_EXIT_CODE), &stderr) {
+        AutoUpdateResult::Refused(reason) => {
+            assert!(reason.contains("belongs to root"), "{reason}");
+            assert!(
+                reason.contains("/usr/local/bin/contextstream-mcp update --sudo"),
+                "{reason}"
+            );
+            assert!(!reason.contains("CONTEXTSTREAM UPDATE"), "{reason}");
+        }
+        other => panic!("a refusal, got {other:?}"),
+    }
+    // Any other failure logs the end of stderr, where the reason is, not the
+    // banner at its start.
+    match auto_update_result(Some(1), &stderr) {
+        AutoUpdateResult::Failed(shown) => {
+            assert!(shown.contains("first on your PATH"), "{shown}");
+            assert!(shown.chars().count() <= 1000, "{shown}");
+        }
+        other => panic!("a failure, got {other:?}"),
+    }
+    assert_eq!(
+        auto_update_result(Some(0), &stderr),
+        AutoUpdateResult::Completed
+    );
+}
+
+#[test]
+fn after_a_refusal_the_notice_says_what_to_run_instead_of_promising_an_update() {
+    let reason = "This contextstream-mcp runs from /usr/local/bin, but it belongs to root. To update the copy there with sudo, run: /usr/local/bin/contextstream-mcp update --sudo";
+    let notice = auto_update_notice(&AutoUpdateStart::Refused(reason.to_string()));
+    assert!(notice.starts_with("[VERSION_NOTICE]"), "{notice}");
+    assert!(
+        notice.contains("/usr/local/bin/contextstream-mcp update --sudo"),
+        "{notice}"
+    );
+    assert!(!notice.contains("apply automatically"), "{notice}");
+    assert!(auto_update_notice(&AutoUpdateStart::Started).contains("started in background"));
+
+    // A refusal is kept, so the auto-update does not run it again.
+    remember_auto_update_refusal(reason);
+    assert_eq!(auto_update_refusal().as_deref(), Some(reason));
+}
+
+#[test]
+fn the_auto_update_runs_the_binary_that_is_running() {
+    assert_eq!(
+        auto_update_binary(Some(std::path::PathBuf::from(
+            "/home/user/.contextstream/bin/contextstream-mcp"
+        ))),
+        std::path::PathBuf::from("/home/user/.contextstream/bin/contextstream-mcp")
+    );
+    // Linux names a binary that was replaced while it ran "<path> (deleted)".
+    assert_eq!(
+        auto_update_binary(Some(std::path::PathBuf::from(
+            "/opt/cs/contextstream-mcp (deleted)"
+        ))),
+        std::path::PathBuf::from("/opt/cs/contextstream-mcp")
+    );
+    assert_eq!(
+        auto_update_binary(None),
+        std::path::PathBuf::from("contextstream-mcp")
+    );
+}
+
 // ============================================================================
 // Test Helpers
 // ============================================================================

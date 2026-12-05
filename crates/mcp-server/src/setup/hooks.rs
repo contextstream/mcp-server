@@ -725,6 +725,9 @@ fn ensure_managed_binary_installed_with_report(report_success: bool) -> Result<P
             return Ok(target);
         }
     }
+    if newer_managed_copy(&target, mcp_types::config::VERSION).is_some() {
+        return Ok(target);
+    }
 
     let target_dir = target.parent().ok_or_else(|| {
         anyhow::anyhow!("Managed binary path has no parent: {}", target.display())
@@ -740,6 +743,12 @@ fn ensure_managed_binary_installed_with_report(report_success: bool) -> Result<P
         }
         Err(e) => Err(e),
     }
+}
+
+/// The version line of the copy at `target` when it is newer than
+/// `running_version`. Not compared yet.
+fn newer_managed_copy(_target: &Path, _running_version: &str) -> Option<String> {
+    None
 }
 
 fn existing_binary_runs(target: &Path) -> bool {
@@ -5409,6 +5418,39 @@ mod tests {
         } else {
             std::env::remove_var("HOME");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_newer_managed_copy_is_never_replaced_by_an_older_binary() {
+        // `update` can leave a newer binary in ~/.contextstream/bin while an
+        // older copy comes first on the PATH; that copy's setup or
+        // update-hooks must not put its own older version back.
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let target = temp.path().join("contextstream-mcp");
+        assert_eq!(newer_managed_copy(&target, "1.0.151"), None);
+        let reports = |version: &str| {
+            std::fs::write(
+                &target,
+                format!("#!/bin/sh\necho 'contextstream-mcp {version}'\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        reports("1.0.152");
+        assert_eq!(
+            newer_managed_copy(&target, "1.0.151").as_deref(),
+            Some("contextstream-mcp 1.0.152")
+        );
+        assert_eq!(
+            newer_managed_copy(&target, "1.0.9").as_deref(),
+            Some("contextstream-mcp 1.0.152")
+        );
+        reports("1.0.151");
+        assert_eq!(newer_managed_copy(&target, "1.0.151"), None);
+        reports("1.0.150");
+        assert_eq!(newer_managed_copy(&target, "1.0.151"), None);
     }
 
     #[cfg(not(windows))]

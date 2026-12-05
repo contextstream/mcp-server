@@ -10,8 +10,9 @@
 #![cfg(unix)]
 
 use mcp_server::update_install::{
-    check_path_after_install, copies_on_path, find_on_path, install_release, plan_install,
-    DirAccess, InstallPlan, PathCopy, RealDirs, UpdateEnvironment,
+    check_path_after_install, copies_on_path, find_on_path, install_release,
+    install_release_checked, plan_install, sudo_flag_note, verify_release, DirAccess, InstallPlan,
+    PathCopy, RealDirs, UpdateEnvironment,
 };
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -72,12 +73,14 @@ fn sudo_calls(log: &Path) -> Vec<String> {
 
 /// Folders as a test describes them: a `root_owned` folder belongs to root
 /// and this user cannot write it; an `other_owned` one belongs to another
-/// user and this user cannot write it. A described folder is never looked at;
-/// every other folder is what the file system says.
+/// user and this user cannot write it; an `own_read_only` one belongs to this
+/// user, who cannot write it. A described folder is never looked at; every
+/// other folder is what the file system says.
 #[derive(Default)]
 struct Described {
     root_owned: Vec<PathBuf>,
     other_owned: Vec<PathBuf>,
+    own_read_only: Vec<PathBuf>,
 }
 
 impl Described {
@@ -92,6 +95,7 @@ impl Described {
         self.root_owned
             .iter()
             .chain(&self.other_owned)
+            .chain(&self.own_read_only)
             .any(|d| d == dir)
     }
 }
@@ -107,6 +111,10 @@ impl DirAccess for Described {
 
     fn owned_by_root(&self, dir: &Path) -> bool {
         self.root_owned.iter().any(|d| d == dir)
+    }
+
+    fn owned_by_this_user(&self, dir: &Path) -> bool {
+        self.own_read_only.iter().any(|d| d == dir)
     }
 }
 
@@ -303,7 +311,9 @@ fn without_sudo_a_root_owned_folder_is_not_updated_and_the_update_says_what_to_r
         let (dir, message) = refusal(plan_install(&env, &dirs));
         assert_eq!(dir.as_deref(), Some(system.as_path()));
         assert!(message.contains("sudo is not available"), "{message}");
-        assert!(message.contains("as root"), "{message}");
+        // Never the whole update as root: its editor refresh would write root's
+        // files into this user's home.
+        assert!(!message.contains("as root"), "{message}");
         assert!(message.contains("CONTEXTSTREAM_INSTALL_DIR"), "{message}");
         assert!(!message.contains("update --sudo"), "{message}");
     }
@@ -427,4 +437,220 @@ fn the_path_lists_each_copy_once_in_order() {
     .expect("PATH");
 
     assert_eq!(copies_on_path(BINARY, Some(&path)), vec![first, second]);
+}
+
+#[test]
+fn a_relative_install_dir_is_refused() {
+    // Resolved against the folder the update runs in, which for the
+    // auto-update is the editor's project: never what was meant.
+    let root = tempfile::tempdir().expect("root");
+    let running = copy(
+        &root.path().join("home/.contextstream/bin").join(BINARY),
+        "1.0.0",
+    );
+    let mut env = environment(&running, &root.path().join("home"));
+    for relative in ["bin", "~/.local/bin", "./bin"] {
+        env.install_dir_env = Some(PathBuf::from(relative));
+        let (_, message) = refusal(plan_install(&env, &RealDirs));
+        assert!(message.contains("absolute"), "{relative}: {message}");
+        assert!(message.contains(relative), "{relative}: {message}");
+    }
+}
+
+#[test]
+fn sudo_is_told_where_its_options_end() {
+    let root = tempfile::tempdir().expect("root");
+    let stand_in = root.path().join("usr/local/bin");
+    let running = copy(&stand_in.join(BINARY), "1.0.0");
+    let log = root.path().join("sudo.log");
+    let mut env = environment(&running, &root.path().join("home"));
+    env.sudo = Some(fake_sudo(&root.path().join("sudo-bin"), &log));
+    env.allow_sudo = true;
+    let plan = plan_install(&env, &Described::root_owned(&[&stand_in]));
+
+    install_release(&plan, release("9.9.9").as_bytes()).expect("installed");
+
+    let calls = sudo_calls(&log);
+    assert!(
+        calls.iter().any(|call| call.contains("install -m 755 -- ")),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().any(|call| call.contains("mv -f -- ")),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn a_leftover_of_a_sudo_update_that_was_killed_is_replaced_not_kept() {
+    // Root's temporary copy beside the binary has one name, so the next
+    // `--sudo` update writes over it and moves it into place: a kill between
+    // the copy and the move leaves nothing behind for good.
+    let root = tempfile::tempdir().expect("root");
+    let stand_in = root.path().join("usr/local/bin");
+    let running = copy(&stand_in.join(BINARY), "1.0.0");
+    std::fs::write(
+        stand_in.join(".contextstream-mcp.contextstream.sudo-tmp"),
+        "half a copy",
+    )
+    .expect("leftover");
+    let log = root.path().join("sudo.log");
+    let mut env = environment(&running, &root.path().join("home"));
+    env.sudo = Some(fake_sudo(&root.path().join("sudo-bin"), &log));
+    env.allow_sudo = true;
+    let plan = plan_install(&env, &Described::root_owned(&[&stand_in]));
+
+    let installed = install_release(&plan, release("9.9.9").as_bytes()).expect("installed");
+
+    assert_eq!(version(&installed), format!("{BINARY} 9.9.9"));
+    let left: Vec<_> = std::fs::read_dir(&stand_in)
+        .expect("folder")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(left, vec![std::ffi::OsString::from(BINARY)]);
+}
+
+#[test]
+fn a_folder_of_this_users_that_it_cannot_write_is_called_that() {
+    let mine = PathBuf::from("/opt/mine/bin");
+    let dirs = Described {
+        own_read_only: vec![mine.clone()],
+        ..Described::default()
+    };
+    let mut env = environment(&mine.join(BINARY), Path::new("/home/user"));
+    env.sudo = Some(PathBuf::from("/usr/bin/sudo"));
+    env.allow_sudo = true;
+
+    let (_, message) = refusal(plan_install(&env, &dirs));
+    assert!(message.contains("belongs to this user"), "{message}");
+    assert!(message.contains("chmod u+w"), "{message}");
+    assert!(!message.contains("another user"), "{message}");
+    assert!(!message.contains("update --sudo"), "{message}");
+}
+
+/// The `checksums.txt` line of `bytes` published as `name`.
+fn checksum_line(bytes: &[u8], name: &str) -> String {
+    use sha2::Digest;
+    format!("{}  {name}\n", hex::encode(sha2::Sha256::digest(bytes)))
+}
+
+#[test]
+fn a_release_is_installed_only_when_its_checksum_matches() {
+    let name = "contextstream-mcp-linux-x64";
+    let bytes = release("9.9.9").into_bytes();
+    let other = checksum_line(b"another file", "contextstream-mcp-darwin-arm64");
+    let good = format!("{other}{}", checksum_line(&bytes, name));
+    verify_release(&bytes, name, &good).expect("the published checksum matches");
+
+    let wrong = format!("{other}{}", checksum_line(b"a truncated download", name));
+    let error = verify_release(&bytes, name, &wrong).expect_err("a checksum that does not match");
+    assert!(error.to_string().contains(name), "{error}");
+    let error = verify_release(&bytes, name, &other).expect_err("no checksum for this file");
+    assert!(error.to_string().contains(name), "{error}");
+    verify_release(&bytes, name, "").expect_err("an empty checksums.txt");
+    verify_release(&bytes, name, "not a checksum line\n").expect_err("a malformed checksums.txt");
+}
+
+#[test]
+fn a_release_that_reports_another_version_is_never_installed() {
+    let root = tempfile::tempdir().expect("root");
+    let dir = root.path().join("home/.contextstream/bin");
+    let running = copy(&dir.join(BINARY), "1.0.0");
+    let env = environment(&running, &root.path().join("home"));
+    let plan = plan_install(&env, &RealDirs);
+
+    let error = install_release_checked(&plan, release("9.9.8").as_bytes(), "9.9.9")
+        .expect_err("the wrong version");
+    assert!(error.to_string().contains("9.9.9"), "{error}");
+    assert_eq!(version(&running), format!("{BINARY} 1.0.0"));
+    let left: Vec<_> = std::fs::read_dir(&dir)
+        .expect("folder")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(left, vec![std::ffi::OsString::from(BINARY)]);
+
+    install_release_checked(&plan, release("9.9.9").as_bytes(), "9.9.9")
+        .expect("the right version");
+    assert_eq!(version(&running), format!("{BINARY} 9.9.9"));
+
+    // Through sudo, the wrong version never reaches sudo.
+    let stand_in = root.path().join("usr/local/bin");
+    let running = copy(&stand_in.join(BINARY), "1.0.0");
+    let log = root.path().join("sudo.log");
+    let mut env = environment(&running, &root.path().join("home"));
+    env.sudo = Some(fake_sudo(&root.path().join("sudo-bin"), &log));
+    env.allow_sudo = true;
+    let plan = plan_install(&env, &Described::root_owned(&[&stand_in]));
+    install_release_checked(&plan, release("9.9.8").as_bytes(), "9.9.9")
+        .expect_err("the wrong version");
+    assert!(sudo_calls(&log).is_empty(), "{:?}", sudo_calls(&log));
+    assert_eq!(version(&running), format!("{BINARY} 1.0.0"));
+}
+
+#[test]
+fn sudo_on_windows_is_named_not_ignored() {
+    assert!(sudo_flag_note(true, true).is_some_and(|note| note.contains("--sudo")));
+    assert_eq!(sudo_flag_note(true, false), None);
+    assert_eq!(sudo_flag_note(false, true), None);
+}
+
+#[test]
+fn a_refused_update_exits_with_its_own_status_and_ends_with_the_reason() {
+    // The background auto-update runs `update --force` with no terminal and
+    // tells a refusal (the person has to act) from a failure that may pass by
+    // the exit status, and logs the end of stderr. Run the binary that way,
+    // pointed at `/` (root's), with a sudo that only logs and a release server
+    // behind a proxy that does not answer.
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 || !RealDirs.owned_by_root(Path::new("/")) {
+        eprintln!("skipped: runs as root, or / does not belong to root here");
+        return;
+    }
+    let root = tempfile::tempdir().expect("root");
+    let home = root.path().join("home");
+    let tmp = root.path().join("tmp");
+    for dir in [&home, &tmp] {
+        std::fs::create_dir_all(dir).expect("folder");
+    }
+    let log = root.path().join("sudo.log");
+    let sudo_bin = root.path().join("sudo-bin");
+    script(
+        &sudo_bin.join("sudo"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
+            log.display()
+        ),
+    );
+    let path = std::env::join_paths([sudo_bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+        .expect("PATH");
+    let dead_proxy = "http://127.0.0.1:9";
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"))
+        .args(["update", "--force"])
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", &path)
+        .env("TMPDIR", &tmp)
+        .env("CONTEXTSTREAM_INSTALL_DIR", "/")
+        .env("CONTEXTSTREAM_WATCH", "0")
+        .env("NO_COLOR", "1")
+        .env("HTTPS_PROXY", dead_proxy)
+        .env("https_proxy", dead_proxy)
+        .env("ALL_PROXY", dead_proxy)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("the binary runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(
+        output.status.code(),
+        Some(mcp_types::config::UPDATE_REFUSED_EXIT_CODE),
+        "{stderr}"
+    );
+    let last = stderr.trim_end().lines().last().unwrap_or_default();
+    assert!(
+        last.contains("CONTEXTSTREAM_INSTALL_DIR"),
+        "the reason ends stderr: {stderr}"
+    );
+    assert!(stderr.contains("update --sudo"), "{stderr}");
+    assert!(sudo_calls(&log).is_empty(), "{:?}", sudo_calls(&log));
 }

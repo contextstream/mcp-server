@@ -9032,6 +9032,80 @@ mod scope_widening_tests {
         assert!(!text.contains(REGEX_UNCHECKED_ROW_LABEL), "{text}");
     }
 
+    /// A memory row the API ranked among the code rows (a caller that asked
+    /// for memory gets the best memory row no lower than third) is listed
+    /// where the API put it, numbered in the API's order, and labelled as
+    /// memory: not in a section after every code row, where a 15-row page
+    /// numbered it 15th. The structured rows keep the API's order too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_memory_row_is_listed_where_the_api_ranked_it() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let decision = "33333333-3333-4333-8333-333333333333";
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains("/search/") {
+                let mut rows: Vec<Value> = (0..14)
+                    .map(|i| {
+                        json!({"id": format!("c{i}"), "file_path": format!("services/pull/f{i}.go"),
+                               "start_line": 10 + i, "content": format!("func F{i}() {{}}"),
+                               "score": 0.9 - f64::from(i) * 0.01})
+                    })
+                    .collect();
+                rows.insert(
+                    2,
+                    json!({"id": decision, "file_path": "",
+                           "location": format!("memory://memory_event/{decision}"),
+                           "breadcrumb": "memory_event > decision", "chunk_type": "memory_event",
+                           "source_type": "memory_event", "start_line": 0, "score": 0.4,
+                           "content": "Branch protection \"Require linear history\": a force merge cannot bypass it.",
+                           "metadata": {"title": "Branch protection decision", "event_type": "decision"}}),
+                );
+                let total = rows.len();
+                return (
+                    200,
+                    json!({"results": rows, "total": total, "project_index_state": "ready"})
+                        .to_string(),
+                );
+            }
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            (404, json!({"error":"not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+
+        let result = tool
+            .execute(json!({
+                "query": "When we added the \"Require linear history\" option to branch protection, can a force merge get around it?",
+                "mode": "hybrid",
+                "include_memory": true,
+                "limit": 15,
+            }))
+            .await
+            .unwrap();
+        let text = text_of(&result);
+        let row = |number: usize| {
+            text.lines()
+                .find(|line| line.starts_with(&format!("{number}. ")))
+                .unwrap_or_else(|| panic!("no row {number}: {text}"))
+        };
+        assert!(row(1).contains("services/pull/f0.go"), "{text}");
+        assert!(row(2).contains("services/pull/f1.go"), "{text}");
+        assert!(
+            row(3).contains(&format!("memory://memory_event/{decision}")),
+            "{text}"
+        );
+        assert!(row(3).contains("[memory]"), "{text}");
+        assert!(row(4).contains("services/pull/f2.go"), "{text}");
+        assert!(row(15).contains("services/pull/f13.go"), "{text}");
+        assert!(text.contains("a force merge cannot bypass it"), "{text}");
+        assert!(!text.contains("--- Memory Context ---"), "{text}");
+        let structured = result.structured_content.as_ref().unwrap();
+        assert_eq!(structured["results"][2]["id"], decision, "{structured}");
+    }
+
     /// #222: a literal that lives only in a minified bundle or `dist/` file is
     /// found by the exact modes, and no mode lets "[LITERAL] found" be followed
     /// by an empty result.

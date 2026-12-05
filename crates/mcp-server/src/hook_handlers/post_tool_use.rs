@@ -801,10 +801,7 @@ fn start_local_background_index(scope: &LocalIndexScope, cwd: &str, selection_ca
             }
         }
         Err(rejection) => {
-            tracing::debug!(
-                "skipping local background index: {}",
-                rejection.log_text()
-            );
+            tracing::debug!("skipping local background index: {}", rejection.log_text());
             return;
         }
     }

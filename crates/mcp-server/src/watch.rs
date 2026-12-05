@@ -740,7 +740,11 @@ async fn process_hosted_refresh_claim(
 
     let rebuild_unchanged = refresh_rebuilds_unchanged(&claim);
     let result = client
-        .ingest_local(hosted_refresh_ingest_params(&target, claim.force, rebuild_unchanged))
+        .ingest_local(hosted_refresh_ingest_params(
+            &target,
+            claim.force,
+            rebuild_unchanged,
+        ))
         .await;
     let _ = done_tx.send(true);
     let _ = renewal.await;
@@ -3185,12 +3189,27 @@ mod tests {
             reason: reason.map(str::to_string),
             expires_at: None,
         };
-        assert!(refresh_rebuilds_unchanged(&claim(true, Some("project.index"))));
-        assert!(refresh_rebuilds_unchanged(&claim(true, Some("project.ingest_local"))));
-        assert!(!refresh_rebuilds_unchanged(&claim(true, Some("bridge.enrollment"))));
+        assert!(refresh_rebuilds_unchanged(&claim(
+            true,
+            Some("project.index")
+        )));
+        assert!(refresh_rebuilds_unchanged(&claim(
+            true,
+            Some("project.ingest_local")
+        )));
+        assert!(!refresh_rebuilds_unchanged(&claim(
+            true,
+            Some("bridge.enrollment")
+        )));
         assert!(!refresh_rebuilds_unchanged(&claim(true, None)));
-        assert!(!refresh_rebuilds_unchanged(&claim(false, Some("project.index"))));
-        assert!(!refresh_rebuilds_unchanged(&claim(true, Some("search.checkout_scope_refresh"))));
+        assert!(!refresh_rebuilds_unchanged(&claim(
+            false,
+            Some("project.index")
+        )));
+        assert!(!refresh_rebuilds_unchanged(&claim(
+            true,
+            Some("search.checkout_scope_refresh")
+        )));
     }
 
     #[test]

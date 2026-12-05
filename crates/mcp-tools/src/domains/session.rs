@@ -3108,7 +3108,7 @@ impl ToolHandler for InitTool {
         );
 
         if should_resolve_project_by_folder_name(project_id, repository_url.as_deref()) {
-            if let (Some(ref folder_path), Some(workspace_id)) =
+            if let (Some(folder_path), Some(workspace_id)) =
                 (input.folder_path.as_ref(), workspace_id)
             {
                 if let Some((resolved_project_id, resolved_project_name)) =

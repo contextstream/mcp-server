@@ -3009,6 +3009,32 @@ fn repair_managed_git_hooks(
     )
 }
 
+const READINESS_RETIRED_ACTION: &str =
+    "retired readiness evidence the harness recorded under an older teaching, config or rules";
+
+/// The readiness check fails on any stale record, and suggests this repair.
+/// The repair rewrites each target's managed config and rules, which record
+/// fresh `configured` and `taught` evidence; what the harness itself recorded
+/// while it ran (the rules hash Claude Code last loaded, above all) is
+/// recorded again only when it next runs, so it stayed stale and the check
+/// stayed red after the repair. Retire those records: the stage then reads as
+/// not yet observed for the current bundle until the harness records it again.
+/// Returns whether anything was retired, and the failures to report.
+fn retire_superseded_readiness(targets: &[Editor]) -> (bool, Vec<String>) {
+    use mcp_client::harness_readiness::{retire_stale_runtime_evidence, EvidenceWriteOutcome};
+
+    let mut retired = false;
+    let mut failures = Vec::new();
+    for editor in targets {
+        match retire_stale_runtime_evidence(editor.harness_id(), current_versions(editor)) {
+            Ok(EvidenceWriteOutcome::Unchanged) => {}
+            Ok(_) => retired = true,
+            Err(error) => failures.push(format!("readiness ({}): {error}", editor.id())),
+        }
+    }
+    (retired, failures)
+}
+
 async fn run_repairs(options: &DoctorOptions, targets: &[Editor]) -> DoctorRepairReport {
     let scope = options.scope.as_cli_value();
     let mut operations = vec!["configs", "rules"];
@@ -3087,6 +3113,20 @@ async fn run_repairs(options: &DoctorOptions, targets: &[Editor]) -> DoctorRepai
         // next two-minute pass; ask it now (a no-op when none is running).
         let _ = crate::watch::request_sync_bridge_reload();
     }
+    let mut readiness_change = None;
+    if !options.dry_run && crate::readiness_evidence_writes_enabled() {
+        operations.push("readiness");
+        let (retired, readiness_failures) = retire_superseded_readiness(targets);
+        failures.extend(readiness_failures);
+        if retired {
+            readiness_change = Some(RepairChange {
+                path: mcp_client::harness_readiness::harness_readiness_path()
+                    .display()
+                    .to_string(),
+                action: READINESS_RETIRED_ACTION,
+            });
+        }
+    }
     let recorded = if options.dry_run {
         super::safe_edit::take_planned_changes()
     } else {
@@ -3100,6 +3140,7 @@ async fn run_repairs(options: &DoctorOptions, targets: &[Editor]) -> DoctorRepai
         })
         .collect();
     changes.extend(hook_changes);
+    changes.extend(readiness_change);
     DoctorRepairReport {
         mode: if options.dry_run {
             "dry_run"
@@ -5221,6 +5262,97 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("different or missing installation"));
+    }
+
+    // Doctor failed "readiness local evidence is stale" and suggested
+    // `doctor --repair`. The repair rewrote the rules and recorded `taught` for
+    // the current bundle, but the rules hash Claude Code had loaded under the
+    // older bundle stayed in the ledger, so the check stayed red after the
+    // repair it had asked for.
+    #[test]
+    fn the_suggested_repair_turns_the_stale_readiness_check_green() {
+        use mcp_client::harness_readiness as readiness;
+
+        let _guard = crate::env_test_mutex()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::setup::install_canonical_rules_hash();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let previous_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", temp.path());
+        mcp_client::activation::set_installation_state_persistence_enabled(true);
+        mcp_client::activation::replace_configured_clients(&["claude".to_string()])
+            .expect("configured client");
+
+        let editor = Editor::ClaudeCode;
+        let harness = editor.harness_id();
+        let older_rules = "0123456789abcdef";
+        let current_rules =
+            mcp_types::rules_hash::canonical_rules_hash().expect("canonical rules hash");
+        assert_ne!(older_rules, current_rules);
+        // What setup, the hooks and a session recorded under an older rules bundle.
+        readiness::record_configured(harness, MANAGED_CONFIG_VERSION, HARNESS_TEACHING_VERSION)
+            .expect("configured");
+        readiness::record_taught(harness, HARNESS_TEACHING_VERSION, older_rules).expect("taught");
+        readiness::record_direct_instruction_load(harness, older_rules)
+            .expect("loaded")
+            .expect("managed hook identity");
+        readiness::record_deterministic_practice(harness)
+            .expect("practicing")
+            .expect("managed hook identity");
+
+        let fix = "contextstream-mcp doctor --repair --scope global --editors claude";
+        let check = || {
+            let installation_id =
+                mcp_client::activation::existing_installation_id().expect("installation");
+            let ledger = readiness::read_harness_readiness().expect("ledger");
+            let snapshot = local_readiness_snapshot(&editor, installation_id, Ok(ledger.as_ref()));
+            readiness_check("readiness_local", &snapshot, Some(fix))
+        };
+        let before = check();
+        assert_eq!(before.status, CheckStatus::Fail, "{before:?}");
+        assert!(before.detail.contains("stale"), "{before:?}");
+        assert_eq!(before.fix.as_deref(), Some(fix));
+
+        // The repair rewrites the rules, which records `taught` for the
+        // current bundle. That alone left the check red: the reported fault.
+        readiness::record_taught(harness, HARNESS_TEACHING_VERSION, current_rules)
+            .expect("taught again");
+        assert_eq!(check().status, CheckStatus::Fail);
+
+        // The repair now also retires what Claude Code recorded under the older bundle.
+        let (retired, failures) = retire_superseded_readiness(&[editor]);
+        assert!(retired);
+        assert!(failures.is_empty(), "{failures:?}");
+        let after = check();
+        assert_eq!(after.status, CheckStatus::Pass, "{after:?}");
+
+        // Only the stale observation went; the current records stay.
+        let ledger = readiness::read_harness_readiness()
+            .expect("ledger")
+            .expect("ledger exists");
+        let mut stages: Vec<HarnessReadinessStage> = ledger
+            .evidence
+            .iter()
+            .filter(|evidence| evidence.harness_id == harness)
+            .map(|evidence| evidence.stage)
+            .collect();
+        stages.sort_by_key(|stage| stage.rank());
+        assert_eq!(
+            stages,
+            vec![
+                HarnessReadinessStage::Configured,
+                HarnessReadinessStage::Taught,
+                HarnessReadinessStage::Practicing,
+            ]
+        );
+        // A second repair finds nothing more to retire.
+        assert_eq!(retire_superseded_readiness(&[editor]), (false, Vec::new()));
+
+        match previous_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
     }
 
     #[test]

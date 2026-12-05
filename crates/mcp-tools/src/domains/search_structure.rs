@@ -131,7 +131,28 @@ const CALLERS_PHRASINGS: &[(&str, &str)] = &[
 /// as in a callers question; "depends on" is asked here because the
 /// answer says it is about functions, and a name the graph holds as no
 /// function is the ordinary search, said in one line.
-const IMPACT_PHRASINGS: &[(&str, &str)] = &[];
+const IMPACT_PHRASINGS: &[(&str, &str)] = &[
+    ("what breaks if i change ", ""),
+    ("what breaks if we change ", ""),
+    ("what would break if i change ", ""),
+    ("what would break if we change ", ""),
+    ("what breaks if i change the signature of ", ""),
+    ("what would break if i change the signature of ", ""),
+    ("what breaks if i modify ", ""),
+    ("what would break if i modify ", ""),
+    ("what breaks if ", " changes"),
+    ("what would break if ", " changed"),
+    ("what does changing ", " break"),
+    ("what depends on ", ""),
+    ("who depends on ", ""),
+    ("impact of changing ", ""),
+    ("the impact of changing ", ""),
+    ("what is the impact of changing ", ""),
+    ("what's the impact of changing ", ""),
+    ("impact of modifying ", ""),
+    ("what is affected by changing ", ""),
+    ("what is affected if i change ", ""),
+];
 
 fn is_identifier(name: &str) -> bool {
     name.chars()
@@ -414,7 +435,7 @@ impl GraphMiss {
     pub(crate) fn said_for(self, question: &StructureQuestion, offset: usize) -> Option<String> {
         match question.asked {
             Asked::Callers => self.said(offset),
-            Asked::Impact => self.said(offset),
+            Asked::Impact => self.said_of_impact(&question.target),
         }
     }
 
@@ -1343,8 +1364,134 @@ fn read_impact_page(
     answer: &Value,
     offset: usize,
 ) -> Option<Result<ImpactPage, GraphMiss>> {
-    let _ = (question, answer, offset);
-    None
+    let non_empty = |value: &Value, key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    };
+    let flag = |key: &str| answer.get(key).and_then(Value::as_bool);
+    // The functions the target names. A definition whose node was not read
+    // has no file: its id names it.
+    let matched: Vec<Definition> = answer
+        .get("matched_targets")?
+        .as_array()?
+        .iter()
+        .map(|definition| {
+            let id = non_empty(definition, "id")?;
+            Some(Definition {
+                file_path: non_empty(definition, "file_path")
+                    .unwrap_or_else(|| id_path(&id).to_string()),
+                line: definition.get("start_line").and_then(Value::as_i64),
+                id,
+            })
+        })
+        .collect::<Option<_>>()?;
+    let analysis = answer.get("analysis")?;
+    let affected_ids: Vec<&str> = answer
+        .get("affected_functions")?
+        .as_array()?
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<_>>()?;
+    let details = answer.get("affected_function_details")?.as_array()?;
+    flag("affected_function_details_truncated")?;
+    if flag("matched_targets_truncated")? {
+        return Some(Err(GraphFallback::TooManyDefinitions.into()));
+    }
+    // What was asked is what was walked: one level of direct callers,
+    // functions only.
+    if analysis.get("mode")?.as_str()? != IMPACT_MODE
+        || analysis.get("includes_modules")?.as_bool()?
+        || analysis.get("depth_limit")?.as_u64()? != 1
+    {
+        return None;
+    }
+    let cut = match analysis.get("cut")? {
+        Value::Null => None,
+        cut => Some(cut.as_bool()?),
+    };
+    if matched.is_empty() {
+        // Nothing the change could reach was found for no function: the
+        // name is something else's, or nothing's.
+        if !affected_ids.is_empty() {
+            return None;
+        }
+        return Some(Err(GraphFallback::UnknownTarget.into()));
+    }
+    if question.by_id && (matched.len() != 1 || matched[0].id != question.target) {
+        return None;
+    }
+    // Every affected function is a row: at each line the graph gave for
+    // it, or at none.
+    let mut affected: Vec<Affected> = Vec::with_capacity(affected_ids.len());
+    for id in &affected_ids {
+        if id.is_empty() {
+            return None;
+        }
+        let mut placed = false;
+        for detail in details {
+            if detail.get("id").and_then(Value::as_str) != Some(*id) {
+                continue;
+            }
+            placed = true;
+            affected.push(Affected {
+                id: id.to_string(),
+                file_path: non_empty(detail, "file_path")?,
+                line: detail.get("start_line").and_then(Value::as_i64),
+                name: id_name(id).to_string(),
+            });
+        }
+        if !placed {
+            affected.push(Affected {
+                id: id.to_string(),
+                file_path: id_path(id).to_string(),
+                line: None,
+                name: id_name(id).to_string(),
+            });
+        }
+    }
+    affected.sort_by(|a, b| {
+        (&a.file_path, a.line.is_none(), a.line, &a.id).cmp(&(
+            &b.file_path,
+            b.line.is_none(),
+            b.line,
+            &b.id,
+        ))
+    });
+    affected.dedup();
+    let named = named(&matched, &question.target);
+    if affected.is_empty() {
+        let (it, them) = match matched.len() {
+            1 => ("the function ", "it"),
+            _ => ("", "them"),
+        };
+        return Some(Err(GraphMiss {
+            why: GraphFallback::NoCallers,
+            note: Some(format!(
+                "The code graph holds {it}{named} and lists no function that calls {them} ({GRAPH_SCOPE})."
+            )),
+            note_paths: definition_paths(&matched),
+        }));
+    }
+    if offset >= affected.len() {
+        let total = affected.len();
+        return Some(Err(GraphMiss {
+            why: GraphFallback::End,
+            note: Some(format!(
+                "The code graph lists no more direct callers of {named} after row {offset}: it lists {total} in all ({GRAPH_SCOPE})."
+            )),
+            note_paths: definition_paths(&matched),
+        }));
+    }
+    Some(Ok(ImpactPage {
+        target: question.target.clone(),
+        matched,
+        affected,
+        offset,
+        cut,
+    }))
 }
 
 impl ImpactPage {
@@ -1391,8 +1538,124 @@ impl GraphPage for ImpactPage {
     /// answer: the count, the matched definition, what the walk did and
     /// where the next rows start.
     fn render(&self, shown: usize, listed: usize, minimal: bool) -> (String, Value) {
-        let _ = (shown, listed, minimal);
-        (String::new(), Value::Null)
+        let rows = self.rows(shown);
+        let total = self.affected.len();
+        let after = self.offset + rows.len();
+        let next = (after < total).then_some(after);
+        let whole = self.offset == 0 && next.is_none();
+        let its = if self.matched.len() == 1 {
+            "its"
+        } else {
+            "their"
+        };
+        let count = match (whole, total) {
+            (true, 1) => format!("{its} 1 direct caller"),
+            (true, _) => format!("all {total} of {its} direct callers"),
+            (false, _) => format!(
+                "{its} direct callers {} to {after} of {total}",
+                self.offset + 1
+            ),
+        };
+        let lines = if rows.iter().all(|row| row.line.is_some()) {
+            "each at the line where the caller is defined (the graph keeps no line for the call)"
+        } else {
+            "each at its definition line where the graph gave one (it keeps no line for the call)"
+        };
+        let mut text = format!(
+            "From the code graph ({GRAPH_SCOPE}): what changing {} reaches, {count}, {lines}.",
+            self.named_with_place()
+        );
+        if let Some(next) = next {
+            text.push_str(&format!(" Ask again with offset={next} for the next rows."));
+        }
+        text.push('\n');
+        if self.matched.len() > 1 && listed > 0 {
+            let definitions: Vec<String> = self
+                .matched
+                .iter()
+                .take(listed)
+                .map(|known| match known.line {
+                    Some(line) => format!("`{}` ({}:{line})", known.id, known.file_path),
+                    None => format!("`{}` ({})", known.id, known.file_path),
+                })
+                .collect();
+            let more = match self.matched.len() - definitions.len() {
+                0 => String::new(),
+                more => format!(", and {more} more"),
+            };
+            text.push_str(&format!(
+                "`{}` is defined at {}{more}; the rows do not say which of them each calls.\n",
+                self.target,
+                definitions.join(", ")
+            ));
+        }
+        text.push_str(self.walk_line());
+        text.push('\n');
+        let mut results = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            let in_file = format!("{}::", row.file_path);
+            let location = match row.line {
+                Some(line) => format!("{}:{line}", row.file_path),
+                None => row.file_path.clone(),
+            };
+            text.push_str(&format!(
+                "{}. {location}  {}",
+                self.offset + index + 1,
+                row.name
+            ));
+            if !row.id.starts_with(&in_file) {
+                text.push_str(&format!(" id `{}`", row.id));
+            }
+            text.push('\n');
+            let mut result = json!({"file_path": row.file_path, "breadcrumb": row.name});
+            if let Some(line) = row.line {
+                result["start_line"] = Value::from(line);
+            }
+            if !(minimal && row.id == format!("{in_file}{}", row.name)) {
+                result["id"] = Value::from(row.id.clone());
+            }
+            results.push(result);
+        }
+        let matched: Vec<Value> = self
+            .matched
+            .iter()
+            .take(listed)
+            .map(|known| {
+                let mut definition = json!({"id": known.id, "file_path": known.file_path});
+                if let Some(line) = known.line {
+                    definition["start_line"] = Value::from(line);
+                }
+                definition
+            })
+            .collect();
+        let mut structured = json!({
+            "source": "code_graph",
+            "scope": GRAPH_SCOPE,
+            "question": Asked::Impact.as_str(),
+            "relationship": "calls",
+            "start_line_is": START_LINE_IS,
+            "target": self.target,
+            "matched_targets": matched,
+            "walk": {
+                "mode": IMPACT_MODE,
+                "depth_limit": 1,
+                "includes_modules": false,
+                "cut": self.cut,
+            },
+            "results": results,
+            "total": total,
+        });
+        if listed < self.matched.len() {
+            structured["matched_targets_total"] = Value::from(self.matched.len());
+        }
+        if whole {
+            structured["direct_callers_complete"] = Value::Bool(true);
+        }
+        if let Some(next) = next {
+            structured["has_more"] = Value::Bool(true);
+            structured["next_offset"] = Value::from(next);
+        }
+        (text, structured)
     }
 
     fn shown_paths(&self, shown: usize) -> Vec<&str> {

@@ -12897,10 +12897,22 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
     }
     let scope_is_ok = object.get("scope_reliability").is_none_or(|scope| {
         json_is(scope.get("usable"), true)
-            && scope.get("reason").and_then(Value::as_str) == Some("ok")
+            && match scope.get("reason").and_then(Value::as_str) {
+                Some("ok") => true,
+                // What the service did not confirm is this checkout's own
+                // uncommitted changes: a clean checkout has none.
+                Some("checkout_not_attested") => answer.checkout_clean,
+                _ => false,
+            }
     });
     if scope_is_ok {
         object.remove("scope_reliability");
+    } else if format_is_places(answer.output_format) {
+        // A places answer carries the reason; the text says the rest.
+        if let Some(scope) = object.get_mut("scope_reliability") {
+            let reason = scope.get("reason").cloned().unwrap_or(Value::Null);
+            *scope = serde_json::json!({ "reason": reason });
+        }
     }
     let scope_was_repaired = object.get("scope_diagnostics").is_some_and(|scope| {
         json_is(scope.get("scope_valid"), false)

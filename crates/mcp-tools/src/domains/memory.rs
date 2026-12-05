@@ -3025,7 +3025,7 @@ impl ToolHandler for MemorySearchTool {
         );
         if let Some(cache_key) = cache_key.as_deref() {
             if let Some((cached_text, cached_structured)) = memory_search_cache().get(cache_key) {
-                tracing::debug!("memory search cache hit: key={}", cache_key);
+                tracing::debug!("memory search cache hit");
                 let marked = format!(
                     "[MEMORY_CACHED] Same memory search as the previous identical call (<{}s ago); \
                      returning cached result. Change query/node_type/limit to refresh.\n\n{}",
@@ -7590,7 +7590,7 @@ impl MemoryTool {
                     if let Some((cached_text, cached_structured)) =
                         transcripts_search_cache().get(cache_key)
                     {
-                        tracing::debug!("transcripts search cache hit: key={}", cache_key);
+                        tracing::debug!("transcripts search cache hit");
                         let marked = format!(
                             "[TRANSCRIPTS_CACHED] Same transcripts search as the previous \
                              identical call (<{}s ago); returning cached result. \

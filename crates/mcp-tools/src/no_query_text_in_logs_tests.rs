@@ -5,10 +5,12 @@
 //! A source check of every crate under `crates/` (their `src/`, outside test code, `src/bin/` and examples): no log
 //! macro (`trace!` to `error!`, `event!`, `span!` and the `*_span!` macros) and no `#[instrument]` takes a value from
 //! a query: a name in [`QUERY_NAMES`] (`input.query`, `raw_query`, `params.q`, `{query}` in a message, ...) or a
-//! `query.text`. Its length (`.chars().count()`, `.len()`) and whether there is one (`.is_some()`, `.is_empty()`) may
-//! be logged. It reads where a value comes from, so `query.workspace_id` is not a query and
-//! `query_chars = query.chars().count()` is allowed. Text a person wrote is kept out of logs at debug and trace too:
-//! someone may raise the level while looking into a problem.
+//! `query.text`, nor a key made from one: a name in [`QUERY_KEY_NAMES`] (`cache_key`, `scope_hash`, ...) or a
+//! digest of a query (`digest(&req.query)`). A hash of a query and the fields beside it can be guessed back. Its
+//! length (`.chars().count()`, `.len()`) and whether there is one (`.is_some()`, `.is_empty()`) may be logged. It
+//! reads where a value comes from, so `query.workspace_id` is not a query and `query_chars = query.chars().count()` is
+//! allowed. Text a person wrote is kept out of logs at debug and trace too: someone may raise the level while looking
+//! into a problem.
 //!
 //! The second check: no `info!`, `warn!` or `error!` takes a local path, a name in [`PATH_NAMES`]
 //! (`folder_path`, `path_for_log`, `{path}` in a message, ...) or any `.display()`. Its length
@@ -36,6 +38,22 @@ const QUERY_NAMES: &[&str] = &[
     "needle",
     "user_message",
 ];
+
+/// Names whose value is a key made from a query: a cache's key and the warm cache's scope hash
+/// hold a hash of the query with fields that can be guessed.
+const QUERY_KEY_NAMES: &[&str] = &[
+    "cache_key",
+    "scope_hash",
+    "query_hash",
+    "query_digest",
+    "query_sha256",
+    "query_key",
+];
+
+/// A name whose value is a query or a key made from one.
+fn from_query(name: &str) -> bool {
+    QUERY_NAMES.contains(&name) || QUERY_KEY_NAMES.contains(&name)
+}
 
 const LOG_MACROS: &[&str] = &[
     "trace",
@@ -181,7 +199,7 @@ fn query_values(arguments: &str) -> Vec<String> {
             regex::Regex::new(r#"(?s)"(?:[^"\\]|\\.)*""#).unwrap(),
             regex::Regex::new(r"\b[A-Za-z_][A-Za-z0-9_.]*\s*=([^=]|$)").unwrap(),
             regex::Regex::new(
-                r"(?:[A-Za-z0-9_:]*(?:digest|sha256|hash)[A-Za-z0-9_]*\([^()]*\))|(?:[A-Za-z_][A-Za-z0-9_.]*(?:\.(?:as_str|as_deref|trim)\(\))*\.(?:len|is_empty|is_some|is_none)\(\))|(?:[A-Za-z_][A-Za-z0-9_.]*(?:\.(?:as_str|as_deref|trim)\(\))*\.chars\(\)\.count\(\))",
+                r"(?:[A-Za-z_][A-Za-z0-9_.]*(?:\.(?:as_str|as_deref|trim)\(\))*\.(?:len|is_empty|is_some|is_none)\(\))|(?:[A-Za-z_][A-Za-z0-9_.]*(?:\.(?:as_str|as_deref|trim)\(\))*\.chars\(\)\.count\(\))",
             )
             .unwrap(),
             regex::Regex::new(
@@ -194,7 +212,7 @@ fn query_values(arguments: &str) -> Vec<String> {
     let mut found = Vec::new();
     for message in literal.find_iter(arguments) {
         for capture in inline.captures_iter(message.as_str()) {
-            if QUERY_NAMES.contains(&&capture[1]) {
+            if from_query(&capture[1]) {
                 found.push(format!("{{{}}}", &capture[1]));
             }
         }
@@ -224,7 +242,7 @@ fn query_values(arguments: &str) -> Vec<String> {
         let query_text = segments.len() >= 2
             && segments[segments.len() - 2] == "query"
             && segments[segments.len() - 1] == "text";
-        if query_text || field.is_some_and(|field| QUERY_NAMES.contains(&field.as_str())) {
+        if query_text || field.is_some_and(|field| from_query(field)) {
             found.push(value.as_str().split_whitespace().collect());
         }
     }
@@ -321,7 +339,7 @@ fn query_text_logged(text: &str) -> Vec<String> {
                     .trim_start_matches("mut ")
                     .trim()
             });
-            if !skip_all && !skipped.contains(&name) && QUERY_NAMES.contains(&name) {
+            if !skip_all && !skipped.contains(&name) && from_query(name) {
                 found.push(format!(
                     "{}: #[instrument] records the argument {name}",
                     line_of(at)
@@ -507,7 +525,7 @@ fn no_crate_logs_the_text_of_a_query() {
     }
     assert!(
         leaks.is_empty(),
-        "{} log line(s) take a query's text; log its length (`query_chars = query.chars().count()`) instead:\n{}",
+        "{} log line(s) take a query's text or a key made from it; log its length (`query_chars = query.chars().count()`) and no key:\n{}",
         leaks.len(),
         leaks.join("\n")
     );
@@ -565,9 +583,13 @@ fn the_check_finds_a_querys_text_and_lets_its_length_through() {
         leaks(r#"info!("q: {}", request.query.trim_matches(' '));"#).len(),
         1
     );
-    assert!(
-        leaks(r#"debug!(query_sha256 = %session_query_digest(&req.query), "merged");"#).is_empty()
-    );
+    // A key made from a query: a digest of it, a cache key, a scope hash.
+    assert_eq!(leaks(r#"debug!(d = %digest(&req.query), "x");"#).len(), 1);
+    assert_eq!(leaks(r#"debug!("hit: key={}", cache_key);"#).len(), 1);
+    assert_eq!(leaks(r#"debug!("hit: {cache_key}");"#).len(), 1);
+    assert_eq!(leaks(r#"debug!(h = %s.scope_hash, "x");"#).len(), 1);
+    assert!(leaks(r#"debug!(kind = k, "wrote");"#).is_empty());
+    assert!(leaks(r#"debug!("cache hit");"#).is_empty());
     assert!(
         leaks("#[cfg(test)]\n    marks: bool,\n}\nfn f() { info!(\"{}\", request.query); }\n")
             .len()

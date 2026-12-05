@@ -3808,6 +3808,65 @@ mod transcript_match_tests {
     use super::format_transcript_matches;
     use serde_json::json;
 
+    const QUESTION: &str = "When we added the \"Require linear history\" option to branch protection, can a force merge get around it, and why did we decide that?";
+    const PROMPT: &str = "Add a \"Require linear history\" option to branch protection. When it is on, pull requests into that branch can only be merged without a merge commit (squash, rebase or fast-forward only), and every way of merging a pull request must respect it. Make it settable on the branch protection settings page and in the API as `required_linear_history`. Leave direct pushes alone and skip regenerating the swagger file. Add tests and run them.";
+    const CLOSING: &str = "I added a \"Require linear history\" option to branch protection (`RequireLinearHistory`, `required_linear_history` in the API). When it is on, a pull request into the branch can only be merged by squash, rebase or fast-forward-only: merge and rebase-merge, the two styles that create a merge commit, are refused. The check is in CheckPullMergeable in services/pull/check.go, so the web merge button, the API, auto-merge and the merge queue all go through it, and a force merge cannot bypass it either. Direct pushes are not affected. The setting is stored in the existing JSON config, so no database migration was needed.";
+
+    fn transcript(messages: serde_json::Value) -> serde_json::Value {
+        json!({"items": [{
+            "id": "22222222-2222-4222-8222-222222222222",
+            "title": "Transcript (2026-12-02)",
+            "client_name": "claude-code",
+            "started_at": "2026-12-02T11:49:46Z",
+            "message_count": 2,
+            "messages": messages
+        }]})
+    }
+
+    /// A question is never in a message word for word, so a match listed the
+    /// transcript with no text at all. Each match now shows the passages that
+    /// hold the question's parts (its quoted phrase and its content words,
+    /// a word by its stem): the best of each message that holds them, and a
+    /// second one where it adds parts the first did not show. Both facts the
+    /// question asks about are in the answer.
+    #[test]
+    fn a_question_shows_the_passages_that_hold_its_parts() {
+        let result = transcript(json!([
+            {"role": "user", "content": PROMPT},
+            {"role": "assistant", "content": CLOSING}
+        ]));
+        let text = format_transcript_matches(&result, QUESTION, 0);
+        assert!(
+            text.contains("every way of merging a pull request must respect it"),
+            "{text}"
+        );
+        assert!(text.contains("a force merge cannot bypass it"), "{text}");
+        let passages = text
+            .lines()
+            .filter(|line| line.trim_start().starts_with('…'))
+            .count();
+        assert!((2..=3).contains(&passages), "{passages} passages: {text}");
+        assert!(
+            text.lines().all(|line| line.chars().count() <= 300),
+            "each passage is one bounded line: {text}"
+        );
+    }
+
+    /// A transcript that holds none of the question's parts, or only one,
+    /// shows no passage.
+    #[test]
+    fn a_transcript_without_the_questions_parts_shows_no_passage() {
+        let result = transcript(json!([
+            {"role": "user", "content": "Rename the cache directory and rerun the build."},
+            {"role": "assistant", "content": "Renamed; the build passes. Branch is clean."}
+        ]));
+        let text = format_transcript_matches(&result, QUESTION, 0);
+        assert!(
+            !text.lines().any(|line| line.trim_start().starts_with('…')),
+            "{text}"
+        );
+    }
+
     #[test]
     fn a_transcript_search_lists_each_match_with_a_snippet() {
         // #390: "Found 10 matching transcripts." and nothing to follow.

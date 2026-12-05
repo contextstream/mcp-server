@@ -14904,6 +14904,57 @@ mod scope_widening_tests {
         assert_eq!(first_keyword, Some(json!(sentence)), "{searches:?}");
     }
 
+    /// The related projects of the session's project are searched beside it
+    /// in the same mode: a routed callers question's related searches look
+    /// for its name too, not the sentence (the same API check would open
+    /// their section with "no indexed file contains this text").
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_routed_callers_question_searches_related_projects_for_its_name() {
+        let (workspace, project, related) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let api = graph_fixture();
+        let row = json!({"id": "a", "file_path": "docs/ranked_one.md", "start_line": 3,
+                         "content": "a ranked row", "score": 0.9});
+        let server = RoutedServer::spawn_concurrent(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}/working-set")) {
+                return (
+                    200,
+                    json!({"primary": {"project_id": project, "project_name": "p"},
+                           "related": [{"project_id": related, "project_name": "rel"}]})
+                    .to_string(),
+                );
+            }
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/graph/") && line.contains("/status") {
+                return (200, api.status("running"));
+            }
+            if line.contains("/search/") {
+                return (200, json!({"results": [row], "total": 1}).to_string());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        let sentence = "who calls handle_request";
+        let _ = take(&tool, &server, json!({"query": sentence})).await;
+        let keyword: Vec<(String, Value)> = searches_sent(&server)
+            .into_iter()
+            .filter(|(path, _)| path.contains("/search/keyword"))
+            .collect();
+        let related_queries: Vec<Value> = keyword
+            .iter()
+            .filter(|(_, body)| body["project_id"] == json!(related.to_string()))
+            .map(|(_, body)| body["query"].clone())
+            .collect();
+        assert!(!related_queries.is_empty(), "{keyword:?}");
+        assert!(
+            related_queries
+                .iter()
+                .all(|query| query == "handle_request"),
+            "{related_queries:?}"
+        );
+    }
+
     /// Review R-S1: a keyword search that finds nothing retries by meaning
     /// for a question routed by meaning; a routed callers question kept that
     /// retry only while it went to hybrid. It keeps it: when the name is in

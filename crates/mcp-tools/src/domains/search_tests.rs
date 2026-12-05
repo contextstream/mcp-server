@@ -14729,6 +14729,52 @@ mod scope_widening_tests {
         assert_eq!(usages_posts(&server).len(), 1);
     }
 
+    /// A callers question about a function written as code, the question the
+    /// code graph answers, is searched in keyword mode whenever the ordinary
+    /// search answers it (the graph cannot serve, gives no answer, or its
+    /// rows are followed by the ordinary ones): keyword ranks the lines that
+    /// hold the name. Replayed on the recorded answers of a search benchmark
+    /// on go-gitea, hybrid put the first caller of `CheckPullMergeable`
+    /// second and none of `SanitizeRefPattern`'s on its page; keyword put
+    /// them first and second, and no other of its eight callers questions
+    /// moved. Every other question keeps its mode: ones the graph is not
+    /// asked (a file, a name in capitals, words) and questions about what a
+    /// change breaks, which hybrid ranks best there.
+    #[test]
+    fn a_callers_question_written_as_code_is_searched_in_keyword_mode() {
+        use crate::domains::search::recommend_search_mode;
+        for query in [
+            "who calls CheckPullMergeable",
+            "who calls SanitizeRefPattern?",
+            "what calls handle_request",
+            "callers of parse_config",
+            "find callers of getPullWorkingLockKey",
+            "where is handle_request called?",
+            "Where is CheckPullMergeable called from",
+            "where do we call parse_config()",
+            "who calls parse()",
+            "who calls svc/server.go::handle_request",
+            "who calls `store/repo.go::Repo.Save()`",
+        ] {
+            let (mode, reason) = recommend_search_mode(query, None);
+            assert_eq!(mode, SearchMode::Keyword, "{query}: {reason}");
+        }
+        for query in NOT_CALLERS_QUESTIONS {
+            let (_, reason) = recommend_search_mode(query, None);
+            assert!(!reason.contains("callers question"), "{query}: {reason}");
+        }
+        for query in [
+            "what breaks if I change CheckPullMergeable",
+            "impact of changing handle_request",
+        ] {
+            let (mode, reason) = recommend_search_mode(query, None);
+            assert_ne!(mode, SearchMode::Keyword, "{query}: {reason}");
+        }
+        // A workspace that searches by crawl keeps it.
+        let (mode, _) = recommend_search_mode("who calls CheckPullMergeable", Some("crawl"));
+        assert_eq!(mode, SearchMode::Crawl);
+    }
+
     /// Ordinary questions about files, settings and products, and the same
     /// names under the phrasings that do ask the graph.
     const NOT_CALLERS_QUESTIONS: &[&str] = &[

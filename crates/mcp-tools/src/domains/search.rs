@@ -18816,9 +18816,10 @@ impl SearchTool {
         // structured part whenever there is one then hand it the text.
         let text_only_answer =
             strict_answer && (places_answer || count_only_output || exact_line_rows_text);
-        // A places or count answer's header names no query: the call that
-        // asked holds it. (An answer of lines keeps it: its first line is
-        // also where its rest is said.)
+        // A ranked places or count answer's header names no query: the call
+        // that asked holds it. (An exhaustive, refactor or pattern answer's
+        // count sentence keeps it: its first line is also where its rest is
+        // said.)
         let header_query: &str = if strict_answer && (places_answer || count_only_output) {
             ""
         } else {
@@ -18868,7 +18869,7 @@ impl SearchTool {
                     total
                 },
                 paths_from_rows: !api_sent_paths,
-                query: header_query,
+                query: &input.query,
                 mode: executed_mode.as_str(),
                 query_time_ms: answer_time,
             })
@@ -19022,6 +19023,19 @@ impl SearchTool {
         }
         // Another mode answered than the one asked for: said in the compact
         // answer too.
+        // An answer that is its text says a routine switch from semantic to
+        // hybrid by the mode its header names, not by this note.
+        let mode_fallback_note = mode_fallback_note
+            .map(|note| {
+                if text_only_answer {
+                    note.replace(SEMANTIC_PREFERS_HYBRID_NOTE, "")
+                        .trim()
+                        .to_string()
+                } else {
+                    note
+                }
+            })
+            .filter(|note| !note.is_empty());
         let fallback_note_shown = mode_fallback_note.is_some()
             && (!concise_text || no_hits || (strict_answer && executed_mode != requested_mode));
         if let Some(note) = mode_fallback_note

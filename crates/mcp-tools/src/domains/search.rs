@@ -4710,11 +4710,15 @@ fn recommend_search_mode(query: &str, default_mode: Option<&str>) -> (SearchMode
         );
     }
 
-    // The question the code graph answers (search_structure.rs): when the
-    // ordinary search answers it (the graph cannot serve or has no answer,
-    // and in the rows below a graph answer), keyword ranks the lines that
-    // hold the name; hybrid ranked the callers lower.
-    if crate::domains::search_structure::structure_question(trimmed).is_some() {
+    // The callers question the code graph answers (search_structure.rs):
+    // when the ordinary search answers it (the graph cannot serve or has no
+    // answer, and in the rows below a graph answer), keyword ranks the lines
+    // that hold the name; hybrid ranked the callers lower. Only a callers
+    // question: one of what a change breaks, which the graph may be asked
+    // too, keeps its mode.
+    if crate::domains::search_structure::structure_question(trimmed).is_some()
+        && crate::domains::search_structure::asks_callers(trimmed)
+    {
         return (
             SearchMode::Keyword,
             "Detected a callers question about a function written as code; keyword ranks the lines that call it.",

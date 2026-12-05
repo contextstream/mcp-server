@@ -205,6 +205,21 @@ pub(crate) fn asks_callers(query: &str) -> bool {
     })
 }
 
+/// The name a callers question asks about, as lines of code write it: the
+/// function's own name, the last part of a graph id (`svc/server.go::handle`),
+/// a member (`Repo.Save`) or a path (`a::b`). The auto mode's keyword search
+/// for a routed callers question looks for it: no line holds the question as
+/// written (cold review of the keyword route, R-M1).
+pub(crate) fn callers_keyword_name(query: &str) -> Option<String> {
+    if !asks_callers(query) {
+        return None;
+    }
+    let question = structure_question(query)?;
+    let name = question.target.rsplit("::").next()?;
+    let name = name.rsplit('.').next()?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 /// Why the graph gave no answer, as a measurement reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GraphFallback {

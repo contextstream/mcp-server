@@ -10738,7 +10738,7 @@ async fn search_one_related_project(
     params.linked = Some(false);
     let outcome = tokio::time::timeout(
         RELATED_SEARCH_TIMEOUT,
-        run_search_for_mode(&client, requested_mode, params, &query, false),
+        run_search_for_mode(&client, requested_mode, params, &query, None, false),
     )
     .await;
     match outcome {
@@ -13097,11 +13097,15 @@ fn append_related_project_results_in_format(
     notes
 }
 
+/// `keyword_name`: the name a callers question the auto mode routed to
+/// keyword asks about (`search_structure::callers_keyword_name`); the keyword
+/// search looks for it instead of the question as written.
 async fn run_search_for_mode(
     client: &ContextStreamClient,
     requested_mode: SearchMode,
     params: SearchParams,
     original_query: &str,
+    keyword_name: Option<&str>,
     allow_broad_fallbacks: bool,
 ) -> Result<(SearchResponse, SearchMode, Option<String>)> {
     let normalized_retry_query = normalized_symbol_retry_query(original_query);
@@ -13238,11 +13242,17 @@ async fn run_search_for_mode(
             let mut keyword_params = params.clone();
             if let Some(literal) = quoted_keyword_literal.as_ref() {
                 keyword_params.query = literal.clone();
+            } else if let Some(name) = keyword_name {
+                keyword_params.query = name.to_string();
             }
             let attempt =
                 execute_api_search_attempt(client, SearchMode::Keyword, keyword_params).await?;
             let note = if quoted_keyword_literal.is_some() {
                 Some("Normalized surrounding quotes before exact keyword search.".to_string())
+            } else if let Some(name) = keyword_name {
+                Some(format!(
+                    "Searched keyword for `{name}`, the name the callers question asks about."
+                ))
             } else if bounded_identifier_keyword_path {
                 Some(BOUNDED_IDENTIFIER_NOTE.to_string())
             } else {
@@ -13732,12 +13742,15 @@ fn should_prefer_semantic_results(
     semantic_top > hybrid_top + adaptive_semantic_switch_improvement(query)
 }
 
-/// Whether keyword mode should retry semantic search on zero results.
+/// Whether keyword mode should retry semantic search on zero results: for a
+/// question routed by meaning, and for a callers question routed to keyword,
+/// whose name may be in no line (the question is asked by meaning then; cold
+/// review of the keyword route, R-S1).
 fn should_retry_keyword_with_semantic(query: &str) -> bool {
     matches!(
         recommend_search_mode(query, None).0,
         SearchMode::Semantic | SearchMode::Hybrid
-    )
+    ) || crate::domains::search_structure::callers_keyword_name(query).is_some()
 }
 
 /// Whether keyword mode should retry symbol-oriented modes on zero results.
@@ -16271,6 +16284,14 @@ impl SearchTool {
             && mode_auto_selected
             && !is_identifier_query(&input.query)
             && !looks_like_symbol_anchor_query(&input.query);
+        // A callers question the auto mode sent to keyword is searched for the
+        // name it asks about: no line holds the question as written, and the
+        // API's literal check of the sentence would open the answer with "no
+        // indexed file contains this text" (cold review of the keyword route,
+        // R-M1). Asked for keyword by name, the search is the caller's text.
+        let callers_keyword_name = (mode_auto_selected && requested_mode == SearchMode::Keyword)
+            .then(|| crate::domains::search_structure::callers_keyword_name(&input.query))
+            .flatten();
         // Cross-project working set: the related projects of the project this
         // search will most likely resolve to are searched beside the primary
         // search, not after it, so the answer waits for them at most
@@ -16503,6 +16524,7 @@ impl SearchTool {
                 requested_mode,
                 params,
                 &input.query,
+                callers_keyword_name.as_deref(),
                 allow_broad_fallbacks,
             )
             .await
@@ -16601,6 +16623,7 @@ impl SearchTool {
                 requested_mode,
                 workspace_params,
                 &input.query,
+                callers_keyword_name.as_deref(),
                 allow_broad_fallbacks,
             )
             .await
@@ -17620,6 +17643,7 @@ impl SearchTool {
                     escalation_mode,
                     retry_params,
                     &input.query,
+                    None,
                     false,
                 )
                 .await

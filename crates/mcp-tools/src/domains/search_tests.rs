@@ -25597,6 +25597,36 @@ mod strict_answer_tests {
         );
     }
 
+    /// A memory row of a `minimal` answer has no breadcrumb: it is known by
+    /// its `memory://` location, as in the text, and keeps its text as a
+    /// memory row does. A row without a path that is not memory still carries
+    /// none.
+    #[test]
+    fn a_minimal_memory_row_known_by_its_location_keeps_its_text() {
+        let decision = "33333333-3333-4333-8333-333333333333";
+        let mut complete = complete_answer();
+        complete["results"] = json!([
+            {"location": format!("memory://memory_event/{decision}"), "file_path": "",
+             "start_line": 0, "snippet": "Require linear history blocks merge and rebase-merge",
+             "score": 0.83, "id": decision},
+            {"location": "notes/outline", "file_path": "", "start_line": 0,
+             "snippet": "not a memory row", "score": 0.5},
+        ]);
+        let compact =
+            strict_search_structured(complete, &answer(SearchMode::Hybrid, Some("minimal")));
+        let rows = compact["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{compact}");
+        assert_eq!(
+            rows[0]["snippet"], "Require linear history blocks merge and rebase-merge",
+            "{compact}"
+        );
+        assert_eq!(
+            rows[0]["location"],
+            format!("memory://memory_event/{decision}")
+        );
+        assert!(rows[1].get("snippet").is_none(), "{compact}");
+    }
+
     #[test]
     fn a_graph_signal_keeps_its_line() {
         let mut complete = complete_answer();

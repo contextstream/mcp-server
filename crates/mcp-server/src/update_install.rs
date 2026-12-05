@@ -480,14 +480,44 @@ fn install_with_sudo(
 
 /// The copy the PATH runs, when a server up to 1.0.151 would remove it after
 /// its auto-update reports success: under the home folder and not
-/// `old_expected` (the one place those servers expected the binary). Not
-/// worked out yet.
+/// `old_expected` (the one place those servers expected the binary,
+/// [`old_servers_expected_path`]), whatever its version.
 pub fn path_copy_an_older_server_would_remove(
-    _env: &UpdateEnvironment,
-    _old_expected: &Path,
+    env: &UpdateEnvironment,
+    old_expected: &Path,
 ) -> Option<PathBuf> {
-    None
+    let home = env.home.as_ref()?;
+    let first = find_on_path(binary_name(), env.path.as_deref())?;
+    (first.starts_with(home) && canonical(&first) != canonical(old_expected)).then_some(first)
 }
+
+/// Where servers up to 1.0.151 expected the binary after an update.
+pub fn old_servers_expected_path() -> PathBuf {
+    if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|home| home.join("AppData").join("Local")))
+            .map(|local| local.join("ContextStream").join(binary_name()))
+            .unwrap_or_else(|| PathBuf::from(binary_name()))
+    } else {
+        PathBuf::from("/usr/local/bin").join(binary_name())
+    }
+}
+
+/// `update`, run as the auto-update of a server up to 1.0.151, did not report
+/// success because that server would then remove the copy its PATH runs; the
+/// message says so and to restart the editor. `update` exits with
+/// [`mcp_types::config::UPDATE_LEFT_FOR_RESTART_EXIT_CODE`] for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftForRestart(pub String);
+
+impl std::fmt::Display for LeftForRestart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LeftForRestart {}
 
 /// A copy of the binary on the PATH and the version it reports.
 #[derive(Debug, Clone, PartialEq, Eq)]

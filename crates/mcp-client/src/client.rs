@@ -9344,6 +9344,15 @@ impl ContextStreamClient {
         let origin = params.origin.clone();
         let reroot = params.reroot.unwrap_or(false);
         let mut force = params.force.unwrap_or(false);
+        // Only a forced run someone asked for (`ingest --force`, a forced
+        // `ingest_local`) asks the server to rebuild files whose content it
+        // already holds: every content batch then carries `force`, and the
+        // server re-chunks and charges them as changed files. A hosted
+        // refresh's force asks for a complete scan of the checkout (a sync
+        // bridge's first refresh of a checkout is forced), not for paying to
+        // embed again what the server holds, so it sends none; nor does the
+        // full local re-scan a terminal receipt forces below.
+        let rebuild_unchanged = force && origin.as_deref() != Some("hosted_refresh");
         let automatic_delta =
             background && !force && !reroot && Self::is_background_ingest_origin(origin.as_deref());
         let mut stalled_paths = None;
@@ -10284,6 +10293,7 @@ impl ContextStreamClient {
                             .as_ref()
                             .map(|snapshot| &snapshot.provenance),
                         reroot,
+                        rebuild_unchanged,
                         false,
                         scan_for_batch(files_sent),
                         Some(&receipt_context),
@@ -10347,6 +10357,7 @@ impl ContextStreamClient {
                         .as_ref()
                         .map(|snapshot| &snapshot.provenance),
                     reroot,
+                    rebuild_unchanged,
                     false,
                     scan_for_batch(files_sent),
                     Some(&receipt_context),
@@ -10402,6 +10413,7 @@ impl ContextStreamClient {
                         .as_ref()
                         .map(|snapshot| &snapshot.provenance),
                     reroot,
+                    false,
                     false,
                     None,
                     Some(&receipt_context),
@@ -11051,6 +11063,7 @@ impl ContextStreamClient {
             None,
             checkout,
             false,
+            false,
         ) {
             Ok(body) => body,
             Err(error) => {
@@ -11246,6 +11259,7 @@ impl ContextStreamClient {
                 deleted,
                 origin,
                 None,
+                false,
                 false,
                 wait_committed,
                 None,
@@ -11532,6 +11546,7 @@ impl ContextStreamClient {
                 origin,
                 checkout,
                 reroot,
+                false,
                 wait_committed,
                 None,
                 receipt_context.as_ref(),
@@ -11550,6 +11565,7 @@ impl ContextStreamClient {
                         origin,
                         checkout,
                         reroot,
+                        false,
                         wait_committed,
                         None,
                         receipt_context.as_ref(),
@@ -11805,12 +11821,16 @@ impl ContextStreamClient {
         Self::machine_id()
     }
 
+    /// `force` asks the server to rebuild the batch's files even where their
+    /// content is unchanged since they were last indexed; without it the
+    /// server skips them.
     fn ingest_batch_body(
         expected_workspace_id: Uuid,
         files: &[&serde_json::Value],
         deleted_paths: Option<&[String]>,
         checkout: Option<&CheckoutProvenance>,
         reroot: bool,
+        force: bool,
     ) -> Result<serde_json::Value> {
         // Stamp every file with the stable machine/checkout identity while
         // preserving any richer explicit values supplied by a trusted caller.
@@ -11883,6 +11903,9 @@ impl ContextStreamClient {
         // appropriate control-plane identifiers.
         if reroot {
             body["reroot"] = serde_json::json!(true);
+        }
+        if force {
+            body["force"] = serde_json::json!(true);
         }
         Ok(body)
     }
@@ -12028,6 +12051,7 @@ impl ContextStreamClient {
         origin: Option<&str>,
         checkout: Option<&CheckoutProvenance>,
         reroot: bool,
+        force: bool,
         wait_committed: bool,
         scan: Option<ScanDeclaration>,
         receipt_context: Option<&BatchReceiptContext<'_>>,
@@ -12084,6 +12108,7 @@ impl ContextStreamClient {
             prepared_deletions,
             checkout,
             reroot,
+            force,
         )?;
         let ingest_path = format!("/projects/{}/files/ingest", project_id);
         let mut extra_headers: Vec<(String, String)> = Vec::new();
@@ -12317,6 +12342,7 @@ impl ContextStreamClient {
         origin: Option<&str>,
         checkout: Option<&CheckoutProvenance>,
         reroot: bool,
+        force: bool,
         wait_committed: bool,
         scan: Option<ScanDeclaration>,
         receipt_context: Option<&BatchReceiptContext<'_>>,
@@ -12352,6 +12378,7 @@ impl ContextStreamClient {
                     origin,
                     checkout,
                     reroot,
+                    force,
                     wait_committed,
                     scan.map(|scan| ScanDeclaration {
                         sent_before: scan.sent_before + sent_in_call,
@@ -30114,6 +30141,7 @@ mod tests {
                         None,
                         false,
                         false,
+                        false,
                         None,
                         None,
                     )
@@ -33574,6 +33602,186 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(temp_home);
+    }
+
+    /// Runs one forced ingest of the unchanged fixture checkout (lib.rs is in
+    /// the manifest with its current hash) as `origin` starts it, against a
+    /// server that accepts every batch, and returns the bodies of the batches
+    /// that carried files.
+    async fn forced_ingest_batches(
+        home: &Path,
+        origin: Option<&str>,
+        background: bool,
+    ) -> Vec<serde_json::Value> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let project_id = Uuid::new_v4();
+        let workspace_id = Uuid::new_v4();
+        let root = initialize_bound_ingest_fixture(home, project_id, workspace_id)
+            .expect("initialize checkout");
+        let committed = serde_json::json!({ "files_indexed": 1, "committed": true }).to_string();
+        let status = primary_attestation_fixture(project_id, workspace_id, 43, 'c').to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorder = seen.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buffer = vec![0u8; 1024 * 1024];
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                let body = if request.starts_with("GET ") {
+                    &status
+                } else {
+                    &committed
+                };
+                recorder.lock().unwrap().push(request);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        let mut config = Config::default();
+        config.api_url = format!("http://{addr}");
+        config.api_key = Some("test-key".to_string());
+        let client = ContextStreamClient::new(config);
+        let params = IngestLocalParams {
+            path: root.to_string_lossy().to_string(),
+            workspace_id: Some(workspace_id),
+            project_id: Some(project_id),
+            force: Some(true),
+            include_media: Some(false),
+            background: Some(background),
+            origin: origin.map(str::to_string),
+            ..Default::default()
+        };
+        let scan = client.ingest_local(params);
+        let _ = tokio::time::timeout(Duration::from_secs(60), scan).await;
+        server.abort();
+        let ingest = format!("POST /api/v1/projects/{project_id}/files/ingest ");
+        let requests = seen.lock().unwrap().clone();
+        requests
+            .iter()
+            .filter(|request| request.starts_with(&ingest))
+            .map(|request| request_body(request.as_str()))
+            .filter(|body| body["files"].as_array().is_some_and(|f| !f.is_empty()))
+            .collect()
+    }
+
+    // `ingest --force` sent every file, but no batch said "force", so the
+    // server skipped each file it already held unchanged and a forced
+    // re-ingest could not repair their coverage. The batch now asks.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_forced_ingest_asks_the_server_to_rebuild_an_unchanged_file() {
+        let _guard = env_test_mutex()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+        let home = tempfile::tempdir().expect("temp home");
+        std::env::set_var("HOME", home.path());
+        let batches = forced_ingest_batches(home.path(), None, false).await;
+        assert_eq!(batches.len(), 1, "{batches:?}");
+        assert_eq!(batches[0]["files"][0]["path"], "lib.rs");
+        assert_eq!(batches[0]["force"], true, "{}", batches[0]);
+    }
+
+    // A hosted refresh's force asks for a complete scan of the checkout (a
+    // sync bridge's first refresh of a checkout is forced). It sends every
+    // file, and does not make the account pay to embed again what the server
+    // already holds.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_forced_hosted_refresh_sends_its_files_without_asking_for_a_rebuild() {
+        let _guard = env_test_mutex()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+        let home = tempfile::tempdir().expect("temp home");
+        std::env::set_var("HOME", home.path());
+        let batches = forced_ingest_batches(home.path(), Some("hosted_refresh"), true).await;
+        assert_eq!(batches.len(), 1, "{batches:?}");
+        assert_eq!(batches[0]["files"][0]["path"], "lib.rs");
+        assert!(batches[0].get("force").is_none(), "{}", batches[0]);
+    }
+
+    // An ordinary ingest still leaves an unchanged file out, and no batch it
+    // sends asks the server to rebuild anything.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_unforced_ingest_skips_an_unchanged_file_and_asks_for_no_rebuild() {
+        let _guard = env_test_mutex()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+        let home = tempfile::tempdir().expect("temp home");
+        std::env::set_var("HOME", home.path());
+        let project_id = Uuid::new_v4();
+        let workspace_id = Uuid::new_v4();
+        let root = initialize_bound_ingest_fixture(home.path(), project_id, workspace_id)
+            .expect("initialize checkout");
+        // The server's committed generation is the one this checkout last
+        // saw, so the manifest stands and lib.rs counts as unchanged.
+        let status = primary_attestation_fixture(project_id, workspace_id, 42, 'a');
+        let attestation = ContextStreamClient::committed_index_attestation(&status)
+            .expect("committed generation proof");
+        ContextStreamClient::write_verified_index_status(
+            root.to_string_lossy().as_ref(),
+            project_id,
+            &attestation,
+        );
+        std::fs::write(root.join("added.rs"), "pub fn added() {}\n").expect("write added.rs");
+        let (client, server) = client_with_http_sequence(vec![
+            ("200 OK", status.to_string()),
+            (
+                "400 Bad Request",
+                r#"{"error":"stop after the first batch"}"#.to_string(),
+            ),
+        ])
+        .await;
+        let _ = client
+            .ingest_local(IngestLocalParams {
+                path: root.to_string_lossy().to_string(),
+                workspace_id: Some(workspace_id),
+                project_id: Some(project_id),
+                force: Some(false),
+                include_media: Some(false),
+                ..Default::default()
+            })
+            .await;
+        let requests = server.await.expect("HTTP sequence task");
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(
+            requests[1].starts_with(&format!("POST /api/v1/projects/{project_id}/files/ingest ")),
+            "{requests:?}"
+        );
+        let body = request_body(&requests[1]);
+        let paths: Vec<&str> = body["files"]
+            .as_array()
+            .expect("files")
+            .iter()
+            .filter_map(|file| file["path"].as_str())
+            .collect();
+        assert_eq!(paths, vec!["added.rs"], "{body}");
+        assert!(body.get("force").is_none(), "{body}");
+    }
+
+    #[test]
+    fn an_ingest_batch_says_force_only_when_asked() {
+        let ws = Uuid::new_v4();
+        let file = serde_json::json!({"path": "src/lib.rs", "content": "pub fn f() {}\n"});
+        let forced = ContextStreamClient::ingest_batch_body(ws, &[&file], None, None, false, true);
+        assert_eq!(forced.expect("forced body")["force"], true);
+        let plain = ContextStreamClient::ingest_batch_body(ws, &[&file], None, None, false, false);
+        let plain = plain.expect("plain body");
+        assert!(plain.get("force").is_none(), "{plain}");
     }
 
     /// Runs one background (`origin`) scan of the unchanged fixture checkout
@@ -42244,6 +42452,7 @@ mod caller_bound_response_cache_tests {
             Some(&["removed.rs".to_string()]),
             Some(&checkout),
             true,
+            false,
         )
         .expect("ingest body");
 

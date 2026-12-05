@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A callers question about a function written as code is searched in keyword mode.** In auto mode, "who calls X", "what calls X", "callers of X", "find callers of X", "where is X called (from)" and "where do we call X", with X written as code (the questions the code graph answers), went to hybrid whenever the ordinary search answered them: when the graph could not serve or had no answer, and in the rows below a graph answer. They now go to keyword, which ranks the lines that hold the name. On the recorded answers of a search benchmark on go-gitea, the first caller of `CheckPullMergeable` moves from second to first and `SanitizeRefPattern`'s first caller from off the page to second; no other of its eight callers questions moves. Questions in words, about a file or a name in capitals, and about what a change breaks keep their modes.
+
 ## 1.0.151
 
 - **A cached answer goes only to the person it was read for.** On the hosted gateway, `memory(action="list_events")` kept its first page in the regional warm cache under the workspace and project alone, and `graph_related` kept its answer under the workspace, project and node. Both answers hold what their caller may read, such as their own personal events and the events of the projects open to them, so the cache could give them to another member of the workspace asking the same within 30 seconds (2 minutes for `graph_related`). Every answer is now kept under its reader's own key, and not kept at all for a caller the gateway cannot name. That includes code-graph answers, which differ by reader too: the API takes the graph tier from each caller's plan, so a shared answer could reach a reader the API would refuse. `list_events` also keys its page by the type and limit asked for, so the list of every type is no longer answered with an earlier list of one type.

@@ -4710,6 +4710,17 @@ fn recommend_search_mode(query: &str, default_mode: Option<&str>) -> (SearchMode
         );
     }
 
+    // The question the code graph answers (search_structure.rs): when the
+    // ordinary search answers it (the graph cannot serve or has no answer,
+    // and in the rows below a graph answer), keyword ranks the lines that
+    // hold the name; hybrid ranked the callers lower.
+    if crate::domains::search_structure::structure_question(trimmed).is_some() {
+        return (
+            SearchMode::Keyword,
+            "Detected a callers question about a function written as code; keyword ranks the lines that call it.",
+        );
+    }
+
     if prefers_hybrid_for_code_location_query(trimmed) {
         return (
             SearchMode::Hybrid,

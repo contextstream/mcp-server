@@ -18781,8 +18781,14 @@ impl SearchTool {
         // structured part whenever there is one then hand it the text.
         let text_only_answer =
             strict_answer && (places_answer || count_only_output || exact_line_rows_text);
-        // Its header names no query: the call that asked holds it.
-        let header_query: &str = if text_only_answer { "" } else { &input.query };
+        // A places or count answer's header names no query: the call that
+        // asked holds it. (An answer of lines keeps it: its first line is
+        // also where its rest is said.)
+        let header_query: &str = if strict_answer && (places_answer || count_only_output) {
+            ""
+        } else {
+            &input.query
+        };
         // Whether an exhaustive answer is complete for this checkout as it
         // is now: said on its literal line, so a caller knows whether to
         // check again.

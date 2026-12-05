@@ -12051,24 +12051,32 @@ const ROUTINE_FALLBACK_REASONS: &[&str] = &[
     "session_recall_hit",
 ];
 
+/// Reasons on [`ROUTINE_FALLBACK_REASONS`] that are routine only on an
+/// answer with no rows. The text match (`postgres_ilike_fallback`) is how a
+/// miss is made when the ranking had no row; the API gives the same reason,
+/// and nothing else, when its ranking could not be read at all, and then the
+/// rows are the weaker text match's: on an answer with rows it is said.
+const ROUTINE_ONLY_ON_A_MISS: &[&str] = &["postgres_ilike_fallback"];
+
 /// Whether a fallback the API reports is only the ordinary way its answer
 /// was made: every `+`-joined part of the reason is on
-/// [`ROUTINE_FALLBACK_REASONS`]. A missing or empty reason is not routine:
-/// nobody can say what it was.
-fn fallback_is_routine(reason: Option<&str>) -> bool {
+/// [`ROUTINE_FALLBACK_REASONS`], and none on [`ROUTINE_ONLY_ON_A_MISS`] when
+/// the answer has rows (`has_rows`). A missing or empty reason is not
+/// routine: nobody can say what it was.
+fn fallback_is_routine(reason: Option<&str>, has_rows: bool) -> bool {
     let Some(reason) = reason.map(str::trim).filter(|reason| !reason.is_empty()) else {
         return false;
     };
-    reason
-        .split('+')
-        .map(str::trim)
-        .all(|part| ROUTINE_FALLBACK_REASONS.contains(&part))
+    reason.split('+').map(str::trim).all(|part| {
+        ROUTINE_FALLBACK_REASONS.contains(&part)
+            && !(has_rows && ROUTINE_ONLY_ON_A_MISS.contains(&part))
+    })
 }
 
 /// A compact answer whose rows are places only: `minimal` (where each row
 /// is) and `paths` (the files). These are strict: no `query` echoed in the
 /// structured half, a miss in one line, a routine literal account in its
-/// counts and one short line, scores to three significant digits.
+/// counts and one short line, scores to four significant digits.
 /// `explain: true` and `full` keep the complete answer.
 fn format_is_places(format: Option<&str>) -> bool {
     format.is_some_and(|format| {
@@ -12084,9 +12092,13 @@ fn format_lists_no_text(format: Option<&str>) -> bool {
 }
 
 /// Whether the API's literal account is routine: a complete check of the
-/// whole query, in its own case, with nothing left unrun. It found the text
-/// or proved it absent. Anything else is a caveat and keeps the API's
-/// statement in every format.
+/// whole query, in its own case, with nothing left unrun, that found the
+/// text or proved it absent, and whose statement is the API's routine
+/// wording and nothing else ([`literal_statement_is_routine`]). Anything
+/// else is a caveat and keeps the API's statement in every format: a query
+/// that reads as a regex searched as text (the regex was not run), a regex
+/// scan, rows from files above the committed index generation, a statement
+/// the tool does not know.
 fn literal_account_is_routine(literal: &Value) -> bool {
     literal.get("complete").and_then(Value::as_bool) == Some(true)
         && literal.get("whole_query").and_then(Value::as_bool) != Some(false)
@@ -12097,6 +12109,79 @@ fn literal_account_is_routine(literal: &Value) -> bool {
         && literal
             .get("regex_not_run")
             .is_none_or(|reason| reason.is_null())
+        && literal
+            .get("statement")
+            .and_then(Value::as_str)
+            .is_some_and(|statement| literal_statement_is_routine(statement.trim(), literal))
+}
+
+/// The API's routine statement of a complete literal check, sentence by
+/// sentence: every committed indexed file checked like `git grep -F -n`;
+/// then the counts (the account's own, exactly, in the query's case, with
+/// one of the API's row notes) or the absence; then, optionally, the
+/// sentence on files over 5 MiB. Any other wording is not routine.
+fn literal_statement_is_routine(statement: &str, literal: &Value) -> bool {
+    const COVERAGE: &str = "Every committed indexed file was checked, like `git grep -F -n`. ";
+    const ABSENCE: &str = "No indexed file contains this text, exactly or ignoring case.";
+    const ROW_NOTES: &[&str] = &[
+        "rows that contain it come first (metadata.literal_match), then files the ranking missed, then rows without it (score below 0.5).",
+        "one row per matching line, with its true line number.",
+        "one path per file, without line numbers (output_format=minimal gives each matching line with its number).",
+    ];
+    let Some(body) = statement.strip_prefix(COVERAGE) else {
+        return false;
+    };
+    let found = literal.get("found").and_then(Value::as_bool) == Some(true);
+    let rest = if found {
+        let (Some(lines), Some(files)) = (
+            literal.get("lines").and_then(Value::as_i64),
+            literal.get("files").and_then(Value::as_i64),
+        ) else {
+            return false;
+        };
+        let counted = format!(
+            "{lines} line(s) in {files} file(s) contain the text exactly (case-sensitive); "
+        );
+        let Some(rest) = body.strip_prefix(counted.as_str()) else {
+            return false;
+        };
+        match ROW_NOTES.iter().find_map(|note| rest.strip_prefix(note)) {
+            Some(rest) => rest,
+            None => return false,
+        }
+    } else {
+        match body.strip_prefix(ABSENCE) {
+            Some(rest) => rest,
+            None => return false,
+        }
+    };
+    let rest = rest.trim();
+    rest.is_empty() || left_out_sentence_is_routine(rest)
+}
+
+/// Whether a sentence is the API's line on files over 5 MiB that are never
+/// indexed: how many were not indexed and not searched (or listed), or that
+/// their count is not known yet.
+fn left_out_sentence_is_routine(sentence: &str) -> bool {
+    if sentence
+        == "Files over 5 MiB are never indexed, and this project's count of them is not known yet."
+    {
+        return true;
+    }
+    let Some((count, rest)) = sentence.split_once(' ') else {
+        return false;
+    };
+    let Ok(count) = count.parse::<u64>() else {
+        return false;
+    };
+    let (noun, verb) = if count == 1 {
+        ("file", "was")
+    } else {
+        ("files", "were")
+    };
+    ["searched", "listed"]
+        .iter()
+        .any(|done| rest == format!("{noun} over 5 MiB {verb} not indexed and not {done}."))
 }
 
 /// What the API's statement says lies outside the index (files over 5 MiB
@@ -12186,15 +12271,15 @@ fn places_no_results_text(
     line
 }
 
-/// A score of a `minimal` row, to three significant digits: enough to tell
-/// rows apart, rank-fusion scores such as 0.0163 and 0.0158 included.
+/// A score of a `minimal` row, to four significant digits: enough to tell
+/// neighbouring rows apart (0.42787 and 0.42779, rank-fusion scores such as
+/// 0.0163 and 0.0158), and printed as written (12345.6 is 12350, never
+/// 12350.000000000002).
 fn places_score(score: f64) -> f64 {
     if !score.is_finite() || score == 0.0 {
         return score;
     }
-    let digits = 2 - score.abs().log10().floor() as i32;
-    let scale = 10f64.powi(digits);
-    (score * scale).round() / scale
+    format!("{score:.3e}").parse().unwrap_or(score)
 }
 
 /// Decides whether a row from a linked workspace or a related project is a
@@ -12699,8 +12784,21 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
     }
     // A fallback the server used is said; that none was used is not, and
     // neither is one that is only the ordinary way the answer was made.
+    // Whether the answer has rows: its rows, its paths, or a count or total
+    // above zero.
+    let has_rows = ["results", "paths"].iter().any(|key| {
+        object
+            .get(*key)
+            .and_then(Value::as_array)
+            .is_some_and(|rows| !rows.is_empty())
+    }) || ["count", "total"]
+        .iter()
+        .any(|key| object.get(*key).and_then(Value::as_i64).unwrap_or(0) > 0);
     let fallback_said = json_is(object.get("fallback_used"), true)
-        && !fallback_is_routine(object.get("fallback_reason").and_then(Value::as_str));
+        && !fallback_is_routine(
+            object.get("fallback_reason").and_then(Value::as_str),
+            has_rows,
+        );
     if !fallback_said {
         object.remove("fallback_used");
         object.remove("fallback_reason");
@@ -12913,7 +13011,7 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
         let minimal = format.eq_ignore_ascii_case("minimal");
         for row in rows.iter_mut() {
             *row = strict_result_row(row, answer, with_score);
-            // A `minimal` row's score, to three significant digits.
+            // A `minimal` row's score, to four significant digits.
             if let Some(score) = row
                 .get_mut("score")
                 .filter(|_| minimal)

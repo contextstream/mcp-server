@@ -1568,7 +1568,7 @@ Mode selection:
 - **Symbol refactoring (all variants)**: `search(mode="refactor", query="UserService")`
 - **Auto-detect best mode**: `search(mode="auto", query="...")`
 
-Fall back to local tools ONLY if ContextStream search errors. An exhaustive search with 0 results is a checked absence: no file in the indexed commit contains the text (`literal_match.statement` says so); only uncommitted local edits could differ.
+Fall back to local tools ONLY if ContextStream search errors. An exhaustive search with 0 results is a checked absence: no file in the indexed commit contains the text (`literal_match` says so); only uncommitted local edits could differ.
 </system-reminder>"#;
 
 /// Windsurf-specific reminder injected into init/context tool responses.

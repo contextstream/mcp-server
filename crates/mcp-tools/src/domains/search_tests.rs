@@ -17945,6 +17945,55 @@ mod scope_widening_tests {
         assert!(text_of(&explained).contains("[GRAPH_SIGNALS]"));
     }
 
+    /// Delta review of round 2 (M2): an API that left `routine: true` on a
+    /// statement it added to sent this for an exhaustive search of `foo `
+    /// (the end space trimmed). The tool cuts a routine account to its
+    /// counts, but never a sentence it does not know as routine wording:
+    /// the note on the trimmed query stays, through the tool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zz_review_a_trimmed_query_note_under_a_routine_flag() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let statement = "Every committed indexed file was checked, like `git grep -F -n`. 3 line(s) in 1 file(s) contain the text exactly (case-sensitive); one row per matching line, with its true line number. The spaces at the ends of the query were not searched for (the text searched was `foo`). To search for them, put the query in quotes: a quoted query is searched with its quote marks first, and for the text inside them, spaces included, when no file holds it with the marks.";
+        let answer = json!({
+            "results": [{"id": "", "file_path": "a.txt", "start_line": 1, "content": "foo bar"},
+                        {"id": "", "file_path": "a.txt", "start_line": 2, "content": "foobar"},
+                        {"id": "", "file_path": "a.txt", "start_line": 3, "content": "foo"}],
+            "total": 3, "query_time_ms": 5,
+            "fallback_used": true, "fallback_reason": "exact_literal",
+            "literal_match": {"found": true, "complete": true, "lines": 3, "files": 1,
+                "case_sensitive": true, "whole_query": true, "regex_not_run": null,
+                "routine": true, "text": "foo", "query": "foo ", "statement": statement},
+        })
+        .to_string();
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                return (200, answer.clone());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        for format in ["minimal", "paths"] {
+            let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(
+                    json!({"query": "foo ", "mode": "exhaustive", "output_format": format}),
+                )
+            })
+            .await
+            .expect("the search answers");
+            let text = text_of(&result);
+            assert!(
+                text.contains("the text searched was `foo`"),
+                "{format}: {text}"
+            );
+        }
+    }
+
     /// A query that reads as a regex, searched by keyword, is searched as
     /// text: the regex was not run, and the answer never says the text is
     /// absent from the code as if it had been (the class of bug a literal

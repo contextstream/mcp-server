@@ -21243,6 +21243,213 @@ mod scope_widening_tests {
             assert!(SEARCH_TOOL_DESCRIPTION.chars().count() <= 1024);
         }
     }
+
+    /// Cold review of the keyword route for callers questions
+    /// (fix/auto-routes-callers 39a044e2): which questions it takes, which
+    /// it leaves, and what the ordinary search then sends.
+    mod review_auto_routes_callers {
+        use super::*;
+        use crate::domains::search::{recommend_search_mode, should_retry_keyword_with_semantic};
+        use crate::domains::search_structure::{asks_callers, structure_question};
+
+        const CALLERS_REASON: &str = "callers question";
+
+        /// The phrasings of feat/search-graph-impact's impact questions, each
+        /// with a name written as code.
+        const IMPACT_QUESTIONS: &[&str] = &[
+            "what breaks if I change handle_request",
+            "what breaks if we change handle_request",
+            "what would break if I change handle_request",
+            "what would break if we change handle_request",
+            "what breaks if I change the signature of handle_request",
+            "what would break if I change the signature of handle_request",
+            "what breaks if I modify handle_request",
+            "what would break if I modify handle_request",
+            "what breaks if handle_request changes",
+            "what would break if handle_request changed",
+            "what does changing handle_request break",
+            "what depends on handle_request",
+            "who depends on handle_request",
+            "impact of changing handle_request",
+            "the impact of changing handle_request",
+            "what is the impact of changing handle_request",
+            "what's the impact of changing handle_request",
+            "impact of modifying handle_request",
+            "what is affected by changing handle_request",
+            "what is affected if I change handle_request",
+        ];
+
+        /// Questions in words, about files or names in capitals, after a
+        /// callers phrasing.
+        const PROSE_AFTER_CALLERS_PHRASINGS: &[&str] = &[
+            "who calls the police",
+            "what calls for a rewrite here",
+            "where is the meeting called",
+            "callers of the API",
+            "who calls README",
+            "callers of config.go",
+            "where do we call home",
+            "who calls MAX_RETRIES",
+        ];
+
+        /// Every callers phrasing, in any case and with a trailing `?`, with
+        /// a name written as code, goes to keyword.
+        #[test]
+        fn review_every_callers_phrasing_with_a_code_name_goes_to_keyword() {
+            for phrasing in [
+                "who calls {}",
+                "what calls {}",
+                "callers of {}",
+                "find callers of {}",
+                "where is {} called",
+                "where is {} called from",
+                "where do we call {}",
+                "Who calls {}?",
+                "WHERE IS {} CALLED FROM?",
+            ] {
+                for name in ["handle_request", "parse()", "CheckPullMergeable"] {
+                    let query = phrasing.replace("{}", name);
+                    let (mode, reason) = recommend_search_mode(&query, None);
+                    assert_eq!(mode, SearchMode::Keyword, "{query}: {reason}");
+                    assert!(reason.contains(CALLERS_REASON), "{query}: {reason}");
+                    assert!(asks_callers(&query), "{query}");
+                }
+            }
+        }
+
+        /// Words, files and capitals after a callers phrasing keep their mode.
+        #[test]
+        fn review_prose_after_a_callers_phrasing_keeps_its_mode() {
+            for query in PROSE_AFTER_CALLERS_PHRASINGS {
+                let (_, reason) = recommend_search_mode(query, None);
+                assert!(!reason.contains(CALLERS_REASON), "{query}: {reason}");
+            }
+        }
+
+        /// Product and setting names written like code are callers questions
+        /// to the parser (as they are for the graph), so they go to keyword.
+        #[test]
+        fn review_product_names_after_a_callers_phrasing_go_to_keyword() {
+            for query in [
+                "who calls OpenSSL",
+                "who calls GitHub",
+                "callers of max_retries",
+                "what calls node_modules",
+            ] {
+                let (mode, reason) = recommend_search_mode(query, None);
+                assert_eq!(mode, SearchMode::Keyword, "{query}: {reason}");
+                assert!(reason.contains(CALLERS_REASON), "{query}: {reason}");
+            }
+        }
+
+        /// No impact phrasing is a callers phrasing, so impact questions keep
+        /// their mode on a merge in either order, and after impact questions
+        /// move to the usages request: the rule reads the phrasing only.
+        #[test]
+        fn review_no_impact_phrasing_is_a_callers_phrasing() {
+            for query in IMPACT_QUESTIONS {
+                assert!(!asks_callers(query), "{query}");
+                let (_, reason) = recommend_search_mode(query, None);
+                assert!(!reason.contains(CALLERS_REASON), "{query}: {reason}");
+            }
+        }
+
+        /// Every question in a callers phrasing with a name written as code
+        /// is parsed and asks for callers; no question in words is parsed.
+        /// (It holds on a merge with the impact branch too, where impact
+        /// questions are parsed and ask for no callers.)
+        #[test]
+        fn review_every_parsed_callers_phrasing_asks_for_callers() {
+            for phrasing in ["who calls {}", "callers of {}", "where is {} called from"] {
+                for name in ["handle_request", "OpenSSL", "Repo.Save()", "a/b.go::F"] {
+                    let query = phrasing.replace("{}", name);
+                    assert!(structure_question(&query).is_some(), "{query}");
+                    assert!(asks_callers(&query), "{query}");
+                }
+            }
+            for query in PROSE_AFTER_CALLERS_PHRASINGS {
+                assert!(structure_question(query).is_none(), "{query}");
+            }
+        }
+
+        /// Keyword mode retries by meaning when it finds nothing only for a
+        /// question routed to semantic or hybrid: a callers question no
+        /// longer is.
+        #[test]
+        fn review_a_callers_question_loses_keyword_modes_retry_by_meaning() {
+            assert!(!should_retry_keyword_with_semantic(
+                "who calls CheckPullMergeable"
+            ));
+            assert!(should_retry_keyword_with_semantic(
+                "how does the merge check decide what to block"
+            ));
+        }
+
+        /// When the graph does not answer a callers question (here: it is
+        /// being built), the ordinary search goes to keyword with the whole
+        /// sentence. An API that answers that as the recorded one does (no
+        /// line holds the sentence: `confidence: low`, the top row checked
+        /// and without it) puts a low-confidence line above the rows.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn review_a_callers_question_the_graph_does_not_answer_is_searched_by_keyword() {
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let api = graph_fixture();
+            let row = json!({"id": "a", "file_path": "docs/ranked_one.md", "start_line": 3,
+                             "content": "a ranked row", "score": 0.9});
+            let server = RoutedServer::spawn_concurrent(Box::new(move |line, _body| {
+                if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                    return (200, project_body(project, workspace));
+                }
+                if line.contains("/graph/") && line.contains("/status") {
+                    return (200, api.status("running"));
+                }
+                if line.contains("/search/keyword") {
+                    let mut checked = row.clone();
+                    checked["metadata"] = json!({"literal_match": "none"});
+                    return (
+                        200,
+                        json!({"results": [checked], "total": 1, "confidence": "low"}).to_string(),
+                    );
+                }
+                if line.contains("/search/") {
+                    return (200, json!({"results": [row], "total": 1}).to_string());
+                }
+                (404, json!({"error": "not found"}).to_string())
+            }));
+            let tool = hosted_graph_tool(&server, workspace, project).await;
+            let take = take(&tool, &server, json!({"query": "who calls handle_request"})).await;
+            assert!(take.ordinary(), "{}", take.text);
+            let searches: Vec<(String, String)> = server
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(line, _)| line.contains("/search/"))
+                .cloned()
+                .collect();
+            println!(
+                "REVIEW-ROUTE searches={:?}",
+                searches
+                    .iter()
+                    .map(|(line, _)| line.split_whitespace().nth(1).unwrap_or("").to_string())
+                    .collect::<Vec<_>>()
+            );
+            let keyword: Vec<&(String, String)> = searches
+                .iter()
+                .filter(|(line, _)| line.contains("/search/keyword"))
+                .collect();
+            assert!(!keyword.is_empty(), "{searches:?}");
+            assert!(
+                !searches
+                    .iter()
+                    .any(|(line, _)| line.contains("/search/hybrid")),
+                "{searches:?}"
+            );
+            let sent: Value = serde_json::from_str(&keyword[0].1).unwrap();
+            assert_eq!(sent["query"], "who calls handle_request");
+            assert!(take.text.contains("[CONFIDENCE] Low"), "{}", take.text);
+        }
+    }
 }
 
 // ============================================================================

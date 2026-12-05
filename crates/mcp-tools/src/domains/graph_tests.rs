@@ -1823,3 +1823,546 @@ mod usages_limit_tests {
         assert!(!text.contains("the call"), "{text}");
     }
 }
+
+/// Review tests for the graph tools' warm cache (ticket 243775e8). The warm cache is one store
+/// for every gateway of a region, read and written under the gateway's own token: it gives a
+/// row to any lookup that names the row's scope, model and key. A cached answer may be given
+/// only to a caller the API would have given the same answer.
+mod review_warm_cache_tests {
+    use super::{GraphDependenciesTool, GraphRelatedTool, GraphTool, TestFixtures, ToolHandler};
+    use crate::domains::caller_access::remember_for_test;
+    use mcp_client::ContextStreamClient;
+    use mcp_session::SessionManager;
+    use mcp_types::acceleration_layer::{
+        AccelerationLayer, McpAccelerationLayer, WarmCacheError, WarmCacheHit, WarmCacheLayer,
+        WarmCacheLookup, WarmCacheProvider, WarmCachePut,
+    };
+    use mcp_types::tool::{ContentItem, ToolResult};
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use uuid::Uuid;
+
+    const WORKSPACE: &str = "77777777-7777-4777-8777-777777777777";
+    const PROJECT: &str = "88888888-8888-4888-8888-888888888888";
+    const NODE: &str = "99999999-9999-4999-8999-999999999999";
+
+    /// The shared store as a gateway sees it: one row per scope, model and cache key, given to
+    /// any lookup that names the same four, whoever asks.
+    #[derive(Default)]
+    struct SharedStore {
+        rows: Mutex<HashMap<(String, Uuid, String, String), Value>>,
+        hits: AtomicUsize,
+        puts: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl WarmCacheProvider for SharedStore {
+        async fn get_read_model(
+            &self,
+            lookup: WarmCacheLookup,
+        ) -> Result<Option<WarmCacheHit>, WarmCacheError> {
+            let key = (
+                lookup.scope.scope_type,
+                lookup.scope.scope_id,
+                lookup.model,
+                lookup.cache_key,
+            );
+            let row = self.rows.lock().unwrap().get(&key).cloned();
+            Ok(row.map(|payload| {
+                self.hits.fetch_add(1, SeqCst);
+                WarmCacheHit {
+                    payload,
+                    served_from: WarmCacheLayer::Postgres,
+                    cache_hit: true,
+                    stale: false,
+                    generation: Some(1),
+                    source_generation: Some(1),
+                    etag: None,
+                    freshness: Value::Null,
+                }
+            }))
+        }
+
+        async fn put_read_model(&self, put: WarmCachePut) -> Result<(), WarmCacheError> {
+            let key = (
+                put.scope.scope_type,
+                put.scope.scope_id,
+                put.model,
+                put.cache_key,
+            );
+            self.rows.lock().unwrap().insert(key, put.payload);
+            self.puts.fetch_add(1, SeqCst);
+            Ok(())
+        }
+    }
+
+    struct Layer(Arc<SharedStore>);
+
+    impl McpAccelerationLayer for Layer {
+        fn has_connection(&self) -> bool {
+            true
+        }
+
+        fn is_enabled(&self) -> bool {
+            true
+        }
+
+        fn warm_cache(&self) -> Option<Arc<dyn WarmCacheProvider>> {
+            Some(self.0.clone())
+        }
+    }
+
+    /// One request as the API received it.
+    struct Asked {
+        method: String,
+        /// The path with its query.
+        path: String,
+        /// The caller's own key.
+        key: String,
+    }
+
+    fn query_param<'a>(path: &'a str, name: &str) -> Option<&'a str> {
+        path.split_once('?')?.1.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == name).then_some(value)
+        })
+    }
+
+    /// The API: `answer` gives each request its status and data. A status of 400 or more is
+    /// sent as a refusal whose message is the data.
+    async fn api(answer: fn(&Asked) -> (u16, Value)) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the API");
+        let url = format!("http://{}", listener.local_addr().expect("API address"));
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buffer = [0u8; 8192];
+                    let head_end = loop {
+                        if let Some(end) = raw.windows(4).position(|end| end == b"\r\n\r\n") {
+                            break end;
+                        }
+                        match socket.read(&mut buffer).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => raw.extend_from_slice(&buffer[..read]),
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+                    let header = |name: &str| {
+                        head.lines()
+                            .skip(1)
+                            .filter_map(|line| line.split_once(':'))
+                            .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+                            .map(|(_, value)| value.trim().to_string())
+                    };
+                    let length: usize = header("content-length")
+                        .and_then(|length| length.parse().ok())
+                        .unwrap_or(0);
+                    while raw.len() < head_end + 4 + length {
+                        match socket.read(&mut buffer).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => raw.extend_from_slice(&buffer[..read]),
+                        }
+                    }
+                    let mut request_line = head.lines().next().unwrap_or_default().split(' ');
+                    let asked = Asked {
+                        method: request_line.next().unwrap_or_default().to_string(),
+                        path: request_line.next().unwrap_or_default().to_string(),
+                        key: header("x-api-key").unwrap_or_default(),
+                    };
+                    let (status, data) = answer(&asked);
+                    let (reason, body) = if status < 400 {
+                        ("OK", json!({"success": true, "data": data}))
+                    } else {
+                        (
+                            "Forbidden",
+                            json!({
+                                "success": false,
+                                "error": {"code": "FORBIDDEN", "message": data},
+                            }),
+                        )
+                    };
+                    let body = body.to_string();
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        url
+    }
+
+    fn project() -> Value {
+        json!({"id": PROJECT, "name": "Review graph project", "workspace_id": WORKSPACE})
+    }
+
+    /// One gateway's client and session, with the warm cache on.
+    fn gateway(
+        api_url: String,
+        store: &Arc<SharedStore>,
+    ) -> (ContextStreamClient, Arc<SessionManager>, AccelerationLayer) {
+        let mut config = TestFixtures::test_config();
+        config.api_url = api_url;
+        config.api_key = None;
+        config.default_workspace_id = None;
+        config.default_project_id = None;
+        let client = ContextStreamClient::new(config.clone());
+        let session = Arc::new(SessionManager::new(client.clone(), config));
+        let layer: AccelerationLayer = Arc::new(Layer(store.clone()));
+        (client, session, layer)
+    }
+
+    /// A caller's call, with their own cache identity and their own key, as the hosted
+    /// transport sets them.
+    async fn call_as(
+        tool: &dyn ToolHandler,
+        caller: &str,
+        input: Value,
+    ) -> mcp_types::Result<ToolResult> {
+        let auth = mcp_types::AuthOverride {
+            api_key: Some(format!("{caller}-key")),
+            ..Default::default()
+        };
+        mcp_client::run_with_caller_cache_identity(format!("csuc:v2:k:{caller}"), || {
+            mcp_client::run_with_auth_override(auth, || tool.execute(input))
+        })
+        .await
+    }
+
+    /// Everything the caller is shown: the text and the structured answer.
+    fn shown(result: &ToolResult) -> String {
+        let mut shown = String::new();
+        for item in &result.content {
+            if let ContentItem::Text { text } = item {
+                shown.push_str(text);
+            }
+        }
+        if let Some(structured) = &result.structured_content {
+            shown.push_str(&structured.to_string());
+        }
+        shown
+    }
+
+    fn from_warm_cache(result: &ToolResult) -> bool {
+        result
+            .content
+            .iter()
+            .any(|item| matches!(item, ContentItem::Text { text } if text.contains("[WARM_CACHE]")))
+    }
+
+    /// The write-back runs on a task of its own: it is waited for, a minute at most, which
+    /// only catches one that never comes.
+    async fn until_written(store: &SharedStore, puts: usize) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while store.puts.load(SeqCst) < puts && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(store.puts.load(SeqCst), puts, "the write-back landed");
+    }
+
+    fn knowledge_node(id: u128, name: &str) -> Value {
+        json!({"id": Uuid::from_u128(id).to_string(), "name": name, "kind": "concept", "path": ""})
+    }
+
+    /// graph_related reads the knowledge graph, which the API answers with the nodes its caller
+    /// may read: their own personal nodes and the nodes of the projects open to them.
+    #[tokio::test]
+    async fn review_a_members_cached_related_nodes_are_never_another_members_answer() {
+        let workspace: Uuid = WORKSPACE.parse().unwrap();
+        let api_url = api(|asked| {
+            if asked.method != "POST" || asked.path != "/api/v1/graph/knowledge/related" {
+                return (200, json!({}));
+            }
+            let shared = knowledge_node(0x4380_0401, "Shared architecture node");
+            match asked.key.as_str() {
+                "related-member-a-key" => (
+                    200,
+                    json!({
+                        "nodes": [
+                            knowledge_node(0x4380_0402, "Member A personal node"),
+                            knowledge_node(0x4380_0403, "Restricted project roadmap node"),
+                            shared,
+                        ],
+                        "edges": [],
+                    }),
+                ),
+                "related-member-b-key" => (200, json!({"nodes": [shared], "edges": []})),
+                _ => (200, json!({})),
+            }
+        })
+        .await;
+        let store = Arc::new(SharedStore::default());
+        let (client, session, layer) = gateway(api_url, &store);
+        let tool = GraphRelatedTool::with_session_atlas_and_acceleration(
+            client,
+            session,
+            mcp_types::atlas_layer::noop_layer(),
+            layer,
+        );
+        // Both were checked to read the workspace.
+        remember_for_test("csuc:v2:k:related-member-a", workspace, None, true);
+        remember_for_test("csuc:v2:k:related-member-b", workspace, None, true);
+        let ask = json!({"node_id": NODE, "workspace_id": WORKSPACE});
+
+        let first = call_as(&tool, "related-member-a", ask.clone())
+            .await
+            .expect("member A's answer");
+        assert!(!from_warm_cache(&first));
+        assert!(shown(&first).contains("Member A personal node"));
+        until_written(&store, 1).await;
+
+        // A's repeat is served from the cache: the speed it is kept for.
+        let again = call_as(&tool, "related-member-a", ask.clone())
+            .await
+            .expect("member A's repeat");
+        assert!(from_warm_cache(&again), "{}", shown(&again));
+
+        let other = call_as(&tool, "related-member-b", ask)
+            .await
+            .expect("member B's answer");
+        let seen = shown(&other);
+        assert!(
+            !seen.contains("Member A personal node"),
+            "member B was shown member A's personal node: {seen}"
+        );
+        assert!(
+            !seen.contains("Restricted project roadmap node"),
+            "member B was shown a node of a project they cannot read: {seen}"
+        );
+        assert!(seen.contains("Shared architecture node"), "{seen}");
+        assert_eq!(store.hits.load(SeqCst), 1, "only A's own repeat was a hit");
+    }
+
+    /// A code-graph answer is kept for its project and shared by the project's readers. It is
+    /// still the answer to one request: unused code of one element type is not unused code of
+    /// another.
+    #[tokio::test]
+    async fn review_a_cached_unused_code_list_is_not_the_answer_for_another_element_type() {
+        let workspace: Uuid = WORKSPACE.parse().unwrap();
+        let project_id: Uuid = PROJECT.parse().unwrap();
+        let api_url = api(|asked| {
+            if asked.path == format!("/api/v1/projects/{PROJECT}") {
+                return (200, project());
+            }
+            if !asked
+                .path
+                .starts_with(&format!("/api/v1/graph/unused-code/{PROJECT}"))
+            {
+                return (200, json!({}));
+            }
+            match query_param(&asked.path, "element_type") {
+                Some("function") => (
+                    200,
+                    json!({
+                        "unused_elements": [{"name": "unused_function_alpha", "element_type": "Function", "file_path": "src/alpha.rs"}],
+                        "total_count": 1,
+                    }),
+                ),
+                Some("type") => (
+                    200,
+                    json!({
+                        "unused_elements": [{"name": "UnusedTypeBeta", "element_type": "Type", "file_path": "src/beta.rs"}],
+                        "total_count": 1,
+                    }),
+                ),
+                _ => (200, json!({"unused_elements": [], "total_count": 0})),
+            }
+        })
+        .await;
+        let store = Arc::new(SharedStore::default());
+        let (client, session, layer) = gateway(api_url, &store);
+        let tool = GraphTool::with_session_atlas_and_acceleration(
+            client,
+            session,
+            mcp_types::atlas_layer::noop_layer(),
+            layer,
+        );
+        remember_for_test("csuc:v2:k:unused-shape-reader", workspace, None, true);
+        remember_for_test(
+            "csuc:v2:k:unused-shape-reader",
+            workspace,
+            Some(project_id),
+            true,
+        );
+        let ask = |element_type: &str| {
+            json!({
+                "action": "unused_code",
+                "workspace_id": WORKSPACE,
+                "project_id": PROJECT,
+                "element_type": element_type,
+            })
+        };
+
+        let functions = call_as(&tool, "unused-shape-reader", ask("function"))
+            .await
+            .expect("unused functions");
+        assert!(
+            shown(&functions).contains("unused_function_alpha"),
+            "{}",
+            shown(&functions)
+        );
+        until_written(&store, 1).await;
+
+        let types = call_as(&tool, "unused-shape-reader", ask("type"))
+            .await
+            .expect("unused types");
+        let seen = shown(&types);
+        assert!(
+            seen.contains("UnusedTypeBeta") && !seen.contains("unused_function_alpha"),
+            "the unused types were answered with the cached unused functions: {seen}"
+        );
+    }
+
+    /// The same for a page: the cycles at one offset are not the cycles at another.
+    #[tokio::test]
+    async fn review_a_cached_page_of_cycles_is_not_the_answer_for_another_page() {
+        let workspace: Uuid = WORKSPACE.parse().unwrap();
+        let project_id: Uuid = PROJECT.parse().unwrap();
+        let api_url = api(|asked| {
+            if asked.path == format!("/api/v1/projects/{PROJECT}") {
+                return (200, project());
+            }
+            if !asked
+                .path
+                .starts_with(&format!("/api/v1/graph/circular-dependencies/{PROJECT}"))
+            {
+                return (200, json!({}));
+            }
+            let (first, offset) = match query_param(&asked.path, "offset") {
+                Some("1") => ("src/cycle_page_two_gamma.rs", 1),
+                _ => ("src/cycle_page_one_alpha.rs", 0),
+            };
+            (
+                200,
+                json!({
+                    "cycles": [{"cycle": [first, "src/shared_hub.rs", first]}],
+                    "total_count": 2,
+                    "offset": offset,
+                }),
+            )
+        })
+        .await;
+        let store = Arc::new(SharedStore::default());
+        let (client, session, layer) = gateway(api_url, &store);
+        let tool = GraphTool::with_session_atlas_and_acceleration(
+            client,
+            session,
+            mcp_types::atlas_layer::noop_layer(),
+            layer,
+        );
+        remember_for_test("csuc:v2:k:cycles-page-reader", workspace, None, true);
+        remember_for_test(
+            "csuc:v2:k:cycles-page-reader",
+            workspace,
+            Some(project_id),
+            true,
+        );
+        let ask = |offset: i64| {
+            json!({
+                "action": "circular_dependencies",
+                "workspace_id": WORKSPACE,
+                "project_id": PROJECT,
+                "limit": 1,
+                "offset": offset,
+            })
+        };
+
+        let page_one = call_as(&tool, "cycles-page-reader", ask(0))
+            .await
+            .expect("the first page");
+        assert!(
+            shown(&page_one).contains("cycle_page_one_alpha"),
+            "{}",
+            shown(&page_one)
+        );
+        until_written(&store, 1).await;
+
+        let page_two = call_as(&tool, "cycles-page-reader", ask(1))
+            .await
+            .expect("the second page");
+        let seen = shown(&page_two);
+        assert!(
+            seen.contains("cycle_page_two_gamma") && !seen.contains("cycle_page_one_alpha"),
+            "the second page of cycles was answered with the cached first page: {seen}"
+        );
+    }
+
+    /// The API answers a code-graph query by its caller's plan too: function and type targets
+    /// of graph_dependencies are refused to a caller on the lite graph tier, and impact,
+    /// call paths, cycles and unused code to any caller below the full tier. A row kept for
+    /// the project is given to every reader of it.
+    #[tokio::test]
+    async fn review_a_full_tier_code_graph_answer_is_not_served_to_a_reader_the_api_refuses() {
+        let workspace: Uuid = WORKSPACE.parse().unwrap();
+        let project_id: Uuid = PROJECT.parse().unwrap();
+        let api_url = api(|asked| {
+            if asked.path == format!("/api/v1/projects/{PROJECT}") {
+                return (200, project());
+            }
+            if asked.method != "POST" || asked.path != "/api/v1/graph/dependencies" {
+                return (200, json!({}));
+            }
+            match asked.key.as_str() {
+                "full-tier-reader-key" => (
+                    200,
+                    json!({
+                        "dependencies": [{"name": "full_tier_dependency", "file_path": "src/billing.rs"}],
+                        "reverse_dependencies": [],
+                    }),
+                ),
+                _ => (
+                    403,
+                    json!("Full graph dependencies are disabled by the current configuration"),
+                ),
+            }
+        })
+        .await;
+        let store = Arc::new(SharedStore::default());
+        let (client, session, layer) = gateway(api_url, &store);
+        let tool = GraphDependenciesTool::with_session_atlas_and_acceleration(
+            client,
+            session,
+            mcp_types::atlas_layer::noop_layer(),
+            layer,
+        );
+        for reader in ["csuc:v2:k:full-tier-reader", "csuc:v2:k:lite-tier-reader"] {
+            remember_for_test(reader, workspace, None, true);
+            remember_for_test(reader, workspace, Some(project_id), true);
+        }
+        let ask = json!({
+            "target_type": "function",
+            "target_id": "charge_card",
+            "workspace_id": WORKSPACE,
+            "project_id": PROJECT,
+        });
+
+        let full = call_as(&tool, "full-tier-reader", ask.clone())
+            .await
+            .expect("the full-tier reader's answer");
+        assert!(
+            shown(&full).contains("full_tier_dependency"),
+            "{}",
+            shown(&full)
+        );
+        until_written(&store, 1).await;
+
+        match call_as(&tool, "lite-tier-reader", ask).await {
+            Err(_) => {}
+            Ok(result) => {
+                let seen = shown(&result);
+                assert!(
+                    !seen.contains("full_tier_dependency"),
+                    "a reader the API refuses was given another reader's cached answer: {seen}"
+                );
+            }
+        }
+    }
+}

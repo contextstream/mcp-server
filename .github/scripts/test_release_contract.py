@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -318,39 +319,6 @@ class ReleaseContractTest(unittest.TestCase):
         with self.assertRaises(contract.ReleaseError):
             contract.verify_binary_version(binary, "1.2.4")
 
-    def test_release_source_is_exact_main_history(self) -> None:
-        repository = self.root / "source"
-        repository.mkdir()
-        self.git(repository, "init", "-b", "main")
-        self.git(repository, "config", "user.name", "Release Test")
-        self.git(repository, "config", "user.email", "release@example.invalid")
-        self.git(repository, "config", "commit.gpgsign", "false")
-        (repository / "source.txt").write_text("main\n", encoding="utf-8")
-        self.git(repository, "add", "source.txt")
-        dated = {
-            **os.environ,
-            "GIT_AUTHOR_DATE": "1700000000 +0000",
-            "GIT_COMMITTER_DATE": "1700000000 +0000",
-        }
-        self.git(repository, "commit", "-m", "main", env=dated)
-        main_sha = self.git(repository, "rev-parse", "HEAD")
-        self.git(repository, "update-ref", "refs/remotes/origin/main", main_sha)
-        self.assertEqual(contract.release_source_epoch(repository, "push", main_sha), 1700000000)
-        self.assertEqual(
-            contract.release_source_epoch(repository, "workflow_dispatch", main_sha),
-            1700000000,
-        )
-
-        self.git(repository, "switch", "-c", "side")
-        (repository / "source.txt").write_text("side\n", encoding="utf-8")
-        self.git(repository, "add", "source.txt")
-        self.git(repository, "commit", "-m", "side")
-        side_sha = self.git(repository, "rev-parse", "HEAD")
-        with self.assertRaises(contract.ReleaseError):
-            contract.release_source_epoch(repository, "push", side_sha)
-        with self.assertRaises(contract.ReleaseError):
-            contract.release_source_epoch(repository, "workflow_dispatch", side_sha)
-
     def test_remote_tag_must_be_annotated_and_exact(self) -> None:
         expected = "a" * 40
         tag_object = "b" * 40
@@ -373,6 +341,25 @@ class ReleaseContractTest(unittest.TestCase):
         with mock.patch.object(contract, "_git", side_effect=[resolved, lightweight]):
             with self.assertRaisesRegex(contract.ReleaseError, "annotated"):
                 contract.verify_remote_tag(self.root, "v1.2.3", expected)
+
+
+class TheCommandLineHasOnlyWhatSomethingRuns(unittest.TestCase):
+    """The GitHub release workflow, deleted, was the only caller of six subcommands. The release tooling imports the
+    functions behind five of them; release_source_epoch had no other caller."""
+
+    def test_the_subcommands_are_metadata_resolve_version_and_verify_binary(self) -> None:
+        subcommands = next(
+            action for action in contract._parser()._actions if isinstance(action, argparse._SubParsersAction)
+        )
+        self.assertEqual(sorted(subcommands.choices), ["metadata", "resolve-version", "verify-binary"])
+
+    def test_the_functions_the_release_tooling_imports_stay(self) -> None:
+        for name in ("generate_release_files", "stable_version_relation", "verify_registry_response",
+                     "verify_release_files", "verify_remote_tag", "verify_repository_metadata"):
+            self.assertTrue(callable(getattr(contract, name, None)), name)
+
+    def test_the_source_epoch_is_gone(self) -> None:
+        self.assertFalse(hasattr(contract, "release_source_epoch"))
 
 
 if __name__ == "__main__":

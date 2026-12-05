@@ -1067,7 +1067,7 @@ mod ingest_containment_tests {
     fn secret_reason_detects_sensitive_dir_by_components() {
         // Literal-component path: no filesystem needed.
         let reason = media_secret_rejection_reason(Path::new("/home/someone/.aws/credentials"))
-            .expect("a path inside .aws must be flagged");
+            .expect("a path inside .aws/ must be flagged");
         assert!(reason.contains(".aws"), "got: {reason}");
     }
 
@@ -1288,7 +1288,7 @@ mod ingest_containment_tests {
         let link = root.join("innocent.pdf");
         std::os::unix::fs::symlink(&secret, &link).unwrap();
 
-        // Canonicalization must resolve the link and still flag the .aws component.
+        // Canonicalization must resolve the link and still flag the .aws/ component.
         assert!(
             media_secret_rejection_reason(&link).is_some(),
             "symlink into a sensitive dir must be flagged as a secret"

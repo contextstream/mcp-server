@@ -162,8 +162,9 @@ def sha256_file(path):
 # -- HTTP --------------------------------------------------------------------------------------------------------------
 
 
-def http(method, url, data=None, headers=None, attempts=4, timeout=120):
-    """(status, body bytes). Retries connection errors and 5xx; returns 4xx to the caller. Never logs headers."""
+def http(method, url, data=None, headers=None, attempts=4, timeout=120, shown=None):
+    """(status, body bytes). Retries connection errors and 5xx; returns 4xx to the caller. Never logs headers. A failure
+    names `shown` in place of the URL when the URL holds a secret (the bucket's)."""
     headers = dict(headers or {})
     headers.setdefault("User-Agent", "contextstream-mcp-release")
     last = None
@@ -179,8 +180,11 @@ def http(method, url, data=None, headers=None, attempts=4, timeout=120):
             last = "HTTP %d" % error.code
         except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
             last = type(error).__name__
+        except ValueError:
+            # urllib's message for a malformed URL quotes the URL, which may hold a secret.
+            raise Refused("%s %s failed: a malformed URL" % (method, shown or "(the URL)")) from None
         time.sleep(3 * (attempt + 1))
-    raise Refused("%s %s failed: %s" % (method, url.split("?")[0], last))
+    raise Refused("%s %s failed: %s" % (method, shown or url.split("?")[0], last))
 
 
 def get_json(url, headers=None):
@@ -497,6 +501,8 @@ class Bucket:
     def __init__(self):
         self.base, self.key_id, self.key = (bucket_secret(name, former) for name, former in BUCKET_SECRETS)
         self.base = self.base.rstrip("/")
+        # The base is a secret: a refusal names the secret, never its value.
+        require(self.base.startswith("https://"), "MCP_RELEASE_BUCKET_URL is not an https:// URL")
 
     def _signed(self, method, key, body, query=None, headers=None):
         url = self.base + "/" + urllib.parse.quote(key, safe="/")
@@ -526,7 +532,7 @@ class Bucket:
                      "Authorization": "AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s"
                                       % (self.key_id, scope, ";".join(names), signature)})
         return http(method, url + ("?" + canonical_query if canonical_query else ""), data=body if method == "PUT" else None,
-                    headers=sent, timeout=600)
+                    headers=sent, timeout=600, shown="bucket key %s" % (key or "(list)"))
 
     def get(self, key):
         status, body = self._signed("GET", key, b"")
@@ -562,8 +568,8 @@ def cmd_bucket_probe(args):
     say(stage="bucket-probe", result="BUCKET_PROBE_OK", key=key)
 
 
-def publish_bucket(dist, version, npm_published):
-    bucket = Bucket()
+def publish_bucket(dist, version, npm_published, bucket=None):
+    bucket = bucket or Bucket()
     prefix = "mcp/v" + version + "/"
     # Without version.json (written last) the bundle never finished, and npm, which points users at it, came after.
     complete = bucket.get(prefix + "version.json") is not None
@@ -789,8 +795,10 @@ def cmd_publish(args):
             say(stage="publish", result="DRY_RUN_OK", version=version, commit=commit,
                 notes=len(changelog_section((ROOT / "CHANGELOG.md").read_text(), version)))
             return
+        # The bucket's secrets are read and checked before anything is published: a missing one fails here, with no tag.
+        bucket = Bucket()
         ensure_tag(version, commit)
-        publish_bucket(dist, version, version in npm_document().get("versions", {}))
+        publish_bucket(dist, version, version in npm_document().get("versions", {}), bucket)
         release_id = github_draft(dist, version)
         publish_npm(version, False, work)
         publish_registry(version, False, work)

@@ -522,11 +522,8 @@ fn load_config(cwd: &str) -> ApiConfig {
     let mut api_key = std::env::var("CONTEXTSTREAM_API_KEY").unwrap_or_default();
     let mut api_url = std::env::var("CONTEXTSTREAM_API_URL")
         .unwrap_or_else(|_| "https://api.contextstream.io".to_string());
-    let (workspace_id, project_id) = scope_ids(
-        std::env::var("CONTEXTSTREAM_WORKSPACE_ID").ok(),
-        std::env::var("CONTEXTSTREAM_PROJECT_ID").ok(),
-        nearest_folder_scope(Path::new(cwd)),
-    );
+    // The session's scope as every hook reads it (`common::hook_scope`).
+    let (workspace_id, project_id) = super::common::hook_scope(cwd);
 
     // Walk up directories to find config files
     let mut search_dir = std::path::PathBuf::from(cwd);
@@ -582,41 +579,6 @@ fn load_config(cwd: &str) -> ApiConfig {
         workspace_id,
         project_id,
     }
-}
-
-/// The ids of the nearest `.contextstream/config.json` at or above `cwd`
-/// (five levels) that names a workspace or a project: both come from that
-/// file, or neither.
-fn nearest_folder_scope(cwd: &Path) -> Option<(Option<String>, Option<String>)> {
-    cwd.ancestors().take(5).find_map(|folder| {
-        let content =
-            std::fs::read_to_string(folder.join(".contextstream").join("config.json")).ok()?;
-        let cfg = serde_json::from_str::<Value>(&content).ok()?;
-        let id = |key: &str| cfg.get(key).and_then(Value::as_str).map(String::from);
-        let ids = (id("workspace_id"), id("project_id"));
-        (ids.0.is_some() || ids.1.is_some()).then_some(ids)
-    })
-}
-
-/// The session's workspace and project, as one scope: each id from the
-/// environment when it is set there, else from the folder's config (the
-/// nearest that names either). The folder's project goes with its workspace
-/// only: never a project of another workspace than the one the session uses,
-/// and a folder whose config names only a workspace has no project (its
-/// parent folder's project is not its own).
-fn scope_ids(
-    env_workspace_id: Option<String>,
-    env_project_id: Option<String>,
-    folder_scope: Option<(Option<String>, Option<String>)>,
-) -> (Option<String>, Option<String>) {
-    let (folder_workspace_id, folder_project_id) = folder_scope.unwrap_or_default();
-    let same_workspace = match (&env_workspace_id, &folder_workspace_id) {
-        (Some(env), Some(folder)) => env.trim() == folder.trim(),
-        _ => true,
-    };
-    let workspace_id = env_workspace_id.or(folder_workspace_id);
-    let project_id = env_project_id.or(folder_project_id.filter(|_| same_workspace));
-    (workspace_id, project_id)
 }
 
 fn read_mcp_json_credentials(path: &Path) -> Option<(String, Option<String>)> {
@@ -1586,10 +1548,12 @@ mod tests {
         assert!(remote_checks_hint_from_cache(&without_check, false).is_none());
     }
 
-    /// Review S2 of ticket f2ef22bd: the workspace and the project the
-    /// session-start sections are asked for are one scope.
+    /// Review S2 and D6 of ticket f2ef22bd: the workspace and the project the
+    /// session-start sections are asked for are one scope, read as every hook
+    /// reads it (`common::hook_scope`).
     #[test]
     fn the_session_start_ids_are_one_scope() {
+        use super::super::common::{nearest_folder_scope, scope_ids};
         let id = |value: &str| Some(value.to_string());
         let (w1, w2, p) = ("w-one", "w-two", "p-one");
         // A folder whose own config names only a workspace, inside a parent

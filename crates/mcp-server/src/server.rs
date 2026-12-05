@@ -1693,9 +1693,20 @@ pub fn record_process_start() {
 /// Replace the current process with the updated binary.
 /// Uses Unix exec() which preserves stdin/stdout file descriptors,
 /// keeping the MCP stdio pipe alive across the update.
+/// The binary to exec after an update: on Linux, once the update has renamed
+/// the new binary over the running one, current_exe() names
+/// "<path> (deleted)", which does not exist; the new file is at `<path>`.
+fn binary_to_exec(current_exe: std::path::PathBuf) -> std::path::PathBuf {
+    let stripped = current_exe
+        .to_string_lossy()
+        .strip_suffix(" (deleted)")
+        .map(std::path::PathBuf::from);
+    stripped.unwrap_or(current_exe)
+}
+
 fn exec_updated_binary() {
     let binary = match std::env::current_exe() {
-        Ok(path) => path,
+        Ok(path) => binary_to_exec(path),
         Err(e) => {
             tracing::warn!("Cannot determine current binary path for exec: {}", e);
             return;
@@ -3604,6 +3615,22 @@ async fn handle_router_execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_exec_after_an_update_runs_the_file_on_disk_not_the_replaced_one() {
+        // On Linux, once the update has renamed the new binary over the running
+        // one, current_exe() names "<path> (deleted)", which does not exist.
+        assert_eq!(
+            binary_to_exec(std::path::PathBuf::from(
+                "/home/user/.local/bin/contextstream-mcp (deleted)"
+            )),
+            std::path::PathBuf::from("/home/user/.local/bin/contextstream-mcp")
+        );
+        assert_eq!(
+            binary_to_exec(std::path::PathBuf::from("/opt/cs/contextstream-mcp")),
+            std::path::PathBuf::from("/opt/cs/contextstream-mcp")
+        );
+    }
     use mcp_types::MCP_PROTOCOL_2024_11_05;
 
     #[test]

@@ -360,37 +360,7 @@ fn install_binary_impl(target_dir: &std::path::Path, report_success: bool) -> Re
     }
     drop(destination);
 
-    // macOS: clear quarantine and provenance xattrs, then ad-hoc codesign
-    #[cfg(target_os = "macos")]
-    {
-        let staged_str = staged.to_string_lossy().to_string();
-        // Remove all extended attributes
-        let _ = std::process::Command::new("xattr")
-            .args(["-cr", &staged_str])
-            .status();
-
-        // Explicitly remove com.apple.provenance (may fail if system-protected)
-        let _ = std::process::Command::new("xattr")
-            .args(["-d", "com.apple.provenance", &staged_str])
-            .status();
-
-        // Ad-hoc codesign to mark as trusted. Pass a stable identifier:
-        // without one codesign derives it from the staged file name
-        // (`.contextstream-mcp.contextstream.tmp.<pid>.0`), so every update
-        // produced a different signing identity and launchd, which caches the
-        // launch constraints of the registered sync bridge, then refused to
-        // start the job with EX_CONFIG (78) until it was re-registered.
-        let _ = std::process::Command::new("codesign")
-            .args([
-                "--sign",
-                "-",
-                "--force",
-                "--identifier",
-                "io.contextstream.mcp",
-                &staged_str,
-            ])
-            .status();
-    }
+    prepare_staged_binary(&staged);
 
     // Validate the complete staged executable before replacing the known-good
     // target. A corrupt copy or failed code signature can never take the
@@ -422,6 +392,42 @@ fn install_binary_impl(target_dir: &std::path::Path, report_success: bool) -> Re
     Ok(())
 }
 
+/// macOS: clear the quarantine and provenance xattrs of a staged binary, then
+/// ad-hoc codesign it, so Gatekeeper does not kill it when it runs.
+#[cfg(target_os = "macos")]
+fn prepare_staged_binary(staged: &Path) {
+    let staged_str = staged.to_string_lossy().to_string();
+    // Remove all extended attributes
+    let _ = std::process::Command::new("xattr")
+        .args(["-cr", &staged_str])
+        .status();
+
+    // Explicitly remove com.apple.provenance (may fail if system-protected)
+    let _ = std::process::Command::new("xattr")
+        .args(["-d", "com.apple.provenance", &staged_str])
+        .status();
+
+    // Ad-hoc codesign to mark as trusted. Pass a stable identifier:
+    // without one codesign derives it from the staged file name
+    // (`.contextstream-mcp.contextstream.tmp.<pid>.0`), so every update
+    // produced a different signing identity and launchd, which caches the
+    // launch constraints of the registered sync bridge, then refused to
+    // start the job with EX_CONFIG (78) until it was re-registered.
+    let _ = std::process::Command::new("codesign")
+        .args([
+            "--sign",
+            "-",
+            "--force",
+            "--identifier",
+            "io.contextstream.mcp",
+            &staged_str,
+        ])
+        .status();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn prepare_staged_binary(_staged: &Path) {}
+
 /// Install downloaded binary bytes at `target` the way the managed helper is
 /// installed: stage them beside it, make them executable, prove they run, then
 /// replace the target atomically. A failed or interrupted update therefore
@@ -429,6 +435,16 @@ fn install_binary_impl(target_dir: &std::path::Path, report_success: bool) -> Re
 /// that every hook would then fail on. Returns the version the new binary
 /// reports.
 pub fn install_binary_bytes(target: &Path, bytes: &[u8]) -> Result<String> {
+    install_binary_bytes_checked(target, bytes, |_| Ok(()))
+}
+
+/// [`install_binary_bytes`], where `accept` is given the version line the
+/// staged binary reports and can refuse it before anything is replaced.
+pub fn install_binary_bytes_checked(
+    target: &Path,
+    bytes: &[u8],
+    accept: impl FnOnce(&str) -> Result<()>,
+) -> Result<String> {
     use std::io::Write;
 
     let target_dir = target.parent().ok_or_else(|| {
@@ -469,9 +485,12 @@ pub fn install_binary_bytes(target: &Path, bytes: &[u8]) -> Result<String> {
         file.sync_all()
             .with_context(|| format!("Could not sync staged binary {}", staged.display()))?;
         drop(file);
-        verify_binary_runs(&staged).context(
+        prepare_staged_binary(&staged);
+        let version = verify_binary_runs(&staged).context(
             "The downloaded ContextStream binary failed validation; the existing binary was left untouched",
-        )
+        )?;
+        accept(&version)?;
+        Ok(version)
     })();
     let version = match staged_result {
         Ok(version) => version,
@@ -718,6 +737,18 @@ fn ensure_managed_binary_installed_with_report(report_success: bool) -> Result<P
             return Ok(target);
         }
     }
+    if let Some(newer) = newer_managed_copy(&target, mcp_types::config::VERSION) {
+        if report_success && !super::ui::is_quiet() {
+            eprintln!(
+                "{}{} Kept {} ({newer}): it is newer than this binary, v{}",
+                super::ui::GUTTER,
+                super::ui::ui().mark(super::ui::Mark::Ok),
+                target.display(),
+                mcp_types::config::VERSION
+            );
+        }
+        return Ok(target);
+    }
 
     let target_dir = target.parent().ok_or_else(|| {
         anyhow::anyhow!("Managed binary path has no parent: {}", target.display())
@@ -733,6 +764,29 @@ fn ensure_managed_binary_installed_with_report(report_success: bool) -> Result<P
         }
         Err(e) => Err(e),
     }
+}
+
+/// The version line of the copy at `target` when it reports a newer release
+/// than `running_version`: `update` may have put it there while an older copy
+/// comes first on the PATH, and that copy must not put its own version back.
+fn newer_managed_copy(target: &Path, running_version: &str) -> Option<String> {
+    fn release(text: &str) -> Option<(u64, u64, u64)> {
+        text.split_whitespace().find_map(|token| {
+            let mut parts = token.trim_start_matches('v').split('.');
+            let release = (
+                parts.next()?.parse().ok()?,
+                parts.next()?.parse().ok()?,
+                parts.next()?.parse().ok()?,
+            );
+            parts.next().is_none().then_some(release)
+        })
+    }
+    if !target.is_file() {
+        return None;
+    }
+    let running = release(running_version)?;
+    let reported = verify_binary_runs(target).ok()?;
+    (release(&reported)? > running).then_some(reported)
 }
 
 fn existing_binary_runs(target: &Path) -> bool {
@@ -5402,6 +5456,39 @@ mod tests {
         } else {
             std::env::remove_var("HOME");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_newer_managed_copy_is_never_replaced_by_an_older_binary() {
+        // `update` can leave a newer binary in ~/.contextstream/bin while an
+        // older copy comes first on the PATH; that copy's setup or
+        // update-hooks must not put its own older version back.
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let target = temp.path().join("contextstream-mcp");
+        assert_eq!(newer_managed_copy(&target, "1.0.151"), None);
+        let reports = |version: &str| {
+            std::fs::write(
+                &target,
+                format!("#!/bin/sh\necho 'contextstream-mcp {version}'\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        reports("1.0.152");
+        assert_eq!(
+            newer_managed_copy(&target, "1.0.151").as_deref(),
+            Some("contextstream-mcp 1.0.152")
+        );
+        assert_eq!(
+            newer_managed_copy(&target, "1.0.9").as_deref(),
+            Some("contextstream-mcp 1.0.152")
+        );
+        reports("1.0.151");
+        assert_eq!(newer_managed_copy(&target, "1.0.151"), None);
+        reports("1.0.150");
+        assert_eq!(newer_managed_copy(&target, "1.0.151"), None);
     }
 
     #[cfg(not(windows))]

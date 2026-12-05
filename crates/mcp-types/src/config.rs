@@ -11,6 +11,23 @@ pub const DEFAULT_API_URL: &str = "https://api.contextstream.io";
 /// MCP server version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The exit status of `contextstream-mcp update` when it installed nothing
+/// because the person has to act (a folder it may not write without
+/// `--sudo`, say), as opposed to a failure that may pass. The background
+/// auto-update does not run such an update again.
+pub const UPDATE_REFUSED_EXIT_CODE: i32 = 3;
+
+/// The exit status of `contextstream-mcp update` run as the auto-update of a
+/// server up to 1.0.151 (an `update --force` with no terminal and without
+/// [`SERVER_AUTO_UPDATE_ENV`]) when success would make that server remove the
+/// copy its PATH runs: the release is installed, or already was, and the
+/// person restarts the editor.
+pub const UPDATE_LEFT_FOR_RESTART_EXIT_CODE: i32 = 4;
+
+/// Set by a server on the `contextstream-mcp update --force` it runs as its
+/// own auto-update. An unmarked one with no terminal is an older server's.
+pub const SERVER_AUTO_UPDATE_ENV: &str = "CONTEXTSTREAM_SERVER_AUTO_UPDATE";
+
 /// The search limit setup writes into every client it configures: into a
 /// local server's `CONTEXTSTREAM_SEARCH_LIMIT` and a hosted client's
 /// `X-ContextStream-Search-Limit` header. A search that sees this value

@@ -24442,6 +24442,67 @@ mod strict_answer_tests {
         assert!(!checkout_is_clean(Some(&plain), true));
     }
 
+    /// A clean checkout is the index's only when its HEAD is the commit the
+    /// index holds: the API's `indexed_commit` when it says, else a branch
+    /// that is neither ahead of nor diverged from its upstream. A detached
+    /// HEAD, a branch with no upstream, or one with unpushed commits differs
+    /// from the index, clean or not (delta review, round 2, S1).
+    #[test]
+    fn a_clean_checkout_is_the_index_only_when_its_head_is_the_indexed_commit() {
+        let git = |folder: &std::path::Path, arguments: &[&str]| {
+            std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(arguments)
+                .current_dir(folder)
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let origin = temp.path().join("origin.git");
+        let work = temp.path().join("work");
+        if git(
+            temp.path(),
+            &["init", "-q", "--bare", origin.to_str().unwrap()],
+        )
+        .is_none()
+        {
+            return;
+        }
+        assert!(git(
+            temp.path(),
+            &["clone", "-q", origin.to_str().unwrap(), "work"]
+        )
+        .is_some());
+        std::fs::write(work.join("a.txt"), "one\n").unwrap();
+        assert!(git(&work, &["add", "a.txt"]).is_some());
+        assert!(git(&work, &["commit", "-qm", "one"]).is_some());
+        let head = git(&work, &["rev-parse", "HEAD"]).unwrap();
+        let folder = work.to_string_lossy().into_owned();
+        // Wait past the 2 s a read is kept, so each case reads git again.
+        let fresh = || std::thread::sleep(std::time::Duration::from_millis(2_100));
+
+        // The API names the indexed commit: HEAD must be it.
+        assert!(head_is_indexed_commit(&folder, Some(&head)));
+        assert!(!head_is_indexed_commit(&folder, Some("0123456789abcdef")));
+        // It does not: a branch with no upstream cannot be compared.
+        assert!(!head_is_indexed_commit(&folder, None));
+        fresh();
+        assert!(git(&work, &["push", "-q", "-u", "origin", "HEAD"]).is_some());
+        assert!(
+            head_is_indexed_commit(&folder, None),
+            "level with its upstream"
+        );
+        fresh();
+        std::fs::write(work.join("a.txt"), "two\n").unwrap();
+        assert!(git(&work, &["commit", "-qam", "two"]).is_some());
+        assert!(!head_is_indexed_commit(&folder, None), "an unpushed commit");
+        fresh();
+        assert!(git(&work, &["checkout", "-q", "--detach", &head]).is_some());
+        assert!(!head_is_indexed_commit(&folder, None), "a detached HEAD");
+    }
+
     /// Delta review of the answer-size branches, round 2. A clean checkout
     /// drops the note that the service did not confirm it searched this
     /// checkout's uncommitted changes, so "clean" must not come from a

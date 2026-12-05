@@ -12574,6 +12574,11 @@ fn checkout_is_clean(folder: Option<&str>, local_files_allowed: bool) -> bool {
         == Some(false)
 }
 
+/// Whether a checkout's HEAD is the commit the index holds (not decided yet).
+fn head_is_indexed_commit(_folder: &str, _indexed_commit: Option<&str>) -> bool {
+    true
+}
+
 /// The service did not say it searched the checkout the caller named.
 const CHECKOUT_UNCONFIRMED_NOTE: &str = "The service did not confirm it searched this checkout's uncommitted changes; these results come from the committed index.";
 

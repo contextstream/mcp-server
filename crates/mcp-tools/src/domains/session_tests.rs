@@ -142,14 +142,24 @@ fn the_auto_update_runs_the_binary_that_is_running() {
 }
 
 #[test]
-fn a_refusal_is_kept_for_the_next_process_of_this_version_for_a_day() {
+fn a_refusal_is_kept_for_the_next_process_of_this_binary_and_version_for_a_day() {
     let dir = tempfile::tempdir().expect("dir");
+    let binary = std::path::Path::new("/usr/local/bin/contextstream-mcp");
     let reason = "This contextstream-mcp runs from /usr/local/bin, but it belongs to root. To update the copy there with sudo, run: /usr/local/bin/contextstream-mcp update --sudo";
-    assert_eq!(stored_auto_update_refusal(dir.path()), None);
-    store_auto_update_refusal(dir.path(), reason);
+    assert_eq!(stored_auto_update_refusal(dir.path(), binary), None);
+    store_auto_update_refusal(dir.path(), binary, reason);
     assert_eq!(
-        stored_auto_update_refusal(dir.path()).as_deref(),
+        stored_auto_update_refusal(dir.path(), binary).as_deref(),
         Some(reason)
+    );
+    // Another copy of the same version (a server run from ~/.contextstream/bin,
+    // say) was not refused: its folder may be its own.
+    assert_eq!(
+        stored_auto_update_refusal(
+            dir.path(),
+            std::path::Path::new("/home/user/.contextstream/bin/contextstream-mcp")
+        ),
+        None
     );
 
     // Kept by another version, or more than a day ago: not this process's.
@@ -162,11 +172,11 @@ fn a_refusal_is_kept_for_the_next_process_of_this_version_for_a_day() {
         serde_json::from_str(&std::fs::read_to_string(&file).expect("read")).expect("json");
     kept["version"] = json!("0.0.1");
     std::fs::write(&file, kept.to_string()).expect("write");
-    assert_eq!(stored_auto_update_refusal(dir.path()), None);
+    assert_eq!(stored_auto_update_refusal(dir.path(), binary), None);
     kept["version"] = json!(mcp_types::config::VERSION);
     kept["at"] = json!(1);
     std::fs::write(&file, kept.to_string()).expect("write");
-    assert_eq!(stored_auto_update_refusal(dir.path()), None);
+    assert_eq!(stored_auto_update_refusal(dir.path(), binary), None);
 }
 
 #[test]

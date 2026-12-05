@@ -1838,7 +1838,11 @@ fn unix_now_secs() -> u64 {
 
 /// Keep a refusal in `contextstream_dir`, with this version and the time, so
 /// a new process's first `init` says it and does not run the update again.
-fn store_auto_update_refusal(contextstream_dir: &std::path::Path, reason: &str) {
+fn store_auto_update_refusal(
+    contextstream_dir: &std::path::Path,
+    _binary: &std::path::Path,
+    reason: &str,
+) {
     let kept = serde_json::json!({
         "version": mcp_types::config::VERSION,
         "reason": reason,
@@ -1854,7 +1858,10 @@ fn store_auto_update_refusal(contextstream_dir: &std::path::Path, reason: &str) 
 
 /// A refusal a process of this version kept in `contextstream_dir` less than
 /// a day ago.
-fn stored_auto_update_refusal(contextstream_dir: &std::path::Path) -> Option<String> {
+fn stored_auto_update_refusal(
+    contextstream_dir: &std::path::Path,
+    _binary: &std::path::Path,
+) -> Option<String> {
     let text = std::fs::read_to_string(contextstream_dir.join(AUTO_UPDATE_REFUSAL_FILE)).ok()?;
     let kept: serde_json::Value = serde_json::from_str(&text).ok()?;
     if kept.get("version").and_then(|value| value.as_str()) != Some(mcp_types::config::VERSION) {
@@ -1875,7 +1882,11 @@ fn remember_auto_update_refusal(reason: &str) {
         *kept = Some(reason.to_string());
     }
     if let Some(dir) = dirs::home_dir().map(|home| home.join(".contextstream")) {
-        store_auto_update_refusal(&dir, reason);
+        store_auto_update_refusal(
+            &dir,
+            &auto_update_binary(std::env::current_exe().ok()),
+            reason,
+        );
     }
 }
 
@@ -1887,7 +1898,12 @@ fn auto_update_refusal() -> Option<String> {
         .or_else(|| {
             dirs::home_dir()
                 .map(|home| home.join(".contextstream"))
-                .and_then(|dir| stored_auto_update_refusal(&dir))
+                .and_then(|dir| {
+                    stored_auto_update_refusal(
+                        &dir,
+                        &auto_update_binary(std::env::current_exe().ok()),
+                    )
+                })
         })
 }
 

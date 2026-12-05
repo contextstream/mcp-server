@@ -5,17 +5,23 @@
 //! A source check of every crate under `crates/` (their `src/`, outside test code, `src/bin/` and examples): no log
 //! macro (`trace!` to `error!`, `event!`, `span!` and the `*_span!` macros) and no `#[instrument]` takes a value from
 //! a query: a name in [`QUERY_NAMES`] (`input.query`, `raw_query`, `params.q`, `{query}` in a message, ...) or a
-//! `query.text`, nor a key made from one: a name in [`QUERY_KEY_NAMES`] (`cache_key`, `scope_hash`, ...) or a
-//! digest of a query (`digest(&req.query)`). A hash of a query and the fields beside it can be guessed back. Its
-//! length (`.chars().count()`, `.len()`) and whether there is one (`.is_some()`, `.is_empty()`) may be logged. It
-//! reads where a value comes from, so `query.workspace_id` is not a query and `query_chars = query.chars().count()` is
-//! allowed. Text a person wrote is kept out of logs at debug and trace too: someone may raise the level while looking
-//! into a problem.
+//! `query.text`; nor a key made from one: a name in [`QUERY_KEY_NAMES`] (`cache_key`, `scope_hash`, `key`, `hash`,
+//! ...) or a digest of a query (`digest(&req.query)`), since a hash of a query and the fields beside it can be
+//! guessed back; nor an API request's URL, path or body, a name in [`REQUEST_NAMES`] (`url`, `api_path`,
+//! `body_json`, ...), since a GET's query string and a body carry the query. Its length (`.chars().count()`,
+//! `.len()`) and whether there is one (`.is_some()`, `.is_empty()`) may be logged. It reads where a value comes
+//! from, so `query.workspace_id` is not a query and `query_chars = query.chars().count()` is allowed. Text a person
+//! wrote is kept out of logs at debug and trace too: someone may raise the level while looking into a problem.
 //!
-//! The second check: no `info!`, `warn!` or `error!` takes a local path, a name in [`PATH_NAMES`]
-//! (`folder_path`, `path_for_log`, `{path}` in a message, ...) or any `.display()`. Its length
-//! (`.chars().count()`, `.len()`, `.as_os_str().len()`) and its file name (`.file_name()`) may be
-//! logged. A path may still be logged at debug.
+//! The second check: no `info!`, `warn!`, `error!`, `event!` or span at info or above takes a local path: a name in
+//! [`PATH_NAMES`] or ending as one in [`PATH_ENDINGS`] does (`folder_path`, `local_root_abs`, `config_dir`, `{path}`
+//! in a message, ...), and so does any `.display()` or `.to_string_lossy()`. Its length (`.chars().count()`,
+//! `.len()`, `.as_os_str().len()`) and its file name (`.file_name()`) may be logged. A path may still be logged at
+//! debug.
+//!
+//! Both checks read names and methods, not types: a value under another name passes. To narrow that, a name a `let`
+//! binds to such a value counts as one in that `let`'s block: `let entry = &cache_key;`, `let q = input.query.clone();`,
+//! `let h = sha256_hex(&input.query);`, `let dir = Path::new(raw);`.
 
 use std::path::{Path, PathBuf};
 
@@ -48,11 +54,35 @@ const QUERY_KEY_NAMES: &[&str] = &[
     "query_digest",
     "query_sha256",
     "query_key",
+    "key",
+    "hash",
+    "digest",
+    "fingerprint",
 ];
 
-/// A name whose value is a query or a key made from one.
+/// Names whose value is an API request's URL, its path with the query string, or its body: a
+/// GET's query string and a body carry what someone searched with or asked.
+const REQUEST_NAMES: &[&str] = &[
+    "url",
+    "uri",
+    "full_url",
+    "request_url",
+    "api_path",
+    "body",
+    "body_json",
+    "request_body",
+    "payload",
+    "raw_body",
+    "json_body",
+];
+
+/// Values whose names say key or digest that come from no query: a studio question's fixed key and
+/// a delivery owner's digest.
+const NOT_FROM_A_QUERY: &[&str] = &["question.key", "owner.key.digest"];
+
+/// A name whose value is a query, a key made from one, or a request that carries one.
 fn from_query(name: &str) -> bool {
-    QUERY_NAMES.contains(&name) || QUERY_KEY_NAMES.contains(&name)
+    QUERY_NAMES.contains(&name) || QUERY_KEY_NAMES.contains(&name) || REQUEST_NAMES.contains(&name)
 }
 
 const LOG_MACROS: &[&str] = &[
@@ -104,50 +134,64 @@ fn production_sources() -> Vec<PathBuf> {
     out
 }
 
+/// The byte just past the comment, string (raw ones too) or char literal that starts at `i`, if one
+/// does.
+fn skip_literal(text: &[u8], i: usize) -> Option<usize> {
+    let ident_before = i > 0 && (text[i - 1].is_ascii_alphanumeric() || text[i - 1] == b'_');
+    if text[i] == b'r' && !ident_before {
+        let hashes = text[i + 1..]
+            .iter()
+            .take_while(|&&byte| byte == b'#')
+            .count();
+        if text.get(i + 1 + hashes) == Some(&b'"') {
+            let mut end = vec![b'"'];
+            end.extend(std::iter::repeat_n(b'#', hashes));
+            let body = i + 2 + hashes;
+            return Some(
+                text[body..]
+                    .windows(end.len())
+                    .position(|window| window == end.as_slice())
+                    .map_or(text.len(), |at| body + at + end.len()),
+            );
+        }
+    }
+    match text[i] {
+        b'/' if text.get(i + 1) == Some(&b'/') => Some(
+            text[i..]
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(text.len(), |at| i + at),
+        ),
+        b'/' if text.get(i + 1) == Some(&b'*') => Some(
+            text[i + 2..]
+                .windows(2)
+                .position(|window| window == b"*/")
+                .map_or(text.len(), |at| i + 2 + at + 2),
+        ),
+        b'"' => {
+            let mut j = i + 1;
+            while j < text.len() && text[j] != b'"' {
+                j += if text[j] == b'\\' { 2 } else { 1 };
+            }
+            Some((j + 1).min(text.len()))
+        }
+        b'\'' if i + 2 < text.len() && text[i + 2] == b'\'' => Some(i + 3),
+        b'\'' if i + 3 < text.len() && text[i + 1] == b'\\' && text[i + 3] == b'\'' => Some(i + 4),
+        _ => None,
+    }
+}
+
 /// The byte just past the bracket that closes the one at `open` (`(` or `{`), skipping comments, strings (raw ones
 /// too) and char literals.
 fn closing(text: &[u8], open: usize) -> usize {
     let (opening, closing) = (text[open], if text[open] == b'(' { b')' } else { b'}' });
     let (mut depth, mut i) = (0usize, open);
     while i < text.len() {
-        let ident_before = i > 0 && (text[i - 1].is_ascii_alphanumeric() || text[i - 1] == b'_');
-        if text[i] == b'r' && !ident_before {
-            let hashes = text[i + 1..]
-                .iter()
-                .take_while(|&&byte| byte == b'#')
-                .count();
-            if text.get(i + 1 + hashes) == Some(&b'"') {
-                let mut end = vec![b'"'];
-                end.extend(std::iter::repeat_n(b'#', hashes));
-                let body = i + 2 + hashes;
-                i = text[body..]
-                    .windows(end.len())
-                    .position(|window| window == end.as_slice())
-                    .map_or(text.len(), |at| body + at + end.len());
-                continue;
-            }
+        if let Some(next) = skip_literal(text, i) {
+            i = next;
+            continue;
         }
         match text[i] {
-            b'/' if text.get(i + 1) == Some(&b'/') => {
-                while i < text.len() && text[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if text.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < text.len() && !(text[i] == b'*' && text[i + 1] == b'/') {
-                    i += 1;
-                }
-                i += 1;
-            }
-            b'"' => {
-                i += 1;
-                while i < text.len() && text[i] != b'"' {
-                    i += if text[i] == b'\\' { 2 } else { 1 };
-                }
-            }
-            b'\'' if i + 2 < text.len() && text[i + 2] == b'\'' => i += 2,
-            b'\'' if i + 3 < text.len() && text[i + 1] == b'\\' && text[i + 3] == b'\'' => i += 3,
             byte if byte == opening => depth += 1,
             byte if byte == closing => {
                 depth -= 1;
@@ -160,6 +204,146 @@ fn closing(text: &[u8], open: usize) -> usize {
         i += 1;
     }
     text.len()
+}
+
+/// The first byte from `from` that is `stop` outside the brackets opened after `from`, or that
+/// closes a bracket opened before it, skipping comments, strings and char literals.
+fn scan_until(text: &[u8], from: usize, stop: u8) -> usize {
+    let (mut depth, mut i) = (0usize, from);
+    while i < text.len() {
+        if let Some(next) = skip_literal(text, i) {
+            i = next;
+            continue;
+        }
+        match text[i] {
+            b')' | b']' | b'}' if depth == 0 => return i,
+            byte if byte == stop && depth == 0 => return i,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    text.len()
+}
+
+/// A name a `let` binds to a value of one kind, and the part of the source it holds that value in:
+/// from the `let` to the end of its block.
+struct Bound<'a> {
+    name: &'a str,
+    from: usize,
+    to: usize,
+}
+
+/// Each `let` in `text` whose value is of the kind `kind` reads it as (`kind(value)`).
+fn bindings(text: &str, kind: fn(&str) -> bool) -> Vec<Bound<'_>> {
+    static LET: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let binding = LET.get_or_init(|| {
+        regex::Regex::new(r"\blet\s+(?:mut\s+)?([a-z_][a-z0-9_]*)\s*(?::[^=;]*)?=").unwrap()
+    });
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    for capture in binding.captures_iter(text) {
+        let (Some(whole), Some(name)) = (capture.get(0), capture.get(1)) else {
+            continue;
+        };
+        if bytes.get(whole.end()) == Some(&b'=') {
+            continue;
+        }
+        let end = scan_until(bytes, whole.end(), b';');
+        if kind(&text[whole.end()..end]) {
+            found.push(Bound {
+                name: name.as_str(),
+                from: whole.start(),
+                to: scan_until(bytes, end, b'}'),
+            });
+        }
+    }
+    found
+}
+
+/// The names `bound` holds at `at`.
+fn bound_at<'a>(bound: &[Bound<'a>], at: usize) -> Vec<&'a str> {
+    bound
+        .iter()
+        .filter(|binding| binding.from <= at && at < binding.to)
+        .map(|binding| binding.name)
+        .collect()
+}
+
+/// The whole dotted name `code` is, when `code` is that value itself: as it is, borrowed, or
+/// through a method that keeps it (`&cache_key`, `input.query.clone()`, `home.join("x")`).
+fn head_name(code: &str) -> Option<String> {
+    static HEAD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let head = HEAD.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"^\s*&?\s*(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*)*)",
+            r"(?:\s*\.\s*(?:clone|to_string|to_owned|as_str|as_deref|as_ref|trim|into_owned|",
+            r"to_path_buf|as_path|parent|join|with_extension|with_file_name|canonicalize|unwrap|",
+            r"unwrap_or_default|expect)\s*\((?:[^()]|\([^()]*\))*\))*\s*\??\s*$",
+        ))
+        .unwrap()
+    });
+    let capture = head.captures(code)?;
+    Some(capture[1].split_whitespace().collect())
+}
+
+/// `rhs` with every string literal emptied.
+fn without_literals(rhs: &str) -> String {
+    static LITERAL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let literal = LITERAL.get_or_init(|| regex::Regex::new(r#"(?s)"(?:[^"\\]|\\.)*""#).unwrap());
+    literal.replace_all(rhs, "\"\"").into_owned()
+}
+
+/// Whether a `let`'s value is a query, a key made from one, or a request that carries one: the
+/// name itself, a cache key or scope hash built for it, or a digest or `format!` that takes it.
+fn query_value(rhs: &str) -> bool {
+    static MADE: std::sync::OnceLock<[regex::Regex; 2]> = std::sync::OnceLock::new();
+    let [built, folded] = MADE.get_or_init(|| {
+        [
+            regex::Regex::new(r"^\s*&?\s*[\w:]*(?:cache_key\w*|scope_hash_for_\w*)\s*\(").unwrap(),
+            regex::Regex::new(
+                r"^\s*&?\s*(?:format!|[A-Za-z0-9_:]*(?:sha256|digest|hash|fnv)[A-Za-z0-9_]*\s*\()",
+            )
+            .unwrap(),
+        ]
+    });
+    let code = without_literals(rhs);
+    let named = head_name(&code).is_some_and(|name| {
+        !NOT_FROM_A_QUERY.contains(&name.as_str()) && from_query(last_segment(&name))
+    });
+    let folds_a_query = folded.is_match(&code) && !query_values(rhs, &[]).is_empty();
+    named || built.is_match(&code) || folds_a_query
+}
+
+/// The last segment of a dotted name (`query` of `input.query`).
+fn last_segment(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or_default()
+}
+
+/// Whether a `let`'s value is a local path: a path name itself, or a path made by a constructor.
+fn path_value(rhs: &str) -> bool {
+    static MADE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let made = MADE.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"^\s*&?\s*(?:std::path::)?(?:Path::new|PathBuf::from|std::env::current_dir|",
+            r"env::current_dir|dirs::home_dir|home_dir|dirs::config_dir|dirs::data_dir)\s*\(",
+        ))
+        .unwrap()
+    });
+    let code = without_literals(rhs);
+    let named = head_name(&code).is_some_and(|name| names_a_path(last_segment(&name)));
+    named || made.is_match(&code)
+}
+
+/// The arguments of a log macro after a leading `target: ...,`, where an `event!` names its level.
+fn after_target(arguments: &str) -> &str {
+    let leveled = arguments.trim_start();
+    let leveled = match leveled.strip_prefix("target:") {
+        Some(rest) => rest.split_once(',').map_or(rest, |(_, after)| after),
+        None => leveled,
+    };
+    leveled.trim_start().trim_start_matches("tracing::")
 }
 
 /// The byte ranges of `#[cfg(test)]` items with a body.
@@ -190,8 +374,9 @@ fn test_regions(text: &str) -> Vec<(usize, usize)> {
     regions
 }
 
-/// Each query value `arguments` (a log macro's or `#[instrument(fields(..))]`'s) takes.
-fn query_values(arguments: &str) -> Vec<String> {
+/// Each query value `arguments` (a log macro's or `#[instrument(fields(..))]`'s) takes, a name in
+/// `bound` counting as one.
+fn query_values(arguments: &str, bound: &[&str]) -> Vec<String> {
     use std::sync::OnceLock;
     static PATTERNS: OnceLock<[regex::Regex; 5]> = OnceLock::new();
     let [literal, field_name, length, path, inline] = PATTERNS.get_or_init(|| {
@@ -212,7 +397,7 @@ fn query_values(arguments: &str) -> Vec<String> {
     let mut found = Vec::new();
     for message in literal.find_iter(arguments) {
         for capture in inline.captures_iter(message.as_str()) {
-            if from_query(&capture[1]) {
+            if from_query(&capture[1]) || bound.contains(&&capture[1]) {
                 found.push(format!("{{{}}}", &capture[1]));
             }
         }
@@ -242,8 +427,13 @@ fn query_values(arguments: &str) -> Vec<String> {
         let query_text = segments.len() >= 2
             && segments[segments.len() - 2] == "query"
             && segments[segments.len() - 1] == "text";
-        if query_text || field.is_some_and(|field| from_query(field)) {
-            found.push(value.as_str().split_whitespace().collect());
+        let shown: String = value.as_str().split_whitespace().collect();
+        if NOT_FROM_A_QUERY.contains(&shown.as_str()) {
+            continue;
+        }
+        let named = field.is_some_and(|f| from_query(f) || bound.contains(&f.as_str()));
+        if query_text || named {
+            found.push(shown);
         }
     }
     found
@@ -260,6 +450,7 @@ fn query_text_logged(text: &str) -> Vec<String> {
             .any(|(start, end)| (*start..*end).contains(&at))
     };
     let line_of = |at: usize| text[..at].matches('\n').count() + 1;
+    let bound = bindings(text, query_value);
     let mut found = Vec::new();
     for (bang, _) in text.match_indices("!(") {
         let start = text[..bang]
@@ -272,16 +463,10 @@ fn query_text_logged(text: &str) -> Vec<String> {
         let close = closing(bytes, bang + 1);
         let arguments = &text[bang + 2..close.saturating_sub(1)];
         // `event!(target: "...", Level::INFO, ...)`: the level follows the target.
-        let leveled = arguments.trim_start();
-        let leveled = match leveled.strip_prefix("target:") {
-            Some(rest) => rest.split_once(',').map_or(rest, |(_, after)| after),
-            None => leveled,
-        };
-        let leveled = leveled.trim_start().trim_start_matches("tracing::");
-        if matches!(name, "event" | "span") && !leveled.starts_with("Level::") {
+        if matches!(name, "event" | "span") && !after_target(arguments).starts_with("Level::") {
             continue;
         }
-        for value in query_values(arguments) {
+        for value in query_values(arguments, &bound_at(&bound, bang)) {
             found.push(format!("{}: {name}! takes {value}", line_of(bang)));
         }
     }
@@ -316,7 +501,7 @@ fn query_text_logged(text: &str) -> Vec<String> {
         }
         if let Some(fields) = arguments.find("fields(") {
             let end = closing(arguments.as_bytes(), fields + 6);
-            for value in query_values(&arguments[fields + 7..end - 1]) {
+            for value in query_values(&arguments[fields + 7..end - 1], &bound_at(&bound, at)) {
                 found.push(format!("{}: #[instrument] records {value}", line_of(at)));
             }
         }
@@ -360,34 +545,65 @@ const PATH_NAMES: &[&str] = &[
     "cwd",
     "checkout_root",
     "local_root",
+    "local_root_abs",
+    "file_path",
+    "dir",
+    "project_path",
+    "home",
+    "home_dir",
+    "abs_path",
+    "full_path",
+    "repo_root",
+    "workspace_root",
 ];
 
-/// The log macros that write at info or above.
-const INFO_OR_ABOVE: &[&str] = &["info", "warn", "error"];
+/// Name endings that say a value is a path.
+const PATH_ENDINGS: &[&str] = &["_path", "_dir", "_root", "_folder"];
 
-/// Each path value `arguments` (an `info!`, `warn!` or `error!` call's) takes.
-fn path_values(arguments: &str) -> Vec<String> {
+/// A name whose value is a local path.
+fn names_a_path(name: &str) -> bool {
+    PATH_NAMES.contains(&name) || PATH_ENDINGS.iter().any(|ending| name.ends_with(ending))
+}
+
+/// The log macros that write at info or above.
+const INFO_OR_ABOVE: &[&str] = &["info", "warn", "error", "info_span", "warn_span", "error_span"];
+
+/// Whether the log macro `name`, called with `arguments`, writes at info or above: `event!` and
+/// `span!` name their level first.
+fn at_info_or_above(name: &str, arguments: &str) -> bool {
+    let level = after_target(arguments);
+    let levels = ["Level::INFO", "Level::WARN", "Level::ERROR"];
+    INFO_OR_ABOVE.contains(&name)
+        || (matches!(name, "event" | "span") && levels.iter().any(|l| level.starts_with(l)))
+}
+
+/// Each path value `arguments` (a log call's at info or above) takes, a name in `bound` counting
+/// as one.
+fn path_values(arguments: &str, bound: &[&str]) -> Vec<String> {
     use std::sync::OnceLock;
-    static PATTERNS: OnceLock<[regex::Regex; 5]> = OnceLock::new();
-    let [literal, field_name, length, path, inline] = PATTERNS.get_or_init(|| {
+    static PATTERNS: OnceLock<[regex::Regex; 6]> = OnceLock::new();
+    let [literal, field_name, length, path, inline, shows] = PATTERNS.get_or_init(|| {
+        let call = r"(?:\s*\([^()]*\))?";
+        let name = format!(r"[A-Za-z_]\w*{call}(?:\s*\.\s*[A-Za-z_]\w*{call})*");
         [
             regex::Regex::new(r#"(?s)"(?:[^"\\]|\\.)*""#).unwrap(),
             regex::Regex::new(r"\b[A-Za-z_][A-Za-z0-9_.]*\s*=([^=]|$)").unwrap(),
-            regex::Regex::new(
-                r"(?:[A-Za-z_][A-Za-z0-9_.]*\.as_os_str\(\)\.len\(\))|(?:[A-Za-z_][A-Za-z0-9_.]*\.file_name\(\)(?:\.[a-z_]+\(\))*)|(?:[A-Za-z_][A-Za-z0-9_.]*(?:\.(?:as_str|as_deref|trim)\(\))*\.(?:len|is_empty|is_some|is_none)\(\))|(?:[A-Za-z_][A-Za-z0-9_.]*(?:\.(?:as_str|as_deref|trim)\(\))*\.chars\(\)\.count\(\))",
-            )
+            regex::Regex::new(&format!(
+                r"(?:{name}\.as_os_str\(\)\.len\(\))|(?:{name}\.file_name\(\)(?:\.[a-z_]+\(\))*)|(?:[A-Za-z_][A-Za-z0-9_.]*(?:\.(?:as_str|as_deref|trim)\(\))*\.(?:len|is_empty|is_some|is_none)\(\))|(?:[A-Za-z_][A-Za-z0-9_.]*(?:\.(?:as_str|as_deref|trim)\(\))*\.chars\(\)\.count\(\))",
+            ))
             .unwrap(),
             regex::Regex::new(
-                r"[A-Za-z_][A-Za-z0-9_]*(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*(?:\(\))?)*",
+                r"[A-Za-z_][A-Za-z0-9_]*(?:\(\))?(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*(?:\(\))?)*",
             )
             .unwrap(),
             regex::Regex::new(r"\{([A-Za-z_][A-Za-z0-9_]*)(?::[^}]*)?\}").unwrap(),
+            regex::Regex::new(r"\.\s*(?:display|to_string_lossy)\s*\(\s*\)").unwrap(),
         ]
     });
     let mut found = Vec::new();
     for message in literal.find_iter(arguments) {
         for capture in inline.captures_iter(message.as_str()) {
-            if PATH_NAMES.contains(&&capture[1]) {
+            if names_a_path(&capture[1]) || bound.contains(&&capture[1]) {
                 found.push(format!("{{{}}}", &capture[1]));
             }
         }
@@ -395,6 +611,7 @@ fn path_values(arguments: &str) -> Vec<String> {
     let code = literal.replace_all(arguments, "\"\"");
     let code = field_name.replace_all(&code, "$1");
     let code = length.replace_all(&code, "0");
+    let mut flagged = Vec::new();
     for value in path.find_iter(&code) {
         let before = code[..value.start()].trim_end();
         let after = code[value.end()..].trim_start();
@@ -409,19 +626,33 @@ fn path_values(arguments: &str) -> Vec<String> {
         if after.starts_with('(') {
             segments.pop();
         }
-        let shown = segments.iter().any(|segment| segment == "display()");
+        let shown = segments
+            .iter()
+            .any(|segment| matches!(segment.as_str(), "display()" | "to_string_lossy()"));
         let field = segments
             .iter()
             .rev()
             .find(|segment| !segment.ends_with("()"));
-        if shown || field.is_some_and(|field| PATH_NAMES.contains(&field.as_str())) {
+        let named = field.is_some_and(|f| names_a_path(f) || bound.contains(&f.as_str()));
+        if shown || named {
+            flagged.push(value.range());
             found.push(value.as_str().split_whitespace().collect());
+        }
+    }
+    // A `.display()` or `.to_string_lossy()` after a call (`home.join("x").display()`), which no
+    // value above holds.
+    for method in shows.find_iter(&code) {
+        let held = flagged
+            .iter()
+            .any(|value| value.start < method.end() && method.start() < value.end);
+        if !held {
+            found.push(method.as_str().split_whitespace().collect());
         }
     }
     found
 }
 
-/// Every `info!`, `warn!` or `error!` outside test code in `text` that takes a local path, as
+/// Every log call at info or above outside test code in `text` that takes a local path, as
 /// `line: what`.
 fn paths_logged(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
@@ -432,18 +663,22 @@ fn paths_logged(text: &str) -> Vec<String> {
             .any(|(start, end)| (*start..*end).contains(&at))
     };
     let line_of = |at: usize| text[..at].matches('\n').count() + 1;
+    let bound = bindings(text, path_value);
     let mut found = Vec::new();
     for (bang, _) in text.match_indices("!(") {
         let start = text[..bang]
             .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .map_or(0, |at| at + 1);
         let name = &text[start..bang];
-        if !INFO_OR_ABOVE.contains(&name) || in_test(bang) {
+        if in_test(bang) {
             continue;
         }
         let close = closing(bytes, bang + 1);
         let arguments = &text[bang + 2..close.saturating_sub(1)];
-        for value in path_values(arguments) {
+        if !at_info_or_above(name, arguments) {
+            continue;
+        }
+        for value in path_values(arguments, &bound_at(&bound, bang)) {
             found.push(format!("{}: {name}! takes {value}", line_of(bang)));
         }
     }

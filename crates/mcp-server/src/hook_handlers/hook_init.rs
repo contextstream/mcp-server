@@ -810,8 +810,62 @@ mod tests {
         assert!(!path.exists(), "{path:?}");
     }
 
+    /// A socket file at `path` that nobody listens on, as a server killed by a
+    /// signal leaves one: bound, never listened on, and closed. (A listener
+    /// bound and dropped here would not do: a process another test forks at
+    /// that moment holds a copy of it until it runs its program, and the
+    /// socket answers connections meanwhile.)
+    #[cfg(unix)]
+    fn dead_socket(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+
+        let bytes = path.as_os_str().as_bytes();
+        // SAFETY: a plain socket, bound to an address that holds the whole
+        // path and its terminating zero, and closed.
+        unsafe {
+            let socket = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+            assert!(socket >= 0, "{}", std::io::Error::last_os_error());
+            let mut address: libc::sockaddr_un = std::mem::zeroed();
+            address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            assert!(bytes.len() < address.sun_path.len(), "{path:?}");
+            for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
+                *slot = *byte as libc::c_char;
+            }
+            let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+            let bound = libc::bind(
+                socket,
+                (&address as *const libc::sockaddr_un).cast(),
+                length as libc::socklen_t,
+            );
+            let error = std::io::Error::last_os_error();
+            libc::close(socket);
+            assert_eq!(bound, 0, "{path:?}: {error}");
+        }
+    }
+
+    /// Set `path`'s modification time `age` in the past, without opening the
+    /// file (a socket file cannot be opened).
+    #[cfg(unix)]
+    fn backdate(path: &Path, age: Duration) {
+        use std::os::unix::ffi::OsStrExt;
+
+        let since = (std::time::SystemTime::now() - age)
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970");
+        let time = libc::timespec {
+            tv_sec: since.as_secs() as libc::time_t,
+            tv_nsec: since.subsec_nanos() as _,
+        };
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("a path");
+        // SAFETY: a NUL-terminated path and two timespecs that outlive the call.
+        let set =
+            unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), [time, time].as_ptr(), 0) };
+        assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+    }
+
     /// A starting server removes the sockets servers killed by a signal left,
-    /// and nothing else.
+    /// at least a minute old, and nothing else. Each file's age and state are
+    /// set, never left to the timing of the test or of the tests beside it.
     #[cfg(unix)]
     #[test]
     fn a_starting_server_removes_only_the_sockets_nobody_listens_on() {
@@ -819,22 +873,28 @@ mod tests {
         let directory = home.path().join(".contextstream").join("run");
         std::fs::create_dir_all(&directory).unwrap();
         let at = |name: &str| directory.join(name);
-        // A server killed by a signal: its socket refuses connections.
-        drop(std::os::unix::net::UnixListener::bind(at("hook-init-dead.sock")).unwrap());
-        // A server still running.
+        let old = DEAD_SOCKET_AGE * 2;
+        // A server killed by a signal two minutes ago: its socket refuses
+        // connections, and it is old enough.
+        dead_socket(&at("hook-init-dead.sock"));
+        backdate(&at("hook-init-dead.sock"), old);
+        // One killed a moment ago, or still starting: too young.
+        dead_socket(&at("hook-init-young.sock"));
+        // A server still running, started two minutes ago.
         let _live = std::os::unix::net::UnixListener::bind(at("hook-init-live.sock")).unwrap();
+        backdate(&at("hook-init-live.sock"), old);
         // The starting server's own, another program's socket, and a file.
-        drop(std::os::unix::net::UnixListener::bind(at("hook-init-own.sock")).unwrap());
-        drop(std::os::unix::net::UnixListener::bind(at("other.sock")).unwrap());
+        for other in ["hook-init-own.sock", "other.sock"] {
+            dead_socket(&at(other));
+            backdate(&at(other), old);
+        }
         std::fs::write(at("hook-init-file.sock"), "").unwrap();
+        backdate(&at("hook-init-file.sock"), old);
 
-        // Too young to be a killed server's: kept.
         prune_dead_sockets(&directory, &at("hook-init-own.sock"), DEAD_SOCKET_AGE);
-        assert!(at("hook-init-dead.sock").exists());
-
-        prune_dead_sockets(&directory, &at("hook-init-own.sock"), Duration::ZERO);
         assert!(!at("hook-init-dead.sock").exists());
         for kept in [
+            "hook-init-young.sock",
             "hook-init-live.sock",
             "hook-init-own.sock",
             "other.sock",

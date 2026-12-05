@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **A cached answer goes only to the person it was read for.** On the hosted gateway, `memory(action="list_events")` kept its first page in the regional warm cache under the workspace and project alone, and `graph_related` kept its answer under the workspace, project and node. Both answers hold what their caller may read, such as their own personal events and the events of the projects open to them, so the cache could give them to another member of the workspace asking the same within 30 seconds (2 minutes for `graph_related`). Every answer is now kept under its reader's own key, and not kept at all for a caller the gateway cannot name. That includes code-graph answers, which differ by reader too: the API takes the graph tier from each caller's plan, so a shared answer could reach a reader the API would refuse. `list_events` also keys its page by the type and limit asked for, so the list of every type is no longer answered with an earlier list of one type.
+- **A cached code-graph answer is the answer to the same request only.** `graph_unused_code` was kept without its `element_type`, `limit` and `offset`, `graph_circular_dependencies` without its `limit` and `offset`, `graph_call_path` without its `max_depth` and `source_type`, and `graph_impact` without its `change_type` and `target_type`, so a request could be given the cached answer to another. Each is now kept with every parameter that changes its answer.
+- **A request with both an API key and a token is cached for the key.** The API is asked with the key, but the hosted gateway kept such a request's answers, and its access checks, for the token's subject, whose later requests with the token alone could be given them.
+
 ## 1.0.150
 
 - **An index request that started no job says why.** When the API started no job, `project(action="index")` on the hosted gateway, and `projects_index`, answered only "Index job requires_repository_reconnect for project <id>." (or `requires_sync_bridge`). They now show what the API says to do, such as "Reconnect GitHub to refresh <repo> into the hosted index.", or the sync bridge's setup steps. A job the API started still names its status.

@@ -116,9 +116,13 @@ impl ToolHandler for GraphRelatedTool {
 
         // Cache (workspace, project, node, depth, relation_types) in
         // RelatedNodes (2-min TTL). Lookup hard-capped at 50ms; miss
-        // = primary unchanged.
+        // = primary unchanged. The API answers with the knowledge nodes
+        // its caller may read (their own personal nodes, the projects
+        // open to them), so the answer is kept for its reader only: the
+        // warm cache keys it by `user_scope`.
         let cache_depth = input.max_depth;
         let cache_relations = input.relation_types.clone();
+        let reader = crate::domains::atlas_warm_cache::current_user_scope_token();
         let cached_related = if let Some(ws) = scope.workspace_id {
             let fed_scope = mcp_types::atlas_layer::AtlasFederationScope {
                 workspace_id: ws,
@@ -130,7 +134,7 @@ impl ToolHandler for GraphRelatedTool {
                     cache_depth,
                     cache_relations.as_deref(),
                 ),
-                user_scope: None,
+                user_scope: reader.clone(),
             };
             crate::domains::atlas_warm_cache::try_lookup_accelerated(
                 &self.client,
@@ -161,7 +165,7 @@ impl ToolHandler for GraphRelatedTool {
                         cache_depth,
                         cache_relations.as_deref(),
                     ),
-                    user_scope: None,
+                    user_scope: reader,
                 };
                 crate::domains::atlas_warm_cache::put_accelerated_in_background(
                     self.acceleration_layer.clone(),
@@ -397,7 +401,7 @@ impl ToolHandler for GraphDependenciesTool {
                     cache_depth,
                     cache_transitive,
                 ),
-                user_scope: None,
+                user_scope: crate::domains::atlas_warm_cache::current_user_scope_token(),
             };
             crate::domains::atlas_warm_cache::try_lookup_accelerated(
                 &self.client,
@@ -431,7 +435,7 @@ impl ToolHandler for GraphDependenciesTool {
                         cache_depth,
                         cache_transitive,
                     ),
-                    user_scope: None,
+                    user_scope: crate::domains::atlas_warm_cache::current_user_scope_token(),
                 };
                 crate::domains::atlas_warm_cache::put_accelerated_in_background(
                     self.acceleration_layer.clone(),
@@ -656,10 +660,18 @@ impl ToolHandler for GraphImpactTool {
         };
 
         // A8b: try the regional warm cache for this exact (workspace,
-        // project, target_id) tuple. graph_impact is variable-length
-        // relationship storage; cache hit serves <30ms vs primary's variable spike.
-        // Lookup hard-capped at 50ms; cache miss = primary unchanged.
-        let cache_target = input.target_id.clone();
+        // project, target and every parameter the API is sent) request, for
+        // this reader. graph_impact is variable-length relationship storage;
+        // cache hit serves <30ms vs primary's variable spike. Lookup
+        // hard-capped at 50ms; cache miss = primary unchanged.
+        let cache_target = crate::domains::atlas_warm_cache::graph_query_target(
+            &params.target_id,
+            &[
+                ("element_name", Some(params.element_name.as_str())),
+                ("target_type", params.target_type.as_deref()),
+                ("change_type", params.change_type.as_deref()),
+            ],
+        );
         let cached_impact = if let Some(ws) = scope.workspace_id {
             let fed_scope = mcp_types::atlas_layer::AtlasFederationScope {
                 workspace_id: ws,
@@ -670,7 +682,7 @@ impl ToolHandler for GraphImpactTool {
                     "impact",
                     &cache_target,
                 ),
-                user_scope: None,
+                user_scope: crate::domains::atlas_warm_cache::current_user_scope_token(),
             };
             crate::domains::atlas_warm_cache::try_lookup_accelerated(
                 &self.client,
@@ -701,7 +713,7 @@ impl ToolHandler for GraphImpactTool {
                         "impact",
                         &cache_target,
                     ),
-                    user_scope: None,
+                    user_scope: crate::domains::atlas_warm_cache::current_user_scope_token(),
                 };
                 crate::domains::atlas_warm_cache::put_accelerated_in_background(
                     self.acceleration_layer.clone(),
@@ -2180,11 +2192,20 @@ impl GraphTool {
                     max_depth: input.max_depth,
                 };
 
-                // A8b: warm-cache lookup keyed by source→target pair
-                let cache_target = format!(
-                    "{}->{}",
-                    source_id,
-                    input.target_id.as_deref().unwrap_or("_any")
+                // A8b: warm-cache lookup keyed by the source→target pair and
+                // every parameter the API is sent, for this reader.
+                let max_depth = params.max_depth.map(|depth| depth.to_string());
+                let cache_target = crate::domains::atlas_warm_cache::graph_query_target(
+                    &format!(
+                        "{}->{}",
+                        source_id,
+                        input.target_id.as_deref().unwrap_or("_any")
+                    ),
+                    &[
+                        ("source_type", Some(params.source_type.as_str())),
+                        ("target_type", params.target_type.as_deref()),
+                        ("max_depth", max_depth.as_deref()),
+                    ],
                 );
                 let cached = if let Some(ws) = scope.workspace_id {
                     let fed_scope = mcp_types::atlas_layer::AtlasFederationScope {
@@ -2196,7 +2217,7 @@ impl GraphTool {
                             "call_path",
                             &cache_target,
                         ),
-                user_scope: None,
+                user_scope: crate::domains::atlas_warm_cache::current_user_scope_token(),
                     };
                     crate::domains::atlas_warm_cache::try_lookup_accelerated(
                         &self.client,
@@ -2227,7 +2248,7 @@ impl GraphTool {
                                     "call_path",
                                     &cache_target,
                                 ),
-                user_scope: None,
+                user_scope: crate::domains::atlas_warm_cache::current_user_scope_token(),
                         };
                         crate::domains::atlas_warm_cache::put_accelerated_in_background(
                             self.acceleration_layer.clone(),
@@ -2310,8 +2331,14 @@ impl GraphTool {
                 )
                 .await?;
 
-                // A8b: workspace-wide query — cache key uses the
-                // `_workspace` sentinel target.
+                // A8b: workspace-wide query, for this reader: the key holds the
+                // `_workspace` sentinel target and the page asked for.
+                let page_limit = input.limit.map(|limit| limit.to_string());
+                let page_offset = input.offset.map(|offset| offset.to_string());
+                let workspace_target = crate::domains::atlas_warm_cache::graph_query_target(
+                    "_workspace",
+                    &[("limit", page_limit.as_deref()), ("offset", page_offset.as_deref())],
+                );
                 let cached = if let Some(ws) = scope.workspace_id {
                     let fed_scope = mcp_types::atlas_layer::AtlasFederationScope {
                         workspace_id: ws,
@@ -2320,9 +2347,9 @@ impl GraphTool {
                             ws,
                             scope.project_id,
                             "circular_dependencies",
-                            "_workspace",
+                            &workspace_target,
                         ),
-                user_scope: None,
+                user_scope: crate::domains::atlas_warm_cache::current_user_scope_token(),
                     };
                     crate::domains::atlas_warm_cache::try_lookup_accelerated(
                         &self.client,
@@ -2366,9 +2393,9 @@ impl GraphTool {
                                     ws,
                                     scope.project_id,
                                     "circular_dependencies",
-                                    "_workspace",
+                                    &workspace_target,
                                 ),
-                user_scope: None,
+                user_scope: crate::domains::atlas_warm_cache::current_user_scope_token(),
                         };
                         crate::domains::atlas_warm_cache::put_accelerated_in_background(
                             self.acceleration_layer.clone(),
@@ -2450,8 +2477,18 @@ impl GraphTool {
                 )
                 .await?;
 
-                // A8b: workspace-wide query — cache key uses the
-                // `_workspace` sentinel target.
+                // A8b: workspace-wide query, for this reader: the key holds the
+                // `_workspace` sentinel target, the element type and the page.
+                let page_limit = input.limit.map(|limit| limit.to_string());
+                let page_offset = input.offset.map(|offset| offset.to_string());
+                let workspace_target = crate::domains::atlas_warm_cache::graph_query_target(
+                    "_workspace",
+                    &[
+                        ("element_type", input.element_type.as_deref()),
+                        ("limit", page_limit.as_deref()),
+                        ("offset", page_offset.as_deref()),
+                    ],
+                );
                 let cached = if let Some(ws) = scope.workspace_id {
                     let fed_scope = mcp_types::atlas_layer::AtlasFederationScope {
                         workspace_id: ws,
@@ -2460,9 +2497,9 @@ impl GraphTool {
                             ws,
                             scope.project_id,
                             "unused_code",
-                            "_workspace",
+                            &workspace_target,
                         ),
-                user_scope: None,
+                user_scope: crate::domains::atlas_warm_cache::current_user_scope_token(),
                     };
                     crate::domains::atlas_warm_cache::try_lookup_accelerated(
                         &self.client,
@@ -2507,9 +2544,9 @@ impl GraphTool {
                                     ws,
                                     scope.project_id,
                                     "unused_code",
-                                    "_workspace",
+                                    &workspace_target,
                                 ),
-                user_scope: None,
+                user_scope: crate::domains::atlas_warm_cache::current_user_scope_token(),
                         };
                         crate::domains::atlas_warm_cache::put_accelerated_in_background(
                             self.acceleration_layer.clone(),

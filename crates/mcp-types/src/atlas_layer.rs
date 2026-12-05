@@ -544,9 +544,10 @@ pub enum AtlasWarmCacheKind {
     /// Pre-computed `context()` bundles, keyed by workspace + intent
     /// bucket + hot-paths hash. Refreshed by `pipeline-context-prewarm`.
     Context,
-    /// Rolling 24h tail of memory events per workspace, denormalised
-    /// for `memory(list_events)`. Refreshed by
-    /// `pipeline-memory-events-hot`.
+    /// The first page of `memory(list_events)` as one reader was given
+    /// it, for one request (type and limit). The API answers a listing
+    /// with what its caller may read, so a page is never another
+    /// reader's (see [`AtlasWarmCacheKind::same_for_every_reader`]).
     MemoryEventsHot,
     /// Per-workspace subgraph snapshot for variable-length relationship storage
     /// queries (impact/call_path/circular_dependencies/unused_code).
@@ -560,9 +561,11 @@ pub enum AtlasWarmCacheKind {
     /// the right shape. No refresh trigger; populated lazily by the
     /// binary's write-back on a primary-call success.
     DependencyResult,
-    /// Per-node "related code" traversal results for `graph_related`.
-    /// Keyed by workspace + project + node_id + max_depth +
-    /// relation_types. Same agentic-burst access pattern as
+    /// Per-node traversal results for `graph_related`, which reads the
+    /// knowledge graph: the API answers it with the nodes its caller may
+    /// read (their own personal nodes, the projects open to them), so it
+    /// is kept per reader. Keyed by workspace + project + node_id +
+    /// max_depth + relation_types. Same agentic-burst access pattern as
     /// DependencyResult but with a different return shape (nodes +
     /// edges arrays vs dependencies + reverse_dependencies), so kept
     /// in its own collection for separate observability and to avoid
@@ -685,6 +688,23 @@ impl AtlasWarmCacheKind {
             Self::HandoffsHot => "handoffs_hot_bundles",
             Self::IncidentsHot => "incidents_hot_bundles",
         }
+    }
+
+    /// Whether an answer of this kind is the same for every caller who may
+    /// read its scope, so that one row could serve them all. None is, so the
+    /// warm cache keeps every answer under its reader's own key:
+    /// - memory, decisions, lessons, docs, the knowledge graph (`graph_related`)
+    ///   and the rest are answered per reader: their own personal items, the
+    ///   projects open to them;
+    /// - even the code graph's answers differ by reader: the API takes the graph
+    ///   tier from each caller's own plan (a demo workspace gives it per user),
+    ///   refuses some queries below the full tier and builds others differently,
+    ///   so a shared row would give one reader an answer the API refuses another.
+    ///
+    /// A kind is listed here only when its answer depends on nothing about who
+    /// asks.
+    pub fn same_for_every_reader(&self) -> bool {
+        false
     }
 
     /// True for cache rows derived from the relationship storage project graph.

@@ -164,12 +164,37 @@ pub async fn try_lookup_accelerated(
     try_lookup(atlas_layer, kind, scope, primary_baseline_ms).await
 }
 
+/// The key an answer is kept under in the shared warm cache: one store for every gateway of
+/// a region, read and written under the gateway's own token, that gives a row to any lookup
+/// naming its key. An answer that depends on who reads it (every kind today:
+/// [`AtlasWarmCacheKind::same_for_every_reader`]) is kept under its reader's key, never under
+/// its scope's alone, and is not kept at all without a reader. A kind whose answer depends
+/// on nothing about who asks would be kept for its project only.
+fn shared_store_cache_key(
+    kind: AtlasWarmCacheKind,
+    scope: &AtlasFederationScope,
+) -> Option<String> {
+    if kind.same_for_every_reader() {
+        return scope.project_id.map(|_| scope.scope_hash.clone());
+    }
+    let reader = scope
+        .user_scope
+        .as_deref()
+        .filter(|reader| !reader.is_empty())?;
+    Some(format!(
+        "{}:reader:{}",
+        scope.scope_hash,
+        super::search::sha256_hex_bytes(reader.as_bytes())
+    ))
+}
+
 async fn try_acceleration_lookup(
     acceleration_layer: &AccelerationLayer,
     kind: AtlasWarmCacheKind,
     scope: &AtlasFederationScope,
 ) -> Option<CachedBundle> {
     let provider = acceleration_layer.warm_cache()?;
+    let cache_key = shared_store_cache_key(kind, scope)?;
     let (scope_type, scope_id) = read_model_scope_for_federation(scope)?;
 
     let lookup = WarmCacheLookup {
@@ -181,7 +206,7 @@ async fn try_acceleration_lookup(
             scope_id,
         },
         model: read_model_name_for_kind(kind).to_string(),
-        cache_key: scope.scope_hash.clone(),
+        cache_key,
         stale_ok: false,
     };
 
@@ -534,11 +559,12 @@ pub fn put_accelerated_in_background(
     }
 
     // Written under the service token too: only for a scope this caller was
-    // checked to read.
+    // checked to read, and under the reader's own key when the answer is theirs.
     let caller_checked =
         super::caller_access::known_caller_access(scope.workspace_id, scope.project_id)
             == Some(true);
-    if let Some(provider) = acceleration_layer.warm_cache().filter(|_| caller_checked) {
+    let provider = acceleration_layer.warm_cache().filter(|_| caller_checked);
+    if let (Some(provider), Some(cache_key)) = (provider, shared_store_cache_key(kind, &scope)) {
         if let Some((scope_type, scope_id)) = read_model_scope_for_federation(&scope) {
             let put = WarmCachePut {
                 scope: AccelerationReadModelScope {
@@ -549,7 +575,7 @@ pub fn put_accelerated_in_background(
                     scope_id,
                 },
                 model: read_model_name_for_kind(kind).to_string(),
-                cache_key: scope.scope_hash.clone(),
+                cache_key,
                 generation: None,
                 source_generation: 1,
                 payload: payload.clone(),
@@ -666,6 +692,51 @@ pub fn scope_hash_for_memory_events_hot(workspace_id: Uuid, project_id: Option<U
             .map(|p| p.to_string())
             .unwrap_or_else(|| "no_project".to_string())
     )
+}
+
+/// `memory(list_events)` first-page key: the workspace and project, and the request the
+/// page answers, its type and limit, which the API applied. The reader is added by the warm
+/// cache itself ([`shared_store_cache_key`]), since the API answers a listing with what its
+/// caller may read. Key shape:
+///   `<workspace_id>:<project_id|"no_project">:hot_24h:page:<sha256 of type and limit>`
+pub fn scope_hash_for_memory_events_page(
+    workspace_id: Uuid,
+    project_id: Option<Uuid>,
+    event_type: Option<&str>,
+    limit: Option<i64>,
+) -> String {
+    let limit = limit.map(|limit| limit.to_string());
+    format!(
+        "{}:page:{}",
+        scope_hash_for_memory_events_hot(workspace_id, project_id),
+        request_digest(&[("event_type", event_type), ("limit", limit.as_deref())])
+    )
+}
+
+/// A code-graph query's target with every request parameter that changes its answer, for
+/// [`scope_hash_for_graph_query`]: `<target>|<sha256 of the named parameters>`. Two requests
+/// share a key only when they ask the same thing of the same target.
+pub fn graph_query_target(target: &str, parameters: &[(&str, Option<&str>)]) -> String {
+    format!("{target}|{}", request_digest(parameters))
+}
+
+/// SHA-256 of named request fields, each length-framed, so no two different requests (or a
+/// missing field and an empty one) hash alike.
+fn request_digest(fields: &[(&str, Option<&str>)]) -> String {
+    let mut framed = Vec::new();
+    for (name, value) in fields {
+        framed.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        framed.extend_from_slice(name.as_bytes());
+        match value {
+            Some(value) => {
+                framed.push(1);
+                framed.extend_from_slice(&(value.len() as u64).to_be_bytes());
+                framed.extend_from_slice(value.as_bytes());
+            }
+            None => framed.push(0),
+        }
+    }
+    super::search::sha256_hex_bytes(&framed)
 }
 
 /// A5's `refresh-subgraph-snapshot` trigger keys per-workspace
@@ -1059,8 +1130,8 @@ mod tests {
         let scope = |workspace_id| AtlasFederationScope {
             workspace_id,
             project_id: None,
-            scope_hash: scope_hash_for_memory_events_hot(workspace_id, None),
-            user_scope: None,
+            scope_hash: scope_hash_for_memory_events_page(workspace_id, None, None, None),
+            user_scope: Some("warm-caller".to_string()),
         };
         crate::domains::caller_access::remember_for_test("warm-caller", theirs, None, false);
         crate::domains::caller_access::remember_for_test("warm-caller", mine, None, true);
@@ -1118,6 +1189,291 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(cache.puts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// The shared store as the gateway sees it: one row per scope, model and cache key (its
+    /// primary key), given to any lookup that names the same four, whoever asks.
+    #[derive(Default)]
+    struct KeyedStore {
+        rows: std::sync::Mutex<
+            std::collections::HashMap<(String, Uuid, String, String), serde_json::Value>,
+        >,
+        puts: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl mcp_types::acceleration_layer::WarmCacheProvider for KeyedStore {
+        async fn get_read_model(
+            &self,
+            lookup: WarmCacheLookup,
+        ) -> Result<
+            Option<mcp_types::acceleration_layer::WarmCacheHit>,
+            mcp_types::acceleration_layer::WarmCacheError,
+        > {
+            let key = (
+                lookup.scope.scope_type,
+                lookup.scope.scope_id,
+                lookup.model,
+                lookup.cache_key,
+            );
+            let row = self.rows.lock().unwrap().get(&key).cloned();
+            Ok(
+                row.map(|payload| mcp_types::acceleration_layer::WarmCacheHit {
+                    payload,
+                    served_from: WarmCacheLayer::Postgres,
+                    cache_hit: true,
+                    stale: false,
+                    generation: None,
+                    source_generation: None,
+                    etag: None,
+                    freshness: serde_json::Value::Null,
+                }),
+            )
+        }
+
+        async fn put_read_model(
+            &self,
+            put: WarmCachePut,
+        ) -> Result<(), mcp_types::acceleration_layer::WarmCacheError> {
+            let key = (
+                put.scope.scope_type,
+                put.scope.scope_id,
+                put.model,
+                put.cache_key,
+            );
+            self.rows.lock().unwrap().insert(key, put.payload);
+            self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct KeyedLayer(std::sync::Arc<KeyedStore>);
+
+    impl mcp_types::acceleration_layer::McpAccelerationLayer for KeyedLayer {
+        fn has_connection(&self) -> bool {
+            true
+        }
+
+        fn is_enabled(&self) -> bool {
+            true
+        }
+
+        fn warm_cache(
+            &self,
+        ) -> Option<std::sync::Arc<dyn mcp_types::acceleration_layer::WarmCacheProvider>> {
+            Some(self.0.clone())
+        }
+    }
+
+    /// The writes run on tasks of their own: they are waited for, a minute at most, which
+    /// only catches one that never comes.
+    async fn until_puts(store: &KeyedStore, puts: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while store.puts.load(std::sync::atomic::Ordering::SeqCst) < puts
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(store.puts.load(std::sync::atomic::Ordering::SeqCst), puts);
+    }
+
+    #[tokio::test]
+    async fn an_answer_kept_for_one_reader_is_never_another_readers() {
+        let store = std::sync::Arc::new(KeyedStore::default());
+        let layer: AccelerationLayer = std::sync::Arc::new(KeyedLayer(store.clone()));
+        let atlas = mcp_types::atlas_layer::noop_layer();
+        let client = mcp_client::ContextStreamClient::new(mcp_types::config::Config::default());
+        let workspace = Uuid::from_u128(0x4380_0301);
+        for reader in ["per-reader-a", "per-reader-b"] {
+            crate::domains::caller_access::remember_for_test(reader, workspace, None, true);
+        }
+        // The caller's own reader, as a handler passes it.
+        let scope = |hash: &str| AtlasFederationScope {
+            workspace_id: workspace,
+            project_id: None,
+            scope_hash: hash.to_string(),
+            user_scope: current_user_scope_token(),
+        };
+        let kinds = [
+            AtlasWarmCacheKind::MemoryEventsHot,
+            AtlasWarmCacheKind::RelatedNodes,
+            AtlasWarmCacheKind::Context,
+            AtlasWarmCacheKind::DecisionsHot,
+        ];
+        for (written, kind) in kinds.into_iter().enumerate() {
+            let hash = format!("{workspace}:no_project:{}", kind.as_str());
+            mcp_client::run_with_caller_cache_identity("per-reader-a".to_string(), || async {
+                put_accelerated_in_background(
+                    layer.clone(),
+                    atlas.clone(),
+                    kind,
+                    scope(&hash),
+                    serde_json::json!({"items": ["reader A's own item"]}),
+                );
+            })
+            .await;
+            until_puts(&store, written + 1).await;
+
+            // The scope is built inside the caller's task, as a handler builds it.
+            let own =
+                mcp_client::run_with_caller_cache_identity("per-reader-a".to_string(), || async {
+                    try_lookup_accelerated(&client, &layer, &atlas, kind, scope(&hash), 0).await
+                })
+                .await;
+            assert!(own.is_some(), "{kind:?}: the reader's own repeat is served");
+
+            let other =
+                mcp_client::run_with_caller_cache_identity("per-reader-b".to_string(), || async {
+                    try_lookup_accelerated(&client, &layer, &atlas, kind, scope(&hash), 0).await
+                })
+                .await;
+            assert!(
+                other.is_none(),
+                "{kind:?}: reader A's answer was served to reader B"
+            );
+        }
+
+        // An answer of a reader-dependent kind with no reader to keep it for is not kept,
+        // and no lookup is made for it.
+        let readerless = AtlasFederationScope {
+            workspace_id: workspace,
+            project_id: None,
+            scope_hash: scope_hash_for_memory_events_page(workspace, None, None, None),
+            user_scope: None,
+        };
+        mcp_client::run_with_caller_cache_identity("per-reader-a".to_string(), || async {
+            put_accelerated_in_background(
+                layer.clone(),
+                atlas.clone(),
+                AtlasWarmCacheKind::MemoryEventsHot,
+                readerless.clone(),
+                serde_json::json!({"items": []}),
+            );
+            assert!(try_lookup_accelerated(
+                &client,
+                &layer,
+                &atlas,
+                AtlasWarmCacheKind::MemoryEventsHot,
+                readerless.clone(),
+                0,
+            )
+            .await
+            .is_none());
+        })
+        .await;
+        assert!(store
+            .rows
+            .lock()
+            .unwrap()
+            .keys()
+            .all(|(_, _, _, key)| key.contains(":reader:")));
+    }
+
+    #[tokio::test]
+    async fn a_code_graph_answer_is_kept_for_its_reader_only() {
+        let store = std::sync::Arc::new(KeyedStore::default());
+        let layer: AccelerationLayer = std::sync::Arc::new(KeyedLayer(store.clone()));
+        let atlas = mcp_types::atlas_layer::noop_layer();
+        let client = mcp_client::ContextStreamClient::new(mcp_types::config::Config::default());
+        let workspace = Uuid::from_u128(0x4380_0311);
+        let project = Uuid::from_u128(0x4380_0312);
+        for reader in ["graph-reader-a", "graph-reader-b"] {
+            crate::domains::caller_access::remember_for_test(
+                reader,
+                workspace,
+                Some(project),
+                true,
+            );
+        }
+        let scope = || AtlasFederationScope {
+            workspace_id: workspace,
+            project_id: Some(project),
+            scope_hash: scope_hash_for_graph_query(workspace, Some(project), "impact", "fn_foo"),
+            user_scope: current_user_scope_token(),
+        };
+        // The API takes the graph tier from each caller's own plan, so two readers of one
+        // project can be given different code-graph answers, or one of them none.
+        for (written, kind) in [
+            AtlasWarmCacheKind::SubgraphSnapshot,
+            AtlasWarmCacheKind::DependencyResult,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(!kind.same_for_every_reader());
+            mcp_client::run_with_caller_cache_identity("graph-reader-a".to_string(), || async {
+                put_accelerated_in_background(
+                    layer.clone(),
+                    atlas.clone(),
+                    kind,
+                    scope(),
+                    serde_json::json!({"impact": []}),
+                );
+            })
+            .await;
+            until_puts(&store, written + 1).await;
+
+            let own = mcp_client::run_with_caller_cache_identity(
+                "graph-reader-a".to_string(),
+                || async {
+                    try_lookup_accelerated(&client, &layer, &atlas, kind, scope(), 0).await
+                },
+            )
+            .await;
+            assert!(own.is_some(), "{kind:?}: the reader's own repeat is served");
+            let other = mcp_client::run_with_caller_cache_identity(
+                "graph-reader-b".to_string(),
+                || async {
+                    try_lookup_accelerated(&client, &layer, &atlas, kind, scope(), 0).await
+                },
+            )
+            .await;
+            assert!(
+                other.is_none(),
+                "{kind:?}: one reader's code-graph answer was served to another"
+            );
+        }
+    }
+
+    #[test]
+    fn the_shared_key_of_a_readers_answer_names_the_reader_without_its_token() {
+        let workspace = Uuid::from_u128(0x4380_0321);
+        let scope = |user_scope: Option<&str>| AtlasFederationScope {
+            workspace_id: workspace,
+            project_id: None,
+            scope_hash: scope_hash_for_memory_events_page(workspace, None, None, None),
+            user_scope: user_scope.map(str::to_string),
+        };
+        let kind = AtlasWarmCacheKind::MemoryEventsHot;
+        assert_eq!(shared_store_cache_key(kind, &scope(None)), None);
+        assert_eq!(shared_store_cache_key(kind, &scope(Some(""))), None);
+        let alice = shared_store_cache_key(kind, &scope(Some("csuc:v2:j:alice"))).unwrap();
+        let bob = shared_store_cache_key(kind, &scope(Some("csuc:v2:j:bob"))).unwrap();
+        assert_ne!(alice, bob);
+        assert!(alice.starts_with(&format!("{workspace}:no_project:hot_24h:page:")));
+        assert!(alice.contains(":reader:") && !alice.contains("alice"));
+        assert_eq!(
+            alice,
+            shared_store_cache_key(kind, &scope(Some("csuc:v2:j:alice"))).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_memory_events_page_key_follows_the_request() {
+        let ws = Uuid::from_u128(0x4380_0331);
+        let project = Uuid::from_u128(0x4380_0332);
+        let page =
+            |event_type, limit| scope_hash_for_memory_events_page(ws, None, event_type, limit);
+        assert_eq!(page(None, None), page(None, None));
+        assert_ne!(page(None, None), page(Some("lesson"), None));
+        assert_ne!(page(None, None), page(None, Some(5)));
+        assert_ne!(page(None, Some(5)), page(None, Some(50)));
+        assert_ne!(page(Some("lesson"), None), page(Some("decision"), None));
+        assert_ne!(
+            page(None, None),
+            scope_hash_for_memory_events_page(ws, Some(project), None, None)
+        );
+        assert!(page(None, None).starts_with(&format!("{ws}:no_project:hot_24h:page:")));
     }
 
     #[test]

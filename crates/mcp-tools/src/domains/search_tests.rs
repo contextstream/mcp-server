@@ -3879,7 +3879,7 @@ mod auto_mode_tests {
         };
 
         let (response, executed_mode, note) =
-            run_search_for_mode(&client, SearchMode::Hybrid, params, query, false)
+            run_search_for_mode(&client, SearchMode::Hybrid, params, query, None, false)
                 .await
                 .expect("semantic replacement should succeed");
 
@@ -3928,7 +3928,7 @@ mod auto_mode_tests {
         };
 
         let (response, executed_mode, note) =
-            run_search_for_mode(&client, SearchMode::Keyword, params, query, false)
+            run_search_for_mode(&client, SearchMode::Keyword, params, query, None, false)
                 .await
                 .expect("normalized keyword search should succeed");
 
@@ -3980,7 +3980,7 @@ mod auto_mode_tests {
         };
 
         let (response, executed_mode, note) =
-            run_search_for_mode(&client, SearchMode::Keyword, params, query, false)
+            run_search_for_mode(&client, SearchMode::Keyword, params, query, None, false)
                 .await
                 .expect("exhaustive literal fallback should succeed");
 
@@ -4037,7 +4037,7 @@ mod auto_mode_tests {
         };
 
         let (response, executed_mode, note) =
-            run_search_for_mode(&client, SearchMode::Keyword, params, query, false)
+            run_search_for_mode(&client, SearchMode::Keyword, params, query, None, false)
                 .await
                 .expect("bounded identifier keyword request should succeed");
 
@@ -4085,7 +4085,7 @@ mod auto_mode_tests {
         };
 
         let (response, executed_mode, note) =
-            run_search_for_mode(&client, SearchMode::Keyword, params, query, false)
+            run_search_for_mode(&client, SearchMode::Keyword, params, query, None, false)
                 .await
                 .expect("bounded identifier miss should succeed");
 
@@ -14874,7 +14874,11 @@ mod scope_widening_tests {
                 .collect();
             assert_eq!(keyword.len(), 1, "{sentence}: {searches:?}");
             assert_eq!(keyword[0]["query"], name, "{sentence}");
-            assert!(!take.text.contains("[CONFIDENCE] Low"), "{sentence}: {}", take.text);
+            assert!(
+                !take.text.contains("[CONFIDENCE] Low"),
+                "{sentence}: {}",
+                take.text
+            );
             assert!(
                 !take.text.contains("No indexed file contains this text"),
                 "{sentence}: {}",
@@ -14886,7 +14890,12 @@ mod scope_widening_tests {
         let sentence = "who calls handle_request";
         let server = callers_fallback_server(workspace, project, sentence, 1);
         let tool = hosted_graph_tool(&server, workspace, project).await;
-        let _ = take(&tool, &server, json!({"query": sentence, "mode": "keyword"})).await;
+        let _ = take(
+            &tool,
+            &server,
+            json!({"query": sentence, "mode": "keyword"}),
+        )
+        .await;
         let searches = searches_sent(&server);
         let first_keyword = searches
             .iter()
@@ -14902,7 +14911,9 @@ mod scope_widening_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_routed_callers_question_whose_name_is_nowhere_retries_by_meaning() {
         use crate::domains::search::should_retry_keyword_with_semantic;
-        assert!(should_retry_keyword_with_semantic("who calls CheckPullMergeable"));
+        assert!(should_retry_keyword_with_semantic(
+            "who calls CheckPullMergeable"
+        ));
         assert!(should_retry_keyword_with_semantic(
             "how does the merge check decide what to block"
         ));
@@ -24318,6 +24329,7 @@ mod stage_timing_tests {
                 SearchMode::Keyword,
                 params,
                 "unique_stage_literal",
+                None,
                 false,
             ))
             .await;
@@ -24366,6 +24378,7 @@ mod stage_timing_tests {
                 SearchMode::Keyword,
                 params,
                 "unique_stage_literal",
+                None,
                 false,
             ))
             .await;
@@ -24424,6 +24437,7 @@ mod stage_timing_tests {
                     SearchMode::Keyword,
                     params,
                     "unique_stage_literal",
+                    None,
                     false,
                 ) => Ok(answered),
                 () = cut_off => Err(()),

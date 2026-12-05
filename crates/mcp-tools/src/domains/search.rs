@@ -10662,13 +10662,13 @@ fn graph_project_miss(
 }
 
 /// A graph answer that fits the answer's size limit whole: at most `limit`
-/// callers, as many as fit with every field, and as many of the matched
-/// definitions as leave room for one. The size cut is asked before the
-/// answer is built, so it finds nothing to cut afterwards and the
-/// continuation is the row after the last row shown. `None` when not even
-/// one caller fits.
+/// rows (callers, or functions a change reaches), as many as fit with every
+/// field, and as many of the matched definitions as leave room for one. The
+/// size cut is asked before the answer is built, so it finds nothing to cut
+/// afterwards and the continuation is the row after the last row shown.
+/// `None` when not even one row fits.
 fn fit_graph_answer(
-    page: &crate::domains::search_structure::CallersPage,
+    page: &dyn crate::domains::search_structure::GraphPage,
     limit: usize,
     minimal: bool,
 ) -> Option<(String, Value)> {
@@ -10677,14 +10677,13 @@ fn fit_graph_answer(
         let (kept_text, kept) = budget_search_tool_payload(text.clone(), structured.clone());
         (kept_text == text && kept == structured).then_some((text, structured))
     };
-    let most = page.callers.len().min(limit.max(1));
+    let most = page.rows_left().min(limit.max(1));
     let mut listed = page
-        .matched
-        .len()
+        .matched_count()
         .min(crate::domains::search_structure::MATCHED_LISTED_MAX);
     loop {
         if let Some(mut best) = fits(1, listed) {
-            // The most callers that fit: fewer callers are never larger.
+            // The most rows that fit: fewer rows are never larger.
             let (mut low, mut high) = (1, most);
             while low < high {
                 let middle = low + (high - low).div_ceil(2);
@@ -16664,7 +16663,7 @@ impl SearchTool {
             && input.query_vector.is_none()
             && input.cursor.is_none()
             && input.file_types.as_ref().is_none_or(Vec::is_empty);
-        use crate::domains::search_structure::{GraphFallback, GraphMiss};
+        use crate::domains::search_structure::{Asked, GraphFallback, GraphMiss, GraphPage};
         // Every question the graph could answer and is not asked records
         // why (`graph_outcome`, with `graph_billed` 0): a measurement never
         // reads a silent fallback.
@@ -16673,6 +16672,9 @@ impl SearchTool {
             record_stage("graph_outcome", Value::from(why.as_str()));
         };
         let structure_question = crate::domains::search_structure::structure_question(&input.query);
+        if let Some(question) = &structure_question {
+            record_stage("graph_question", Value::from(question.asked.as_str()));
+        }
         if structure_question.is_some() && !graph_can_serve {
             not_asked_why(GraphFallback::RequestShape);
         }
@@ -16742,7 +16744,7 @@ impl SearchTool {
             .and_then(|(question, project)| {
                 let mut not_asked = |why: GraphFallback| {
                     not_asked_why(why);
-                    graph_note = GraphMiss::from(why).said(graph_offset);
+                    graph_note = GraphMiss::from(why).said_for(&question, graph_offset);
                 };
                 if folder_has_drift {
                     not_asked(GraphFallback::LocalEdits);
@@ -16766,26 +16768,41 @@ impl SearchTool {
             });
         if let Some((question, project, indexed_root)) = graph_ask {
             let local_folder = indexed_root.as_deref();
-            let asked = {
+            // Who calls it from the graph's usages; what changing it breaks
+            // from its impact analysis. Both answer in the same shape, under
+            // the same rules.
+            let asked: std::result::Result<Box<dyn GraphPage>, GraphMiss> = {
                 let _graph_stage = StageTimer::new("graph_wait_ms");
-                crate::domains::search_structure::answer_structure_question(
-                    &self.client,
-                    project,
-                    &question,
-                    graph_offset,
-                    STRUCTURE_WAIT,
-                )
-                .await
+                match question.asked {
+                    Asked::Callers => crate::domains::search_structure::answer_structure_question(
+                        &self.client,
+                        project,
+                        &question,
+                        graph_offset,
+                        STRUCTURE_WAIT,
+                    )
+                    .await
+                    .map(|page| Box::new(page) as Box<dyn GraphPage>),
+                    Asked::Impact => crate::domains::search_structure::answer_structure_question(
+                        &self.client,
+                        project,
+                        &question,
+                        graph_offset,
+                        STRUCTURE_WAIT,
+                    )
+                    .await
+                    .map(|page| Box::new(page) as Box<dyn GraphPage>),
+                }
             };
             let answered = asked.and_then(|page| {
                 let limit = resolved_limit.unwrap_or(10).clamp(1, 100) as usize;
                 let minimal = input.output_format.as_deref() == Some("minimal");
-                let (text, structured) =
-                    fit_graph_answer(&page, limit, minimal).ok_or(GraphFallback::DoesNotFit)?;
+                let (text, structured) = fit_graph_answer(page.as_ref(), limit, minimal)
+                    .ok_or(GraphFallback::DoesNotFit)?;
                 let shown = structured["results"].as_array().map_or(0, Vec::len);
                 // All of the answer's paths are in the checkout, or the
                 // answer is not given: nothing is pruned or recounted.
-                if !all_in_checkout(local_folder, page.paths(shown)) {
+                if !all_in_checkout(local_folder, page.shown_paths(shown).into_iter()) {
                     return Err(GraphFallback::LocalPaths.into());
                 }
                 let result = apply_search_wire_tokenizer(
@@ -16831,7 +16848,7 @@ impl SearchTool {
                     record_stage("graph_outcome", Value::from(why.as_str()));
                     // What the ordinary answer says of the graph, if
                     // anything: one sentence, each fact in its own words.
-                    graph_note = GraphMiss { why, ..miss }.said(graph_offset);
+                    graph_note = GraphMiss { why, ..miss }.said_for(&question, graph_offset);
                 }
             }
         }

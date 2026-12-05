@@ -13496,6 +13496,11 @@ mod scope_widening_tests {
         index_newer: bool,
         /// Other projects the caller may read.
         projects: Vec<Uuid>,
+        /// What the impact walk says of its cut instead of what the edges
+        /// say (`Some(None)`: not checked).
+        impact_cut: Option<Option<bool>>,
+        /// The impact answer's function details could not be read.
+        impact_details_unread: bool,
         refused: Arc<Mutex<Vec<String>>>,
     }
 
@@ -13790,6 +13795,150 @@ mod scope_widening_tests {
             }
             envelope(answer)
         }
+
+        /// The impact route as the API writes it for a function target and
+        /// `change_type` `modify_signature` (`ImpactAnalysisResponse`, in
+        /// the `data` envelope), with its own request rules: the target is
+        /// matched by id, else by name (the first 20 by id, and whether more
+        /// share it); the answer is the direct callers that are functions,
+        /// with their file and line, in (file, line, id) order; the walk is
+        /// one level, cut when a caller has callers of its own. A name
+        /// nothing has is a 404; one only something else has is an answer
+        /// with no matched function.
+        fn impact(&self, body: &str) -> (u16, String) {
+            let refuse = |why: &str| {
+                self.refused.lock().unwrap().push(why.to_string());
+                (400, json!({"error": why}).to_string())
+            };
+            let body: Value = serde_json::from_str(body).unwrap_or_default();
+            if !body["target_id"].is_string() || body["target"]["id"] != body["target_id"] {
+                return refuse("impact: target_id and target.id are required and the same");
+            }
+            if body["target"]["type"] != "function" {
+                return refuse("impact: the search asks about functions only");
+            }
+            if body["change_type"] != "modify_signature" {
+                return refuse("impact: the search asks for direct callers only");
+            }
+            if body["project_id"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .is_none()
+            {
+                return refuse("impact: project_id is not a UUID");
+            }
+            let target = body["target_id"].as_str().unwrap_or_default();
+            let mut defs = self.defs.clone();
+            let mut edges = self.edges.clone();
+            if self.collide
+                && !defs
+                    .iter()
+                    .any(|def| def.id == target || def.name == target)
+            {
+                defs.push(GraphDef {
+                    id: format!("collide/any.go::{target}"),
+                    name: target.to_string(),
+                    file: "collide/any.go".to_string(),
+                    line: Some(1),
+                });
+                edges.push(GraphEdge {
+                    id: "collide/user.go::uses_it".to_string(),
+                    file: "collide/user.go".to_string(),
+                    name: "uses_it".to_string(),
+                    line: Some(2),
+                    node_type: "function",
+                    usage_type: "CALLS",
+                    target: format!("collide/any.go::{target}"),
+                });
+            }
+            let mut matched: Vec<GraphDef> = defs
+                .iter()
+                .filter(|def| def.id == target)
+                .cloned()
+                .collect();
+            if matched.is_empty() {
+                matched = defs
+                    .iter()
+                    .filter(|def| def.name == target)
+                    .cloned()
+                    .collect();
+                matched.sort_by(|a, b| a.id.cmp(&b.id));
+            }
+            let truncated = matched.len() > 20;
+            matched.truncate(20);
+            let envelope =
+                |answer: Value| (200, json!({"success": true, "data": answer}).to_string());
+            let empty_walk = json!({"mode": "direct_callers", "includes_modules": false,
+                                    "depth_limit": 1, "depth_walked": 0, "cut": false});
+            if matched.is_empty() {
+                if !self.other_kinds.contains(&target) {
+                    return (
+                        404,
+                        json!({"error": format!("\"{target}\" is not in this project's code graph: no function, type, module or file has that id, path or name. Check the spelling, or find its id with search.")}).to_string(),
+                    );
+                }
+                return envelope(json!({
+                    "directly_affected": 0, "affected_functions": [], "affected_modules": [],
+                    "risk_level": "Low", "recommendations": [], "analysis": empty_walk,
+                    "affected_function_details": [], "affected_function_details_truncated": false,
+                    "matched_targets": [], "matched_targets_truncated": false,
+                }));
+            }
+            // The direct callers that are functions, one detail per place.
+            let calls =
+                |edge: &&GraphEdge| edge.usage_type == "CALLS" && edge.node_type == "function";
+            let mut details: Vec<(String, String, Option<i64>)> = edges
+                .iter()
+                .filter(calls)
+                .filter(|edge| matched.iter().any(|def| def.id == edge.target))
+                .map(|edge| (edge.file.clone(), edge.id.clone(), edge.line))
+                .collect();
+            details.sort_by(|a, b| {
+                (&a.0, a.2.is_none(), a.2, &a.1).cmp(&(&b.0, b.2.is_none(), b.2, &b.1))
+            });
+            details.dedup();
+            let mut ids: Vec<String> = details.iter().map(|(_, id, _)| id.clone()).collect();
+            ids.sort();
+            ids.dedup();
+            // Cut when a caller is called in turn.
+            let cut = self.impact_cut.unwrap_or_else(|| {
+                Some(
+                    edges
+                        .iter()
+                        .filter(calls)
+                        .any(|edge| ids.contains(&edge.target)),
+                )
+            });
+            let listed: Vec<Value> = if self.impact_details_unread {
+                Vec::new()
+            } else {
+                details
+                    .iter()
+                    .map(|(file, id, line)| {
+                        json!({"id": id, "file_path": file, "start_line": line,
+                               "node_kind": "function"})
+                    })
+                    .collect()
+            };
+            envelope(json!({
+                "directly_affected": ids.len(),
+                "affected_functions": ids,
+                "affected_modules": [],
+                "risk_level": "Low",
+                "recommendations": [],
+                "analysis": {"mode": "direct_callers", "includes_modules": false,
+                             "depth_limit": 1, "depth_walked": usize::from(!ids.is_empty()),
+                             "cut": cut},
+                "affected_function_details": listed,
+                "affected_function_details_truncated": self.impact_details_unread,
+                "matched_targets": matched
+                    .iter()
+                    .map(|def| json!({"id": def.id, "file_path": def.file,
+                                      "start_line": def.line, "node_kind": "function"}))
+                    .collect::<Vec<_>>(),
+                "matched_targets_truncated": truncated,
+            }))
+        }
     }
 
     /// The caller of `ManyCallersFn` number `n`: a long path, as real
@@ -14050,6 +14199,9 @@ mod scope_widening_tests {
             if line.contains("/graph/usages") {
                 return api.usages(body);
             }
+            if line.contains("/graph/impact-analysis") {
+                return api.impact(body);
+            }
             if line.contains("/search/") {
                 return (
                     200,
@@ -14062,8 +14214,8 @@ mod scope_widening_tests {
         }))
     }
 
-    /// The requests a server got for a graph answer: usages requests and
-    /// status reads. (The ordinary search asks the graph for the modules
+    /// The requests a server got for a graph answer: usages and impact
+    /// requests and status reads. (The ordinary search asks the graph for the modules
     /// that depend on its rows' files; that is not counted.)
     fn graph_requests(server: &RoutedServer) -> Vec<(String, String)> {
         server
@@ -14073,6 +14225,7 @@ mod scope_widening_tests {
             .iter()
             .filter(|(line, _)| {
                 line.contains("/graph/usages")
+                    || line.contains("/graph/impact-analysis")
                     || (line.contains("/graph/") && line.contains("/status"))
             })
             .cloned()
@@ -14269,57 +14422,447 @@ mod scope_widening_tests {
         assert_eq!(take.stages["graph_outcome"], json!("answered"));
     }
 
-    /// What changing a symbol breaks is not asked of the graph by
-    /// `search`. The ordinary search answers, with no graph request of any
-    /// kind.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn impact_questions_take_the_ordinary_search_with_no_graph_request() {
-        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
-        let mut api = graph_fixture();
-        api.collide = true;
-        let server = graph_server(project, workspace, Arc::new(api), "completed");
-        let (tool, session) = gateway_tool(&server.base_url);
-        session
-            .update_scope(Some(workspace), Some(project), None)
-            .await;
-        for query in [
-            "what breaks if I change handle_request",
-            "what breaks if I change the signature of handle_request",
-            "impact of changing handle_request",
-            "what depends on handle_request()",
-            "what would break if I change store/repo.go::Repo.Save",
-            "what is affected by changing handle_request",
-        ] {
-            let take = take(&tool, &server, json!({"query": query})).await;
-            assert!(take.ordinary(), "{query}: {}", take.text);
-            assert!(take.stages.get("graph_outcome").is_none(), "{query}");
-        }
-        assert_eq!(graph_requests(&server), Vec::new());
+    /// The bodies of the impact requests a server got.
+    fn impact_posts(server: &RoutedServer) -> Vec<Value> {
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(line, _)| line.contains("/graph/impact-analysis"))
+            .map(|(_, body)| serde_json::from_str(body).unwrap())
+            .collect()
     }
 
-    /// Ordinary questions about files, settings, products and what a change
-    /// breaks, and the same names under the phrasings that do ask the graph.
+    /// A graph where changing `CoreFn` reaches two direct callers, one of
+    /// which has a caller of its own: the walk of one level is cut.
+    fn layered_graph() -> GraphApi {
+        GraphApi::default()
+            .def("lib/core.go", "CoreFn", 7)
+            .call("svc/a.go", "UsesCore", 12, "lib/core.go::CoreFn")
+            .call("svc/b.go", "AlsoUsesCore", 3, "lib/core.go::CoreFn")
+            .call("cmd/main.go", "main", 5, "svc/a.go::UsesCore")
+            // A module that calls it from its top level: no direct caller
+            // of the analysis, which lists functions only.
+            .edge(
+                "svc/init.go",
+                "svc/init.go",
+                "init.go",
+                None,
+                "module",
+                "CALLS",
+                "lib/core.go::CoreFn",
+            )
+    }
+
+    /// An impact question is answered from the graph's impact analysis in
+    /// one request, the graph tool's own: every direct caller with its file
+    /// and line, the matched definition with its place, and one line on
+    /// what the walk did. A walk that stopped with callers of callers left
+    /// out says so, and is never called complete.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_impact_question_is_answered_from_the_graph_with_what_the_walk_did() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let api = Arc::new(layered_graph());
+        let server = graph_server(project, workspace, api.clone(), "completed");
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        let take = take(
+            &tool,
+            &server,
+            json!({"query": "what breaks if I change CoreFn"}),
+        )
+        .await;
+        assert!(take.graph_answered(), "{}", take.text);
+        assert_eq!(
+            take.text,
+            "From the code graph (this project's indexed graph only): what changing `lib/core.go::CoreFn` (lib/core.go:7) reaches, all 2 of its direct callers, each at the line where the caller is defined (the graph keeps no line for the call).\n\
+             Walk: direct callers only (1 level, functions only); cut: some of them have callers of their own, not listed here.\n\
+             1. svc/a.go:12  UsesCore\n\
+             2. svc/b.go:3  AlsoUsesCore\n"
+        );
+        assert_eq!(take.structured["question"], "impact");
+        assert_eq!(take.structured["walk"]["cut"], true);
+        assert!(
+            take.structured.get("complete").is_none(),
+            "{}",
+            take.structured
+        );
+        assert_eq!(take.stages["graph_outcome"], json!("answered"));
+        assert_eq!(take.stages["graph_question"], json!("impact"));
+        assert_eq!(take.stages["graph_rows"], json!(2));
+        let sent = impact_posts(&server);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(
+            sent[0],
+            json!({"change_type": "modify_signature", "target_id": "CoreFn",
+                   "element_name": "CoreFn", "project_id": project.to_string(),
+                   "target": {"id": "CoreFn", "type": "function"}})
+        );
+        // No usages request: one question, one request.
+        assert!(take.sent.is_empty(), "{:?}", take.sent);
+        assert!(api.refused.lock().unwrap().is_empty());
+        // A walk that reached no caller of a caller is said to be that.
+        let takes = ask_the_graph(
+            graph_fixture(),
+            &[json!({"query": "what breaks if I change handle_request"})],
+        )
+        .await;
+        assert!(takes[0].graph_answered(), "{}", takes[0].text);
+        assert!(
+            takes[0].text.contains(
+                "what changing `svc/server.go::handle_request` (svc/server.go:10) reaches, all 3 of its direct callers,"
+            ),
+            "{}",
+            takes[0].text
+        );
+        assert!(
+            takes[0].text.contains("Walk: direct callers only (1 level, functions only); none of them has a caller of its own.\n"),
+            "{}",
+            takes[0].text
+        );
+        assert_eq!(takes[0].structured["walk"]["cut"], false);
+    }
+
+    /// Each impact phrasing, with the name written as code, asks the graph
+    /// once for that name and is answered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn impact_phrasings_ask_the_graph() {
+        let questions = [
+            ("what breaks if I change handle_request", "handle_request"),
+            ("What would break if I change parse()?", "parse"),
+            (
+                "what breaks if I change the signature of handle_request",
+                "handle_request",
+            ),
+            ("what depends on handle_request()", "handle_request"),
+            ("impact of changing handle_request", "handle_request"),
+            (
+                "what is affected by changing handle_request",
+                "handle_request",
+            ),
+            (
+                "what would break if I change store/repo.go::Repo.Save",
+                "store/repo.go::Repo.Save",
+            ),
+        ];
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = graph_server(project, workspace, Arc::new(graph_fixture()), "completed");
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        for (query, target) in questions {
+            let before = impact_posts(&server).len();
+            let take = take(&tool, &server, json!({"query": query})).await;
+            assert!(take.graph_answered(), "{query}: {}", take.text);
+            let sent = impact_posts(&server);
+            assert_eq!(sent.len(), before + 1, "{query}");
+            assert_eq!(sent[before]["target_id"], target, "{query}");
+        }
+    }
+
+    /// When the graph cannot answer, the ordinary search does, after one
+    /// line that says why, in the text and the structured half: a name the
+    /// graph holds as no function (nothing has it, or only a type does), a
+    /// graph that is being built or older than the code index (its answer,
+    /// if the request went out beside the status read, is not used), a
+    /// member written without its file (no request), a name more functions
+    /// share than the analysis covers, and a function nothing calls.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_impact_question_the_graph_cannot_answer_says_why_in_one_line() {
+        let shared_name = {
+            let mut api = GraphApi::default();
+            for n in 0..21 {
+                api = api.def(&format!("gen/f{n:02}.go"), "CommonFn", 1);
+            }
+            api
+        };
+        let with = |change: fn(&mut GraphApi)| {
+            let mut api = graph_fixture();
+            change(&mut api);
+            api
+        };
+        let cases: Vec<(&str, GraphApi, &str, &str, &str, usize)> = vec![
+            (
+                "nothing has it",
+                graph_fixture(),
+                "completed",
+                "what breaks if I change AbsentFromGraph",
+                "No code graph answer for `AbsentFromGraph`: the graph holds no function `AbsentFromGraph`.",
+                1,
+            ),
+            (
+                "only a type has it",
+                graph_fixture(),
+                "completed",
+                "what depends on UserService",
+                "No code graph answer for `UserService`: the graph holds no function `UserService`.",
+                1,
+            ),
+            (
+                "being built",
+                graph_fixture(),
+                "running",
+                "what breaks if I change handle_request",
+                "No code graph answer for `handle_request`: the graph is older than the code index, or being rebuilt.",
+                1,
+            ),
+            (
+                "older than the index",
+                with(|api| api.index_newer = true),
+                "completed",
+                "what breaks if I change handle_request",
+                "No code graph answer for `handle_request`: the graph is older than the code index, or being rebuilt.",
+                1,
+            ),
+            (
+                "a member without its file",
+                graph_fixture(),
+                "completed",
+                "what breaks if I change Repo.Save()",
+                "No code graph answer for `Repo.Save`: `Repo.Save` names a member without its file; ask with its graph id (`path/to/file::Repo.Save`).",
+                0,
+            ),
+            (
+                "more functions than the analysis covers",
+                shared_name,
+                "completed",
+                "what breaks if I change CommonFn",
+                "No code graph answer for `CommonFn`: `CommonFn` names more functions than the graph's analysis covers; ask with one of their ids (`path/to/file::CommonFn`).",
+                1,
+            ),
+            (
+                "nothing calls it",
+                graph_fixture(),
+                "completed",
+                "what breaks if I change IdleFn",
+                "The code graph holds the function `pkg/idle.go::IdleFn` and lists no function that calls it (this project's indexed graph only).",
+                1,
+            ),
+        ];
+        for (name, api, status, query, line, requests) in cases {
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let server = graph_server(project, workspace, Arc::new(api), status);
+            let tool = hosted_graph_tool(&server, workspace, project).await;
+            let take = take(&tool, &server, json!({"query": query})).await;
+            assert!(take.ordinary(), "{name}: {}", take.text);
+            assert!(
+                take.text
+                    .contains(&format!("{line} The rows below are the ordinary search.\n")),
+                "{name}: {}",
+                take.text
+            );
+            assert_eq!(take.structured["code_graph_note"], line, "{name}");
+            // At most one request, and none for a name the graph cannot be
+            // asked by.
+            assert!(impact_posts(&server).len() <= requests, "{name}");
+            if requests == 0 {
+                assert_eq!(take.stages["graph_billed"], json!(0), "{name}");
+            }
+            assert_ne!(take.stages["graph_outcome"], json!("answered"), "{name}");
+        }
+    }
+
+    /// The impact request is sent once: a failure is not retried, and a
+    /// request that does not answer within the 800 ms is not waited for.
+    /// Each leaves the question to the ordinary search with its reason.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_or_late_impact_request_is_the_ordinary_search_with_its_reason() {
+        for (name, delay_ms, code, outcome, line) in [
+            (
+                "fails",
+                0u64,
+                500u16,
+                "error",
+                "No code graph answer for `handle_request`: the graph request failed.",
+            ),
+            (
+                "is late",
+                60_000,
+                200,
+                "timeout",
+                "No code graph answer for `handle_request`: the graph did not answer in time.",
+            ),
+        ] {
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let api = graph_fixture();
+            let server = RoutedServer::spawn_concurrent(Box::new(move |request_line, body| {
+                if request_line.contains(&format!("/projects/{project}"))
+                    && !request_line.contains("/index")
+                {
+                    return (200, project_body(project, workspace));
+                }
+                if request_line.contains("/graph/") && request_line.contains("/status") {
+                    return (200, api.status("completed"));
+                }
+                if request_line.contains("/graph/impact-analysis") {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    if code != 200 {
+                        return (code, json!({"error": "internal error"}).to_string());
+                    }
+                    return api.impact(body);
+                }
+                if request_line.contains("/search/") {
+                    return (
+                        200,
+                        json!({"results": [{"id": "a", "file_path": "docs/ranked_one.md", "start_line": 3,
+                                            "content": "a ranked row", "score": 0.9}], "total": 1})
+                        .to_string(),
+                    );
+                }
+                (404, json!({"error": "not found"}).to_string())
+            }));
+            let tool = hosted_graph_tool(&server, workspace, project).await;
+            let take = take(
+                &tool,
+                &server,
+                json!({"query": "what breaks if I change handle_request"}),
+            )
+            .await;
+            assert!(take.ordinary(), "{name}: {}", take.text);
+            assert!(take.text.contains(line), "{name}: {}", take.text);
+            assert_eq!(take.stages["graph_outcome"], json!(outcome), "{name}");
+            assert_eq!(take.stages["graph_billed"], json!("possible"), "{name}");
+            assert_eq!(impact_posts(&server).len(), 1, "{name}");
+            let waited = take.stages["graph_wait_ms"].as_u64().unwrap();
+            if outcome == "timeout" {
+                assert!((800..30_000).contains(&waited), "{name}: {waited} ms");
+            }
+        }
+    }
+
+    /// A 404 that comes before a status read that says the graph is being
+    /// built is said to be that, not a name the graph does not hold: a graph
+    /// being built answers every name so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_missing_name_from_a_graph_being_built_is_said_to_be_stale() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let api = graph_fixture();
+        let server = RoutedServer::spawn_concurrent(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/graph/") && line.contains("/status") {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                return (200, api.status("running"));
+            }
+            if line.contains("/graph/impact-analysis") {
+                return api.impact(body);
+            }
+            if line.contains("/search/") {
+                return (
+                    200,
+                    json!({"results": [{"id": "a", "file_path": "docs/ranked_one.md", "start_line": 3,
+                                        "content": "a ranked row", "score": 0.9}], "total": 1})
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        let take = take(
+            &tool,
+            &server,
+            json!({"query": "what breaks if I change AbsentFromGraph"}),
+        )
+        .await;
+        assert!(take.ordinary(), "{}", take.text);
+        assert_eq!(take.stages["graph_outcome"], json!("stale"));
+        assert!(
+            take.text
+                .contains("the graph is older than the code index, or being rebuilt."),
+            "{}",
+            take.text
+        );
+        assert!(!take.text.contains("holds no function"), "{}", take.text);
+    }
+
+    /// More direct callers than the limit are paged from the analysis's
+    /// own list: the first answer says where the next rows start, and the
+    /// next answer goes on from there, numbered on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_impact_answer_pages_its_direct_callers() {
+        let takes = ask_the_graph(
+            graph_fixture(),
+            &[
+                json!({"query": "what breaks if I change HundredFn", "limit": 10}),
+                json!({"query": "what breaks if I change HundredFn", "limit": 10, "offset": 10}),
+                json!({"query": "what breaks if I change HundredFn", "limit": 10, "offset": 100}),
+            ],
+        )
+        .await;
+        let first = &takes[0];
+        assert!(first.graph_answered(), "{}", first.text);
+        assert_eq!(first.rows().len(), 10);
+        assert_eq!(first.structured["next_offset"], 10);
+        assert_eq!(first.structured["total"], 100);
+        assert!(
+            first.text.contains("direct callers 1 to 10 of 100"),
+            "{}",
+            first.text
+        );
+        assert!(
+            first.text.contains("Ask again with offset=10"),
+            "{}",
+            first.text
+        );
+        let second = &takes[1];
+        assert!(second.graph_answered(), "{}", second.text);
+        assert!(
+            second.text.contains("direct callers 11 to 20 of 100"),
+            "{}",
+            second.text
+        );
+        assert!(
+            second.text.contains("\n11. h/c010.go:7  call_010\n"),
+            "{}",
+            second.text
+        );
+        // Past the last row: the end, then the ordinary search.
+        let end = &takes[2];
+        assert!(end.ordinary(), "{}", end.text);
+        assert!(
+            end.text.contains("The code graph lists no more direct callers of `pkg/hundred.go::HundredFn` after row 100: it lists 100 in all"),
+            "{}",
+            end.text
+        );
+    }
+
+    /// A session scoped only by its connection headers gets the impact
+    /// answer too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_header_scoped_session_gets_the_impact_answer() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = graph_server(project, workspace, Arc::new(layered_graph()), "completed");
+        let (tool, _session) = gateway_tool(&server.base_url);
+        let take = take_scoped(
+            &tool,
+            &server,
+            workspace,
+            project,
+            json!({"query": "what breaks if I change CoreFn"}),
+        )
+        .await;
+        assert!(take.graph_answered(), "{}", take.text);
+        assert_eq!(take.stages["graph_outcome"], json!("answered"));
+        assert_eq!(impact_posts(&server).len(), 1);
+    }
+
+    /// Ordinary questions about files, settings and products, and the same
+    /// names under the phrasings that do ask the graph.
     const NOT_CALLERS_QUESTIONS: &[&str] = &[
         "who uses App.prod.ini",
         "usages of App.test.cjs",
         "where is Client.debug.log used",
         "what depends on Worker.prod.env",
         "what uses Store.test.sqlite",
-        "what breaks if I change OpenSSL",
-        "impact of changing OAuth2",
-        "what breaks if I change max_retries",
-        "impact of changing feature_flag",
-        "what breaks if I change NodeJS",
         "who uses README",
-        "what depends on DockerFile",
         "where is API_KEY used",
         "usages of HTTP_PROXY",
-        "what depends on OpenSSL",
         "who uses IPv6",
         "what uses OAuth2",
         "impact of changing MAX_RETRIES",
         "what depends on App.test.ts",
         "where is App.spec.js used",
+        "what breaks if I change the support line",
+        "what depends on config.go",
         // A file name, whatever its extension.
         "who calls App.prod.ini",
         "callers of App.test.cjs",
@@ -14360,6 +14903,53 @@ mod scope_widening_tests {
         "where is handle_request used",
         "what uses store/repo.go::Repo.Save()",
     ];
+
+    /// Names written like code after an impact phrasing, as a callers
+    /// question takes them, though some are products or settings: each is
+    /// asked of the graph once, and a name the graph holds as no function is
+    /// the ordinary search, after one line that says so.
+    const IMPACT_NAMES_WRITTEN_LIKE_CODE: &[&str] = &[
+        "what breaks if I change OpenSSL",
+        "impact of changing OAuth2",
+        "what breaks if I change max_retries",
+        "impact of changing feature_flag",
+        "what breaks if I change NodeJS",
+        "what depends on DockerFile",
+        "what depends on OpenSSL",
+    ];
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn impact_names_the_graph_holds_as_no_function_are_said_and_searched() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = graph_server(project, workspace, Arc::new(graph_fixture()), "completed");
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        for query in IMPACT_NAMES_WRITTEN_LIKE_CODE {
+            let question = crate::domains::search_structure::structure_question(query)
+                .unwrap_or_else(|| panic!("{query}"));
+            assert_eq!(
+                question.asked,
+                crate::domains::search_structure::Asked::Impact,
+                "{query}"
+            );
+            let before = impact_posts(&server).len();
+            let take = take(&tool, &server, json!({"query": query})).await;
+            assert!(take.ordinary(), "{query}: {}", take.text);
+            assert!(
+                take.text.contains(&format!(
+                    "No code graph answer for `{}`: the graph holds no function `{}`.",
+                    question.target, question.target
+                )),
+                "{query}: {}",
+                take.text
+            );
+            assert_eq!(impact_posts(&server).len(), before + 1, "{query}");
+            assert_eq!(
+                take.stages["graph_outcome"],
+                json!("unknown_target"),
+                "{query}"
+            );
+        }
+    }
 
     /// A question that is not a callers question about a name written
     /// as code costs nothing: no graph request and no status read, with a
@@ -15547,6 +16137,10 @@ mod scope_widening_tests {
             "only when the checkout's own config binds its root to that project",
             "relative to that root",
             "Everything else is the ordinary search",
+            "\"what breaks if I change X\"",
+            "\"what depends on X\"",
+            "direct callers",
+            "one line says why",
         ] {
             assert!(SEARCH_TOOL_REFERENCE.contains(words), "{words}");
         }

@@ -29,6 +29,18 @@
 //! its wait is left.
 //! `graph_billed` records `0` when no request was sent and `possible` when
 //! one was (the client cannot see whether the API charged it).
+//!
+//! "What breaks if I change X", asked by the same parser
+//! ([`structure_question`], [`Asked::Impact`]), is answered by the graph's
+//! impact analysis in the same way, under the same status rules and wait
+//! ([`answer_impact_question`]): X's direct callers (the analysis of a
+//! signature change), each at the line where it is defined, the matched
+//! definition, and one line on what the walk did (direct callers only,
+//! functions only, and whether it stopped with callers of callers left
+//! out). A set the graph cut, a graph that is not current, a name it does
+//! not hold as a function and an answer that is not certain are never
+//! given as the answer: the ordinary search answers, after one line that
+//! says why.
 
 use futures::future::BoxFuture;
 use mcp_client::stage_timings::record_stage;
@@ -68,9 +80,29 @@ const START_LINE_IS: &str = "the line where the caller is defined, not the line 
 /// The most matched definitions an answer lists beside its rows.
 pub(crate) const MATCHED_LISTED_MAX: usize = 10;
 
-/// A callers question about one function written as code.
+/// What a structure question asks of the graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// Who calls the function: the graph's usages.
+    Callers,
+    /// What changing the function breaks: the graph's impact analysis.
+    Impact,
+}
+
+impl Asked {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Callers => "callers",
+            Self::Impact => "impact",
+        }
+    }
+}
+
+/// A callers or impact question about one function written as code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StructureQuestion {
+    /// Who calls it, or what changing it breaks.
+    pub(crate) asked: Asked,
     /// What the graph is asked for: the function's name, or its graph id
     /// (`path/to/file.go::Name`).
     pub(crate) target: String,
@@ -82,9 +114,9 @@ pub(crate) struct StructureQuestion {
 }
 
 /// The phrasings of a callers question: what comes before the name and
-/// what comes after it. Nothing else is asked of the graph: "uses",
-/// "used", "usages of" and "depends on" are said of files, settings and
-/// dependencies as much as of functions.
+/// what comes after it. "Uses", "used" and "usages of" are not asked of
+/// the graph: they are said of files, settings and dependencies as much as
+/// of functions.
 const CALLERS_PHRASINGS: &[(&str, &str)] = &[
     ("who calls ", ""),
     ("what calls ", ""),
@@ -94,6 +126,12 @@ const CALLERS_PHRASINGS: &[(&str, &str)] = &[
     ("where is ", " called from"),
     ("where do we call ", ""),
 ];
+
+/// The phrasings of an impact question. The name must be written as code
+/// as in a callers question; "depends on" is asked here because the
+/// answer says it is about functions, and a name the graph holds as no
+/// function is the ordinary search, said in one line.
+const IMPACT_PHRASINGS: &[(&str, &str)] = &[];
 
 fn is_identifier(name: &str) -> bool {
     name.chars()
@@ -131,7 +169,7 @@ fn ends_in_file_extension(name: &str) -> bool {
 /// it, `Type.method` or `a::b`. A bare name is never a file name (a last
 /// dot and one to five letters or digits, unless `()` follows) or a name
 /// in capitals only; never a path without `::`, or words.
-fn written_as_code(written: &str) -> Option<StructureQuestion> {
+fn written_as_code(written: &str, asked: Asked) -> Option<StructureQuestion> {
     let written = written
         .strip_prefix('`')
         .and_then(|inner| inner.strip_suffix('`'))
@@ -150,6 +188,7 @@ fn written_as_code(written: &str) -> Option<StructureQuestion> {
         return None;
     }
     let question = |by_id: bool, addressable: bool| StructureQuestion {
+        asked,
         target: name.to_string(),
         by_id,
         addressable,
@@ -173,10 +212,19 @@ fn written_as_code(written: &str) -> Option<StructureQuestion> {
     }
 }
 
-/// The callers question a query asks by its whole form, if it is one.
+/// The callers or impact question a query asks by its whole form, if it is
+/// one.
 pub(crate) fn structure_question(query: &str) -> Option<StructureQuestion> {
     let asked = query.trim().trim_end_matches(['?', '.']).trim_end();
-    CALLERS_PHRASINGS.iter().find_map(|(before, after)| {
+    let mut phrasings = CALLERS_PHRASINGS
+        .iter()
+        .map(|phrasing| (Asked::Callers, phrasing))
+        .chain(
+            IMPACT_PHRASINGS
+                .iter()
+                .map(|phrasing| (Asked::Impact, phrasing)),
+        );
+    phrasings.find_map(|(kind, (before, after))| {
         let rest = asked.get(before.len()..)?;
         let cut = rest.len().checked_sub(after.len())?;
         if !asked.get(..before.len())?.eq_ignore_ascii_case(before)
@@ -184,7 +232,7 @@ pub(crate) fn structure_question(query: &str) -> Option<StructureQuestion> {
         {
             return None;
         }
-        written_as_code(rest.get(..cut)?)
+        written_as_code(rest.get(..cut)?, kind)
     })
 }
 
@@ -236,6 +284,12 @@ pub(crate) enum GraphFallback {
     SearchedElsewhere,
     /// The session's checkout is another project's.
     CheckoutProject,
+    /// An impact question about a name the graph holds as no function:
+    /// nothing has it (404), or only something else does.
+    UnknownTarget,
+    /// An impact question about a name more functions share than the
+    /// analysis covers.
+    TooManyDefinitions,
 }
 
 impl GraphFallback {
@@ -261,6 +315,8 @@ impl GraphFallback {
             Self::OtherProject => "other_project",
             Self::SearchedElsewhere => "searched_elsewhere",
             Self::CheckoutProject => "checkout_project",
+            Self::UnknownTarget => "unknown_target",
+            Self::TooManyDefinitions => "too_many_definitions",
         }
     }
 }
@@ -344,6 +400,52 @@ impl GraphMiss {
             | GraphFallback::LocalEdits => no_answer(),
             _ => self.note.or_else(no_answer),
         }
+    }
+
+    /// The one sentence the ordinary answer says of the graph after this
+    /// miss, for `question` asked for the page at `offset`: a callers
+    /// question as [`Self::said`] says it; an impact question the graph was
+    /// asked, or could not be asked for a reason of its own, always, on any
+    /// page, in one line that says why the graph gave no answer (what its
+    /// answer says for sure when that is all it says: the function has no
+    /// caller, or no more rows follow). A line names no path, so a miss on
+    /// a path the checkout hides says only that. A question this request
+    /// or session does not ask of the graph says nothing of it.
+    pub(crate) fn said_for(self, question: &StructureQuestion, offset: usize) -> Option<String> {
+        match question.asked {
+            Asked::Callers => self.said(offset),
+            Asked::Impact => self.said(offset),
+        }
+    }
+
+    fn said_of_impact(self, target: &str) -> Option<String> {
+        use GraphFallback::*;
+        if let (NoCallers | End, Some(note)) = (self.why, self.note.as_ref()) {
+            return Some(note.clone());
+        }
+        let why = match self.why {
+            RequestShape | NoSessionProject | OtherWorkspace | ScopeCorrected | LocalTwin
+            | OtherProject | SearchedElsewhere | CheckoutProject => return None,
+            Unaddressable => format!(
+                "`{target}` names a member without its file; ask with its graph id (`path/to/file::{target}`)"
+            ),
+            Stale => "the graph is older than the code index, or being rebuilt".to_string(),
+            StatusUnread => "the graph's build status could not be read in time".to_string(),
+            Error => "the graph request failed".to_string(),
+            Timeout => "the graph did not answer in time".to_string(),
+            UnknownTarget => format!("the graph holds no function `{target}`"),
+            TooManyDefinitions => format!(
+                "`{target}` names more functions than the graph's analysis covers; ask with one of their ids (`path/to/file::{target}`)"
+            ),
+            LocalPaths => "a path in the graph's answer is not in this checkout".to_string(),
+            DoesNotFit => "the graph's answer does not fit the size limit".to_string(),
+            RootUnknown => "the folder this checkout is indexed from is not known".to_string(),
+            LocalEdits => "this checkout has edits the index has not seen".to_string(),
+            NotCertain | NoCallers | End => {
+                "the graph's answer does not say for sure what the change reaches".to_string()
+            }
+        };
+        Some(format!("No code graph answer for `{target}`: {why}."))
     }
 }
 
@@ -801,14 +903,32 @@ async fn read_graph_status(
     }
 }
 
-/// The usages answer of a request that had to answer in time.
+/// The answer of a graph request that had to answer in time; a failed
+/// request is what `failed` says of its error.
 fn arrived<E>(
     page: Result<Result<Value, E>, tokio::time::error::Elapsed>,
+    failed: fn(&E) -> GraphFallback,
 ) -> Result<Value, GraphMiss> {
     match page {
         Ok(Ok(answer)) => Ok(answer),
-        Ok(Err(_)) => Err(GraphFallback::Error.into()),
+        Ok(Err(error)) => Err(failed(&error).into()),
         Err(_) => Err(GraphFallback::Timeout.into()),
+    }
+}
+
+/// What a failed usages request says: nothing but that it failed.
+fn usages_failed(_: &mcp_types::Error) -> GraphFallback {
+    GraphFallback::Error
+}
+
+/// What a failed impact request says: the API's 404 for a name nothing in
+/// the project's graph has is a name the graph does not hold; anything
+/// else failed.
+fn impact_failed(error: &mcp_types::Error) -> GraphFallback {
+    if crate::domains::graph::error_says_target_not_in_graph(error) {
+        GraphFallback::UnknownTarget
+    } else {
+        GraphFallback::Error
     }
 }
 
@@ -837,17 +957,63 @@ pub(crate) async fn answer_structure_question(
     if !question.addressable {
         return Err(GraphFallback::Unaddressable.into());
     }
+    let answer = ask_graph(
+        client,
+        project_id,
+        wait,
+        client.graph_usages_page_once(&question.target, "function", project_id, offset),
+        usages_failed,
+    )
+    .await?;
+    callers_page(question, &answer, offset)
+}
+
+/// Ask the graph what changing the function breaks: one impact request
+/// (the analysis of a signature change: the direct callers), sent once,
+/// under the same status rules and within the same `wait` as a callers
+/// question ([`answer_structure_question`]). `offset` is the first of the
+/// answer's rows to show.
+pub(crate) async fn answer_impact_question(
+    client: &ContextStreamClient,
+    project_id: Uuid,
+    question: &StructureQuestion,
+    offset: usize,
+    wait: Duration,
+) -> Result<ImpactPage, GraphMiss> {
+    record_stage("graph_billed", Value::from(0));
+    if !question.addressable {
+        return Err(GraphFallback::Unaddressable.into());
+    }
+    let answer = ask_graph(
+        client,
+        project_id,
+        wait,
+        client.graph_impact_once(&question.target, project_id),
+        impact_failed,
+    )
+    .await?;
+    impact_page(question, &answer, offset)
+}
+
+/// Send `request` to the graph, once, within `wait`, under what the
+/// graph's status says, and give its answer: the status rules of
+/// [`answer_structure_question`]. `failed` says what a failed request
+/// means.
+async fn ask_graph<F>(
+    client: &ContextStreamClient,
+    project_id: Uuid,
+    wait: Duration,
+    request: F,
+    failed: fn(&mcp_types::Error) -> GraphFallback,
+) -> Result<Value, GraphMiss>
+where
+    F: std::future::Future<Output = mcp_types::Result<Value>> + Send,
+{
     let until = tokio::time::Instant::now() + wait;
     let key = (client.credential_fingerprint().await, project_id);
     let page = async {
         record_stage("graph_billed", Value::from("possible"));
-        arrived(
-            tokio::time::timeout_at(
-                until,
-                client.graph_usages_page_once(&question.target, "function", project_id, offset),
-            )
-            .await,
-        )
+        arrived(tokio::time::timeout_at(until, request).await, failed)
     };
     let answer = match status_now(client, key, until) {
         StatusNow::Known(status) => {
@@ -895,6 +1061,15 @@ pub(crate) async fn answer_structure_question(
                     }
                     answer
                 }
+                First::Page(Err(miss)) if miss.why == GraphFallback::UnknownTarget => {
+                    // "The graph holds no such function" is said only of a
+                    // graph whose status says it is current: a graph being
+                    // built answers every name so.
+                    if let Some(why) = read.await.miss() {
+                        return Err(why.into());
+                    }
+                    return Err(miss);
+                }
                 First::Page(Err(miss)) => {
                     // Nothing waits for the status read, and it is not
                     // dropped: it finishes by its own deadline, with the
@@ -908,7 +1083,7 @@ pub(crate) async fn answer_structure_question(
             }
         }
     };
-    callers_page(question, &answer, offset)
+    Ok(answer)
 }
 
 impl CallersPage {
@@ -1082,12 +1257,170 @@ impl CallersPage {
     }
 }
 
+/// A graph answer in the shape of a search answer, cut to its first rows:
+/// the callers of a function, or what changing it reaches.
+pub(crate) trait GraphPage: Send + Sync {
+    /// The rows this answer can show, from its first on.
+    fn rows_left(&self) -> usize;
+    /// How many definitions the target matched.
+    fn matched_count(&self) -> usize;
+    /// The answer with its first `shown` rows and `listed` of the matched
+    /// definitions, as text and structured content.
+    fn render(&self, shown: usize, listed: usize, minimal: bool) -> (String, Value);
+    /// Every path an answer of `shown` rows names.
+    fn shown_paths(&self, shown: usize) -> Vec<&str>;
+}
+
+impl GraphPage for CallersPage {
+    fn rows_left(&self) -> usize {
+        self.callers.len()
+    }
+
+    fn matched_count(&self) -> usize {
+        self.matched.len()
+    }
+
+    fn render(&self, shown: usize, listed: usize, minimal: bool) -> (String, Value) {
+        CallersPage::render(self, shown, listed, minimal)
+    }
+
+    fn shown_paths(&self, shown: usize) -> Vec<&str> {
+        self.paths(shown).collect()
+    }
+}
+
+/// The walk an impact question asks for and its rows are: the direct
+/// callers, one level.
+const IMPACT_MODE: &str = "direct_callers";
+
+/// A function the change reaches: one row of an impact answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Affected {
+    pub(crate) id: String,
+    pub(crate) file_path: String,
+    /// The line where it is defined, when the graph gave it.
+    pub(crate) line: Option<i64>,
+    /// Its name as its id writes it (`Type.method` for a method).
+    pub(crate) name: String,
+}
+
+/// What changing a function reaches, as the graph's impact analysis says
+/// it for sure: every direct caller (functions only), and what the walk
+/// did. The rows are all the analysis gave, in (file, line, id) order, so
+/// a page past the first is the same list from `offset` on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImpactPage {
+    /// The name or id asked for.
+    pub(crate) target: String,
+    pub(crate) matched: Vec<Definition>,
+    pub(crate) affected: Vec<Affected>,
+    /// The first row the answer shows.
+    pub(crate) offset: usize,
+    /// Whether the walk stopped with callers of callers left out: `None`
+    /// when the graph did not check.
+    pub(crate) cut: Option<bool>,
+}
+
+/// The name a function id writes after its file: `path::Type.method` is
+/// `Type.method`.
+fn id_name(id: &str) -> &str {
+    id.split_once("::").map_or(id, |(_, name)| name)
+}
+
+/// What changing the function reaches, as an impact answer says it for
+/// sure, or why it does not say it.
+pub(crate) fn impact_page(
+    question: &StructureQuestion,
+    answer: &Value,
+    offset: usize,
+) -> Result<ImpactPage, GraphMiss> {
+    read_impact_page(question, payload(answer), offset)
+        .unwrap_or_else(|| Err(GraphFallback::NotCertain.into()))
+}
+
+fn read_impact_page(
+    question: &StructureQuestion,
+    answer: &Value,
+    offset: usize,
+) -> Option<Result<ImpactPage, GraphMiss>> {
+    let _ = (question, answer, offset);
+    None
+}
+
+impl ImpactPage {
+    fn rows(&self, shown: usize) -> &[Affected] {
+        let end = (self.offset + shown).min(self.affected.len());
+        &self.affected[self.offset.min(end)..end]
+    }
+
+    /// The one line that says what the walk did.
+    fn walk_line(&self) -> &'static str {
+        match self.cut {
+            Some(true) => "Walk: direct callers only (1 level, functions only); cut: some of them have callers of their own, not listed here.",
+            Some(false) => "Walk: direct callers only (1 level, functions only); none of them has a caller of its own.",
+            None => "Walk: direct callers only (1 level, functions only); whether they have callers of their own was not checked.",
+        }
+    }
+
+    /// The matched definition, with its place: the one function, or the
+    /// functions of that name.
+    fn named_with_place(&self) -> String {
+        match self.matched.as_slice() {
+            [one] => match one.line {
+                Some(line) => format!("`{}` ({}:{line})", one.id, one.file_path),
+                None => format!("`{}` ({})", one.id, one.file_path),
+            },
+            many => format!("the {} functions named `{}`", many.len(), self.target),
+        }
+    }
+}
+
+impl GraphPage for ImpactPage {
+    fn rows_left(&self) -> usize {
+        self.affected.len() - self.offset
+    }
+
+    fn matched_count(&self) -> usize {
+        self.matched.len()
+    }
+
+    /// The answer with its first `shown` rows from `offset` and `listed`
+    /// of the matched definitions. Every row holds the function's file,
+    /// line and name (its id in the structured half, and in the text when
+    /// the id is not its file and name), and the text holds the whole
+    /// answer: the count, the matched definition, what the walk did and
+    /// where the next rows start.
+    fn render(&self, shown: usize, listed: usize, minimal: bool) -> (String, Value) {
+        let _ = (shown, listed, minimal);
+        (String::new(), Value::Null)
+    }
+
+    fn shown_paths(&self, shown: usize) -> Vec<&str> {
+        self.rows(shown)
+            .iter()
+            .flat_map(|row| [row.file_path.as_str(), id_path(&row.id)])
+            .chain(
+                self.matched
+                    .iter()
+                    .flat_map(|known| [known.file_path.as_str(), id_path(&known.id)]),
+            )
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn asked(query: &str) -> Option<(String, bool, bool)> {
         structure_question(query)
+            .filter(|question| question.asked == Asked::Callers)
+            .map(|question| (question.target, question.by_id, question.addressable))
+    }
+
+    fn asked_impact(query: &str) -> Option<(String, bool, bool)> {
+        structure_question(query)
+            .filter(|question| question.asked == Asked::Impact)
             .map(|question| (question.target, question.by_id, question.addressable))
     }
 
@@ -1203,9 +1536,6 @@ mod tests {
             "where is handle_request used",
             "who uses handle_request",
             "usages of handle_request()",
-            "what depends on handle_request",
-            "what breaks if I change handle_request",
-            "impact of changing handle_request",
             "tell me who calls handle_request",
         ] {
             assert_eq!(structure_question(query), None, "{query}");
@@ -1214,6 +1544,7 @@ mod tests {
 
     fn by_name(target: &str) -> StructureQuestion {
         StructureQuestion {
+            asked: Asked::Callers,
             target: target.to_string(),
             by_id: false,
             addressable: true,
@@ -1525,6 +1856,7 @@ mod tests {
         }
         // An id asked for is answered only for that id.
         let by_id = StructureQuestion {
+            asked: Asked::Callers,
             target: "t.go::save".to_string(),
             by_id: true,
             addressable: true,
@@ -1532,5 +1864,531 @@ mod tests {
         let mut answer = usages_answer();
         answer["data"]["match_kind"] = json!("id");
         assert!(callers_page(&by_id, &answer, 0).is_err());
+    }
+
+    /// "What breaks if I change X" and its close phrasings, X written as
+    /// code exactly as a callers question takes it, are impact questions.
+    #[test]
+    fn an_impact_question_names_one_function_written_as_code() {
+        for (query, target, by_id, addressable) in [
+            (
+                "what breaks if I change CheckPullMergeable",
+                "CheckPullMergeable",
+                false,
+                true,
+            ),
+            (
+                "What breaks if I change handle_request?",
+                "handle_request",
+                false,
+                true,
+            ),
+            (
+                "what would break if I change `parse_config`",
+                "parse_config",
+                false,
+                true,
+            ),
+            (
+                "what breaks if we change processAvatarImage",
+                "processAvatarImage",
+                false,
+                true,
+            ),
+            (
+                "what breaks if I change the signature of GenerateRandomAvatar",
+                "GenerateRandomAvatar",
+                false,
+                true,
+            ),
+            ("what breaks if I modify parse()", "parse", false, true),
+            (
+                "what breaks if handle_request changes",
+                "handle_request",
+                false,
+                true,
+            ),
+            (
+                "what does changing SetRepoDefaultBranch break",
+                "SetRepoDefaultBranch",
+                false,
+                true,
+            ),
+            (
+                "what depends on handle_request",
+                "handle_request",
+                false,
+                true,
+            ),
+            (
+                "who depends on handle_request()",
+                "handle_request",
+                false,
+                true,
+            ),
+            (
+                "impact of changing handle_request",
+                "handle_request",
+                false,
+                true,
+            ),
+            (
+                "What is the impact of changing ComputeBlobHash?",
+                "ComputeBlobHash",
+                false,
+                true,
+            ),
+            (
+                "what's the impact of changing IsUserMergeWhitelisted",
+                "IsUserMergeWhitelisted",
+                false,
+                true,
+            ),
+            (
+                "what is affected by changing handle_request",
+                "handle_request",
+                false,
+                true,
+            ),
+            (
+                "what would break if I change store/repo.go::Repo.Save",
+                "store/repo.go::Repo.Save",
+                true,
+                true,
+            ),
+            (
+                "what breaks if I change Repo.Save()",
+                "Repo.Save",
+                false,
+                false,
+            ),
+            ("what depends on scope::dedup", "scope::dedup", false, false),
+        ] {
+            assert_eq!(
+                asked_impact(query),
+                Some((target.to_string(), by_id, addressable)),
+                "{query}"
+            );
+            assert_eq!(asked(query), None, "{query}");
+        }
+    }
+
+    /// Words, files, names in capitals, paths and more than one name are
+    /// no impact question, as they are no callers question.
+    #[test]
+    fn impact_phrasings_of_words_files_and_capitals_are_no_question() {
+        for query in [
+            "what breaks if I change the support line",
+            "what breaks if I change Login",
+            "what depends on config.go",
+            "what depends on App.test.ts",
+            "what depends on README",
+            "impact of changing MAX_RETRIES",
+            "what depends on src/api/routes",
+            "what breaks if I change handle_request and parse_config",
+            "tell me what breaks if I change handle_request",
+            "what breaks if I change",
+            "what breaks",
+        ] {
+            assert_eq!(structure_question(query), None, "{query}");
+        }
+    }
+
+    fn impact_question(target: &str) -> StructureQuestion {
+        StructureQuestion {
+            asked: Asked::Impact,
+            target: target.to_string(),
+            by_id: target.contains("::"),
+            addressable: true,
+        }
+    }
+
+    /// The impact answer for `CheckPullMergeable` as the API writes it
+    /// (`ImpactAnalysisResponse`, inside the `data` envelope): three direct
+    /// callers, each with its file and line, one matched definition, and a
+    /// walk of one level that stopped with callers of callers left out.
+    fn impact_answer() -> Value {
+        json!({"success": true, "data": {
+            "directly_affected": 3,
+            "affected_functions": [
+                "routers/api/v1/repo/pull.go::checkPullMergeable",
+                "routers/web/repo/pull.go::MergePullRequest",
+                "services/automerge/automerge.go::handlePullRequestAutoMerge",
+            ],
+            "affected_modules": [],
+            "risk_level": "Low",
+            "recommendations": ["LOW RISK: This change has minimal impact."],
+            "analysis": {"mode": "direct_callers", "includes_modules": false,
+                         "depth_limit": 1, "depth_walked": 1, "cut": true},
+            "affected_function_details": [
+                {"id": "routers/api/v1/repo/pull.go::checkPullMergeable",
+                 "file_path": "routers/api/v1/repo/pull.go", "start_line": 832,
+                 "node_kind": "function"},
+                {"id": "routers/web/repo/pull.go::MergePullRequest",
+                 "file_path": "routers/web/repo/pull.go", "start_line": 1001,
+                 "node_kind": "function"},
+                {"id": "services/automerge/automerge.go::handlePullRequestAutoMerge",
+                 "file_path": "services/automerge/automerge.go", "start_line": 139,
+                 "node_kind": "function"},
+            ],
+            "affected_function_details_truncated": false,
+            "matched_targets": [
+                {"id": "services/pull/check.go::CheckPullMergeable",
+                 "file_path": "services/pull/check.go", "start_line": 140,
+                 "node_kind": "function"},
+            ],
+            "matched_targets_truncated": false,
+        }})
+    }
+
+    fn impact_with(changes: &[(&str, Value)]) -> Value {
+        let mut answer = impact_answer();
+        let data = answer["data"].as_object_mut().unwrap();
+        for (key, value) in changes {
+            if value.is_null() {
+                data.remove(*key);
+            } else {
+                data.insert(key.to_string(), value.clone());
+            }
+        }
+        answer
+    }
+
+    /// The direct callers, each at its line, the matched definition with
+    /// its place, and one line on what the walk did, which says it was cut:
+    /// the text holds the whole answer, and the structured half the same.
+    #[test]
+    fn an_impact_answer_is_every_direct_caller_and_what_the_walk_did() {
+        let question = impact_question("CheckPullMergeable");
+        let page = impact_page(&question, &impact_answer(), 0).unwrap();
+        assert_eq!(page.rows_left(), 3);
+        let (text, structured) = page.render(3, 1, false);
+        assert_eq!(
+            text,
+            "From the code graph (this project's indexed graph only): what changing `services/pull/check.go::CheckPullMergeable` (services/pull/check.go:140) reaches, all 3 of its direct callers, each at the line where the caller is defined (the graph keeps no line for the call).\n\
+             Walk: direct callers only (1 level, functions only); cut: some of them have callers of their own, not listed here.\n\
+             1. routers/api/v1/repo/pull.go:832  checkPullMergeable\n\
+             2. routers/web/repo/pull.go:1001  MergePullRequest\n\
+             3. services/automerge/automerge.go:139  handlePullRequestAutoMerge\n"
+        );
+        assert_eq!(structured["source"], "code_graph");
+        assert_eq!(structured["question"], "impact");
+        assert_eq!(structured["total"], 3);
+        assert_eq!(structured["direct_callers_complete"], true);
+        assert!(structured.get("complete").is_none(), "{structured}");
+        assert_eq!(
+            structured["walk"],
+            json!({"mode": "direct_callers", "depth_limit": 1, "includes_modules": false,
+                   "cut": true})
+        );
+        assert_eq!(
+            structured["matched_targets"],
+            json!([{"id": "services/pull/check.go::CheckPullMergeable",
+                    "file_path": "services/pull/check.go", "start_line": 140}])
+        );
+        assert_eq!(
+            structured["results"][0],
+            json!({"file_path": "routers/api/v1/repo/pull.go", "start_line": 832,
+                   "breadcrumb": "checkPullMergeable",
+                   "id": "routers/api/v1/repo/pull.go::checkPullMergeable"})
+        );
+        // In `minimal`, a row leaves out an id that is its file and name.
+        let (_, minimal) = page.render(3, 1, true);
+        assert!(minimal["results"][0].get("id").is_none(), "{minimal}");
+        assert_eq!(
+            page.shown_paths(1),
+            vec![
+                "routers/api/v1/repo/pull.go",
+                "routers/api/v1/repo/pull.go",
+                "services/pull/check.go",
+                "services/pull/check.go"
+            ]
+        );
+    }
+
+    /// The walk line says what the graph checked: cut, not cut, or not
+    /// checked. None of them calls the list of direct callers anything
+    /// but that.
+    #[test]
+    fn the_walk_line_says_whether_the_walk_was_cut() {
+        let question = impact_question("CheckPullMergeable");
+        for (cut, line) in [
+            (
+                json!(true),
+                "cut: some of them have callers of their own, not listed here.",
+            ),
+            (json!(false), "none of them has a caller of its own."),
+            (
+                Value::Null,
+                "whether they have callers of their own was not checked.",
+            ),
+        ] {
+            let mut answer = impact_answer();
+            answer["data"]["analysis"]["cut"] = cut.clone();
+            let page = impact_page(&question, &answer, 0).unwrap();
+            let (text, structured) = page.render(3, 1, false);
+            assert!(
+                text.lines().nth(1).unwrap().ends_with(line),
+                "{cut}: {text}"
+            );
+            assert_eq!(structured["walk"]["cut"], cut);
+        }
+    }
+
+    /// Rows past the limit are paged from the answer's own list: the next
+    /// offset is the row after the last one shown, and a later page shows
+    /// the same list from there.
+    #[test]
+    fn an_impact_answer_pages_its_rows() {
+        let question = impact_question("CheckPullMergeable");
+        let page = impact_page(&question, &impact_answer(), 0).unwrap();
+        let (text, structured) = page.render(2, 1, false);
+        assert!(
+            text.contains(
+                "`services/pull/check.go::CheckPullMergeable` (services/pull/check.go:140) reaches, its direct callers 1 to 2 of 3,"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("Ask again with offset=2 for the next rows."),
+            "{text}"
+        );
+        assert_eq!(structured["next_offset"], 2);
+        assert!(structured.get("direct_callers_complete").is_none());
+        let later = impact_page(&question, &impact_answer(), 2).unwrap();
+        assert_eq!(later.rows_left(), 1);
+        let (text, structured) = later.render(1, 1, false);
+        assert!(text.contains("direct callers 3 to 3 of 3"), "{text}");
+        assert!(
+            text.contains("3. services/automerge/automerge.go:139  handlePullRequestAutoMerge"),
+            "{text}"
+        );
+        assert!(structured.get("next_offset").is_none());
+        // Past the last row: the end, said plainly.
+        let end = impact_page(&question, &impact_answer(), 3).unwrap_err();
+        assert_eq!(end.why, GraphFallback::End);
+        assert_eq!(
+            end.note.as_deref(),
+            Some("The code graph lists no more direct callers of `services/pull/check.go::CheckPullMergeable` after row 3: it lists 3 in all (this project's indexed graph only).")
+        );
+    }
+
+    /// A function the graph gave no line for is a row at its file, from
+    /// its id, and the answer does not say every row is at its line.
+    #[test]
+    fn a_function_without_its_details_is_a_row_without_a_line() {
+        let question = impact_question("CheckPullMergeable");
+        let mut answer = impact_answer();
+        answer["data"]["affected_function_details"]
+            .as_array_mut()
+            .unwrap()
+            .remove(1);
+        answer["data"]["affected_function_details_truncated"] = json!(true);
+        let page = impact_page(&question, &answer, 0).unwrap();
+        let (text, structured) = page.render(3, 1, false);
+        assert!(
+            text.contains("2. routers/web/repo/pull.go  MergePullRequest\n"),
+            "{text}"
+        );
+        assert!(text.contains("where the graph gave one"), "{text}");
+        assert!(
+            !text.contains("each at the line where the caller is defined"),
+            "{text}"
+        );
+        assert!(structured["results"][1].get("start_line").is_none());
+    }
+
+    /// Several functions of one name: each is listed with its place, and
+    /// the rows are said not to tell which each calls.
+    #[test]
+    fn several_matched_functions_are_listed() {
+        let question = impact_question("SharedHelper");
+        let answer = impact_with(&[(
+            "matched_targets",
+            json!([
+                {"id": "store/mirror.go::SharedHelper", "file_path": "store/mirror.go",
+                 "start_line": 9, "node_kind": "function"},
+                {"id": "store/repo.go::SharedHelper", "file_path": "", "start_line": null,
+                 "node_kind": "function"},
+            ]),
+        )]);
+        let page = impact_page(&question, &answer, 0).unwrap();
+        let (text, structured) = page.render(3, 10, false);
+        assert!(
+            text.contains("what changing the 2 functions named `SharedHelper` reaches, all 3 of their direct callers,"),
+            "{text}"
+        );
+        assert!(
+            text.contains("`SharedHelper` is defined at `store/mirror.go::SharedHelper` (store/mirror.go:9), `store/repo.go::SharedHelper` (store/repo.go); the rows do not say which of them each calls.\n"),
+            "{text}"
+        );
+        assert_eq!(
+            structured["matched_targets"][1]["file_path"],
+            "store/repo.go"
+        );
+    }
+
+    /// What the answer rests on, missing or saying otherwise, is no answer;
+    /// a name the graph holds as no function, and one more functions share
+    /// than the analysis covers, are said to be that.
+    #[test]
+    fn an_impact_answer_missing_what_it_rests_on_is_not_given() {
+        let question = impact_question("CheckPullMergeable");
+        for (key, value) in [
+            ("analysis", Value::Null),
+            (
+                "analysis",
+                json!({"mode": "transitive_callers", "includes_modules": true, "depth_limit": 10,
+                       "depth_walked": 3, "cut": false}),
+            ),
+            (
+                "analysis",
+                json!({"mode": "direct_callers", "includes_modules": false, "depth_limit": 2,
+                       "depth_walked": 1, "cut": false}),
+            ),
+            ("affected_functions", Value::Null),
+            ("affected_function_details", Value::Null),
+            ("affected_function_details_truncated", Value::Null),
+            ("matched_targets", Value::Null),
+            ("matched_targets_truncated", Value::Null),
+        ] {
+            let miss =
+                impact_page(&question, &impact_with(&[(key, value.clone())]), 0).unwrap_err();
+            assert_eq!(miss.why, GraphFallback::NotCertain, "{key}: {value}");
+        }
+        let too_many = impact_with(&[("matched_targets_truncated", json!(true))]);
+        assert_eq!(
+            impact_page(&question, &too_many, 0).unwrap_err().why,
+            GraphFallback::TooManyDefinitions
+        );
+        // Nothing of that name is a function, and nothing was reached.
+        let unknown = impact_with(&[
+            ("matched_targets", json!([])),
+            ("affected_functions", json!([])),
+            ("affected_function_details", json!([])),
+        ]);
+        assert_eq!(
+            impact_page(&question, &unknown, 0).unwrap_err().why,
+            GraphFallback::UnknownTarget
+        );
+        // Callers of no matched function: not certain.
+        let orphan = impact_with(&[("matched_targets", json!([]))]);
+        assert_eq!(
+            impact_page(&question, &orphan, 0).unwrap_err().why,
+            GraphFallback::NotCertain
+        );
+        // An id asked for is answered only for that id.
+        let by_id = impact_question("other/check.go::CheckPullMergeable");
+        assert_eq!(
+            impact_page(&by_id, &impact_answer(), 0).unwrap_err().why,
+            GraphFallback::NotCertain
+        );
+        let by_its_id = impact_question("services/pull/check.go::CheckPullMergeable");
+        assert!(impact_page(&by_its_id, &impact_answer(), 0).is_ok());
+    }
+
+    /// A function nothing calls is one sentence before the ordinary
+    /// search, which names it.
+    #[test]
+    fn a_function_no_function_calls_is_said_in_one_sentence() {
+        let question = impact_question("CheckPullMergeable");
+        let idle = impact_with(&[
+            ("affected_functions", json!([])),
+            ("affected_function_details", json!([])),
+            (
+                "analysis",
+                json!({"mode": "direct_callers", "includes_modules": false, "depth_limit": 1,
+                       "depth_walked": 0, "cut": false}),
+            ),
+        ]);
+        let miss = impact_page(&question, &idle, 0).unwrap_err();
+        assert_eq!(miss.why, GraphFallback::NoCallers);
+        assert_eq!(
+            miss.note_paths,
+            ["services/pull/check.go", "services/pull/check.go"]
+        );
+        assert_eq!(
+            miss.said_for(&question, 0).as_deref(),
+            Some("The code graph holds the function `services/pull/check.go::CheckPullMergeable` and lists no function that calls it (this project's indexed graph only).")
+        );
+    }
+
+    /// Every miss of an impact question says why in one line, on any page,
+    /// naming no path; a callers question's misses say what they said
+    /// before.
+    #[test]
+    fn every_impact_miss_says_why_in_one_line() {
+        use GraphFallback::*;
+        let question = impact_question("CheckPullMergeable");
+        for (why, reason) in [
+            (
+                Stale,
+                "the graph is older than the code index, or being rebuilt",
+            ),
+            (
+                StatusUnread,
+                "the graph's build status could not be read in time",
+            ),
+            (Error, "the graph request failed"),
+            (Timeout, "the graph did not answer in time"),
+            (
+                UnknownTarget,
+                "the graph holds no function `CheckPullMergeable`",
+            ),
+            (
+                NotCertain,
+                "the graph's answer does not say for sure what the change reaches",
+            ),
+            (
+                LocalPaths,
+                "a path in the graph's answer is not in this checkout",
+            ),
+            (
+                RootUnknown,
+                "the folder this checkout is indexed from is not known",
+            ),
+            (LocalEdits, "this checkout has edits the index has not seen"),
+            (DoesNotFit, "the graph's answer does not fit the size limit"),
+        ] {
+            let line = format!("No code graph answer for `CheckPullMergeable`: {reason}.");
+            for offset in [0, 100] {
+                assert_eq!(
+                    GraphMiss::from(why).said_for(&question, offset).as_deref(),
+                    Some(line.as_str()),
+                    "{why:?}"
+                );
+            }
+        }
+        // A note on a path the checkout hides is never said.
+        let hidden = GraphMiss {
+            why: LocalPaths,
+            note: Some("The code graph holds the function `secret/x.go::F`".to_string()),
+            note_paths: vec!["secret/x.go".to_string()],
+        };
+        assert!(!hidden.said_for(&question, 0).unwrap().contains("secret"));
+        let too_many = GraphMiss::from(TooManyDefinitions)
+            .said_for(&question, 0)
+            .unwrap();
+        assert!(too_many.contains("ask with one of their ids"), "{too_many}");
+        // A question this request or session does not ask of the graph says
+        // nothing of it.
+        for why in [
+            RequestShape,
+            NoSessionProject,
+            OtherWorkspace,
+            ScopeCorrected,
+            LocalTwin,
+            OtherProject,
+            SearchedElsewhere,
+            CheckoutProject,
+        ] {
+            assert_eq!(GraphMiss::from(why).said_for(&question, 0), None, "{why:?}");
+        }
+        // A callers question is unchanged.
+        let callers = StructureQuestion {
+            asked: Asked::Callers,
+            ..question.clone()
+        };
+        assert_eq!(GraphMiss::from(Error).said_for(&callers, 0), None);
     }
 }

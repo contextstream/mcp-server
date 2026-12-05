@@ -1778,6 +1778,9 @@ fn start_auto_update() -> bool {
     }
 
     tokio::spawn(async move {
+        // The copy the update runs, and so updates in its own folder. It is
+        // never given --sudo: an auto-update never uses sudo.
+        let updated = which::which("contextstream-mcp").ok();
         let mut cmd = Command::new("contextstream-mcp");
         cmd.args(["update", "--force"]);
         cmd.stdin(Stdio::null())
@@ -1793,10 +1796,12 @@ fn start_auto_update() -> bool {
                     tracing::info!(
                         "Auto-update completed successfully. Will exec new binary on next request boundary."
                     );
-                    verify_binary_path_after_auto_update(
-                        which::which("contextstream-mcp").ok(),
-                        &expected_install_path_bg(),
-                    );
+                    if let Some(updated) = &updated {
+                        verify_binary_path_after_auto_update(
+                            which::which("contextstream-mcp").ok(),
+                            &updated.to_string_lossy(),
+                        );
+                    }
                     AUTO_UPDATE_COMPLETED.store(true, Ordering::SeqCst);
                 } else {
                     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1829,27 +1834,23 @@ fn start_auto_update() -> bool {
     true
 }
 
-/// Post-update PATH validation for the background auto-update path.
-/// Detects stale binaries that shadow the updated install and removes them
-/// if they are in user-writable locations. `resolved` is the binary the PATH
-/// runs now.
+/// After an auto-update, whether the PATH still runs the copy the update
+/// replaced (`expected_install`). `resolved` is the copy it runs now. This
+/// only logs: no copy is ever removed, whatever its version or folder
+/// (`contextstream-mcp update` lists every copy on the PATH).
 fn verify_binary_path_after_auto_update(
     resolved: Option<std::path::PathBuf>,
     expected_install: &str,
 ) {
-    let resolved = match resolved {
-        Some(p) => p,
-        None => {
-            tracing::warn!(
-                "contextstream-mcp not found on PATH after auto-update. \
-                 Ensure the install directory is in PATH."
-            );
-            return;
-        }
+    let Some(resolved) = resolved else {
+        tracing::warn!(
+            "contextstream-mcp not found on PATH after auto-update. \
+             Ensure the install directory is in PATH."
+        );
+        return;
     };
 
     let expected_path = std::path::Path::new(expected_install);
-
     let resolved_canonical = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
     let expected_canonical =
         std::fs::canonicalize(expected_path).unwrap_or_else(|_| expected_path.to_path_buf());
@@ -1863,62 +1864,11 @@ fn verify_binary_path_after_auto_update(
     }
 
     tracing::warn!(
-        "PATH shadowing detected after auto-update: '{}' shadows '{}'.",
+        "After the auto-update, PATH runs '{}' instead of the updated '{}'. Both were left as \
+         they are; `contextstream-mcp update` lists every copy on the PATH.",
         resolved.display(),
         expected_install
     );
-
-    let is_home_path = dirs::home_dir()
-        .map(|home| resolved.starts_with(&home))
-        .unwrap_or(false);
-
-    if is_home_path {
-        match std::fs::remove_file(&resolved) {
-            Ok(()) => {
-                tracing::info!(
-                    "Removed stale binary at '{}' that was shadowing the update.",
-                    resolved.display()
-                );
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "Could not remove stale binary at '{}': {}.",
-                    resolved.display(),
-                    e,
-                );
-            }
-        }
-    } else {
-        tracing::warn!(
-            "Stale binary at '{}' shadows '{}'. User should remove it manually.",
-            resolved.display(),
-            expected_install
-        );
-    }
-}
-
-/// Get the expected install path (background variant for session.rs).
-fn expected_install_path_bg() -> String {
-    if cfg!(windows) {
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-            let p = std::path::PathBuf::from(local_app_data)
-                .join("ContextStream")
-                .join("contextstream-mcp.exe");
-            return p.to_string_lossy().to_string();
-        }
-        if let Some(home) = dirs::home_dir() {
-            return home
-                .join("AppData")
-                .join("Local")
-                .join("ContextStream")
-                .join("contextstream-mcp.exe")
-                .to_string_lossy()
-                .to_string();
-        }
-        "contextstream-mcp.exe".to_string()
-    } else {
-        "/usr/local/bin/contextstream-mcp".to_string()
-    }
 }
 
 /// Background version check against the version manifest.

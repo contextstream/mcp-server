@@ -360,37 +360,7 @@ fn install_binary_impl(target_dir: &std::path::Path, report_success: bool) -> Re
     }
     drop(destination);
 
-    // macOS: clear quarantine and provenance xattrs, then ad-hoc codesign
-    #[cfg(target_os = "macos")]
-    {
-        let staged_str = staged.to_string_lossy().to_string();
-        // Remove all extended attributes
-        let _ = std::process::Command::new("xattr")
-            .args(["-cr", &staged_str])
-            .status();
-
-        // Explicitly remove com.apple.provenance (may fail if system-protected)
-        let _ = std::process::Command::new("xattr")
-            .args(["-d", "com.apple.provenance", &staged_str])
-            .status();
-
-        // Ad-hoc codesign to mark as trusted. Pass a stable identifier:
-        // without one codesign derives it from the staged file name
-        // (`.contextstream-mcp.contextstream.tmp.<pid>.0`), so every update
-        // produced a different signing identity and launchd, which caches the
-        // launch constraints of the registered sync bridge, then refused to
-        // start the job with EX_CONFIG (78) until it was re-registered.
-        let _ = std::process::Command::new("codesign")
-            .args([
-                "--sign",
-                "-",
-                "--force",
-                "--identifier",
-                "io.contextstream.mcp",
-                &staged_str,
-            ])
-            .status();
-    }
+    prepare_staged_binary(&staged);
 
     // Validate the complete staged executable before replacing the known-good
     // target. A corrupt copy or failed code signature can never take the
@@ -421,6 +391,42 @@ fn install_binary_impl(target_dir: &std::path::Path, report_success: bool) -> Re
     }
     Ok(())
 }
+
+/// macOS: clear the quarantine and provenance xattrs of a staged binary, then
+/// ad-hoc codesign it, so Gatekeeper does not kill it when it runs.
+#[cfg(target_os = "macos")]
+fn prepare_staged_binary(staged: &Path) {
+    let staged_str = staged.to_string_lossy().to_string();
+    // Remove all extended attributes
+    let _ = std::process::Command::new("xattr")
+        .args(["-cr", &staged_str])
+        .status();
+
+    // Explicitly remove com.apple.provenance (may fail if system-protected)
+    let _ = std::process::Command::new("xattr")
+        .args(["-d", "com.apple.provenance", &staged_str])
+        .status();
+
+    // Ad-hoc codesign to mark as trusted. Pass a stable identifier:
+    // without one codesign derives it from the staged file name
+    // (`.contextstream-mcp.contextstream.tmp.<pid>.0`), so every update
+    // produced a different signing identity and launchd, which caches the
+    // launch constraints of the registered sync bridge, then refused to
+    // start the job with EX_CONFIG (78) until it was re-registered.
+    let _ = std::process::Command::new("codesign")
+        .args([
+            "--sign",
+            "-",
+            "--force",
+            "--identifier",
+            "io.contextstream.mcp",
+            &staged_str,
+        ])
+        .status();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn prepare_staged_binary(_staged: &Path) {}
 
 /// Install downloaded binary bytes at `target` the way the managed helper is
 /// installed: stage them beside it, make them executable, prove they run, then
@@ -469,6 +475,7 @@ pub fn install_binary_bytes(target: &Path, bytes: &[u8]) -> Result<String> {
         file.sync_all()
             .with_context(|| format!("Could not sync staged binary {}", staged.display()))?;
         drop(file);
+        prepare_staged_binary(&staged);
         verify_binary_runs(&staged).context(
             "The downloaded ContextStream binary failed validation; the existing binary was left untouched",
         )

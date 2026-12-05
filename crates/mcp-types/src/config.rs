@@ -517,8 +517,8 @@ pub enum Toolset {
     /// All tools including integrations and advanced features
     Complete,
     /// The tools an agent's session uses (the four Claude Code loads from the
-    /// start, the read tools, the write tools the rules name, the graph
-    /// reads and the reference), for a client that lists every other tool's
+    /// start, the read tools, the write tools the rules name, live progress,
+    /// the graph reads and the reference), for a client that lists every other tool's
     /// name in each model call. Opt-in (ticket f2ef22bd): each tool name a
     /// client lists costs about 14 tokens in every call.
     Lean,

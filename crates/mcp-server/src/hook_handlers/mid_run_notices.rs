@@ -547,6 +547,24 @@ pub(crate) fn derive_agent_name(input: &Value, cwd: &str) -> Option<String> {
 /// directory if it (or an ancestor) has `.contextstream/config.json` or an
 /// entry in `~/.contextstream/mappings.json`.
 fn resolve_local_checkout_binding(candidate_path: &Path) -> Option<(String, String, String)> {
+    checkout_binding_with(
+        candidate_path,
+        || {
+            let raw = std::fs::read_to_string(state_dir()?.join("mappings.json")).ok()?;
+            serde_json::from_str::<Value>(&raw).ok()
+        },
+        is_scratch_or_temp_path,
+    )
+}
+
+/// [`resolve_local_checkout_binding`] with the parsed `mappings.json` (read
+/// only when a folder config does not bind the path) and the test for a
+/// scratch or temporary path given.
+fn checkout_binding_with(
+    candidate_path: &Path,
+    mappings: impl FnOnce() -> Option<Value>,
+    is_scratch: impl Fn(&str) -> bool,
+) -> Option<(String, String, String)> {
     let start = if candidate_path.is_file() {
         candidate_path.parent()?
     } else {
@@ -554,16 +572,16 @@ fn resolve_local_checkout_binding(candidate_path: &Path) -> Option<(String, Stri
     };
     let canonical = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
     let canonical_str = canonical.to_string_lossy().to_string();
-    if is_scratch_or_temp_path(&canonical_str)
-        && !canonical.join(".contextstream/config.json").is_file()
-    {
+    if is_scratch(&canonical_str) && !canonical.join(".contextstream/config.json").is_file() {
         return None;
     }
 
     // 1. Walk up to the nearest `.contextstream/config.json` that names a
     //    workspace or a project: it decides, as for every hook's scope
-    //    (`common::hook_scope`). A config that names only a workspace binds its
-    //    folder to no project, so a parent folder's project is not this one's.
+    //    (`common::hook_scope`). A config that names only a workspace (or an
+    //    id that is not one) binds no project there, so the walk stops and a
+    //    parent folder's project is not this one's; the mappings below still
+    //    answer for the folder.
     let mut dir = canonical.clone();
     for _ in 0..10 {
         let dir_str = dir.to_string_lossy().to_string();
@@ -585,12 +603,10 @@ fn resolve_local_checkout_binding(candidate_path: &Path) -> Option<(String, Stri
                         .and_then(Value::as_str)
                         .and_then(|s| Uuid::parse_str(s.trim()).ok())
                         .or_else(|| proj.and_then(|pid| checkout_binding_workspace(&dir_str, pid)));
-                    return match (ws, proj) {
-                        (Some(ws_id), Some(proj_id)) => {
-                            Some((ws_id.to_string(), proj_id.to_string(), dir_str))
-                        }
-                        _ => None,
-                    };
+                    if let (Some(ws_id), Some(proj_id)) = (ws, proj) {
+                        return Some((ws_id.to_string(), proj_id.to_string(), dir_str));
+                    }
+                    break;
                 }
             }
         }
@@ -600,50 +616,46 @@ fn resolve_local_checkout_binding(candidate_path: &Path) -> Option<(String, Stri
     }
 
     // 2. Match against `~/.contextstream/mappings.json`.
-    if let Some(mappings_dir) = state_dir() {
-        if let Ok(raw) = std::fs::read_to_string(mappings_dir.join("mappings.json")) {
-            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-                let entries = parsed
-                    .get("mappings")
-                    .and_then(Value::as_array)
-                    .or_else(|| parsed.as_array());
-                if let Some(arr) = entries {
-                    let mut best: Option<(usize, String, String, String)> = None;
-                    for item in arr {
-                        let Some(mapped_path) = item.get("path").and_then(Value::as_str) else {
-                            continue;
-                        };
-                        let mapped_norm = mapped_path.trim_end_matches('/');
-                        if mapped_norm.is_empty() || is_scratch_or_temp_path(mapped_norm) {
-                            continue;
+    if let Some(parsed) = mappings() {
+        let entries = parsed
+            .get("mappings")
+            .and_then(Value::as_array)
+            .or_else(|| parsed.as_array());
+        if let Some(arr) = entries {
+            let mut best: Option<(usize, String, String, String)> = None;
+            for item in arr {
+                let Some(mapped_path) = item.get("path").and_then(Value::as_str) else {
+                    continue;
+                };
+                let mapped_norm = mapped_path.trim_end_matches('/');
+                if mapped_norm.is_empty() || is_scratch(mapped_norm) {
+                    continue;
+                }
+                if canonical_str == mapped_norm
+                    || canonical_str.starts_with(&format!("{mapped_norm}/"))
+                {
+                    let ws = item
+                        .get("workspace_id")
+                        .and_then(Value::as_str)
+                        .and_then(|s| Uuid::parse_str(s.trim()).ok());
+                    let proj = item
+                        .get("project_id")
+                        .and_then(Value::as_str)
+                        .and_then(|s| Uuid::parse_str(s.trim()).ok());
+                    if let (Some(ws_id), Some(proj_id)) = (ws, proj) {
+                        if best.as_ref().is_none_or(|b| mapped_norm.len() > b.0) {
+                            best = Some((
+                                mapped_norm.len(),
+                                ws_id.to_string(),
+                                proj_id.to_string(),
+                                mapped_norm.to_string(),
+                            ));
                         }
-                        if canonical_str == mapped_norm
-                            || canonical_str.starts_with(&format!("{mapped_norm}/"))
-                        {
-                            let ws = item
-                                .get("workspace_id")
-                                .and_then(Value::as_str)
-                                .and_then(|s| Uuid::parse_str(s.trim()).ok());
-                            let proj = item
-                                .get("project_id")
-                                .and_then(Value::as_str)
-                                .and_then(|s| Uuid::parse_str(s.trim()).ok());
-                            if let (Some(ws_id), Some(proj_id)) = (ws, proj) {
-                                if best.as_ref().is_none_or(|b| mapped_norm.len() > b.0) {
-                                    best = Some((
-                                        mapped_norm.len(),
-                                        ws_id.to_string(),
-                                        proj_id.to_string(),
-                                        mapped_norm.to_string(),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    if let Some((_, ws_id, proj_id, root)) = best {
-                        return Some((ws_id, proj_id, root));
                     }
                 }
+            }
+            if let Some((_, ws_id, proj_id, root)) = best {
+                return Some((ws_id, proj_id, root));
             }
         }
     }
@@ -2712,6 +2724,78 @@ pub async fn attach_to_tool_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of ticket f2ef22bd: the nearest folder config that names an id
+    /// decides the checkout binding. One that names only a workspace (or an
+    /// id that is not one) takes no parent folder's project, and the folder's
+    /// entry in `mappings.json` still binds it.
+    #[test]
+    fn a_config_that_binds_no_project_stops_the_walk_but_keeps_the_mapped_checkout() {
+        let workspace = "11111111-1111-4111-8111-111111111111";
+        let project = "22222222-2222-4222-8222-222222222222";
+        let (mapped_workspace, mapped_project) = (
+            "33333333-3333-4333-8333-333333333333",
+            "44444444-4444-4444-8444-444444444444",
+        );
+        let root = tempfile::tempdir().expect("a folder");
+        let parent = root.path().join("monorepo");
+        let child = parent.join("tools");
+        let odd = parent.join("odd");
+        for (folder, config) in [
+            (
+                &parent,
+                serde_json::json!({"workspace_id": workspace, "project_id": project}),
+            ),
+            (&child, serde_json::json!({"workspace_id": workspace})),
+            (
+                &odd,
+                serde_json::json!({"workspace_id": workspace, "project_id": "not-an-id"}),
+            ),
+        ] {
+            std::fs::create_dir_all(folder.join(".contextstream")).unwrap();
+            std::fs::write(
+                folder.join(".contextstream").join("config.json"),
+                config.to_string(),
+            )
+            .unwrap();
+        }
+        let canonical = |path: &Path| {
+            std::fs::canonicalize(path)
+                .unwrap()
+                .to_string_lossy()
+                .to_string()
+        };
+        let no_scratch = |_: &str| false;
+
+        // A config naming a project is the binding.
+        assert_eq!(
+            checkout_binding_with(&parent, || None, no_scratch),
+            Some((
+                workspace.to_string(),
+                project.to_string(),
+                canonical(&parent)
+            ))
+        );
+        for folder in [&child, &odd] {
+            // No parent folder's project...
+            assert_eq!(checkout_binding_with(folder, || None, no_scratch), None);
+            // ...but the folder's mapping still binds it.
+            let mappings = serde_json::json!({"mappings": [{
+                "path": canonical(folder),
+                "workspace_id": mapped_workspace,
+                "project_id": mapped_project,
+            }]});
+            assert_eq!(
+                checkout_binding_with(folder, || Some(mappings), no_scratch),
+                Some((
+                    mapped_workspace.to_string(),
+                    mapped_project.to_string(),
+                    canonical(folder)
+                )),
+                "{folder:?}"
+            );
+        }
+    }
 
     #[test]
     fn scratch_and_temp_paths_are_detected_without_false_positives() {

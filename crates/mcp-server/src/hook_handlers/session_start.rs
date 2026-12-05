@@ -1600,5 +1600,14 @@ mod tests {
         );
         assert_eq!(scope_ids(id(w1), id(p), None), (id(w1), id(p)));
         assert_eq!(scope_ids(None, None, None), (None, None));
+        // One workspace whose UUID is written in another case is the same one.
+        let (lower, upper) = (
+            "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE",
+        );
+        assert_eq!(
+            scope_ids(id(upper), None, Some((id(lower), id(p)))),
+            (id(upper), id(p))
+        );
     }
 }

@@ -12619,6 +12619,10 @@ struct StrictAnswer<'a> {
     /// change ([`checkout_is_clean`]) and its HEAD the commit the index holds
     /// ([`head_is_indexed_commit`]).
     checkout_clean: bool,
+    /// The name a callers question the tool routed to keyword asks about:
+    /// the note that its search looked for the name is kept, whatever mode
+    /// answered.
+    callers_name: Option<&'a str>,
 }
 
 /// A git read for a decision that must be current: one at most 2 s old,
@@ -13010,13 +13014,20 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
     }
     // What the tool itself did to get this answer: another mode answered
     // because the first failed or timed out, the checkout was not confirmed.
-    if let Some(note) = explainability
+    let fallback_note = explainability
         .as_ref()
         .and_then(|explain| explain.get("fallback_note"))
         .and_then(Value::as_str)
-        .filter(|note| !note.trim().is_empty())
-        .filter(|_| answer.executed_mode != answer.requested_mode)
+        .filter(|note| !note.trim().is_empty());
+    if let Some(note) = fallback_note.filter(|_| answer.executed_mode != answer.requested_mode) {
+        object.insert("mode_note".to_string(), Value::from(note));
+    } else if let Some(note) = answer
+        .callers_name
+        .map(callers_name_note)
+        .filter(|note| fallback_note.is_some_and(|said| said.contains(note.as_str())))
     {
+        // Keyword answered as asked, for the name a routed callers question
+        // asks about while the header quotes the question: the note says so.
         object.insert("mode_note".to_string(), Value::from(note));
     }
     // The files changed in this checkout since the index was built: how
@@ -13639,6 +13650,13 @@ fn append_related_project_results_in_format(
     notes
 }
 
+/// The note of a routed callers question's keyword search: which name it
+/// looked for. The compact answer keeps it even when keyword answered as
+/// asked, since the header quotes the question and the rows are the name's.
+fn callers_name_note(name: &str) -> String {
+    format!("Searched keyword for `{name}`, the name the callers question asks about.")
+}
+
 /// `keyword_name`: the name a callers question the auto mode routed to
 /// keyword asks about (`search_structure::callers_keyword_name`); the keyword
 /// search looks for it instead of the question as written.
@@ -13792,9 +13810,7 @@ async fn run_search_for_mode(
             let note = if quoted_keyword_literal.is_some() {
                 Some("Normalized surrounding quotes before exact keyword search.".to_string())
             } else if let Some(name) = keyword_name {
-                Some(format!(
-                    "Searched keyword for `{name}`, the name the callers question asks about."
-                ))
+                Some(callers_name_note(name))
             } else if bounded_identifier_keyword_path {
                 Some(BOUNDED_IDENTIFIER_NOTE.to_string())
             } else {
@@ -20218,6 +20234,7 @@ impl SearchTool {
                     searched_also,
                     checkout_note: checkout_note.as_deref(),
                     checkout_clean,
+                    callers_name: callers_keyword_name.as_deref(),
                 },
             )
         } else {

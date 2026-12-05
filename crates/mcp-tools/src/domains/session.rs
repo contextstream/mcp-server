@@ -662,6 +662,7 @@ fn spawn_init_background_ingest(
         origin: selection_catch_up
             .then(|| mcp_client::client::SELECTION_CATCH_UP_ORIGIN.to_string()),
         reroot: None,
+        rebuild_unchanged: None,
     };
     let path_for_log = folder_path.clone();
     let path_for_success = folder_path.clone();

@@ -7521,6 +7521,7 @@ fn spawn_active_index_background_retry(
                 background: Some(true),
                 origin: Some(origin.to_string()),
                 reroot: None,
+                rebuild_unchanged: None,
             };
             let runtime = tokio::runtime::Handle::current();
             let blocking_result = tokio::task::spawn_blocking(move || {

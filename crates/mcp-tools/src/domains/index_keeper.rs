@@ -324,6 +324,7 @@ impl IndexKeeper {
                 background: Some(true),
                 origin: Some("active_hot_tick".to_string()),
                 reroot: None,
+                rebuild_unchanged: None,
             };
 
             match client.ingest_local(params).await {
@@ -414,6 +415,7 @@ impl IndexKeeper {
                     background: Some(true),
                     origin: None,
                     reroot: None,
+                    rebuild_unchanged: None,
                 };
                 match client.ingest_local(params).await {
                     Ok(result) => {
@@ -536,6 +538,7 @@ impl IndexKeeper {
                     background: Some(true),
                     origin: None,
                     reroot: None,
+                    rebuild_unchanged: None,
                 };
                 match client.ingest_local(params).await {
                     Ok(result) => {
@@ -631,6 +634,7 @@ impl IndexKeeper {
             background: Some(true),
             origin: None,
             reroot: None,
+            rebuild_unchanged: None,
         };
 
         tokio::spawn(async move {
@@ -768,6 +772,7 @@ impl IndexKeeper {
                 // scope repair may refresh this checkout but must not prune
                 // another checkout's overlay.
                 reroot: None,
+                rebuild_unchanged: None,
             };
 
             tokio::spawn(async move {
@@ -881,6 +886,7 @@ impl IndexKeeper {
             // Duplicate metadata repair is non-destructive; consolidation is
             // an explicit operation, never an automatic cross-checkout purge.
             reroot: None,
+            rebuild_unchanged: None,
         };
 
         tokio::spawn(async move {
@@ -1421,6 +1427,7 @@ pub fn spawn_keep_warm_daemon(client: ContextStreamClient) {
                         background: Some(true),
                         origin: Some("keep_warm_daemon".to_string()),
                         reroot: None,
+                        rebuild_unchanged: None,
                     };
                     let age_display = age
                         .map(|secs| format!("{}s", secs))

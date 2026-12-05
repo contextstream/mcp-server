@@ -9345,14 +9345,17 @@ impl ContextStreamClient {
         let reroot = params.reroot.unwrap_or(false);
         let mut force = params.force.unwrap_or(false);
         // Only a forced run someone asked for (`ingest --force`, a forced
-        // `ingest_local`) asks the server to rebuild files whose content it
-        // already holds: every content batch then carries `force`, and the
-        // server re-chunks and charges them as changed files. A hosted
-        // refresh's force asks for a complete scan of the checkout (a sync
-        // bridge's first refresh of a checkout is forced), not for paying to
-        // embed again what the server holds, so it sends none; nor does the
+        // `ingest_local`, a forced index request through the hosted MCP)
+        // asks the server to rebuild files whose content it already holds:
+        // every content batch then carries `force`, and the server re-chunks
+        // and charges them as changed files, never over a newer copy another
+        // machine wrote. A sync bridge's first refresh of a checkout is
+        // forced only to scan it completely, so it sends none; nor does the
         // full local re-scan a terminal receipt forces below.
-        let rebuild_unchanged = force && origin.as_deref() != Some("hosted_refresh");
+        let rebuild_unchanged = force
+            && params
+                .rebuild_unchanged
+                .unwrap_or(origin.as_deref() != Some("hosted_refresh"));
         let automatic_delta =
             background && !force && !reroot && Self::is_background_ingest_origin(origin.as_deref());
         let mut stalled_paths = None;
@@ -26250,6 +26253,15 @@ pub struct IngestLocalParams {
     /// checkouts of one canonical project.
     #[serde(skip)]
     pub reroot: Option<bool>,
+    /// Whether a forced run asks the server to rebuild files whose content it
+    /// already holds (every content batch then carries `force`; each such
+    /// file is re-embedded and charged as a changed file, and the server
+    /// never replaces a newer copy another machine wrote). Only with `force`.
+    /// Unset: a forced run asks for it, except a hosted refresh, whose force
+    /// asks for a complete scan (a sync bridge's first refresh of a checkout
+    /// is forced); the sync bridge sets it for a refresh a person asked for.
+    #[serde(skip)]
+    pub rebuild_unchanged: Option<bool>,
 }
 
 /// Opaque routing identity shared by hosted retrieval and the sync bridge.
@@ -30318,6 +30330,7 @@ mod tests {
                 background: Some(true),
                 origin: Some("active_hot_tick".to_string()),
                 reroot: None,
+                rebuild_unchanged: None,
             })
             .await
             .expect_err("held");
@@ -30346,6 +30359,7 @@ mod tests {
                 background: None,
                 origin: None,
                 reroot: None,
+                rebuild_unchanged: None,
             })
             .await
             .expect_err("missing folder");
@@ -30377,6 +30391,7 @@ mod tests {
                 background: Some(true),
                 origin: Some("setup_wizard".to_string()),
                 reroot: None,
+                rebuild_unchanged: None,
             })
             .await
             .expect_err("missing folder");
@@ -33612,6 +33627,7 @@ mod tests {
         home: &Path,
         origin: Option<&str>,
         background: bool,
+        rebuild_unchanged: Option<bool>,
     ) -> Vec<serde_json::Value> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -33660,6 +33676,7 @@ mod tests {
             include_media: Some(false),
             background: Some(background),
             origin: origin.map(str::to_string),
+            rebuild_unchanged,
             ..Default::default()
         };
         let scan = client.ingest_local(params);
@@ -33687,16 +33704,15 @@ mod tests {
         let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
         let home = tempfile::tempdir().expect("temp home");
         std::env::set_var("HOME", home.path());
-        let batches = forced_ingest_batches(home.path(), None, false).await;
+        let batches = forced_ingest_batches(home.path(), None, false, None).await;
         assert_eq!(batches.len(), 1, "{batches:?}");
         assert_eq!(batches[0]["files"][0]["path"], "lib.rs");
         assert_eq!(batches[0]["force"], true, "{}", batches[0]);
     }
 
-    // A hosted refresh's force asks for a complete scan of the checkout (a
-    // sync bridge's first refresh of a checkout is forced). It sends every
-    // file, and does not make the account pay to embed again what the server
-    // already holds.
+    // A sync bridge's first refresh of a checkout is forced only to scan it
+    // completely. It sends every file, and does not make the account pay to
+    // embed again what the server already holds.
     #[allow(clippy::await_holding_lock)]
     #[tokio::test(flavor = "current_thread")]
     async fn a_forced_hosted_refresh_sends_its_files_without_asking_for_a_rebuild() {
@@ -33706,10 +33722,31 @@ mod tests {
         let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
         let home = tempfile::tempdir().expect("temp home");
         std::env::set_var("HOME", home.path());
-        let batches = forced_ingest_batches(home.path(), Some("hosted_refresh"), true).await;
+        for rebuild_unchanged in [None, Some(false)] {
+            let origin = Some("hosted_refresh");
+            let batches = forced_ingest_batches(home.path(), origin, true, rebuild_unchanged).await;
+            assert_eq!(batches.len(), 1, "{batches:?}");
+            assert_eq!(batches[0]["files"][0]["path"], "lib.rs");
+            assert!(batches[0].get("force").is_none(), "{}", batches[0]);
+        }
+    }
+
+    // A forced `project(action="index"|"ingest_local")` through the hosted MCP
+    // reaches the sync bridge as a refresh a person asked for: its batches ask
+    // the server to rebuild unchanged files.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_forced_refresh_a_person_asked_for_asks_the_server_to_rebuild() {
+        let _guard = env_test_mutex()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+        let home = tempfile::tempdir().expect("temp home");
+        std::env::set_var("HOME", home.path());
+        let origin = Some("hosted_refresh");
+        let batches = forced_ingest_batches(home.path(), origin, true, Some(true)).await;
         assert_eq!(batches.len(), 1, "{batches:?}");
-        assert_eq!(batches[0]["files"][0]["path"], "lib.rs");
-        assert!(batches[0].get("force").is_none(), "{}", batches[0]);
+        assert_eq!(batches[0]["force"], true, "{}", batches[0]);
     }
 
     // An ordinary ingest still leaves an unchanged file out, and no batch it

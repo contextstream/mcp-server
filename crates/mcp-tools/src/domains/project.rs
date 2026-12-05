@@ -2275,6 +2275,7 @@ impl ProjectTool {
             background: None, // User-initiated: charge credits
             origin: None,
             reroot: None,
+            rebuild_unchanged: None,
         };
 
         // Only write local index status when the path exists on this machine.
@@ -2387,7 +2388,7 @@ impl ProjectTool {
         });
 
         let force_note = if force.unwrap_or(false) {
-            " (force mode - version checks bypassed)"
+            " (forced: unchanged files are rebuilt and charged as changed files; a newer copy another machine wrote is kept)"
         } else {
             ""
         };
@@ -3900,7 +3901,7 @@ impl ToolHandler for ProjectTool {
             )
             .boolean(
                 "force",
-                "Force re-index all files (for ingest_local)",
+                "Rebuild unchanged files too, each charged as a changed file; a newer copy another machine wrote is kept (for index and ingest_local)",
                 false,
             )
             .boolean(

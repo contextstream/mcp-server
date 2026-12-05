@@ -16411,13 +16411,47 @@ impl SearchTool {
             checkout_scope_unroutable,
             folder_has_drift,
         );
+        // "Who calls X", X one function written as code, is answered from
+        // the code graph when the caller left the mode to the tool and asked
+        // for nothing a graph answer does not hold (content, context lines,
+        // memory or VCS rows, a file type filter, a cursor). Whatever the
+        // graph cannot say for sure is the ordinary search below, unchanged.
+        // Decided before the result cache is read, so that a cached answer
+        // records the same reason as an uncached one.
+        let graph_can_serve = input
+            .output_format
+            .as_deref()
+            .is_none_or(|format| format == "minimal")
+            && match input.mode.as_deref().map(str::trim) {
+                // No mode named: the workspace's default decides, and a
+                // default of `auto` leaves the mode to the tool as none does.
+                None | Some("") => state
+                    .default_search_mode
+                    .as_deref()
+                    .is_none_or(|mode| mode.trim().eq_ignore_ascii_case("auto")),
+                Some(mode) => mode.eq_ignore_ascii_case("auto"),
+            }
+            && input.explain != Some(true)
+            && input.include_content != Some(true)
+            && input.include_memory != Some(true)
+            && input.include_vcs != Some(true)
+            && input.context_lines.is_none_or(|lines| lines <= 0)
+            && input.content_max_chars.is_none()
+            && input.query_vector.is_none()
+            && input.cursor.is_none()
+            && input.file_types.as_ref().is_none_or(Vec::is_empty);
         if use_search_cache {
             if let Some((cached_text, cached_structured)) = search_cache().get(&cache_key) {
                 tracing::debug!("search cache hit: key={}", cache_key);
                 record_stage("cache", Value::from("hit"));
                 // The cache holds ordinary answers only (a graph answer
-                // returns before it is kept).
-                not_asked_why(GraphFallback::Cached);
+                // returns before it is kept). A request the graph could not
+                // serve records that, cached or not.
+                not_asked_why(if graph_can_serve {
+                    GraphFallback::Cached
+                } else {
+                    GraphFallback::RequestShape
+                });
                 // A rendered-result cache hit is read-only with respect to
                 // session grounding state. The key is already partitioned by
                 // the current input handle; replaying the cached response's
@@ -16657,33 +16691,6 @@ impl SearchTool {
                 requested_mode,
                 SearchMode::Team | SearchMode::Refactor | SearchMode::Crawl
             );
-        // "Who calls X", X one function written as code, is answered from
-        // the code graph when the caller left the mode to the tool and asked
-        // for nothing a graph answer does not hold (content, context lines,
-        // memory or VCS rows, a file type filter, a cursor). Whatever the
-        // graph cannot say for sure is the ordinary search below, unchanged.
-        let graph_can_serve = input
-            .output_format
-            .as_deref()
-            .is_none_or(|format| format == "minimal")
-            && match input.mode.as_deref().map(str::trim) {
-                // No mode named: the workspace's default decides, and a
-                // default of `auto` leaves the mode to the tool as none does.
-                None | Some("") => state
-                    .default_search_mode
-                    .as_deref()
-                    .is_none_or(|mode| mode.trim().eq_ignore_ascii_case("auto")),
-                Some(mode) => mode.eq_ignore_ascii_case("auto"),
-            }
-            && input.explain != Some(true)
-            && input.include_content != Some(true)
-            && input.include_memory != Some(true)
-            && input.include_vcs != Some(true)
-            && input.context_lines.is_none_or(|lines| lines <= 0)
-            && input.content_max_chars.is_none()
-            && input.query_vector.is_none()
-            && input.cursor.is_none()
-            && input.file_types.as_ref().is_none_or(Vec::is_empty);
         if !graph_can_serve {
             not_asked_why(GraphFallback::RequestShape);
         }

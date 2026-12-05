@@ -165,37 +165,6 @@ const ALLOWANCES: &[Allowance] = &[
         with: &["MCP_RELEASE_R2_", "\"r2-probe\""],
         why: "the test that the old secret and step names are still read",
     },
-    Allowance {
-        paths: &[".github/workflows/release.yml"],
-        name: "edge",
-        with: &["RELEASE_BUCKET_ENDPOINT: https://"],
-        why: "the disabled GitHub release workflow's bucket endpoint, built from a secret; it goes when the \
-              secret holding the whole endpoint exists",
-    },
-    Allowance {
-        paths: &[".github/workflows/release.yml"],
-        name: "storage",
-        with: &["RELEASE_BUCKET_ENDPOINT: https://", "secrets.R2_", "vars.R2_"],
-        why: "the disabled GitHub release workflow's secrets and variable, until they are renamed",
-    },
-    Allowance {
-        paths: &[".github/workflows/release.yml"],
-        name: "cloud",
-        with: &["AWS_", "aws s3api", "aws --version"],
-        why: "the S3 client that workflow runs, and the credential variables it reads",
-    },
-    Allowance {
-        paths: &[".github/scripts/test_workflows.py"],
-        name: "storage",
-        with: &["\"R2_ACCESS_KEY_ID\"", "\"R2_SECRET_ACCESS_KEY\""],
-        why: "the test that the disabled GitHub release workflow still reads its secrets",
-    },
-    Allowance {
-        paths: &[".github/scripts/test_workflows.py"],
-        name: "cloud",
-        with: &["\"aws s3api"],
-        why: "the test that the disabled GitHub release workflow publishes through the S3 API",
-    },
 ];
 
 fn token_char(c: char) -> bool {

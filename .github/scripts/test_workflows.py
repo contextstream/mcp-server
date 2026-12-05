@@ -55,54 +55,6 @@ class WorkflowContractTest(unittest.TestCase):
             with self.subTest(required=required):
                 self.assertIn(required, ci)
 
-    def test_release_is_approval_gated_and_cross_channel(self) -> None:
-        release = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
-        for required in (
-            "environment: public-release",
-            "PRIVACY_LEGAL_APPROVAL_EVIDENCE",
-            "INITIAL_RELEASE_KEY_ROTATION_EVIDENCE",
-            "actions/attest-build-provenance@",
-            "sbom.spdx.json",
-            "mcp/v$VERSION",
-            "mcp/latest",
-            "R2_ACCESS_KEY_ID",
-            "R2_SECRET_ACCESS_KEY",
-            "aws s3api get-object",
-            "aws s3api put-object",
-            "npm install --global npm@11.12.1",
-            "npm publish \"$tarball\" --access public",
-            "Published npm version did not become readable",
-            "npm signature/provenance verification did not become readable",
-            "audit signatures",
-            "./mcp-publisher login github-oidc",
-            "./mcp-publisher validate server.json",
-            "./mcp-publisher publish server.json",
-            "MCP_REGISTRY_URL/v0.1/servers/",
-            "release_contract.py verify-registry",
-            "gh release edit \"$TAG\" --repo \"$GITHUB_REPOSITORY\" --draft=false --latest",
-        ):
-            with self.subTest(required=required):
-                self.assertIn(required, release)
-        for artifact in (
-            "contextstream-mcp-linux-x64",
-            "contextstream-mcp-linux-x64-remote-acceleration",
-            "contextstream-mcp-linux-arm64",
-            "contextstream-mcp-darwin-x64",
-            "contextstream-mcp-darwin-arm64",
-            "contextstream-mcp-win-x64.exe",
-        ):
-            self.assertIn(artifact, release)
-
-        self.assertIn(
-            "github.event_name == 'push' && 'publication' || github.ref", release
-        )
-
-        self.assertNotIn("ref: ${{ needs.prepare.outputs.source_commit }}", release)
-        self.assertEqual(release.count("ref: ${{ github.sha }}"), 6)
-        self.assertEqual(release.count("environment: public-release"), 1)
-        # The storage provider's own CLI, token and job names are caught by the provider-name test
-        # (crates/mcp-server/tests/no_cloud_provider_names.rs), which reads every tracked file.
-
     def test_codeql_covers_workflows_and_source_languages(self) -> None:
         codeql = (WORKFLOWS / "codeql.yml").read_text(encoding="utf-8")
         self.assertIn(

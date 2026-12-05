@@ -15120,6 +15120,79 @@ mod scope_widening_tests {
         );
     }
 
+    /// Review R3-S1: a related project's keyword search for a routed callers
+    /// question returns the same note as the primary's (which name it looked
+    /// for), and its section printed it as that project's fallback
+    /// ("[answered by keyword: Searched keyword for ...]"); the answer then
+    /// left the note out above its own rows as already said. The note is the
+    /// primary answer's: once, above its rows, never under a related project.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_routed_callers_name_note_is_never_a_related_projects_fallback() {
+        let (workspace, project, related) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let api = graph_fixture();
+        let server = RoutedServer::spawn_concurrent(Box::new(move |line, body| {
+            if line.contains(&format!("/projects/{project}/working-set")) {
+                return (
+                    200,
+                    json!({"primary": {"project_id": project, "project_name": "p"},
+                           "related": [{"project_id": related, "project_name": "gateway"}]})
+                    .to_string(),
+                );
+            }
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/graph/") && line.contains("/status") {
+                return (200, api.status("running"));
+            }
+            if line.contains("/search/keyword") {
+                let sent: Value = serde_json::from_str(body).unwrap_or_default();
+                if sent["query"] != "handle_request" {
+                    return (200, json!({"results": [], "total": 0}).to_string());
+                }
+                let path = if sent["project_id"] == json!(related.to_string()) {
+                    "src/proxy.rs"
+                } else {
+                    "src/server.rs"
+                };
+                let row = json!({"id": path, "file_path": path, "start_line": 12,
+                                 "content": "    handle_request(req)?;", "score": 0.9,
+                                 "metadata": {"literal_match": "exact"}});
+                return (200, json!({"results": [row], "total": 1}).to_string());
+            }
+            if line.contains("/search/") {
+                return (200, json!({"results": [], "total": 0}).to_string());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        let note =
+            "Searched keyword for `handle_request`, the name the callers question asks about.";
+        for format in [None, Some("minimal")] {
+            let mut input = json!({"query": "who calls handle_request"});
+            if let Some(format) = format {
+                input["output_format"] = json!(format);
+            }
+            let answer = take(&tool, &server, input).await;
+            let text = &answer.text;
+            assert!(text.contains("src/proxy.rs"), "{format:?}: {text}");
+            for line in text.lines().filter(|line| line.contains("gateway")) {
+                assert!(
+                    !line.contains("Searched keyword for"),
+                    "{format:?}: the note under a related project: {line}"
+                );
+            }
+            let related_note = &answer.structured["related_project_results"][0]["mode_note"];
+            assert_eq!(related_note, &Value::Null, "{format:?}");
+            let said = text.matches(note).count();
+            if format.is_none() {
+                assert_eq!(said, 1, "the default answer says it once: {text}");
+            } else {
+                assert!(said <= 1, "{format:?}: {text}");
+            }
+        }
+    }
+
     /// Review R-S1: a keyword search that finds nothing retries by meaning
     /// for a question routed by meaning; a routed callers question kept that
     /// retry only while it went to hybrid. It keeps it: when the name is in
@@ -16485,7 +16558,8 @@ mod scope_widening_tests {
     }
 
     /// The search reference says which questions the code graph answers,
-    /// for which project, and that everything else is the ordinary search.
+    /// for which project, that everything else is the ordinary search, and
+    /// what a callers question the graph cannot answer is searched for.
     #[test]
     fn the_search_reference_says_what_the_code_graph_answers() {
         for words in [
@@ -16501,6 +16575,9 @@ mod scope_widening_tests {
             "\"what depends on X\"",
             "direct callers",
             "one line says why",
+            "When the graph cannot answer a callers question",
+            "keyword mode for the name it asks about",
+            "the answer says so above its rows",
         ] {
             assert!(SEARCH_TOOL_REFERENCE.contains(words), "{words}");
         }

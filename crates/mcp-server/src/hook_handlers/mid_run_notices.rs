@@ -583,6 +583,9 @@ fn checkout_binding_with(
     //    parent folder's project is not this one's; the mappings below still
     //    answer for the folder.
     let mut dir = canonical.clone();
+    // The folder whose config stopped the walk without binding a project: a
+    // mapping answers for it only at or under that folder.
+    let mut stopped_at: Option<String> = None;
     for _ in 0..10 {
         let dir_str = dir.to_string_lossy().to_string();
         let cfg_path = dir.join(".contextstream").join("config.json");
@@ -606,6 +609,7 @@ fn checkout_binding_with(
                     if let (Some(ws_id), Some(proj_id)) = (ws, proj) {
                         return Some((ws_id.to_string(), proj_id.to_string(), dir_str));
                     }
+                    stopped_at = Some(dir_str);
                     break;
                 }
             }
@@ -629,6 +633,11 @@ fn checkout_binding_with(
                 };
                 let mapped_norm = mapped_path.trim_end_matches('/');
                 if mapped_norm.is_empty() || is_scratch(mapped_norm) {
+                    continue;
+                }
+                if stopped_at.as_deref().is_some_and(|stop| {
+                    mapped_norm != stop && !mapped_norm.starts_with(&format!("{stop}/"))
+                }) {
                     continue;
                 }
                 if canonical_str == mapped_norm

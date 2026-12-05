@@ -149,7 +149,7 @@ fn load_config_with_credentials(require_credentials: bool) -> Result<Config> {
     let toolset = if review_cred_only {
         Toolset::Standard
     } else {
-        enum_env::<Toolset>("CONTEXTSTREAM_TOOLSET", "light, standard or complete")
+        enum_env::<Toolset>("CONTEXTSTREAM_TOOLSET", "light, standard, complete or lean")
             .unwrap_or_default()
     };
 

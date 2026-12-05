@@ -14848,13 +14848,12 @@ mod scope_widening_tests {
         assert_eq!(asked.lock().unwrap().len(), before);
     }
 
-    /// Not yet so (hence ignored): a callers question the graph is not asked records nothing of
-    /// the graph when the answer comes from the rendered-result cache (an
-    /// identical question within 30 s, after a graph miss), or when its mode
-    /// is `guided`, which returns before the graph is considered. The commit
-    /// and CHANGELOG say every such question records why.
+    /// A callers question the graph is not asked records why even when the
+    /// answer returns before the graph is considered: from the
+    /// rendered-result cache (an identical question within 30 s, after a
+    /// graph miss), `cached`; in `guided` mode, `request_shape`. Nothing is
+    /// charged on either.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "a cache hit and guided mode record no graph_outcome yet"]
     async fn every_callers_question_not_asked_of_the_graph_records_why() {
         let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
         let server = graph_server(project, workspace, Arc::new(graph_fixture()), "building");
@@ -14892,6 +14891,26 @@ mod scope_widening_tests {
             "record nothing of the graph: {unrecorded:?}; cache hit {:?}; guided {:?}",
             again.stages,
             guided.stages
+        );
+        assert_eq!(again.stages["graph_outcome"], json!("cached"));
+        assert_eq!(guided.stages["graph_outcome"], json!("request_shape"));
+        for take in [&again, &guided] {
+            assert_eq!(take.stages["graph_billed"], json!(0));
+        }
+        // A question that is no callers question records nothing of the
+        // graph on these paths either.
+        let other = take_scoped(
+            &tool,
+            &server,
+            workspace,
+            project,
+            json!({"query": "who uses handle_request", "mode": "guided"}),
+        )
+        .await;
+        assert!(
+            other.stages.get("graph_outcome").is_none(),
+            "{:?}",
+            other.stages
         );
     }
 

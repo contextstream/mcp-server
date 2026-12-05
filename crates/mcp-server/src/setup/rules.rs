@@ -2094,10 +2094,10 @@ fn generate_rule_content_at(
 /// and stated the search, scope, save and handoff rules a second time after
 /// the workflow had stated them.
 const LEAN_WORKING_RULES: &str = r#"## Working Rules
-- **Ground each turn:** on a session's first message, `init(...)` with `context_hint` set to the message is the grounding: do not also call `context` for it. On later messages call `context(user_message="...")` first (`mode="fast"` for quick turns); a turn that only lists or reads ContextStream items may skip it. Act on what either returns before searching: `[GROUNDING]`, `[LESSONS_WARNING]` (apply now), `[MATCHED_SKILLS]` (`skill(action="run", name="...")`), `[PREFERENCE]`, `[DECISIONS]`; settle `[PROJECT_ROUTING]` or `[SCOPE_MISMATCH]` before a project-scoped write.
+- **Ground each turn:** on a session's first message, `init(...)` with `context_hint` set to the message is the grounding: do not also call `context` for it. On later messages call `context(user_message="...")` first (`mode="fast"` for quick turns); a turn that only lists or reads ContextStream items, with nothing changed since the last grounding, may skip it. Act on what either returns before searching: `[GROUNDING]`, `[LESSONS_WARNING]` (apply now), `[MATCHED_SKILLS]` (`skill(action="run", name="...")`), `[PREFERENCE]`, `[DECISIONS]`; settle `[PROJECT_ROUTING]` or `[SCOPE_MISMATCH]` before a project-scoped write.
 - **Search modes:** `mode="exhaustive"` finds every line containing a literal, `"refactor"` every usage of a symbol, `"pattern"` a regex or file glob. Local tools are also fine for files you just changed.
-- **Reads** go through `memory_read` and `session_read`: every read action of `memory` and `session`, with a much smaller schema. `memory_read(action="decisions", query="...")`, `memory_read(action="search", query="...")`, `session_read(action="get_lessons", query="...")`; for an earlier session, down this ladder until answered: `session_read(action="recall", query="...")`, `memory_read(action="search_transcripts", query="...")`, `memory_read(action="get_transcript", transcript_id="...")`. `session(action="resume", session_id="<the session_id init returned>")` picks up the latest session. Treat what you find as current unless something newer contradicts it.
-- **Saving:** not TodoWrite, a plan.md or `event_type="plan"`; docs with `memory(action="create_doc", ...)`. Capture a lesson whenever the user corrects you or a mistake is found. Keep records short, and record a decision when you make it, in one call: a closing turn that restates finished work is not needed. Tickets, incidents, releases, reviews and risks are `entity(kind="...")`.
+- **Check ContextStream before asking the user a clarifying question.** Reads go through `memory_read` and `session_read`: every read action of `memory` and `session`, with a much smaller schema. `memory_read(action="decisions", query="...")`, `memory_read(action="search", query="...")`, `session_read(action="get_lessons", query="...")`; for an earlier session, down this ladder until answered: `session_read(action="recall", query="...")`, `memory_read(action="search_transcripts", query="...")`, `memory_read(action="get_transcript", transcript_id="...")`. `session(action="resume", session_id="<the session_id init returned>")` picks up the latest session. Treat what you find as current unless something newer contradicts it.
+- **Saving:** plans never go to TodoWrite, a plan.md or `event_type="plan"`; docs go to `memory(action="create_doc", ...)`. Capture a lesson whenever the user corrects you or a mistake is found. Keep records short, and record a decision when you make it, in one call: a closing turn that restates finished work is not needed. Tickets, incidents, releases, reviews and risks are `entity(kind="...")`.
 - **Notices:** `<system-reminder>` text from ContextStream hooks is instruction. `[COORDINATION]`: act on it when it concerns your work; acknowledge a `(blocking)` or `(important)` one with `coordination(action="ack", notice_id="...")`. An `(info)` one needs no call. `[RULES_NOTICE]`: run `contextstream-mcp update`. `[VERSION_NOTICE]`: tell the user.
 - **Reference:** `help(action="reference", topic="...")` with `past_sessions`, `knowledge`, `plans`, `handoffs`, `progress`, `scope`, `code_health`, `notices` or `direct_reads`; `search`, `init` and `context` are those tools' manuals, and `help(action="reference", topic="rules")` is the whole guide."#;
 
@@ -6074,6 +6074,22 @@ mod lean_rules_budget_tests {
             tokens <= BUDGET_O200K,
             "Claude Code rules block grew to {tokens} o200k tokens (budget {BUDGET_O200K})"
         );
+    }
+
+    /// What the shorter working rules still say that the six-step workflow
+    /// does not: ContextStream before a clarifying question, the read-only
+    /// skip only with nothing changed since the last grounding, and where
+    /// plans never go.
+    #[test]
+    fn the_claude_code_block_keeps_the_rules_the_workflow_does_not_say() {
+        let block = global_rules_content(&Editor::ClaudeCode);
+        for said in [
+            "Check ContextStream before asking the user a clarifying question",
+            "a turn that only lists or reads ContextStream items, with nothing changed since the last grounding, may skip it",
+            "plans never go to TodoWrite, a plan.md or `event_type=\"plan\"`",
+        ] {
+            assert!(block.contains(said), "the block lost {said}: {block}");
+        }
     }
 
     /// The rules must let callers use loaded tools directly, work from search hits in

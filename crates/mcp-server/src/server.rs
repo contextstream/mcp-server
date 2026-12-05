@@ -1418,6 +1418,34 @@ async fn run_stdio_transport(
         telemetry,
     });
     let switch = limited.then(|| Arc::new(LimitedSwitch::default()));
+    // The name the client gave itself at initialize, for an `init` this
+    // server runs for its session's prompt hook.
+    let hook_init_client_name = Arc::new(std::sync::Mutex::new(None::<String>));
+    // Opt-in prototype (ticket f2ef22bd, `CONTEXTSTREAM_HOOK_INIT=on`): the
+    // prompt hook of this server's Claude Code session has this server run
+    // `init` for the session's first message, so the session the hook's note
+    // names is this server's, and no second `init` runs before its first call.
+    #[cfg(unix)]
+    let _hook_init_listener = {
+        let shared = shared.clone();
+        let client_name = hook_init_client_name.clone();
+        crate::hook_handlers::hook_init::serve(move |arguments| {
+            let shared = shared.clone();
+            let client_name = client_name
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            async move {
+                run_with_session_key(SessionKey::Local, || {
+                    mcp_tools::client_identity::run_with_client_name(
+                        client_name,
+                        hook_init_answer(shared, arguments),
+                    )
+                })
+                .await
+            }
+        })
+    };
     let (tool_calls, queued_calls) = tokio::sync::mpsc::channel::<QueuedToolCall>(64);
     let tool_call_task = tokio::spawn(run_stdio_tool_calls(
         queued_calls,
@@ -1497,6 +1525,9 @@ async fn run_stdio_transport(
                 .to_string(),
             );
             client_name = mcp_tools::client_identity::client_name_from_params(&params);
+            *hook_init_client_name
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = client_name.clone();
         }
 
         if is_tool_call {
@@ -1577,6 +1608,32 @@ async fn run_stdio_transport(
         Ok(result) => result,
         Err(error) => Err(error.into()),
     }
+}
+
+/// The `init` this stdio server runs for its Claude Code session's prompt hook
+/// (`hook_init::serve`): the session's first `init`, run as the server's own,
+/// as the auto-init before a first tool call runs it but with the hook's
+/// message as `context_hint`. Its structured answer is the hook's note. None
+/// when the session is initialized already, the surface has no `init` of its
+/// own, or the call fails.
+#[cfg(unix)]
+async fn hook_init_answer(
+    shared: SharedStack,
+    arguments: serde_json::Value,
+) -> Option<serde_json::Value> {
+    let stack = shared.current();
+    if stack.registry.is_review_credential_only()
+        || stack.registry.is_studio_surface()
+        || stack.session.is_initialized().await
+    {
+        return None;
+    }
+    let init = stack.registry.get("init")?;
+    let answer = init.handler.execute(arguments).await.ok()?;
+    if answer.is_error {
+        return None;
+    }
+    answer.structured_content
 }
 
 /// The stdio tool-call task: each call in arrival order, its answer written as soon as it is

@@ -23,7 +23,12 @@
 //! When there is no such server (a hosted server, an older binary, one not up
 //! yet), or the call fails or is not done within [`BUDGET`], nothing is
 //! printed and the model calls init as before: the session-start text still
-//! names the call. A session that sends no prompt keeps today's path.
+//! names the call. A session that sends no prompt keeps today's path. With no
+//! socket the prompt hook waits up to 250 ms for one before it steps aside:
+//! a session whose ContextStream server is hosted, or whose id changed (after
+//! `/clear` the hooks get a new id while the server keeps the one it started
+//! with), pays that on its first prompt and gets no note. A measurement of
+//! this prototype therefore runs the local stdio server.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -52,6 +57,16 @@ const MAX_REQUEST_BYTES: u64 = 512 * 1024;
 /// The largest answer the hook reads.
 #[cfg(unix)]
 const MAX_ANSWER_BYTES: u64 = 1024 * 1024;
+
+/// How old a socket nobody listens on must be before a starting server
+/// removes it: one that old was left by a server killed by a signal, never one
+/// still starting.
+#[cfg(unix)]
+const DEAD_SOCKET_AGE: Duration = Duration::from_secs(60);
+
+/// The most entries of the socket folder a starting server looks at.
+#[cfg(unix)]
+const MAX_SOCKETS_LOOKED_AT: usize = 256;
 
 /// The environment variable that names the Claude Code session a server runs
 /// for.
@@ -214,18 +229,71 @@ async fn ask_server(_path: &Path, _arguments: &Value, _budget: Duration) -> Opti
 }
 
 /// The listening side, run by the stdio server: it removes its socket when
-/// the server ends.
+/// the server ends, if the file is still the one it bound. A newer server of
+/// the same session (started again, or configured twice) replaces the file,
+/// and keeps it when the older one ends.
 #[cfg(unix)]
 pub(crate) struct Listener {
     path: PathBuf,
+    /// The bound socket file's device, inode and change time: an inode number
+    /// a filesystem gives again to a newer file does not make it this one.
+    bound: Option<(u64, u64, i64, i64)>,
     task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<(u64, u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
 }
 
 #[cfg(unix)]
 impl Drop for Listener {
     fn drop(&mut self) {
         self.task.abort();
-        let _ = std::fs::remove_file(&self.path);
+        if self.bound.is_some() && file_identity(&self.path) == self.bound {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Remove the hook-init sockets in `directory` that servers killed by a
+/// signal left: a socket at least `age` old that refuses a connection. A
+/// socket someone listens on, any other file, and `keep` stay.
+#[cfg(unix)]
+fn prune_dead_sockets(directory: &Path, keep: &Path, age: Duration) {
+    use std::os::unix::fs::FileTypeExt;
+
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten().take(MAX_SOCKETS_LOOKED_AT) {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if path == keep || !name.starts_with("hook-init-") || !name.ends_with(".sock") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let old_enough = meta
+            .modified()
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|elapsed| elapsed >= age);
+        if !meta.file_type().is_socket() || !old_enough {
+            continue;
+        }
+        if matches!(
+            std::os::unix::net::UnixStream::connect(&path),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused
+        ) {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 
@@ -259,17 +327,20 @@ where
     let directory = path.parent()?;
     std::fs::create_dir_all(directory).ok()?;
     let _ = std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700));
+    // Sockets of other sessions whose servers were killed by a signal.
+    prune_dead_sockets(directory, &path, DEAD_SOCKET_AGE);
     // A socket left by an earlier server of this session: this one answers now.
     let _ = std::fs::remove_file(&path);
     let listener = tokio::net::UnixListener::bind(&path).ok()?;
     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    let bound = file_identity(&path);
     let task = tokio::spawn(async move {
         // One request at a time: the session's first message asks once.
         while let Ok((stream, _)) = listener.accept().await {
             answer_request(stream, &run_init).await;
         }
     });
-    Some(Listener { path, task })
+    Some(Listener { path, bound, task })
 }
 
 #[cfg(unix)]
@@ -719,5 +790,57 @@ mod tests {
         let _listener =
             serve_at(path.clone(), |_arguments: Value| async { None }).expect("the server listens");
         assert_eq!(ask_server(&path, &request, BUDGET).await, None);
+    }
+
+    /// Two servers of one session: the newer one replaces the socket, and the
+    /// older one, when it ends, leaves the newer one's socket where it is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_that_ends_leaves_a_newer_servers_socket() {
+        let home = tempfile::tempdir().expect("a home");
+        let path = socket_path_in(home.path(), "session-one").expect("a path");
+        let older = serve_at(path.clone(), |_arguments: Value| async { None }).expect("older");
+        let older_socket = file_identity(&path);
+        let newer = serve_at(path.clone(), |_arguments: Value| async { None }).expect("newer");
+        let newer_socket = file_identity(&path);
+        assert_ne!(older_socket, newer_socket);
+        drop(older);
+        assert_eq!(file_identity(&path), newer_socket, "{path:?}");
+        drop(newer);
+        assert!(!path.exists(), "{path:?}");
+    }
+
+    /// A starting server removes the sockets servers killed by a signal left,
+    /// and nothing else.
+    #[cfg(unix)]
+    #[test]
+    fn a_starting_server_removes_only_the_sockets_nobody_listens_on() {
+        let home = tempfile::tempdir().expect("a home");
+        let directory = home.path().join(".contextstream").join("run");
+        std::fs::create_dir_all(&directory).unwrap();
+        let at = |name: &str| directory.join(name);
+        // A server killed by a signal: its socket refuses connections.
+        drop(std::os::unix::net::UnixListener::bind(at("hook-init-dead.sock")).unwrap());
+        // A server still running.
+        let _live = std::os::unix::net::UnixListener::bind(at("hook-init-live.sock")).unwrap();
+        // The starting server's own, another program's socket, and a file.
+        drop(std::os::unix::net::UnixListener::bind(at("hook-init-own.sock")).unwrap());
+        drop(std::os::unix::net::UnixListener::bind(at("other.sock")).unwrap());
+        std::fs::write(at("hook-init-file.sock"), "").unwrap();
+
+        // Too young to be a killed server's: kept.
+        prune_dead_sockets(&directory, &at("hook-init-own.sock"), DEAD_SOCKET_AGE);
+        assert!(at("hook-init-dead.sock").exists());
+
+        prune_dead_sockets(&directory, &at("hook-init-own.sock"), Duration::ZERO);
+        assert!(!at("hook-init-dead.sock").exists());
+        for kept in [
+            "hook-init-live.sock",
+            "hook-init-own.sock",
+            "other.sock",
+            "hook-init-file.sock",
+        ] {
+            assert!(at(kept).exists(), "{kept} was removed");
+        }
     }
 }

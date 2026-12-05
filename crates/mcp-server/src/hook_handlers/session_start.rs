@@ -195,7 +195,9 @@ pub async fn handle() -> Result<()> {
     if let Some(line) = linked_init_line(&cwd, &config, lean) {
         // Opt-in prototype (ticket f2ef22bd): init runs with the first
         // message; the call stays named for when the note is missing.
+        // Only where the session's server can listen for the prompt hook.
         let line = if super::hook_init::enabled()
+            && cfg!(unix)
             && !codex
             && named.is_none()
             && !super::input_is_cursor(&input)

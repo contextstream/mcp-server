@@ -31,7 +31,39 @@ pub struct ToolResult {
     pub meta: Option<Value>,
 }
 
+/// The `_meta` key a tool sets on a result whose text is the whole answer
+/// ([`ToolResult::mark_text_is_the_answer`]). Its structured part stays in
+/// the process, for the server's own budget, telemetry and tests, and no
+/// transport sends it; nor the key itself. Clients that hand the model the
+/// structured part whenever there is one (Claude Code, VS Code, Codex) then
+/// hand it the text.
+pub const TEXT_IS_THE_ANSWER_META_KEY: &str = "contextstream/text_is_the_answer";
+
 impl ToolResult {
+    /// Say that this result's text is the whole answer: transports send the
+    /// text alone, as stdio sends every result that has not opted in.
+    pub fn mark_text_is_the_answer(mut self) -> Self {
+        match self.meta.as_mut() {
+            Some(Value::Object(meta)) => {
+                meta.insert(TEXT_IS_THE_ANSWER_META_KEY.to_string(), Value::Bool(true));
+            }
+            _ => {
+                self.meta = Some(serde_json::json!({ TEXT_IS_THE_ANSWER_META_KEY: true }));
+            }
+        }
+        self
+    }
+
+    /// Whether this result's text is the whole answer
+    /// ([`Self::mark_text_is_the_answer`]).
+    pub fn text_is_the_answer(&self) -> bool {
+        self.meta
+            .as_ref()
+            .and_then(|meta| meta.get(TEXT_IS_THE_ANSWER_META_KEY))
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
+
     /// Create a successful text result.
     pub fn text(text: impl Into<String>) -> Self {
         Self {

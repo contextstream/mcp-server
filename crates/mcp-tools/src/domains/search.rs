@@ -12986,6 +12986,10 @@ fn strict_result_row(row: &Value, answer: &StrictAnswer<'_>, with_score: bool) -
     Value::Object(compact)
 }
 
+/// A compact answer's structured budget report, kept only when the budget
+/// left rows out (a cut of a row's text shows in the row itself).
+fn drop_routine_budget_report(_structured: &mut Value) {}
+
 /// The compact answer made from the complete one: the results, how many
 /// there are and where the next page starts, the mode that ran when it is
 /// not the one asked for, the literal account, and of the diagnostics only

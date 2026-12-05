@@ -145,6 +145,12 @@ fn git_output_cache() -> &'static Mutex<HashMap<(String, String), CachedGitOutpu
 }
 
 fn run_git_output_bounded(folder: &str, args: &[&str]) -> Option<Vec<u8>> {
+    run_git_output_until(folder, args, Instant::now() + Duration::from_millis(300))
+}
+
+/// A git read that is killed, giving `None`, when it has not finished by
+/// `deadline`.
+fn run_git_output_until(folder: &str, args: &[&str], deadline: Instant) -> Option<Vec<u8>> {
     use std::process::Stdio;
 
     let mut child = Command::new("git")
@@ -155,14 +161,13 @@ fn run_git_output_bounded(folder: &str, args: &[&str]) -> Option<Vec<u8>> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let started = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 let output = child.wait_with_output().ok()?;
                 return status.success().then_some(output.stdout);
             }
-            Ok(None) if started.elapsed() < Duration::from_millis(300) => {
+            Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Ok(None) => {
@@ -12112,7 +12117,9 @@ fn format_lists_no_text(format: Option<&str>) -> bool {
 /// Whether the API's literal account is routine: a complete check of the
 /// whole query, in its own case, with nothing left unrun, that found the
 /// text or proved it absent, and whose statement is the API's routine
-/// wording and nothing else ([`literal_statement_is_routine`]). Anything
+/// wording and nothing else: as the API says (`literal_match.routine`), or,
+/// for an API that does not say, by its sentences
+/// ([`literal_statement_is_routine`]). Anything
 /// else is a caveat and keeps the API's statement in every format: a query
 /// that reads as a regex searched as text (the regex was not run), a regex
 /// scan, rows from files above the committed index generation, a statement
@@ -12127,10 +12134,25 @@ fn literal_account_is_routine(literal: &Value) -> bool {
         && literal
             .get("regex_not_run")
             .is_none_or(|reason| reason.is_null())
-        && literal
-            .get("statement")
-            .and_then(Value::as_str)
-            .is_some_and(|statement| literal_statement_is_routine(statement.trim(), literal))
+        && match literal.get("routine").and_then(Value::as_bool) {
+            // The API says whether its statement is the routine wording; the
+            // statement must still begin with it, so a cut to the counts
+            // can keep whatever it says past it ([`literal_statement_extra`]).
+            Some(routine) => {
+                routine
+                    && literal
+                        .get("statement")
+                        .and_then(Value::as_str)
+                        .is_some_and(|statement| {
+                            routine_wording_rest(statement.trim(), literal).is_some()
+                        })
+            }
+            // An API that does not say: its sentences are matched.
+            None => literal
+                .get("statement")
+                .and_then(Value::as_str)
+                .is_some_and(|statement| literal_statement_is_routine(statement.trim(), literal)),
+        }
 }
 
 /// The API's routine statement of a complete literal check, sentence by
@@ -12139,6 +12161,14 @@ fn literal_account_is_routine(literal: &Value) -> bool {
 /// one of the API's row notes) or the absence; then, optionally, the
 /// sentence on files over 5 MiB. Any other wording is not routine.
 fn literal_statement_is_routine(statement: &str, literal: &Value) -> bool {
+    routine_wording_rest(statement, literal)
+        .is_some_and(|rest| rest.is_empty() || left_out_sentence_is_routine(rest))
+}
+
+/// What a statement says past the API's routine wording (the coverage
+/// sentence, then the counts with a row note, or the absence), trimmed;
+/// `None` when it does not begin with that wording.
+fn routine_wording_rest<'a>(statement: &'a str, literal: &Value) -> Option<&'a str> {
     const COVERAGE: &str = "Every committed indexed file was checked, like `git grep -F -n`. ";
     const ABSENCE: &str = "No indexed file contains this text, exactly or ignoring case.";
     const ROW_NOTES: &[&str] = &[
@@ -12146,35 +12176,20 @@ fn literal_statement_is_routine(statement: &str, literal: &Value) -> bool {
         "one row per matching line, with its true line number.",
         "one path per file, without line numbers (output_format=minimal gives each matching line with its number).",
     ];
-    let Some(body) = statement.strip_prefix(COVERAGE) else {
-        return false;
-    };
+    let body = statement.strip_prefix(COVERAGE)?;
     let found = literal.get("found").and_then(Value::as_bool) == Some(true);
     let rest = if found {
-        let (Some(lines), Some(files)) = (
-            literal.get("lines").and_then(Value::as_i64),
-            literal.get("files").and_then(Value::as_i64),
-        ) else {
-            return false;
-        };
+        let lines = literal.get("lines").and_then(Value::as_i64)?;
+        let files = literal.get("files").and_then(Value::as_i64)?;
         let counted = format!(
             "{lines} line(s) in {files} file(s) contain the text exactly (case-sensitive); "
         );
-        let Some(rest) = body.strip_prefix(counted.as_str()) else {
-            return false;
-        };
-        match ROW_NOTES.iter().find_map(|note| rest.strip_prefix(note)) {
-            Some(rest) => rest,
-            None => return false,
-        }
+        let rest = body.strip_prefix(counted.as_str())?;
+        ROW_NOTES.iter().find_map(|note| rest.strip_prefix(note))?
     } else {
-        match body.strip_prefix(ABSENCE) {
-            Some(rest) => rest,
-            None => return false,
-        }
+        body.strip_prefix(ABSENCE)?
     };
-    let rest = rest.trim();
-    rest.is_empty() || left_out_sentence_is_routine(rest)
+    Some(rest.trim())
 }
 
 /// Whether a sentence is the API's line on files over 5 MiB that are never
@@ -12216,6 +12231,25 @@ fn literal_not_searched(statement: &str) -> Option<String> {
     (!sentence.is_empty()).then(|| sentence.to_string())
 }
 
+/// What a routine account's statement says past the routine wording and its
+/// lines on what lies outside the index, as the API wrote it: a note the cut
+/// to the counts keeps (a routine flag never drops a sentence the tool does
+/// not know as routine wording).
+fn literal_statement_extra(statement: &str, literal: &Value) -> Option<String> {
+    let rest = routine_wording_rest(statement.trim(), literal)?;
+    let mut extra = Vec::new();
+    let mut left = rest;
+    while !left.is_empty() {
+        let end = left.find(". ").map_or(left.len(), |dot| dot + 1);
+        let sentence = left[..end].trim();
+        if !sentence.is_empty() && !left_out_sentence_is_routine(sentence) {
+            extra.push(sentence);
+        }
+        left = left[end..].trim_start();
+    }
+    (!extra.is_empty()).then(|| extra.join(" "))
+}
+
 /// A routine literal account of a `minimal` or `paths` answer: its counts
 /// and what lies outside the index, without the statement (the text says it
 /// in one line, [`places_literal_line`]). Any other account is kept whole.
@@ -12225,12 +12259,14 @@ fn places_literal_match(mut compact: Value, literal: &Value) -> Value {
     }
     if let Some(object) = compact.as_object_mut() {
         let statement = object.remove("statement");
-        if let Some(sentence) = statement
-            .as_ref()
-            .and_then(Value::as_str)
-            .and_then(literal_not_searched)
-        {
+        let statement = statement.as_ref().and_then(Value::as_str);
+        if let Some(sentence) = statement.and_then(literal_not_searched) {
             object.insert("not_searched".to_string(), Value::from(sentence));
+        }
+        if let Some(note) =
+            statement.and_then(|statement| literal_statement_extra(statement, literal))
+        {
+            object.insert("note".to_string(), Value::from(note));
         }
     }
     compact
@@ -12256,9 +12292,11 @@ fn places_literal_line(compact: &Value) -> String {
         (None, None) => "Indexed files contain the text".to_string(),
     };
     let mut line = format!("[LITERAL] {counted}; every indexed file was checked.");
-    if let Some(sentence) = compact.get("not_searched").and_then(Value::as_str) {
-        line.push(' ');
-        line.push_str(sentence);
+    for key in ["not_searched", "note"] {
+        if let Some(sentence) = compact.get(key).and_then(Value::as_str) {
+            line.push(' ');
+            line.push_str(sentence);
+        }
     }
     line
 }
@@ -12278,9 +12316,11 @@ fn places_no_results_text(
     match absence {
         Some(compact) => {
             line.push_str(": no indexed file has it.");
-            if let Some(sentence) = compact.get("not_searched").and_then(Value::as_str) {
-                line.push(' ');
-                line.push_str(sentence);
+            for key in ["not_searched", "note"] {
+                if let Some(sentence) = compact.get(key).and_then(Value::as_str) {
+                    line.push(' ');
+                    line.push_str(sentence);
+                }
             }
         }
         None => line.push('.'),
@@ -12548,6 +12588,117 @@ struct StrictAnswer<'a> {
     searched_also: Option<String>,
     /// Why the answer may not hold this checkout's own edits, if it may not.
     checkout_note: Option<&'a str>,
+    /// The checkout the answer is about is the index's: no uncommitted
+    /// change ([`checkout_is_clean`]) and its HEAD the commit the index holds
+    /// ([`head_is_indexed_commit`]).
+    checkout_clean: bool,
+}
+
+/// A git read for a decision that must be current: one at most 2 s old,
+/// else one made now that must finish by `deadline` (and kept for the next
+/// caller). `None` when git fails or the read does not finish in time. Never the
+/// older read [`cached_git_output`] can give while it refreshes: a change
+/// made since then would not show.
+fn current_git_output(
+    folder_path: &str,
+    kind: &'static str,
+    args: &'static [&'static str],
+    deadline: Instant,
+) -> Option<Vec<u8>> {
+    let folder = std::fs::canonicalize(folder_path)
+        .unwrap_or_else(|_| PathBuf::from(folder_path))
+        .to_string_lossy()
+        .to_string();
+    let key = (folder.clone(), kind.to_string());
+    if let Ok(cache) = git_output_cache().lock() {
+        if let Some(entry) = cache
+            .get(&key)
+            .filter(|entry| entry.refreshed_at.elapsed() <= Duration::from_secs(2))
+        {
+            return entry.stdout.clone();
+        }
+    }
+    let read_at = Instant::now();
+    let stdout = run_git_output_until(&folder, args, deadline);
+    if let Ok(mut cache) = git_output_cache().lock() {
+        let newer = cache
+            .get(&key)
+            .is_some_and(|entry| entry.refreshed_at > read_at);
+        if !newer {
+            let in_flight = cache.get(&key).is_some_and(|entry| entry.in_flight);
+            cache.insert(
+                key,
+                CachedGitOutput {
+                    stdout: stdout.clone(),
+                    refreshed_at: read_at,
+                    in_flight,
+                },
+            );
+        }
+    }
+    stdout
+}
+
+/// Whether the checkout an answer is about has no uncommitted change, by its
+/// git status (`git status --porcelain`, untracked files included), read now
+/// or at most 2 s ago ([`current_git_output`]): only then has the service
+/// nothing of this checkout's own to confirm. False when it has changes,
+/// when the read does not finish in 300 ms, when the folder is no git
+/// checkout, or when this process may not read it.
+#[cfg(test)]
+fn checkout_is_clean(folder: Option<&str>, local_files_allowed: bool) -> bool {
+    checkout_is_clean_by(
+        folder,
+        local_files_allowed,
+        Instant::now() + Duration::from_millis(300),
+    )
+}
+
+/// [`checkout_is_clean`], its git read finished by `deadline`.
+fn checkout_is_clean_by(
+    folder: Option<&str>,
+    local_files_allowed: bool,
+    deadline: Instant,
+) -> bool {
+    let Some(folder) = folder.filter(|folder| local_files_allowed && Path::new(folder).is_dir())
+    else {
+        return false;
+    };
+    current_git_output(
+        folder,
+        "status",
+        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+        deadline,
+    )
+    .is_some_and(|stdout| stdout.is_empty())
+}
+
+/// Whether a checkout's HEAD is the commit the index holds, as the API
+/// names it (`index_trust.source_commit_sha`). False when the API names
+/// none: a branch level with its own upstream is usually not what the index
+/// holds, one behind it may be older than the index, and the upstream ref is
+/// never fetched, so nothing says HEAD is the indexed commit and the note
+/// stays. False too when git cannot say in time.
+#[cfg(test)]
+fn head_is_indexed_commit(folder: &str, indexed_commit: Option<&str>) -> bool {
+    head_is_indexed_commit_by(
+        folder,
+        indexed_commit,
+        Instant::now() + Duration::from_millis(300),
+    )
+}
+
+/// [`head_is_indexed_commit`], its git read finished by `deadline`.
+fn head_is_indexed_commit_by(
+    folder: &str,
+    indexed_commit: Option<&str>,
+    deadline: Instant,
+) -> bool {
+    let Some(indexed) = indexed_commit.map(str::trim).filter(|sha| !sha.is_empty()) else {
+        return false;
+    };
+    current_git_output(folder, "head", &["rev-parse", "HEAD"], deadline)
+        .is_some_and(|head| String::from_utf8_lossy(&head).trim() == indexed)
 }
 
 /// The service did not say it searched the checkout the caller named.
@@ -12880,10 +13031,22 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
     }
     let scope_is_ok = object.get("scope_reliability").is_none_or(|scope| {
         json_is(scope.get("usable"), true)
-            && scope.get("reason").and_then(Value::as_str) == Some("ok")
+            && match scope.get("reason").and_then(Value::as_str) {
+                Some("ok") => true,
+                // What the service did not confirm is this checkout's own
+                // uncommitted changes: a clean checkout has none.
+                Some("checkout_not_attested") => answer.checkout_clean,
+                _ => false,
+            }
     });
     if scope_is_ok {
         object.remove("scope_reliability");
+    } else if format_is_places(answer.output_format) {
+        // A places answer carries the reason; the text says the rest.
+        if let Some(scope) = object.get_mut("scope_reliability") {
+            let reason = scope.get("reason").cloned().unwrap_or(Value::Null);
+            *scope = serde_json::json!({ "reason": reason });
+        }
     }
     let scope_was_repaired = object.get("scope_diagnostics").is_some_and(|scope| {
         json_is(scope.get("scope_valid"), false)
@@ -19915,6 +20078,32 @@ impl SearchTool {
                     .collect::<Vec<_>>(),
             ),
         );
+        // Whether this checkout is the index's: asked of git only when the
+        // answer would otherwise say the service did not confirm it, off the
+        // async workers, from a status read now (or at most 2 s ago).
+        let checkout_unconfirmed = structured
+            .pointer("/scope_reliability/reason")
+            .and_then(Value::as_str)
+            == Some("checkout_not_attested");
+        let checkout_clean = if strict_answer && checkout_unconfirmed && local_files_allowed {
+            let folder = folder_path.clone();
+            let indexed_commit = result
+                .index_trust
+                .as_ref()
+                .and_then(|trust| trust.source_commit_sha.clone());
+            tokio::task::spawn_blocking(move || {
+                // The two git reads share one 300 ms deadline.
+                let deadline = Instant::now() + Duration::from_millis(300);
+                checkout_is_clean_by(folder.as_deref(), true, deadline)
+                    && folder.as_deref().is_some_and(|folder| {
+                        head_is_indexed_commit_by(folder, indexed_commit.as_deref(), deadline)
+                    })
+            })
+            .await
+            .unwrap_or(false)
+        } else {
+            false
+        };
         let structured = if strict_answer {
             strict_search_structured(
                 structured,
@@ -19929,6 +20118,7 @@ impl SearchTool {
                     project_id: resolved_project_id.map(|id| id.to_string()),
                     searched_also,
                     checkout_note: checkout_note.as_deref(),
+                    checkout_clean,
                 },
             )
         } else {

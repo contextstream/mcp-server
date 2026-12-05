@@ -641,6 +641,11 @@ enum Commands {
         /// /usr/local/bin (Linux and macOS). Without it, update never uses sudo.
         #[arg(long)]
         sudo: bool,
+
+        /// With --force, install the latest release even when it is older than
+        /// this binary. Without it, update never replaces a newer binary.
+        #[arg(long)]
+        allow_downgrade: bool,
     },
 
     /// Detect installed editors and output as JSON (non-interactive)
@@ -1780,8 +1785,9 @@ async fn run_command(command: Option<Commands>) -> Result<()> {
             force,
             remote,
             sudo,
+            allow_downgrade,
         }) => {
-            if let Err(e) = run_update(check, force, remote, sudo).await {
+            if let Err(e) = run_update(check, force, remote, sudo, allow_downgrade).await {
                 if let Some(left) = e.downcast_ref::<update_install::LeftForRestart>() {
                     eprintln!("{left}");
                     std::process::exit(mcp_types::config::UPDATE_LEFT_FOR_RESTART_EXIT_CODE);
@@ -2980,8 +2986,8 @@ async fn run_about() {
     println!();
     println!("  {}", style("Security").bold());
     println!("    Remote MCP access is protected with end-to-end HTTPS.");
-    println!("    Traffic is encrypted from your machine to our Cloudflare");
-    println!("    edge, then encrypted again from the edge to the MCP origin");
+    println!("    Traffic is encrypted from your machine to our edge network,");
+    println!("    then encrypted again from the edge to the MCP origin");
     println!("    with strict TLS certificate validation on every hop.");
     println!();
     println!(
@@ -3598,7 +3604,13 @@ fn unknown_latest_version(check_only: bool) -> &'static str {
 /// `contextstream-mcp update`. `allow_sudo` is `--sudo`: the only case in
 /// which the update may use sudo, and then only for a folder that belongs to
 /// root (see `update_install::plan_install`).
-async fn run_update(check_only: bool, force: bool, remote: bool, allow_sudo: bool) -> Result<()> {
+async fn run_update(
+    check_only: bool,
+    force: bool,
+    remote: bool,
+    allow_sudo: bool,
+    allow_downgrade: bool,
+) -> Result<()> {
     use std::io::IsTerminal;
 
     let launcher_managed = std::env::var("CONTEXTSTREAM_DISABLE_SELF_UPDATE")
@@ -3694,7 +3706,23 @@ async fn run_update(check_only: bool, force: bool, remote: bool, allow_sudo: boo
             }
             return Ok(());
         }
-        if marked_servers_auto_update && !is_newer {
+        let is_older = is_version_newer(current, &latest);
+        if is_older && allow_downgrade {
+            update_step(format!(
+                "Install v{} (older than v{}, as --allow-downgrade asked)",
+                latest, current
+            ));
+        } else if is_older && force {
+            // A release older than this binary (a release taken back, or a
+            // mirror's pick) replaces nothing unless asked for.
+            return Err(update_install::UpdateRefused(format!(
+                "The latest release, v{latest}, is older than this binary, v{current}, so it was \
+                 not installed. To install the older release anyway, run: contextstream-mcp \
+                 update --force --allow-downgrade"
+            ))
+            .into());
+        }
+        if marked_servers_auto_update && !is_newer && !(is_older && allow_downgrade) {
             // The binary on disk, which runs this update, is already the
             // latest release (the server restarted, or another process
             // updated its copy): nothing to download. Success lets the server
@@ -3706,7 +3734,7 @@ async fn run_update(check_only: bool, force: bool, remote: bool, allow_sudo: boo
             update_ok("Update check complete");
             return Ok(());
         }
-        if older_servers_auto_update && !is_newer {
+        if older_servers_auto_update && !is_newer && !(is_older && allow_downgrade) {
             return Err(update_install::LeftForRestart(format!(
                 "v{current} is already installed, so nothing was downloaded: restart your editor \
                  to run it. This update was started by an older contextstream-mcp server, which \
@@ -3872,8 +3900,8 @@ fn post_update_refresh_skipped_note(latest: &str) -> String {
 /// every platform. On Windows it installs it at the expected location, renaming
 /// a locked binary aside first; elsewhere `update_install` installs it.
 ///
-/// The bucket is read through its own domain: its r2.dev address is rate-limited, and a
-/// download from it often ran at 0.1 to 1 MB/s, slower than this download's 120 s allow.
+/// The bucket is read through its own domain: its development address is rate-limited, and
+/// a download from it often ran at 0.1 to 1 MB/s, slower than this download's 120 s allow.
 const MCP_RELEASE_BASE_URL: &str = "https://cs.contextstream.io/mcp";
 
 /// The release bucket, or CONTEXTSTREAM_RELEASE_BASE_URL (as the installer
@@ -3910,9 +3938,11 @@ fn checksums_base_from(value: Option<&str>) -> String {
 }
 
 /// Where the latest release's version.json is read from, for the value of
-/// CONTEXTSTREAM_RELEASE_BASE_URL: the same place as the release.
+/// CONTEXTSTREAM_RELEASE_BASE_URL: the release bucket, as for checksums.txt, so
+/// a mirror serves bytes and never picks the release (it could name an older
+/// genuine one, which passes the checksum); a file:/// folder has its own.
 fn latest_version_url_from(value: Option<&str>) -> String {
-    release_url_at(&release_base_from(value), "", "version.json")
+    release_url_at(&checksums_base_from(value), "", "version.json")
 }
 
 fn release_url_at(base: &str, version: &str, file_name: &str) -> String {
@@ -5180,8 +5210,8 @@ mod tests {
         }
     }
 
-    /// The release bucket through its own domain: its r2.dev address is rate-limited, and a
-    /// download from it often ran at 0.1 to 1 MB/s, slower than this update's 120 s allow.
+    /// The release bucket through its own domain: its development address is rate-limited, and
+    /// a download from it often ran at 0.1 to 1 MB/s, slower than this update's 120 s allow.
     #[test]
     fn release_binary_url_pins_manifest_version() {
         assert_eq!(

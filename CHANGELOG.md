@@ -3,7 +3,8 @@
 ## Unreleased
 
 - **CI jobs and scripts should run plain `contextstream-mcp update`.** Without a terminal, `contextstream-mcp update --force` is taken for the auto-update of a server up to 1.0.151 (see below): it then reinstalls nothing and can exit with status 4. Plain `update` installs a newer release and succeeds, and says "Already up to date" otherwise.
-- **A release mirror's binaries are checked against the release's own checksums.** With an `https://` mirror in `CONTEXTSTREAM_RELEASE_BASE_URL`, `update` reads the binary from the mirror but `checksums.txt` from the release bucket. Only `https://` addresses and absolute `file:///` folders are taken; anything else is ignored.
+- **A release mirror's binaries are checked against the release's own checksums, and a mirror does not pick the release.** With an `https://` mirror in `CONTEXTSTREAM_RELEASE_BASE_URL`, `update` reads the binary from the mirror but the latest version (`version.json`) and `checksums.txt` from the release bucket. Only `https://` addresses and absolute `file:///` folders are taken; anything else is ignored.
+- **`update --force` no longer installs a release older than the binary** (a release taken back, say) unless `--allow-downgrade` is passed; it says so and exits with status 3.
 - **A refused auto-update is remembered for the binary that was refused**, not for every copy of its version: another copy, in a folder of its own, still updates.
 - **A server's own auto-update downloads nothing when the binary on disk is already the latest release** (the server restarted, or another process updated its copy); it succeeds, and the server restarts into it.
 

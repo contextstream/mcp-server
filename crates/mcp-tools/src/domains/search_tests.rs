@@ -14914,6 +14914,41 @@ mod scope_widening_tests {
         );
     }
 
+    /// A repeated callers question the graph could not serve as asked (an
+    /// explicit mode, a format with more than places) records
+    /// `request_shape` from the cache too, as it does uncached: `cached` is
+    /// only for a question the graph would have been asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cached_answer_the_graph_could_not_serve_records_request_shape() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = graph_server(project, workspace, Arc::new(graph_fixture()), "building");
+        let (tool, _session) = gateway_tool(&server.base_url);
+        let as_named_caller = |input: Value| {
+            mcp_client::run_with_caller_cache_identity("named-caller".to_string(), {
+                let (tool, server) = (&tool, &server);
+                move || take_scoped(tool, server, workspace, project, input)
+            })
+        };
+        for (input, why) in [
+            (
+                json!({"query": "who calls handle_request", "mode": "keyword"}),
+                "request_shape",
+            ),
+            (
+                json!({"query": "who calls handle_request", "output_format": "paths"}),
+                "request_shape",
+            ),
+            (json!({"query": "who calls handle_request"}), "cached"),
+        ] {
+            let first = as_named_caller(input.clone()).await;
+            assert_eq!(first.stages.get("cache"), Some(&json!("miss")), "{input}");
+            let again = as_named_caller(input.clone()).await;
+            assert_eq!(again.stages.get("cache"), Some(&json!("hit")), "{input}");
+            assert_eq!(again.stages["graph_outcome"], json!(why), "{input}");
+            assert_eq!(again.stages["graph_billed"], json!(0), "{input}");
+        }
+    }
+
     /// A question written as the graph's id is answered for that one
     /// function, and only when the graph matched it by that id.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -19469,6 +19469,45 @@ mod scope_widening_tests {
         );
     }
 
+    /// Review of round 3: a clean checkout whose HEAD nobody compared with
+    /// the indexed commit (the API named none) is not "another commit". The
+    /// answer would say "this checkout's HEAD is not the indexed commit",
+    /// which nobody knows; it should say that it is not known. The inputs are
+    /// built as the search builds them from `checkout_state_now`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_a_head_nobody_compared_is_not_another_commit() {
+        let git = |folder: &std::path::Path, arguments: &[&str]| {
+            std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(arguments)
+                .current_dir(folder)
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+        };
+        let temp = tempfile::tempdir().unwrap();
+        if !git(temp.path(), &["init", "-q"]) {
+            return;
+        }
+        std::fs::write(temp.path().join("a.txt"), "one\n").unwrap();
+        assert!(git(temp.path(), &["add", "a.txt"]));
+        assert!(git(temp.path(), &["commit", "-qm", "one"]));
+        let folder = temp.path().to_string_lossy().into_owned();
+        let (clean, head_matches) = checkout_state_now(Some(folder), None).await;
+        assert_eq!(clean, Some(true), "a committed checkout with no change");
+        let currency = checkout_currency(
+            clean.map(|clean| !clean),
+            false,
+            clean.filter(|clean| *clean).map(|_| head_matches),
+            false,
+        );
+        assert_eq!(
+            currency,
+            CheckoutCurrency::Unknown,
+            "no indexed commit named: not known, not another commit"
+        );
+    }
+
     /// The header of a places answer does not repeat the caller's query,
     /// and in an answer that goes out as its text alone a routine switch from
     /// semantic to hybrid is said by the mode the header names, not by a

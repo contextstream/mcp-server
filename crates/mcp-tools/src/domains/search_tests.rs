@@ -16558,7 +16558,8 @@ mod scope_widening_tests {
     }
 
     /// The search reference says which questions the code graph answers,
-    /// for which project, and that everything else is the ordinary search.
+    /// for which project, that everything else is the ordinary search, and
+    /// what a callers question the graph cannot answer is searched for.
     #[test]
     fn the_search_reference_says_what_the_code_graph_answers() {
         for words in [
@@ -16574,6 +16575,9 @@ mod scope_widening_tests {
             "\"what depends on X\"",
             "direct callers",
             "one line says why",
+            "When the graph cannot answer a callers question",
+            "keyword mode for the name it asks about",
+            "the answer says so above its rows",
         ] {
             assert!(SEARCH_TOOL_REFERENCE.contains(words), "{words}");
         }

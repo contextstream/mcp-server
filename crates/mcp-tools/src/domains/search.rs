@@ -12112,8 +12112,18 @@ fn literal_account_is_routine(literal: &Value) -> bool {
             .get("regex_not_run")
             .is_none_or(|reason| reason.is_null())
         && match literal.get("routine").and_then(Value::as_bool) {
-            // The API says whether its statement is the routine wording.
-            Some(routine) => routine,
+            // The API says whether its statement is the routine wording; the
+            // statement must still begin with it, so a cut to the counts
+            // can keep whatever it says past it ([`literal_statement_extra`]).
+            Some(routine) => {
+                routine
+                    && literal
+                        .get("statement")
+                        .and_then(Value::as_str)
+                        .is_some_and(|statement| {
+                            routine_wording_rest(statement.trim(), literal).is_some()
+                        })
+            }
             // An API that does not say: its sentences are matched.
             None => literal
                 .get("statement")
@@ -12128,6 +12138,14 @@ fn literal_account_is_routine(literal: &Value) -> bool {
 /// one of the API's row notes) or the absence; then, optionally, the
 /// sentence on files over 5 MiB. Any other wording is not routine.
 fn literal_statement_is_routine(statement: &str, literal: &Value) -> bool {
+    routine_wording_rest(statement, literal)
+        .is_some_and(|rest| rest.is_empty() || left_out_sentence_is_routine(rest))
+}
+
+/// What a statement says past the API's routine wording (the coverage
+/// sentence, then the counts with a row note, or the absence), trimmed;
+/// `None` when it does not begin with that wording.
+fn routine_wording_rest<'a>(statement: &'a str, literal: &Value) -> Option<&'a str> {
     const COVERAGE: &str = "Every committed indexed file was checked, like `git grep -F -n`. ";
     const ABSENCE: &str = "No indexed file contains this text, exactly or ignoring case.";
     const ROW_NOTES: &[&str] = &[
@@ -12135,35 +12153,20 @@ fn literal_statement_is_routine(statement: &str, literal: &Value) -> bool {
         "one row per matching line, with its true line number.",
         "one path per file, without line numbers (output_format=minimal gives each matching line with its number).",
     ];
-    let Some(body) = statement.strip_prefix(COVERAGE) else {
-        return false;
-    };
+    let body = statement.strip_prefix(COVERAGE)?;
     let found = literal.get("found").and_then(Value::as_bool) == Some(true);
     let rest = if found {
-        let (Some(lines), Some(files)) = (
-            literal.get("lines").and_then(Value::as_i64),
-            literal.get("files").and_then(Value::as_i64),
-        ) else {
-            return false;
-        };
+        let lines = literal.get("lines").and_then(Value::as_i64)?;
+        let files = literal.get("files").and_then(Value::as_i64)?;
         let counted = format!(
             "{lines} line(s) in {files} file(s) contain the text exactly (case-sensitive); "
         );
-        let Some(rest) = body.strip_prefix(counted.as_str()) else {
-            return false;
-        };
-        match ROW_NOTES.iter().find_map(|note| rest.strip_prefix(note)) {
-            Some(rest) => rest,
-            None => return false,
-        }
+        let rest = body.strip_prefix(counted.as_str())?;
+        ROW_NOTES.iter().find_map(|note| rest.strip_prefix(note))?
     } else {
-        match body.strip_prefix(ABSENCE) {
-            Some(rest) => rest,
-            None => return false,
-        }
+        body.strip_prefix(ABSENCE)?
     };
-    let rest = rest.trim();
-    rest.is_empty() || left_out_sentence_is_routine(rest)
+    Some(rest.trim())
 }
 
 /// Whether a sentence is the API's line on files over 5 MiB that are never
@@ -12205,6 +12208,25 @@ fn literal_not_searched(statement: &str) -> Option<String> {
     (!sentence.is_empty()).then(|| sentence.to_string())
 }
 
+/// What a routine account's statement says past the routine wording and its
+/// lines on what lies outside the index, as the API wrote it: a note the cut
+/// to the counts keeps (a routine flag never drops a sentence the tool does
+/// not know as routine wording).
+fn literal_statement_extra(statement: &str, literal: &Value) -> Option<String> {
+    let rest = routine_wording_rest(statement.trim(), literal)?;
+    let mut extra = Vec::new();
+    let mut left = rest;
+    while !left.is_empty() {
+        let end = left.find(". ").map_or(left.len(), |dot| dot + 1);
+        let sentence = left[..end].trim();
+        if !sentence.is_empty() && !left_out_sentence_is_routine(sentence) {
+            extra.push(sentence);
+        }
+        left = left[end..].trim_start();
+    }
+    (!extra.is_empty()).then(|| extra.join(" "))
+}
+
 /// A routine literal account of a `minimal` or `paths` answer: its counts
 /// and what lies outside the index, without the statement (the text says it
 /// in one line, [`places_literal_line`]). Any other account is kept whole.
@@ -12214,12 +12236,14 @@ fn places_literal_match(mut compact: Value, literal: &Value) -> Value {
     }
     if let Some(object) = compact.as_object_mut() {
         let statement = object.remove("statement");
-        if let Some(sentence) = statement
-            .as_ref()
-            .and_then(Value::as_str)
-            .and_then(literal_not_searched)
-        {
+        let statement = statement.as_ref().and_then(Value::as_str);
+        if let Some(sentence) = statement.and_then(literal_not_searched) {
             object.insert("not_searched".to_string(), Value::from(sentence));
+        }
+        if let Some(note) =
+            statement.and_then(|statement| literal_statement_extra(statement, literal))
+        {
+            object.insert("note".to_string(), Value::from(note));
         }
     }
     compact
@@ -12245,9 +12269,11 @@ fn places_literal_line(compact: &Value) -> String {
         (None, None) => "Indexed files contain the text".to_string(),
     };
     let mut line = format!("[LITERAL] {counted}; every indexed file was checked.");
-    if let Some(sentence) = compact.get("not_searched").and_then(Value::as_str) {
-        line.push(' ');
-        line.push_str(sentence);
+    for key in ["not_searched", "note"] {
+        if let Some(sentence) = compact.get(key).and_then(Value::as_str) {
+            line.push(' ');
+            line.push_str(sentence);
+        }
     }
     line
 }
@@ -12267,9 +12293,11 @@ fn places_no_results_text(
     match absence {
         Some(compact) => {
             line.push_str(": no indexed file has it.");
-            if let Some(sentence) = compact.get("not_searched").and_then(Value::as_str) {
-                line.push(' ');
-                line.push_str(sentence);
+            for key in ["not_searched", "note"] {
+                if let Some(sentence) = compact.get(key).and_then(Value::as_str) {
+                    line.push(' ');
+                    line.push_str(sentence);
+                }
             }
         }
         None => line.push('.'),
@@ -12537,23 +12565,101 @@ struct StrictAnswer<'a> {
     searched_also: Option<String>,
     /// Why the answer may not hold this checkout's own edits, if it may not.
     checkout_note: Option<&'a str>,
-    /// The checkout the answer is about has no uncommitted change, by its
-    /// cached git status ([`checkout_is_clean`]).
+    /// The checkout the answer is about is the index's: no uncommitted
+    /// change ([`checkout_is_clean`]) and its HEAD the commit the index holds
+    /// ([`head_is_indexed_commit`]).
     checkout_clean: bool,
 }
 
+/// A git read for a decision that must be current: one at most 2 s old,
+/// else one made now within the 300 ms bound (and kept for the next caller).
+/// `None` when git fails or the read does not finish in time. Never the
+/// older read [`cached_git_output`] can give while it refreshes: a change
+/// made since then would not show.
+fn current_git_output(
+    folder_path: &str,
+    kind: &'static str,
+    args: &'static [&'static str],
+) -> Option<Vec<u8>> {
+    let folder = std::fs::canonicalize(folder_path)
+        .unwrap_or_else(|_| PathBuf::from(folder_path))
+        .to_string_lossy()
+        .to_string();
+    let key = (folder.clone(), kind.to_string());
+    if let Ok(cache) = git_output_cache().lock() {
+        if let Some(entry) = cache
+            .get(&key)
+            .filter(|entry| entry.refreshed_at.elapsed() <= Duration::from_secs(2))
+        {
+            return entry.stdout.clone();
+        }
+    }
+    let read_at = Instant::now();
+    let stdout = run_git_output_bounded(&folder, args);
+    if let Ok(mut cache) = git_output_cache().lock() {
+        let newer = cache
+            .get(&key)
+            .is_some_and(|entry| entry.refreshed_at > read_at);
+        if !newer {
+            let in_flight = cache.get(&key).is_some_and(|entry| entry.in_flight);
+            cache.insert(
+                key,
+                CachedGitOutput {
+                    stdout: stdout.clone(),
+                    refreshed_at: read_at,
+                    in_flight,
+                },
+            );
+        }
+    }
+    stdout
+}
+
 /// Whether the checkout an answer is about has no uncommitted change, by its
-/// cached git status (`git status --porcelain`, untracked files included,
-/// read in the background and kept a few seconds): only then has the
-/// service nothing of this checkout's own to confirm. False when it has
-/// changes, when its status is not known yet (the first read is still
-/// running), when the folder is no git checkout, or when this process may
-/// not read it.
+/// git status (`git status --porcelain`, untracked files included), read now
+/// or at most 2 s ago ([`current_git_output`]): only then has the service
+/// nothing of this checkout's own to confirm. False when it has changes,
+/// when the read does not finish in 300 ms, when the folder is no git
+/// checkout, or when this process may not read it.
 fn checkout_is_clean(folder: Option<&str>, local_files_allowed: bool) -> bool {
-    folder
-        .filter(|_| local_files_allowed)
-        .and_then(|folder| read_git_dirty_file_snapshot(folder).1)
-        == Some(false)
+    let Some(folder) = folder.filter(|folder| local_files_allowed && Path::new(folder).is_dir())
+    else {
+        return false;
+    };
+    current_git_output(
+        folder,
+        "status",
+        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+    )
+    .is_some_and(|stdout| stdout.is_empty())
+}
+
+/// Whether a checkout's HEAD is the commit the index holds: the API's
+/// `indexed_commit` when it says, else a HEAD that is on a branch and neither
+/// ahead of nor diverged from its upstream (behind is the upstream's own
+/// history). False when HEAD is detached, has no upstream, or git cannot
+/// say in time: a clean checkout on another commit still differs from the
+/// index.
+fn head_is_indexed_commit(folder: &str, indexed_commit: Option<&str>) -> bool {
+    if let Some(indexed) = indexed_commit.map(str::trim).filter(|sha| !sha.is_empty()) {
+        return current_git_output(folder, "head", &["rev-parse", "HEAD"])
+            .is_some_and(|head| String::from_utf8_lossy(&head).trim() == indexed);
+    }
+    // `<behind>\t<ahead>` of HEAD against its upstream; git fails for a
+    // detached HEAD or a branch with no upstream.
+    current_git_output(
+        folder,
+        "upstream_counts",
+        &["rev-list", "--left-right", "--count", "@{upstream}...HEAD"],
+    )
+    .and_then(|counts| {
+        let counts = String::from_utf8_lossy(&counts).to_string();
+        let mut parts = counts.split_whitespace();
+        let _behind: u64 = parts.next()?.parse().ok()?;
+        let ahead: u64 = parts.next()?.parse().ok()?;
+        Some(ahead == 0)
+    })
+    .unwrap_or(false)
 }
 
 /// The service did not say it searched the checkout the caller named.
@@ -19890,6 +19996,30 @@ impl SearchTool {
                     .collect::<Vec<_>>(),
             ),
         );
+        // Whether this checkout is the index's: asked of git only when the
+        // answer would otherwise say the service did not confirm it, off the
+        // async workers, from a status read now (or at most 2 s ago).
+        let checkout_unconfirmed = structured
+            .pointer("/scope_reliability/reason")
+            .and_then(Value::as_str)
+            == Some("checkout_not_attested");
+        let checkout_clean = if strict_answer && checkout_unconfirmed && local_files_allowed {
+            let folder = folder_path.clone();
+            let indexed_commit = result
+                .index_trust
+                .as_ref()
+                .and_then(|trust| trust.source_commit_sha.clone());
+            tokio::task::spawn_blocking(move || {
+                checkout_is_clean(folder.as_deref(), true)
+                    && folder.as_deref().is_some_and(|folder| {
+                        head_is_indexed_commit(folder, indexed_commit.as_deref())
+                    })
+            })
+            .await
+            .unwrap_or(false)
+        } else {
+            false
+        };
         let structured = if strict_answer {
             strict_search_structured(
                 structured,
@@ -19904,7 +20034,7 @@ impl SearchTool {
                     project_id: resolved_project_id.map(|id| id.to_string()),
                     searched_also,
                     checkout_note: checkout_note.as_deref(),
-                    checkout_clean: checkout_is_clean(folder_path.as_deref(), local_files_allowed),
+                    checkout_clean,
                 },
             )
         } else {

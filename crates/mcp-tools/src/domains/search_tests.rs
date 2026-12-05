@@ -17459,6 +17459,120 @@ mod scope_widening_tests {
         assert!(text_of(&explained).contains("[GRAPH_SIGNALS]"));
     }
 
+    /// Delta review of round 2 (M2): an API that left `routine: true` on a
+    /// statement it added to sent this for an exhaustive search of `foo `
+    /// (the end space trimmed). The tool cuts a routine account to its
+    /// counts, but never a sentence it does not know as routine wording:
+    /// the note on the trimmed query stays, through the tool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zz_review_a_trimmed_query_note_under_a_routine_flag() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let statement = "Every committed indexed file was checked, like `git grep -F -n`. 3 line(s) in 1 file(s) contain the text exactly (case-sensitive); one row per matching line, with its true line number. The spaces at the ends of the query were not searched for (the text searched was `foo`). To search for them, put the query in quotes: a quoted query is searched with its quote marks first, and for the text inside them, spaces included, when no file holds it with the marks.";
+        let answer = json!({
+            "results": [{"id": "", "file_path": "a.txt", "start_line": 1, "content": "foo bar"},
+                        {"id": "", "file_path": "a.txt", "start_line": 2, "content": "foobar"},
+                        {"id": "", "file_path": "a.txt", "start_line": 3, "content": "foo"}],
+            "total": 3, "query_time_ms": 5,
+            "fallback_used": true, "fallback_reason": "exact_literal",
+            "literal_match": {"found": true, "complete": true, "lines": 3, "files": 1,
+                "case_sensitive": true, "whole_query": true, "regex_not_run": null,
+                "routine": true, "text": "foo", "query": "foo ", "statement": statement},
+        })
+        .to_string();
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                return (200, answer.clone());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        for format in ["minimal", "paths"] {
+            let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(
+                    json!({"query": "foo ", "mode": "exhaustive", "output_format": format}),
+                )
+            })
+            .await
+            .expect("the search answers");
+            let text = text_of(&result);
+            assert!(
+                text.contains("the text searched was `foo`"),
+                "{format}: {text}"
+            );
+        }
+    }
+
+    /// Delta review of the -2 fixes: the same note on a miss. A routine
+    /// absence of a `minimal` or `paths` answer is said on its one no-results
+    /// line; the note past the routine wording (here after the line on files
+    /// over 5 MiB) is said there too, and kept in `literal_match.note`, with
+    /// the 5 MiB line in `not_searched`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_a_trimmed_query_note_on_a_routine_miss_is_said() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let note = "The spaces at the ends of the query were not searched for (the text searched was `absent_marker`). To search for them, put the query in quotes: a quoted query is searched with its quote marks first, and for the text inside them, spaces included, when no file holds it with the marks.";
+        let statement = format!(
+            "Every committed indexed file was checked, like `git grep -F -n`. No indexed file contains this text, exactly or ignoring case. 2 files over 5 MiB were not indexed and not searched. {note}"
+        );
+        let answer = json!({
+            "results": [], "total": 0, "query_time_ms": 5,
+            "fallback_used": true, "fallback_reason": "exact_literal",
+            "literal_match": {"found": false, "complete": true, "lines": 0, "files": 0,
+                "case_sensitive": true, "whole_query": true, "regex_not_run": null,
+                "routine": true, "text": "absent_marker", "query": "absent_marker ",
+                "statement": statement},
+        })
+        .to_string();
+        let server = RoutedServer::spawn(Box::new(move |line, _body| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/") {
+                return (200, answer.clone());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let (tool, session) = gateway_tool(&server.base_url);
+        session
+            .update_scope(Some(workspace), Some(project), None)
+            .await;
+        for format in ["minimal", "paths"] {
+            let result = mcp_client::run_with_auth_override(key_only_auth(), || {
+                tool.execute(
+                    json!({"query": "absent_marker ", "mode": "exhaustive", "output_format": format}),
+                )
+            })
+            .await
+            .expect("the search answers");
+            let text = text_of(&result);
+            let structured = result.structured_content.clone().unwrap();
+            assert!(text.contains("no indexed file has it."), "{format}: {text}");
+            assert!(
+                text.contains("the text searched was `absent_marker`"),
+                "{format}: {text}"
+            );
+            assert_eq!(
+                structured["literal_match"]["note"], note,
+                "{format}: {structured}"
+            );
+            assert_eq!(
+                structured["literal_match"]["not_searched"],
+                "2 files over 5 MiB were not indexed and not searched.",
+                "{format}: {structured}"
+            );
+            assert!(
+                structured["literal_match"].get("statement").is_none(),
+                "{format}: {structured}"
+            );
+        }
+    }
+
     /// A query that reads as a regex, searched by keyword, is searched as
     /// text: the regex was not run, and the answer never says the text is
     /// absent from the code as if it had been (the class of bug a literal
@@ -23663,8 +23777,10 @@ mod strict_answer_tests {
 
     /// An API that says whether its statement is routine wording
     /// (`literal_match.routine`) decides it: true cuts the account to its
-    /// counts whatever the wording (and keeps the line on files over 5 MiB),
-    /// false keeps the statement even in the routine wording. Only an API
+    /// counts (keeping the line on files over 5 MiB, and any sentence past
+    /// the routine wording), false keeps the statement even in the routine
+    /// wording. A statement that does not begin with the routine wording is
+    /// kept whatever the flag says (delta review of round 2, M2). Only an API
     /// that does not say is matched sentence by sentence.
     #[test]
     fn the_api_flag_decides_whether_a_literal_account_is_routine() {
@@ -23686,16 +23802,34 @@ mod strict_answer_tests {
                 .clone()
         };
 
+        let with_size_line = account(
+            Some(true),
+            &format!("{routine_wording} 4 files over 5 MiB were not indexed and not searched."),
+        );
+        assert!(literal_account_is_routine(&with_size_line));
+        assert_eq!(
+            minimal_of(&with_size_line),
+            json!({"found": true, "complete": true, "lines": 3, "files": 2,
+                   "not_searched": "4 files over 5 MiB were not indexed and not searched."})
+        );
+        // A sentence past the routine wording that the tool does not know is
+        // kept beside the counts.
+        let with_more = account(
+            Some(true),
+            &format!("{routine_wording} The text searched was `q`."),
+        );
+        assert_eq!(
+            minimal_of(&with_more),
+            json!({"found": true, "complete": true, "lines": 3, "files": 2,
+                   "note": "The text searched was `q`."})
+        );
+        // Wording the tool does not know is kept whole, whatever the flag.
         let reworded = account(
             Some(true),
             "All 2 indexed files were read; 3 lines hold the text. 4 files over 5 MiB were not indexed and not searched.",
         );
-        assert!(literal_account_is_routine(&reworded));
-        assert_eq!(
-            minimal_of(&reworded),
-            json!({"found": true, "complete": true, "lines": 3, "files": 2,
-                   "not_searched": "4 files over 5 MiB were not indexed and not searched."})
-        );
+        assert!(!literal_account_is_routine(&reworded));
+        assert!(minimal_of(&reworded)["statement"].is_string());
 
         let said_not = account(Some(false), routine_wording);
         assert!(!literal_account_is_routine(&said_not));
@@ -23954,6 +24088,67 @@ mod strict_answer_tests {
         let plain = plain.path().to_string_lossy().into_owned();
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(!checkout_is_clean(Some(&plain), true));
+    }
+
+    /// A clean checkout is the index's only when its HEAD is the commit the
+    /// index holds: the API's `indexed_commit` when it says, else a branch
+    /// that is neither ahead of nor diverged from its upstream. A detached
+    /// HEAD, a branch with no upstream, or one with unpushed commits differs
+    /// from the index, clean or not (delta review, round 2, S1).
+    #[test]
+    fn a_clean_checkout_is_the_index_only_when_its_head_is_the_indexed_commit() {
+        let git = |folder: &std::path::Path, arguments: &[&str]| {
+            std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(arguments)
+                .current_dir(folder)
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let origin = temp.path().join("origin.git");
+        let work = temp.path().join("work");
+        if git(
+            temp.path(),
+            &["init", "-q", "--bare", origin.to_str().unwrap()],
+        )
+        .is_none()
+        {
+            return;
+        }
+        assert!(git(
+            temp.path(),
+            &["clone", "-q", origin.to_str().unwrap(), "work"]
+        )
+        .is_some());
+        std::fs::write(work.join("a.txt"), "one\n").unwrap();
+        assert!(git(&work, &["add", "a.txt"]).is_some());
+        assert!(git(&work, &["commit", "-qm", "one"]).is_some());
+        let head = git(&work, &["rev-parse", "HEAD"]).unwrap();
+        let folder = work.to_string_lossy().into_owned();
+        // Wait past the 2 s a read is kept, so each case reads git again.
+        let fresh = || std::thread::sleep(std::time::Duration::from_millis(2_100));
+
+        // The API names the indexed commit: HEAD must be it.
+        assert!(head_is_indexed_commit(&folder, Some(&head)));
+        assert!(!head_is_indexed_commit(&folder, Some("0123456789abcdef")));
+        // It does not: a branch with no upstream cannot be compared.
+        assert!(!head_is_indexed_commit(&folder, None));
+        fresh();
+        assert!(git(&work, &["push", "-q", "-u", "origin", "HEAD"]).is_some());
+        assert!(
+            head_is_indexed_commit(&folder, None),
+            "level with its upstream"
+        );
+        fresh();
+        std::fs::write(work.join("a.txt"), "two\n").unwrap();
+        assert!(git(&work, &["commit", "-qam", "two"]).is_some());
+        assert!(!head_is_indexed_commit(&folder, None), "an unpushed commit");
+        fresh();
+        assert!(git(&work, &["checkout", "-q", "--detach", &head]).is_some());
+        assert!(!head_is_indexed_commit(&folder, None), "a detached HEAD");
     }
 
     /// Delta review of the answer-size branches, round 2. A clean checkout

@@ -12112,7 +12112,9 @@ fn format_lists_no_text(format: Option<&str>) -> bool {
 /// Whether the API's literal account is routine: a complete check of the
 /// whole query, in its own case, with nothing left unrun, that found the
 /// text or proved it absent, and whose statement is the API's routine
-/// wording and nothing else ([`literal_statement_is_routine`]). Anything
+/// wording and nothing else: as the API says (`literal_match.routine`), or,
+/// for an API that does not say, by its sentences
+/// ([`literal_statement_is_routine`]). Anything
 /// else is a caveat and keeps the API's statement in every format: a query
 /// that reads as a regex searched as text (the regex was not run), a regex
 /// scan, rows from files above the committed index generation, a statement
@@ -12127,10 +12129,15 @@ fn literal_account_is_routine(literal: &Value) -> bool {
         && literal
             .get("regex_not_run")
             .is_none_or(|reason| reason.is_null())
-        && literal
-            .get("statement")
-            .and_then(Value::as_str)
-            .is_some_and(|statement| literal_statement_is_routine(statement.trim(), literal))
+        && match literal.get("routine").and_then(Value::as_bool) {
+            // The API says whether its statement is the routine wording.
+            Some(routine) => routine,
+            // An API that does not say: its sentences are matched.
+            None => literal
+                .get("statement")
+                .and_then(Value::as_str)
+                .is_some_and(|statement| literal_statement_is_routine(statement.trim(), literal)),
+        }
 }
 
 /// The API's routine statement of a complete literal check, sentence by

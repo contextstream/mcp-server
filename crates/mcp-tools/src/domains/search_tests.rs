@@ -14955,7 +14955,7 @@ mod scope_widening_tests {
         );
     }
 
-    /// Review R2-S2, end to end: with the API's own literal check (a keyword
+    /// Second review, S2, end to end: with the API's own literal check (a keyword
     /// search finds the lines that hold its text, and no line holds the
     /// sentence), a related project's rows that hold the name a routed
     /// callers question asks about reach the answer. Sent the sentence, that
@@ -15013,7 +15013,7 @@ mod scope_widening_tests {
         );
     }
 
-    /// Review R2-S1: the compact answer keeps a mode note only when another
+    /// Second review, S1: the compact answer keeps a mode note only when another
     /// mode answered, so the note that says which name a routed callers
     /// question was searched for never reached the text, under a header that
     /// quotes the question while the rows are the name's. The note is kept
@@ -23719,7 +23719,7 @@ mod scope_widening_tests {
             assert!(!take.text.contains("[CONFIDENCE] Low"), "{}", take.text);
             // The header still quotes the question, so the note that says
             // which name was searched is kept although keyword answered as
-            // asked (review R2-S1; this test said it was left out).
+            // asked (second review, S1; this test said it was left out).
             let note =
                 "Searched keyword for `handle_request`, the name the callers question asks about.";
             assert!(take.text.contains(note), "{}", take.text);

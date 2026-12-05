@@ -314,7 +314,7 @@ fn warm_cache_layer_label(layer: WarmCacheLayer) -> &'static str {
     match layer {
         WarmCacheLayer::Redis => "redis",
         WarmCacheLayer::Postgres => "postgres",
-        WarmCacheLayer::R2 => "r2",
+        WarmCacheLayer::ObjectStore => "r2",
         WarmCacheLayer::StalePostgres => "stale_postgres",
     }
 }

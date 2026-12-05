@@ -688,7 +688,7 @@ fn read_rss_kb() -> Option<u64> {
 /// The CORS layer of the HTTP router. It answers EVERY OPTIONS request itself (tower-http's CorsLayer returns at once
 /// for any OPTIONS), the same for any origin and path, so the ContextStream MCP gateway Worker answers OPTIONS at the
 /// edge with exactly this answer. The contract is `transport/cors/mcp-preflight.json`, a copy of the contextstream
-/// repository's deploy/cloudflare/shared/cors/mcp-preflight.json; `cors_preflight_contract` pins it to this layer.
+/// repository's copy beside the gateway Worker; `cors_preflight_contract` pins it to this layer.
 pub(crate) fn cors_layer() -> CorsLayer {
     CorsLayer::new()
         .allow_origin(Any)
@@ -4158,7 +4158,7 @@ pub async fn auth_middleware(
     };
     // The edge's view of the caller's location rides every API call made for
     // this request, and the tenant home the API names on those calls comes
-    // back on this response so the Cloudflare MCP gateway can remember it.
+    // back on this response so the MCP gateway at the edge can remember it.
     let exec_with_edge_geography = || async move {
         match edge_geography {
             Some(geography) => {
@@ -4353,7 +4353,7 @@ fn edge_caller_deadline(
     deadline
 }
 
-/// What the Cloudflare router said about the caller's location. Both values
+/// What the edge router said about the caller's location. Both values
 /// are validated to their canonical shapes; anything else is dropped so no
 /// caller text reaches API telemetry through this path.
 fn extract_edge_geography(headers: &HeaderMap) -> Option<EdgeGeography> {
@@ -9459,7 +9459,7 @@ mod tests {
 mod cors_preflight_contract {
     //! The ContextStream MCP gateway Worker answers OPTIONS itself (no round trip, no dependency on an origin's
     //! hostname). Its answer is pinned to this layer through `transport/cors/mcp-preflight.json`, identical to the
-    //! contextstream repository's deploy/cloudflare/shared/cors/mcp-preflight.json, whose Worker tests check the edge
+    //! contextstream repository's copy beside the gateway Worker, whose tests check the edge
     //! against it. This test drives `cors_layer()` over every case and requires the exact status, headers and body.
     use super::cors_layer;
     use axum::body::Body;
@@ -9537,7 +9537,7 @@ mod cors_preflight_contract {
         assert!(
             mismatches.is_empty(),
             "the MCP CORS layer no longer answers as the edge does (update this fixture, the contextstream copy and \
-             deploy/cloudflare/shared/cors-preflight.ts together):\n{}",
+             the gateway Worker's preflight answer together):\n{}",
             mismatches.join("\n")
         );
     }

@@ -1,5 +1,5 @@
 {
-  "about": "The MCP gateway's answer to every OPTIONS request, as its real CorsLayer gives it (mcp-server repository, crates/mcp-server/src/transport/http.rs create_router: allow_origin Any, allow_methods Any, allow_headers Any). The MCP gateway Worker answers OPTIONS itself (deploy/cloudflare/shared/cors-preflight.ts). The mcp-server repository's `cors_preflight_contract` test holds the same cases against its layer; the Worker's tests compare against this file, header for header. Keep the two copies identical. (tower-http 0.6.11 there sends no Vary with a wildcard origin; the API's 0.6.8 does.)",
+  "about": "The MCP gateway's answer to every OPTIONS request, as its real CorsLayer gives it (mcp-server repository, crates/mcp-server/src/transport/http.rs create_router: allow_origin Any, allow_methods Any, allow_headers Any). The MCP gateway Worker answers OPTIONS itself. The mcp-server repository's `cors_preflight_contract` test holds the same cases against its layer; the Worker's tests compare against this file, header for header. Keep the cases of the two copies identical. (tower-http 0.6.11 there sends no Vary with a wildcard origin; the API's 0.6.8 does.)",
   "service": "mcp",
   "cases": [
     {

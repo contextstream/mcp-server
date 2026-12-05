@@ -427,3 +427,69 @@ fn the_update_the_auto_update_runs_never_uses_sudo_for_a_root_owned_folder() {
     );
     assert!(!Path::new("/contextstream-mcp").exists());
 }
+
+#[test]
+#[ignore = "downloads the published release (about 45 MB); run with --ignored"]
+fn an_older_servers_auto_update_never_gets_a_success_that_makes_it_remove_the_copy() {
+    // A local MCP server up to 1.0.151 runs `contextstream-mcp update --force`
+    // (the copy its PATH finds, stdin null, no terminal). When that exits 0 it
+    // removes the copy `contextstream-mcp` then resolves to on its PATH if
+    // that is under $HOME and is not /usr/local/bin/contextstream-mcp, whatever
+    // its version (verify_binary_path_background in
+    // crates/mcp-tools/src/domains/session.rs at 1.0.151). Once the installer
+    // script has put this release first on such a server's PATH, the server's
+    // next auto-update runs this release's `update --force`; it must not exit
+    // 0 then, or the server removes the user's copy.
+    if !root_folder_is_out_of_reach() {
+        eprintln!("skipped: runs as root, or / does not belong to root here");
+        return;
+    }
+    let root = tempfile::tempdir().expect("root");
+    let home = root.path().join("home");
+    let tmp = root.path().join("tmp");
+    for dir in [&home, &tmp] {
+        std::fs::create_dir_all(dir).expect("folder");
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    }
+    let own = home.join(".local/bin").join(BINARY);
+    std::fs::create_dir_all(own.parent().expect("parent")).expect("folder");
+    std::fs::copy(env!("CARGO_BIN_EXE_contextstream-mcp"), &own).expect("copy");
+    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let path = std::env::join_paths([
+        own.parent().expect("parent"),
+        Path::new("/usr/bin"),
+        Path::new("/bin"),
+    ])
+    .expect("PATH");
+
+    let output = Command::new(&own)
+        .args(["update", "--force"])
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", &path)
+        .env("TMPDIR", &tmp)
+        .env("CONTEXTSTREAM_WATCH", "0")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .output()
+        .expect("the binary runs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // What such a server's check would do next.
+    let would_remove = output.status.success() && own.starts_with(&home) && own.exists();
+    eprintln!(
+        "exit {:?}; a 1.0.151 server's check would remove {}: {would_remove}\n{text}",
+        output.status.code(),
+        own.display()
+    );
+
+    assert!(
+        !output.status.success(),
+        "`update --force` run as a 1.0.151 server runs it exited 0, so that server would now \
+         remove {}:\n{text}",
+        own.display()
+    );
+}

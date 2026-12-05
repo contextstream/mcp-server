@@ -23197,6 +23197,12 @@ pub struct SearchParams {
     /// decides (page one of a ranked search includes them).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub linked: Option<bool>,
+    /// `Some(true)`: the caller asked for the complete answer
+    /// (`explain: true`), so the API keeps what it leaves out of a compact
+    /// format's answer (the graph's alerts on a `minimal` page). Sent only
+    /// when true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explain: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -23928,6 +23934,9 @@ impl SearchParams {
         }
         if let Some(v) = self.linked {
             obj.insert("linked".into(), serde_json::Value::Bool(v));
+        }
+        if self.explain == Some(true) {
+            obj.insert("explain".into(), serde_json::Value::Bool(true));
         }
         strip_nulls(body)
     }
@@ -35932,6 +35941,35 @@ mod tests {
         assert_eq!(
             unlinked.with_defaults(&config, "hybrid").get("linked"),
             Some(&serde_json::json!(false))
+        );
+    }
+
+    /// `explain` reaches the API only when the caller asked for the complete
+    /// answer: true is sent, and anything else is left out.
+    #[test]
+    fn search_params_send_explain_only_when_true() {
+        let config = Config::default();
+        for explain in [None, Some(false)] {
+            let compact = SearchParams {
+                query: "auth flow".to_string(),
+                output_format: Some("minimal".to_string()),
+                explain,
+                ..SearchParams::default()
+            };
+            assert!(compact
+                .with_defaults(&config, "keyword")
+                .get("explain")
+                .is_none());
+        }
+        let explained = SearchParams {
+            query: "auth flow".to_string(),
+            output_format: Some("minimal".to_string()),
+            explain: Some(true),
+            ..SearchParams::default()
+        };
+        assert_eq!(
+            explained.with_defaults(&config, "keyword").get("explain"),
+            Some(&serde_json::json!(true))
         );
     }
 

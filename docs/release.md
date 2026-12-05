@@ -7,9 +7,7 @@ run goes end to end with no person in the loop. The logic in this repository liv
 - `scripts/release/gate.sh`: the gate;
 - `scripts/release/build.sh`: the builds.
 
-GitHub Actions does not run releases. The old `.github/workflows/release.yml` is kept only for its tests. A pushed
-`v*` tag still starts an Actions run of it, which fails in its first job within seconds and publishes nothing; ignore
-it.
+GitHub Actions does not run releases, and this repository has no release workflow of its own.
 
 ## Cutting a release
 

@@ -44,6 +44,11 @@ struct LocalFileScan {
     /// Text files over [`MAX_INDEXABLE_FILE_BYTES`] seen during the walk, with
     /// their sizes: never indexed, and said so in the result (mcp-server#340).
     too_large: Vec<(String, u64)>,
+    /// Files Git tracks that the walk left out by its rules (an ignore file
+    /// such as `.ignore`, a folder it never indexes, the project's own ignore
+    /// file) and would otherwise have indexed: files `git grep` reads and a
+    /// search of the index cannot.
+    ignored_files: usize,
     /// True only when every indexable candidate was enumerated and read.
     /// Absence-based deletions and full manifest replacement are unsafe when
     /// a file cap, walk error, metadata error, or read error made the scan
@@ -142,6 +147,10 @@ struct ScanDeclaration {
     /// said with every batch of a scan that walked the whole checkout, 0 included,
     /// so the server can show it and clear it (mcp-server#340).
     left_out_files: Option<usize>,
+    /// Tracked files this scan left out by its rules
+    /// ([`LocalFileScan::ignored_files`]), said with every batch of a scan
+    /// that walked the whole checkout, 0 included.
+    ignored_files: Option<usize>,
 }
 
 impl ScanDeclaration {
@@ -175,6 +184,12 @@ impl ScanDeclaration {
         if let Some(files) = self.left_out_files {
             headers.push((
                 "x-contextstream-ingest-scan-left-out".to_string(),
+                files.to_string(),
+            ));
+        }
+        if let Some(files) = self.ignored_files {
+            headers.push((
+                "x-contextstream-ingest-scan-ignored".to_string(),
                 files.to_string(),
             ));
         }
@@ -539,6 +554,19 @@ const INGEST_NON_GIT_IGNORE_FILENAMES: [&str; 3] = [".ignore", ".p4ignore", ".co
 
 type NonGitAncestorMatchers = Vec<(std::path::PathBuf, ignore::gitignore::Gitignore)>;
 type CachedNonGitRootMatcher = std::result::Result<Option<ignore::gitignore::Gitignore>, ()>;
+
+/// What the scan does with a file Git tracks
+/// ([`ContextStreamClient::tracked_file_for_scan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrackedFileForScan {
+    /// It reads it.
+    Eligible,
+    /// Its rules leave it out: counted as ignored when it would otherwise
+    /// have been indexed.
+    LeftOutByRule,
+    /// Gone, not a file, in a nested repository, or unreadable.
+    Other,
+}
 
 #[derive(Default)]
 struct NonGitIgnoreScanCache {
@@ -4564,7 +4592,11 @@ impl ContextStreamClient {
         false
     }
 
-    fn tracked_file_eligible_for_scan(
+    /// Whether a tracked file is one the scan reads, one its rules leave out
+    /// (a folder it never indexes, the project's ignore file, an ignore file
+    /// such as `.ignore`), or neither (gone, not a file, in a nested
+    /// repository, or unreadable).
+    fn tracked_file_for_scan(
         root: &Path,
         candidate: &Path,
         relative: &str,
@@ -4572,32 +4604,41 @@ impl ContextStreamClient {
         root_filters: &[ignore::gitignore::Gitignore],
         non_git_cache: &mut NonGitIgnoreScanCache,
         pass_valid: &mut bool,
-    ) -> bool {
-        if layout.prunes_relative_path(relative)
-            || Self::has_nested_repository_ancestor(root, candidate)
-        {
-            return false;
+    ) -> TrackedFileForScan {
+        if Self::has_nested_repository_ancestor(root, candidate) {
+            return TrackedFileForScan::Other;
+        }
+        let left_out = || {
+            if candidate.is_file() {
+                TrackedFileForScan::LeftOutByRule
+            } else {
+                TrackedFileForScan::Other
+            }
+        };
+        if layout.prunes_relative_path(relative) {
+            return left_out();
         }
         if root_filters
             .iter()
             .any(|matcher| Self::gitignore_matches_path_top_down(matcher, root, candidate))
         {
-            return false;
+            return left_out();
         }
         match non_git_cache.matches(root, candidate, relative) {
-            Ok(true) => return false,
+            Ok(true) => return left_out(),
             Ok(false) => {}
             Err(()) => {
                 *pass_valid = false;
-                return false;
+                return TrackedFileForScan::Other;
             }
         }
         match std::fs::symlink_metadata(candidate) {
-            Ok(metadata) => metadata.file_type().is_file(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Ok(metadata) if metadata.file_type().is_file() => TrackedFileForScan::Eligible,
+            Ok(_) => TrackedFileForScan::Other,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => TrackedFileForScan::Other,
             Err(_) => {
                 *pass_valid = false;
-                false
+                TrackedFileForScan::Other
             }
         }
     }
@@ -10257,6 +10298,8 @@ impl ContextStreamClient {
         // the count another page raised).
         let left_out_files =
             (scan.whole_checkout || !scan.too_large.is_empty()).then_some(scan.too_large.len());
+        // Only a scan that walked the whole checkout saw every tracked file.
+        let ignored_files = scan.whole_checkout.then_some(scan.ignored_files);
         let scan_for_batch = |sent_before: usize| {
             (scan_total > 0).then_some(ScanDeclaration {
                 id: scan_id,
@@ -10265,6 +10308,7 @@ impl ContextStreamClient {
                 checkout_files,
                 more_follows,
                 left_out_files,
+                ignored_files,
             })
         };
         let mut deleted_paths_payload = if deleted_paths.is_empty() {
@@ -15291,6 +15335,7 @@ impl ContextStreamClient {
         let mut candidate_paths = Vec::new();
         let mut policy_deleted_paths = Vec::new();
         let mut too_large: Vec<(String, u64)> = Vec::new();
+        let mut ignored_files = 0usize;
         let cursor_path = Self::scan_cursor_path(root_path, cursor_scope);
         // A pass begun under an older file selection is not resumed: a fresh
         // pass starts, so the files the current selection adds before the old
@@ -15378,7 +15423,7 @@ impl ContextStreamClient {
                                 continue;
                             }
                             let candidate = root.join(&tracked_rel);
-                            if !Self::tracked_file_eligible_for_scan(
+                            match Self::tracked_file_for_scan(
                                 root,
                                 &candidate,
                                 &tracked_rel,
@@ -15387,7 +15432,16 @@ impl ContextStreamClient {
                                 &mut non_git_cache,
                                 &mut pass_valid,
                             ) {
-                                continue;
+                                TrackedFileForScan::Eligible => {}
+                                TrackedFileForScan::LeftOutByRule => {
+                                    let _ = &mut ignored_files;
+                                    let _ = usize::from(Self::would_index_name(
+                                        &tracked_rel,
+                                        include_media,
+                                    ));
+                                    continue;
+                                }
+                                TrackedFileForScan::Other => continue,
                             }
                             (candidate, tracked_rel)
                         }
@@ -15399,7 +15453,7 @@ impl ContextStreamClient {
                         continue;
                     }
                     let candidate = root.join(&tracked_rel);
-                    if !Self::tracked_file_eligible_for_scan(
+                    match Self::tracked_file_for_scan(
                         root,
                         &candidate,
                         &tracked_rel,
@@ -15408,7 +15462,14 @@ impl ContextStreamClient {
                         &mut non_git_cache,
                         &mut pass_valid,
                     ) {
-                        continue;
+                        TrackedFileForScan::Eligible => {}
+                        TrackedFileForScan::LeftOutByRule => {
+                            let _ = &mut ignored_files;
+                            let _ =
+                                usize::from(Self::would_index_name(&tracked_rel, include_media));
+                            continue;
+                        }
+                        TrackedFileForScan::Other => continue,
                     }
                     (candidate, tracked_rel)
                 }
@@ -15736,6 +15797,7 @@ impl ContextStreamClient {
             reused_files,
             policy_deleted_paths,
             too_large,
+            ignored_files,
             complete,
             whole_checkout,
             observed_paths,
@@ -16010,6 +16072,17 @@ impl ContextStreamClient {
     /// `include_media = true` to keep real media files (images/audio/video/PDF)
     /// while still rejecting secrets (`.env`, `id_rsa`, `*.pem`, `*.key`,
     /// `credentials.json`) and archives/binaries.
+    /// Whether a file of this path would be indexed by its name: a file an
+    /// ignore rule left out counts as ignored only then, so archives, media
+    /// and files named as secrets, which no rule decides, are not counted.
+    fn would_index_name(relative: &str, include_media: bool) -> bool {
+        let name = Path::new(relative)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        !Self::should_skip_file(name, include_media)
+    }
+
     pub fn should_skip_file(name: &str, include_media: bool) -> bool {
         // Always skip these files
         let always_ignored = [
@@ -33114,6 +33187,8 @@ mod tests {
             // Nothing was over the size limit; the batch says so (0 clears an
             // older count on the server).
             assert_eq!(header(post, "x-contextstream-ingest-scan-left-out"), "0");
+            // Nor did an ignore rule leave a tracked file out.
+            assert_eq!(header(post, "x-contextstream-ingest-scan-ignored"), "0");
         }
     }
 
@@ -38611,6 +38686,61 @@ mod tests {
             scan.complete,
             "a stable policy exclusion is not a partial scan"
         );
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    // A tracked file an ignore rule (here `.ignore`) leaves out is one a
+    // `git grep` reads and a search of the index cannot: the scan counts the
+    // ones it would otherwise have indexed, so the server can say so beside
+    // "like `git grep -F -n`". Media, and files Git does not track, are not
+    // counted.
+    #[test]
+    fn a_scan_counts_the_tracked_files_its_ignore_rules_leave_out(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("mcp-client-ignored-{}", Uuid::new_v4()));
+        for dir in ["options/gitignore", "public/assets", "src"] {
+            std::fs::create_dir_all(root.join(dir))?;
+        }
+        std::fs::write(root.join(".ignore"), "/options/gitignore\n/public/assets\n")?;
+        std::fs::write(root.join("src/main.go"), "package main\n")?;
+        std::fs::write(root.join("options/gitignore/Go"), "*.exe\n")?;
+        std::fs::write(root.join("options/gitignore/Rust"), "target/\n")?;
+        std::fs::write(root.join("public/assets/logo.png"), [137u8, 80, 78, 71])?;
+        std::fs::write(root.join("options/gitignore/Untracked"), "x\n")?;
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .status()
+                .map(|status| status.success())
+        };
+        assert!(git(&["init", "--quiet"])?);
+        assert!(git(&[
+            "add",
+            ".ignore",
+            "src/main.go",
+            "options/gitignore/Go",
+            "options/gitignore/Rust",
+            "public/assets/logo.png",
+        ])?);
+
+        let client = ContextStreamClient::new(Config::default());
+        let scan = client.read_local_files(root.to_string_lossy().as_ref(), usize::MAX, false)?;
+        let sent: Vec<&str> = scan
+            .files
+            .iter()
+            .filter_map(|file| file.get("path").and_then(serde_json::Value::as_str))
+            .collect();
+        assert!(sent.contains(&"src/main.go"), "{sent:?}");
+        assert!(
+            !sent.iter().any(|path| path.starts_with("options/")),
+            "{sent:?}"
+        );
+        assert!(scan.whole_checkout);
+        assert_eq!(scan.ignored_files, 2, "options/gitignore/Go and Rust");
 
         std::fs::remove_dir_all(root)?;
         Ok(())

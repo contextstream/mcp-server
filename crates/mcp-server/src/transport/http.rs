@@ -2129,6 +2129,7 @@ fn toolset_cache_label(toolset: Toolset) -> &'static str {
         Toolset::Light => "light",
         Toolset::Standard => "standard",
         Toolset::Complete => "complete",
+        Toolset::Lean => "lean",
     }
 }
 
@@ -7445,6 +7446,85 @@ mod tests {
             assert!(names.contains(&"tool_search"));
             assert!(names.contains(&"execute_operation"));
             assert!(names.contains(&"batch_operations"));
+        }
+
+        /// The lean toolset (`X-ContextStream-Toolset: lean`, ticket f2ef22bd) and the
+        /// shared registry's own list are cached apart, whichever is asked first: a lean
+        /// list is never served to a caller of another toolset, nor theirs to a lean
+        /// caller. `graph_read` is listed only where `graph` is.
+        #[tokio::test]
+        async fn a_lean_toolset_list_is_never_served_to_another_toolset_or_back() {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-contextstream-toolset", "lean".parse().unwrap());
+            assert_eq!(
+                extract_config_override(&headers).and_then(|o| o.toolset),
+                Some(Toolset::Lean)
+            );
+
+            let state = create_test_state();
+            let shared = &state;
+            let names = move |toolset: Option<Toolset>| {
+                let state = shared;
+                async move {
+                    let list = match toolset {
+                        Some(toolset) => {
+                            run_with_config_override(
+                                ConfigOverride {
+                                    toolset: Some(toolset),
+                                    ..ConfigOverride::default()
+                                },
+                                || async { handle_list_tools_method(state, None).await },
+                            )
+                            .await
+                        }
+                        None => handle_list_tools_method(state, None).await,
+                    }
+                    .expect("tools list");
+                    list["tools"]
+                        .as_array()
+                        .expect("tools array")
+                        .iter()
+                        .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+                        .collect::<Vec<String>>()
+                }
+            };
+            let has = |names: &[String], name: &str| names.iter().any(|n| n == name);
+
+            // Lean first, so its list is the cached one when the others ask, then back.
+            let lean = names(Some(Toolset::Lean)).await;
+            let default = names(None).await;
+            let complete = names(Some(Toolset::Complete)).await;
+            assert_eq!(names(Some(Toolset::Lean)).await, lean);
+            assert_eq!(names(None).await, default);
+            assert_eq!(names(Some(Toolset::Complete)).await, complete);
+
+            assert_ne!(lean, default);
+            assert_ne!(lean, complete);
+            for name in [
+                "init",
+                "context",
+                "search",
+                "session_capture",
+                "memory_read",
+                "session_read",
+                "graph",
+                "graph_read",
+            ] {
+                assert!(has(&lean, name), "lean lost {name}: {lean:?}");
+            }
+            assert!(lean.len() <= 22, "{} lean tools: {lean:?}", lean.len());
+            for list in [&lean, &default, &complete] {
+                assert_eq!(has(list, "graph_read"), has(list, "graph"), "{list:?}");
+            }
+            assert_eq!(
+                state
+                    .tools_list_cache
+                    .read()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .len(),
+                3,
+                "one cached list per toolset"
+            );
         }
 
         #[tokio::test]

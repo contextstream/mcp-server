@@ -404,16 +404,20 @@ pub async fn handle() -> Result<()> {
 /// `git grep` for the same text again in 5 of 6 sessions that asked for
 /// callers, impact or exact text, a model call of its own each time. The rule
 /// depends on what the answer states, never on trusting search: it quotes
-/// `EXHAUSTIVE_COMPLETE_WORDS`, the words an exhaustive answer's literal
-/// line ends with only when its checkout is the index (its HEAD is the
-/// indexed commit and nothing is uncommitted, or the service confirmed the
-/// checkout), and anything else the answer says (files over 5 MiB or left out
-/// by ignore rules that were not searched, "in the indexed commit" with a
+/// the two endings of an exhaustive answer's literal line that say the
+/// answer holds every match in the checkout: `EXHAUSTIVE_COMPLETE_WORDS`
+/// (a local server read the checkout: its HEAD is the indexed commit and
+/// nothing is uncommitted) and `EXHAUSTIVE_SYNCED_WORDS` (the service
+/// confirmed it holds the checkout as synced). A hosted server cannot see
+/// uncommitted changes, so a synced answer can miss edits the sync has not
+/// sent yet: after one, files changed in the session are still checked
+/// locally. Anything else the answer says (files over 5 MiB or left out by
+/// ignore rules that were not searched, "in the indexed commit" with a
 /// reason) sends the agent to check locally. Opt-in
 /// (`exhaustive_rule_enabled`) until the A/B measures it. A setting in an MCP
 /// config's `env` block reaches the server, not the hooks: the A/B sets it
 /// where the hooks see it too.
-pub(super) const EXHAUSTIVE_COMPLETE_RULE: &str = "An exhaustive search answer that says \"the index is this checkout's HEAD, with no uncommitted changes\" is final for that text: answer from its rows and do not run `git grep` for the same text again. If it also says some files are not indexed or were not searched (files over 5 MiB, tracked files left out by ignore rules), or it does not say those words, check locally.";
+pub(super) const EXHAUSTIVE_COMPLETE_RULE: &str = "An exhaustive search answer that says \"the index is this checkout's HEAD, with no uncommitted changes\" or \"the service confirmed it holds this checkout as synced\" is final for that text: answer from its rows and do not run `git grep` for the same text again. Check locally if it also says some files are not indexed or were not searched (files over 5 MiB, tracked files left out by ignore rules), if it says neither, or, when it says synced, for files changed in this session, which the sync may not hold yet.";
 
 /// What an exhaustive answer's literal line says when the answer is every
 /// match in this checkout as it is now: "[LITERAL] All N line(s) in M file(s)
@@ -423,6 +427,16 @@ pub(super) const EXHAUSTIVE_COMPLETE_RULE: &str = "An exhaustive search answer t
 #[cfg(test)]
 const EXHAUSTIVE_COMPLETE_WORDS: &str =
     "the index is this checkout's HEAD, with no uncommitted changes";
+
+/// What an exhaustive answer's literal line ends with when the service
+/// confirmed it holds the session's checkout as synced (a hosted session
+/// whose checkout a sync bridge keeps): "[LITERAL] N line(s) in M file(s)
+/// contain the text in the indexed commit; ..." or "No results (exhaustive,
+/// ...): no indexed file has it; ...". The search tool writes it
+/// (`currency_words` of a synced checkout in mcp-tools' search.rs); the two
+/// change together.
+#[cfg(test)]
+const EXHAUSTIVE_SYNCED_WORDS: &str = "the service confirmed it holds this checkout as synced";
 
 /// Whether the session-start text carries [`EXHAUSTIVE_COMPLETE_RULE`]:
 /// `CONTEXTSTREAM_EXHAUSTIVE_RULE` on, or the lean toolset
@@ -1515,11 +1529,14 @@ mod tests {
         assert!(exhaustive_rule_enabled(Some(" ON "), None));
         assert!(exhaustive_rule_enabled(None, Some("lean")));
         assert!(exhaustive_rule_enabled(Some("1"), Some("standard")));
-        // The words it waits for, quoted as the answer writes them.
-        assert!(
-            EXHAUSTIVE_COMPLETE_RULE.contains(&format!("\"{EXHAUSTIVE_COMPLETE_WORDS}\"")),
-            "{EXHAUSTIVE_COMPLETE_RULE}"
-        );
+        // The words it waits for, quoted as the answer writes them: a local
+        // server's read of the checkout, and a hosted service's confirmation.
+        for words in [EXHAUSTIVE_COMPLETE_WORDS, EXHAUSTIVE_SYNCED_WORDS] {
+            assert!(
+                EXHAUSTIVE_COMPLETE_RULE.contains(&format!("\"{words}\"")),
+                "{words}: {EXHAUSTIVE_COMPLETE_RULE}"
+            );
+        }
         for condition in [
             "is final for that text",
             "do not run `git grep` for the same text again",
@@ -1527,11 +1544,14 @@ mod tests {
             "some files are not indexed or were not searched",
             "files over 5 MiB",
             "left out by ignore rules",
-            "or it does not say those words, check locally",
+            "if it says neither",
+            // A hosted server cannot see uncommitted changes: what the sync
+            // has not sent yet is checked locally.
+            "when it says synced, for files changed in this session",
         ] {
             assert!(EXHAUSTIVE_COMPLETE_RULE.contains(condition), "{condition}");
         }
-        assert!(EXHAUSTIVE_COMPLETE_RULE.len() < 500);
+        assert!(EXHAUSTIVE_COMPLETE_RULE.len() < 600);
     }
 
     /// Ticket f2ef22bd prototype: with the prompt hook running init, the

@@ -1,9 +1,9 @@
 # Changelog
 
-## Unreleased
+## 1.0.151
 
 - **A cached answer goes only to the person it was read for.** On the hosted gateway, `memory(action="list_events")` kept its first page in the regional warm cache under the workspace and project alone, and `graph_related` kept its answer under the workspace, project and node. Both answers hold what their caller may read, such as their own personal events and the events of the projects open to them, so the cache could give them to another member of the workspace asking the same within 30 seconds (2 minutes for `graph_related`). Every answer is now kept under its reader's own key, and not kept at all for a caller the gateway cannot name. That includes code-graph answers, which differ by reader too: the API takes the graph tier from each caller's plan, so a shared answer could reach a reader the API would refuse. `list_events` also keys its page by the type and limit asked for, so the list of every type is no longer answered with an earlier list of one type.
-- **A cached code-graph answer is the answer to the same request only.** `graph_unused_code` was kept without its `element_type`, `limit` and `offset`, `graph_circular_dependencies` without its `limit` and `offset`, `graph_call_path` without its `max_depth` and `source_type`, and `graph_impact` without its `change_type` and `target_type`, so a request could be given the cached answer to another. Each is now kept with every parameter that changes its answer.
+- **A cached code-graph answer is the answer to the same request only.** `graph(action="unused_code")` was kept without its `element_type`, `limit` and `offset`, `graph(action="circular_dependencies")` without its `limit` and `offset`, `graph(action="call_path")` without its `max_depth`, `source_type` and `target_type`, and `graph_impact` without its `element_name`, `change_type` and `target_type`, so a request could be given the cached answer to another. Each is now kept with every parameter that changes its answer.
 - **A request with both an API key and a token is cached for the key.** The API is asked with the key, but the hosted gateway kept such a request's answers, and its access checks, for the token's subject, whose later requests with the token alone could be given them.
 
 ## 1.0.150

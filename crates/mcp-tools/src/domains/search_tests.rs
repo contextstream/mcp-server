@@ -19544,6 +19544,42 @@ mod scope_widening_tests {
         );
     }
 
+    /// Delta review of the round-3 fixes, beside the opt-in exhaustive rule
+    /// of the session-start text (mcp-server #631). That rule takes an
+    /// answer that ends "the index is this checkout's HEAD, with no
+    /// uncommitted changes" or "the service confirmed it holds this checkout
+    /// as synced" as final, and checks locally only when the answer also
+    /// says some files are not indexed or were not searched. When the API
+    /// does not say nothing lies outside the index (`nothing_left_out`: a
+    /// project the GitHub sync indexes, or one older clients scanned, whose
+    /// ignored-file count nobody reported), no line says so, and the rule
+    /// would take the answer as final. Such an answer must say, in words the
+    /// rule reads, that files outside the index were not searched.
+    #[test]
+    fn review_an_answer_that_may_have_files_outside_the_index_says_so() {
+        let found = json!({"found": true, "complete": true, "lines": 6, "files": 4});
+        let absent = json!({"found": false, "complete": true});
+        for currency in [CheckoutCurrency::Current, CheckoutCurrency::Synced] {
+            let says_so =
+                |line: &str| line.contains("not indexed") || line.contains("not searched");
+            let hit = places_literal_line(&found, Some(currency));
+            assert!(says_so(&hit), "{currency:?}: {hit}");
+            let miss = places_no_results_text(
+                SearchMode::Exhaustive,
+                Some(9),
+                Some(&absent),
+                Some(currency),
+            );
+            assert!(says_so(&miss), "{currency:?}: {miss}");
+        }
+        // With the API's word that nothing lies outside the index, no such
+        // sentence is needed.
+        let nothing = json!({"found": true, "complete": true, "lines": 6, "files": 4,
+                             "nothing_left_out": true});
+        let hit = places_literal_line(&nothing, Some(CheckoutCurrency::Current));
+        assert!(hit.starts_with("[LITERAL] All 6 line(s)"), "{hit}");
+    }
+
     /// Review of round 3: a clean checkout whose HEAD nobody compared with
     /// the indexed commit (the API named none) is not "another commit". The
     /// answer would say "this checkout's HEAD is not the indexed commit",

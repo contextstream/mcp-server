@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A cached answer goes only to the person it was read for.** On the hosted gateway, `memory(action="list_events")` kept its first page in the regional warm cache under the workspace and project alone, and `graph_related` kept its answer under the workspace, project and node. Both answers hold what their caller may read, such as their own personal events and the events of the projects open to them, so the cache could give them to another member of the workspace asking the same within 30 seconds (2 minutes for `graph_related`). Every answer that depends on who reads it is now kept under its reader's own key, and not kept at all for a caller the gateway cannot name; only code-graph answers, the same for every reader of a project, are shared, and only within that project. `list_events` also keys its page by the type and limit asked for, so the list of every type is no longer answered with an earlier list of one type.
+
 ## 1.0.150
 
 - **An index request that started no job says why.** When the API started no job, `project(action="index")` on the hosted gateway, and `projects_index`, answered only "Index job requires_repository_reconnect for project <id>." (or `requires_sync_bridge`). They now show what the API says to do, such as "Reconnect GitHub to refresh <repo> into the hosted index.", or the sync bridge's setup steps. A job the API started still names its status.

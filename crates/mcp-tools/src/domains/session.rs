@@ -618,16 +618,17 @@ fn spawn_init_background_ingest(
         mcp_session::auto_init::checkout_binding_workspace(&folder_path, project_id)
     else {
         tracing::warn!(
-            "skipping auto-index for {}: checkout binding does not authorize project {}",
-            folder_path,
-            project_id
+            path_chars = folder_path.chars().count(),
+            %project_id,
+            "skipping auto-index: the checkout binding does not authorize the project"
         );
         return false;
     };
     if workspace_id.is_some_and(|hinted| hinted != bound_workspace_id) {
         tracing::warn!(
-            "skipping auto-index for {}: checkout binding and session workspace disagree",
-            folder_path
+            path_chars = folder_path.chars().count(),
+            %project_id,
+            "skipping auto-index: the checkout binding and the session workspace disagree"
         );
         return false;
     }
@@ -640,12 +641,16 @@ fn spawn_init_background_ingest(
         &mcp_client::IngestRootOptions::from_env(),
     ) {
         Ok(assessment) => {
-            for warning in assessment.warnings {
-                tracing::warn!("auto-index root warning for {}: {}", folder_path, warning);
+            for kind in assessment.warning_kinds {
+                tracing::warn!(
+                    path_chars = folder_path.chars().count(),
+                    kind,
+                    "auto-index root warning"
+                );
             }
         }
         Err(rejection) => {
-            tracing::warn!("skipping auto-index: {}", rejection.message());
+            tracing::warn!("skipping auto-index: {}", rejection.log_text());
             return false;
         }
     }
@@ -662,8 +667,10 @@ fn spawn_init_background_ingest(
         origin: selection_catch_up
             .then(|| mcp_client::client::SELECTION_CATCH_UP_ORIGIN.to_string()),
         reroot: None,
+        rebuild_unchanged: None,
     };
-    let path_for_log = folder_path.clone();
+    // The folder's path is the user's own: logs carry its length.
+    let path_chars = folder_path.chars().count();
     let path_for_success = folder_path.clone();
     let path_for_rollback = folder_path;
     tokio::spawn(async move {
@@ -671,18 +678,19 @@ fn spawn_init_background_ingest(
             Ok(project) => project,
             Err(error) => {
                 tracing::warn!(
-                    "auto-index skipped for {} because project validation failed: {}",
-                    path_for_log,
-                    error
+                    path_chars,
+                    %project_id,
+                    %error,
+                    "auto-index skipped because project validation failed"
                 );
                 return;
             }
         };
         if project.workspace_id != Some(bound_workspace_id) {
             tracing::warn!(
-                "auto-index skipped for {} because project {} ownership is missing or belongs to a different workspace",
-                path_for_log,
-                project_id
+                path_chars,
+                %project_id,
+                "auto-index skipped because the project's ownership is missing or belongs to a different workspace"
             );
             return;
         }
@@ -699,21 +707,23 @@ fn spawn_init_background_ingest(
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
                 tracing::info!(
-                    "auto-index completed: {} files indexed from {}",
+                    path_chars,
+                    %project_id,
                     files_indexed,
-                    path_for_log
+                    "auto-index completed"
                 );
             }
             // Another refresh of the project is already running (this process's,
             // or the sync bridge's): nothing failed, it does the work (#367).
             Err(e) if mcp_client::client::is_ingest_in_progress_error(&e) => {
                 tracing::debug!(
-                    "auto-index for {} joined a refresh already running for the project",
-                    path_for_log
+                    path_chars,
+                    %project_id,
+                    "auto-index joined a refresh already running for the project"
                 );
             }
             Err(e) => {
-                tracing::error!("auto-index failed for {}: {}", path_for_log, e);
+                tracing::error!(path_chars, %project_id, error = %e, "auto-index failed");
                 // A failed catch-up leaves the working index it catches up.
                 if !selection_catch_up {
                     ContextStreamClient::clear_index_status(&path_for_rollback);
@@ -1765,21 +1775,211 @@ fn maybe_schedule_version_manifest_check() {
     }
 }
 
-fn start_auto_update() -> bool {
+/// What asking for an auto-update did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AutoUpdateStart {
+    /// An update was started in the background.
+    Started,
+    /// None was started: one is running, or a launcher manages this runtime.
+    NotStarted,
+    /// None was started: an earlier one refused, and said what the person has
+    /// to run instead.
+    Refused(String),
+}
+
+/// How a background `contextstream-mcp update --force` ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AutoUpdateResult {
+    Completed,
+    /// It installed nothing and says what the person has to run.
+    Refused(String),
+    /// It failed; the text is what to log of its output.
+    Failed(String),
+}
+
+/// How much of a failed update's stderr is logged: its end, where the reason
+/// is (its progress lines come first).
+const AUTO_UPDATE_LOG_TAIL_CHARS: usize = 1000;
+
+/// The last `limit` characters of `text`, trimmed.
+fn text_tail(text: &str, limit: usize) -> String {
+    let count = text.chars().count();
+    text.chars()
+        .skip(count.saturating_sub(limit))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// How an update that exited with `status` and wrote `stderr` ended. A
+/// refusal (UPDATE_REFUSED_EXIT_CODE) keeps what `update` said after
+/// "Update failed: ", which names the copy and the command to run.
+fn auto_update_result(status: Option<i32>, stderr: &str) -> AutoUpdateResult {
+    match status {
+        Some(0) => AutoUpdateResult::Completed,
+        Some(code) if code == mcp_types::config::UPDATE_REFUSED_EXIT_CODE => {
+            let reason = stderr
+                .rsplit_once("Update failed: ")
+                .map(|(_, reason)| reason.trim().to_string())
+                .unwrap_or_else(|| text_tail(stderr, AUTO_UPDATE_LOG_TAIL_CHARS));
+            AutoUpdateResult::Refused(reason)
+        }
+        _ => AutoUpdateResult::Failed(text_tail(stderr, AUTO_UPDATE_LOG_TAIL_CHARS)),
+    }
+}
+
+/// The refusal an auto-update gave in this process: kept so the next notice
+/// says what to run, and so the refused update is not run again (it cannot
+/// succeed until the person acts).
+static AUTO_UPDATE_REFUSAL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+/// Where a refusal is kept for later processes, in the ContextStream folder.
+const AUTO_UPDATE_REFUSAL_FILE: &str = "auto-update-refusal.json";
+/// How long a kept refusal holds: after a day the auto-update tries again (the
+/// person may have fixed the folder without updating).
+const AUTO_UPDATE_REFUSAL_TTL_SECS: u64 = 24 * 60 * 60;
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// Keep a refusal in `contextstream_dir`, with the refused binary, this
+/// version and the time, so the next process of that binary's first `init`
+/// says it and does not run the update again. Another copy of the same version
+/// (in a folder of its own) was not refused.
+fn store_auto_update_refusal(
+    contextstream_dir: &std::path::Path,
+    binary: &std::path::Path,
+    reason: &str,
+) {
+    let kept = serde_json::json!({
+        "version": mcp_types::config::VERSION,
+        "binary": binary.to_string_lossy(),
+        "reason": reason,
+        "at": unix_now_secs(),
+    });
+    if std::fs::create_dir_all(contextstream_dir).is_ok() {
+        let _ = std::fs::write(
+            contextstream_dir.join(AUTO_UPDATE_REFUSAL_FILE),
+            kept.to_string(),
+        );
+    }
+}
+
+/// A refusal a process of this version kept in `contextstream_dir` for
+/// `binary` less than a day ago.
+fn stored_auto_update_refusal(
+    contextstream_dir: &std::path::Path,
+    binary: &std::path::Path,
+) -> Option<String> {
+    let text = std::fs::read_to_string(contextstream_dir.join(AUTO_UPDATE_REFUSAL_FILE)).ok()?;
+    let kept: serde_json::Value = serde_json::from_str(&text).ok()?;
+    if kept.get("version").and_then(|value| value.as_str()) != Some(mcp_types::config::VERSION) {
+        return None;
+    }
+    if kept.get("binary").and_then(|value| value.as_str()) != Some(&*binary.to_string_lossy()) {
+        return None;
+    }
+    let at = kept.get("at").and_then(|value| value.as_u64())?;
+    if unix_now_secs().saturating_sub(at) >= AUTO_UPDATE_REFUSAL_TTL_SECS {
+        return None;
+    }
+    kept.get("reason")
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
+}
+
+/// Keep a refusal for the next notices.
+fn remember_auto_update_refusal(reason: &str) {
+    if let Ok(mut kept) = AUTO_UPDATE_REFUSAL.get_or_init(|| Mutex::new(None)).lock() {
+        *kept = Some(reason.to_string());
+    }
+    if let Some(dir) = dirs::home_dir().map(|home| home.join(".contextstream")) {
+        store_auto_update_refusal(
+            &dir,
+            &auto_update_binary(std::env::current_exe().ok()),
+            reason,
+        );
+    }
+}
+
+/// The refusal an earlier auto-update gave, if any.
+fn auto_update_refusal() -> Option<String> {
+    AUTO_UPDATE_REFUSAL
+        .get()
+        .and_then(|kept| kept.lock().ok().and_then(|kept| kept.clone()))
+        .or_else(|| {
+            dirs::home_dir()
+                .map(|home| home.join(".contextstream"))
+                .and_then(|dir| {
+                    stored_auto_update_refusal(
+                        &dir,
+                        &auto_update_binary(std::env::current_exe().ok()),
+                    )
+                })
+        })
+}
+
+/// The binary the auto-update runs: the one that is running, so the update
+/// replaces it in its own folder, as `update` does (on Linux a binary
+/// replaced while it ran is named "<path> (deleted)"); `contextstream-mcp` on
+/// the PATH only when the running one cannot be named.
+fn auto_update_binary(current_exe: Option<std::path::PathBuf>) -> std::path::PathBuf {
+    match current_exe {
+        Some(path) => {
+            let stripped = path
+                .to_string_lossy()
+                .strip_suffix(" (deleted)")
+                .map(std::path::PathBuf::from);
+            stripped.unwrap_or(path)
+        }
+        None => std::path::PathBuf::from("contextstream-mcp"),
+    }
+}
+
+/// The `[VERSION_NOTICE]` line for what asking for an auto-update did.
+fn auto_update_notice(start: &AutoUpdateStart) -> String {
+    match start {
+        AutoUpdateStart::Started => {
+            "[VERSION_NOTICE] Auto-update started in background. It will apply automatically."
+                .to_string()
+        }
+        AutoUpdateStart::NotStarted => "[VERSION_NOTICE] Auto-update already in progress.".to_string(),
+        AutoUpdateStart::Refused(reason) => format!(
+            "[VERSION_NOTICE] A newer release is available, but the auto-update did not install it and will not try again in this session. {}",
+            reason.split_whitespace().collect::<Vec<_>>().join(" ")
+        ),
+    }
+}
+
+fn start_auto_update() -> AutoUpdateStart {
     if self_update_disabled() {
         tracing::info!("auto-update skipped because this runtime is managed by its launcher");
-        return false;
+        return AutoUpdateStart::NotStarted;
+    }
+    if let Some(reason) = auto_update_refusal() {
+        return AutoUpdateStart::Refused(reason);
     }
     if AUTO_UPDATE_IN_PROGRESS
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        return false;
+        return AutoUpdateStart::NotStarted;
     }
 
     tokio::spawn(async move {
-        let mut cmd = Command::new("contextstream-mcp");
+        // The binary that is running, so the update replaces it in its own
+        // folder. It is never given --sudo: an auto-update never uses sudo.
+        let updated = auto_update_binary(std::env::current_exe().ok());
+        let mut cmd = Command::new(&updated);
         cmd.args(["update", "--force"]);
+        // This server's own auto-update: that release's `update --force` then
+        // knows it is not a server up to 1.0.151's (which removes the copy its
+        // PATH runs after a success).
+        cmd.env(mcp_types::config::SERVER_AUTO_UPDATE_ENV, "1");
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1793,20 +1993,29 @@ fn start_auto_update() -> bool {
                     tracing::info!(
                         "Auto-update completed successfully. Will exec new binary on next request boundary."
                     );
-                    verify_binary_path_background();
+                    // Say so when the PATH runs another copy than the one updated.
+                    verify_binary_path_after_auto_update(
+                        which::which("contextstream-mcp").ok(),
+                        &updated.to_string_lossy(),
+                    );
                     AUTO_UPDATE_COMPLETED.store(true, Ordering::SeqCst);
                 } else {
                     let stderr = String::from_utf8_lossy(&output.stderr);
-                    let stderr_preview = stderr.chars().take(200).collect::<String>();
-                    tracing::warn!(
-                        "Auto-update failed with status {}: {}",
-                        output
-                            .status
-                            .code()
-                            .map(|code| code.to_string())
-                            .unwrap_or_else(|| "unknown".to_string()),
-                        stderr_preview.trim()
-                    );
+                    let status = output
+                        .status
+                        .code()
+                        .map(|code| code.to_string())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    match auto_update_result(output.status.code(), &stderr) {
+                        AutoUpdateResult::Refused(reason) => {
+                            tracing::warn!("Auto-update refused (status {status}): {reason}");
+                            remember_auto_update_refusal(&reason);
+                        }
+                        AutoUpdateResult::Failed(shown) => {
+                            tracing::warn!("Auto-update failed with status {status}: {shown}");
+                        }
+                        AutoUpdateResult::Completed => {}
+                    }
                 }
             }
             Ok(Err(error)) => {
@@ -1823,97 +2032,44 @@ fn start_auto_update() -> bool {
         AUTO_UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
     });
 
-    true
+    AutoUpdateStart::Started
 }
 
-/// Post-update PATH validation for the background auto-update path.
-/// Detects stale binaries that shadow the updated install and removes them
-/// if they are in user-writable locations.
-fn verify_binary_path_background() {
-    let expected_install = expected_install_path_bg();
-
-    let resolved = match which::which("contextstream-mcp") {
-        Ok(p) => p,
-        Err(_) => {
-            tracing::warn!(
-                "contextstream-mcp not found on PATH after auto-update. \
-                 Ensure the install directory is in PATH."
-            );
-            return;
-        }
+/// After an auto-update, whether the PATH still runs the copy the update
+/// replaced (`expected_install`). `resolved` is the copy it runs now. This
+/// only logs: no copy is ever removed, whatever its version or folder
+/// (`contextstream-mcp update` lists every copy on the PATH).
+fn verify_binary_path_after_auto_update(
+    resolved: Option<std::path::PathBuf>,
+    expected_install: &str,
+) {
+    let Some(resolved) = resolved else {
+        tracing::warn!(
+            "contextstream-mcp not found on PATH after auto-update. \
+             Ensure the install directory is in PATH."
+        );
+        return;
     };
 
-    let expected_path = std::path::Path::new(&expected_install);
-
+    let expected_path = std::path::Path::new(expected_install);
     let resolved_canonical = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
     let expected_canonical =
         std::fs::canonicalize(expected_path).unwrap_or_else(|_| expected_path.to_path_buf());
 
     if resolved_canonical == expected_canonical {
         tracing::info!(
-            "Auto-update PATH verification passed: {}",
-            resolved.display()
+            path_chars = resolved.as_os_str().len(),
+            "Auto-update PATH verification passed"
         );
         return;
     }
 
     tracing::warn!(
-        "PATH shadowing detected after auto-update: '{}' shadows '{}'.",
-        resolved.display(),
-        expected_install
+        path_chars = resolved.as_os_str().len(),
+        expected_path_chars = expected_install.chars().count(),
+        "After the auto-update, PATH runs another contextstream-mcp than the updated one. Both were \
+         left as they are; `contextstream-mcp update` lists every copy on the PATH."
     );
-
-    let is_home_path = dirs::home_dir()
-        .map(|home| resolved.starts_with(&home))
-        .unwrap_or(false);
-
-    if is_home_path {
-        match std::fs::remove_file(&resolved) {
-            Ok(()) => {
-                tracing::info!(
-                    "Removed stale binary at '{}' that was shadowing the update.",
-                    resolved.display()
-                );
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "Could not remove stale binary at '{}': {}.",
-                    resolved.display(),
-                    e,
-                );
-            }
-        }
-    } else {
-        tracing::warn!(
-            "Stale binary at '{}' shadows '{}'. User should remove it manually.",
-            resolved.display(),
-            expected_install
-        );
-    }
-}
-
-/// Get the expected install path (background variant for session.rs).
-fn expected_install_path_bg() -> String {
-    if cfg!(windows) {
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-            let p = std::path::PathBuf::from(local_app_data)
-                .join("ContextStream")
-                .join("contextstream-mcp.exe");
-            return p.to_string_lossy().to_string();
-        }
-        if let Some(home) = dirs::home_dir() {
-            return home
-                .join("AppData")
-                .join("Local")
-                .join("ContextStream")
-                .join("contextstream-mcp.exe")
-                .to_string_lossy()
-                .to_string();
-        }
-        "contextstream-mcp.exe".to_string()
-    } else {
-        "/usr/local/bin/contextstream-mcp".to_string()
-    }
 }
 
 /// Background version check against the version manifest.
@@ -2766,7 +2922,7 @@ impl ToolHandler for InitTool {
         tracing::debug!(
             target: "init_diag",
             force,
-            folder_path = ?input.folder_path,
+            folder_path_chars = ?input.folder_path.as_deref().map(|path| path.chars().count()),
             requested_ws = ?workspace_id,
             requested_proj = ?project_id,
             "[INIT_DIAG] start"
@@ -2974,7 +3130,7 @@ impl ToolHandler for InitTool {
         );
 
         if should_resolve_project_by_folder_name(project_id, repository_url.as_deref()) {
-            if let (Some(ref folder_path), Some(workspace_id)) =
+            if let (Some(folder_path), Some(workspace_id)) =
                 (input.folder_path.as_ref(), workspace_id)
             {
                 if let Some((resolved_project_id, resolved_project_name)) =
@@ -2984,7 +3140,7 @@ impl ToolHandler for InitTool {
                         target: "init_diag",
                         resolved_proj = %resolved_project_id,
                         resolved_name = %resolved_project_name,
-                        folder_path = %folder_path,
+                        folder_path_chars = folder_path.chars().count(),
                         "[INIT_DIAG] fallback_matched"
                     );
                     project_id = Some(resolved_project_id);
@@ -2992,7 +3148,7 @@ impl ToolHandler for InitTool {
                 } else {
                     tracing::debug!(
                         target: "init_diag",
-                        folder_path = %folder_path,
+                        folder_path_chars = folder_path.chars().count(),
                         "[INIT_DIAG] fallback_no_match"
                     );
                 }
@@ -3165,16 +3321,7 @@ impl ToolHandler for InitTool {
                     .and_then(|value| value.as_str());
 
                 if normalize_upgrade_command(upgrade_command).is_some() {
-                    let started = start_auto_update();
-                    if started {
-                        auto_update_note = Some(
-                            "[VERSION_NOTICE] Auto-update started in background. It will apply automatically."
-                                .to_string(),
-                        );
-                    } else {
-                        auto_update_note =
-                            Some("[VERSION_NOTICE] Auto-update already in progress.".to_string());
-                    }
+                    auto_update_note = Some(auto_update_notice(&start_auto_update()));
                 } else {
                     auto_update_note = Some(
                         "[VERSION_NOTICE] Update available, but auto-update command was not in the allowlist. Run `contextstream-mcp update` manually."
@@ -4256,6 +4403,12 @@ impl ToolHandler for InitTool {
         })
     }
 
+    /// `init` is in every model call of a Claude Code session
+    /// (`ALWAYS_LOADED_TOOLS` in mcp-server), so the arguments only a program
+    /// or a client's setup passes are given by name and type alone
+    /// (`INIT_ARGUMENTS_BY_NAME_ONLY`): they are still declared, read and
+    /// normalized, and the manual (`help(action="reference", topic="init")`)
+    /// says what each does. Ticket f2ef22bd.
     fn input_schema(&self) -> Value {
         SchemaBuilder::new()
             .description("Initialize a ContextStream session")
@@ -4296,24 +4449,8 @@ impl ToolHandler for InitTool {
                 false,
             )
             .boolean(
-                "allow_no_workspace",
-                "Allow init with no workspace resolved",
-                false,
-            )
-            .boolean(
                 "skip_project_creation",
                 "true: never create a project for an unmatched folder; false: create one.",
-                false,
-            )
-            .string("client_name", "Client name, e.g. claude", false)
-            .boolean(
-                "auto_index",
-                "Index project files (default: true on first init)",
-                false,
-            )
-            .boolean(
-                "auto_update",
-                "Update the MCP binary when a newer one exists (default true)",
                 false,
             )
             .boolean(
@@ -4323,20 +4460,38 @@ impl ToolHandler for InitTool {
             )
             .boolean("force", "Re-initialize even if already initialized", false)
             .string_enum(
-                "account_mode",
-                "Execution mode override",
-                &["team", "personal", "auto"],
-                false,
-            )
-            .string_enum(
                 "detail",
                 "full: initialize again, return everything. Default compact.",
                 &["compact", "full"],
                 false,
             )
+            .property(
+                "allow_no_workspace",
+                serde_json::json!({"type": "boolean"}),
+                false,
+            )
+            .property("client_name", serde_json::json!({"type": "string"}), false)
+            .property("auto_index", serde_json::json!({"type": "boolean"}), false)
+            .property("auto_update", serde_json::json!({"type": "boolean"}), false)
+            .property(
+                "account_mode",
+                serde_json::json!({"type": "string", "enum": ["team", "personal", "auto"]}),
+                false,
+            )
             .build()
     }
 }
+
+/// `init` arguments its schema gives by name and type only (see
+/// `InitTool::input_schema`); the manual says what each does.
+#[cfg(test)]
+pub(crate) const INIT_ARGUMENTS_BY_NAME_ONLY: [&str; 5] = [
+    "allow_no_workspace",
+    "client_name",
+    "auto_index",
+    "auto_update",
+    "account_mode",
+];
 
 /// Tool description for `init`; the parameter details are in [`INIT_TOOL_REFERENCE`].
 const INIT_TOOL_DESCRIPTION: &str = "Initialize a ContextStream session. Call this FIRST in a conversation: it loads workspace context, lessons and rules and returns the workspace_id and project_id to reuse. Manual: help(action=\"reference\", topic=\"init\").";
@@ -11192,46 +11347,29 @@ impl ToolHandler for ContextTool {
         })
     }
 
+    /// `context` is in every model call of a Claude Code session
+    /// (`ALWAYS_LOADED_TOOLS` in mcp-server), so the arguments the server
+    /// fills in or only a program passes are given by name and type alone
+    /// (`CONTEXT_ARGUMENTS_BY_NAME_ONLY`): they are still declared, read and
+    /// normalized, and the manual (`help(action="reference", topic="context")`)
+    /// says what each does. Ticket f2ef22bd.
     fn input_schema(&self) -> Value {
         SchemaBuilder::new()
             .description("Get smart context for the current task")
             .string("user_message", "The user's message. Required.", true)
-            .string(
-                "grounding_handle",
-                "Server-issued grounding handle (normally automatic)",
-                false,
-            )
             .uuid("workspace_id", "Workspace UUID from init/context", false)
             .uuid("project_id", "Project UUID from init/context", false)
             .string("folder_path", "Project folder path", false)
             .string("session_id", "Session identifier", false)
-            .string_enum(
-                "format",
-                "Context format",
-                &["minified", "readable", "structured"],
-                false,
-            )
-            .string(
-                "tokenizer",
-                "Tokenizer encoding for wire-token accounting, e.g. o200k_base",
-                false,
-            )
             .string_enum(
                 "mode",
                 "Omit for adaptive; fast for quick turns; standard/pack for full grounding",
                 CONTEXT_MODES,
                 false,
             )
-            .boolean("distill", "Use distillation for context pack", false)
             .integer(
                 "max_tokens",
                 "Useful-context token target (default 2000)",
-                false,
-            )
-            .integer("session_tokens", "Cumulative session token count", false)
-            .integer(
-                "context_threshold",
-                "Context window threshold (default 70k)",
                 false,
             )
             .boolean(
@@ -11239,21 +11377,60 @@ impl ToolHandler for ContextTool {
                 "true saves this session's exchanges, false stops",
                 false,
             )
-            .string("client_name", "Client name for transcript metadata", false)
-            .string(
-                "assistant_message",
-                "Previous assistant response to save",
+            .property(
+                "grounding_handle",
+                serde_json::json!({"type": "string"}),
                 false,
             )
-            .string_enum(
+            .property(
+                "format",
+                serde_json::json!({
+                    "type": "string",
+                    "enum": ["minified", "readable", "structured"]
+                }),
+                false,
+            )
+            .property("tokenizer", serde_json::json!({"type": "string"}), false)
+            .property("distill", serde_json::json!({"type": "boolean"}), false)
+            .property(
+                "session_tokens",
+                serde_json::json!({"type": "integer"}),
+                false,
+            )
+            .property(
+                "context_threshold",
+                serde_json::json!({"type": "integer"}),
+                false,
+            )
+            .property("client_name", serde_json::json!({"type": "string"}), false)
+            .property(
+                "assistant_message",
+                serde_json::json!({"type": "string"}),
+                false,
+            )
+            .property(
                 "account_mode",
-                "Execution mode override",
-                &["team", "personal", "auto"],
+                serde_json::json!({"type": "string", "enum": ["team", "personal", "auto"]}),
                 false,
             )
             .build()
     }
 }
+
+/// `context` arguments its schema gives by name and type only (see
+/// `ContextTool::input_schema`); the manual says what each does.
+#[cfg(test)]
+pub(crate) const CONTEXT_ARGUMENTS_BY_NAME_ONLY: [&str; 9] = [
+    "grounding_handle",
+    "format",
+    "tokenizer",
+    "distill",
+    "session_tokens",
+    "context_threshold",
+    "client_name",
+    "assistant_message",
+    "account_mode",
+];
 
 // ============================================================================
 // Session Capture Tool
@@ -12991,7 +13168,7 @@ impl ToolHandler for SessionRecallTool {
                     && cached_structured.get("doc_matches").is_none()
                     && cached_structured.get("decision_matches").is_none()
                 {
-                    tracing::debug!("recall cache hit: key={}", cache_key);
+                    tracing::debug!("recall cache hit");
                     let marked = format!(
                     "[RECALL_CACHED] Same recall query as the previous identical call (<{}s ago); \
                      returning cached result. Change the query/toggles to refresh.\n\n{}",

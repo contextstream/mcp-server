@@ -796,8 +796,12 @@ fn validate_ingest_directory(path: &str, is_http_transport: bool) -> Result<()> 
         &mcp_client::IngestRootOptions::from_env(),
     ) {
         Ok(assessment) => {
-            for warning in assessment.warnings {
-                tracing::warn!("ingest root warning: {}", warning);
+            for kind in assessment.warning_kinds {
+                tracing::warn!(
+                    path_chars = path.chars().count(),
+                    kind,
+                    "ingest root warning"
+                );
             }
         }
         Err(rejection) => return Err(Error::Validation(rejection.message())),
@@ -2275,6 +2279,7 @@ impl ProjectTool {
             background: None, // User-initiated: charge credits
             origin: None,
             reroot: None,
+            rebuild_unchanged: None,
         };
 
         // Only write local index status when the path exists on this machine.
@@ -2310,25 +2315,29 @@ impl ProjectTool {
         let joins_running_ingest = mcp_client::client::project_ingest_running_here(project_id);
 
         let client = self.client.clone();
-        let path_for_log = path.clone();
+        // The folder's path is the user's own: logs carry its length, never the path.
+        let path_chars = path.chars().count();
+        let path_for_binding = path.clone();
         let path_for_success = path.clone();
         let path_for_rollback = path.clone();
         let expected_workspace_id = context.workspace_id;
         tokio::spawn(async move {
             let Some(expected_workspace_id) = expected_workspace_id else {
                 tracing::error!(
-                    "ingest_local skipped for {} because no workspace ownership was resolved",
-                    path_for_log
+                    %project_id,
+                    path_chars,
+                    "ingest_local skipped: no workspace ownership was resolved"
                 );
                 ContextStreamClient::clear_index_status(&path_for_rollback);
                 return;
             };
-            if mcp_session::auto_init::checkout_binding_workspace(&path_for_log, project_id)
+            if mcp_session::auto_init::checkout_binding_workspace(&path_for_binding, project_id)
                 != Some(expected_workspace_id)
             {
                 tracing::error!(
-                    "ingest_local skipped for {} because its checkout binding changed before execution",
-                    path_for_log
+                    %project_id,
+                    path_chars,
+                    "ingest_local skipped: the checkout binding changed before execution"
                 );
                 ContextStreamClient::clear_index_status(&path_for_rollback);
                 return;
@@ -2346,32 +2355,44 @@ impl ProjectTool {
                         .and_then(|v| v.as_i64())
                         .unwrap_or(0);
                     tracing::info!(
-                        "ingest_local completed: {} files indexed from {}",
+                        %project_id,
+                        path_chars,
                         files_indexed,
-                        path_for_log
+                        "ingest_local completed"
                     );
-                    if let Some(note) = result.get("files_rejected_note").and_then(|v| v.as_str()) {
-                        tracing::warn!("ingest_local for {}: {}", path_for_log, note);
+                    // The note names refused files: log how many there are.
+                    if let Some(files_rejected) = result
+                        .get("files_rejected")
+                        .and_then(serde_json::Value::as_u64)
+                        .filter(|count| *count > 0)
+                    {
+                        tracing::warn!(
+                            %project_id,
+                            path_chars,
+                            files_rejected,
+                            "ingest_local: the server refused some files"
+                        );
                     }
                 }
                 // Another ingest of the project is already running: it does the
                 // work, and nothing failed (#367).
                 Err(e) if mcp_client::client::is_ingest_in_progress_error(&e) => {
                     tracing::info!(
-                        "ingest_local for {} joined an ingest already running for the project ({})",
-                        path_for_log,
-                        e
+                        %project_id,
+                        path_chars,
+                        error = %e,
+                        "ingest_local joined an ingest already running for the project"
                     );
                 }
                 Err(e) => {
-                    tracing::error!("ingest_local failed for {}: {}", path_for_log, e);
+                    tracing::error!(%project_id, path_chars, error = %e, "ingest_local failed");
                     ContextStreamClient::clear_index_status(&path_for_rollback);
                 }
             }
         });
 
         let force_note = if force.unwrap_or(false) {
-            " (force mode - version checks bypassed)"
+            " (forced: unchanged files are rebuilt where the server supports it, and charged as changed files; a newer copy another machine wrote is kept)"
         } else {
             ""
         };
@@ -3884,7 +3905,7 @@ impl ToolHandler for ProjectTool {
             )
             .boolean(
                 "force",
-                "Force re-index all files (for ingest_local)",
+                "Rebuild unchanged files too where the server supports it, each charged as a changed file; a newer copy another machine wrote is kept (for index and ingest_local)",
                 false,
             )
             .boolean(

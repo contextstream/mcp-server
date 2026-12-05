@@ -1418,6 +1418,34 @@ async fn run_stdio_transport(
         telemetry,
     });
     let switch = limited.then(|| Arc::new(LimitedSwitch::default()));
+    // The name the client gave itself at initialize, for an `init` this
+    // server runs for its session's prompt hook.
+    let hook_init_client_name = Arc::new(std::sync::Mutex::new(None::<String>));
+    // Opt-in prototype (ticket f2ef22bd, `CONTEXTSTREAM_HOOK_INIT=on`): the
+    // prompt hook of this server's Claude Code session has this server run
+    // `init` for the session's first message, so the session the hook's note
+    // names is this server's, and no second `init` runs before its first call.
+    #[cfg(unix)]
+    let _hook_init_listener = {
+        let shared = shared.clone();
+        let client_name = hook_init_client_name.clone();
+        crate::hook_handlers::hook_init::serve(move |arguments| {
+            let shared = shared.clone();
+            let client_name = client_name
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            async move {
+                run_with_session_key(SessionKey::Local, || {
+                    mcp_tools::client_identity::run_with_client_name(
+                        client_name,
+                        hook_init_answer(shared, arguments),
+                    )
+                })
+                .await
+            }
+        })
+    };
     let (tool_calls, queued_calls) = tokio::sync::mpsc::channel::<QueuedToolCall>(64);
     let tool_call_task = tokio::spawn(run_stdio_tool_calls(
         queued_calls,
@@ -1497,6 +1525,9 @@ async fn run_stdio_transport(
                 .to_string(),
             );
             client_name = mcp_tools::client_identity::client_name_from_params(&params);
+            *hook_init_client_name
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = client_name.clone();
         }
 
         if is_tool_call {
@@ -1577,6 +1608,32 @@ async fn run_stdio_transport(
         Ok(result) => result,
         Err(error) => Err(error.into()),
     }
+}
+
+/// The `init` this stdio server runs for its Claude Code session's prompt hook
+/// (`hook_init::serve`): the session's first `init`, run as the server's own,
+/// as the auto-init before a first tool call runs it but with the hook's
+/// message as `context_hint`. Its structured answer is the hook's note. None
+/// when the session is initialized already, the surface has no `init` of its
+/// own, or the call fails.
+#[cfg(unix)]
+async fn hook_init_answer(
+    shared: SharedStack,
+    arguments: serde_json::Value,
+) -> Option<serde_json::Value> {
+    let stack = shared.current();
+    if stack.registry.is_review_credential_only()
+        || stack.registry.is_studio_surface()
+        || stack.session.is_initialized().await
+    {
+        return None;
+    }
+    let init = stack.registry.get("init")?;
+    let answer = init.handler.execute(arguments).await.ok()?;
+    if answer.is_error {
+        return None;
+    }
+    answer.structured_content
 }
 
 /// The stdio tool-call task: each call in arrival order, its answer written as soon as it is
@@ -1693,9 +1750,20 @@ pub fn record_process_start() {
 /// Replace the current process with the updated binary.
 /// Uses Unix exec() which preserves stdin/stdout file descriptors,
 /// keeping the MCP stdio pipe alive across the update.
+/// The binary to exec after an update: on Linux, once the update has renamed
+/// the new binary over the running one, current_exe() names
+/// "<path> (deleted)", which does not exist; the new file is at `<path>`.
+fn binary_to_exec(current_exe: std::path::PathBuf) -> std::path::PathBuf {
+    let stripped = current_exe
+        .to_string_lossy()
+        .strip_suffix(" (deleted)")
+        .map(std::path::PathBuf::from);
+    stripped.unwrap_or(current_exe)
+}
+
 fn exec_updated_binary() {
     let binary = match std::env::current_exe() {
-        Ok(path) => path,
+        Ok(path) => binary_to_exec(path),
         Err(e) => {
             tracing::warn!("Cannot determine current binary path for exec: {}", e);
             return;
@@ -1718,7 +1786,10 @@ fn exec_updated_binary() {
         }
     }
 
-    info!("Applying in-session update: exec {}", binary.display());
+    info!(
+        path_chars = binary.as_os_str().len(),
+        "Applying in-session update: exec the new binary"
+    );
 
     #[cfg(unix)]
     {
@@ -3604,6 +3675,22 @@ async fn handle_router_execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_exec_after_an_update_runs_the_file_on_disk_not_the_replaced_one() {
+        // On Linux, once the update has renamed the new binary over the running
+        // one, current_exe() names "<path> (deleted)", which does not exist.
+        assert_eq!(
+            binary_to_exec(std::path::PathBuf::from(
+                "/home/user/.local/bin/contextstream-mcp (deleted)"
+            )),
+            std::path::PathBuf::from("/home/user/.local/bin/contextstream-mcp")
+        );
+        assert_eq!(
+            binary_to_exec(std::path::PathBuf::from("/opt/cs/contextstream-mcp")),
+            std::path::PathBuf::from("/opt/cs/contextstream-mcp")
+        );
+    }
     use mcp_types::MCP_PROTOCOL_2024_11_05;
 
     #[test]
@@ -4948,6 +5035,7 @@ mod tests {
             mcp_types::config::Toolset::Light,
             mcp_types::config::Toolset::Standard,
             mcp_types::config::Toolset::Complete,
+            mcp_types::config::Toolset::Lean,
         ] {
             for consolidated_mode in [true, false] {
                 for (router_mode, tool_surface_profile) in [
@@ -5109,6 +5197,70 @@ mod tests {
         .expect("write tool surfaces");
     }
 
+    /// Ticket f2ef22bd: the lean toolset (opt-in, `CONTEXTSTREAM_TOOLSET=lean`
+    /// or the header `X-ContextStream-Toolset: lean`) lists what an agent's
+    /// session calls. Claude Code lists the name of every tool it does not
+    /// load in each model call: 41 names in the measured sessions of the hosted
+    /// `complete` toolset.
+    #[test]
+    fn the_lean_toolset_lists_what_a_session_calls() {
+        let lean = |consolidated_mode: bool| {
+            listed_names(&contextstream_tools_list(
+                &test_registry(Config {
+                    toolset: mcp_types::config::Toolset::Lean,
+                    consolidated_mode,
+                    ..Config::default()
+                }),
+                None,
+            ))
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+        };
+        let complete = listed_names(&contextstream_tools_list(
+            &test_registry(Config {
+                toolset: mcp_types::config::Toolset::Complete,
+                consolidated_mode: true,
+                ..Config::default()
+            }),
+            None,
+        ))
+        .len();
+        for consolidated_mode in [true, false] {
+            let names = lean(consolidated_mode);
+            for always in ALWAYS_LOADED_TOOLS {
+                assert!(
+                    names.iter().any(|name| name == always),
+                    "{always}: {names:?}"
+                );
+            }
+            for needed in [
+                "memory_read",
+                "session_read",
+                "memory",
+                "session",
+                "entity",
+                "capture_plan",
+                // The rules ask for live progress reports.
+                "progress",
+                "graph_read",
+                "help",
+            ] {
+                assert!(
+                    names.iter().any(|name| name == needed),
+                    "{needed}: {names:?}"
+                );
+            }
+            assert!(names.len() <= 22, "{} tools: {names:?}", names.len());
+            println!(
+                "lean (consolidated {consolidated_mode}): {} tools, complete: {complete}: {names:?}",
+                names.len()
+            );
+        }
+        assert!(complete > 30, "{complete}");
+        assert_eq!("lean".parse(), Ok(mcp_types::config::Toolset::Lean));
+    }
+
     /// The definition of each tool loaded from the start (name, description
     /// and input schema, as `tools/list` sends them) is read again by every
     /// model call of every session. Each has a budget in o200k tokens for the
@@ -5119,11 +5271,16 @@ mod tests {
         // (tool, definition budget, description budget). 1.0.140 had
         // search 805 / 127, session_capture 462 / 14, context 396 / 34 and
         // init 395 / 43; init has since gained `detail`, and its two include
-        // arguments say what leaving them out does.
+        // arguments say what leaving them out does. 1.0.151 had context 395
+        // and init 425; their arguments only a program passes are now named
+        // without a description (ticket f2ef22bd).
         const BUDGETS: [(&str, usize, usize); 4] = [
-            ("context", 400, 36),
-            ("init", 426, 45),
-            ("search", 718, 90),
+            ("context", 320, 36),
+            ("init", 380, 45),
+            // 1.0.151's search was 714; its rarely passed arguments are now
+            // named without a description and its mode text names what
+            // changes the choice of mode (ticket f2ef22bd).
+            ("search", 600, 90),
             ("session_capture", 450, 14),
         ];
         let tokens = |text: &str| {

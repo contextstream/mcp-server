@@ -193,6 +193,19 @@ pub async fn handle() -> Result<()> {
         output_text.push('\n');
     }
     if let Some(line) = linked_init_line(&cwd, &config, lean) {
+        // Opt-in prototype (ticket f2ef22bd): init runs with the first
+        // message; the call stays named for when the note is missing.
+        // Only where the session's server can listen for the prompt hook.
+        let line = if super::hook_init::enabled()
+            && cfg!(unix)
+            && !codex
+            && named.is_none()
+            && !super::input_is_cursor(&input)
+        {
+            with_hook_init(&line)
+        } else {
+            line
+        };
         output_text.push('\n');
         output_text.push_str(&line);
         output_text.push('\n');
@@ -237,6 +250,19 @@ pub async fn handle() -> Result<()> {
         IndexInfo::BridgeStopped => {
             output_text.push_str("\n\u{26a0} This checkout is linked, but the ContextStream sync bridge is not running, so its changes are not uploaded and search can be out of date. Run `contextstream-mcp doctor --only-configured --repair --scope=all` to start it.\n");
         }
+    }
+
+    // Opt-in for the measured A/B (ticket f2ef22bd): an exhaustive answer that
+    // says it is complete for this checkout needs no grep of the same text.
+    if exhaustive_rule_enabled(
+        std::env::var("CONTEXTSTREAM_EXHAUSTIVE_RULE")
+            .ok()
+            .as_deref(),
+        std::env::var("CONTEXTSTREAM_TOOLSET").ok().as_deref(),
+    ) {
+        output_text.push('\n');
+        output_text.push_str(EXHAUSTIVE_COMPLETE_RULE);
+        output_text.push('\n');
     }
 
     if let Some(line) = guest_line.as_deref() {
@@ -374,6 +400,45 @@ pub async fn handle() -> Result<()> {
     Ok(())
 }
 
+/// Ticket f2ef22bd: after an exhaustive search the measured agent ran
+/// `git grep` for the same text again in 5 of 6 sessions that asked for
+/// callers, impact or exact text, a model call of its own each time. The rule
+/// depends on what the answer states, never on trusting search: it quotes
+/// `EXHAUSTIVE_COMPLETE_WORDS`, the words an exhaustive answer's literal
+/// line ends with only when its checkout is the index (its HEAD is the
+/// indexed commit and nothing is uncommitted, or the service confirmed the
+/// checkout), and anything else the answer says (files over 5 MiB or left out
+/// by ignore rules that were not searched, "in the indexed commit" with a
+/// reason) sends the agent to check locally. Opt-in
+/// (`exhaustive_rule_enabled`) until the A/B measures it. A setting in an MCP
+/// config's `env` block reaches the server, not the hooks: the A/B sets it
+/// where the hooks see it too.
+pub(super) const EXHAUSTIVE_COMPLETE_RULE: &str = "An exhaustive search answer that says \"the index is this checkout's HEAD, with no uncommitted changes\" is final for that text: answer from its rows and do not run `git grep` for the same text again. If it also says some files are not indexed or were not searched (files over 5 MiB, tracked files left out by ignore rules), or it does not say those words, check locally.";
+
+/// What an exhaustive answer's literal line says when the answer is every
+/// match in this checkout as it is now: "[LITERAL] All N line(s) in M file(s)
+/// contain the text; ..." or "No results (exhaustive, ...): no file has it;
+/// ...". The search tool writes it (`currency_words` of a current checkout in
+/// mcp-tools' search.rs); the two change together.
+#[cfg(test)]
+const EXHAUSTIVE_COMPLETE_WORDS: &str =
+    "the index is this checkout's HEAD, with no uncommitted changes";
+
+/// Whether the session-start text carries [`EXHAUSTIVE_COMPLETE_RULE`]:
+/// `CONTEXTSTREAM_EXHAUSTIVE_RULE` on, or the lean toolset
+/// (`CONTEXTSTREAM_TOOLSET=lean`), which the A/B turns on with it.
+pub(super) fn exhaustive_rule_enabled(rule: Option<&str>, toolset: Option<&str>) -> bool {
+    let on = |value: Option<&str>| {
+        matches!(
+            value
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("on" | "1" | "true" | "yes")
+        )
+    };
+    on(rule) || toolset.is_some_and(|toolset| toolset.trim().eq_ignore_ascii_case("lean"))
+}
+
 /// The longest session-start text whose standing lines count as delivered
 /// (bytes): the size Codex is known to pass to the model whole. Above it the
 /// first prompt repeats them.
@@ -412,6 +477,16 @@ fn linked_init_line(cwd: &str, config: &ApiConfig, rules_loaded: bool) -> Option
             "This folder is linked to a project. Start with exactly this call: {call}. With the project id, `repository_url` and a `git remote` call are not needed."
         )
     })
+}
+
+/// The init line when the prototype has `init` run with the first message
+/// (`hook_init::enabled`): the model waits for the prompt hook's note and
+/// calls init only when it is missing.
+fn with_hook_init(line: &str) -> String {
+    format!(
+        "ContextStream runs init with your first message and opens its note with {}; only if that note is missing: {line}",
+        super::hook_init::NOTE_TAG
+    )
 }
 
 const CURSOR_REMOTE_CHECKS_HINT: &str = "\n\n⚡ Remote checks (MachineStream) are enabled for this account: wrap supported test, lint, type-check, and build shell commands with `contextstream-mcp run -- <command>` (e.g. `contextstream-mcp run -- npm test`).";
@@ -522,8 +597,8 @@ fn load_config(cwd: &str) -> ApiConfig {
     let mut api_key = std::env::var("CONTEXTSTREAM_API_KEY").unwrap_or_default();
     let mut api_url = std::env::var("CONTEXTSTREAM_API_URL")
         .unwrap_or_else(|_| "https://api.contextstream.io".to_string());
-    let mut workspace_id = std::env::var("CONTEXTSTREAM_WORKSPACE_ID").ok();
-    let mut project_id = std::env::var("CONTEXTSTREAM_PROJECT_ID").ok();
+    // The session's scope as every hook reads it (`common::hook_scope`).
+    let (workspace_id, project_id) = super::common::hook_scope(cwd);
 
     // Walk up directories to find config files
     let mut search_dir = std::path::PathBuf::from(cwd);
@@ -534,25 +609,6 @@ fn load_config(cwd: &str) -> ApiConfig {
                 api_key = key;
                 if let Some(u) = url {
                     api_url = u;
-                }
-            }
-        }
-        if workspace_id.is_none() || project_id.is_none() {
-            let cs_config = search_dir.join(".contextstream").join("config.json");
-            if let Ok(content) = std::fs::read_to_string(&cs_config) {
-                if let Ok(cfg) = serde_json::from_str::<Value>(&content) {
-                    if workspace_id.is_none() {
-                        workspace_id = cfg
-                            .get("workspace_id")
-                            .and_then(|w| w.as_str())
-                            .map(String::from);
-                    }
-                    if project_id.is_none() {
-                        project_id = cfg
-                            .get("project_id")
-                            .and_then(|p| p.as_str())
-                            .map(String::from);
-                    }
                 }
             }
         }
@@ -732,16 +788,42 @@ fn check_index_status(folder_path: &str) -> IndexInfo {
 // Context Fetching
 // ============================================================================
 
+/// `GET /api/v1/context` for the session-start sections, for this folder's
+/// project when its config names one: the API then answers that project's
+/// lessons, decisions, plans and tasks (and those marked for the whole
+/// workspace). Without a project it answers the workspace's plans, tasks and
+/// decisions and no lessons at all, so a session in one project was shown
+/// every other project's plans and tasks (ticket f2ef22bd: two plans and five
+/// tasks of another project, about 260 tokens in each model call of a measured
+/// session) and none of its own lessons.
+pub(super) fn initial_context_url(
+    api_url: &str,
+    workspace_id: Option<&str>,
+    project_id: Option<&str>,
+) -> String {
+    let mut url = format!(
+        "{api_url}/api/v1/context?include_rules=true&include_lessons=true&include_decisions=true&include_plans=true&limit=5"
+    );
+    if let Some(id) = workspace_id {
+        url.push_str(&format!("&workspace_id={id}"));
+    }
+    // Only an id the API can read: a malformed one would fail the request.
+    if let Some(id) = project_id
+        .map(str::trim)
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+    {
+        url.push_str(&format!("&project_id={id}"));
+    }
+    url
+}
+
 /// The startup context from `GET /api/v1/context`, as the API answered it.
 async fn fetch_initial_context(config: &ApiConfig) -> Option<Value> {
-    let mut url = format!(
-        "{}/api/v1/context?include_rules=true&include_lessons=true&include_decisions=true&include_plans=true&limit=5",
-        config.api_url
+    let url = initial_context_url(
+        &config.api_url,
+        config.workspace_id.as_deref(),
+        config.project_id.as_deref(),
     );
-
-    if let Some(ref ws_id) = config.workspace_id {
-        url.push_str(&format!("&workspace_id={}", ws_id));
-    }
 
     let client = super::api_http_client();
     let response = client
@@ -1394,6 +1476,75 @@ mod tests {
         }
     }
 
+    /// Ticket f2ef22bd: the session-start sections are the folder's project's.
+    /// Without `project_id` the API answers every project's plans and tasks
+    /// and no lessons.
+    #[test]
+    fn the_session_start_sections_are_asked_for_the_folders_project() {
+        let workspace = "550e8400-e29b-41d4-a716-446655440000";
+        let project = "11111111-1111-4111-8111-111111111111";
+        let api = "https://api.example.invalid";
+        assert_eq!(
+            initial_context_url(api, Some(workspace), Some(project)),
+            format!("{api}/api/v1/context?include_rules=true&include_lessons=true&include_decisions=true&include_plans=true&limit=5&workspace_id={workspace}&project_id={project}")
+        );
+        // No project, or one that is not an id: the workspace's sections, as before.
+        for project in [None, Some(""), Some("web-app"), Some("<id>")] {
+            let url = initial_context_url(api, Some(workspace), project);
+            assert!(
+                url.ends_with(&format!("&workspace_id={workspace}")),
+                "{url}"
+            );
+            assert!(!url.contains("project_id="), "{url}");
+        }
+        assert!(!initial_context_url(api, None, None).contains("_id="));
+        // An id with spaces around it is the id.
+        assert!(
+            initial_context_url(api, None, Some(&format!(" {project}\n")))
+                .ends_with(&format!("&project_id={project}"))
+        );
+    }
+
+    /// Ticket f2ef22bd: the exhaustive rule is opt-in and leaves the agent
+    /// to check whenever the answer does not say, in the search tool's own
+    /// words, that it is every match in this checkout.
+    #[test]
+    fn the_exhaustive_rule_is_opt_in_and_depends_on_what_the_answer_says() {
+        assert!(!exhaustive_rule_enabled(None, None));
+        assert!(!exhaustive_rule_enabled(Some("off"), Some("complete")));
+        assert!(exhaustive_rule_enabled(Some(" ON "), None));
+        assert!(exhaustive_rule_enabled(None, Some("lean")));
+        assert!(exhaustive_rule_enabled(Some("1"), Some("standard")));
+        // The words it waits for, quoted as the answer writes them.
+        assert!(
+            EXHAUSTIVE_COMPLETE_RULE.contains(&format!("\"{EXHAUSTIVE_COMPLETE_WORDS}\"")),
+            "{EXHAUSTIVE_COMPLETE_RULE}"
+        );
+        for condition in [
+            "is final for that text",
+            "do not run `git grep` for the same text again",
+            // What the same answer says of files nobody searched.
+            "some files are not indexed or were not searched",
+            "files over 5 MiB",
+            "left out by ignore rules",
+            "or it does not say those words, check locally",
+        ] {
+            assert!(EXHAUSTIVE_COMPLETE_RULE.contains(condition), "{condition}");
+        }
+        assert!(EXHAUSTIVE_COMPLETE_RULE.len() < 500);
+    }
+
+    /// Ticket f2ef22bd prototype: with the prompt hook running init, the
+    /// session-start line still names the call, for when the note is missing.
+    #[test]
+    fn the_hook_init_line_keeps_the_call_for_a_missing_note() {
+        let call = "Start with: `mcp__contextstream__init(folder_path=\"/work/example-app\")`.";
+        let line = with_hook_init(call);
+        assert!(line.contains(super::super::hook_init::NOTE_TAG), "{line}");
+        assert!(line.contains("only if that note is missing"), "{line}");
+        assert!(line.ends_with(call), "{line}");
+    }
+
     #[test]
     fn a_linked_folder_gets_the_init_call_with_its_real_values() {
         let workspace = "550e8400-e29b-41d4-a716-446655440000";
@@ -1510,5 +1661,68 @@ mod tests {
         );
         assert!(cursor_remote_checks_hint_from_cache(&without_check).is_none());
         assert!(remote_checks_hint_from_cache(&without_check, false).is_none());
+    }
+
+    /// Review S2 and D6 of ticket f2ef22bd: the workspace and the project the
+    /// session-start sections are asked for are one scope, read as every hook
+    /// reads it (`common::hook_scope`).
+    #[test]
+    fn the_session_start_ids_are_one_scope() {
+        use super::super::common::{nearest_folder_scope, scope_ids};
+        let id = |value: &str| Some(value.to_string());
+        let (w1, w2, p) = ("w-one", "w-two", "p-one");
+        // A folder whose own config names only a workspace, inside a parent
+        // bound to a project, has no project: its own config is the nearest.
+        let parent = tempfile::tempdir().expect("a folder");
+        let child = parent.path().join("child");
+        for (folder, config) in [
+            (
+                parent.path().to_path_buf(),
+                serde_json::json!({"workspace_id": w1, "project_id": p}),
+            ),
+            (child.clone(), serde_json::json!({"workspace_id": w1})),
+        ] {
+            std::fs::create_dir_all(folder.join(".contextstream")).unwrap();
+            std::fs::write(
+                folder.join(".contextstream").join("config.json"),
+                config.to_string(),
+            )
+            .unwrap();
+        }
+        assert_eq!(nearest_folder_scope(&child), Some((id(w1), None)));
+        assert_eq!(
+            nearest_folder_scope(&child.join("src")),
+            Some((id(w1), None))
+        );
+        assert_eq!(nearest_folder_scope(parent.path()), Some((id(w1), id(p))));
+        assert_eq!(
+            scope_ids(None, None, nearest_folder_scope(&child)),
+            (id(w1), None)
+        );
+        assert_eq!(
+            scope_ids(None, None, Some((id(w1), id(p)))),
+            (id(w1), id(p))
+        );
+        // The environment's workspace takes the folder's project only when
+        // the folder's config is of that workspace.
+        assert_eq!(
+            scope_ids(id(w1), None, Some((id(w1), id(p)))),
+            (id(w1), id(p))
+        );
+        assert_eq!(
+            scope_ids(id(w1), None, Some((id(w2), id(p)))),
+            (id(w1), None)
+        );
+        assert_eq!(scope_ids(id(w1), id(p), None), (id(w1), id(p)));
+        assert_eq!(scope_ids(None, None, None), (None, None));
+        // One workspace whose UUID is written in another case is the same one.
+        let (lower, upper) = (
+            "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE",
+        );
+        assert_eq!(
+            scope_ids(id(upper), None, Some((id(lower), id(p)))),
+            (id(upper), id(p))
+        );
     }
 }

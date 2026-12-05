@@ -16,6 +16,178 @@ fn self_update_is_off_on_the_hosted_gateway_and_under_a_launcher() {
     assert!(!self_update_disabled_for(false, Some("0")));
 }
 
+#[cfg(unix)]
+#[test]
+fn the_check_after_an_auto_update_never_removes_a_copy() {
+    use std::os::unix::fs::PermissionsExt;
+    // The test binary runs under a temporary home of its own (test_home.rs),
+    // so these copies are under "the home folder" without touching the real one.
+    let home = dirs::home_dir().expect("the test home");
+    assert_eq!(
+        std::env::var_os(crate::TEST_HOME_MARK).map(std::path::PathBuf::from),
+        Some(home.clone())
+    );
+    let folder = tempfile::tempdir_in(&home).expect("folder");
+    let copy = |path: std::path::PathBuf, version: &str| {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\necho 'contextstream-mcp {version}'\n"),
+        )
+        .expect("copy");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    };
+    // The PATH runs an older copy under the home folder, not the one updated.
+    let shadowing = copy(folder.path().join(".local/bin/contextstream-mcp"), "1.0.0");
+    let updated = copy(folder.path().join("bin/contextstream-mcp"), "9.9.9");
+
+    verify_binary_path_after_auto_update(Some(shadowing.clone()), &updated.to_string_lossy());
+
+    assert!(
+        shadowing.exists(),
+        "the check after an auto-update never removes a copy it did not install"
+    );
+    assert!(updated.exists());
+}
+
+#[test]
+fn the_auto_update_never_asks_for_sudo() {
+    // A guard by reading: `start_auto_update` builds its command inline in a
+    // spawned task, so no test can run it. It must stay `update --force`; with
+    // --sudo a background update could replace a root-owned binary through
+    // passwordless sudo, as the installer script used to.
+    let source = include_str!("session.rs");
+    assert!(source.contains(r#"cmd.args(["update", "--force"]);"#));
+    assert!(
+        !source.contains("\"--sudo\""),
+        "the background auto-update must never pass --sudo"
+    );
+}
+
+/// What `contextstream-mcp update --force` writes to stderr when it refuses:
+/// its progress lines first, the reason last.
+fn refused_update_stderr() -> String {
+    let banner = "\n  CONTEXTSTREAM UPDATE  current v1.0.151\n\n  ▸ Version check\n    Fetching latest release metadata\n  ✓ Latest release: v1.0.152\n  ▸ Install v1.0.152\n    Updating from v1.0.151\n";
+    format!(
+        "{banner}Update failed: This contextstream-mcp runs from /usr/local/bin, but it belongs to root and this user cannot write to it, so the update installed nothing and did not use sudo.\nTo update the copy there with sudo, run: /usr/local/bin/contextstream-mcp update --sudo\nOr install a copy for this user only: CONTEXTSTREAM_INSTALL_DIR=/home/user/.local/bin /usr/local/bin/contextstream-mcp update, and put /home/user/.local/bin first on your PATH.\n"
+    )
+}
+
+#[test]
+fn a_refused_auto_update_is_told_apart_and_keeps_its_reason() {
+    let stderr = refused_update_stderr();
+    match auto_update_result(Some(mcp_types::config::UPDATE_REFUSED_EXIT_CODE), &stderr) {
+        AutoUpdateResult::Refused(reason) => {
+            assert!(reason.contains("belongs to root"), "{reason}");
+            assert!(
+                reason.contains("/usr/local/bin/contextstream-mcp update --sudo"),
+                "{reason}"
+            );
+            assert!(!reason.contains("CONTEXTSTREAM UPDATE"), "{reason}");
+        }
+        other => panic!("a refusal, got {other:?}"),
+    }
+    // Any other failure logs the end of stderr, where the reason is, not the
+    // banner at its start.
+    match auto_update_result(Some(1), &stderr) {
+        AutoUpdateResult::Failed(shown) => {
+            assert!(shown.contains("first on your PATH"), "{shown}");
+            assert!(shown.chars().count() <= 1000, "{shown}");
+        }
+        other => panic!("a failure, got {other:?}"),
+    }
+    assert_eq!(
+        auto_update_result(Some(0), &stderr),
+        AutoUpdateResult::Completed
+    );
+}
+
+#[test]
+fn after_a_refusal_the_notice_says_what_to_run_instead_of_promising_an_update() {
+    let reason = "This contextstream-mcp runs from /usr/local/bin, but it belongs to root. To update the copy there with sudo, run: /usr/local/bin/contextstream-mcp update --sudo";
+    let notice = auto_update_notice(&AutoUpdateStart::Refused(reason.to_string()));
+    assert!(notice.starts_with("[VERSION_NOTICE]"), "{notice}");
+    assert!(
+        notice.contains("/usr/local/bin/contextstream-mcp update --sudo"),
+        "{notice}"
+    );
+    assert!(!notice.contains("apply automatically"), "{notice}");
+    assert!(auto_update_notice(&AutoUpdateStart::Started).contains("started in background"));
+
+    // A refusal is kept, so the auto-update does not run it again.
+    remember_auto_update_refusal(reason);
+    assert_eq!(auto_update_refusal().as_deref(), Some(reason));
+}
+
+#[test]
+fn the_auto_update_runs_the_binary_that_is_running() {
+    assert_eq!(
+        auto_update_binary(Some(std::path::PathBuf::from(
+            "/home/user/.contextstream/bin/contextstream-mcp"
+        ))),
+        std::path::PathBuf::from("/home/user/.contextstream/bin/contextstream-mcp")
+    );
+    // Linux names a binary that was replaced while it ran "<path> (deleted)".
+    assert_eq!(
+        auto_update_binary(Some(std::path::PathBuf::from(
+            "/opt/cs/contextstream-mcp (deleted)"
+        ))),
+        std::path::PathBuf::from("/opt/cs/contextstream-mcp")
+    );
+    assert_eq!(
+        auto_update_binary(None),
+        std::path::PathBuf::from("contextstream-mcp")
+    );
+}
+
+#[test]
+fn a_refusal_is_kept_for_the_next_process_of_this_binary_and_version_for_a_day() {
+    let dir = tempfile::tempdir().expect("dir");
+    let binary = std::path::Path::new("/usr/local/bin/contextstream-mcp");
+    let reason = "This contextstream-mcp runs from /usr/local/bin, but it belongs to root. To update the copy there with sudo, run: /usr/local/bin/contextstream-mcp update --sudo";
+    assert_eq!(stored_auto_update_refusal(dir.path(), binary), None);
+    store_auto_update_refusal(dir.path(), binary, reason);
+    assert_eq!(
+        stored_auto_update_refusal(dir.path(), binary).as_deref(),
+        Some(reason)
+    );
+    // Another copy of the same version (a server run from ~/.contextstream/bin,
+    // say) was not refused: its folder may be its own.
+    assert_eq!(
+        stored_auto_update_refusal(
+            dir.path(),
+            std::path::Path::new("/home/user/.contextstream/bin/contextstream-mcp")
+        ),
+        None
+    );
+
+    // Kept by another version, or more than a day ago: not this process's.
+    let file = std::fs::read_dir(dir.path())
+        .expect("folder")
+        .map(|entry| entry.expect("entry").path())
+        .find(|path| path.is_file())
+        .expect("the kept refusal");
+    let mut kept: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).expect("read")).expect("json");
+    kept["version"] = json!("0.0.1");
+    std::fs::write(&file, kept.to_string()).expect("write");
+    assert_eq!(stored_auto_update_refusal(dir.path(), binary), None);
+    kept["version"] = json!(mcp_types::config::VERSION);
+    kept["at"] = json!(1);
+    std::fs::write(&file, kept.to_string()).expect("write");
+    assert_eq!(stored_auto_update_refusal(dir.path(), binary), None);
+}
+
+#[test]
+fn the_auto_update_marks_itself_as_a_servers_own() {
+    // A guard by reading, like the_auto_update_never_asks_for_sudo: the update
+    // command a server runs as its auto-update carries the mark, so that
+    // release's `update --force` knows it is not a server up to 1.0.151's.
+    let source = include_str!("session.rs");
+    assert!(source.contains("cmd.env(mcp_types::config::SERVER_AUTO_UPDATE_ENV, \"1\");"));
+}
+
 // ============================================================================
 // Test Helpers
 // ============================================================================
@@ -3840,6 +4012,10 @@ mod schema_tests {
         SessionDeltaTool, SessionRecallTool, SessionRememberTool, SessionSmartSearchTool,
         SessionTool, UpdatePlanTool,
     };
+    use super::{
+        CONTEXT_ARGUMENTS_BY_NAME_ONLY, CONTEXT_TOOL_REFERENCE, INIT_ARGUMENTS_BY_NAME_ONLY,
+        INIT_TOOL_REFERENCE,
+    };
 
     #[test]
     fn test_init_tool_schema() {
@@ -3858,6 +4034,59 @@ mod schema_tests {
         assert!(props.contains_key("context_hint"));
         assert!(props.contains_key("auto_update"));
         assert!(props.contains_key("is_post_compact"));
+    }
+
+    /// Ticket f2ef22bd: `init` and `context` are in every model call of a
+    /// Claude Code session, so the arguments only a program passes are given
+    /// by name and type alone. They stay declared (read, normalized, never
+    /// noted as "Not read"), and each manual says what they do.
+    #[test]
+    fn rarely_passed_init_and_context_arguments_are_named_without_a_description() {
+        let client = create_mock_client();
+        let session = create_mock_session();
+        let init = InitTool::new(client.clone(), session.clone()).input_schema();
+        let ik = create_mock_index_keeper();
+        let context = ContextTool::new(client, session, ik, mcp_types::atlas_layer::noop_layer())
+            .input_schema();
+        for (tool, schema, names, manual) in [
+            (
+                "init",
+                &init,
+                &INIT_ARGUMENTS_BY_NAME_ONLY[..],
+                INIT_TOOL_REFERENCE,
+            ),
+            (
+                "context",
+                &context,
+                &CONTEXT_ARGUMENTS_BY_NAME_ONLY[..],
+                CONTEXT_TOOL_REFERENCE,
+            ),
+        ] {
+            let props = schema["properties"].as_object().unwrap();
+            for name in names {
+                let property = props
+                    .get(*name)
+                    .unwrap_or_else(|| panic!("{tool} no longer declares {name}"));
+                assert!(property.get("type").is_some(), "{tool}.{name}: {property}");
+                assert!(
+                    property.get("description").is_none(),
+                    "{tool}.{name} has a description again: {property}"
+                );
+                assert!(
+                    manual.contains(&format!("- {name}:")),
+                    "{tool} manual lost {name}"
+                );
+            }
+            // Every other argument keeps its description.
+            for (name, property) in props {
+                if !names.contains(&name.as_str()) {
+                    assert!(
+                        property.get("description").is_some(),
+                        "{tool}.{name} lost its description"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

@@ -332,7 +332,7 @@ fn compact_one_line(value: &str, max_chars: usize) -> String {
         .collect()
 }
 
-fn hook_project_routing_needs_attention(routing: &Value) -> bool {
+pub(super) fn hook_project_routing_needs_attention(routing: &Value) -> bool {
     let status = routing
         .get("status")
         .and_then(|value| value.as_str())
@@ -668,13 +668,47 @@ pub async fn handle() -> Result<()> {
         .await;
     };
 
-    let (context, _, (), contextagents, ()) = tokio::join!(
+    // Opt-in prototype (ticket f2ef22bd, `CONTEXTSTREAM_HOOK_INIT=on`): for a
+    // Claude Code session whose init gate is still up, the session's own MCP
+    // server runs `init` with the message, beside the hook's other calls, so
+    // the model does not write the call. Nothing is printed when there is no
+    // such server or the call fails; the model then calls init.
+    let hook_init_fut = async {
+        if !super::hook_init::enabled()
+            || !matches!(editor, EditorFormat::Claude)
+            || codex
+            || named.is_some()
+            || !prompt_state::is_session_init_required(&cwd, &input)
+        {
+            return None;
+        }
+        let host_session = super::common::host_session_key(&input)?;
+        let prompt = input
+            .get("prompt")
+            .and_then(Value::as_str)
+            .filter(|prompt| !is_harness_notification(prompt))?;
+        let scope = super::common::ApiConfig {
+            api_key: config.api_key.clone(),
+            api_url: config.api_url.clone(),
+            workspace_id: config.workspace_id.clone(),
+            project_id: config.project_id.clone(),
+        };
+        super::hook_init::run(&host_session, &scope, &effective_folder, prompt).await
+    };
+
+    let (context, _, (), contextagents, (), hook_init_note) = tokio::join!(
         context_fut,
         super::dirty_drain::drain_best_effort(std::time::Duration::from_secs(2)),
         coaching_fut,
         contextagents_fut,
         transcript_fut,
+        hook_init_fut,
     );
+    if hook_init_note.is_some() {
+        // The session is initialized: no gate holds the model's tools back.
+        prompt_state::clear_session_init_required(&cwd, &input);
+        prompt_state::clear_context_required(&cwd);
+    }
 
     // Standing text goes to a session once per window, not with every prompt.
     // Only for the Claude Code and Codex format: both run the session-start
@@ -727,6 +761,15 @@ pub async fn handle() -> Result<()> {
     // The ContextAgents call goes first: it is the one thing to do before the work starts.
     if let Some(hint) = contextagents {
         combined = format!("{hint}\n\n{combined}");
+    }
+    // What the hook's `init` resolved opens the text: the model reads it
+    // before anything that would make it call init itself, and the API's
+    // opening line no longer tells it to call init or context first.
+    if let Some(note) = hook_init_note {
+        combined = format!(
+            "{note}\n\n{}",
+            super::hook_init::with_note_opening(&combined)
+        );
     }
     if codex {
         combined = super::session_start::without_claude_tool_prefix(&combined);
@@ -868,8 +911,8 @@ fn load_config(cwd: &str) -> ApiConfig {
     let mut api_key = std::env::var("CONTEXTSTREAM_API_KEY").unwrap_or_default();
     let mut api_url = std::env::var("CONTEXTSTREAM_API_URL")
         .unwrap_or_else(|_| "https://api.contextstream.io".to_string());
-    let mut workspace_id: Option<String> = std::env::var("CONTEXTSTREAM_WORKSPACE_ID").ok();
-    let mut project_id: Option<String> = std::env::var("CONTEXTSTREAM_PROJECT_ID").ok();
+    // The session's scope as every hook reads it (`common::hook_scope`).
+    let (workspace_id, project_id) = super::common::hook_scope(cwd);
 
     let mut search_dir = PathBuf::from(cwd);
     for _ in 0..5 {
@@ -879,25 +922,6 @@ fn load_config(cwd: &str) -> ApiConfig {
                 api_key = key;
                 if let Some(u) = url {
                     api_url = u;
-                }
-            }
-        }
-        if workspace_id.is_none() || project_id.is_none() {
-            let cs_config = search_dir.join(".contextstream").join("config.json");
-            if let Ok(content) = std::fs::read_to_string(&cs_config) {
-                if let Ok(cfg) = serde_json::from_str::<Value>(&content) {
-                    if workspace_id.is_none() {
-                        workspace_id = cfg
-                            .get("workspace_id")
-                            .and_then(|w| w.as_str())
-                            .map(String::from);
-                    }
-                    if project_id.is_none() {
-                        project_id = cfg
-                            .get("project_id")
-                            .and_then(|p| p.as_str())
-                            .map(String::from);
-                    }
                 }
             }
         }

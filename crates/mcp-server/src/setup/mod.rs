@@ -41,6 +41,7 @@ mod wizard_config;
 pub use credentials::*;
 pub use hooks::install_binary;
 pub use hooks::install_binary_bytes;
+pub use hooks::install_binary_bytes_checked;
 pub use hooks::managed_binary_path;
 pub use hooks::MANAGED_HOOK_ARGUMENT;
 pub use pending_connection::*;
@@ -1085,7 +1086,11 @@ pub async fn uninstall(
             match git_hooks::uninstall_git_hooks(&repo) {
                 Ok(()) => println!("  {} managed git hooks in {}", CHECK, repo.display()),
                 Err(e) => {
-                    warn!("Could not remove git hooks from {}: {}", repo.display(), e);
+                    warn!(
+                        path_chars = repo.as_os_str().len(),
+                        error = %e,
+                        "Could not remove managed git hooks from a repository"
+                    );
                     failures.push(format!("managed git hooks in {}: {e}", repo.display()));
                 }
             }
@@ -1597,7 +1602,11 @@ pub fn refresh_existing_mcp_config_credentials(api_key: &str, replaced_key: Opti
             }
             Ok(false) => {}
             Err(error) => {
-                warn!("Could not refresh API key in {}: {}", path.display(), error);
+                warn!(
+                    file = %path.file_name().unwrap_or_default().to_string_lossy(),
+                    %error,
+                    "Could not refresh the API key in an editor config"
+                );
                 eprintln!(
                     "Warning: could not refresh API key in {}: {}",
                     path.display(),
@@ -6469,7 +6478,7 @@ pub async fn warmup_context(client: &ContextStreamClient, workspace_id: Option<&
 ///
 /// Runs in the background during setup so the user never sees it.
 /// Pings the MCP health endpoint to measure latency and detect the
-/// Cloudflare POP, then reports the results alongside the chosen
+/// edge location, then reports the results alongside the chosen
 /// transport mode to the API for aggregate latency analytics.
 /// Fire-and-forget context warmup so the first real call is fast without
 /// blocking the success banner.
@@ -6777,7 +6786,7 @@ pub async fn index_project(
         include_media: Some(include_media),
         max_files: None,
         // B1.13: opt into the async fast-path (RFC a07d1e83). Server stages
-        // the batch payload to R2 + returns 202; this client polls progress
+        // the batch payload + returns 202; this client polls progress
         // via wait_for_ingest_jobs. The other two ingest_local sites in
         // this file (line 557 auto-index + line 2826 silent helper) have
         // always used Some(true). Credit semantics unchanged: the wizard
@@ -6786,6 +6795,7 @@ pub async fn index_project(
         background: Some(true),
         origin: Some("setup_wizard".to_string()),
         reroot: None,
+        rebuild_unchanged: None,
     };
 
     let result = client
@@ -7077,6 +7087,7 @@ pub async fn index_project_background(
             background: Some(true),
             origin: background_worker_origin(),
             reroot: None,
+            rebuild_unchanged: None,
         })
         .await?;
 

@@ -926,6 +926,7 @@ impl ToolHandler for MediaTool {
                 crate::domains::scope::log_mcp_request(
                     "media.search",
                     "workspaces/content/search",
+                    "search",
                     workspace_id,
                     project_id,
                     &query,
@@ -1028,6 +1029,7 @@ impl ToolHandler for MediaTool {
                 crate::domains::scope::log_mcp_request(
                     "media.list",
                     "workspaces/content",
+                    "list",
                     workspace_id,
                     project_id,
                     "",

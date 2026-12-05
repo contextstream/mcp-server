@@ -1577,25 +1577,29 @@ pub fn deduplicate_paths(response: &mut SearchResponse) -> usize {
 // Rollout logging (requirement #11)
 // ============================================================================
 
-/// Log an outgoing MCP search/media request for rollout diagnostics.
+/// Log an outgoing MCP search/media request for rollout diagnostics: its mode
+/// and the length of its query, never the query's text. What someone searched
+/// for stays out of logs at every level (`no_query_text_in_logs_tests`).
 pub fn log_mcp_request(
     tool: &str,
     route: &str,
+    mode: &str,
     workspace_id: Option<Uuid>,
     project_id: Option<Uuid>,
     query: &str,
 ) {
     debug!(
-        "[MCP_REQUEST] tool={} route={} workspace_id={} project_id={} query=\"{}\"",
+        "[MCP_REQUEST] tool={} route={} mode={} workspace_id={} project_id={} query_chars={}",
         tool,
         route,
+        mode,
         workspace_id
             .map(|id| id.to_string())
             .unwrap_or_else(|| "none".to_string()),
         project_id
             .map(|id| id.to_string())
             .unwrap_or_else(|| "none".to_string()),
-        query,
+        query.chars().count(),
     );
 }
 

@@ -11,6 +11,23 @@ pub const DEFAULT_API_URL: &str = "https://api.contextstream.io";
 /// MCP server version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The exit status of `contextstream-mcp update` when it installed nothing
+/// because the person has to act (a folder it may not write without
+/// `--sudo`, say), as opposed to a failure that may pass. The background
+/// auto-update does not run such an update again.
+pub const UPDATE_REFUSED_EXIT_CODE: i32 = 3;
+
+/// The exit status of `contextstream-mcp update` run as the auto-update of a
+/// server up to 1.0.151 (an `update --force` with no terminal and without
+/// [`SERVER_AUTO_UPDATE_ENV`]) when success would make that server remove the
+/// copy its PATH runs: the release is installed, or already was, and the
+/// person restarts the editor.
+pub const UPDATE_LEFT_FOR_RESTART_EXIT_CODE: i32 = 4;
+
+/// Set by a server on the `contextstream-mcp update --force` it runs as its
+/// own auto-update. An unmarked one with no terminal is an older server's.
+pub const SERVER_AUTO_UPDATE_ENV: &str = "CONTEXTSTREAM_SERVER_AUTO_UPDATE";
+
 /// The search limit setup writes into every client it configures: into a
 /// local server's `CONTEXTSTREAM_SEARCH_LIMIT` and a hosted client's
 /// `X-ContextStream-Search-Limit` header. A search that sees this value
@@ -518,6 +535,12 @@ pub enum Toolset {
     Standard,
     /// All tools including integrations and advanced features
     Complete,
+    /// The tools an agent's session uses (the four Claude Code loads from the
+    /// start, the read tools, the write tools the rules name, live progress,
+    /// the graph reads and the reference), for a client that lists every other tool's
+    /// name in each model call. Opt-in (ticket f2ef22bd): each tool name a
+    /// client lists costs about 14 tokens in every call.
+    Lean,
 }
 
 impl FromStr for Toolset {
@@ -528,6 +551,7 @@ impl FromStr for Toolset {
             "light" | "lite" | "minimal" => Ok(Self::Light),
             "standard" | "default" => Ok(Self::Standard),
             "complete" | "full" | "all" => Ok(Self::Complete),
+            "lean" => Ok(Self::Lean),
             _ => Err(()),
         }
     }
@@ -667,8 +691,8 @@ impl TrafficClass {
 /// region vocabulary crosses the boundary; anything else is dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NearestRegion {
-    OvhWest,
-    OvhEast,
+    West,
+    East,
     EuAms,
 }
 
@@ -677,8 +701,8 @@ impl NearestRegion {
 
     pub fn from_header_value(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "ovh-west" => Some(Self::OvhWest),
-            "ovh-east" => Some(Self::OvhEast),
+            "ovh-west" => Some(Self::West),
+            "ovh-east" => Some(Self::East),
             "eu-ams" => Some(Self::EuAms),
             _ => None,
         }
@@ -686,8 +710,8 @@ impl NearestRegion {
 
     pub const fn as_header_value(self) -> &'static str {
         match self {
-            Self::OvhWest => "ovh-west",
-            Self::OvhEast => "ovh-east",
+            Self::West => "ovh-west",
+            Self::East => "ovh-east",
             Self::EuAms => "eu-ams",
         }
     }

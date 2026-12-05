@@ -14,7 +14,7 @@ use mcp_types::AccountModePreference;
 use tracing_subscriber::{fmt, EnvFilter};
 
 use mcp_server::config::load_config;
-use mcp_server::{server, setup, transport};
+use mcp_server::{server, setup, transport, update_install};
 
 /// Shared team + non-interactive shortcut guidance appended to `--help`.
 const CLI_TEAM_AND_SHORTCUTS_HELP: &str = r#"Team workflows:
@@ -555,7 +555,10 @@ enum Commands {
         #[arg(long)]
         path: Option<String>,
 
-        /// Force re-ingest all files, even if unchanged
+        /// Rebuild every file, even if unchanged: each is re-embedded and
+        /// charged as a changed file, where the server supports it (an older
+        /// server skips unchanged files). A newer copy another machine wrote
+        /// is kept.
         #[arg(long)]
         force: bool,
 
@@ -636,6 +639,16 @@ enum Commands {
         /// Compatibility flag; updates migrate existing configs to hosted remote by default
         #[arg(long)]
         remote: bool,
+
+        /// Use sudo to replace a copy in a folder that belongs to root, such as
+        /// /usr/local/bin (Linux and macOS). Without it, update never uses sudo.
+        #[arg(long)]
+        sudo: bool,
+
+        /// With --force, install the latest release even when it is older than
+        /// this binary. Without it, update never replaces a newer binary.
+        #[arg(long, requires = "force")]
+        allow_downgrade: bool,
     },
 
     /// Detect installed editors and output as JSON (non-interactive)
@@ -872,7 +885,7 @@ Usage:
   contextstream-mcp
   contextstream-mcp about
   contextstream-mcp setup
-  contextstream-mcp update [--check] [--force] [--remote]
+  contextstream-mcp update [--check] [--force] [--remote] [--sudo]
   contextstream-mcp verify-key [--json]
   contextstream-mcp ingest [--path=<dir>] [--force] [--include-media] [--background]
   contextstream-mcp index [--path=<dir>] [--include-media] [--background]
@@ -888,7 +901,7 @@ Usage:
 Commands:
   about                        Show version, build, security, and connection info
   setup                        Interactive onboarding wizard
-  update [--check] [--force] [--remote] Update to the latest version and refresh hosted remote editor integrations
+  update [--check] [--force] [--remote] [--sudo] Update to the latest version and refresh hosted remote editor integrations
   ingest [--path] [--include-media] [--background]
                                Index project files for semantic search (alias for index)
   index  [--path] [--include-media] [--background]
@@ -914,7 +927,7 @@ Environment variables:
   CONTEXTSTREAM_JWT          JWT for authentication (alternative to API key)
   CONTEXTSTREAM_WORKSPACE_ID Optional default workspace ID
   CONTEXTSTREAM_PROJECT_ID   Optional default project ID
-  CONTEXTSTREAM_TOOLSET      Tool mode: light|standard|complete (default: standard)
+  CONTEXTSTREAM_TOOLSET      Tool mode: light|standard|complete|lean (default: standard)
   CONTEXTSTREAM_LOG_LEVEL    Log level: quiet|normal|verbose (default: quiet)
   CONTEXTSTREAM_VSCODE_MCP_MODE  VS Code/Copilot setup mode: auto|remote|local (local is recovery-only)
   CONTEXTSTREAM_ALLOW_LOCAL_MCP  Allow explicit local MCP recovery mode when set to 1/true
@@ -1774,10 +1787,23 @@ async fn run_command(command: Option<Commands>) -> Result<()> {
             check,
             force,
             remote,
+            sudo,
+            allow_downgrade,
         }) => {
-            if let Err(e) = run_update(check, force, remote).await {
+            if let Err(e) = run_update(check, force, remote, sudo, allow_downgrade).await {
+                if let Some(left) = e.downcast_ref::<update_install::LeftForRestart>() {
+                    eprintln!("{left}");
+                    std::process::exit(mcp_types::config::UPDATE_LEFT_FOR_RESTART_EXIT_CODE);
+                }
                 eprintln!("Update failed: {}", e);
-                std::process::exit(1);
+                // A refusal (the person has to act) has its own status, so the
+                // background auto-update does not run it again.
+                let refused = e.downcast_ref::<update_install::UpdateRefused>().is_some();
+                std::process::exit(if refused {
+                    mcp_types::config::UPDATE_REFUSED_EXIT_CODE
+                } else {
+                    1
+                });
             }
         }
 
@@ -2963,8 +2989,8 @@ async fn run_about() {
     println!();
     println!("  {}", style("Security").bold());
     println!("    Remote MCP access is protected with end-to-end HTTPS.");
-    println!("    Traffic is encrypted from your machine to our Cloudflare");
-    println!("    edge, then encrypted again from the edge to the MCP origin");
+    println!("    Traffic is encrypted from your machine to our edge network,");
+    println!("    then encrypted again from the edge to the MCP origin");
     println!("    with strict TLS certificate validation on every hop.");
     println!();
     println!(
@@ -3544,75 +3570,6 @@ fn expected_install_path() -> String {
     }
 }
 
-/// The running binary's directory, unless it is the hooks' managed copy under
-/// `~/.contextstream`, which the installer refreshes on its own.
-fn running_binary_dir() -> Option<std::path::PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-    let dir = exe.parent()?.to_path_buf();
-    if dirs::home_dir().is_some_and(|home| dir.starts_with(home.join(".contextstream"))) {
-        return None;
-    }
-    Some(dir)
-}
-
-fn dir_is_writable(dir: &std::path::Path) -> bool {
-    let probe = dir.join(format!(".contextstream-write-probe-{}", std::process::id()));
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-    {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
-    }
-}
-
-/// Where an update should install so it replaces the binary that is running:
-/// its own directory when this user can write there. Otherwise the installer
-/// decides (its default, then a per-user directory when sudo is unavailable),
-/// and an explicit `CONTEXTSTREAM_INSTALL_DIR` is inherited unchanged.
-fn update_install_dir() -> Option<std::path::PathBuf> {
-    if std::env::var_os("CONTEXTSTREAM_INSTALL_DIR").is_some_and(|dir| !dir.is_empty()) {
-        return None;
-    }
-    running_binary_dir().filter(|dir| dir_is_writable(dir))
-}
-
-/// Directories the installer can have written to, most specific first.
-fn unix_install_dirs() -> Vec<std::path::PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(dir) = std::env::var_os("CONTEXTSTREAM_INSTALL_DIR").filter(|dir| !dir.is_empty()) {
-        candidates.push(std::path::PathBuf::from(dir));
-    }
-    candidates.extend(running_binary_dir());
-    candidates.push(std::path::PathBuf::from("/usr/local/bin"));
-    candidates.extend(dirs::home_dir().map(|home| home.join(".local").join("bin")));
-    let mut unique = Vec::new();
-    for dir in candidates {
-        if !unique.contains(&dir) {
-            unique.push(dir);
-        }
-    }
-    unique
-}
-
-/// The installed binary that reports `version` (any existing one when empty).
-fn located_installed_binary(version: &str) -> Option<std::path::PathBuf> {
-    unix_install_dirs()
-        .into_iter()
-        .map(|dir| dir.join(binary_name()))
-        .filter(|path| path.is_file())
-        .find(|path| {
-            version.is_empty()
-                || query_binary_version(&path.to_string_lossy())
-                    .is_some_and(|reported| reported.contains(version))
-        })
-}
-
 /// Binary name with platform-appropriate extension.
 fn binary_name() -> &'static str {
     if cfg!(windows) {
@@ -3620,120 +3577,6 @@ fn binary_name() -> &'static str {
     } else {
         "contextstream-mcp"
     }
-}
-
-/// After an update, verify the PATH-resolved binary matches the expected install
-/// location. If a stale copy shadows the new install, attempt to remove it
-/// (user-writable) or warn the user (system paths).
-/// Returns the verified version string from the resolved binary, or None on failure.
-fn verify_and_fix_binary_path(expected_install: &str, expected_version: &str) -> Option<String> {
-    let expected_install = expected_install.to_string();
-    let resolved = match which::which("contextstream-mcp") {
-        Ok(p) => p,
-        Err(_) => {
-            eprintln!(
-                "Warning: contextstream-mcp not found on PATH after install. \
-                 Ensure {} is in your PATH.",
-                std::path::Path::new(&expected_install)
-                    .parent()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "the install directory".to_string())
-            );
-            return None;
-        }
-    };
-
-    let expected_path = std::path::Path::new(&expected_install);
-
-    // Canonicalize both paths to handle symlinks
-    let resolved_canonical = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
-    let expected_canonical =
-        std::fs::canonicalize(expected_path).unwrap_or_else(|_| expected_path.to_path_buf());
-
-    if resolved_canonical == expected_canonical {
-        return query_binary_version(&resolved.to_string_lossy());
-    }
-
-    // PATH resolves to a different binary. Another copy of the same release
-    // is not stale and must never be removed.
-    let resolved_str = resolved.to_string_lossy();
-    if !expected_version.is_empty() {
-        if let Some(version) = query_binary_version(&resolved_str) {
-            if version.contains(expected_version) {
-                return Some(version);
-            }
-        }
-    }
-    eprintln!(
-        "Warning: PATH resolves contextstream-mcp to '{}' instead of '{}'.",
-        resolved_str, expected_install
-    );
-
-    if is_user_home_path(&resolved) {
-        eprintln!(
-            "Removing stale binary at '{}' (shadows the updated install)...",
-            resolved_str
-        );
-        match std::fs::remove_file(&resolved) {
-            Ok(()) => {
-                eprintln!("Removed stale binary successfully.");
-                // Re-verify after removal
-                match which::which("contextstream-mcp") {
-                    Ok(new_resolved) => {
-                        let new_canonical = std::fs::canonicalize(&new_resolved)
-                            .unwrap_or_else(|_| new_resolved.clone());
-                        if new_canonical == expected_canonical {
-                            eprintln!(
-                                "PATH now correctly resolves to '{}'.",
-                                new_resolved.display()
-                            );
-                            return query_binary_version(&new_resolved.to_string_lossy());
-                        }
-                        eprintln!(
-                            "Warning: After removal, PATH still resolves to '{}'. \
-                             Multiple stale copies may exist. Run: type -a contextstream-mcp",
-                            new_resolved.display()
-                        );
-                    }
-                    Err(_) => {
-                        eprintln!(
-                            "Warning: contextstream-mcp no longer found on PATH after \
-                             removing stale copy. Ensure the install directory is in your PATH."
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!(
-                    "Could not remove stale binary at '{}': {}.\n\
-                     To fix manually, run:\n  rm '{}'\n  hash -r",
-                    resolved_str, e, resolved_str
-                );
-            }
-        }
-    } else {
-        eprintln!(
-            "A stale binary at '{}' is shadowing the updated install at '{}'.\n\
-             To fix, remove the stale binary and refresh your shell.",
-            resolved_str, expected_install
-        );
-    }
-
-    // Even if we couldn't fix shadowing, query the expected install path directly
-    if expected_path.exists() {
-        return query_binary_version(&expected_install);
-    }
-
-    None
-}
-
-/// Check if a path is inside the user's home directory.
-fn is_user_home_path(path: &std::path::Path) -> bool {
-    if let Some(home) = dirs::home_dir() {
-        return path.starts_with(&home);
-    }
-    let s = path.to_string_lossy();
-    s.contains("/.local/bin/") || s.contains("/.cargo/bin/")
 }
 
 /// Query the version of a specific binary by absolute path.
@@ -3761,9 +3604,17 @@ fn unknown_latest_version(check_only: bool) -> &'static str {
     }
 }
 
-async fn run_update(check_only: bool, force: bool, remote: bool) -> Result<()> {
-    const LATEST_VERSION_URL: &str = "https://cs.contextstream.io/mcp/latest/version.json";
-    const SETUP_URL: &str = "https://contextstream.io/scripts/mcp.sh";
+/// `contextstream-mcp update`. `allow_sudo` is `--sudo`: the only case in
+/// which the update may use sudo, and then only for a folder that belongs to
+/// root (see `update_install::plan_install`).
+async fn run_update(
+    check_only: bool,
+    force: bool,
+    remote: bool,
+    allow_sudo: bool,
+    allow_downgrade: bool,
+) -> Result<()> {
+    use std::io::IsTerminal;
 
     let launcher_managed = std::env::var("CONTEXTSTREAM_DISABLE_SELF_UPDATE")
         .ok()
@@ -3779,8 +3630,26 @@ async fn run_update(check_only: bool, force: bool, remote: bool) -> Result<()> {
         );
     }
 
+    // An `update --force` with no terminal that no server of this release
+    // marked is the auto-update of a server up to 1.0.151. After a success
+    // such a server removes the copy its PATH runs when that is under $HOME
+    // and is not where it expected the binary, whatever its version: so it
+    // never gets a reinstall of the release already installed, and never a
+    // success it would answer that way.
+    let marked_servers_auto_update =
+        std::env::var_os(mcp_types::config::SERVER_AUTO_UPDATE_ENV).is_some();
+    let older_servers_auto_update = force
+        && !check_only
+        && !marked_servers_auto_update
+        && !std::io::stdin().is_terminal()
+        && !std::io::stdout().is_terminal()
+        && !std::io::stderr().is_terminal();
+
     let current = mcp_types::config::VERSION;
     update_banner(current);
+    if let Some(note) = update_install::sudo_flag_note(cfg!(windows), allow_sudo) {
+        update_warn(note);
+    }
     let remote_flow = remote;
     let refresh_project_rules = std::env::current_dir()
         .ok()
@@ -3794,26 +3663,25 @@ async fn run_update(check_only: bool, force: bool, remote: bool) -> Result<()> {
         .timeout(std::time::Duration::from_secs(10))
         .build()?;
 
-    let resp = client.get(LATEST_VERSION_URL).send().await;
-    let latest = match resp {
-        Ok(r) if r.status().is_success() => {
-            let body: serde_json::Value = r.json().await?;
-            body.get("version")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-        }
-        Ok(r) => {
-            update_warn(format!("Version check returned status {}", r.status()));
-            None
-        }
-        Err(e) => {
-            update_warn(format!(
-                "Could not check the latest version: the release server did not answer ({}).",
-                mcp_client::client::describe_transport_error(&e)
-            ));
-            None
-        }
-    };
+    let latest_url = latest_version_url_from(
+        std::env::var("CONTEXTSTREAM_RELEASE_BASE_URL")
+            .ok()
+            .as_deref(),
+    );
+    let latest =
+        match fetch_release_file(&client, &latest_url, std::time::Duration::from_secs(10)).await {
+            Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|body| {
+                    body.get("version")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                }),
+            Err(error) => {
+                update_warn(format!("Could not check the latest version: {error:#}."));
+                None
+            }
+        };
 
     let latest = match latest {
         Some(v) => {
@@ -3841,6 +3709,51 @@ async fn run_update(check_only: bool, force: bool, remote: bool) -> Result<()> {
             }
             return Ok(());
         }
+        let is_older = is_version_newer(current, &latest);
+        if marked_servers_auto_update && !is_newer && !(is_older && allow_downgrade) {
+            // The binary on disk, which runs this update, is already the
+            // latest release (the server restarted, or another process
+            // updated its copy), or newer than it (a release taken back, or a
+            // release folder that holds an older one): nothing to download,
+            // and nothing to refuse, since the server never asked for an
+            // older release.
+            // Success lets the server restart into it.
+            if is_older {
+                update_ok(format!(
+                    "v{current} is newer than the latest release, v{latest}, so it stays installed"
+                ));
+            } else {
+                update_ok(format!(
+                    "v{current} is already installed; the server restarts into it"
+                ));
+            }
+            refresh_editor_integrations_after_update(remote_flow, refresh_project_rules).await?;
+            update_ok("Update check complete");
+            return Ok(());
+        }
+        if is_older && allow_downgrade {
+            update_step(format!(
+                "Install v{} (older than v{}, as --allow-downgrade asked)",
+                latest, current
+            ));
+        } else if is_older && force {
+            // A release older than this binary (a release taken back, or a
+            // mirror's pick) replaces nothing unless asked for.
+            return Err(update_install::UpdateRefused(format!(
+                "The latest release, v{latest}, is older than this binary, v{current}, so it was \
+                 not installed. To install the older release anyway, run: contextstream-mcp \
+                 update --force --allow-downgrade"
+            ))
+            .into());
+        }
+        if older_servers_auto_update && !is_newer && !(is_older && allow_downgrade) {
+            return Err(update_install::LeftForRestart(format!(
+                "v{current} is already installed, so nothing was downloaded: restart your editor \
+                 to run it. This update was started by an older contextstream-mcp server, which \
+                 would remove the copy its PATH runs if it were reported as a success."
+            ))
+            .into());
+        }
         if !is_newer && !force {
             update_ok(format!("Already up to date (v{})", current));
             refresh_editor_integrations_after_update(remote_flow, refresh_project_rules).await?;
@@ -3857,103 +3770,89 @@ async fn run_update(check_only: bool, force: bool, remote: bool) -> Result<()> {
         update_step("Reinstall latest available build");
     }
 
-    // Download and install the latest binary
-    update_detail("Downloading and installing binary");
-
-    if cfg!(windows) {
-        // Windows: download binary directly from CDN
+    // Download and install the latest binary.
+    let unchecked = "Could not check the latest version, so nothing was installed: an older \
+                     contextstream-mcp server started this update, and it gets no reinstall that \
+                     cannot be checked.";
+    let installed = if cfg!(windows) {
+        if older_servers_auto_update && latest.is_empty() {
+            anyhow::bail!(unchecked);
+        }
+        update_detail("Downloading and installing binary");
         download_and_install_binary(&client, &latest).await?;
+        std::path::PathBuf::from(expected_install_path())
     } else {
-        // Unix: fetch the installer completely over bundled-root HTTPS before
-        // running it, then let the script run with the user's normal environment
-        // and curl just as 1.0.82 did.
-        let installer = client
-            .get(SETUP_URL)
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
-        let staging = tempfile::tempdir()?;
-        let script = staging.path().join("install.sh");
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            std::fs::set_permissions(staging.path(), std::fs::Permissions::from_mode(0o700))?;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&script)?;
-            file.write_all(&installer)?;
-        }
-        #[cfg(not(unix))]
-        std::fs::write(&script, &installer)?;
-        let mut cmd = std::process::Command::new("bash");
-        cmd.arg(&script)
-            .stdin(std::process::Stdio::inherit())
-            .stdout(std::process::Stdio::inherit())
-            .stderr(std::process::Stdio::inherit())
-            .env("CONTEXTSTREAM_INSTALL_SKIP_SETUP", "true")
-            // Tells the installer this updater verifies wherever it installs.
-            .env("CONTEXTSTREAM_UPDATER", "2");
-        if let Some(dir) = update_install_dir() {
-            cmd.env("CONTEXTSTREAM_INSTALL_DIR", dir);
-        }
-        let status = cmd.status();
-
-        match status {
-            Ok(s) if s.success() => {}
-            Ok(s) => {
-                anyhow::bail!("Install script exited with status: {}", s);
+        // Into the folder this binary runs from (or CONTEXTSTREAM_INSTALL_DIR),
+        // as this user; sudo only for a root-owned folder and only with
+        // --sudo. Decided before anything is downloaded.
+        let plan = update_install::plan_install(
+            &update_install::UpdateEnvironment::current(allow_sudo),
+            &update_install::RealDirs,
+        );
+        match &plan {
+            update_install::InstallPlan::User { dir } => {
+                update_detail(format!("Installing into {}", dir.display()));
             }
-            Err(e) => {
-                anyhow::bail!(
-                    "Failed to run install script: {}. Ensure 'curl' and 'bash' are available.",
-                    e
-                );
+            update_install::InstallPlan::Sudo { dir, .. } => {
+                update_detail(format!(
+                    "Installing into {} through sudo, as --sudo asked",
+                    dir.display()
+                ));
+            }
+            update_install::InstallPlan::Refuse { message, .. } => {
+                return Err(update_install::UpdateRefused(message.clone()).into());
             }
         }
-    }
-
-    // Verify the install: check for PATH shadowing and report actual version
-    let install_path = if cfg!(windows) {
-        expected_install_path()
-    } else {
-        located_installed_binary(&latest)
-            .map(|path| path.to_string_lossy().to_string())
-            .unwrap_or_else(expected_install_path)
+        if older_servers_auto_update && latest.is_empty() {
+            anyhow::bail!(unchecked);
+        }
+        update_detail("Downloading binary");
+        let bytes = download_release_binary(&client, &latest).await?;
+        update_install::install_release_checked(&plan, &bytes, &latest)?
     };
-    let verified_version = verify_and_fix_binary_path(&install_path, &latest);
 
-    match verified_version {
-        Some(version_str) => {
-            update_ok(format!("Your PATH runs {}", version_str));
-            if !latest.is_empty() && !version_str.contains(&latest) {
+    // Which copy the PATH runs now. Every other copy is listed and left as it
+    // is: the update removes no copy it did not install.
+    let environment = update_install::UpdateEnvironment::current(allow_sudo);
+    let check = update_install::check_path_after_install(&installed, &latest, &environment);
+    let removed_by_an_older_server = if older_servers_auto_update {
+        update_install::path_copy_an_older_server_would_remove(
+            &environment,
+            &update_install::old_servers_expected_path(),
+        )
+    } else {
+        None
+    };
+    match check.first.as_ref() {
+        Some(first) if check.first_is_installed || check.first_reports_latest => {
+            let version = first
+                .version
+                .clone()
+                .unwrap_or_else(|| format!("{} (no version reported)", first.path.display()));
+            update_ok(format!("Your PATH runs {}", version));
+            if !latest.is_empty() && !update_install::reports_version(&version, &latest) {
                 update_warn(format!(
                     "Expected version v{} but resolved binary reports: {}",
-                    latest, version_str
+                    latest, version
                 ));
             }
         }
-        None => {
-            if std::path::Path::new(&install_path).exists() {
-                update_warn(format!(
-                    "Update installed to {}. PATH may not resolve correctly.\n\
-                     Verify with: {} --version",
-                    install_path, install_path
-                ));
+        _ => {
+            if installed.exists() {
+                update_ok(format!("Installed {}", installed.display()));
             } else {
                 update_warn("Update may have failed. Run `contextstream-mcp --version` to verify");
             }
         }
     }
+    for line in check.report(&installed, &latest) {
+        update_warn(line);
+    }
 
     // The editor refresh runs the binary just installed. Any other copy (an
     // older install in /usr/local/bin, say) would rewrite the rules and hooks
     // with its own version's logic.
-    let mut candidates = vec![std::path::PathBuf::from(&install_path)];
+    let mut candidates = vec![installed.clone()];
     candidates.extend(which::which(binary_name()).ok());
     match binary_for_post_update(&candidates, &latest, |path| {
         query_binary_version(&path.to_string_lossy())
@@ -3964,18 +3863,19 @@ async fn run_update(check_only: bool, force: bool, remote: bool) -> Result<()> {
         }
         None => update_warn(post_update_refresh_skipped_note(&latest)),
     }
+    if let Some(copy) = removed_by_an_older_server {
+        return Err(update_install::LeftForRestart(format!(
+            "v{latest} is installed in {}: restart your editor to run it. Not reported as a \
+             success: the older contextstream-mcp server that started this update would remove {} \
+             (servers up to 1.0.151 remove the copy their PATH runs after a successful update).",
+            installed.display(),
+            copy.display()
+        ))
+        .into());
+    }
     update_ok("Update complete");
 
     Ok(())
-}
-
-/// Whether a `--version` line (`contextstream-mcp 1.0.63`) names exactly
-/// `version`.
-fn reports_version(reported: &str, version: &str) -> bool {
-    let version = version.trim().trim_start_matches('v');
-    reported
-        .split_whitespace()
-        .any(|token| token.trim_start_matches('v') == version)
 }
 
 /// The binary `update` refreshes editor rules and hooks with: the first of
@@ -3993,7 +3893,10 @@ fn binary_for_post_update(
     }
     candidates
         .iter()
-        .find(|path| version_of(path).is_some_and(|reported| reports_version(&reported, latest)))
+        .find(|path| {
+            version_of(path)
+                .is_some_and(|reported| update_install::reports_version(&reported, latest))
+        })
         .cloned()
 }
 
@@ -4005,26 +3908,98 @@ fn post_update_refresh_skipped_note(latest: &str) -> String {
     )
 }
 
-/// Download and install binary directly from CDN (used on Windows).
+/// `update` downloads the platform's binary straight from the release bucket on
+/// every platform. On Windows it installs it at the expected location, renaming
+/// a locked binary aside first; elsewhere `update_install` installs it.
 ///
-/// Downloads the platform-appropriate binary from the release bucket and installs it
-/// to the expected location. On Windows, handles the case where the target
-/// binary may be locked by renaming it first.
-///
-/// The bucket is read through its own domain: its r2.dev address is rate-limited, and a
-/// download from it often ran at 0.1 to 1 MB/s, slower than this download's 120 s allow.
+/// The bucket is read through its own domain: its development address is rate-limited, and
+/// a download from it often ran at 0.1 to 1 MB/s, slower than this download's 120 s allow.
 const MCP_RELEASE_BASE_URL: &str = "https://cs.contextstream.io/mcp";
 
-fn release_binary_url(version: &str, file_name: &str) -> String {
+/// The release bucket, or CONTEXTSTREAM_RELEASE_BASE_URL (as the installer
+/// script reads it) when that names an https:// address, a mirror, or an
+/// absolute file:/// folder laid out like the bucket, for offline tests. Any
+/// other value is ignored.
+fn release_base_url() -> String {
+    release_base_from(
+        std::env::var("CONTEXTSTREAM_RELEASE_BASE_URL")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// [`release_base_url`] for the value of CONTEXTSTREAM_RELEASE_BASE_URL.
+fn release_base_from(value: Option<&str>) -> String {
+    value
+        .map(|url| url.trim().trim_end_matches('/').to_string())
+        .filter(|url| url.starts_with("https://") || url.starts_with("file:///"))
+        .unwrap_or_else(|| MCP_RELEASE_BASE_URL.to_string())
+}
+
+/// Where `checksums.txt` is read from, for the value of
+/// CONTEXTSTREAM_RELEASE_BASE_URL: the release bucket, so a mirror's binary is
+/// checked against the release's own checksums; a file:/// folder (offline
+/// tests) has its own.
+fn checksums_base_from(value: Option<&str>) -> String {
+    let base = release_base_from(value);
+    if base.starts_with("file:///") {
+        base
+    } else {
+        MCP_RELEASE_BASE_URL.to_string()
+    }
+}
+
+/// Where the latest release's version.json is read from, for the value of
+/// CONTEXTSTREAM_RELEASE_BASE_URL: the release bucket, as for checksums.txt, so
+/// a mirror serves bytes and never picks the release (it could name an older
+/// genuine one, which passes the checksum); a file:/// folder has its own.
+fn latest_version_url_from(value: Option<&str>) -> String {
+    release_url_at(&checksums_base_from(value), "", "version.json")
+}
+
+fn release_url_at(base: &str, version: &str, file_name: &str) -> String {
     let channel = if version.is_empty() {
         "latest".to_string()
     } else {
         format!("v{version}")
     };
-    format!("{MCP_RELEASE_BASE_URL}/{channel}/{file_name}")
+    format!("{base}/{channel}/{file_name}")
 }
 
-async fn download_and_install_binary(client: &reqwest::Client, version: &str) -> Result<()> {
+fn release_binary_url(version: &str, file_name: &str) -> String {
+    release_url_at(&release_base_url(), version, file_name)
+}
+
+/// A release file: read from a file:// folder, or over HTTPS.
+async fn fetch_release_file(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>> {
+    if let Some(path) = url.strip_prefix("file://") {
+        return std::fs::read(path)
+            .map_err(|error| anyhow::anyhow!("could not read {url}: {error}"));
+    }
+    let response = client
+        .get(url)
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "the release server did not answer ({})",
+                mcp_client::client::describe_transport_error(&error)
+            )
+        })?;
+    if !response.status().is_success() {
+        anyhow::bail!("HTTP {} from {}", response.status(), url);
+    }
+    Ok(response.bytes().await?.to_vec())
+}
+
+/// The release file of this platform at `version` (the latest when empty),
+/// checked to be more than a stub.
+async fn download_release_binary(client: &reqwest::Client, version: &str) -> Result<Vec<u8>> {
     let (arch_key, file_name) = if cfg!(windows) {
         if cfg!(target_arch = "x86_64") {
             ("win-x64", "contextstream-mcp-win-x64.exe")
@@ -4055,27 +4030,36 @@ async fn download_and_install_binary(client: &reqwest::Client, version: &str) ->
         eprintln!("Downloading {} binary from CDN...", arch_key);
     }
 
-    let response = client
-        .get(&download_url)
-        .timeout(std::time::Duration::from_secs(120))
-        .send()
-        .await?;
-
-    if !response.status().is_success() {
-        anyhow::bail!(
-            "Failed to download binary: HTTP {} from {}",
-            response.status(),
-            download_url
-        );
-    }
-
-    let bytes = response.bytes().await?;
+    let bytes = fetch_release_file(client, &download_url, std::time::Duration::from_secs(120))
+        .await
+        .map_err(|error| anyhow::anyhow!("Failed to download binary: {error:#}"))?;
     if bytes.len() < 1024 {
         anyhow::bail!(
             "Downloaded binary is suspiciously small ({} bytes)",
             bytes.len()
         );
     }
+    // The release publishes the SHA-256 of every binary beside them.
+    let checksums_url = release_url_at(
+        &checksums_base_from(
+            std::env::var("CONTEXTSTREAM_RELEASE_BASE_URL")
+                .ok()
+                .as_deref(),
+        ),
+        version,
+        "checksums.txt",
+    );
+    let checksums = fetch_release_file(client, &checksums_url, std::time::Duration::from_secs(30))
+        .await
+        .map_err(|error| anyhow::anyhow!("Could not read the release's checksums: {error:#}"))?;
+    let checksums = String::from_utf8_lossy(&checksums);
+    update_install::verify_release(&bytes, file_name, &checksums)?;
+    Ok(bytes)
+}
+
+/// Download the release and install it at the Windows install path.
+async fn download_and_install_binary(client: &reqwest::Client, version: &str) -> Result<()> {
+    let bytes = download_release_binary(client, version).await?;
 
     let install_path = std::path::PathBuf::from(expected_install_path());
 
@@ -4090,7 +4074,10 @@ async fn download_and_install_binary(client: &reqwest::Client, version: &str) ->
     // missing or half-written file that every hook would then fail on (#296).
     // A leftover from the older rename-aside scheme is tidied up first.
     let _ = std::fs::remove_file(install_path.with_extension("old.exe"));
-    setup::install_binary_bytes(&install_path, &bytes).map_err(|e| {
+    setup::install_binary_bytes_checked(&install_path, &bytes, |reported| {
+        update_install::check_reported_version(reported, version)
+    })
+    .map_err(|e| {
         anyhow::anyhow!(
             "Failed to install binary at {}: {:#}. \
              If the binary is locked by a running MCP server, \
@@ -4949,48 +4936,17 @@ mod tests {
         assert!(flag.get_env().is_none());
     }
 
-    #[cfg(unix)]
     #[test]
-    fn update_check_keeps_a_shadowing_copy_of_the_new_release() {
-        use std::os::unix::fs::PermissionsExt;
-        // HOME and PATH are process-wide; any env-changing test here takes this lock.
-        static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _env = ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let home = tempdir().expect("home");
-        let fake = |dir: &std::path::Path, version: &str| {
-            std::fs::create_dir_all(dir).expect("dir");
-            let path = dir.join("contextstream-mcp");
-            std::fs::write(
-                &path,
-                format!("#!/bin/sh\necho 'contextstream-mcp {version}'\n"),
-            )
-            .expect("fake binary");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-            path
-        };
-        // The installer fell back to ~/.local/bin, which PATH resolves first;
-        // the check expected another directory holding the same release.
-        let user_copy = fake(&home.path().join(".local/bin"), "9.9.9");
-        let expected = fake(&home.path().join("system/bin"), "9.9.9");
-        let (old_home, old_path) = (std::env::var_os("HOME"), std::env::var_os("PATH"));
-        std::env::set_var("HOME", home.path());
-        std::env::set_var("PATH", home.path().join(".local/bin"));
-
-        let verified = verify_and_fix_binary_path(&expected.to_string_lossy(), "9.9.9");
-
-        match old_home {
-            Some(value) => std::env::set_var("HOME", value),
-            None => std::env::remove_var("HOME"),
-        }
-        match old_path {
-            Some(value) => std::env::set_var("PATH", value),
-            None => std::env::remove_var("PATH"),
-        }
-        assert_eq!(verified.as_deref(), Some("contextstream-mcp 9.9.9"));
+    fn update_takes_an_explicit_sudo_flag() {
+        // sudo is used only for a root-owned folder, and only when asked for
+        // (tests/update_install_dir.rs); without the flag `update` parses as
+        // before.
+        assert!(Cli::try_parse_from(["contextstream-mcp", "update"]).is_ok());
         assert!(
-            user_copy.exists(),
-            "a copy of the new release must never be removed"
+            Cli::try_parse_from(["contextstream-mcp", "update", "--sudo"]).is_ok(),
+            "update must take --sudo"
         );
+        assert!(Cli::try_parse_from(["contextstream-mcp", "update", "--force", "--sudo"]).is_ok());
     }
 
     #[test]
@@ -5189,8 +5145,91 @@ mod tests {
         assert!(!args.contains(&UPDATE_PROJECT_RULES_ARGS));
     }
 
-    /// The release bucket through its own domain: its r2.dev address is rate-limited, and a
-    /// download from it often ran at 0.1 to 1 MB/s, slower than this update's 120 s allow.
+    #[test]
+    fn a_mirror_serves_the_release_but_its_checksums_come_from_the_bucket() {
+        // A mirror named in CONTEXTSTREAM_RELEASE_BASE_URL could serve any
+        // binary; the checksum it is checked against is the release's own.
+        assert_eq!(
+            release_base_from(Some("https://mirror.example/mcp/")),
+            "https://mirror.example/mcp"
+        );
+        assert_eq!(
+            checksums_base_from(Some("https://mirror.example/mcp")),
+            MCP_RELEASE_BASE_URL
+        );
+        // A folder laid out like the bucket (offline tests) has both.
+        assert_eq!(
+            release_base_from(Some("file:///srv/release")),
+            "file:///srv/release"
+        );
+        assert_eq!(
+            checksums_base_from(Some("file:///srv/release")),
+            "file:///srv/release"
+        );
+        // Only https:// and an absolute file:/// path count.
+        for ignored in [
+            "file://srv/release",
+            "file://host/srv/release",
+            "http://mirror.example/mcp",
+            "ftp://mirror.example/mcp",
+            "",
+        ] {
+            assert_eq!(
+                release_base_from(Some(ignored)),
+                MCP_RELEASE_BASE_URL,
+                "{ignored}"
+            );
+            assert_eq!(
+                checksums_base_from(Some(ignored)),
+                MCP_RELEASE_BASE_URL,
+                "{ignored}"
+            );
+        }
+        assert_eq!(release_base_from(None), MCP_RELEASE_BASE_URL);
+        // The mirror does not pick the release either: version.json comes from
+        // the bucket, so a mirror cannot name an older genuine release.
+        assert_eq!(
+            latest_version_url_from(Some("https://mirror.example/mcp")),
+            format!("{MCP_RELEASE_BASE_URL}/latest/version.json")
+        );
+        assert_eq!(
+            latest_version_url_from(Some("file:///srv/release")),
+            "file:///srv/release/latest/version.json"
+        );
+    }
+
+    #[test]
+    fn update_takes_an_explicit_allow_downgrade_flag() {
+        assert!(
+            Cli::try_parse_from([
+                "contextstream-mcp",
+                "update",
+                "--force",
+                "--allow-downgrade"
+            ])
+            .is_ok(),
+            "update must take --allow-downgrade"
+        );
+        // Without --force, plain `update` never installs anything not newer, so
+        // the flag would change nothing: a usage error, not a silent no-op.
+        assert!(
+            Cli::try_parse_from(["contextstream-mcp", "update", "--allow-downgrade"]).is_err(),
+            "--allow-downgrade needs --force"
+        );
+    }
+
+    #[test]
+    fn what_users_can_read_names_no_cloud_provider() {
+        // The owner's rule: nothing users can inspect names the providers the
+        // service runs on (the `about` text, the comments of this public file).
+        let source = include_str!("main.rs");
+        for name in [concat!("Cloud", "flare"), concat!("r2", ".dev")] {
+            assert!(!source.contains(name), "main.rs names {name}");
+        }
+    }
+
+    /// The release bucket through its own domain: its development address is rate-limited, and
+    /// a download from it often ran at 0.1 to 1 MB/s, slower than this update's 120 s allow.
     #[test]
     fn release_binary_url_pins_manifest_version() {
         assert_eq!(

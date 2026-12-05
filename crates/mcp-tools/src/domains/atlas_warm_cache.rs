@@ -314,7 +314,7 @@ fn warm_cache_layer_label(layer: WarmCacheLayer) -> &'static str {
     match layer {
         WarmCacheLayer::Redis => "redis",
         WarmCacheLayer::Postgres => "postgres",
-        WarmCacheLayer::R2 => "r2",
+        WarmCacheLayer::ObjectStore => "r2",
         WarmCacheLayer::StalePostgres => "stale_postgres",
     }
 }
@@ -517,14 +517,12 @@ pub fn put_in_background(
             Ok(Ok(())) => {
                 debug!(
                     kind = kind.as_str(),
-                    scope_hash = %scope.scope_hash,
                     "atlas-warm-cache: wrote response to regional cache"
                 );
             }
             Ok(Err(e)) => {
                 debug!(
                     kind = kind.as_str(),
-                    scope_hash = %scope.scope_hash,
                     error = %e,
                     "atlas-warm-cache: write-back failed (best-effort; ignored)"
                 );
@@ -532,7 +530,6 @@ pub fn put_in_background(
             Err(_) => {
                 debug!(
                     kind = kind.as_str(),
-                    scope_hash = %scope.scope_hash,
                     "atlas-warm-cache: write-back exceeded 2s timeout (best-effort; ignored)"
                 );
             }
@@ -584,7 +581,6 @@ pub fn put_accelerated_in_background(
                     .ok()
                     .map(|ttl| chrono::Utc::now() + ttl),
             };
-            let scope_hash = scope.scope_hash.clone();
             tokio::spawn(async move {
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(2),
@@ -595,7 +591,6 @@ pub fn put_accelerated_in_background(
                     Ok(Ok(())) => {
                         debug!(
                             kind = kind.as_str(),
-                            scope_hash = %scope_hash,
                             "acceleration-warm-cache: wrote JSONB read model"
                         );
                         metrics::counter!(
@@ -608,7 +603,6 @@ pub fn put_accelerated_in_background(
                     Ok(Err(error)) => {
                         debug!(
                             kind = kind.as_str(),
-                            scope_hash = %scope_hash,
                             error = %error,
                             "acceleration-warm-cache: write-through failed"
                         );
@@ -622,7 +616,6 @@ pub fn put_accelerated_in_background(
                     Err(_) => {
                         debug!(
                             kind = kind.as_str(),
-                            scope_hash = %scope_hash,
                             "acceleration-warm-cache: write-through exceeded 2s timeout"
                         );
                         metrics::counter!(

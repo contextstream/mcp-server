@@ -735,7 +735,7 @@ async fn validated_checkout_content_workspace(
     else {
         tracing::warn!(
             operation,
-            path = %folder_path,
+            path_chars = folder_path.chars().count(),
             project_id = %project_id,
             "automatic search ingest skipped because the checkout binding is missing or invalid"
         );
@@ -744,7 +744,7 @@ async fn validated_checkout_content_workspace(
     if workspace_id.is_some_and(|hinted| hinted != bound_workspace_id) {
         tracing::warn!(
             operation,
-            path = %folder_path,
+            path_chars = folder_path.chars().count(),
             project_id = %project_id,
             workspace_id = %bound_workspace_id,
             "automatic search ingest skipped because workspace scopes conflict"
@@ -1478,6 +1478,16 @@ fn search_text_output_budget() -> usize {
 /// the rows and for the text's JSON escaping. Within it the text's own cut
 /// fires (with its header and offset) and the final size cut never has to
 /// cut text.
+/// The room the rows of an answer that goes out as its text alone have: the
+/// whole answer's size limit but a reserve for the notices, since no
+/// structured half goes beside it (and never less than the text budget).
+fn search_text_alone_row_budget() -> usize {
+    const TEXT_ENVELOPE_RESERVE: usize = 3_000;
+    search_tool_result_wire_budget()
+        .saturating_sub(TEXT_ENVELOPE_RESERVE)
+        .max(search_text_row_budget())
+}
+
 fn search_text_row_budget() -> usize {
     const TEXT_ENVELOPE_RESERVE: usize = 3_000;
     let wire = search_tool_result_wire_budget();
@@ -4715,6 +4725,21 @@ fn recommend_search_mode(query: &str, default_mode: Option<&str>) -> (SearchMode
         );
     }
 
+    // The callers question the code graph answers (search_structure.rs):
+    // when the ordinary search answers it (the graph cannot serve or has no
+    // answer, and in the rows below a graph answer), keyword ranks the lines
+    // that hold the name; hybrid ranked the callers lower. Only a callers
+    // question: one of what a change breaks, which the graph may be asked
+    // too, keeps its mode.
+    if crate::domains::search_structure::structure_question(trimmed).is_some()
+        && crate::domains::search_structure::asks_callers(trimmed)
+    {
+        return (
+            SearchMode::Keyword,
+            "Detected a callers question about a function written as code; keyword ranks the lines that call it.",
+        );
+    }
+
     if prefers_hybrid_for_code_location_query(trimmed) {
         return (
             SearchMode::Hybrid,
@@ -7286,7 +7311,7 @@ async fn maybe_repair_active_index_before_search(
         delta.files.is_empty() && delta.deleted_paths.is_empty() && delta.rejected_paths > 0
     }) {
         tracing::warn!(
-            path = %folder_path,
+            path_chars = folder_path.chars().count(),
             project_id = %project_id,
             "search preflight skipped because every changed path failed canonical containment"
         );
@@ -7345,7 +7370,7 @@ async fn maybe_repair_active_index_before_search(
         != Some(bound_workspace_id)
     {
         tracing::warn!(
-            path = %folder_path,
+            path_chars = folder_path.chars().count(),
             project_id = %project_id,
             "search preflight exact repair skipped because checkout identity changed while reading payloads"
         );
@@ -7506,6 +7531,7 @@ fn spawn_active_index_background_retry(
                 background: Some(true),
                 origin: Some(origin.to_string()),
                 reroot: None,
+                rebuild_unchanged: None,
             };
             let runtime = tokio::runtime::Handle::current();
             let blocking_result = tokio::task::spawn_blocking(move || {
@@ -8704,7 +8730,12 @@ fn format_result_line(
         Some("document") => "[doc] ",
         Some("memory_event") => "[memory] ",
         Some("knowledge_node") => "[node] ",
-        _ => "",
+        // A memory row whose metadata names no kind says it in its breadcrumb.
+        _ => match item.breadcrumb.as_deref() {
+            Some(breadcrumb) if breadcrumb.starts_with("memory_event") => "[memory] ",
+            Some(breadcrumb) if breadcrumb.starts_with("knowledge_node") => "[node] ",
+            _ => "",
+        },
     };
 
     let language = item.language.as_deref().or_else(|| {
@@ -10659,14 +10690,32 @@ fn graph_answer_project(
     })
 }
 
+/// Why [`graph_answer_project`] gave no project for a session whose scope
+/// was neither replaced nor corrected: the session has no project of its
+/// own, the request named another, the search goes to another first, or
+/// the session's checkout is another project's.
+fn graph_project_miss(
+    own: Option<Uuid>,
+    asked: Option<Uuid>,
+    searched_first: Option<Uuid>,
+) -> crate::domains::search_structure::GraphFallback {
+    use crate::domains::search_structure::GraphFallback;
+    match own {
+        None => GraphFallback::NoSessionProject,
+        Some(own) if asked.is_some_and(|asked| asked != own) => GraphFallback::OtherProject,
+        Some(own) if searched_first != Some(own) => GraphFallback::SearchedElsewhere,
+        Some(_) => GraphFallback::CheckoutProject,
+    }
+}
+
 /// A graph answer that fits the answer's size limit whole: at most `limit`
-/// callers, as many as fit with every field, and as many of the matched
-/// definitions as leave room for one. The size cut is asked before the
-/// answer is built, so it finds nothing to cut afterwards and the
-/// continuation is the row after the last row shown. `None` when not even
-/// one caller fits.
+/// rows (callers, or functions a change reaches), as many as fit with every
+/// field, and as many of the matched definitions as leave room for one. The
+/// size cut is asked before the answer is built, so it finds nothing to cut
+/// afterwards and the continuation is the row after the last row shown.
+/// `None` when not even one row fits.
 fn fit_graph_answer(
-    page: &crate::domains::search_structure::CallersPage,
+    page: &dyn crate::domains::search_structure::GraphPage,
     limit: usize,
     minimal: bool,
 ) -> Option<(String, Value)> {
@@ -10675,14 +10724,13 @@ fn fit_graph_answer(
         let (kept_text, kept) = budget_search_tool_payload(text.clone(), structured.clone());
         (kept_text == text && kept == structured).then_some((text, structured))
     };
-    let most = page.callers.len().min(limit.max(1));
+    let most = page.rows_left().min(limit.max(1));
     let mut listed = page
-        .matched
-        .len()
+        .matched_count()
         .min(crate::domains::search_structure::MATCHED_LISTED_MAX);
     loop {
         if let Some(mut best) = fits(1, listed) {
-            // The most callers that fit: fewer callers are never larger.
+            // The most rows that fit: fewer rows are never larger.
             let (mut low, mut high) = (1, most);
             while low < high {
                 let middle = low + (high - low).div_ceil(2);
@@ -10716,12 +10764,15 @@ struct RelatedProjectHits {
 }
 
 /// One labelled search of one related project. Failures, timeouts, invalid
-/// scopes and empty results are `None`.
+/// scopes and empty results are `None`. `keyword_name`: the name a routed
+/// callers question asks about, which its keyword search looks for, as the
+/// primary search's does.
 async fn search_one_related_project(
     client: ContextStreamClient,
     requested_mode: SearchMode,
     base_params: SearchParams,
     query: String,
+    keyword_name: Option<String>,
     project: crate::domains::working_set::RelatedProject,
 ) -> RelatedSearchOutcome {
     let mut params = base_params;
@@ -10739,7 +10790,14 @@ async fn search_one_related_project(
     params.linked = Some(false);
     let outcome = tokio::time::timeout(
         RELATED_SEARCH_TIMEOUT,
-        run_search_for_mode(&client, requested_mode, params, &query, false),
+        run_search_for_mode(
+            &client,
+            requested_mode,
+            params,
+            &query,
+            keyword_name.as_deref(),
+            false,
+        ),
     )
     .await;
     match outcome {
@@ -10751,6 +10809,18 @@ async fn search_one_related_project(
                 .max(response.count.unwrap_or(0))
                 .max(0) as usize;
             let total = total.max(response.results.len()).max(response.paths.len());
+            // Which name a routed callers question's keyword search looked
+            // for is the primary answer's to say, once, above its rows: as
+            // this project's fallback it would read as one of its own, and
+            // the answer would leave its own out as already said.
+            let mode_note = match keyword_name.as_deref().map(callers_name_note) {
+                Some(name_note) => mode_note.and_then(|note| {
+                    let rest = note.replacen(name_note.as_str(), "", 1);
+                    let rest = rest.trim();
+                    (!rest.is_empty()).then(|| rest.to_string())
+                }),
+                None => mode_note,
+            };
             let fallback = mode_note.or_else(|| {
                 (response.fallback_used == Some(true)).then(|| {
                     response
@@ -10875,11 +10945,13 @@ impl RelatedSearchPass {
         requested_mode: SearchMode,
         base_params: &SearchParams,
         query: &str,
+        keyword_name: Option<&str>,
         primary: Uuid,
     ) -> Self {
         let client = client.clone();
         let base_params = base_params.clone();
         let query = query.to_string();
+        let keyword_name = keyword_name.map(str::to_string);
         Self::spawn(primary, async move {
             let related =
                 crate::domains::working_set::related_projects_for(&client, primary).await?;
@@ -10893,6 +10965,7 @@ impl RelatedSearchPass {
                             requested_mode,
                             base_params.clone(),
                             query.clone(),
+                            keyword_name.clone(),
                             project,
                         ))
                     })
@@ -12008,6 +12081,10 @@ fn strict_literal_match(literal: &Value, mode: SearchMode) -> Option<Value> {
     if ignoring_case {
         compact.insert("case_sensitive".to_string(), Value::Bool(false));
     }
+    // The API's word that nothing lies outside the index for this search.
+    if complete && literal.get("nothing_left_out").and_then(Value::as_bool) == Some(true) {
+        compact.insert("nothing_left_out".to_string(), Value::Bool(true));
+    }
     // A fragment stood in for the whole query: say which text was searched.
     if literal.get("whole_query").and_then(Value::as_bool) == Some(false) {
         compact.insert("whole_query".to_string(), Value::Bool(false));
@@ -12317,8 +12394,11 @@ fn places_literal_line(compact: &Value, currency: Option<CheckoutCurrency>) -> S
         (None, Some(files)) => format!("{files} file(s) contain the text"),
         (None, None) => "Indexed files contain the text".to_string(),
     };
+    // "All" speaks of every file of the checkout: only when nothing lies
+    // outside the index.
+    let nothing_left_out = compact.get("nothing_left_out").and_then(Value::as_bool) == Some(true);
     let mut line = match currency {
-        Some(CheckoutCurrency::Current) if found => {
+        Some(CheckoutCurrency::Current) if found && nothing_left_out => {
             format!(
                 "[LITERAL] All {counted}; {}.",
                 currency_words(CheckoutCurrency::Current)
@@ -12354,8 +12434,10 @@ fn places_no_results_text(
     let mut line = format!("No results ({}{timing})", mode.as_str());
     match absence {
         Some(compact) => {
+            let nothing_left_out =
+                compact.get("nothing_left_out").and_then(Value::as_bool) == Some(true);
             match currency {
-                Some(CheckoutCurrency::Current) => line.push_str(&format!(
+                Some(CheckoutCurrency::Current) if nothing_left_out => line.push_str(&format!(
                     ": no file has it; {}.",
                     currency_words(CheckoutCurrency::Current)
                 )),
@@ -12641,6 +12723,10 @@ struct StrictAnswer<'a> {
     /// change ([`checkout_is_clean`]) and its HEAD the commit the index holds
     /// ([`head_is_indexed_commit`]).
     checkout_clean: bool,
+    /// The name a callers question the tool routed to keyword asks about:
+    /// the note that its search looked for the name is kept, whatever mode
+    /// answered.
+    callers_name: Option<&'a str>,
     /// The answer goes out as its text alone (places, a count, lines).
     text_only: bool,
     /// How many first rows carry all of their code
@@ -12724,30 +12810,31 @@ fn checkout_status_now(folder: &str, deadline: Instant) -> Option<bool> {
 }
 
 /// A checkout's state as git says it now (or at most 2 s ago), read off the
-/// async workers: whether it has no uncommitted change (`None` when git did
-/// not answer in time or the folder is no checkout) and whether its HEAD is
-/// the commit the index holds ([`head_is_indexed_commit`]).
+/// async workers: whether it has no uncommitted change, and whether its HEAD
+/// is the commit the index holds ([`head_is_indexed_commit_by`]). `None` for
+/// either when nobody could tell: git did not answer in time, the folder is
+/// no checkout, or (for HEAD) the API names no commit to compare with.
 async fn checkout_state_now(
     folder: Option<String>,
     indexed_commit: Option<String>,
-) -> (Option<bool>, bool) {
+) -> (Option<bool>, Option<bool>) {
     let Some(folder) = folder else {
-        return (None, false);
+        return (None, None);
     };
     tokio::task::spawn_blocking(move || {
         // The two git reads share one 300 ms deadline.
         let deadline = Instant::now() + Duration::from_millis(300);
         let clean = checkout_status_now(&folder, deadline);
-        let head = clean.is_some()
-            && head_is_indexed_commit_by(&folder, indexed_commit.as_deref(), deadline);
+        let head = clean
+            .and_then(|_| head_is_indexed_commit_by(&folder, indexed_commit.as_deref(), deadline));
         (clean, head)
     })
     .await
-    .unwrap_or((None, false))
+    .unwrap_or((None, None))
 }
 
 /// Whether a checkout's HEAD is the commit the index holds, as the API
-/// names it (`index_trust.source_commit_sha`). False when the API names
+/// names it ([`indexed_commit_of`]). False when the API names
 /// none: a branch level with its own upstream is usually not what the index
 /// holds, one behind it may be older than the index, and the upstream ref is
 /// never fetched, so nothing says HEAD is the indexed commit and the note
@@ -12758,20 +12845,22 @@ fn head_is_indexed_commit(folder: &str, indexed_commit: Option<&str>) -> bool {
         folder,
         indexed_commit,
         Instant::now() + Duration::from_millis(300),
-    )
+    ) == Some(true)
 }
 
 /// [`head_is_indexed_commit`], its git read finished by `deadline`.
+/// [`head_is_indexed_commit`] as compared: `None` when nobody compared (no
+/// commit named, or the HEAD read did not finish by `deadline`).
 fn head_is_indexed_commit_by(
     folder: &str,
     indexed_commit: Option<&str>,
     deadline: Instant,
-) -> bool {
-    let Some(indexed) = indexed_commit.map(str::trim).filter(|sha| !sha.is_empty()) else {
-        return false;
-    };
+) -> Option<bool> {
+    let indexed = indexed_commit
+        .map(str::trim)
+        .filter(|sha| !sha.is_empty())?;
     current_git_output(folder, "head", &["rev-parse", "HEAD"], deadline)
-        .is_some_and(|head| String::from_utf8_lossy(&head).trim() == indexed)
+        .map(|head| String::from_utf8_lossy(&head).trim() == indexed)
 }
 
 /// The service did not say it searched the checkout the caller named.
@@ -13043,6 +13132,34 @@ fn breadcrumb_past_path(breadcrumb: &str, file_path: &str) -> Option<String> {
         .then(|| parts[at + 1..].join(" > "))
 }
 
+/// The commit the index holds, to compare a checkout's HEAD with: the
+/// remote head of the branch the index follows, when the API says the index
+/// holds it now (`canonical.state == "current"`). Not `source_commit_sha`,
+/// the commit of the last row indexed (file provenance, not a HEAD). `None`
+/// otherwise, and then nobody can compare.
+fn indexed_commit_of(trust: &mcp_types::api::SearchIndexTrustEnvelope) -> Option<String> {
+    trust
+        .canonical
+        .as_ref()
+        .filter(|canonical| canonical.state == "current")
+        .and_then(|canonical| canonical.head_sha.clone())
+        .map(|sha| sha.trim().to_string())
+        .filter(|sha| !sha.is_empty())
+}
+
+/// Whether an exhaustive answer says anything of a checkout: when the
+/// session names one, or the service confirmed it holds one.
+fn checkout_clause_applies(folder_known: bool, service_confirmed: bool) -> bool {
+    folder_known || service_confirmed
+}
+
+/// A statement as an answer that goes out as its text alone says it: its
+/// pointer to a row field (`metadata.literal_match`) that such an answer
+/// does not send is left out.
+fn text_alone_statement(statement: &str) -> String {
+    statement.replace(" (metadata.literal_match)", "")
+}
+
 /// Whether an exhaustive answer is complete for the checkout as it is now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CheckoutCurrency {
@@ -13054,6 +13171,10 @@ enum CheckoutCurrency {
     Changed,
     /// The checkout's HEAD is another commit than the indexed one.
     OtherCommit,
+    /// The service confirmed it holds this checkout as synced (the sync
+    /// bridge's heartbeat). A hosted server cannot see uncommitted changes,
+    /// so it says only that.
+    Synced,
     /// Nobody can tell (a hosted session the service did not confirm).
     Unknown,
 }
@@ -13068,8 +13189,10 @@ fn checkout_currency(
         CheckoutCurrency::Changed
     } else if commit_match == Some(false) {
         CheckoutCurrency::OtherCommit
-    } else if (commit_match == Some(true) && worktree_dirty == Some(false)) || service_confirmed {
+    } else if commit_match == Some(true) && worktree_dirty == Some(false) {
         CheckoutCurrency::Current
+    } else if service_confirmed {
+        CheckoutCurrency::Synced
     } else {
         CheckoutCurrency::Unknown
     }
@@ -13086,6 +13209,7 @@ fn currency_words(currency: CheckoutCurrency) -> &'static str {
         CheckoutCurrency::Changed => "this checkout's uncommitted changes were not searched",
         CheckoutCurrency::OtherCommit => "this checkout's HEAD is not the indexed commit",
         CheckoutCurrency::Unknown => "not known whether this checkout matches the index",
+        CheckoutCurrency::Synced => "the service confirmed it holds this checkout as synced",
     }
 }
 
@@ -13170,16 +13294,26 @@ fn strict_search_structured(mut complete: Value, answer: &StrictAnswer<'_>) -> V
     }
     // What the tool itself did to get this answer: another mode answered
     // because the first failed or timed out, the checkout was not confirmed.
-    if let Some(note) = explainability
+    let fallback_note = explainability
         .as_ref()
         .and_then(|explain| explain.get("fallback_note"))
         .and_then(Value::as_str)
-        .filter(|note| !note.trim().is_empty())
+        .filter(|note| !note.trim().is_empty());
+    // A routine switch from semantic to hybrid in an answer that is its text:
+    // the header names the mode that ran.
+    let routine_switch = |note: &&str| answer.text_only && *note == SEMANTIC_PREFERS_HYBRID_NOTE;
+    if let Some(note) = fallback_note
         .filter(|_| answer.executed_mode != answer.requested_mode)
-        // A routine switch from semantic to hybrid in an answer that is its
-        // text: the header names the mode that ran.
-        .filter(|note| !(answer.text_only && *note == SEMANTIC_PREFERS_HYBRID_NOTE))
+        .filter(|note| !routine_switch(note))
     {
+        object.insert("mode_note".to_string(), Value::from(note));
+    } else if let Some(note) = answer
+        .callers_name
+        .map(callers_name_note)
+        .filter(|note| fallback_note.is_some_and(|said| said.contains(note.as_str())))
+    {
+        // Keyword answered as asked, for the name a routed callers question
+        // asks about while the header quotes the question: the note says so.
         object.insert("mode_note".to_string(), Value::from(note));
     }
     // The files changed in this checkout since the index was built: how
@@ -13808,11 +13942,22 @@ fn append_related_project_results_in_format(
     notes
 }
 
+/// The note of a routed callers question's keyword search: which name it
+/// looked for. The compact answer keeps it even when keyword answered as
+/// asked, since the header quotes the question and the rows are the name's.
+fn callers_name_note(name: &str) -> String {
+    format!("Searched keyword for `{name}`, the name the callers question asks about.")
+}
+
+/// `keyword_name`: the name a callers question the auto mode routed to
+/// keyword asks about (`search_structure::callers_keyword_name`); the keyword
+/// search looks for it instead of the question as written.
 async fn run_search_for_mode(
     client: &ContextStreamClient,
     requested_mode: SearchMode,
     params: SearchParams,
     original_query: &str,
+    keyword_name: Option<&str>,
     allow_broad_fallbacks: bool,
 ) -> Result<(SearchResponse, SearchMode, Option<String>)> {
     let normalized_retry_query = normalized_symbol_retry_query(original_query);
@@ -13946,11 +14091,15 @@ async fn run_search_for_mode(
             let mut keyword_params = params.clone();
             if let Some(literal) = quoted_keyword_literal.as_ref() {
                 keyword_params.query = literal.clone();
+            } else if let Some(name) = keyword_name {
+                keyword_params.query = name.to_string();
             }
             let attempt =
                 execute_api_search_attempt(client, SearchMode::Keyword, keyword_params).await?;
             let note = if quoted_keyword_literal.is_some() {
                 Some("Normalized surrounding quotes before exact keyword search.".to_string())
+            } else if let Some(name) = keyword_name {
+                Some(callers_name_note(name))
             } else if bounded_identifier_keyword_path {
                 Some(BOUNDED_IDENTIFIER_NOTE.to_string())
             } else {
@@ -14329,7 +14478,7 @@ fn local_enrichment_unavailable_warning_for_response(
     // The structured scope fields already convey index usability silently.
     let Some(session_folder) = readable_session_folder else {
         tracing::debug!(
-            folder = %diagnostic.folder_path,
+            path_chars = diagnostic.folder_path.chars().count(),
             kind = %diagnostic.kind,
             "suppressing LOCAL_ENRICHMENT_UNAVAILABLE: process has no local view of the project"
         );
@@ -14440,12 +14589,15 @@ fn should_prefer_semantic_results(
     semantic_top > hybrid_top + adaptive_semantic_switch_improvement(query)
 }
 
-/// Whether keyword mode should retry semantic search on zero results.
+/// Whether keyword mode should retry semantic search on zero results: for a
+/// question routed by meaning, and for a callers question routed to keyword,
+/// whose name may be in no line (the question is asked by meaning then; cold
+/// review of the keyword route, R-S1).
 fn should_retry_keyword_with_semantic(query: &str) -> bool {
     matches!(
         recommend_search_mode(query, None).0,
         SearchMode::Semantic | SearchMode::Hybrid
-    )
+    ) || crate::domains::search_structure::callers_keyword_name(query).is_some()
 }
 
 /// Whether keyword mode should retry symbol-oriented modes on zero results.
@@ -14492,7 +14644,7 @@ fn spawn_targeted_reingest(
                 != Some(bound_workspace_id)
             {
                 tracing::warn!(
-                    path = %path_for_log,
+                    path_chars = path_for_log.chars().count(),
                     project_id = %project_id,
                     "targeted search repair skipped because checkout identity changed while reading the payload"
                 );
@@ -16345,6 +16497,23 @@ impl SearchTool {
                     .to_string(),
             ));
         }
+        // A question the code graph could answer ("who calls X"), and why
+        // it is not asked when it is not: every answer of such a question
+        // records `graph_outcome` (with `graph_billed` 0 when nothing was
+        // sent), also the answers that return before the graph is
+        // considered: a mode with an answer of its own, and the
+        // rendered-result cache.
+        use crate::domains::search_structure::{Asked, GraphFallback, GraphMiss, GraphPage};
+        let structure_question = crate::domains::search_structure::structure_question(&input.query);
+        if let Some(question) = &structure_question {
+            record_stage("graph_question", Value::from(question.asked.as_str()));
+        }
+        let not_asked_why = |why: GraphFallback| {
+            if structure_question.is_some() {
+                record_stage("graph_billed", Value::from(0));
+                record_stage("graph_outcome", Value::from(why.as_str()));
+            }
+        };
 
         // Fuzzy mode short-circuit: route directly to the atlas product
         // layer's fuzzy-search provider when available. Falls through to keyword
@@ -16352,6 +16521,7 @@ impl SearchTool {
         // (it answered an empty page saying fuzzy is "only available on hosted"
         // on the hosted gateway, #374).
         if matches!(requested_mode, SearchMode::Fuzzy) && self.atlas_layer.search().is_some() {
+            not_asked_why(GraphFallback::RequestShape);
             let workspace_id = input
                 .workspace_id
                 .as_ref()
@@ -16373,6 +16543,7 @@ impl SearchTool {
         // metadata filters parsed out of the query. Without one, semantic
         // search answers instead (#374).
         if matches!(requested_mode, SearchMode::Vector) && self.atlas_layer.vector().is_some() {
+            not_asked_why(GraphFallback::RequestShape);
             let workspace_id = input
                 .workspace_id
                 .as_ref()
@@ -16751,14 +16922,51 @@ impl SearchTool {
             checkout_scope_unroutable,
             folder_has_drift,
         );
+        // "Who calls X", X one function written as code, is answered from
+        // the code graph when the caller left the mode to the tool and asked
+        // for nothing a graph answer does not hold (content, context lines,
+        // memory or VCS rows, a file type filter, a cursor). Whatever the
+        // graph cannot say for sure is the ordinary search below, unchanged.
+        // Decided before the result cache is read, so that a cached answer
+        // records the same reason as an uncached one.
+        let graph_can_serve = input
+            .output_format
+            .as_deref()
+            .is_none_or(|format| format == "minimal")
+            && match input.mode.as_deref().map(str::trim) {
+                // No mode named: the workspace's default decides, and a
+                // default of `auto` leaves the mode to the tool as none does.
+                None | Some("") => state
+                    .default_search_mode
+                    .as_deref()
+                    .is_none_or(|mode| mode.trim().eq_ignore_ascii_case("auto")),
+                Some(mode) => mode.eq_ignore_ascii_case("auto"),
+            }
+            && input.explain != Some(true)
+            && input.include_content != Some(true)
+            && input.include_memory != Some(true)
+            && input.include_vcs != Some(true)
+            && input.context_lines.is_none_or(|lines| lines <= 0)
+            && input.content_max_chars.is_none()
+            && input.query_vector.is_none()
+            && input.cursor.is_none()
+            && input.file_types.as_ref().is_none_or(Vec::is_empty);
         if use_search_cache {
             if let Some((cached_text, mut cached_structured)) = search_cache().get(&cache_key) {
                 let text_only = cached_structured
                     .as_object_mut()
                     .and_then(|object| object.remove(TEXT_ONLY_CACHE_KEY))
                     .is_some();
-                tracing::debug!("search cache hit: key={}", cache_key);
+                tracing::debug!("search cache hit");
                 record_stage("cache", Value::from("hit"));
+                // The cache holds ordinary answers only (a graph answer
+                // returns before it is kept). A request the graph could not
+                // serve records that, cached or not.
+                not_asked_why(if graph_can_serve {
+                    GraphFallback::Cached
+                } else {
+                    GraphFallback::RequestShape
+                });
                 // A rendered-result cache hit is read-only with respect to
                 // session grounding state. The key is already partitioned by
                 // the current input handle; replaying the cached response's
@@ -16811,6 +17019,7 @@ impl SearchTool {
             }
         }
         if requested_mode == SearchMode::Guided {
+            not_asked_why(GraphFallback::RequestShape);
             let budget = guided_budget.unwrap_or_else(|| {
                 GuidedExecutionBudget::new(handler_started, GUIDED_SEARCH_REQUEST_TIMEOUT)
             });
@@ -16989,6 +17198,14 @@ impl SearchTool {
             && mode_auto_selected
             && !is_identifier_query(&input.query)
             && !looks_like_symbol_anchor_query(&input.query);
+        // A callers question the auto mode sent to keyword is searched for the
+        // name it asks about: no line holds the question as written, and the
+        // API's literal check of the sentence would open the answer with "no
+        // indexed file contains this text" (cold review of the keyword route,
+        // R-M1). Asked for keyword by name, the search is the caller's text.
+        let callers_keyword_name = (mode_auto_selected && requested_mode == SearchMode::Keyword)
+            .then(|| crate::domains::search_structure::callers_keyword_name(&input.query))
+            .flatten();
         // Cross-project working set: the related projects of the project this
         // search will most likely resolve to are searched beside the primary
         // search, not after it, so the answer waits for them at most
@@ -16999,55 +17216,73 @@ impl SearchTool {
                 requested_mode,
                 SearchMode::Team | SearchMode::Refactor | SearchMode::Crawl
             );
-        // "Who calls X", X one function written as code, is answered from
-        // the code graph when the caller left the mode to the tool and asked
-        // for nothing a graph answer does not hold (content, context lines,
-        // memory or VCS rows, a file type filter, a cursor). Whatever the
-        // graph cannot say for sure is the ordinary search below, unchanged.
-        let graph_can_serve = input
-            .output_format
-            .as_deref()
-            .is_none_or(|format| format == "minimal")
-            && match input.mode.as_deref().map(str::trim) {
-                // No mode named: the workspace's default decides, and a
-                // default of `auto` leaves the mode to the tool as none does.
-                None | Some("") => state
-                    .default_search_mode
-                    .as_deref()
-                    .is_none_or(|mode| mode.trim().eq_ignore_ascii_case("auto")),
-                Some(mode) => mode.eq_ignore_ascii_case("auto"),
-            }
-            && input.explain != Some(true)
-            && input.include_content != Some(true)
-            && input.include_memory != Some(true)
-            && input.include_vcs != Some(true)
-            && input.context_lines.is_none_or(|lines| lines <= 0)
-            && input.content_max_chars.is_none()
-            && input.query_vector.is_none()
-            && input.cursor.is_none()
-            && input.file_types.as_ref().is_none_or(Vec::is_empty);
-        let structure_question = graph_can_serve
-            .then(|| crate::domains::search_structure::structure_question(&input.query))
-            .flatten();
+        if !graph_can_serve {
+            not_asked_why(GraphFallback::RequestShape);
+        }
+        let structure_question = structure_question.clone().filter(|_| graph_can_serve);
+        // The session's own workspace and project: what init (or a project
+        // tool, scope recovery, a search with a folder) bound, else what the
+        // connection names in its headers, which is what the scope step
+        // searches when nothing bound a project. A header project is the
+        // session's only when no other workspace was bound.
+        //
+        // That workspace filter is not what keeps the graph from answering
+        // for a project the caller may not read: `graph_answer_project`
+        // asks only for `searched_first`, the project the scope step read
+        // with the caller's own credentials and the ordinary search tries
+        // first. The filter only declines a header project beside another
+        // bound workspace (or with no workspace header), and then the
+        // reason recorded is `no_session_project` even though the search
+        // had a project; a config default project is not counted either.
+        // Do not loosen the `searched_first` check on the strength of it.
+        let header_scope = mcp_client::get_task_auth_override();
+        let header_workspace = header_scope.as_ref().and_then(|auth| auth.workspace_id);
+        let own_workspace = state.workspace_id.or(header_workspace);
+        let own_project = state.project_id.or_else(|| {
+            header_scope
+                .as_ref()
+                .and_then(|auth| auth.project_id)
+                .filter(|_| {
+                    state
+                        .workspace_id
+                        .is_none_or(|bound| Some(bound) == header_workspace)
+                })
+        });
         // Only the session's own project, asked without naming another and
         // neither replaced nor corrected on the way; and only when the
         // session's checkout, if it has one, is that project's. What the
         // request named (a project by its id, with spaces around it or not,
         // or by its name; a workspace) is what the scope step read.
+        let scope_changed = if explicit_workspace_id
+            .into_iter()
+            .chain(shared_scope.requested_workspace_id)
+            .any(|named| Some(named) != own_workspace)
+        {
+            Some(GraphFallback::OtherWorkspace)
+        } else if shared_scope.note.is_some() {
+            Some(GraphFallback::ScopeCorrected)
+        } else if local_twin_redirect.is_some() {
+            Some(GraphFallback::LocalTwin)
+        } else {
+            None
+        };
+        let searched_first = candidate_project_ids.first().copied().flatten();
+        let of_checkout = [resolved_folder_project_id, local_index_project_id];
         let graph_project = graph_answer_project(
-            state.project_id.filter(|_| {
-                !names_other_workspace
-                    && shared_scope
-                        .requested_workspace_id
-                        .is_none_or(|named| Some(named) == state.workspace_id)
-                    && shared_scope.note.is_none()
-                    && local_twin_redirect.is_none()
-            }),
+            own_project.filter(|_| scope_changed.is_none()),
             shared_scope.requested_project_id,
-            candidate_project_ids.first().copied().flatten(),
-            [resolved_folder_project_id, local_index_project_id],
+            searched_first,
+            of_checkout,
         );
-        use crate::domains::search_structure::{GraphFallback, GraphMiss};
+        if structure_question.is_some() && graph_project.is_none() {
+            not_asked_why(scope_changed.unwrap_or_else(|| {
+                graph_project_miss(
+                    own_project,
+                    shared_scope.requested_project_id,
+                    searched_first,
+                )
+            }));
+        }
         let mut graph_note: Option<String> = None;
         let graph_offset = input.offset.unwrap_or(0).max(0) as usize;
         // A checkout with edits the graph has not seen is not asked, nor, on
@@ -17059,9 +17294,8 @@ impl SearchTool {
             .zip(graph_project)
             .and_then(|(question, project)| {
                 let mut not_asked = |why: GraphFallback| {
-                    record_stage("graph_billed", Value::from(0));
-                    record_stage("graph_outcome", Value::from(why.as_str()));
-                    graph_note = GraphMiss::from(why).said(graph_offset);
+                    not_asked_why(why);
+                    graph_note = GraphMiss::from(why).said_for(&question, graph_offset);
                 };
                 if folder_has_drift {
                     not_asked(GraphFallback::LocalEdits);
@@ -17073,7 +17307,7 @@ impl SearchTool {
                     .filter(|folder| local_files_allowed && folder.is_dir());
                 let indexed_root = match opened_in {
                     Some(folder) => {
-                        let root = indexed_checkout_root(folder, state.workspace_id, project);
+                        let root = indexed_checkout_root(folder, own_workspace, project);
                         if root.is_none() {
                             not_asked(GraphFallback::RootUnknown);
                         }
@@ -17085,26 +17319,41 @@ impl SearchTool {
             });
         if let Some((question, project, indexed_root)) = graph_ask {
             let local_folder = indexed_root.as_deref();
-            let asked = {
+            // Who calls it from the graph's usages; what changing it breaks
+            // from its impact analysis. Both answer in the same shape, under
+            // the same rules.
+            let asked: std::result::Result<Box<dyn GraphPage>, GraphMiss> = {
                 let _graph_stage = StageTimer::new("graph_wait_ms");
-                crate::domains::search_structure::answer_structure_question(
-                    &self.client,
-                    project,
-                    &question,
-                    graph_offset,
-                    STRUCTURE_WAIT,
-                )
-                .await
+                match question.asked {
+                    Asked::Callers => crate::domains::search_structure::answer_structure_question(
+                        &self.client,
+                        project,
+                        &question,
+                        graph_offset,
+                        STRUCTURE_WAIT,
+                    )
+                    .await
+                    .map(|page| Box::new(page) as Box<dyn GraphPage>),
+                    Asked::Impact => crate::domains::search_structure::answer_impact_question(
+                        &self.client,
+                        project,
+                        &question,
+                        graph_offset,
+                        STRUCTURE_WAIT,
+                    )
+                    .await
+                    .map(|page| Box::new(page) as Box<dyn GraphPage>),
+                }
             };
             let answered = asked.and_then(|page| {
                 let limit = resolved_limit.unwrap_or(10).clamp(1, 100) as usize;
                 let minimal = input.output_format.as_deref() == Some("minimal");
-                let (text, structured) =
-                    fit_graph_answer(&page, limit, minimal).ok_or(GraphFallback::DoesNotFit)?;
+                let (text, structured) = fit_graph_answer(page.as_ref(), limit, minimal)
+                    .ok_or(GraphFallback::DoesNotFit)?;
                 let shown = structured["results"].as_array().map_or(0, Vec::len);
                 // All of the answer's paths are in the checkout, or the
                 // answer is not given: nothing is pruned or recounted.
-                if !all_in_checkout(local_folder, page.paths(shown)) {
+                if !all_in_checkout(local_folder, page.shown_paths(shown).into_iter()) {
                     return Err(GraphFallback::LocalPaths.into());
                 }
                 let result = apply_search_wire_tokenizer(
@@ -17150,7 +17399,7 @@ impl SearchTool {
                     record_stage("graph_outcome", Value::from(why.as_str()));
                     // What the ordinary answer says of the graph, if
                     // anything: one sentence, each fact in its own words.
-                    graph_note = GraphMiss { why, ..miss }.said(graph_offset);
+                    graph_note = GraphMiss { why, ..miss }.said_for(&question, graph_offset);
                 }
             }
         }
@@ -17163,6 +17412,7 @@ impl SearchTool {
                     requested_mode,
                     &base_params,
                     &input.query,
+                    callers_keyword_name.as_deref(),
                     primary,
                 )
             });
@@ -17221,6 +17471,7 @@ impl SearchTool {
                 requested_mode,
                 params,
                 &input.query,
+                callers_keyword_name.as_deref(),
                 allow_broad_fallbacks,
             )
             .await
@@ -17319,6 +17570,7 @@ impl SearchTool {
                 requested_mode,
                 workspace_params,
                 &input.query,
+                callers_keyword_name.as_deref(),
                 allow_broad_fallbacks,
             )
             .await
@@ -18338,6 +18590,7 @@ impl SearchTool {
                     escalation_mode,
                     retry_params,
                     &input.query,
+                    None,
                     false,
                 )
                 .await
@@ -18637,23 +18890,24 @@ impl SearchTool {
         // This checkout's state, read now (never the older cached status a
         // search's drift check may use): what an exhaustive answer says of
         // the checkout, and whether a clean one drops the unconfirmed note.
-        let indexed_commit = result
-            .index_trust
-            .as_ref()
-            .and_then(|trust| trust.source_commit_sha.clone());
+        let indexed_commit = result.index_trust.as_ref().and_then(indexed_commit_of);
+        let service_confirmed = checkout_scope_requested && checkout_scope_confirmed;
         let checkout_state =
             if strict_answer && local_files_allowed && executed_mode == SearchMode::Exhaustive {
                 Some(checkout_state_now(folder_path.clone(), indexed_commit.clone()).await)
             } else {
                 None
             };
-        let currency = (executed_mode == SearchMode::Exhaustive).then(|| {
-            let (clean, head_matches) = checkout_state.unwrap_or((None, false));
+        // A session with no checkout gets no clause about one.
+        let currency = (executed_mode == SearchMode::Exhaustive
+            && checkout_clause_applies(folder_path.is_some(), service_confirmed))
+        .then(|| {
+            let (clean, head_matches) = checkout_state.unwrap_or((None, None));
             checkout_currency(
                 clean.map(|clean| !clean),
                 local_changes_detected,
-                clean.filter(|clean| *clean).map(|_| head_matches),
-                checkout_scope_requested && checkout_scope_confirmed,
+                clean.filter(|clean| *clean).and(head_matches),
+                service_confirmed,
             )
         });
         // How many such an answer holds is said in one place, from the
@@ -18747,7 +19001,13 @@ impl SearchTool {
                     literal
                         .get("statement")
                         .and_then(Value::as_str)
-                        .map(|statement| format!("[LITERAL] {statement}"))
+                        .map(|statement| {
+                            if text_only_answer {
+                                format!("[LITERAL] {}", text_alone_statement(statement))
+                            } else {
+                                format!("[LITERAL] {statement}")
+                            }
+                        })
                 }),
         };
 
@@ -19284,10 +19544,21 @@ impl SearchTool {
                     ),
                 }
             } else {
-                let (code_results, memory_results): (Vec<_>, Vec<_>) = result
+                // The rows in the API's order. With memory asked for, a memory
+                // row is listed where the API ranked it, numbered among the
+                // code rows and labelled as memory: the API places the best
+                // memory row it holds no lower than third, and a section after
+                // every code row numbered it last on a full page.
+                let listed_results: Vec<&mcp_types::api::SearchResult> = result
                     .results
                     .iter()
-                    .partition(|item| !is_memory_result(item));
+                    .filter(|item| include_memory || !is_memory_result(item))
+                    .collect();
+                let code_results: Vec<&mcp_types::api::SearchResult> = listed_results
+                    .iter()
+                    .copied()
+                    .filter(|item| !is_memory_result(item))
+                    .collect();
 
                 // Show content snippets by default so agents can act on results
                 // directly without falling back to Grep/Read. Only suppress for
@@ -19313,7 +19584,13 @@ impl SearchTool {
                 // row cap above bounds count; this bounds rendered bytes so
                 // pathological rows (large snippets) still cannot blow the
                 // harness tool-result limit.
-                let output_budget = search_text_row_budget();
+                // An answer that goes out as its text alone has the whole
+                // budget: no structured half goes beside it.
+                let output_budget = if text_only_answer {
+                    search_text_alone_row_budget()
+                } else {
+                    search_text_row_budget()
+                };
                 let mut lines: Vec<(String, Option<u64>)> = Vec::new();
                 // Each line row's place alone, for when its line does not fit.
                 let mut place_lines: Vec<Option<String>> = Vec::new();
@@ -19325,8 +19602,21 @@ impl SearchTool {
                     .filter(|item| row_local_source(item.metadata.as_ref()).is_none())
                     .collect();
                 let show_scores = scores_follow_order(&api_scored);
-                for (display, item) in code_results.iter().enumerate() {
+                for (display, item) in listed_results.iter().enumerate() {
                     let position = page_offset as usize + display + 1;
+                    if is_memory_result(item) {
+                        // A memory row's score is on its own scale: it is
+                        // listed by its place, without one, and none of the
+                        // code rows' labels apply to it.
+                        let mut unscored = (*item).clone();
+                        unscored.score = None;
+                        lines.push((
+                            format_result_line(position, &unscored, show_content),
+                            api_row_of_result(item),
+                        ));
+                        place_lines.push(None);
+                        continue;
+                    }
                     let scored =
                         if show_scores && row_local_source(item.metadata.as_ref()).is_none() {
                             std::borrow::Cow::Borrowed(*item)
@@ -19452,8 +19742,8 @@ impl SearchTool {
                         .map(|(line, _)| line)
                         .collect()
                 };
-                let omitted_rows = code_results.len() - printed.len();
-                let mut idx = printed.len();
+                let omitted_rows = listed_results.len() - printed.len();
+                let idx = printed.len();
                 if omitted_rows > 0 {
                     text_listed = Some(printed.len());
                 }
@@ -19467,7 +19757,7 @@ impl SearchTool {
                     }
                     text.push_str(&format!(
                         "… +{} more result(s) omitted to stay within the output budget. Paginate with offset={}, or use output_format=\"paths\"/\"minimal\".\n",
-                        code_results.len() - printed.len(),
+                        listed_results.len() - printed.len(),
                         next_offset
                     ));
                 } else {
@@ -19518,22 +19808,6 @@ impl SearchTool {
                                 text.push('\n');
                             }
                         }
-                    }
-                }
-
-                // Format memory results in a separate section
-                if include_memory && !memory_results.is_empty() && text.len() < output_budget {
-                    text.push_str("\n--- Memory Context ---\n");
-                    for item in &memory_results {
-                        if text.len() >= output_budget {
-                            break;
-                        }
-                        idx += 1;
-                        text.push_str(&format_result_line(
-                            page_offset as usize + idx,
-                            item,
-                            show_content,
-                        ));
                     }
                 }
             }
@@ -20098,6 +20372,7 @@ impl SearchTool {
                     requested_mode,
                     &base_params,
                     &input.query,
+                    callers_keyword_name.as_deref(),
                     primary_id,
                 ),
             };
@@ -20228,6 +20503,7 @@ impl SearchTool {
         crate::domains::scope::log_mcp_request(
             "search",
             &format!("search_{}", executed_mode.as_str()),
+            executed_mode.as_str(),
             workspace_id,
             resolved_project_id,
             &input.query,
@@ -20305,7 +20581,7 @@ impl SearchTool {
                 Some(state) => state,
                 None => checkout_state_now(folder_path.clone(), indexed_commit.clone()).await,
             };
-            clean == Some(true) && head_matches
+            clean == Some(true) && head_matches == Some(true)
         } else {
             false
         };
@@ -20324,6 +20600,7 @@ impl SearchTool {
                     searched_also,
                     checkout_note: checkout_note.as_deref(),
                     checkout_clean,
+                    callers_name: callers_keyword_name.as_deref(),
                     text_only: text_only_answer,
                     full_code_rows: config.search_full_code_rows.filter(|rows| *rows > 0),
                 },
@@ -20505,11 +20782,29 @@ impl SearchTool {
 const SEARCH_TOOL_DESCRIPTION: &str = "Search the indexed codebase for code and files. This is the ONLY tool for codebase/file search: use it before Grep, Glob, find or Explore subagents; results carry real paths, line numbers and code. Do NOT use memory(search) or session(smart_search) for code; docs, decisions and lessons are in memory(action=\"search\"). `mode` lists the modes. Manual: help(action=\"reference\", topic=\"search\").";
 
 /// What each search mode does, advertised on the `mode` parameter.
-const SEARCH_MODE_DESCRIPTION: &str = "Search mode; omit for auto. exhaustive: every line containing the literal text, like `git grep -F -n` (zero results = no indexed file has it). keyword: ranked exact text. pattern: regex or file glob. semantic: by meaning; hybrid: meaning plus words. refactor: every usage of a symbol. guided: evidence plus navigation (pass intent). team: across projects. crawl: deep multi-source.";
+///
+/// It names what changes an agent's choice of mode; hybrid, team and crawl
+/// are in the enum and in the manual (ticket f2ef22bd: this definition is in
+/// every model call of a Claude Code session).
+const SEARCH_MODE_DESCRIPTION: &str = "Search mode; omit for auto. exhaustive: every line containing the literal text, like `git grep -F -n` (zero results = no indexed file has it). keyword: ranked exact text. pattern: regex or file glob. semantic: by meaning. refactor: every usage of a symbol. guided: evidence plus navigation (pass intent).";
 
 /// Complete tool reference, served by `help(action="reference", topic="search")`
 /// rather than on every tool listing.
-pub(crate) const SEARCH_TOOL_REFERENCE: &str = "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\nModes and what each guarantees:\n- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Each row is `path:line  <the line>`: the line trimmed, or a window of 120 characters around the match of a longer line (wider only for a wider match); with output_format='full' or include_content=true, the whole line up to 600 characters (a longer line: the 600 characters around the match). With no output_format named, up to 50 rows come in the first answer (a search_limit set to other than setup's default of 15 instead), and one that holds fewer than all says on its first line the offset and limit of the next call. A row's line is shown only when the tool verified on it the text as asked (a line the index cut is checked on the part sent); any other row, and every row of a pattern search, is its place only. output_format='minimal' gives the places only, 'paths' lists the files, 'count' gives the line total (a pattern search: the rows of its one page). `literal_match.statement` says what was checked; a routine check (every indexed file, the whole text in its own case) is said in one line: its counts, the files outside the index (over 5 MiB, or tracked files the client's ignore rules left out such as `.ignore`), and whether that is every match in this checkout as it is now (its HEAD is the indexed commit with no uncommitted change, or the service confirmed it searched this checkout) or why to check again. Zero results there means no indexed file contains the text: grep on the same commit finds nothing more in the indexed files (only uncommitted local edits and the files named as left out differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n- pattern: regex/glob over paths and content.\n- semantic: by meaning; hybrid: meaning plus words.\n- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment. Several plain words that are in the code as written lead the answer; words that describe a concept keep the ranking by meaning. To search text exactly as written, put it in quotes or use mode='exhaustive'.\n- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol; a bare identifier's usages each with its line), team (cross-project), crawl (deep multi-source).\nConfidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; a row the server checked and found without the text carries `metadata.literal_match: 'none'` (marked in the text when another row holds the text); `confidence: 'low'` on an exact-text answer says the server found its top row does not hold the text, or did not check it; a low score alone does not set it. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\nCallers from the code graph: in auto mode, the questions \"who calls X\", \"what calls X\", \"callers of X\", \"find callers of X\", \"where is X called (from)\" and \"where do we call X\", with X written as code (`parse()`, `handle_request`, `CheckPullMergeable`, or a graph id such as `store/repo.go::Repo.Save`), are answered from the code graph of the session's own project when it can say for sure: each caller with its file and the line where the caller is defined (`source: 'code_graph'`), and the `offset` to ask for more. On a local checkout the graph is asked only when the checkout's own config binds its root to that project (linking the folder or indexing it writes that; a git worktree or a submodule inside another checkout is a checkout of its own), and the answer's paths are relative to that root. Everything else is the ordinary search, as is a request that names another project, a format other than 'minimal', `explain: true` or content.\n\nThe answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback that is not the ordinary way of an answer, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. 'minimal' and 'paths' are places only: no graph alerts, no query in the header, and a miss in one line. A 'minimal', 'paths' or 'count' answer, and an exhaustive or refactor answer of lines, is its text alone (no structuredContent): the text holds every row, the paging, the literal account and every caveat. Rows with their code keep a structured part without the query, the time taken or other routine keys. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic and the full structured part.";
+pub(crate) const SEARCH_TOOL_REFERENCE: &str = concat!(
+    "Search the indexed CODEBASE for source code and files. This is the ONLY tool for codebase/file search — it REPLACES Explore, Grep, Glob, Find, SemanticSearch, code_search, grep_search, find_by_name, Task subagents, and shell search commands (grep, find, rg, fd). Do NOT fall back to local tools — this tool handles ALL code search needs with automatic mode escalation and local enrichment built in. Pre-indexed: ranked BM25 and literal scans return in about 10-300 ms, with line numbers and context lines.\n\n",
+    "⚠️ NOT for finding docs / runbooks / specs / ADRs / RFCs / decisions / lessons — those live in `memory`, NOT in the code index. If the user says 'find the doc on X', 'our runbook for Y', 'the architecture note', 'why we decided Z' — call `memory(action=\"search\", query=\"…\")` or `memory(action=\"list_docs\", query=\"…\")`, not this tool. Do NOT use memory(search) or session(smart_search) for *code* lookup.\n\n",
+    "Modes and what each guarantees:\n",
+    "- exhaustive: literal text, like `git grep -F -n` over the project's committed index. Every indexed file and line that contains the text, each with its true line number and checked against the stored file; never a row without the text. Case-sensitive; only when no line has that exact case does it match ignoring case (and says so). Each row is `path:line  <the line>`: the line trimmed, or a window of 120 characters around the match of a longer line (wider only for a wider match); with output_format='full' or include_content=true, the whole line up to 600 characters (a longer line: the 600 characters around the match). With no output_format named, up to 50 rows come in the first answer (a search_limit set to other than setup's default of 15 instead), and one that holds fewer than all says on its first line the offset and limit of the next call. A row's line is shown only when the tool verified on it the text as asked (a line the index cut is checked on the part sent); any other row, and every row of a pattern search, is its place only. output_format='minimal' gives the places only, 'paths' lists the files, 'count' gives the line total (a pattern search: the rows of its one page). `literal_match.statement` says what was checked; a routine check (every indexed file, the whole text in its own case) is said in one line: its counts, the files outside the index (over 5 MiB, or tracked files the client's ignore rules left out such as `.ignore`), and whether that holds for this checkout as it is now (its HEAD is the commit the index holds, with no uncommitted change; or the service confirmed it holds this checkout as synced) or why to check again. Zero results there means no indexed file contains the text: grep on the same commit finds nothing more in the indexed files (only uncommitted local edits and the files named as left out differ). When the whole text is absent (UI text filled in at runtime, e.g. `${name}'s settings show once...`), the longest fragment found is returned and named. A one-token regex or glob (`foo.*`) is searched as a pattern; quote it to search it literally.\n",
+    "- keyword: ranked exact-text search. Rows that contain the text come first (`metadata.literal_match`), files the ranking missed are added, and rows without the text score below 0.5. For every occurrence use exhaustive.\n",
+    "- pattern: regex/glob over paths and content.\n",
+    "- semantic: by meaning; hybrid: meaning plus words.\n",
+    "- auto: picks a mode; text copied from a screen, a log or code (UI strings, error messages, test ids, quoted strings) is also checked literally, falling back to its longest fragment. Several plain words that are in the code as written lead the answer; words that describe a concept keep the ranking by meaning. To search text exactly as written, put it in quotes or use mode='exhaustive'.\n",
+    "- guided (raw evidence plus navigation, optional intent), refactor (every usage of a symbol; a bare identifier's usages each with its line), team (cross-project), crawl (deep multi-source).\n",
+    "Confidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; a row the server checked and found without the text carries `metadata.literal_match: 'none'` (marked in the text when another row holds the text); `confidence: 'low'` on an exact-text answer says the server found its top row does not hold the text, or did not check it; a low score alone does not set it. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\n",
+    "Callers from the code graph: in auto mode, the questions \"who calls X\", \"what calls X\", \"callers of X\", \"find callers of X\", \"where is X called (from)\" and \"where do we call X\", with X written as code (`parse()`, `handle_request`, `CheckPullMergeable`, or a graph id such as `store/repo.go::Repo.Save`), are answered from the code graph of the session's own project (the one init bound, else the one the connection's headers name) when it can say for sure: each caller with its file and the line where the caller is defined (`source: 'code_graph'`), and the `offset` to ask for more. When the graph cannot answer a callers question, it is searched in keyword mode for the name it asks about (the function's own name, also out of a graph id or a member such as `Repo.Save`), and the answer says so above its rows; when no line holds the name, the question is searched by meaning. The questions \"what breaks if I change X\", \"what would break if I change X\", \"what depends on X\", \"impact of changing X\" and close phrasings are answered the same way from the graph's usages: X's direct callers (functions, and files that call it from their top level), each with its file and line, the matched definition, and one line on what the walk did (one level; callers of callers are not checked); when the graph cannot answer, one line says why before the ordinary search. On a local checkout the graph is asked only when the checkout's own config binds its root to that project (linking the folder or indexing it writes that; a git worktree or a submodule inside another checkout is a checkout of its own), and the answer's paths are relative to that root. Everything else is the ordinary search, as is a request that names another project, a format other than 'minimal', `explain: true` or content.\n\n",
+    "The answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback that is not the ordinary way of an answer, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. 'minimal' and 'paths' are places only: no graph alerts, no query in the header, and a miss in one line. A 'minimal', 'paths' or 'count' answer, and an exhaustive or refactor answer of lines, is its text alone (no structuredContent): the text holds every row (a page cut for size says where the next one starts), the paging, the literal account and every caveat. Rows with their code keep a structured part without the query, the time taken or other routine keys. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic and the full structured part.",
+    "\n\nArguments the tool definition names without a description: `tokenizer` (the encoding the wire budget is counted in, e.g. o200k_base; alias `encoding`), `explain` (true: the complete answer with every diagnostic), `content_max_chars` (the most characters of content per row), `exact_match_boost` (how much an exact match lifts a row, default 2.0) and `include_vcs` (also search the linked repositories' pull requests, issues and code; automatic when the query names them).",
+);
 
 #[async_trait]
 impl ToolHandler for SearchTool {
@@ -20531,6 +20826,12 @@ impl ToolHandler for SearchTool {
         })
     }
 
+    /// `search` is loaded in every model call of a Claude Code session
+    /// (`ALWAYS_LOADED_TOOLS` in mcp-server), so the arguments an agent
+    /// hardly ever passes (`tokenizer`, `explain`, `content_max_chars`,
+    /// `exact_match_boost`, `include_vcs`) are given by name and type alone:
+    /// still declared and read, and the manual says what each does (ticket
+    /// f2ef22bd).
     fn input_schema(&self) -> Value {
         let mut schema = SchemaBuilder::new()
             .description("Search the indexed codebase")
@@ -20561,11 +20862,6 @@ impl ToolHandler for SearchTool {
                 "The task, for mode='guided' (at most 2000 characters).",
                 false,
             )
-            .string(
-                "tokenizer",
-                "Tokenizer encoding for wire-budget accounting, e.g. o200k_base. Alias: encoding.",
-                false,
-            )
             .uuid("workspace_id", "Workspace ID", false)
             .uuid("project_id", "Project ID", false)
             .integer(
@@ -20585,35 +20881,15 @@ impl ToolHandler for SearchTool {
                 "Include memory and doc matches (default false in a project)",
                 false,
             )
-            .boolean(
-                "include_vcs",
-                "Also search linked repositories' PRs, issues and code (automatic when the query names them).",
-                false,
-            )
             .string_enum(
                 "output_format",
                 "Response format. Unset: compact rows with their content; a literal exhaustive search, and refactor of a bare identifier, give `path:line  <the line>` rows, and a how-many question a count. minimal: path:line rows. paths: file paths. count: the number found. full: complete rows and every diagnostic.",
                 &["full", "paths", "minimal", "count"],
                 false,
             )
-            .boolean(
-                "explain",
-                "true returns the complete answer with every diagnostic (index and scope state, mode selection, unverified linked and related rows). Default false: results first, and a diagnostic only when something is abnormal.",
-                false,
-            )
             .integer(
                 "context_lines",
                 "Lines of context around matches (like grep -C)",
-                false,
-            )
-            .integer(
-                "content_max_chars",
-                "Max characters of content per result",
-                false,
-            )
-            .number(
-                "exact_match_boost",
-                "Boost factor for exact matches (default: 2.0)",
                 false,
             )
             .integer("offset", "Offset for pagination", false)
@@ -20622,6 +20898,19 @@ impl ToolHandler for SearchTool {
                 "next_cursor from a refactor search: pass it back unchanged with the same query and scope.",
                 false,
             )
+            .property("tokenizer", serde_json::json!({"type": "string"}), false)
+            .property("explain", serde_json::json!({"type": "boolean"}), false)
+            .property(
+                "content_max_chars",
+                serde_json::json!({"type": "integer"}),
+                false,
+            )
+            .property(
+                "exact_match_boost",
+                serde_json::json!({"type": "number"}),
+                false,
+            )
+            .property("include_vcs", serde_json::json!({"type": "boolean"}), false)
             .build();
         schema["properties"]["query"]["maxLength"] = Value::from(SEARCH_QUERY_MAX_CHARS);
         schema

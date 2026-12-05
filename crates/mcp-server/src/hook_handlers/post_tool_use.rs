@@ -792,16 +792,16 @@ fn start_local_background_index(scope: &LocalIndexScope, cwd: &str, selection_ca
         &mcp_client::IngestRootOptions::from_env(),
     ) {
         Ok(assessment) => {
-            for warning in assessment.warnings {
+            for kind in assessment.warning_kinds {
                 tracing::warn!(
-                    "local background index root warning for {}: {}",
-                    scope.folder_path,
-                    warning
+                    path_chars = scope.folder_path.chars().count(),
+                    kind,
+                    "local background index root warning"
                 );
             }
         }
         Err(rejection) => {
-            tracing::debug!("skipping local background index: {}", rejection.message());
+            tracing::debug!("skipping local background index: {}", rejection.log_text());
             return;
         }
     }

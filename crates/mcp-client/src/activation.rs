@@ -362,7 +362,7 @@ fn load_or_create_state_at(path: &Path) -> InstallationState {
             Err(error) => {
                 tracing::warn!(
                     %error,
-                    path = %path.display(),
+                    file = %path.file_name().unwrap_or_default().to_string_lossy(),
                     "installation state is unreadable; preserving it and using ephemeral runtime metadata"
                 );
                 new_installation_state()
@@ -375,7 +375,7 @@ fn load_or_create_state_at(path: &Path) -> InstallationState {
         Err(error) => {
             tracing::warn!(
                 %error,
-                path = %path.display(),
+                file = %path.file_name().unwrap_or_default().to_string_lossy(),
                 "installation state lock is unavailable; using ephemeral runtime metadata"
             );
             return new_installation_state();
@@ -387,7 +387,7 @@ fn load_or_create_state_at(path: &Path) -> InstallationState {
         Err(error) => {
             tracing::warn!(
                 %error,
-                path = %path.display(),
+                file = %path.file_name().unwrap_or_default().to_string_lossy(),
                 "installation state is unreadable; preserving it and using ephemeral runtime metadata"
             );
             return new_installation_state();

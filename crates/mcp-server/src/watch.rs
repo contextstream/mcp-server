@@ -631,7 +631,24 @@ fn hosted_refresh_ack_detail(result: &Value, summary: &Value) -> Option<&'static
     }
 }
 
-fn hosted_refresh_ingest_params(target: &WatchTarget, force: bool) -> IngestLocalParams {
+/// The refresh requests a person made: `project(action="index"|"ingest_local")`
+/// through the hosted MCP. A forced one asks the server to rebuild unchanged
+/// files; a forced refresh made for any other reason (a sync bridge's first
+/// refresh of a checkout, `bridge.enrollment`) only scans the checkout
+/// completely.
+fn refresh_rebuilds_unchanged(claim: &SyncBridgeRefreshClaim) -> bool {
+    let asked = matches!(
+        claim.reason.as_deref(),
+        Some("project.index" | "project.ingest_local")
+    );
+    claim.force && asked
+}
+
+fn hosted_refresh_ingest_params(
+    target: &WatchTarget,
+    force: bool,
+    rebuild_unchanged: bool,
+) -> IngestLocalParams {
     IngestLocalParams {
         path: target.folder_path.clone(),
         workspace_id: target.workspace_id,
@@ -647,6 +664,7 @@ fn hosted_refresh_ingest_params(target: &WatchTarget, force: bool) -> IngestLoca
         background: Some(true),
         origin: Some("hosted_refresh".to_string()),
         reroot: None,
+        rebuild_unchanged: Some(rebuild_unchanged),
     }
 }
 
@@ -720,8 +738,9 @@ async fn process_hosted_refresh_claim(
         }
     });
 
+    let rebuild_unchanged = refresh_rebuilds_unchanged(&claim);
     let result = client
-        .ingest_local(hosted_refresh_ingest_params(&target, claim.force))
+        .ingest_local(hosted_refresh_ingest_params(&target, claim.force, rebuild_unchanged))
         .await;
     let _ = done_tx.send(true);
     let _ = renewal.await;
@@ -1385,6 +1404,7 @@ fn watch_ingest_params(target: &WatchTarget) -> IngestLocalParams {
         background: Some(true),
         origin: Some(WATCH_ORIGIN.to_string()),
         reroot: None,
+        rebuild_unchanged: None,
     }
 }
 
@@ -3132,7 +3152,7 @@ mod tests {
             project_id: pid_a(),
             workspace_id: Some(ws()),
         };
-        let params = hosted_refresh_ingest_params(&target, true);
+        let params = hosted_refresh_ingest_params(&target, true, false);
 
         assert_eq!(params.path, target.folder_path);
         assert_eq!(params.project_id, Some(target.project_id));
@@ -3142,6 +3162,31 @@ mod tests {
         assert_eq!(params.background, Some(true));
         assert_eq!(params.origin.as_deref(), Some("hosted_refresh"));
         assert_eq!(params.reroot, None);
+        assert_eq!(params.rebuild_unchanged, Some(false));
+    }
+
+    // A forced `project(action="index"|"ingest_local")` through the hosted MCP
+    // asks the server to rebuild unchanged files; a sync bridge's first
+    // refresh of a checkout is forced only to scan it completely, and must not
+    // make the account pay to embed the whole checkout again.
+    #[test]
+    fn only_a_forced_refresh_a_person_asked_for_rebuilds_unchanged_files() {
+        let claim = |force: bool, reason: Option<&str>| SyncBridgeRefreshClaim {
+            request_id: "request-1".to_string(),
+            checkout_id: "checkout-v1:44444444-4444-4444-8444-444444444444".to_string(),
+            project_id: pid_a(),
+            workspace_id: ws(),
+            lease_token: "lease-1".to_string(),
+            force,
+            reason: reason.map(str::to_string),
+            expires_at: None,
+        };
+        assert!(refresh_rebuilds_unchanged(&claim(true, Some("project.index"))));
+        assert!(refresh_rebuilds_unchanged(&claim(true, Some("project.ingest_local"))));
+        assert!(!refresh_rebuilds_unchanged(&claim(true, Some("bridge.enrollment"))));
+        assert!(!refresh_rebuilds_unchanged(&claim(true, None)));
+        assert!(!refresh_rebuilds_unchanged(&claim(false, Some("project.index"))));
+        assert!(!refresh_rebuilds_unchanged(&claim(true, Some("search.checkout_scope_refresh"))));
     }
 
     #[test]

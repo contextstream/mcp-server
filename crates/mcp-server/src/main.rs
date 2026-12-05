@@ -555,7 +555,8 @@ enum Commands {
         #[arg(long)]
         path: Option<String>,
 
-        /// Force re-ingest all files, even if unchanged
+        /// Rebuild every file, even if unchanged: each is re-embedded and
+        /// charged as a changed file. A newer copy another machine wrote is kept.
         #[arg(long)]
         force: bool,
 

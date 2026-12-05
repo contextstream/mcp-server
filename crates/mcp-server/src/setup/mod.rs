@@ -6787,6 +6787,7 @@ pub async fn index_project(
         background: Some(true),
         origin: Some("setup_wizard".to_string()),
         reroot: None,
+        rebuild_unchanged: None,
     };
 
     let result = client
@@ -7078,6 +7079,7 @@ pub async fn index_project_background(
             background: Some(true),
             origin: background_worker_origin(),
             reroot: None,
+            rebuild_unchanged: None,
         })
         .await?;
 

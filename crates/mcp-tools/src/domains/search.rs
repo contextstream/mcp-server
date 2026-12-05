@@ -12112,8 +12112,18 @@ fn literal_account_is_routine(literal: &Value) -> bool {
             .get("regex_not_run")
             .is_none_or(|reason| reason.is_null())
         && match literal.get("routine").and_then(Value::as_bool) {
-            // The API says whether its statement is the routine wording.
-            Some(routine) => routine,
+            // The API says whether its statement is the routine wording; the
+            // statement must still begin with it, so a cut to the counts
+            // can keep whatever it says past it ([`literal_statement_extra`]).
+            Some(routine) => {
+                routine
+                    && literal
+                        .get("statement")
+                        .and_then(Value::as_str)
+                        .is_some_and(|statement| {
+                            routine_wording_rest(statement.trim(), literal).is_some()
+                        })
+            }
             // An API that does not say: its sentences are matched.
             None => literal
                 .get("statement")
@@ -12128,6 +12138,14 @@ fn literal_account_is_routine(literal: &Value) -> bool {
 /// one of the API's row notes) or the absence; then, optionally, the
 /// sentence on files over 5 MiB. Any other wording is not routine.
 fn literal_statement_is_routine(statement: &str, literal: &Value) -> bool {
+    routine_wording_rest(statement, literal)
+        .is_some_and(|rest| rest.is_empty() || left_out_sentence_is_routine(rest))
+}
+
+/// What a statement says past the API's routine wording (the coverage
+/// sentence, then the counts with a row note, or the absence), trimmed;
+/// `None` when it does not begin with that wording.
+fn routine_wording_rest<'a>(statement: &'a str, literal: &Value) -> Option<&'a str> {
     const COVERAGE: &str = "Every committed indexed file was checked, like `git grep -F -n`. ";
     const ABSENCE: &str = "No indexed file contains this text, exactly or ignoring case.";
     const ROW_NOTES: &[&str] = &[
@@ -12135,35 +12153,20 @@ fn literal_statement_is_routine(statement: &str, literal: &Value) -> bool {
         "one row per matching line, with its true line number.",
         "one path per file, without line numbers (output_format=minimal gives each matching line with its number).",
     ];
-    let Some(body) = statement.strip_prefix(COVERAGE) else {
-        return false;
-    };
+    let body = statement.strip_prefix(COVERAGE)?;
     let found = literal.get("found").and_then(Value::as_bool) == Some(true);
     let rest = if found {
-        let (Some(lines), Some(files)) = (
-            literal.get("lines").and_then(Value::as_i64),
-            literal.get("files").and_then(Value::as_i64),
-        ) else {
-            return false;
-        };
+        let lines = literal.get("lines").and_then(Value::as_i64)?;
+        let files = literal.get("files").and_then(Value::as_i64)?;
         let counted = format!(
             "{lines} line(s) in {files} file(s) contain the text exactly (case-sensitive); "
         );
-        let Some(rest) = body.strip_prefix(counted.as_str()) else {
-            return false;
-        };
-        match ROW_NOTES.iter().find_map(|note| rest.strip_prefix(note)) {
-            Some(rest) => rest,
-            None => return false,
-        }
+        let rest = body.strip_prefix(counted.as_str())?;
+        ROW_NOTES.iter().find_map(|note| rest.strip_prefix(note))?
     } else {
-        match body.strip_prefix(ABSENCE) {
-            Some(rest) => rest,
-            None => return false,
-        }
+        body.strip_prefix(ABSENCE)?
     };
-    let rest = rest.trim();
-    rest.is_empty() || left_out_sentence_is_routine(rest)
+    Some(rest.trim())
 }
 
 /// Whether a sentence is the API's line on files over 5 MiB that are never
@@ -12205,6 +12208,25 @@ fn literal_not_searched(statement: &str) -> Option<String> {
     (!sentence.is_empty()).then(|| sentence.to_string())
 }
 
+/// What a routine account's statement says past the routine wording and its
+/// lines on what lies outside the index, as the API wrote it: a note the cut
+/// to the counts keeps (a routine flag never drops a sentence the tool does
+/// not know as routine wording).
+fn literal_statement_extra(statement: &str, literal: &Value) -> Option<String> {
+    let rest = routine_wording_rest(statement.trim(), literal)?;
+    let mut extra = Vec::new();
+    let mut left = rest;
+    while !left.is_empty() {
+        let end = left.find(". ").map_or(left.len(), |dot| dot + 1);
+        let sentence = left[..end].trim();
+        if !sentence.is_empty() && !left_out_sentence_is_routine(sentence) {
+            extra.push(sentence);
+        }
+        left = left[end..].trim_start();
+    }
+    (!extra.is_empty()).then(|| extra.join(" "))
+}
+
 /// A routine literal account of a `minimal` or `paths` answer: its counts
 /// and what lies outside the index, without the statement (the text says it
 /// in one line, [`places_literal_line`]). Any other account is kept whole.
@@ -12214,12 +12236,14 @@ fn places_literal_match(mut compact: Value, literal: &Value) -> Value {
     }
     if let Some(object) = compact.as_object_mut() {
         let statement = object.remove("statement");
-        if let Some(sentence) = statement
-            .as_ref()
-            .and_then(Value::as_str)
-            .and_then(literal_not_searched)
-        {
+        let statement = statement.as_ref().and_then(Value::as_str);
+        if let Some(sentence) = statement.and_then(literal_not_searched) {
             object.insert("not_searched".to_string(), Value::from(sentence));
+        }
+        if let Some(note) =
+            statement.and_then(|statement| literal_statement_extra(statement, literal))
+        {
+            object.insert("note".to_string(), Value::from(note));
         }
     }
     compact
@@ -12245,9 +12269,11 @@ fn places_literal_line(compact: &Value) -> String {
         (None, None) => "Indexed files contain the text".to_string(),
     };
     let mut line = format!("[LITERAL] {counted}; every indexed file was checked.");
-    if let Some(sentence) = compact.get("not_searched").and_then(Value::as_str) {
-        line.push(' ');
-        line.push_str(sentence);
+    for key in ["not_searched", "note"] {
+        if let Some(sentence) = compact.get(key).and_then(Value::as_str) {
+            line.push(' ');
+            line.push_str(sentence);
+        }
     }
     line
 }
@@ -12267,9 +12293,11 @@ fn places_no_results_text(
     match absence {
         Some(compact) => {
             line.push_str(": no indexed file has it.");
-            if let Some(sentence) = compact.get("not_searched").and_then(Value::as_str) {
-                line.push(' ');
-                line.push_str(sentence);
+            for key in ["not_searched", "note"] {
+                if let Some(sentence) = compact.get(key).and_then(Value::as_str) {
+                    line.push(' ');
+                    line.push_str(sentence);
+                }
             }
         }
         None => line.push('.'),

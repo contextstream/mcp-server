@@ -13,7 +13,9 @@ import struct
 import sys
 import tempfile
 import unittest
+import urllib.error
 import urllib.parse
+import argparse
 from pathlib import Path
 from unittest import mock
 
@@ -749,6 +751,57 @@ class TheBucketsFormerNames(unittest.TestCase):
             with self.subTest(command=command), mock.patch.object(release, "cmd_bucket_probe") as probe:
                 self.assertEqual(release.main([command]), 0)
                 probe.assert_called_once()
+
+
+class TheBucketsSecretsStaySecretAndComeFirst(unittest.TestCase):
+    """MCP_RELEASE_BUCKET_URL is a secret, and it names the storage host. A bucket request that failed four times said
+    so with the whole URL, the base included; and publish read the bucket's secrets only after it pushed the tag, so
+    a missing one failed with the tag out and nothing else published."""
+
+    BASE = "https://secret-host.example.invalid/the-bucket"
+    SECRETS = {"MCP_RELEASE_BUCKET_URL": BASE, "MCP_RELEASE_BUCKET_ACCESS_KEY_ID": "key-id",
+               "MCP_RELEASE_BUCKET_SECRET_ACCESS_KEY": "key"}
+
+    def test_a_failing_bucket_request_names_its_key_and_status_never_the_bucket_url(self):
+        def unavailable(request, timeout=None):
+            raise urllib.error.HTTPError(request.full_url, 503, "Service Unavailable", {}, io.BytesIO(b""))
+
+        with mock.patch.dict(release.os.environ, self.SECRETS, clear=True), \
+                mock.patch.object(release.urllib.request, "urlopen", unavailable), \
+                mock.patch.object(release.time, "sleep", lambda seconds: None):
+            with self.assertRaises(release.Refused) as refused:
+                release.Bucket().get("mcp/latest/version.json")
+        message = str(refused.exception)
+        self.assertNotIn("secret-host", message)
+        self.assertNotIn("the-bucket", message)
+        self.assertIn("mcp/latest/version.json", message)
+        self.assertIn("503", message)
+
+    def test_a_missing_bucket_secret_fails_before_the_tag_is_pushed(self):
+        for missing in self.SECRETS:
+            with self.subTest(missing=missing):
+                environment = {**self.SECRETS, "MCP_RELEASE_GITHUB_TOKEN": "t", "MCP_RELEASE_NPM_TOKEN": "n"}
+                del environment[missing]
+                tagged = []
+                args = argparse.Namespace(dist="dist", version="1.0.31", commit=HEAD, mode="release")
+                with mock.patch.dict(release.os.environ, environment, clear=True), \
+                        mock.patch.object(release.contract, "verify_release_files", lambda *args: None), \
+                        mock.patch.object(release.subprocess, "run", lambda *args, **kwargs: _Done(stdout=HEAD + "\n")), \
+                        mock.patch.object(release, "changelog_section", lambda *args: "notes"), \
+                        mock.patch.object(release, "npm_document", lambda: {"versions": {}}), \
+                        mock.patch.object(release, "ensure_tag", lambda *args: tagged.append(args)):
+                    with self.assertRaises(release.Refused) as refused:
+                        release.cmd_publish(args)
+                self.assertEqual(tagged, [], "the tag was pushed before the bucket's secrets were read")
+                self.assertIn(missing + " is not set", str(refused.exception))
+
+    def test_a_bucket_url_that_is_not_https_is_refused_without_showing_it(self):
+        with mock.patch.dict(release.os.environ, {**self.SECRETS, "MCP_RELEASE_BUCKET_URL": "http://plain.example.invalid/b"},
+                             clear=True):
+            with self.assertRaises(release.Refused) as refused:
+                release.Bucket()
+        self.assertIn("MCP_RELEASE_BUCKET_URL", str(refused.exception))
+        self.assertNotIn("plain.example.invalid", str(refused.exception))
 
 
 class LatestFilesAreNeverCached(unittest.TestCase):

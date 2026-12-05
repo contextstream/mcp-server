@@ -33,7 +33,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 DEFAULT_API_URL = "https://api.contextstream.io"
 USER_AGENT = f"contextstream-coach-kit/{VERSION} (codex-cloud)"
 COACH = "/api/v1/coach"
@@ -128,13 +128,14 @@ _NO_NETWORK_TEXT = (
 )
 
 
-def classify_network_error(url: str, err: BaseException) -> CoachError:
+def classify_network_error(url: str, err: BaseException, shown: str | None = None) -> CoachError:
     """A transport failure as a CoachError: no network at all (exit 6), the host
-    blocked by the environment's allowlist, or anything else (exit 5)."""
+    blocked by the environment's allowlist, or anything else (exit 5). `shown`
+    names the host in the message instead of the URL's own."""
     reason = getattr(err, "reason", err)
     text = str(reason)
     low = text.lower()
-    host = _host(url)
+    host = shown or _host(url)
     if "tunnel connection failed" in low:
         return CoachError(
             f"[COACH_NOT_SAVED] The network blocked {host} ({text}). In Codex Cloud, allow "
@@ -487,60 +488,155 @@ def carried_items(job: str, items: list[str]) -> list[dict]:
     return carried
 
 
-def put_file(url: str, data: bytes, headers: dict, sleep=time.sleep) -> None:
-    """PUT the bytes to the presigned link with exactly its headers (no API key)."""
-    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=_ssl_context()))
-    attempts = len(RETRY_DELAYS) + 1
-    for attempt in range(attempts):
-        req = urllib.request.Request(url, data=data, headers=dict(headers), method="PUT")
+OWN_DOMAIN = "contextstream.io"
+STORAGE_WORDS = "ContextStream's file storage"
+
+
+def is_own_host(url: str, api_base: str) -> bool:
+    """Whether `url` is on ContextStream's own host: the API's, or contextstream.io."""
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return bool(host) and (host == (urllib.parse.urlsplit(api_base).hostname or "").lower()
+                           or host == OWN_DOMAIN or host.endswith("." + OWN_DOMAIN))
+
+
+def upload_label(url: str, api_base: str) -> str:
+    """How an upload's host is named to the person: by name when it is ours,
+    else only as ContextStream's file storage (no other host is ever printed)."""
+    return _host(url) if is_own_host(url, api_base) else STORAGE_WORDS
+
+
+class Uploader:
+    """Sends a file to the upload link the API answered, with exactly its
+    headers and never the API key: in one PUT, or, when the API gave a part
+    size and the file is larger, in parts of exactly that size (start, each
+    part, complete). Each request is retried on network failures and
+    429/502/503/504; a part sent again replaces itself."""
+
+    def __init__(self, url: str, label: str, own: bool, sleep=time.sleep):
+        self.url = url
+        self.label = label
+        self.own = own
+        self.sleep = sleep
+        self.opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=_ssl_context()))
+
+    def _refused(self, status: int, payload: bytes) -> CoachError:
+        detail = ""
+        if self.own:
+            code, text, _ = error_parts(_decode(payload))
+            detail = f": {text or code}" if (text or code) else ""
+        return CoachError(f"[COACH_NOT_SAVED] The upload to {self.label} was refused (HTTP {status}{detail}).")
+
+    def send(self, method: str, query: str, data: bytes, headers: dict):
+        """One request to the link, retried; the decoded JSON answer (or None)."""
+        url = self.url + (("&" if "?" in self.url else "?") + query if query else "")
+        headers = {"User-Agent": USER_AGENT, **headers}
+        attempts = len(RETRY_DELAYS) + 1
+        for attempt in range(attempts):
+            req = urllib.request.Request(url, data=data, headers=dict(headers), method=method)
+            try:
+                with self.opener.open(req, timeout=300) as resp:
+                    payload = resp.read()
+                    if resp.status in (200, 201, 204):
+                        return _decode(payload)
+                    raise self._refused(resp.status, payload)
+            except urllib.error.HTTPError as err:
+                if err.code in RETRY_STATUSES and attempt < attempts - 1:
+                    self.sleep(RETRY_DELAYS[attempt])
+                    continue
+                raise self._refused(err.code, err.read()) from None
+            except _TRANSPORT_ERRORS as err:
+                if attempt < attempts - 1:
+                    self.sleep(RETRY_DELAYS[attempt])
+                    continue
+                classified = classify_network_error(url, err, self.label)
+                if classified.exit_code == EXIT_NO_NETWORK:
+                    raise classified from None
+                reason = f" ({getattr(err, 'reason', err)})" if self.own else ""
+                where = (f"allow {self.label} in the Codex environment's internet access" if self.own
+                         else "try again later")
+                raise CoachError(
+                    f"[COACH_NOT_SAVED] Can't reach {self.label} for the upload{reason}. Files over "
+                    f"{INLINE_MEDIA_LIMIT // (1024 * 1024)} MiB go there: {where}, or send a smaller file.",
+                    EXIT_NETWORK) from None
+        raise CoachError("[COACH_NOT_SAVED] The upload failed.")
+
+    def put_whole(self, data: bytes, headers: dict) -> None:
+        self.send("PUT", "", data, headers)
+
+    def put_parts(self, path: pathlib.Path, size: int, part_bytes: int) -> None:
+        count = -(-size // part_bytes)
+        started = self.send("POST", "uploads", b"", {}) or {}
+        upload_id = started.get("upload_id") if isinstance(started, dict) else None
+        if not upload_id:
+            raise CoachError(f"[COACH_NOT_SAVED] {self.label} did not start the upload.")
+        where = "upload_id=" + urllib.parse.quote(str(upload_id), safe="")
         try:
-            with opener.open(req, timeout=300) as resp:
-                if resp.status in (200, 201, 204):
-                    return
-                raise CoachError(f"[COACH_NOT_SAVED] The upload returned HTTP {resp.status}.")
-        except urllib.error.HTTPError as err:
-            if err.code in RETRY_STATUSES and attempt < attempts - 1:
-                sleep(RETRY_DELAYS[attempt])
-                continue
-            raise CoachError(f"[COACH_NOT_SAVED] The upload returned HTTP {err.code}.") from None
-        except _TRANSPORT_ERRORS as err:
-            if attempt < attempts - 1:
-                sleep(RETRY_DELAYS[attempt])
-                continue
-            classified = classify_network_error(url, err)
-            if classified.exit_code == EXIT_NO_NETWORK:
-                raise classified from None
-            host = _host(url)
-            raise CoachError(
-                f"[COACH_NOT_SAVED] Can't reach {host} for the upload ({getattr(err, 'reason', err)}). "
-                f"Files over {INLINE_MEDIA_LIMIT // (1024 * 1024)} MiB go there directly: allow {host} "
-                "in the Codex environment's internet access, or send a smaller file.", EXIT_NETWORK) from None
+            parts = []
+            with path.open("rb") as file:
+                for number in range(1, count + 1):
+                    file.seek((number - 1) * part_bytes)
+                    chunk = file.read(part_bytes)
+                    answer = self.send("PUT", f"{where}&part={number}", chunk,
+                                       {"Content-Type": "application/octet-stream"}) or {}
+                    etag = answer.get("etag") if isinstance(answer, dict) else None
+                    if not etag:
+                        raise CoachError(f"[COACH_NOT_SAVED] {self.label} did not confirm part {number}.")
+                    parts.append({"part": number, "etag": etag})
+            body = json.dumps({"parts": parts}).encode("utf-8")
+            self.send("POST", f"{where}&complete", body, {"Content-Type": "application/json"})
+        except CoachError:
+            try:
+                self.send("DELETE", where, None, {})
+            except CoachError:
+                pass
+            raise
+
+
+def _sha256_file(path: pathlib.Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for block in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def upload_media(api: Api, args) -> tuple[str, str]:
     path = pathlib.Path(args.media)
-    data = path.read_bytes()
-    if not data:
+    size = path.stat().st_size
+    if not size:
         raise CoachError(f"{path} is empty.", EXIT_USAGE)
     mime = args.mime_type or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
     kind = media_kind(mime)
-    digest = hashlib.sha256(data).hexdigest()
     base = {"kind": kind, "filename": path.name, "mime_type": mime}
-    if len(data) <= INLINE_MEDIA_LIMIT:
+    data = None
+    if size <= INLINE_MEDIA_LIMIT:
+        data = path.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
         payload = dict(base, data_base64=base64.b64encode(data).decode("ascii"))
     else:
-        payload = dict(base, upload={"size_bytes": len(data)})
+        digest = _sha256_file(path)
+        # parts: the file may go in parts to a link on ContextStream's own host.
+        payload = dict(base, upload={"size_bytes": size, "parts": True})
     route = f"{COACH}/jobs/{seg(args.job)}/uploads"
     op = (args.operation_id + "-upload") if args.operation_id else operation_id(
-        "upload", {"path": route, "sha256": digest, "size_bytes": len(data), **base})
+        "upload", {"path": route, "sha256": digest, "size_bytes": size, **base})
     status, _, body = api.request("POST", route, dict(payload, operation_id=op))
     if status not in (200, 201):
         raise failure(status, body, op)
     info = unwrap(body) or {}
-    if info.get("upload_url"):
-        print(f"Uploading {len(data) / (1024 * 1024):.1f} MiB directly to {_host(info['upload_url'])} "
+    url = info.get("upload_url")
+    if url:
+        part_bytes = info.get("upload_part_bytes")
+        in_parts = isinstance(part_bytes, int) and part_bytes > 0 and size > part_bytes
+        uploader = Uploader(url, upload_label(url, api.base_url), is_own_host(url, api.base_url), api.sleep)
+        how = f" in {-(-size // part_bytes)} parts" if in_parts else ""
+        print(f"Uploading {size / (1024 * 1024):.1f} MiB to {uploader.label}{how} "
               f"(files over {INLINE_MEDIA_LIMIT // (1024 * 1024)} MiB go there).", file=sys.stderr)
-        put_file(info["upload_url"], data, info.get("upload_headers") or {"Content-Type": mime}, api.sleep)
+        if in_parts:
+            uploader.put_parts(path, size, part_bytes)
+        else:
+            uploader.put_whole(data if data is not None else path.read_bytes(),
+                               info.get("upload_headers") or {"Content-Type": mime})
     content_id = info.get("content_id") or info.get("content_ref")
     if not content_id:
         raise CoachError("[COACH_NOT_SAVED] The upload did not return a media reference.")

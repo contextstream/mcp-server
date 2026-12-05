@@ -1793,7 +1793,10 @@ fn start_auto_update() -> bool {
                     tracing::info!(
                         "Auto-update completed successfully. Will exec new binary on next request boundary."
                     );
-                    verify_binary_path_background();
+                    verify_binary_path_after_auto_update(
+                        which::which("contextstream-mcp").ok(),
+                        &expected_install_path_bg(),
+                    );
                     AUTO_UPDATE_COMPLETED.store(true, Ordering::SeqCst);
                 } else {
                     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1828,13 +1831,15 @@ fn start_auto_update() -> bool {
 
 /// Post-update PATH validation for the background auto-update path.
 /// Detects stale binaries that shadow the updated install and removes them
-/// if they are in user-writable locations.
-fn verify_binary_path_background() {
-    let expected_install = expected_install_path_bg();
-
-    let resolved = match which::which("contextstream-mcp") {
-        Ok(p) => p,
-        Err(_) => {
+/// if they are in user-writable locations. `resolved` is the binary the PATH
+/// runs now.
+fn verify_binary_path_after_auto_update(
+    resolved: Option<std::path::PathBuf>,
+    expected_install: &str,
+) {
+    let resolved = match resolved {
+        Some(p) => p,
+        None => {
             tracing::warn!(
                 "contextstream-mcp not found on PATH after auto-update. \
                  Ensure the install directory is in PATH."
@@ -1843,7 +1848,7 @@ fn verify_binary_path_background() {
         }
     };
 
-    let expected_path = std::path::Path::new(&expected_install);
+    let expected_path = std::path::Path::new(expected_install);
 
     let resolved_canonical = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
     let expected_canonical =

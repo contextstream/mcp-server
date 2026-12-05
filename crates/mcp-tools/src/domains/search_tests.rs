@@ -22477,6 +22477,346 @@ mod scope_widening_tests {
             assert!(SEARCH_TOOL_DESCRIPTION.chars().count() <= 1024);
         }
     }
+
+    /// Cold review of the impact answer (feat/search-graph-impact
+    /// 3b5a3666): what it recognises, and what a local stand-in for the API
+    /// that is slow, failing or malformed does to it.
+    mod review_graph_impact {
+        use super::*;
+        use crate::domains::search_structure::{structure_question, Asked};
+
+        fn impact_target(query: &str) -> Option<(String, bool)> {
+            structure_question(query)
+                .filter(|question| question.asked == Asked::Impact)
+                .map(|question| (question.target, question.addressable))
+        }
+
+        /// Prose, kebab-case, file names and env names are never asked.
+        #[test]
+        fn review_prose_files_and_kebab_case_are_no_impact_question() {
+            for query in [
+                "what depends on the weather",
+                "what breaks if I change my mind",
+                "what would break if we change course",
+                "what depends on react-dom",
+                "what depends on my-component",
+                "what depends on Dockerfile",
+                "impact of changing package.json",
+                "what depends on .env",
+                "what depends on DATABASE_URL",
+                "what depends on lodash",
+            ] {
+                assert_eq!(structure_question(query), None, "{query}");
+            }
+        }
+
+        /// Names written like code that are products, platforms, settings
+        /// or folders are asked of the graph after an impact phrasing: each
+        /// costs one charged impact request before its fallback (the API
+        /// charges before the lookup, 404 included). A member-like name
+        /// (`os.environ`-style, `a::b`) costs nothing: it is not addressable.
+        #[test]
+        fn review_product_and_setting_names_after_impact_phrasings_are_asked() {
+            for (query, addressable) in [
+                ("what depends on GitHub", true),
+                ("what depends on PostgreSQL", true),
+                ("what depends on IPv6", true),
+                ("what depends on iOS", true),
+                ("what depends on macOS", true),
+                ("what depends on node_modules", true),
+                ("what depends on serde_json", true),
+                ("what breaks if I change database_url", true),
+                ("what depends on tokio::sync", false),
+                ("what depends on config.database_url", false),
+            ] {
+                let (_, asked_addressable) =
+                    impact_target(query).unwrap_or_else(|| panic!("{query}"));
+                assert_eq!(asked_addressable, addressable, "{query}");
+            }
+        }
+
+        /// Phrasings agents use for the same question that are not
+        /// recognised: each goes to the ordinary search with no graph
+        /// answer. (Should-fix candidates; the parser takes only the
+        /// listed prefixes.)
+        #[test]
+        fn review_common_impact_phrasings_that_are_not_recognised() {
+            for query in [
+                "what will break if I change handle_request",
+                "what could break if I change handle_request",
+                "what might break if I change handle_request",
+                "what would break if I changed handle_request",
+                "what breaks if I rename handle_request",
+                "what breaks if I remove handle_request",
+                "what breaks if I delete handle_request",
+                "what breaks if I change the handle_request function",
+                "what's affected by changing handle_request",
+                "what is impacted by changing handle_request",
+                "blast radius of changing handle_request",
+                "if I change handle_request, what breaks",
+                "what breaks when I change handle_request",
+            ] {
+                assert_eq!(structure_question(query), None, "{query}");
+            }
+        }
+
+        /// A stand-in for the API: the project, the graph status after
+        /// `status.0` ms, the impact route answering `impact.1` with
+        /// `impact.2` after `impact.0` ms, and the ordinary search's row.
+        fn stand_in(
+            project: Uuid,
+            workspace: Uuid,
+            status: (u64, &'static str),
+            impact: (u64, u16, String),
+        ) -> RoutedServer {
+            let api = graph_fixture();
+            RoutedServer::spawn_concurrent(Box::new(move |line, _body| {
+                if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                    return (200, project_body(project, workspace));
+                }
+                if line.contains("/graph/") && line.contains("/status") {
+                    std::thread::sleep(std::time::Duration::from_millis(status.0));
+                    return (200, api.status(status.1));
+                }
+                if line.contains("/graph/impact-analysis") {
+                    std::thread::sleep(std::time::Duration::from_millis(impact.0));
+                    return (impact.1, impact.2.clone());
+                }
+                if line.contains("/search/") {
+                    return (
+                        200,
+                        json!({"results": [{"id": "a", "file_path": "docs/ranked_one.md",
+                                            "start_line": 3, "content": "a ranked row",
+                                            "score": 0.9}], "total": 1})
+                        .to_string(),
+                    );
+                }
+                (404, json!({"error": "not found"}).to_string())
+            }))
+        }
+
+        fn impact_posts_of(server: &RoutedServer) -> usize {
+            server
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(line, _)| line.contains("/graph/impact-analysis"))
+                .count()
+        }
+
+        /// A malformed, refused or unpaid impact answer is the ordinary
+        /// search after one line, from one request, at once.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn review_a_malformed_or_refused_impact_answer_is_the_ordinary_search() {
+            for (name, code, body) in [
+                (
+                    "cut-off JSON",
+                    200u16,
+                    "{\"success\": true, \"data\": {".to_string(),
+                ),
+                (
+                    "an HTML page",
+                    200,
+                    "<html><body>bad gateway</body></html>".to_string(),
+                ),
+                ("an empty body", 200, String::new()),
+                ("a JSON list", 200, "[]".to_string()),
+                (
+                    "JSON of another shape",
+                    200,
+                    json!({"success": true, "data": {"directly_affected": 3,
+                           "affected_functions": ["a.go::f"]}})
+                    .to_string(),
+                ),
+                (
+                    "rows of the wrong type",
+                    200,
+                    json!({"success": true, "data": {
+                        "affected_functions": [1, 2], "affected_function_details": [],
+                        "affected_function_details_truncated": false,
+                        "matched_targets": [], "matched_targets_truncated": false,
+                        "analysis": {"mode": "direct_callers", "includes_modules": false,
+                                     "depth_limit": 1, "cut": false}}})
+                    .to_string(),
+                ),
+                (
+                    "the plan has no impact analysis (403)",
+                    403,
+                    json!({"error": "Impact analysis is disabled by the current configuration"})
+                        .to_string(),
+                ),
+                (
+                    "no credits left (402)",
+                    402,
+                    json!({"error": "Insufficient credits"}).to_string(),
+                ),
+            ] {
+                let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+                let server = stand_in(project, workspace, (0, "completed"), (0, code, body));
+                let tool = hosted_graph_tool(&server, workspace, project).await;
+                let take = take(
+                    &tool,
+                    &server,
+                    json!({"query": "what breaks if I change handle_request"}),
+                )
+                .await;
+                assert!(take.ordinary(), "{name}: {}", take.text);
+                assert!(
+                    take.text
+                        .contains("No code graph answer for `handle_request`: "),
+                    "{name}: {}",
+                    take.text
+                );
+                assert_eq!(impact_posts_of(&server), 1, "{name}");
+                let waited = take.stages["graph_wait_ms"].as_u64().unwrap();
+                assert!(waited < 800, "{name}: {waited} ms");
+                println!(
+                    "REVIEW-MALFORMED {name}: outcome={} waited_ms={waited}",
+                    take.stages["graph_outcome"]
+                );
+            }
+        }
+
+        /// The stand-in's status read: after how many ms, and what it says.
+        type StatusAfter = (u64, &'static str);
+        /// The stand-in's impact answer: after how many ms, its code, its body.
+        type ImpactAfter = (u64, u16, String);
+
+        /// Every wait is bounded by the 800 ms, whatever the status read
+        /// and the impact request do; a 404 under a status that is not read
+        /// in time is never said to be a name the graph does not hold.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn review_every_impact_wait_is_bounded_by_the_question_wait() {
+            let not_found = json!({"error": "\"handle_request\" is not in this project's code graph: no function, type, module or file has that id, path or name."}).to_string();
+            let cases: Vec<(&str, StatusAfter, ImpactAfter, &[&str])> = vec![
+                (
+                    "status slow, 404 at once",
+                    (60_000, "completed"),
+                    (0, 404, not_found.clone()),
+                    &["status_unread"],
+                ),
+                (
+                    "status slow, impact slow",
+                    (60_000, "completed"),
+                    (60_000, 200, String::new()),
+                    &["timeout", "status_unread"],
+                ),
+                (
+                    "status building late, 404 at once",
+                    (500, "running"),
+                    (0, 404, not_found.clone()),
+                    &["stale"],
+                ),
+                (
+                    "status current late, 404 at once",
+                    (500, "completed"),
+                    (0, 404, not_found.clone()),
+                    &["unknown_target"],
+                ),
+            ];
+            for (name, status, impact, outcomes) in cases {
+                let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+                let server = stand_in(project, workspace, status, impact);
+                let tool = hosted_graph_tool(&server, workspace, project).await;
+                let take = take(
+                    &tool,
+                    &server,
+                    json!({"query": "what breaks if I change handle_request"}),
+                )
+                .await;
+                assert!(take.ordinary(), "{name}: {}", take.text);
+                let outcome = take.stages["graph_outcome"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                assert!(outcomes.contains(&outcome.as_str()), "{name}: {outcome}");
+                if outcome != "unknown_target" {
+                    assert!(
+                        !take.text.contains("holds no function"),
+                        "{name}: {}",
+                        take.text
+                    );
+                }
+                let waited = take.stages["graph_wait_ms"].as_u64().unwrap();
+                assert!(waited < 1_500, "{name}: {waited} ms");
+                assert!(impact_posts_of(&server) <= 1, "{name}");
+                println!("REVIEW-BOUNDED {name}: outcome={outcome} waited_ms={waited}");
+            }
+        }
+
+        /// The same product name asked again within the minute is sent
+        /// again: nothing remembers the graph's 404, and the API neither
+        /// caches it nor waives its charge.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn review_a_name_the_graph_holds_as_no_function_is_asked_every_time() {
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let server = graph_server(project, workspace, Arc::new(graph_fixture()), "completed");
+            let tool = hosted_graph_tool(&server, workspace, project).await;
+            for _ in 0..3 {
+                let take = take(&tool, &server, json!({"query": "what depends on OpenSSL"})).await;
+                assert_eq!(take.stages["graph_outcome"], json!("unknown_target"));
+            }
+            assert_eq!(impact_posts_of(&server), 3);
+        }
+
+        /// What `direct_callers_complete` covers: functions only. A walk
+        /// that was not checked, and a call from a module's top level the
+        /// analysis does not list, leave it true.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn review_direct_callers_complete_is_said_of_function_callers_only() {
+            let mut api = GraphApi::default()
+                .def("lib/core.go", "CoreFn", 7)
+                .call("svc/a.go", "UsesCore", 12, "lib/core.go::CoreFn")
+                .edge(
+                    "svc/init.py",
+                    "svc/init.py",
+                    "init.py",
+                    None,
+                    "module",
+                    "CALLS",
+                    "lib/core.go::CoreFn",
+                );
+            api.impact_cut = Some(None);
+            let takes =
+                ask_the_graph(api, &[json!({"query": "what breaks if I change CoreFn"})]).await;
+            let take = &takes[0];
+            assert!(take.graph_answered(), "{}", take.text);
+            assert_eq!(take.structured["direct_callers_complete"], true);
+            assert_eq!(take.structured["walk"]["cut"], Value::Null);
+            assert_eq!(take.structured["walk"]["includes_modules"], false);
+            assert!(take.structured.get("complete").is_none());
+            assert!(take.text.contains("its 1 direct caller,"), "{}", take.text);
+            assert!(take.text.contains("was not checked."), "{}", take.text);
+            assert!(!take.text.contains("svc/init.py"), "{}", take.text);
+        }
+
+        /// The callers answer and the impact answer tell themselves apart
+        /// only by the impact answer's `question`: the callers answer has
+        /// none.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn review_only_the_impact_answer_names_its_question() {
+            let takes = ask_the_graph(
+                graph_fixture(),
+                &[
+                    json!({"query": "who calls handle_request"}),
+                    json!({"query": "what breaks if I change handle_request"}),
+                ],
+            )
+            .await;
+            assert!(takes[0].graph_answered() && takes[1].graph_answered());
+            assert!(takes[0].structured.get("question").is_none());
+            assert_eq!(takes[1].structured["question"], "impact");
+            assert_eq!(takes[0].structured["complete"], true);
+            assert!(takes[1].structured.get("complete").is_none());
+            println!(
+                "REVIEW-SIZES callers wire={} impact wire={} impact text={}",
+                takes[0].wire.len(),
+                takes[1].wire.len(),
+                takes[1].text.len()
+            );
+        }
+    }
 }
 
 // ============================================================================

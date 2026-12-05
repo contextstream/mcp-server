@@ -10788,6 +10788,18 @@ async fn search_one_related_project(
                 .max(response.count.unwrap_or(0))
                 .max(0) as usize;
             let total = total.max(response.results.len()).max(response.paths.len());
+            // Which name a routed callers question's keyword search looked
+            // for is the primary answer's to say, once, above its rows: as
+            // this project's fallback it would read as one of its own, and
+            // the answer would leave its own out as already said.
+            let mode_note = match keyword_name.as_deref().map(callers_name_note) {
+                Some(name_note) => mode_note.and_then(|note| {
+                    let rest = note.replacen(name_note.as_str(), "", 1);
+                    let rest = rest.trim();
+                    (!rest.is_empty()).then(|| rest.to_string())
+                }),
+                None => mode_note,
+            };
             let fallback = mode_note.or_else(|| {
                 (response.fallback_used == Some(true)).then(|| {
                     response

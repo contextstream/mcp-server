@@ -33696,7 +33696,10 @@ mod tests {
 
     // `ingest --force` sent every file, but no batch said "force", so the
     // server skipped each file it already held unchanged and a forced
-    // re-ingest could not repair their coverage. The batch now asks.
+    // re-ingest could not repair their coverage. The batch now asks, as
+    // `rebuild_unchanged` and never as `force`: a server that does not know
+    // the field ignores it, so a server whose forced write went past the
+    // version guard never gets one from this client.
     #[allow(clippy::await_holding_lock)]
     #[tokio::test(flavor = "current_thread")]
     async fn a_forced_ingest_asks_the_server_to_rebuild_an_unchanged_file() {
@@ -33709,7 +33712,8 @@ mod tests {
         let batches = forced_ingest_batches(home.path(), None, false, None).await;
         assert_eq!(batches.len(), 1, "{batches:?}");
         assert_eq!(batches[0]["files"][0]["path"], "lib.rs");
-        assert_eq!(batches[0]["force"], true, "{}", batches[0]);
+        assert_eq!(batches[0]["rebuild_unchanged"], true, "{}", batches[0]);
+        assert!(batches[0].get("force").is_none(), "{}", batches[0]);
     }
 
     // A sync bridge's first refresh of a checkout is forced only to scan it
@@ -33730,6 +33734,8 @@ mod tests {
             assert_eq!(batches.len(), 1, "{batches:?}");
             assert_eq!(batches[0]["files"][0]["path"], "lib.rs");
             assert!(batches[0].get("force").is_none(), "{}", batches[0]);
+            let rebuild = batches[0].get("rebuild_unchanged");
+            assert!(rebuild.is_none(), "{}", batches[0]);
         }
     }
 
@@ -33748,7 +33754,8 @@ mod tests {
         let origin = Some("hosted_refresh");
         let batches = forced_ingest_batches(home.path(), origin, true, Some(true)).await;
         assert_eq!(batches.len(), 1, "{batches:?}");
-        assert_eq!(batches[0]["force"], true, "{}", batches[0]);
+        assert_eq!(batches[0]["rebuild_unchanged"], true, "{}", batches[0]);
+        assert!(batches[0].get("force").is_none(), "{}", batches[0]);
     }
 
     // An ordinary ingest still leaves an unchanged file out, and no batch it
@@ -33810,17 +33817,21 @@ mod tests {
             .collect();
         assert_eq!(paths, vec!["added.rs"], "{body}");
         assert!(body.get("force").is_none(), "{body}");
+        assert!(body.get("rebuild_unchanged").is_none(), "{body}");
     }
 
     #[test]
-    fn an_ingest_batch_says_force_only_when_asked() {
+    fn an_ingest_batch_asks_for_a_rebuild_only_when_asked_and_never_says_force() {
         let ws = Uuid::new_v4();
         let file = serde_json::json!({"path": "src/lib.rs", "content": "pub fn f() {}\n"});
         let forced = ContextStreamClient::ingest_batch_body(ws, &[&file], None, None, false, true);
-        assert_eq!(forced.expect("forced body")["force"], true);
+        let forced = forced.expect("forced body");
+        assert_eq!(forced["rebuild_unchanged"], true, "{forced}");
+        assert!(forced.get("force").is_none(), "{forced}");
         let plain = ContextStreamClient::ingest_batch_body(ws, &[&file], None, None, false, false);
         let plain = plain.expect("plain body");
         assert!(plain.get("force").is_none(), "{plain}");
+        assert!(plain.get("rebuild_unchanged").is_none(), "{plain}");
     }
 
     /// Runs one background (`origin`) scan of the unchanged fixture checkout

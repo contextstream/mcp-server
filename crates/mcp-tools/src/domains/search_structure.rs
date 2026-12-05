@@ -2494,6 +2494,7 @@ mod tests {
             OtherProject,
             SearchedElsewhere,
             CheckoutProject,
+            Cached,
         ] {
             assert_eq!(GraphMiss::from(why).said_for(&question, 0), None, "{why:?}");
         }

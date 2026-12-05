@@ -2420,6 +2420,7 @@ impl ToolsetConfig {
             Toolset::Complete => true,
             Toolset::Standard => LIGHT_TOOLS.contains(&name) || STANDARD_TOOLS.contains(&name),
             Toolset::Light => LIGHT_TOOLS.contains(&name),
+            Toolset::Lean => LEAN_TOOLS.contains(&name),
         }
     }
 }
@@ -3036,6 +3037,35 @@ const LIGHT_TOOLS: &[&str] = &[
     "generate_editor_rules",
     // Media
     "media",
+];
+
+/// The lean toolset (`CONTEXTSTREAM_TOOLSET=lean`, header
+/// `X-ContextStream-Toolset: lean`): what an agent's session calls. A client
+/// such as Claude Code lists the name of every tool it does not load in each
+/// model call; in the measured sessions (ticket f2ef22bd) that was 41 names, about
+/// 550 tokens a call. The four tools Claude Code loads from the start, the
+/// read tools, the write tools the rules name (plans, lessons, decisions,
+/// handoffs and tickets), the code graph (whose read twin needs it listed),
+/// project indexing, notices and the reference.
+pub(crate) const LEAN_TOOLS: &[&str] = &[
+    "init",
+    "context",
+    "search",
+    "session_capture",
+    "session_capture_lesson",
+    "memory_read",
+    "session_read",
+    "memory",
+    "session",
+    "entity",
+    "capsule",
+    // `graph_read` is listed only where `graph` is (`read_only::register_read_only_twins`).
+    "graph",
+    "graph_read",
+    "project",
+    "coordination",
+    "skill",
+    "help",
 ];
 
 /// Standard toolset additions

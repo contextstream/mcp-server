@@ -8720,11 +8720,12 @@ fn format_result_line(
         Some("document") => "[doc] ",
         Some("memory_event") => "[memory] ",
         Some("knowledge_node") => "[node] ",
-        // A memory row whose metadata names no kind says it in its breadcrumb.
-        _ => match item.breadcrumb.as_deref() {
-            Some(breadcrumb) if breadcrumb.starts_with("memory_event") => "[memory] ",
-            Some(breadcrumb) if breadcrumb.starts_with("knowledge_node") => "[node] ",
-            _ => "",
+        // A memory row whose metadata names no kind says it in its breadcrumb,
+        // or, in a minimal answer, in its `memory://` location.
+        _ => match memory_row_kind(item) {
+            Some("knowledge_node") => "[node] ",
+            Some(_) => "[memory] ",
+            None => "",
         },
     };
 
@@ -9153,10 +9154,30 @@ fn strict_path_notes(rows: &[Value], searched_project: Option<&str>) -> Vec<Valu
 }
 
 fn is_memory_result(item: &mcp_types::api::SearchResult) -> bool {
-    item.breadcrumb
-        .as_deref()
-        .map(|b| b.starts_with("memory_event") || b.starts_with("knowledge_node"))
-        .unwrap_or(false)
+    memory_row_kind(item).is_some()
+}
+
+/// The kind a text starts with: `memory_event` or `knowledge_node`.
+fn memory_kind_prefix(text: &str) -> Option<&'static str> {
+    if text.starts_with("memory_event") {
+        Some("memory_event")
+    } else if text.starts_with("knowledge_node") {
+        Some("knowledge_node")
+    } else {
+        None
+    }
+}
+
+/// The kind of memory row `item` is, from its breadcrumb (`memory_event >
+/// decision`), or from its `memory://<kind>/<id>` location when it has no
+/// breadcrumb, as a minimal answer's rows have none; a `memory://` location of
+/// any other kind is a memory event. None for any other row.
+fn memory_row_kind(item: &mcp_types::api::SearchResult) -> Option<&'static str> {
+    if let Some(kind) = item.breadcrumb.as_deref().and_then(memory_kind_prefix) {
+        return Some(kind);
+    }
+    let rest = item.location.as_deref()?.trim().strip_prefix("memory://")?;
+    Some(memory_kind_prefix(rest).unwrap_or("memory_event"))
 }
 
 /// The part of `path` inside the checkout at `root`, which is all the

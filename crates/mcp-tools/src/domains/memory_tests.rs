@@ -3934,6 +3934,30 @@ mod transcript_match_tests {
         assert!(text.contains("a force merge around the rule"), "{text}");
     }
 
+    #[test]
+    fn a_match_reads_at_most_its_budget_and_cuts_on_a_character() {
+        use super::{transcript_scan_pieces, TRANSCRIPT_MATCH_SCAN_BYTES};
+        let a = "a".repeat(100_000);
+        let b = "b".repeat(100_000);
+        let pieces = transcript_scan_pieces(&[a.as_str(), "middle", b.as_str()]);
+        assert_eq!(pieces.len(), 2, "the middle message is not read");
+        assert!(pieces[0].starts_with('a') && pieces[1].starts_with('b'));
+        assert_eq!(
+            pieces.iter().map(|piece| piece.len()).sum::<usize>(),
+            TRANSCRIPT_MATCH_SCAN_BYTES
+        );
+        // Three bytes a character: the cut lands on a character boundary.
+        let euros = "€".repeat(40_000);
+        let pieces = transcript_scan_pieces(&[euros.as_str()]);
+        assert_eq!(pieces.len(), 1);
+        assert!(pieces[0].len() <= TRANSCRIPT_MATCH_SCAN_BYTES / 2);
+        assert!(pieces[0].len() > TRANSCRIPT_MATCH_SCAN_BYTES / 2 - 3);
+        assert!(pieces[0].chars().all(|c| c == '€'));
+        // Within the budget, every message is read, in order.
+        let pieces = transcript_scan_pieces(&["one", "two", "three"]);
+        assert_eq!(pieces, ["one", "two", "three"]);
+    }
+
     /// A transcript that holds none of the question's parts, or only one,
     /// shows no passage.
     #[test]

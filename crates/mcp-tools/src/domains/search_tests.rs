@@ -26876,3 +26876,57 @@ mod strict_answer_tests {
         );
     }
 }
+
+/// A minimal answer's rows have no breadcrumb: a memory row is known by its
+/// `memory://<kind>/<id>` location, which also names its kind for its label.
+#[test]
+fn a_memory_rows_kind_is_read_from_its_breadcrumb_or_its_location() {
+    let row = |breadcrumb: Option<&str>, location: Option<&str>| SearchResult {
+        id: "row".to_string(),
+        file_path: Some(String::new()),
+        breadcrumb: breadcrumb.map(str::to_string),
+        location: location.map(str::to_string),
+        ..Default::default()
+    };
+    let id = "33333333-3333-4333-8333-333333333333";
+    for (item, kind, tag) in [
+        (
+            row(Some("memory_event > decision"), None),
+            Some("memory_event"),
+            "[memory] ",
+        ),
+        (
+            row(Some("knowledge_node > fact"), None),
+            Some("knowledge_node"),
+            "[node] ",
+        ),
+        (
+            row(None, Some(&format!("memory://memory_event/{id}"))),
+            Some("memory_event"),
+            "[memory] ",
+        ),
+        (
+            row(None, Some(&format!("memory://knowledge_node/{id}"))),
+            Some("knowledge_node"),
+            "[node] ",
+        ),
+        (
+            row(None, Some(&format!("memory://other/{id}"))),
+            Some("memory_event"),
+            "[memory] ",
+        ),
+        (row(None, Some("src/memory.rs:4")), None, ""),
+        (row(None, None), None, ""),
+    ] {
+        assert_eq!(memory_row_kind(&item), kind, "{item:?}");
+        assert_eq!(is_memory_result(&item), kind.is_some());
+        let line = format_result_line(1, &item, false);
+        assert!(line.starts_with(&format!("1. {tag}")), "{line}");
+        if tag.is_empty() {
+            assert!(
+                !line.contains("[memory]") && !line.contains("[node]"),
+                "{line}"
+            );
+        }
+    }
+}

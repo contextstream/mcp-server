@@ -989,6 +989,14 @@ fn format_transcript_matches(result: &Value, query: &str, offset: usize) -> Stri
     let mut text = String::new();
     // The page is at most TRANSCRIPT_SEARCH_MAX rows, numbered by position.
     for (i, item) in items.iter().enumerate() {
+        let contents: Vec<&str> = item
+            .get("messages")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|message| message.get("content").and_then(Value::as_str))
+            .collect();
+        let scanned = transcript_scan_pieces(&contents);
         let field = |key: &str| one_line(item.get(key).and_then(Value::as_str).unwrap_or(""));
         text.push_str(&format!(
             "\n{}. **{}** (id: {}) — {}, {}, {} messages",
@@ -1001,37 +1009,72 @@ fn format_transcript_matches(result: &Value, query: &str, offset: usize) -> Stri
                 .and_then(Value::as_u64)
                 .unwrap_or(0)
         ));
-        let snippet = item
-            .get("messages")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|message| message.get("content").and_then(Value::as_str))
-            .find_map(|content| {
-                let at = content.to_lowercase().find(&needle)?;
-                // Lowercasing can move byte offsets; a miss starts at 0.
-                let start = content.get(..at).map_or(0, |before| {
-                    before.char_indices().rev().nth(40).map_or(0, |(i, _)| i)
-                });
-                let excerpt: String = content[start..].chars().take(160).collect();
-                Some(one_line(&excerpt))
+        let snippet = scanned.iter().find_map(|content| {
+            let at = content.to_lowercase().find(&needle)?;
+            // Lowercasing can move byte offsets; a miss starts at 0.
+            let start = content.get(..at).map_or(0, |before| {
+                before.char_indices().rev().nth(40).map_or(0, |(i, _)| i)
             });
+            let excerpt: String = content[start..].chars().take(160).collect();
+            Some(one_line(&excerpt))
+        });
         if let Some(snippet) = snippet {
             text.push_str(&format!("\n   …{}…", snippet.trim()));
         } else {
-            let contents: Vec<&str> = item
-                .get("messages")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|message| message.get("content").and_then(Value::as_str))
-                .collect();
-            for passage in question_passages(&contents, &parts) {
+            for passage in question_passages(&scanned, &parts) {
                 text.push_str(&format!("\n   …{}…", passage.trim()));
             }
         }
     }
     text
+}
+
+/// The most of a transcript's messages a match's excerpt is looked for in, in
+/// bytes: half from the conversation's start and half from its end, where its
+/// request and its closing summary are, so a transcript of up to this size is
+/// read whole. The API answers whole transcripts: a page of ten 1 MB
+/// transcripts whose messages are full of a question's parts took 2.6 s to
+/// excerpt in a test build, reading all 10 MB.
+const TRANSCRIPT_MATCH_SCAN_BYTES: usize = 128 * 1024;
+
+/// What a match reads of `contents` (a transcript's messages), in the
+/// conversation's order: the messages from the start while they fit half of
+/// [`TRANSCRIPT_MATCH_SCAN_BYTES`], then the messages from the end while they
+/// fit the other half, the last message of each half cut at a character
+/// boundary to what is left.
+fn transcript_scan_pieces<'a>(contents: &[&'a str]) -> Vec<&'a str> {
+    fn cut_to(text: &str, max: usize) -> &str {
+        if text.len() <= max {
+            return text;
+        }
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    }
+    let head_budget = TRANSCRIPT_MATCH_SCAN_BYTES / 2;
+    let tail_budget = TRANSCRIPT_MATCH_SCAN_BYTES - head_budget;
+    let mut pieces = Vec::new();
+    let mut used = 0;
+    let mut next = 0;
+    while next < contents.len() && used < head_budget {
+        let piece = cut_to(contents[next], head_budget - used);
+        used += piece.len();
+        pieces.push(piece);
+        next += 1;
+    }
+    let mut tail = Vec::new();
+    let mut used = 0;
+    let mut last = contents.len();
+    while last > next && used < tail_budget {
+        last -= 1;
+        let piece = cut_to(contents[last], tail_budget - used);
+        used += piece.len();
+        tail.push(piece);
+    }
+    pieces.extend(tail.into_iter().rev());
+    pieces
 }
 
 /// Words that say nothing about what a conversation held: English function
@@ -1399,6 +1442,11 @@ fn question_passages(contents: &[&str], parts: &[QuestionPart]) -> Vec<String> {
             .iter()
             .map(|part| question_part_places(&lowered, part))
             .collect();
+        // A message that holds too few parts gives no passage: no window is
+        // weighed in it.
+        if places.iter().filter(|at| !at.is_empty()).count() < needed {
+            continue;
+        }
         let window_at = |at: usize| -> (usize, usize) {
             let start = content[..at]
                 .char_indices()

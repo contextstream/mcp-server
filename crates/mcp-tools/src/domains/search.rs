@@ -15989,6 +15989,20 @@ impl SearchTool {
                     .to_string(),
             ));
         }
+        // A question the code graph could answer ("who calls X"), and why
+        // it is not asked when it is not: every answer of such a question
+        // records `graph_outcome` (with `graph_billed` 0 when nothing was
+        // sent), also the answers that return before the graph is
+        // considered: a mode with an answer of its own, and the
+        // rendered-result cache.
+        use crate::domains::search_structure::{GraphFallback, GraphMiss};
+        let structure_question = crate::domains::search_structure::structure_question(&input.query);
+        let not_asked_why = |why: GraphFallback| {
+            if structure_question.is_some() {
+                record_stage("graph_billed", Value::from(0));
+                record_stage("graph_outcome", Value::from(why.as_str()));
+            }
+        };
 
         // Fuzzy mode short-circuit: route directly to the atlas product
         // layer's fuzzy-search provider when available. Falls through to keyword
@@ -15996,6 +16010,7 @@ impl SearchTool {
         // (it answered an empty page saying fuzzy is "only available on hosted"
         // on the hosted gateway, #374).
         if matches!(requested_mode, SearchMode::Fuzzy) && self.atlas_layer.search().is_some() {
+            not_asked_why(GraphFallback::RequestShape);
             let workspace_id = input
                 .workspace_id
                 .as_ref()
@@ -16017,6 +16032,7 @@ impl SearchTool {
         // metadata filters parsed out of the query. Without one, semantic
         // search answers instead (#374).
         if matches!(requested_mode, SearchMode::Vector) && self.atlas_layer.vector().is_some() {
+            not_asked_why(GraphFallback::RequestShape);
             let workspace_id = input
                 .workspace_id
                 .as_ref()
@@ -16399,6 +16415,9 @@ impl SearchTool {
             if let Some((cached_text, cached_structured)) = search_cache().get(&cache_key) {
                 tracing::debug!("search cache hit: key={}", cache_key);
                 record_stage("cache", Value::from("hit"));
+                // The cache holds ordinary answers only (a graph answer
+                // returns before it is kept).
+                not_asked_why(GraphFallback::Cached);
                 // A rendered-result cache hit is read-only with respect to
                 // session grounding state. The key is already partitioned by
                 // the current input handle; replaying the cached response's
@@ -16449,6 +16468,7 @@ impl SearchTool {
             }
         }
         if requested_mode == SearchMode::Guided {
+            not_asked_why(GraphFallback::RequestShape);
             let budget = guided_budget.unwrap_or_else(|| {
                 GuidedExecutionBudget::new(handler_started, GUIDED_SEARCH_REQUEST_TIMEOUT)
             });
@@ -16664,24 +16684,25 @@ impl SearchTool {
             && input.query_vector.is_none()
             && input.cursor.is_none()
             && input.file_types.as_ref().is_none_or(Vec::is_empty);
-        use crate::domains::search_structure::{GraphFallback, GraphMiss};
-        // Every question the graph could answer and is not asked records
-        // why (`graph_outcome`, with `graph_billed` 0): a measurement never
-        // reads a silent fallback.
-        let not_asked_why = |why: GraphFallback| {
-            record_stage("graph_billed", Value::from(0));
-            record_stage("graph_outcome", Value::from(why.as_str()));
-        };
-        let structure_question = crate::domains::search_structure::structure_question(&input.query);
-        if structure_question.is_some() && !graph_can_serve {
+        if !graph_can_serve {
             not_asked_why(GraphFallback::RequestShape);
         }
-        let structure_question = structure_question.filter(|_| graph_can_serve);
+        let structure_question = structure_question.clone().filter(|_| graph_can_serve);
         // The session's own workspace and project: what init (or a project
         // tool, scope recovery, a search with a folder) bound, else what the
         // connection names in its headers, which is what the scope step
         // searches when nothing bound a project. A header project is the
         // session's only when no other workspace was bound.
+        //
+        // That workspace filter is not what keeps the graph from answering
+        // for a project the caller may not read: `graph_answer_project`
+        // asks only for `searched_first`, the project the scope step read
+        // with the caller's own credentials and the ordinary search tries
+        // first. The filter only declines a header project beside another
+        // bound workspace (or with no workspace header), and then the
+        // reason recorded is `no_session_project` even though the search
+        // had a project; a config default project is not counted either.
+        // Do not loosen the `searched_first` check on the strength of it.
         let header_scope = mcp_client::get_task_auth_override();
         let header_workspace = header_scope.as_ref().and_then(|auth| auth.workspace_id);
         let own_workspace = state.workspace_id.or(header_workspace);

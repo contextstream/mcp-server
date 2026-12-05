@@ -21372,31 +21372,29 @@ mod scope_widening_tests {
             }
         }
 
-        /// Keyword mode retries by meaning when it finds nothing only for a
-        /// question routed to semantic or hybrid: a callers question no
-        /// longer is.
+        /// Keyword mode retries by meaning when it finds nothing for a
+        /// question routed to semantic or hybrid, and for a callers question
+        /// routed to keyword, whose name may be in no line (R-S1).
         #[test]
-        fn review_a_callers_question_loses_keyword_modes_retry_by_meaning() {
-            assert!(!should_retry_keyword_with_semantic(
+        fn review_a_callers_question_keeps_keyword_modes_retry_by_meaning() {
+            assert!(should_retry_keyword_with_semantic(
                 "who calls CheckPullMergeable"
             ));
             assert!(should_retry_keyword_with_semantic(
                 "how does the merge check decide what to block"
             ));
+            assert!(!should_retry_keyword_with_semantic("handle_request"));
         }
 
-        /// When the graph does not answer a callers question (here: it is
-        /// being built), the ordinary search goes to keyword with the whole
-        /// sentence. An API that answers that as the recorded one does (no
-        /// line holds the sentence: `confidence: low`, the top row checked
-        /// and without it) puts a low-confidence line above the rows.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn review_a_callers_question_the_graph_does_not_answer_is_searched_by_keyword() {
-            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        /// A stand-in whose keyword search answers as the recorded API does:
+        /// text no line holds (the whole question) is `confidence: low` with
+        /// the top row checked and without it; a name some line holds is a
+        /// row that holds it.
+        fn keyword_by_text_server(project: Uuid, workspace: Uuid) -> RoutedServer {
             let api = graph_fixture();
             let row = json!({"id": "a", "file_path": "docs/ranked_one.md", "start_line": 3,
                              "content": "a ranked row", "score": 0.9});
-            let server = RoutedServer::spawn_concurrent(Box::new(move |line, _body| {
+            RoutedServer::spawn_concurrent(Box::new(move |line, body| {
                 if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
                     return (200, project_body(project, workspace));
                 }
@@ -21404,50 +21402,154 @@ mod scope_widening_tests {
                     return (200, api.status("running"));
                 }
                 if line.contains("/search/keyword") {
+                    let sent: Value = serde_json::from_str(body).unwrap_or_default();
+                    let text = sent["query"].as_str().unwrap_or_default();
                     let mut checked = row.clone();
-                    checked["metadata"] = json!({"literal_match": "none"});
-                    return (
-                        200,
-                        json!({"results": [checked], "total": 1, "confidence": "low"}).to_string(),
-                    );
+                    if text.contains(' ') {
+                        checked["metadata"] = json!({"literal_match": "none"});
+                        return (
+                            200,
+                            json!({"results": [checked], "total": 1, "confidence": "low"})
+                                .to_string(),
+                        );
+                    }
+                    checked["metadata"] = json!({"literal_match": "exact"});
+                    return (200, json!({"results": [checked], "total": 1}).to_string());
                 }
                 if line.contains("/search/") {
                     return (200, json!({"results": [row], "total": 1}).to_string());
                 }
                 (404, json!({"error": "not found"}).to_string())
-            }));
-            let tool = hosted_graph_tool(&server, workspace, project).await;
-            let take = take(&tool, &server, json!({"query": "who calls handle_request"})).await;
-            assert!(take.ordinary(), "{}", take.text);
-            let searches: Vec<(String, String)> = server
+            }))
+        }
+
+        /// The keyword searches a server got: each one's text.
+        fn keyword_texts(server: &RoutedServer) -> Vec<String> {
+            server
                 .requests
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|(line, _)| line.contains("/search/"))
-                .cloned()
-                .collect();
-            println!(
-                "REVIEW-ROUTE searches={:?}",
-                searches
-                    .iter()
-                    .map(|(line, _)| line.split_whitespace().nth(1).unwrap_or("").to_string())
-                    .collect::<Vec<_>>()
-            );
-            let keyword: Vec<&(String, String)> = searches
-                .iter()
                 .filter(|(line, _)| line.contains("/search/keyword"))
-                .collect();
-            assert!(!keyword.is_empty(), "{searches:?}");
+                .map(|(_, body)| {
+                    let sent: Value = serde_json::from_str(body).unwrap_or_default();
+                    sent["query"].as_str().unwrap_or_default().to_string()
+                })
+                .collect()
+        }
+
+        /// When the graph does not answer a callers question (here: it is
+        /// being built), the ordinary search goes to keyword for the name the
+        /// question asks about, says so in one line, and the answer carries no
+        /// low-confidence line; no hybrid search is sent.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn review_a_callers_question_the_graph_does_not_answer_is_searched_by_keyword() {
+            let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+            let server = keyword_by_text_server(project, workspace);
+            let tool = hosted_graph_tool(&server, workspace, project).await;
+            let take = take(&tool, &server, json!({"query": "who calls handle_request"})).await;
+            assert!(take.ordinary(), "{}", take.text);
+            assert_eq!(keyword_texts(&server), ["handle_request"]);
             assert!(
-                !searches
+                !server
+                    .requests
+                    .lock()
+                    .unwrap()
                     .iter()
                     .any(|(line, _)| line.contains("/search/hybrid")),
-                "{searches:?}"
+                "a hybrid search was sent"
             );
-            let sent: Value = serde_json::from_str(&keyword[0].1).unwrap();
-            assert_eq!(sent["query"], "who calls handle_request");
-            assert!(take.text.contains("[CONFIDENCE] Low"), "{}", take.text);
+            assert!(!take.text.contains("[CONFIDENCE] Low"), "{}", take.text);
+            // The note that says which name was searched is the tool's own
+            // and keyword answered as asked, so the compact answer leaves it
+            // out; its header still quotes the question.
+            let note =
+                "Searched keyword for `handle_request`, the name the callers question asks about.";
+            assert!(!take.text.contains(note), "{}", take.text);
+            assert!(
+                take.text.contains("for \"who calls handle_request\""),
+                "{}",
+                take.text
+            );
+            let explained = take_explained(&tool, &server).await;
+            println!(
+                "REVIEW-NOTE default={} explain={}",
+                take.text.contains(note),
+                explained.contains(note)
+            );
+        }
+
+        /// The same question with `explain: true` (the complete answer).
+        async fn take_explained(tool: &SearchTool, server: &RoutedServer) -> String {
+            take(
+                tool,
+                server,
+                json!({"query": "who calls handle_request", "explain": true}),
+            )
+            .await
+            .text
+        }
+
+        /// The name a routed callers question's keyword search looks for, on
+        /// inputs written in every way a name can be.
+        #[test]
+        fn review_the_keyword_name_of_tricky_callers_questions() {
+            use crate::domains::search_structure::callers_keyword_name;
+            for (query, name) in [
+                (
+                    "who calls svc/server.go::handle_request",
+                    Some("handle_request"),
+                ),
+                ("who calls store/repo.go::Repo.Save", Some("Save")),
+                ("where is Repo.Save() called", Some("Save")),
+                ("callers of scope::dedup", Some("dedup")),
+                ("who calls route.ts::GET", Some("GET")),
+                ("WHO CALLS handle_request?", Some("handle_request")),
+                ("who calls handle_request.", Some("handle_request")),
+                ("who calls `parse_config`", Some("parse_config")),
+                ("who calls größe_berechnen", Some("größe_berechnen")),
+                ("who calls naïveSort", Some("naïveSort")),
+                // A name in a script without case (CJK) reads as a name in
+                // capitals only, which the parser never takes as code.
+                ("who calls 日本語_関数", None),
+                // A one-letter name is searched as it is.
+                ("who calls a()", Some("a")),
+                // Quotes around the name or the whole question, generics,
+                // three-part members, kebab-case and empty paths are no
+                // callers question written as code.
+                ("who calls \"handle_request\"", None),
+                ("\"who calls handle_request\"", None),
+                ("who calls Vec<T>::push", None),
+                ("who calls parse::<u32>()", None),
+                ("who calls HashMap::<K, V>::new", None),
+                ("who calls Foo.bar.baz", None),
+                ("who calls my-func", None),
+                ("who calls ::handle", None),
+                ("what breaks if I change handle_request", None),
+            ] {
+                assert_eq!(callers_keyword_name(query).as_deref(), name, "{query}");
+            }
+        }
+
+        /// A question quoted whole is searched as that literal, and a quoted
+        /// name inside a callers question by the name.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn review_quotes_decide_what_keyword_searches() {
+            for (query, sent) in [
+                ("\"who calls handle_request\"", "who calls handle_request"),
+                ("who calls `handle_request`", "handle_request"),
+            ] {
+                let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+                let server = keyword_by_text_server(project, workspace);
+                let tool = hosted_graph_tool(&server, workspace, project).await;
+                let _ = take(&tool, &server, json!({"query": query})).await;
+                let texts = keyword_texts(&server);
+                assert_eq!(
+                    texts.first().map(String::as_str),
+                    Some(sent),
+                    "{query}: {texts:?}"
+                );
+            }
         }
     }
 }

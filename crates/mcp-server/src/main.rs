@@ -5198,6 +5198,12 @@ mod tests {
             .is_ok(),
             "update must take --allow-downgrade"
         );
+        // Without --force, plain `update` never installs anything not newer, so
+        // the flag would change nothing: a usage error, not a silent no-op.
+        assert!(
+            Cli::try_parse_from(["contextstream-mcp", "update", "--allow-downgrade"]).is_err(),
+            "--allow-downgrade needs --force"
+        );
     }
 
     #[test]

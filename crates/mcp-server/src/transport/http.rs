@@ -3622,7 +3622,9 @@ fn extract_config_override(headers: &HeaderMap) -> Option<ConfigOverride> {
         ),
         search_limit: parse_header_usize(headers, "x-contextstream-search-limit"),
         search_max_chars: parse_header_usize(headers, "x-contextstream-search-max-chars"),
-        search_full_code_rows: None,
+        // How many first rows of a compact search answer carry all of their
+        // code (0: every row); off unless the connection sends it.
+        search_full_code_rows: parse_header_usize(headers, "x-contextstream-search-full-code-rows"),
         transcripts_enabled: parse_header_bool(headers, "x-contextstream-transcripts-enabled"),
         hook_transcripts_enabled: parse_header_bool(
             headers,

@@ -512,7 +512,9 @@ pub fn tool_result_payload(result: &ToolResult, context: &WireResponseContext) -
         "content": content,
         "isError": result.is_error,
     });
-    if context.include_structured && structured_content_enabled() {
+    // A result whose text is the whole answer goes out as its text on every
+    // transport ([`ToolResult::mark_text_is_the_answer`]).
+    if context.include_structured && structured_content_enabled() && !result.text_is_the_answer() {
         if let Some(structured) = result
             .structured_content
             .as_ref()
@@ -539,14 +541,23 @@ pub fn tool_result_payload(result: &ToolResult, context: &WireResponseContext) -
     }
     // The tool's own result metadata (host hints such as an output template
     // or an authentication challenge) joins the transport's `_meta`.
-    if let Some(Value::Object(meta)) = result.meta.as_ref() {
+    // The process's own mark that the text is the answer is not sent.
+    let meta: serde_json::Map<String, Value> = match result.meta.as_ref() {
+        Some(Value::Object(meta)) => meta
+            .iter()
+            .filter(|(key, _)| key.as_str() != mcp_types::tool::TEXT_IS_THE_ANSWER_META_KEY)
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+        _ => serde_json::Map::new(),
+    };
+    if !meta.is_empty() {
         match response.get_mut("_meta") {
             Some(Value::Object(existing)) => {
                 for (key, value) in meta {
-                    existing.insert(key.clone(), value.clone());
+                    existing.insert(key, value);
                 }
             }
-            _ => response["_meta"] = Value::Object(meta.clone()),
+            _ => response["_meta"] = Value::Object(meta),
         }
     }
     response

@@ -15295,6 +15295,7 @@ impl SearchTool {
                     include_memory: Some(false),
                     hot_paths_hint: None,
                     session_id: mcp_client::get_task_mcp_session_id(),
+                    explain: None,
                     linked: None,
                 };
                 // One absolute MCP budget owns both attempts. Guided consumes
@@ -16501,6 +16502,9 @@ impl SearchTool {
             offset: resolved_offset,
             include_memory,
             hot_paths_hint: hot_paths_hint.clone(),
+            // The complete answer was asked for: the API keeps what it leaves
+            // out of a compact format's answer.
+            explain: (input.explain == Some(true)).then_some(true),
             linked: None,
         };
         let allow_broad_fallbacks = input.cursor.is_none()

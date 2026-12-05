@@ -17274,11 +17274,17 @@ mod scope_widening_tests {
             ("routers/api/packages/chef/auth.go", 106, 0.6544752717018127),
             ("services/auth/reverseproxy.go", 62, 0.6645219326019287),
         ];
+        // The bodies of the search requests, to see what the API was asked.
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let recorded = asked.clone();
         let server = RoutedServer::spawn(Box::new(move |line, body| {
             if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
                 return (200, project_body(project, workspace));
             }
             if line.contains("/search/") {
+                if let Ok(request) = serde_json::from_str::<Value>(body) {
+                    recorded.lock().unwrap().push(request);
+                }
                 if body.contains("ZzQxNoSuchIdentifier9713") {
                     return (
                         200,
@@ -17413,12 +17419,33 @@ mod scope_widening_tests {
         }
 
         // The complete answer keeps all of it.
+        // A compact answer does not ask the API for what it leaves out.
+        assert!(
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|request| request.get("explain").is_none()),
+            "{:?}",
+            asked.lock().unwrap()
+        );
+        asked.lock().unwrap().clear();
         let explained = mcp_client::run_with_auth_override(key_only_auth(), || {
             tool.execute(json!({"query": "GetUserByName", "mode": "keyword",
                                 "output_format": "minimal", "limit": 5, "explain": true}))
         })
         .await
         .expect("the search answers");
+        // The complete answer asks the API for all of it (the graph's
+        // alerts on a `minimal` page included).
+        {
+            let asked = asked.lock().unwrap();
+            assert!(!asked.is_empty());
+            for request in asked.iter() {
+                assert_eq!(request["explain"], true, "{request}");
+                assert_eq!(request["output_format"], "minimal", "{request}");
+            }
+        }
         let complete = explained.structured_content.clone().unwrap();
         assert_eq!(complete["fallback_used"], true, "{complete}");
         assert!(complete["graph_signals"].is_array(), "{complete}");

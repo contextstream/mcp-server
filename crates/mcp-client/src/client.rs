@@ -11826,16 +11826,18 @@ impl ContextStreamClient {
         Self::machine_id()
     }
 
-    /// `force` asks the server to rebuild the batch's files even where their
-    /// content is unchanged since they were last indexed; without it the
-    /// server skips them.
+    /// `rebuild_unchanged` asks the server to rebuild the batch's files even
+    /// where their content is unchanged since they were last indexed; without
+    /// it the server skips them. It is sent as `rebuild_unchanged`, never as
+    /// `force`: a server that does not know the field ignores it, so a server
+    /// whose forced write went past the version guard never gets one.
     fn ingest_batch_body(
         expected_workspace_id: Uuid,
         files: &[&serde_json::Value],
         deleted_paths: Option<&[String]>,
         checkout: Option<&CheckoutProvenance>,
         reroot: bool,
-        force: bool,
+        rebuild_unchanged: bool,
     ) -> Result<serde_json::Value> {
         // Stamp every file with the stable machine/checkout identity while
         // preserving any richer explicit values supplied by a trusted caller.
@@ -11909,8 +11911,8 @@ impl ContextStreamClient {
         if reroot {
             body["reroot"] = serde_json::json!(true);
         }
-        if force {
-            body["force"] = serde_json::json!(true);
+        if rebuild_unchanged {
+            body["rebuild_unchanged"] = serde_json::json!(true);
         }
         Ok(body)
     }

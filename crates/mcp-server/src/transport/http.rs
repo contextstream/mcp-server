@@ -4376,14 +4376,20 @@ fn extract_edge_geography(headers: &HeaderMap) -> Option<EdgeGeography> {
 /// Read caches use this separate identity so the same authenticated caller can
 /// reuse safe entries while distinct JWT subjects and API keys remain
 /// cryptographically isolated.
+///
+/// It names the credential the API is asked with, since the API answers for
+/// that one: the client sends the API key when a request carries one, and the
+/// JWT only otherwise. So a request with both is kept for the key, never for the
+/// token's subject, whose requests with the token alone must not be given the
+/// key's answers (or pass the access checks remembered for the key).
 fn derive_http_caller_cache_identity(
     jwt_subject: Option<&str>,
     api_key: Option<&str>,
 ) -> Option<String> {
-    if let Some(subject) = jwt_subject {
-        return SessionKey::Jwt(subject.to_string()).atlas_user_scope_token();
+    if let Some(key) = api_key {
+        return SessionKey::ApiKey(key.to_string()).atlas_user_scope_token();
     }
-    api_key.and_then(|key| SessionKey::ApiKey(key.to_string()).atlas_user_scope_token())
+    jwt_subject.and_then(|subject| SessionKey::Jwt(subject.to_string()).atlas_user_scope_token())
 }
 
 /// Build a request-unique state bucket for the stateless transport contract.
@@ -6662,12 +6668,17 @@ mod tests {
             assert_ne!(caller_a, other);
 
             let jwt_subject = "jwt-subject-that-must-not-enter-cache-identities";
-            let jwt = derive_http_caller_cache_identity(Some(jwt_subject), Some(api_key))
+            let jwt = derive_http_caller_cache_identity(Some(jwt_subject), None)
                 .expect("JWT caller identity");
             assert!(!jwt.contains(jwt_subject));
             assert_ne!(
                 jwt, caller_a,
                 "credential kinds must remain domain-separated"
+            );
+            // A request with both is asked of the API with the key, and kept for the key.
+            assert_eq!(
+                derive_http_caller_cache_identity(Some(jwt_subject), Some(api_key)),
+                Some(caller_a.clone())
             );
             assert!(derive_http_caller_cache_identity(None, None).is_none());
         }

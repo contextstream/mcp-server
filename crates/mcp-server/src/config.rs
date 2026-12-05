@@ -260,6 +260,7 @@ fn load_config_with_credentials(require_credentials: bool) -> Result<Config> {
         search_limit,
         search_limit_configured,
         search_max_chars,
+        search_full_code_rows: None,
         transcripts_enabled,
         hook_transcripts_enabled,
         tool_surface_profile,

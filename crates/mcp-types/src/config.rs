@@ -107,6 +107,15 @@ pub struct Config {
     #[serde(default = "default_search_max_chars")]
     pub search_max_chars: usize,
 
+    /// How many of a compact search answer's first rows carry all the code
+    /// the answer holds for them; later rows carry the short preview the
+    /// text shows (`CONTEXTSTREAM_SEARCH_FULL_CODE_ROWS`, or
+    /// `X-ContextStream-Search-Full-Code-Rows` per connection). `None`, the
+    /// default, gives every row all of it. Every row keeps its place; the
+    /// complete answer (`explain: true`, `full`) is never cut.
+    #[serde(default)]
+    pub search_full_code_rows: Option<usize>,
+
     /// Whether transcript capture is enabled by default for this session
     #[serde(default)]
     pub transcripts_enabled: bool,
@@ -192,6 +201,7 @@ impl std::fmt::Debug for Config {
             .field("search_limit", &self.search_limit)
             .field("search_limit_configured", &self.search_limit_configured)
             .field("search_max_chars", &self.search_max_chars)
+            .field("search_full_code_rows", &self.search_full_code_rows)
             .field("transcripts_enabled", &self.transcripts_enabled)
             .field("hook_transcripts_enabled", &self.hook_transcripts_enabled)
             .field("tool_surface_profile", &self.tool_surface_profile)
@@ -237,6 +247,7 @@ impl Default for Config {
             search_limit: 10,
             search_limit_configured: false,
             search_max_chars: 800,
+            search_full_code_rows: None,
             transcripts_enabled: false,
             hook_transcripts_enabled: false,
             tool_surface_profile: ToolSurfaceProfile::default(),
@@ -324,6 +335,10 @@ impl Config {
         if let Some(value) = override_config.search_max_chars {
             next.search_max_chars = value;
         }
+        if let Some(value) = override_config.search_full_code_rows {
+            // 0 turns it off for this connection.
+            next.search_full_code_rows = (value > 0).then_some(value);
+        }
         if let Some(value) = override_config.transcripts_enabled {
             next.transcripts_enabled = value;
         }
@@ -365,6 +380,9 @@ pub struct ConfigOverride {
     pub search_limit: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search_max_chars: Option<usize>,
+    /// [`Config::search_full_code_rows`] for this connection; 0 is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search_full_code_rows: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcripts_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -420,6 +438,7 @@ impl ConfigOverride {
             && self.auto_hide_integrations.is_none()
             && self.search_limit.is_none()
             && self.search_max_chars.is_none()
+            && self.search_full_code_rows.is_none()
             && self.transcripts_enabled.is_none()
             && self.hook_transcripts_enabled.is_none()
             && self.tool_surface_profile.is_none()

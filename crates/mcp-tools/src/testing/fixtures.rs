@@ -271,6 +271,7 @@ impl TestFixtures {
             search_limit: 10,
             search_limit_configured: false,
             search_max_chars: 500,
+            search_full_code_rows: None,
             transcripts_enabled: false,
             hook_transcripts_enabled: false,
             tool_surface_profile: mcp_types::config::ToolSurfaceProfile::Default,

@@ -3622,6 +3622,7 @@ fn extract_config_override(headers: &HeaderMap) -> Option<ConfigOverride> {
         ),
         search_limit: parse_header_usize(headers, "x-contextstream-search-limit"),
         search_max_chars: parse_header_usize(headers, "x-contextstream-search-max-chars"),
+        search_full_code_rows: None,
         transcripts_enabled: parse_header_bool(headers, "x-contextstream-transcripts-enabled"),
         hook_transcripts_enabled: parse_header_bool(
             headers,
@@ -6739,6 +6740,10 @@ mod tests {
             );
             headers.insert("x-contextstream-search-limit", "25".parse().unwrap());
             headers.insert(
+                "x-contextstream-search-full-code-rows",
+                "5".parse().unwrap(),
+            );
+            headers.insert(
                 "x-contextstream-tool-surface-profile",
                 "openai_agentic".parse().unwrap(),
             );
@@ -6753,6 +6758,7 @@ mod tests {
             assert_eq!(override_config.transcripts_enabled, Some(false));
             assert_eq!(override_config.auto_hide_integrations, Some(false));
             assert_eq!(override_config.search_limit, Some(25));
+            assert_eq!(override_config.search_full_code_rows, Some(5));
             assert_eq!(
                 override_config.tool_surface_profile,
                 Some(ToolSurfaceProfile::OpenaiAgentic)

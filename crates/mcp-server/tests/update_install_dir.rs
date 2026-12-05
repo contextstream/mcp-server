@@ -736,8 +736,7 @@ fn this_release_in_home(root: &Path) -> (PathBuf, PathBuf, std::ffi::OsString) {
     let home = root.join("home");
     let own = home.join(".local/bin").join(BINARY);
     std::fs::create_dir_all(own.parent().unwrap()).expect("folder");
-    std::fs::copy(env!("CARGO_BIN_EXE_contextstream-mcp"), &own).expect("copy");
-    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    place_binary(Path::new(env!("CARGO_BIN_EXE_contextstream-mcp")), &own);
     let path = std::env::join_paths([
         own.parent().unwrap(),
         Path::new("/usr/bin"),
@@ -794,7 +793,88 @@ fn update_run(
     if marked {
         command.env(mcp_types::config::SERVER_AUTO_UPDATE_ENV, "1");
     }
+    output_retrying_busy(&mut command)
+}
+
+/// Put a copy of `from` at `to`, executable, for a test to run. (Plain copy,
+/// for now.)
+fn place_binary(from: &Path, to: &Path) {
+    std::fs::copy(from, to).expect("copy");
+    std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+/// Run `command` and wait for its output. (Once, for now.)
+fn output_retrying_busy(command: &mut std::process::Command) -> std::process::Output {
     command.output().expect("the binary runs")
+}
+
+#[test]
+fn a_binary_a_test_has_just_placed_runs_while_other_threads_fork() {
+    // update_install_dir's tests copy the binary under test into a home of
+    // their own and run it at once, while other test threads fork. A child
+    // forked while the copy was open for writing holds it open until it
+    // execs, and running the copy in that moment fails with "Text file busy"
+    // (seen on a lane's rust gate). 200 runs on 8 threads, with 4 more threads
+    // forking all the while, must all succeed.
+    let root = tempfile::tempdir().expect("root");
+    // A script of 2 MB: copying it takes long enough for forks to land in it.
+    let template = root.path().join("template");
+    std::fs::write(
+        &template,
+        format!(
+            "#!/bin/sh\n# {}\necho '{BINARY} 1.0.0'\n",
+            "padding ".repeat(256 * 1024)
+        ),
+    )
+    .expect("template");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let forkers: Vec<_> = (0..4)
+        .map(|_| {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = std::process::Command::new("true").status();
+                }
+            })
+        })
+        .collect();
+    let runners: Vec<_> = (0..8)
+        .map(|thread| {
+            let root = root.path().to_path_buf();
+            let template = template.clone();
+            std::thread::spawn(move || {
+                for run in 0..25 {
+                    let placed = root.join(format!("run-{thread}-{run}")).join(BINARY);
+                    std::fs::create_dir_all(placed.parent().unwrap()).expect("folder");
+                    place_binary(&template, &placed);
+                    let output =
+                        output_retrying_busy(std::process::Command::new(&placed).arg("--version"));
+                    assert!(output.status.success(), "run {thread}-{run}: {output:?}");
+                }
+            })
+        })
+        .collect();
+    let mut failures = Vec::new();
+    for runner in runners {
+        if let Err(panic) = runner.join() {
+            failures.push(
+                panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()))
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for forker in forkers {
+        forker.join().expect("forker");
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of 8 threads failed: {failures:?}",
+        failures.len()
+    );
 }
 
 #[test]

@@ -3274,7 +3274,7 @@ fn remove_contextstream_from_legacy_mcp_configs(editor: &Editor) {
         if let Err(error) = remove_contextstream_from_mcp_config_at(editor, &path) {
             tracing::warn!(
                 editor = editor.id(),
-                path = %path.display(),
+                file = %path.file_name().unwrap_or_default().to_string_lossy(),
                 error = %error,
                 "Could not clean up a legacy ContextStream MCP entry"
             );

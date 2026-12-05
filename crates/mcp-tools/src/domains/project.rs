@@ -796,8 +796,12 @@ fn validate_ingest_directory(path: &str, is_http_transport: bool) -> Result<()> 
         &mcp_client::IngestRootOptions::from_env(),
     ) {
         Ok(assessment) => {
-            for warning in assessment.warnings {
-                tracing::warn!("ingest root warning: {}", warning);
+            for kind in assessment.warning_kinds {
+                tracing::warn!(
+                    path_chars = path.chars().count(),
+                    kind,
+                    "ingest root warning"
+                );
             }
         }
         Err(rejection) => return Err(Error::Validation(rejection.message())),

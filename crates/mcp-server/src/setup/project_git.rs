@@ -28,7 +28,11 @@ pub(crate) fn keep_out_of_git(path: &Path, why: &str) -> Option<GitExcludeOutcom
     }
     let outcome = git_exclude::keep_out_of_git(path, why);
     if let GitExcludeOutcome::Failed { reason } = &outcome {
-        tracing::warn!(path = %path.display(), %reason, "could not keep a project file out of Git");
+        tracing::warn!(
+            file = %path.file_name().unwrap_or_default().to_string_lossy(),
+            %reason,
+            "could not keep a project file out of Git"
+        );
     }
     Some(outcome)
 }

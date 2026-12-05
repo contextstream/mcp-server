@@ -456,13 +456,17 @@ pub async fn background_audit(client: &ContextStreamClient) -> usize {
         if let Some(target) = &outcome.relinked_to {
             relinked += 1;
             tracing::info!(
-                folder = %outcome.assessment.root.display(),
+                path_chars = outcome.assessment.root.as_os_str().len(),
                 project = %target.project_name,
                 workspace = %target.workspace_name,
                 "link audit: re-linked folder"
             );
         } else if let Some(error) = &outcome.error {
-            tracing::warn!(folder = %outcome.assessment.root.display(), %error, "link audit: repair failed");
+            tracing::warn!(
+                path_chars = outcome.assessment.root.as_os_str().len(),
+                %error,
+                "link audit: repair failed"
+            );
         }
     }
     relinked

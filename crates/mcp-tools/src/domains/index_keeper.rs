@@ -31,7 +31,7 @@ fn bound_workspace_for_content(
     if hinted_workspace_id.is_some_and(|hinted| hinted != bound_workspace_id) {
         tracing::warn!(
             operation,
-            path = %folder_path,
+            path_chars = folder_path.chars().count(),
             project_id = %project_id,
             hinted_workspace_id = ?hinted_workspace_id,
             bound_workspace_id = %bound_workspace_id,
@@ -57,7 +57,7 @@ async fn server_project_matches_bound_workspace(
         Ok(project) => {
             tracing::warn!(
                 operation,
-                path = %folder_path,
+                path_chars = folder_path.chars().count(),
                 project_id = %project_id,
                 expected_workspace_id = %workspace_id,
                 actual_workspace_id = ?project.workspace_id,
@@ -68,7 +68,7 @@ async fn server_project_matches_bound_workspace(
         Err(error) => {
             tracing::warn!(
                 operation,
-                path = %folder_path,
+                path_chars = folder_path.chars().count(),
                 project_id = %project_id,
                 error = %error,
                 "index maintenance skipped because server project validation failed"
@@ -159,7 +159,7 @@ fn is_safe_background_ingest_root(path: &Path) -> bool {
             use std::sync::atomic::{AtomicBool, Ordering};
             static WARNED: AtomicBool = AtomicBool::new(false);
             if !WARNED.swap(true, Ordering::Relaxed) {
-                tracing::warn!("keep-warm: {}", rejection);
+                tracing::warn!("keep-warm: {}", rejection.log_text());
             }
             false
         }
@@ -342,7 +342,7 @@ impl IndexKeeper {
                     tracing::info!(
                         reason,
                         files,
-                        path = %path,
+                        path_chars = path.chars().count(),
                         "index-keeper active hot refresh completed"
                     );
                 }
@@ -547,10 +547,10 @@ impl IndexKeeper {
                             .and_then(|v| v.as_i64())
                             .unwrap_or(0);
                         tracing::info!(
-                            "index-keeper {} refresh completed: {} files indexed from {}",
-                            reason,
+                            reason = %reason,
                             files,
-                            path_for_log
+                            path_chars = path_for_log.chars().count(),
+                            "index-keeper refresh completed"
                         );
                     }
                     // Another refresh of the project is already running: nothing
@@ -564,10 +564,10 @@ impl IndexKeeper {
                     }
                     Err(e) => {
                         tracing::error!(
-                            "index-keeper {} refresh failed for {}: {}",
-                            reason,
-                            path_for_log,
-                            e
+                            reason = %reason,
+                            path_chars = path_for_log.chars().count(),
+                            error = %e,
+                            "index-keeper refresh failed"
                         );
                     }
                 }
@@ -800,9 +800,9 @@ impl IndexKeeper {
                             .and_then(|v| v.as_i64())
                             .unwrap_or(0);
                         tracing::info!(
-                            "index-keeper scope repair completed: {} files indexed from {}",
                             files,
-                            path_for_log
+                            path_chars = path_for_log.chars().count(),
+                            "index-keeper scope repair completed"
                         );
                     }
                     // A refresh already running does the work; nothing to roll back.
@@ -925,7 +925,7 @@ impl IndexKeeper {
                         target_project_id = %target_project_id,
                         source_project_id = %source_project_id,
                         files,
-                        path = %path_for_log,
+                        path_chars = path_for_log.chars().count(),
                         "index-keeper duplicate checkout refresh completed"
                     );
                 }
@@ -933,7 +933,7 @@ impl IndexKeeper {
                     tracing::debug!(
                         target_project_id = %target_project_id,
                         source_project_id = %source_project_id,
-                        path = %path_for_log,
+                        path_chars = path_for_log.chars().count(),
                         error = %err,
                         "index-keeper duplicate checkout refresh failed"
                     );
@@ -1223,7 +1223,7 @@ fn enumerate_keep_warm_targets() -> Vec<KeepWarmTarget> {
             ambiguous_roots.insert(root);
             tracing::warn!(
                 project_id = %pid,
-                path = %folder,
+                path_chars = folder.chars().count(),
                 "keep-warm skipped one root because its project/workspace registries conflict"
             );
             return;
@@ -1439,11 +1439,11 @@ pub fn spawn_keep_warm_daemon(client: ContextStreamClient) {
                                 .and_then(|v| v.as_i64())
                                 .unwrap_or(0);
                             tracing::info!(
-                                "keep-warm {} refresh: {} files indexed from {} (age {})",
-                                reason,
+                                reason = %reason,
                                 files,
-                                target.folder_path,
-                                age_display
+                                path_chars = target.folder_path.chars().count(),
+                                age = %age_display,
+                                "keep-warm refresh completed"
                             );
                         }
                         Err(e) => {

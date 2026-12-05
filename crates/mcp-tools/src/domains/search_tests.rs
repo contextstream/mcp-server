@@ -23073,6 +23073,7 @@ mod strict_answer_tests {
             project_id: Some("p-1".to_string()),
             searched_also: None,
             checkout_note: None,
+            checkout_clean: false,
         }
     }
 
@@ -23217,6 +23218,7 @@ mod strict_answer_tests {
                 project_id: Some("p-1".to_string()),
                 searched_also: None,
                 checkout_note: None,
+                checkout_clean: false,
             },
         );
         assert!(compact.get("active_index_repair").is_some(), "{compact}");
@@ -23525,6 +23527,7 @@ mod strict_answer_tests {
                 project_id: None,
                 searched_also: Some("Also searched 2 related projects: no match.".to_string()),
                 checkout_note: None,
+                checkout_clean: false,
             },
         );
         assert_eq!(compact["mode"], "semantic");
@@ -24203,6 +24206,120 @@ mod strict_answer_tests {
             paths["literal_match"],
             json!({"found": false, "complete": true})
         );
+    }
+
+    /// "The service did not confirm it searched this checkout's uncommitted
+    /// changes" is said only of a checkout that has some: a clean checkout
+    /// (by its cached git status) has nothing unconfirmed, in any format.
+    /// When it is said, `minimal` and `paths` carry only its reason in the
+    /// structured half; the default answer keeps the whole object.
+    #[test]
+    fn the_unconfirmed_checkout_note_is_said_only_of_a_checkout_with_changes() {
+        let unattested = || {
+            let mut complete = complete_answer();
+            complete["scope_reliability"] = json!({
+                "usable": true, "scope_match": true, "scope_invalid": false,
+                "reason": "checkout_not_attested",
+                "repair": {"attempted": false, "succeeded": false, "complete": false, "reason": null},
+            });
+            complete
+        };
+        for format in [None, Some("minimal"), Some("paths"), Some("count")] {
+            let mut clean = answer(SearchMode::Keyword, format);
+            clean.checkout_clean = true;
+            let compact = strict_search_structured(unattested(), &clean);
+            assert!(
+                compact.get("scope_reliability").is_none(),
+                "{format:?}: {compact}"
+            );
+            assert_eq!(strict_trust_notices(&compact), Vec::<String>::new());
+
+            let changed = answer(SearchMode::Keyword, format);
+            let compact = strict_search_structured(unattested(), &changed);
+            assert_eq!(
+                strict_trust_notices(&compact),
+                [CHECKOUT_UNCONFIRMED_NOTE],
+                "{format:?}"
+            );
+            if matches!(format, Some("minimal" | "paths")) {
+                assert_eq!(
+                    compact["scope_reliability"],
+                    json!({"reason": "checkout_not_attested"}),
+                    "{format:?}"
+                );
+            } else {
+                assert_eq!(compact["scope_reliability"]["usable"], true, "{format:?}");
+                assert!(compact["scope_reliability"]["repair"].is_object());
+            }
+        }
+        // A scope that is not as asked says so whether or not the checkout
+        // is clean, and a places answer carries its reason.
+        let mut widened = complete_answer();
+        widened["scope_reliability"] = json!({"usable": true, "scope_match": false,
+            "scope_invalid": false, "reason": "other_project_scope",
+            "repair": {"attempted": false}});
+        let mut clean = answer(SearchMode::Keyword, Some("minimal"));
+        clean.checkout_clean = true;
+        let compact = strict_search_structured(widened, &clean);
+        assert_eq!(
+            compact["scope_reliability"],
+            json!({"reason": "other_project_scope"})
+        );
+    }
+
+    /// The cached git status of a checkout: clean once read, not clean with
+    /// an uncommitted change or a new file, and never clean for a folder
+    /// that is no git checkout or that this process may not read.
+    #[test]
+    fn a_checkout_is_clean_only_by_its_git_status() {
+        let git = |folder: &std::path::Path, arguments: &[&str]| {
+            std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(folder)
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+        };
+        let temp = tempfile::tempdir().unwrap();
+        if !git(temp.path(), &["init", "-q"]) {
+            return;
+        }
+        std::fs::write(temp.path().join("a.txt"), "one\n").unwrap();
+        assert!(git(temp.path(), &["add", "a.txt"]));
+        assert!(git(
+            temp.path(),
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-qm",
+                "one"
+            ]
+        ));
+        let folder = temp.path().to_string_lossy().into_owned();
+        // The status is read in the background: wait for it, a minute at most.
+        let settle = |wanted: bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                let now = checkout_is_clean(Some(&folder), true);
+                if now == wanted || std::time::Instant::now() >= deadline {
+                    return now;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+        assert!(settle(true), "a committed checkout with no change is clean");
+        assert!(!checkout_is_clean(Some(&folder), false));
+        assert!(!checkout_is_clean(None, true));
+        std::fs::write(temp.path().join("a.txt"), "two\n").unwrap();
+        assert!(!settle(false), "an uncommitted change is a change");
+
+        let plain = tempfile::tempdir().unwrap();
+        let plain = plain.path().to_string_lossy().into_owned();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!checkout_is_clean(Some(&plain), true));
     }
 
     /// A related project's section in a places answer: its projects and

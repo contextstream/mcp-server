@@ -12548,6 +12548,23 @@ struct StrictAnswer<'a> {
     searched_also: Option<String>,
     /// Why the answer may not hold this checkout's own edits, if it may not.
     checkout_note: Option<&'a str>,
+    /// The checkout the answer is about has no uncommitted change, by its
+    /// cached git status ([`checkout_is_clean`]).
+    checkout_clean: bool,
+}
+
+/// Whether the checkout an answer is about has no uncommitted change, by its
+/// cached git status (`git status --porcelain`, untracked files included,
+/// read in the background and kept a few seconds): only then has the
+/// service nothing of this checkout's own to confirm. False when it has
+/// changes, when its status is not known yet (the first read is still
+/// running), when the folder is no git checkout, or when this process may
+/// not read it.
+fn checkout_is_clean(folder: Option<&str>, local_files_allowed: bool) -> bool {
+    folder
+        .filter(|_| local_files_allowed)
+        .and_then(|folder| read_git_dirty_file_snapshot(folder).1)
+        == Some(false)
 }
 
 /// The service did not say it searched the checkout the caller named.
@@ -19929,6 +19946,7 @@ impl SearchTool {
                     project_id: resolved_project_id.map(|id| id.to_string()),
                     searched_also,
                     checkout_note: checkout_note.as_deref(),
+                    checkout_clean: checkout_is_clean(folder_path.as_deref(), local_files_allowed),
                 },
             )
         } else {

@@ -24091,10 +24091,11 @@ mod strict_answer_tests {
     }
 
     /// A clean checkout is the index's only when its HEAD is the commit the
-    /// index holds: the API's `indexed_commit` when it says, else a branch
-    /// that is neither ahead of nor diverged from its upstream. A detached
-    /// HEAD, a branch with no upstream, or one with unpushed commits differs
-    /// from the index, clean or not (delta review, round 2, S1).
+    /// API names as the one the index holds. When the API names none, nothing
+    /// says HEAD is it: a branch level with its own upstream is usually not
+    /// what the index holds, one behind it may be older than the index, and
+    /// the upstream ref is never fetched. The note then stays (delta review,
+    /// round 2, S1).
     #[test]
     fn a_clean_checkout_is_the_index_only_when_its_head_is_the_indexed_commit() {
         let git = |folder: &std::path::Path, arguments: &[&str]| {
@@ -24134,21 +24135,19 @@ mod strict_answer_tests {
         // The API names the indexed commit: HEAD must be it.
         assert!(head_is_indexed_commit(&folder, Some(&head)));
         assert!(!head_is_indexed_commit(&folder, Some("0123456789abcdef")));
-        // It does not: a branch with no upstream cannot be compared.
+        // It does not: no branch counts, with an upstream or not, level,
+        // behind or ahead, nor a detached HEAD.
         assert!(!head_is_indexed_commit(&folder, None));
         fresh();
         assert!(git(&work, &["push", "-q", "-u", "origin", "HEAD"]).is_some());
         assert!(
-            head_is_indexed_commit(&folder, None),
+            !head_is_indexed_commit(&folder, None),
             "level with its upstream"
         );
         fresh();
-        std::fs::write(work.join("a.txt"), "two\n").unwrap();
-        assert!(git(&work, &["commit", "-qam", "two"]).is_some());
-        assert!(!head_is_indexed_commit(&folder, None), "an unpushed commit");
-        fresh();
         assert!(git(&work, &["checkout", "-q", "--detach", &head]).is_some());
         assert!(!head_is_indexed_commit(&folder, None), "a detached HEAD");
+        assert!(head_is_indexed_commit(&folder, Some(&head)), "named, it is");
     }
 
     /// Delta review of the answer-size branches, round 2. A clean checkout

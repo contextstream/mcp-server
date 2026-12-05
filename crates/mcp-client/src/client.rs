@@ -15399,8 +15399,7 @@ impl ContextStreamClient {
                             ) {
                                 TrackedFileForScan::Eligible => {}
                                 TrackedFileForScan::LeftOutByRule => {
-                                    let _ = &mut ignored_files;
-                                    let _ = usize::from(Self::would_index_name(
+                                    ignored_files += usize::from(Self::would_index_name(
                                         &tracked_rel,
                                         include_media,
                                     ));
@@ -15429,8 +15428,7 @@ impl ContextStreamClient {
                     ) {
                         TrackedFileForScan::Eligible => {}
                         TrackedFileForScan::LeftOutByRule => {
-                            let _ = &mut ignored_files;
-                            let _ =
+                            ignored_files +=
                                 usize::from(Self::would_index_name(&tracked_rel, include_media));
                             continue;
                         }

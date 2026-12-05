@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A callers question about a function written as code is searched in keyword mode.** In auto mode, "who calls X", "what calls X", "callers of X", "find callers of X", "where is X called (from)" and "where do we call X", with X written as code (the questions the code graph answers), went to hybrid whenever the ordinary search answered them: when the graph could not serve or had no answer, and in the rows below a graph answer. They now go to keyword, which ranks the lines that hold the name. On the recorded answers of a search benchmark on go-gitea, the first caller of `CheckPullMergeable` moves from second to first and `SanitizeRefPattern`'s first caller from off the page to second; no other of its eight callers questions moves. Questions in words, about a file or a name in capitals, and about what a change breaks keep their modes.
+
 ## 1.0.152
 
 - **Upgrading a system-wide install.** A copy in a folder that belongs to root, such as an editor's `/usr/local/bin/contextstream-mcp`, stays on 1.0.151 until you update it, because the background auto-update never uses sudo. To update it, run this once in a terminal:

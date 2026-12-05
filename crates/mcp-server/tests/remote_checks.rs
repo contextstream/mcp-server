@@ -414,7 +414,8 @@ async fn run_piped_to_head_does_not_abort_with_sigpipe_and_preserves_pipestatus(
 /// The same run on a host too busy to read the catalog within the run's budget (HINTS_BUDGET, 1.5 s), made certain:
 /// the catalog answers after 3 s. A lane gate failed so on 2026-12-05 (lanes-8f4fbd02af67e5a4, 13 compiles on the
 /// host): the catalog came late, the run went on here, and `cargo check` here met the slot's rustup proxy with HOME
-/// redirected and RUSTUP_HOME cleared, "rustup could not choose a version of cargo to run", PIPESTATUS=1.
+/// redirected and RUSTUP_HOME cleared, "rustup could not choose a version of cargo to run", PIPESTATUS=1. The run now
+/// takes its tool from the hints a client keeps (run_piped_to_head), so the catalog's timing is no part of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_piped_to_head_keeps_the_remote_answer_when_the_catalog_answers_late() {
     run_piped_to_head(Duration::from_secs(3)).await;
@@ -543,6 +544,59 @@ async fn run_piped_to_head(catalog_delay: Duration) {
         "initial",
     ]);
 
+    // The hints a client keeps once it has read the catalog (mcp_client::command_hints, as remember_hints writes them),
+    // for this run's account: the run takes its tool from them and never waits HINTS_BUDGET (1.5 s) for the catalog,
+    // which a busy host can miss. What is under test is the pipe, not the catalog read.
+    let api_key = "stub-pipe-test";
+    let identity = mcp_client::command_hints::local_identity(api_key);
+    let mut kept = mcp_client::command_hints::Cache::new(
+        &identity,
+        &api_url,
+        vec![mcp_client::command_hints::CachedTool {
+            name: "check".into(),
+            transport: "stream".into(),
+            attachments: vec!["checkout_snapshot".into()],
+            hints: mcp_client::command_hints::Hints {
+                argument: "command".into(),
+                cwd_argument: None,
+                patterns: vec!["^cargo check$".into()],
+            },
+        }],
+    );
+    // Cache::new reads the settings marker under this process's HOME; the run's HOME has none.
+    kept.settings_changed = None;
+    let digest: String = identity
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(32)
+        .collect();
+    let kept_at = home.path().join(".contextstream").join(format!(
+        "{}-{digest}.json",
+        mcp_client::command_hints::CACHE_FILE
+    ));
+    mcp_client::command_hints::write_to(&kept_at, &kept).unwrap();
+
+    // A `cargo` first on PATH. A run that is not sent goes on here; this one says so and exits 97, never 101 (the exit
+    // of the remote run under test, and of a real `cargo check` on this empty manifest), and never reaches the host's
+    // rustup, whose toolchains a cleared environment with HOME redirected does not find on a lane host.
+    let local = tempfile::tempdir().unwrap();
+    let cargo = local.path().join("cargo");
+    std::fs::write(
+        &cargo,
+        "#!/bin/sh\necho 'cargo ran here: the hosted run was not used' >&2\nexit 97\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::join_paths(
+        std::iter::once(local.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
     let bin = env!("CARGO_BIN_EXE_contextstream-mcp");
     let script = format!(
         "'{bin}' run --tool 'check' -- 'cargo check' 2>&1 | head -n 1; echo \"PIPESTATUS=${{PIPESTATUS[0]}}\""
@@ -552,9 +606,9 @@ async fn run_piped_to_head(catalog_delay: Duration) {
         .current_dir(repo.path())
         .env_clear()
         .env("HOME", home.path())
-        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("PATH", &path)
         .env("CONTEXTSTREAM_API_URL", &api_url)
-        .env("CONTEXTSTREAM_API_KEY", "stub-pipe-test")
+        .env("CONTEXTSTREAM_API_KEY", api_key)
         .env(
             "CONTEXTSTREAM_WORKSPACE_ID",
             "11111111-1111-4111-8111-111111111111",
@@ -585,6 +639,12 @@ async fn run_piped_to_head(catalog_delay: Duration) {
     assert!(
         receipt_file.is_some(),
         "expected remote-run receipt file to be written even when piped to head -n 1"
+    );
+    let receipt: Value =
+        serde_json::from_slice(&std::fs::read(receipt_file.unwrap().path()).unwrap()).unwrap();
+    assert!(
+        receipt.get("ran_here_because").is_none(),
+        "the receipt must be the remote run's, got {receipt}"
     );
 
     api_server.abort();

@@ -10347,3 +10347,67 @@ mod review_credential_http_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod review_cache_reader_identity_tests {
+    //! Review test (ticket 243775e8). The warm cache keeps an answer under its reader: the
+    //! caller cache identity this transport derives. A request can carry an API key and a JWT
+    //! (`X-API-Key` and `X-ContextStream-JWT`). The API is asked with the key, so the answer
+    //! must not be kept under the JWT subject's identity, where that subject's later requests
+    //! with the token alone would be given it.
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn review_an_answer_for_one_credential_is_never_kept_for_another_credentials_reader() {
+        // The API, as the gateway asks it: the one request is kept.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let workspace = Uuid::from_u128(0x4380_0501);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buffer = [0u8; 4096];
+            while !raw.windows(4).any(|end| end == b"\r\n\r\n") {
+                match socket.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => raw.extend_from_slice(&buffer[..read]),
+                }
+            }
+            let body = json!({
+                "success": true,
+                "data": {"id": workspace, "name": "Review workspace"},
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            String::from_utf8_lossy(&raw).to_ascii_lowercase()
+        });
+        let client = ContextStreamClient::new(Config {
+            api_url,
+            api_key: None,
+            ..Default::default()
+        });
+        let both = AuthOverride {
+            api_key: Some("member-b-own-key".to_string()),
+            jwt: Some("header.member-a.signature".to_string()),
+            ..Default::default()
+        };
+        let _ = run_with_auth_override(both, || client.get_workspace(workspace)).await;
+        let asked = server.await.unwrap();
+        assert!(asked.contains("x-api-key: member-b-own-key"), "{asked}");
+        assert!(!asked.contains("authorization: bearer"), "{asked}");
+
+        // The reader that answer is kept for, next to the token's own reader.
+        let kept_for =
+            derive_http_caller_cache_identity(Some("member-a-subject"), Some("member-b-own-key"));
+        let token_alone = derive_http_caller_cache_identity(Some("member-a-subject"), None);
+        assert_ne!(
+            kept_for, token_alone,
+            "an answer the API gave for member B's key is kept for member A's token, whose next request with the token alone is given it"
+        );
+    }
+}

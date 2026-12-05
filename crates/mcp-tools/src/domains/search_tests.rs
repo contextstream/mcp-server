@@ -5898,10 +5898,13 @@ mod auto_mode_tests {
                     file_path: Some("deleted.rs".into()),
                     ..Default::default()
                 },
+                // A memory row as the API sends it: no file path, its kind in
+                // its breadcrumb.
                 SearchResult {
                     id: "mem".into(),
-                    file_path: Some("knowledge_node/abc".into()),
-                    breadcrumb: Some("knowledge_node:abc".into()),
+                    file_path: Some(String::new()),
+                    breadcrumb: Some("knowledge_node > fact".into()),
+                    location: Some("memory://knowledge_node/abc".into()),
                     ..Default::default()
                 },
             ],

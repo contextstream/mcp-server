@@ -24445,16 +24445,17 @@ mod strict_answer_tests {
         let count =
             strict_search_structured(with(&routine), &answer(SearchMode::Keyword, Some("count")));
         assert!(count.get("graph_signals").is_none(), "{count}");
-        assert_eq!(count["query"], "handle_upload");
+        assert!(count.get("query").is_none(), "{count}");
         assert!(count["literal_match"]["statement"].is_string(), "{count}");
 
-        // The default answer keeps the query, the alerts, the statement and
-        // the scores as the API gave them.
+        // The default answer keeps the alerts and the statement; no compact
+        // answer echoes the query, and every score has four significant
+        // digits.
         let default = strict_search_structured(with(&routine), &answer(SearchMode::Keyword, None));
-        assert_eq!(default["query"], "handle_upload");
+        assert!(default.get("query").is_none(), "{default}");
         assert!(default["graph_signals"].is_array(), "{default}");
         assert_eq!(default["literal_match"]["statement"], routine["statement"]);
-        assert_eq!(default["results"][1]["score"], 0.6675366163253784);
+        assert_eq!(default["results"][1]["score"], 0.6675);
 
         // A caveat keeps the API's statement in every format: an incomplete
         // scan, a fragment, a match that ignored case.

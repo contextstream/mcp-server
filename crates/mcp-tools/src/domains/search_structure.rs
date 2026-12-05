@@ -1036,17 +1036,27 @@ fn arrived<E>(
     }
 }
 
+/// The usages route's own refusal for a plan without the code graph.
+const USAGES_NOT_IN_PLAN: &str = "Graph usages are disabled by the current configuration";
+
 /// What a failed graph request says: the API's 404 for a name nothing in
-/// the project's graph has is a name the graph does not hold; a 403 is the
-/// account's plan; a 402 its credits, or a payment due; anything else
-/// failed.
+/// the project's graph has is a name the graph does not hold; the usages
+/// route's plan refusal (and a plan restriction) is the account's plan, any
+/// other 403 a refused request; a 402 the credits, or a payment due;
+/// anything else failed.
 fn graph_failed(error: &mcp_types::Error) -> GraphFallback {
     use mcp_types::Error as E;
     if crate::domains::graph::error_says_target_not_in_graph(error) {
         return GraphFallback::UnknownTarget;
     }
     match error {
-        E::Http { status: 403, .. } | E::PlanRestriction(_) => GraphFallback::NotInPlan,
+        E::Http {
+            status: 403,
+            message,
+            ..
+        } if message.contains(USAGES_NOT_IN_PLAN) => GraphFallback::NotInPlan,
+        E::PlanRestriction(_) => GraphFallback::NotInPlan,
+        E::Http { status: 403, .. } => GraphFallback::Refused,
         E::Http { status: 402, .. } | E::InsufficientCredits { .. } => GraphFallback::NoCredits,
         E::PaymentRequired { .. } => GraphFallback::PaymentDue,
         _ => GraphFallback::Error,

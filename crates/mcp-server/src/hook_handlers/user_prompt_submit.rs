@@ -332,7 +332,7 @@ fn compact_one_line(value: &str, max_chars: usize) -> String {
         .collect()
 }
 
-fn hook_project_routing_needs_attention(routing: &Value) -> bool {
+pub(super) fn hook_project_routing_needs_attention(routing: &Value) -> bool {
     let status = routing
         .get("status")
         .and_then(|value| value.as_str())
@@ -669,9 +669,10 @@ pub async fn handle() -> Result<()> {
     };
 
     // Opt-in prototype (ticket f2ef22bd, `CONTEXTSTREAM_HOOK_INIT=on`): for a
-    // Claude Code session whose init gate is still up, run `init` here with
-    // the message, beside the hook's other calls, so the model does not write
-    // the call. Nothing is printed when it fails; the model then calls init.
+    // Claude Code session whose init gate is still up, the session's own MCP
+    // server runs `init` with the message, beside the hook's other calls, so
+    // the model does not write the call. Nothing is printed when there is no
+    // such server or the call fails; the model then calls init.
     let hook_init_fut = async {
         if !super::hook_init::enabled()
             || !matches!(editor, EditorFormat::Claude)
@@ -681,6 +682,7 @@ pub async fn handle() -> Result<()> {
         {
             return None;
         }
+        let host_session = super::common::host_session_key(&input)?;
         let prompt = input
             .get("prompt")
             .and_then(Value::as_str)
@@ -691,7 +693,7 @@ pub async fn handle() -> Result<()> {
             workspace_id: config.workspace_id.clone(),
             project_id: config.project_id.clone(),
         };
-        super::hook_init::run(&scope, &effective_folder, prompt).await
+        super::hook_init::run(&host_session, &scope, &effective_folder, prompt).await
     };
 
     let (context, _, (), contextagents, (), hook_init_note) = tokio::join!(
@@ -761,9 +763,13 @@ pub async fn handle() -> Result<()> {
         combined = format!("{hint}\n\n{combined}");
     }
     // What the hook's `init` resolved opens the text: the model reads it
-    // before anything that would make it call init itself.
+    // before anything that would make it call init itself, and the API's
+    // opening line no longer tells it to call init or context first.
     if let Some(note) = hook_init_note {
-        combined = format!("{note}\n\n{combined}");
+        combined = format!(
+            "{note}\n\n{}",
+            super::hook_init::with_note_opening(&combined)
+        );
     }
     if codex {
         combined = super::session_start::without_claude_tool_prefix(&combined);

@@ -736,8 +736,7 @@ fn this_release_in_home(root: &Path) -> (PathBuf, PathBuf, std::ffi::OsString) {
     let home = root.join("home");
     let own = home.join(".local/bin").join(BINARY);
     std::fs::create_dir_all(own.parent().unwrap()).expect("folder");
-    std::fs::copy(env!("CARGO_BIN_EXE_contextstream-mcp"), &own).expect("copy");
-    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    place_binary(Path::new(env!("CARGO_BIN_EXE_contextstream-mcp")), &own);
     let path = std::env::join_paths([
         own.parent().unwrap(),
         Path::new("/usr/bin"),
@@ -758,12 +757,25 @@ fn auto_update_run(
     release: &Path,
     marked: bool,
 ) -> std::process::Output {
+    update_run(own, home, path, release, marked, &[])
+}
+
+/// [`auto_update_run`] with more arguments after `update --force`.
+fn update_run(
+    own: &Path,
+    home: &Path,
+    path: &std::ffi::OsStr,
+    release: &Path,
+    marked: bool,
+    more: &[&str],
+) -> std::process::Output {
     let tmp = home.parent().unwrap().join("tmp");
     std::fs::create_dir_all(&tmp).expect("tmp");
     let dead_proxy = "http://127.0.0.1:9";
     let mut command = std::process::Command::new(own);
     command
         .args(["update", "--force"])
+        .args(more)
         .env_clear()
         .env("HOME", home)
         .env("PATH", path)
@@ -781,7 +793,114 @@ fn auto_update_run(
     if marked {
         command.env(mcp_types::config::SERVER_AUTO_UPDATE_ENV, "1");
     }
-    command.output().expect("the binary runs")
+    output_retrying_busy(&mut command)
+}
+
+/// Put a copy of `from` at `to`, executable, for a test to run: written under a
+/// temporary name beside it, synced and closed, then renamed into place, so
+/// `to` never names a file that is still being written.
+fn place_binary(from: &Path, to: &Path) {
+    use std::io::Write;
+    let staged = to.with_file_name(format!(
+        ".{}.placing",
+        to.file_name().unwrap().to_string_lossy()
+    ));
+    {
+        let mut file = std::fs::File::create(&staged).expect("staged copy");
+        file.write_all(&std::fs::read(from).expect("read"))
+            .expect("write");
+        file.set_permissions(std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        file.sync_all().expect("sync");
+    }
+    std::fs::rename(&staged, to).expect("rename");
+}
+
+/// Run `command` and wait for its output, retrying for up to two seconds
+/// while the program is "busy": another test thread may have forked while
+/// the file was open for writing, and its child holds it until it execs.
+fn output_retrying_busy(command: &mut std::process::Command) -> std::process::Output {
+    let mut retries = 0;
+    loop {
+        match command.output() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && retries < 80 =>
+            {
+                retries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            other => return other.expect("the binary runs"),
+        }
+    }
+}
+
+#[test]
+fn a_binary_a_test_has_just_placed_runs_while_other_threads_fork() {
+    // update_install_dir's tests copy the binary under test into a home of
+    // their own and run it at once, while other test threads fork. A child
+    // forked while the copy was open for writing holds it open until it
+    // execs, and running the copy in that moment fails with "Text file busy"
+    // (seen on a lane's rust gate). 200 runs on 8 threads, with 4 more threads
+    // forking all the while, must all succeed.
+    let root = tempfile::tempdir().expect("root");
+    // A script of 2 MB: copying it takes long enough for forks to land in it.
+    let template = root.path().join("template");
+    std::fs::write(
+        &template,
+        format!(
+            "#!/bin/sh\n# {}\necho '{BINARY} 1.0.0'\n",
+            "padding ".repeat(256 * 1024)
+        ),
+    )
+    .expect("template");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let forkers: Vec<_> = (0..4)
+        .map(|_| {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = std::process::Command::new("true").status();
+                }
+            })
+        })
+        .collect();
+    let runners: Vec<_> = (0..8)
+        .map(|thread| {
+            let root = root.path().to_path_buf();
+            let template = template.clone();
+            std::thread::spawn(move || {
+                for run in 0..25 {
+                    let placed = root.join(format!("run-{thread}-{run}")).join(BINARY);
+                    std::fs::create_dir_all(placed.parent().unwrap()).expect("folder");
+                    place_binary(&template, &placed);
+                    let output =
+                        output_retrying_busy(std::process::Command::new(&placed).arg("--version"));
+                    assert!(output.status.success(), "run {thread}-{run}: {output:?}");
+                }
+            })
+        })
+        .collect();
+    let mut failures = Vec::new();
+    for runner in runners {
+        if let Err(panic) = runner.join() {
+            failures.push(
+                panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()))
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for forker in forkers {
+        forker.join().expect("forker");
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of 8 threads failed: {failures:?}",
+        failures.len()
+    );
 }
 
 #[test]
@@ -827,23 +946,77 @@ fn an_older_servers_auto_update_to_a_newer_release_keeps_it_and_is_not_a_success
 }
 
 #[test]
-fn a_servers_own_marked_auto_update_reinstalls_and_succeeds() {
+fn a_servers_own_auto_update_of_the_release_it_runs_downloads_nothing_and_succeeds() {
+    // A server of this release restarted, or the copy it runs was updated by
+    // another process: the binary on disk, which runs this update, is already
+    // the latest release. Its own (marked) `update --force` downloads nothing
+    // and succeeds, so the server restarts into it.
     let root = tempfile::tempdir().expect("root");
     let (home, own, path) = this_release_in_home(root.path());
     let release = fake_release(root.path(), env!("CARGO_PKG_VERSION"));
+    let before = std::fs::metadata(&own).expect("binary").len();
 
     let output = auto_update_run(&own, &home, &path, &release, true);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert_eq!(output.status.code(), Some(0), "{stderr}");
-    // `--force` reinstalled the release from the release folder.
+    assert!(!stderr.contains("Downloading"), "{stderr}");
     assert_eq!(
-        version(&own),
-        format!("{BINARY} {}", env!("CARGO_PKG_VERSION")),
+        std::fs::metadata(&own).expect("binary").len(),
+        before,
         "{stderr}"
     );
-    assert!(
-        std::fs::metadata(&own).expect("binary").len() < 10_000,
+}
+
+#[test]
+fn a_servers_own_auto_update_to_a_newer_release_installs_it_and_succeeds() {
+    let root = tempfile::tempdir().expect("root");
+    let (home, own, path) = this_release_in_home(root.path());
+    let release = fake_release(root.path(), "99.0.0");
+
+    let output = auto_update_run(&own, &home, &path, &release, true);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(version(&own), format!("{BINARY} 99.0.0"), "{stderr}");
+}
+
+#[test]
+fn a_forced_update_never_installs_an_older_release_unless_asked() {
+    // The release folder names a release older than the binary (a mirror's
+    // pick, or a release taken back): `update --force` installs nothing and
+    // says how to ask for it.
+    let root = tempfile::tempdir().expect("root");
+    let (home, own, path) = this_release_in_home(root.path());
+    let release = fake_release(root.path(), "0.0.1");
+    let before = std::fs::metadata(&own).expect("binary").len();
+
+    let output = auto_update_run(&own, &home, &path, &release, false);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(
+        output.status.code(),
+        Some(mcp_types::config::UPDATE_REFUSED_EXIT_CODE),
         "{stderr}"
     );
+    assert!(stderr.contains("--allow-downgrade"), "{stderr}");
+    assert!(!stderr.contains("Downloading"), "{stderr}");
+    assert_eq!(
+        std::fs::metadata(&own).expect("binary").len(),
+        before,
+        "{stderr}"
+    );
+}
+
+#[test]
+fn asked_to_an_update_installs_an_older_release() {
+    let root = tempfile::tempdir().expect("root");
+    let (home, own, path) = this_release_in_home(root.path());
+    let release = fake_release(root.path(), "0.0.1");
+
+    let output = update_run(&own, &home, &path, &release, true, &["--allow-downgrade"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(version(&own), format!("{BINARY} 0.0.1"), "{stderr}");
 }

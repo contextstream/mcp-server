@@ -641,6 +641,11 @@ enum Commands {
         /// /usr/local/bin (Linux and macOS). Without it, update never uses sudo.
         #[arg(long)]
         sudo: bool,
+
+        /// With --force, install the latest release even when it is older than
+        /// this binary. Without it, update never replaces a newer binary.
+        #[arg(long)]
+        allow_downgrade: bool,
     },
 
     /// Detect installed editors and output as JSON (non-interactive)
@@ -1780,8 +1785,9 @@ async fn run_command(command: Option<Commands>) -> Result<()> {
             force,
             remote,
             sudo,
+            allow_downgrade,
         }) => {
-            if let Err(e) = run_update(check, force, remote, sudo).await {
+            if let Err(e) = run_update(check, force, remote, sudo, allow_downgrade).await {
                 if let Some(left) = e.downcast_ref::<update_install::LeftForRestart>() {
                     eprintln!("{left}");
                     std::process::exit(mcp_types::config::UPDATE_LEFT_FOR_RESTART_EXIT_CODE);
@@ -2980,8 +2986,8 @@ async fn run_about() {
     println!();
     println!("  {}", style("Security").bold());
     println!("    Remote MCP access is protected with end-to-end HTTPS.");
-    println!("    Traffic is encrypted from your machine to our Cloudflare");
-    println!("    edge, then encrypted again from the edge to the MCP origin");
+    println!("    Traffic is encrypted from your machine to our edge network,");
+    println!("    then encrypted again from the edge to the MCP origin");
     println!("    with strict TLS certificate validation on every hop.");
     println!();
     println!(
@@ -3598,7 +3604,13 @@ fn unknown_latest_version(check_only: bool) -> &'static str {
 /// `contextstream-mcp update`. `allow_sudo` is `--sudo`: the only case in
 /// which the update may use sudo, and then only for a folder that belongs to
 /// root (see `update_install::plan_install`).
-async fn run_update(check_only: bool, force: bool, remote: bool, allow_sudo: bool) -> Result<()> {
+async fn run_update(
+    check_only: bool,
+    force: bool,
+    remote: bool,
+    allow_sudo: bool,
+    allow_downgrade: bool,
+) -> Result<()> {
     use std::io::IsTerminal;
 
     let launcher_managed = std::env::var("CONTEXTSTREAM_DISABLE_SELF_UPDATE")
@@ -3621,9 +3633,11 @@ async fn run_update(check_only: bool, force: bool, remote: bool, allow_sudo: boo
     // and is not where it expected the binary, whatever its version: so it
     // never gets a reinstall of the release already installed, and never a
     // success it would answer that way.
+    let marked_servers_auto_update =
+        std::env::var_os(mcp_types::config::SERVER_AUTO_UPDATE_ENV).is_some();
     let older_servers_auto_update = force
         && !check_only
-        && std::env::var_os(mcp_types::config::SERVER_AUTO_UPDATE_ENV).is_none()
+        && !marked_servers_auto_update
         && !std::io::stdin().is_terminal()
         && !std::io::stdout().is_terminal()
         && !std::io::stderr().is_terminal();
@@ -3646,7 +3660,11 @@ async fn run_update(check_only: bool, force: bool, remote: bool, allow_sudo: boo
         .timeout(std::time::Duration::from_secs(10))
         .build()?;
 
-    let latest_url = release_binary_url("", "version.json");
+    let latest_url = latest_version_url_from(
+        std::env::var("CONTEXTSTREAM_RELEASE_BASE_URL")
+            .ok()
+            .as_deref(),
+    );
     let latest =
         match fetch_release_file(&client, &latest_url, std::time::Duration::from_secs(10)).await {
             Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -3688,7 +3706,35 @@ async fn run_update(check_only: bool, force: bool, remote: bool, allow_sudo: boo
             }
             return Ok(());
         }
-        if older_servers_auto_update && !is_newer {
+        let is_older = is_version_newer(current, &latest);
+        if is_older && allow_downgrade {
+            update_step(format!(
+                "Install v{} (older than v{}, as --allow-downgrade asked)",
+                latest, current
+            ));
+        } else if is_older && force {
+            // A release older than this binary (a release taken back, or a
+            // mirror's pick) replaces nothing unless asked for.
+            return Err(update_install::UpdateRefused(format!(
+                "The latest release, v{latest}, is older than this binary, v{current}, so it was \
+                 not installed. To install the older release anyway, run: contextstream-mcp \
+                 update --force --allow-downgrade"
+            ))
+            .into());
+        }
+        if marked_servers_auto_update && !is_newer && !(is_older && allow_downgrade) {
+            // The binary on disk, which runs this update, is already the
+            // latest release (the server restarted, or another process
+            // updated its copy): nothing to download. Success lets the server
+            // restart into it.
+            update_ok(format!(
+                "v{current} is already installed; the server restarts into it"
+            ));
+            refresh_editor_integrations_after_update(remote_flow, refresh_project_rules).await?;
+            update_ok("Update check complete");
+            return Ok(());
+        }
+        if older_servers_auto_update && !is_newer && !(is_older && allow_downgrade) {
             return Err(update_install::LeftForRestart(format!(
                 "v{current} is already installed, so nothing was downloaded: restart your editor \
                  to run it. This update was started by an older contextstream-mcp server, which \
@@ -3854,29 +3900,62 @@ fn post_update_refresh_skipped_note(latest: &str) -> String {
 /// every platform. On Windows it installs it at the expected location, renaming
 /// a locked binary aside first; elsewhere `update_install` installs it.
 ///
-/// The bucket is read through its own domain: its r2.dev address is rate-limited, and a
-/// download from it often ran at 0.1 to 1 MB/s, slower than this download's 120 s allow.
+/// The bucket is read through its own domain: its development address is rate-limited, and
+/// a download from it often ran at 0.1 to 1 MB/s, slower than this download's 120 s allow.
 const MCP_RELEASE_BASE_URL: &str = "https://cs.contextstream.io/mcp";
 
 /// The release bucket, or CONTEXTSTREAM_RELEASE_BASE_URL (as the installer
-/// script reads it) when that names an https:// address, a mirror, or a
-/// file:// folder laid out like the bucket, for offline tests. Any other value
-/// is ignored.
+/// script reads it) when that names an https:// address, a mirror, or an
+/// absolute file:/// folder laid out like the bucket, for offline tests. Any
+/// other value is ignored.
 fn release_base_url() -> String {
-    std::env::var("CONTEXTSTREAM_RELEASE_BASE_URL")
-        .ok()
+    release_base_from(
+        std::env::var("CONTEXTSTREAM_RELEASE_BASE_URL")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// [`release_base_url`] for the value of CONTEXTSTREAM_RELEASE_BASE_URL.
+fn release_base_from(value: Option<&str>) -> String {
+    value
         .map(|url| url.trim().trim_end_matches('/').to_string())
-        .filter(|url| url.starts_with("https://") || url.starts_with("file://"))
+        .filter(|url| url.starts_with("https://") || url.starts_with("file:///"))
         .unwrap_or_else(|| MCP_RELEASE_BASE_URL.to_string())
 }
 
-fn release_binary_url(version: &str, file_name: &str) -> String {
+/// Where `checksums.txt` is read from, for the value of
+/// CONTEXTSTREAM_RELEASE_BASE_URL: the release bucket, so a mirror's binary is
+/// checked against the release's own checksums; a file:/// folder (offline
+/// tests) has its own.
+fn checksums_base_from(value: Option<&str>) -> String {
+    let base = release_base_from(value);
+    if base.starts_with("file:///") {
+        base
+    } else {
+        MCP_RELEASE_BASE_URL.to_string()
+    }
+}
+
+/// Where the latest release's version.json is read from, for the value of
+/// CONTEXTSTREAM_RELEASE_BASE_URL: the release bucket, as for checksums.txt, so
+/// a mirror serves bytes and never picks the release (it could name an older
+/// genuine one, which passes the checksum); a file:/// folder has its own.
+fn latest_version_url_from(value: Option<&str>) -> String {
+    release_url_at(&checksums_base_from(value), "", "version.json")
+}
+
+fn release_url_at(base: &str, version: &str, file_name: &str) -> String {
     let channel = if version.is_empty() {
         "latest".to_string()
     } else {
         format!("v{version}")
     };
-    format!("{}/{channel}/{file_name}", release_base_url())
+    format!("{base}/{channel}/{file_name}")
+}
+
+fn release_binary_url(version: &str, file_name: &str) -> String {
+    release_url_at(&release_base_url(), version, file_name)
 }
 
 /// A release file: read from a file:// folder, or over HTTPS.
@@ -3949,7 +4028,15 @@ async fn download_release_binary(client: &reqwest::Client, version: &str) -> Res
         );
     }
     // The release publishes the SHA-256 of every binary beside them.
-    let checksums_url = release_binary_url(version, "checksums.txt");
+    let checksums_url = release_url_at(
+        &checksums_base_from(
+            std::env::var("CONTEXTSTREAM_RELEASE_BASE_URL")
+                .ok()
+                .as_deref(),
+        ),
+        version,
+        "checksums.txt",
+    );
     let checksums = fetch_release_file(client, &checksums_url, std::time::Duration::from_secs(30))
         .await
         .map_err(|error| anyhow::anyhow!("Could not read the release's checksums: {error:#}"))?;
@@ -5046,8 +5133,85 @@ mod tests {
         assert!(!args.contains(&UPDATE_PROJECT_RULES_ARGS));
     }
 
-    /// The release bucket through its own domain: its r2.dev address is rate-limited, and a
-    /// download from it often ran at 0.1 to 1 MB/s, slower than this update's 120 s allow.
+    #[test]
+    fn a_mirror_serves_the_release_but_its_checksums_come_from_the_bucket() {
+        // A mirror named in CONTEXTSTREAM_RELEASE_BASE_URL could serve any
+        // binary; the checksum it is checked against is the release's own.
+        assert_eq!(
+            release_base_from(Some("https://mirror.example/mcp/")),
+            "https://mirror.example/mcp"
+        );
+        assert_eq!(
+            checksums_base_from(Some("https://mirror.example/mcp")),
+            MCP_RELEASE_BASE_URL
+        );
+        // A folder laid out like the bucket (offline tests) has both.
+        assert_eq!(
+            release_base_from(Some("file:///srv/release")),
+            "file:///srv/release"
+        );
+        assert_eq!(
+            checksums_base_from(Some("file:///srv/release")),
+            "file:///srv/release"
+        );
+        // Only https:// and an absolute file:/// path count.
+        for ignored in [
+            "file://srv/release",
+            "file://host/srv/release",
+            "http://mirror.example/mcp",
+            "ftp://mirror.example/mcp",
+            "",
+        ] {
+            assert_eq!(
+                release_base_from(Some(ignored)),
+                MCP_RELEASE_BASE_URL,
+                "{ignored}"
+            );
+            assert_eq!(
+                checksums_base_from(Some(ignored)),
+                MCP_RELEASE_BASE_URL,
+                "{ignored}"
+            );
+        }
+        assert_eq!(release_base_from(None), MCP_RELEASE_BASE_URL);
+        // The mirror does not pick the release either: version.json comes from
+        // the bucket, so a mirror cannot name an older genuine release.
+        assert_eq!(
+            latest_version_url_from(Some("https://mirror.example/mcp")),
+            format!("{MCP_RELEASE_BASE_URL}/latest/version.json")
+        );
+        assert_eq!(
+            latest_version_url_from(Some("file:///srv/release")),
+            "file:///srv/release/latest/version.json"
+        );
+    }
+
+    #[test]
+    fn update_takes_an_explicit_allow_downgrade_flag() {
+        assert!(
+            Cli::try_parse_from([
+                "contextstream-mcp",
+                "update",
+                "--force",
+                "--allow-downgrade"
+            ])
+            .is_ok(),
+            "update must take --allow-downgrade"
+        );
+    }
+
+    #[test]
+    fn what_users_can_read_names_no_cloud_provider() {
+        // The owner's rule: nothing users can inspect names the providers the
+        // service runs on (the `about` text, the comments of this public file).
+        let source = include_str!("main.rs");
+        for name in [concat!("Cloud", "flare"), concat!("r2", ".dev")] {
+            assert!(!source.contains(name), "main.rs names {name}");
+        }
+    }
+
+    /// The release bucket through its own domain: its development address is rate-limited, and
+    /// a download from it often ran at 0.1 to 1 MB/s, slower than this update's 120 s allow.
     #[test]
     fn release_binary_url_pins_manifest_version() {
         assert_eq!(

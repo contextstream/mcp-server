@@ -556,7 +556,9 @@ enum Commands {
         path: Option<String>,
 
         /// Rebuild every file, even if unchanged: each is re-embedded and
-        /// charged as a changed file. A newer copy another machine wrote is kept.
+        /// charged as a changed file, where the server supports it (an older
+        /// server skips unchanged files). A newer copy another machine wrote
+        /// is kept.
         #[arg(long)]
         force: bool,
 

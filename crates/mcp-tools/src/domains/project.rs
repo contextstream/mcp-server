@@ -2392,7 +2392,7 @@ impl ProjectTool {
         });
 
         let force_note = if force.unwrap_or(false) {
-            " (forced: unchanged files are rebuilt and charged as changed files; a newer copy another machine wrote is kept)"
+            " (forced: unchanged files are rebuilt where the server supports it, and charged as changed files; a newer copy another machine wrote is kept)"
         } else {
             ""
         };
@@ -3905,7 +3905,7 @@ impl ToolHandler for ProjectTool {
             )
             .boolean(
                 "force",
-                "Rebuild unchanged files too, each charged as a changed file; a newer copy another machine wrote is kept (for index and ingest_local)",
+                "Rebuild unchanged files too where the server supports it, each charged as a changed file; a newer copy another machine wrote is kept (for index and ingest_local)",
                 false,
             )
             .boolean(

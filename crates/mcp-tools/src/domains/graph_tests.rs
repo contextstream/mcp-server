@@ -1923,6 +1923,8 @@ mod review_warm_cache_tests {
         path: String,
         /// The caller's own key.
         key: String,
+        /// The JSON body, or null.
+        body: Value,
     }
 
     fn query_param<'a>(path: &'a str, name: &str) -> Option<&'a str> {
@@ -1975,6 +1977,8 @@ mod review_warm_cache_tests {
                         method: request_line.next().unwrap_or_default().to_string(),
                         path: request_line.next().unwrap_or_default().to_string(),
                         key: header("x-api-key").unwrap_or_default(),
+                        body: serde_json::from_slice(raw.get(head_end + 4..).unwrap_or_default())
+                            .unwrap_or(Value::Null),
                     };
                     let (status, data) = answer(&asked);
                     let (reason, body) = if status < 400 {
@@ -2363,6 +2367,228 @@ mod review_warm_cache_tests {
                     "a reader the API refuses was given another reader's cached answer: {seen}"
                 );
             }
+        }
+    }
+
+    /// The text of a JSON body field, or "none".
+    fn sent(body: &Value, pointer: &str) -> String {
+        match body.pointer(pointer) {
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Null) | None => "none".to_string(),
+            Some(other) => other.to_string(),
+        }
+    }
+
+    /// graph_impact: the same reader asking about the same target with another element name,
+    /// target type or change type is answered by the API, not with the cached answer.
+    #[tokio::test]
+    async fn review_an_impact_answer_is_kept_for_its_exact_request() {
+        let workspace: Uuid = WORKSPACE.parse().unwrap();
+        let project_id: Uuid = PROJECT.parse().unwrap();
+        let api_url = api(|asked| {
+            if asked.path == format!("/api/v1/projects/{PROJECT}") {
+                return (200, project());
+            }
+            if asked.method != "POST" || asked.path != "/api/v1/graph/impact-analysis" {
+                return (200, json!({}));
+            }
+            let answer = format!(
+                "impact-of-{}-{}-{}",
+                sent(&asked.body, "/change_type"),
+                sent(&asked.body, "/element_name"),
+                sent(&asked.body, "/target/type"),
+            );
+            (
+                200,
+                json!({
+                    "directly_affected": 1,
+                    "affected_functions": [answer],
+                    "affected_modules": [],
+                    "risk_level": "Low",
+                    "recommendations": [],
+                }),
+            )
+        })
+        .await;
+        let store = Arc::new(SharedStore::default());
+        let (client, session, layer) = gateway(api_url, &store);
+        let tool = super::GraphImpactTool::with_session_atlas_and_acceleration(
+            client,
+            session,
+            mcp_types::atlas_layer::noop_layer(),
+            layer,
+        );
+        remember_for_test("csuc:v2:k:impact-shape-reader", workspace, None, true);
+        remember_for_test(
+            "csuc:v2:k:impact-shape-reader",
+            workspace,
+            Some(project_id),
+            true,
+        );
+        let ask = |element_name: &str, target_type: &str, change_type: &str| {
+            json!({
+                "target_id": "charge_card",
+                "element_name": element_name,
+                "target_type": target_type,
+                "change_type": change_type,
+                "workspace_id": WORKSPACE,
+                "project_id": PROJECT,
+            })
+        };
+
+        let first = call_as(
+            &tool,
+            "impact-shape-reader",
+            ask("charge_card", "function", "modify_signature"),
+        )
+        .await
+        .expect("the first impact answer");
+        assert!(
+            shown(&first).contains("impact-of-modify_signature-charge_card-function"),
+            "{}",
+            shown(&first)
+        );
+        until_written(&store, 1).await;
+
+        // The same request again is the cached answer...
+        let again = call_as(
+            &tool,
+            "impact-shape-reader",
+            ask("charge_card", "function", "modify_signature"),
+        )
+        .await
+        .expect("the repeat");
+        assert!(from_warm_cache(&again), "{}", shown(&again));
+
+        // ...and each other request is its own.
+        for (element_name, target_type, change_type, expected) in [
+            (
+                "charge_card",
+                "function",
+                "delete",
+                "impact-of-delete-charge_card-function",
+            ),
+            (
+                "charge_card_v2",
+                "function",
+                "modify_signature",
+                "impact-of-modify_signature-charge_card_v2-function",
+            ),
+            (
+                "charge_card",
+                "type",
+                "modify_signature",
+                "impact-of-modify_signature-charge_card-type",
+            ),
+        ] {
+            let other = call_as(
+                &tool,
+                "impact-shape-reader",
+                ask(element_name, target_type, change_type),
+            )
+            .await
+            .expect("another impact request");
+            let seen = shown(&other);
+            assert!(
+                !from_warm_cache(&other) && seen.contains(expected),
+                "impact ({element_name}, {target_type}, {change_type}) was answered with another request's cached answer: {seen}"
+            );
+        }
+    }
+
+    /// graph(action="call_path"): the same reader asking for the same source and target with
+    /// another source type, target type or depth is answered by the API.
+    #[tokio::test]
+    async fn review_a_call_path_answer_is_kept_for_its_exact_request() {
+        let workspace: Uuid = WORKSPACE.parse().unwrap();
+        let project_id: Uuid = PROJECT.parse().unwrap();
+        let api_url = api(|asked| {
+            if asked.path == format!("/api/v1/projects/{PROJECT}") {
+                return (200, project());
+            }
+            if asked.method != "POST" || asked.path != "/api/v1/graph/call-paths" {
+                return (200, json!({}));
+            }
+            let answer = format!(
+                "path-of-{}-{}-{}",
+                sent(&asked.body, "/source/type"),
+                sent(&asked.body, "/target/type"),
+                sent(&asked.body, "/max_depth"),
+            );
+            (
+                200,
+                json!({"paths": [{"functions": ["checkout", answer, "charge_card"]}]}),
+            )
+        })
+        .await;
+        let store = Arc::new(SharedStore::default());
+        let (client, session, layer) = gateway(api_url, &store);
+        let tool = GraphTool::with_session_atlas_and_acceleration(
+            client,
+            session,
+            mcp_types::atlas_layer::noop_layer(),
+            layer,
+        );
+        remember_for_test("csuc:v2:k:call-path-shape-reader", workspace, None, true);
+        remember_for_test(
+            "csuc:v2:k:call-path-shape-reader",
+            workspace,
+            Some(project_id),
+            true,
+        );
+        let ask = |source_type: &str, target_type: &str, max_depth: i64| {
+            json!({
+                "action": "call_path",
+                "source_type": source_type,
+                "source_id": "checkout",
+                "target_type": target_type,
+                "target_id": "charge_card",
+                "max_depth": max_depth,
+                "workspace_id": WORKSPACE,
+                "project_id": PROJECT,
+            })
+        };
+
+        let first = call_as(
+            &tool,
+            "call-path-shape-reader",
+            ask("function", "function", 3),
+        )
+        .await
+        .expect("the first call path");
+        assert!(
+            shown(&first).contains("path-of-function-function-3"),
+            "{}",
+            shown(&first)
+        );
+        until_written(&store, 1).await;
+
+        let again = call_as(
+            &tool,
+            "call-path-shape-reader",
+            ask("function", "function", 3),
+        )
+        .await
+        .expect("the repeat");
+        assert!(from_warm_cache(&again), "{}", shown(&again));
+
+        for (source_type, target_type, max_depth, expected) in [
+            ("function", "function", 6, "path-of-function-function-6"),
+            ("method", "function", 3, "path-of-method-function-3"),
+            ("function", "module", 3, "path-of-function-module-3"),
+        ] {
+            let other = call_as(
+                &tool,
+                "call-path-shape-reader",
+                ask(source_type, target_type, max_depth),
+            )
+            .await
+            .expect("another call path");
+            let seen = shown(&other);
+            assert!(
+                !from_warm_cache(&other) && seen.contains(expected),
+                "call_path ({source_type}, {target_type}, {max_depth}) was answered with another request's cached answer: {seen}"
+            );
         }
     }
 }

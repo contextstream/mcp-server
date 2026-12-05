@@ -917,4 +917,14 @@ fn the_check_finds_a_querys_text_and_lets_its_length_through() {
     assert_eq!(bound("let v = workspace_id.to_string();"), 0);
     let outside = "fn f() {\n {\n let v = query.clone();\n }\n debug!(\"x {}\", v);\n}\n";
     assert_eq!(leaks(outside).len(), 0);
+    // An API's error, which can repeat what a request carried ("Invalid pattern query:
+    // '<query>'"): its code, or the error through `api_error_for_log`, which keeps its text only
+    // for a request that carried nothing.
+    let refused = |line: &str| {
+        let source = format!("fn f() {{\n let error = self.parse_error(r).await;\n {line}\n}}\n");
+        leaks(&source).len()
+    };
+    assert_eq!(refused("debug!(\"Error response: {:?}\", error);"), 1);
+    assert_eq!(refused("debug!(\"{} {:?}\", status, error.code());"), 0);
+    assert_eq!(refused("debug!(\"{}\", api_error_for_log(&error, s, c));"), 0);
 }

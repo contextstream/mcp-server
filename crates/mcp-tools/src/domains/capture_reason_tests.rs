@@ -1177,9 +1177,12 @@ async fn a_parser_error_refusal_of_a_capture_is_not_logged_at_warn() {
 }
 
 #[tokio::test]
-async fn the_api_s_reason_is_still_logged_for_a_read_or_a_delete() {
-    // Only a request that carries captured text keeps the API's message out
-    // of the log. A read or a delete under the same routes lost it too.
+async fn the_api_s_reason_is_logged_only_for_a_request_that_carried_nothing() {
+    // The API's error can repeat what a request carried (captured text, a
+    // search's pattern: "Invalid pattern query: '<query>'"), so the log keeps
+    // its message only for a request with no body and no query string. A read
+    // with a query string logs the status and code; the caller still gets the
+    // reason. A delete that carries nothing logs the reason.
     let (client, reader_session, listener) = session().await;
     let server = serve_as(
         listener,
@@ -1200,7 +1203,9 @@ async fn the_api_s_reason_is_still_logged_for_a_read_or_a_delete() {
     server.await.expect("server");
     let error = outcome.expect_err("refused").to_string();
     assert!(error.contains(READ_REASON), "{error}");
-    assert!(logs.text().contains(READ_REASON), "{}", logs.text());
+    let text = logs.text();
+    assert!(!text.contains(READ_REASON), "{text}");
+    assert!(text.contains("400 Bad Request"), "{text}");
 
     let (client, _session, listener) = session().await;
     let server = serve_as(

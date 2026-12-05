@@ -14517,7 +14517,8 @@ mod scope_widening_tests {
             ("who calls handle_request", "handle_request"),
         ] {
             let (tool, _session) = gateway_tool(&server.base_url);
-            let take = take_scoped(&tool, &server, workspace, project, json!({"query": query})).await;
+            let take =
+                take_scoped(&tool, &server, workspace, project, json!({"query": query})).await;
             assert!(take.graph_answered(), "{query}: {}", take.text);
             assert_eq!(take.stages["graph_outcome"], json!("answered"), "{query}");
             assert_eq!(take.sent.len(), 1, "{query}");

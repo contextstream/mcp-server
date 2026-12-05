@@ -1823,10 +1823,21 @@ fn auto_update_result(status: Option<i32>, stderr: &str) -> AutoUpdateResult {
 /// succeed until the person acts).
 static AUTO_UPDATE_REFUSAL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
+/// Keep a refusal in `contextstream_dir` for later processes. Not kept yet.
+fn store_auto_update_refusal(_contextstream_dir: &std::path::Path, _reason: &str) {}
+
+/// A refusal a process of this version kept in `contextstream_dir`. None yet.
+fn stored_auto_update_refusal(_contextstream_dir: &std::path::Path) -> Option<String> {
+    None
+}
+
 /// Keep a refusal for the next notices.
 fn remember_auto_update_refusal(reason: &str) {
     if let Ok(mut kept) = AUTO_UPDATE_REFUSAL.get_or_init(|| Mutex::new(None)).lock() {
         *kept = Some(reason.to_string());
+    }
+    if let Some(dir) = dirs::home_dir().map(|home| home.join(".contextstream")) {
+        store_auto_update_refusal(&dir, reason);
     }
 }
 
@@ -1835,6 +1846,11 @@ fn auto_update_refusal() -> Option<String> {
     AUTO_UPDATE_REFUSAL
         .get()
         .and_then(|kept| kept.lock().ok().and_then(|kept| kept.clone()))
+        .or_else(|| {
+            dirs::home_dir()
+                .map(|home| home.join(".contextstream"))
+                .and_then(|dir| stored_auto_update_refusal(&dir))
+        })
 }
 
 /// The binary the auto-update runs: the one that is running, so the update

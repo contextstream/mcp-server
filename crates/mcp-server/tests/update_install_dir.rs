@@ -11,8 +11,8 @@
 
 use mcp_server::update_install::{
     check_path_after_install, copies_on_path, find_on_path, install_release,
-    install_release_checked, plan_install, sudo_flag_note, verify_release, DirAccess, InstallPlan,
-    PathCopy, RealDirs, UpdateEnvironment,
+    install_release_checked, path_copy_an_older_server_would_remove, plan_install, sudo_flag_note,
+    verify_release, DirAccess, InstallPlan, PathCopy, RealDirs, UpdateEnvironment,
 };
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -653,4 +653,197 @@ fn a_refused_update_exits_with_its_own_status_and_ends_with_the_reason() {
     );
     assert!(stderr.contains("update --sudo"), "{stderr}");
     assert!(sudo_calls(&log).is_empty(), "{:?}", sudo_calls(&log));
+}
+
+#[test]
+fn an_older_server_would_remove_the_copy_its_path_runs_when_it_is_under_home_and_not_the_system_one(
+) {
+    // A server up to 1.0.151, after its auto-update reports success, removes
+    // the copy its PATH runs when that is under $HOME and is not
+    // /usr/local/bin/contextstream-mcp, whatever its version.
+    let root = tempfile::tempdir().expect("root");
+    let home = root.path().join("home");
+    let own = copy(&home.join(".local/bin").join(BINARY), "1.0.0");
+    let system = copy(&root.path().join("usr/local/bin").join(BINARY), "1.0.0");
+    let mut env = environment(&own, &home);
+
+    env.path =
+        Some(std::env::join_paths([own.parent().unwrap(), system.parent().unwrap()]).unwrap());
+    assert_eq!(
+        path_copy_an_older_server_would_remove(&env, &system),
+        Some(own.clone())
+    );
+    // The system copy first: left alone.
+    env.path =
+        Some(std::env::join_paths([system.parent().unwrap(), own.parent().unwrap()]).unwrap());
+    assert_eq!(path_copy_an_older_server_would_remove(&env, &system), None);
+    // Nothing on the PATH, or no home: nothing to remove.
+    env.path = Some(std::env::join_paths([root.path().join("empty")]).unwrap());
+    assert_eq!(path_copy_an_older_server_would_remove(&env, &system), None);
+    env.path = Some(std::env::join_paths([own.parent().unwrap()]).unwrap());
+    env.home = None;
+    assert_eq!(path_copy_an_older_server_would_remove(&env, &system), None);
+}
+
+/// The name the release publishes this platform's binary under.
+fn release_artifact() -> &'static str {
+    if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            "contextstream-mcp-darwin-arm64"
+        } else {
+            "contextstream-mcp-darwin-x64"
+        }
+    } else if cfg!(target_arch = "aarch64") {
+        "contextstream-mcp-linux-arm64"
+    } else {
+        "contextstream-mcp-linux-x64"
+    }
+}
+
+/// A folder laid out like the release bucket, for CONTEXTSTREAM_RELEASE_BASE_URL:
+/// `latest/version.json` names `version`, whose binary (a script that reports
+/// it, padded past the download's size floor) and `checksums.txt` are under
+/// `v<version>/` and `latest/`.
+fn fake_release(root: &Path, version: &str) -> PathBuf {
+    use sha2::Digest;
+    let base = root.join("release");
+    let body = format!(
+        "#!/bin/sh\n# {}\ncase \"$1\" in --version) echo '{BINARY} {version}' ;; *) exit 0 ;; esac\n",
+        "padding ".repeat(200)
+    );
+    let line = format!(
+        "{}  {}\n",
+        hex::encode(sha2::Sha256::digest(body.as_bytes())),
+        release_artifact()
+    );
+    for channel in [format!("v{version}"), "latest".to_string()] {
+        let dir = base.join(&channel);
+        std::fs::create_dir_all(&dir).expect("release folder");
+        std::fs::write(dir.join(release_artifact()), &body).expect("binary");
+        std::fs::write(dir.join("checksums.txt"), &line).expect("checksums");
+    }
+    std::fs::write(
+        base.join("latest/version.json"),
+        format!("{{\"version\": \"{version}\"}}\n"),
+    )
+    .expect("version.json");
+    base
+}
+
+/// A copy of the binary under test in `<home>/.local/bin`, first on the PATH,
+/// as the installer script leaves it for a server up to 1.0.151.
+fn this_release_in_home(root: &Path) -> (PathBuf, PathBuf, std::ffi::OsString) {
+    let home = root.join("home");
+    let own = home.join(".local/bin").join(BINARY);
+    std::fs::create_dir_all(own.parent().unwrap()).expect("folder");
+    std::fs::copy(env!("CARGO_BIN_EXE_contextstream-mcp"), &own).expect("copy");
+    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let path = std::env::join_paths([
+        own.parent().unwrap(),
+        Path::new("/usr/bin"),
+        Path::new("/bin"),
+    ])
+    .expect("PATH");
+    (home, own, path)
+}
+
+/// `update --force` as a server runs its auto-update: stdin null, stdout and
+/// stderr piped, no terminal. `marked` is a server of this release's, which
+/// sets SERVER_AUTO_UPDATE_ENV; unmarked is a server up to 1.0.151's. The
+/// release comes from `release` only: every proxy is a dead one.
+fn auto_update_run(
+    own: &Path,
+    home: &Path,
+    path: &std::ffi::OsStr,
+    release: &Path,
+    marked: bool,
+) -> std::process::Output {
+    let tmp = home.parent().unwrap().join("tmp");
+    std::fs::create_dir_all(&tmp).expect("tmp");
+    let dead_proxy = "http://127.0.0.1:9";
+    let mut command = std::process::Command::new(own);
+    command
+        .args(["update", "--force"])
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", path)
+        .env("TMPDIR", &tmp)
+        .env("CONTEXTSTREAM_WATCH", "0")
+        .env("NO_COLOR", "1")
+        .env("HTTPS_PROXY", dead_proxy)
+        .env("https_proxy", dead_proxy)
+        .env("ALL_PROXY", dead_proxy)
+        .env(
+            "CONTEXTSTREAM_RELEASE_BASE_URL",
+            format!("file://{}", release.display()),
+        )
+        .stdin(std::process::Stdio::null());
+    if marked {
+        command.env(mcp_types::config::SERVER_AUTO_UPDATE_ENV, "1");
+    }
+    command.output().expect("the binary runs")
+}
+
+#[test]
+fn an_older_servers_auto_update_of_the_installed_release_downloads_nothing_and_is_not_a_success() {
+    let root = tempfile::tempdir().expect("root");
+    let (home, own, path) = this_release_in_home(root.path());
+    let release = fake_release(root.path(), env!("CARGO_PKG_VERSION"));
+    let before = std::fs::metadata(&own).expect("binary").len();
+
+    let output = auto_update_run(&own, &home, &path, &release, false);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(
+        output.status.code(),
+        Some(mcp_types::config::UPDATE_LEFT_FOR_RESTART_EXIT_CODE),
+        "{stderr}"
+    );
+    assert!(stderr.contains("restart your editor"), "{stderr}");
+    assert!(!stderr.contains("Downloading"), "{stderr}");
+    assert_eq!(
+        std::fs::metadata(&own).expect("binary").len(),
+        before,
+        "{stderr}"
+    );
+}
+
+#[test]
+fn an_older_servers_auto_update_to_a_newer_release_keeps_it_and_is_not_a_success() {
+    let root = tempfile::tempdir().expect("root");
+    let (home, own, path) = this_release_in_home(root.path());
+    let release = fake_release(root.path(), "99.0.0");
+
+    let output = auto_update_run(&own, &home, &path, &release, false);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(
+        output.status.code(),
+        Some(mcp_types::config::UPDATE_LEFT_FOR_RESTART_EXIT_CODE),
+        "{stderr}"
+    );
+    assert_eq!(version(&own), format!("{BINARY} 99.0.0"), "{stderr}");
+    assert!(stderr.contains("restart your editor"), "{stderr}");
+}
+
+#[test]
+fn a_servers_own_marked_auto_update_reinstalls_and_succeeds() {
+    let root = tempfile::tempdir().expect("root");
+    let (home, own, path) = this_release_in_home(root.path());
+    let release = fake_release(root.path(), env!("CARGO_PKG_VERSION"));
+
+    let output = auto_update_run(&own, &home, &path, &release, true);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    // `--force` reinstalled the release from the release folder.
+    assert_eq!(
+        version(&own),
+        format!("{BINARY} {}", env!("CARGO_PKG_VERSION")),
+        "{stderr}"
+    );
+    assert!(
+        std::fs::metadata(&own).expect("binary").len() < 10_000,
+        "{stderr}"
+    );
 }

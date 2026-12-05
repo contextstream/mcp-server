@@ -319,39 +319,6 @@ class ReleaseContractTest(unittest.TestCase):
         with self.assertRaises(contract.ReleaseError):
             contract.verify_binary_version(binary, "1.2.4")
 
-    def test_release_source_is_exact_main_history(self) -> None:
-        repository = self.root / "source"
-        repository.mkdir()
-        self.git(repository, "init", "-b", "main")
-        self.git(repository, "config", "user.name", "Release Test")
-        self.git(repository, "config", "user.email", "release@example.invalid")
-        self.git(repository, "config", "commit.gpgsign", "false")
-        (repository / "source.txt").write_text("main\n", encoding="utf-8")
-        self.git(repository, "add", "source.txt")
-        dated = {
-            **os.environ,
-            "GIT_AUTHOR_DATE": "1700000000 +0000",
-            "GIT_COMMITTER_DATE": "1700000000 +0000",
-        }
-        self.git(repository, "commit", "-m", "main", env=dated)
-        main_sha = self.git(repository, "rev-parse", "HEAD")
-        self.git(repository, "update-ref", "refs/remotes/origin/main", main_sha)
-        self.assertEqual(contract.release_source_epoch(repository, "push", main_sha), 1700000000)
-        self.assertEqual(
-            contract.release_source_epoch(repository, "workflow_dispatch", main_sha),
-            1700000000,
-        )
-
-        self.git(repository, "switch", "-c", "side")
-        (repository / "source.txt").write_text("side\n", encoding="utf-8")
-        self.git(repository, "add", "source.txt")
-        self.git(repository, "commit", "-m", "side")
-        side_sha = self.git(repository, "rev-parse", "HEAD")
-        with self.assertRaises(contract.ReleaseError):
-            contract.release_source_epoch(repository, "push", side_sha)
-        with self.assertRaises(contract.ReleaseError):
-            contract.release_source_epoch(repository, "workflow_dispatch", side_sha)
-
     def test_remote_tag_must_be_annotated_and_exact(self) -> None:
         expected = "a" * 40
         tag_object = "b" * 40

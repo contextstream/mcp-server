@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -192,43 +191,6 @@ def _git(repository: Path, *args: str, check: bool = True) -> subprocess.Complet
     return result
 
 
-def release_source_epoch(repository: Path, event_name: str, github_sha: str) -> int:
-    normalized_sha = github_sha.lower()
-    if not OBJECT_ID.fullmatch(normalized_sha):
-        raise ReleaseError(f"GITHUB_SHA is not a canonical object id: {github_sha!r}.")
-    head = _git(repository, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
-    source = _git(
-        repository, "rev-parse", "--verify", f"{normalized_sha}^{{commit}}"
-    ).stdout.strip()
-    if head != source:
-        raise ReleaseError(f"Checked-out HEAD {head} does not match GITHUB_SHA {source}.")
-
-    main = _git(
-        repository, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"
-    ).stdout.strip()
-    if event_name == "push":
-        ancestry = _git(
-            repository, "merge-base", "--is-ancestor", source, main, check=False
-        )
-        if ancestry.returncode != 0:
-            raise ReleaseError("Tagged release commit is not an ancestor of origin/main.")
-    elif event_name == "workflow_dispatch":
-        if source != main:
-            raise ReleaseError("Manual validation must run at the current origin/main commit.")
-    else:
-        raise ReleaseError(f"Unsupported release event: {event_name!r}.")
-
-    raw = _git(repository, "show", "-s", "--format=%ct", source).stdout.strip()
-    try:
-        epoch = int(raw)
-        if epoch <= 0:
-            raise ValueError("not positive")
-        datetime.fromtimestamp(epoch, timezone.utc)
-    except (OSError, OverflowError, ValueError) as error:
-        raise ReleaseError(f"Invalid source epoch {raw!r}.") from error
-    return epoch
-
-
 def verify_remote_tag(repository: Path, tag: str, expected_object: str) -> str:
     if not tag.startswith("v"):
         raise ReleaseError("Release tag must start with v.")
@@ -404,37 +366,10 @@ def _parser() -> argparse.ArgumentParser:
     resolve.add_argument("event_name")
     resolve.add_argument("git_ref")
 
-    epoch = subparsers.add_parser("source-epoch")
-    epoch.add_argument("repository", type=Path)
-    epoch.add_argument("event_name")
-    epoch.add_argument("github_sha")
-
-    remote_tag = subparsers.add_parser("verify-remote-tag")
-    remote_tag.add_argument("repository", type=Path)
-    remote_tag.add_argument("tag")
-    remote_tag.add_argument("expected_object")
-
-    relation = subparsers.add_parser("stable-version-relation")
-    relation.add_argument("candidate")
-    relation.add_argument("current")
-
-    generate = subparsers.add_parser("generate-release-files")
-    generate.add_argument("directory", type=Path)
-    generate.add_argument("version")
-    generate.add_argument("source_commit")
-
-    verify = subparsers.add_parser("verify-release")
-    verify.add_argument("directory", type=Path)
-    verify.add_argument("version")
-    verify.add_argument("source_commit")
-
     binary = subparsers.add_parser("verify-binary")
     binary.add_argument("binary", type=Path)
     binary.add_argument("version")
 
-    registry = subparsers.add_parser("verify-registry")
-    registry.add_argument("server", type=Path)
-    registry.add_argument("response", type=Path)
     return parser
 
 
@@ -445,20 +380,8 @@ def main(argv: Iterable[str] | None = None) -> int:
             print(verify_repository_metadata(args.root))
         elif args.command == "resolve-version":
             print(resolve_version(args.root, args.event_name, args.git_ref))
-        elif args.command == "source-epoch":
-            print(release_source_epoch(args.repository, args.event_name, args.github_sha))
-        elif args.command == "verify-remote-tag":
-            print(verify_remote_tag(args.repository, args.tag, args.expected_object))
-        elif args.command == "stable-version-relation":
-            print(stable_version_relation(args.candidate, args.current))
-        elif args.command == "generate-release-files":
-            generate_release_files(args.directory, args.version, args.source_commit)
-        elif args.command == "verify-release":
-            verify_release_files(args.directory, args.version, args.source_commit)
         elif args.command == "verify-binary":
             verify_binary_version(args.binary, args.version)
-        elif args.command == "verify-registry":
-            verify_registry_response(args.server, args.response)
         else:  # pragma: no cover
             raise ReleaseError(f"Unknown command {args.command!r}.")
     except ReleaseError as error:

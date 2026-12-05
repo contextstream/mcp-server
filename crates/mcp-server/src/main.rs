@@ -2217,7 +2217,7 @@ async fn run_exclude(
                 "id_rsa, id_ed25519, id_ecdsa, known_hosts",
                 "credentials.json, serviceAccountKey.json, .git-credentials",
                 ".npmrc, .pypirc, .netrc, .pgpass",
-                "credential dirs (skipped entirely): .ssh, .aws, .gnupg, .kube, .docker",
+                "credential dirs (skipped entirely): .ssh/, .aws/, .gnupg/, .kube/, .docker/",
             ];
             for group in &blocked {
                 println!("    {}", style(group).yellow());

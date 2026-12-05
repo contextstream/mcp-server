@@ -796,16 +796,42 @@ fn update_run(
     output_retrying_busy(&mut command)
 }
 
-/// Put a copy of `from` at `to`, executable, for a test to run. (Plain copy,
-/// for now.)
+/// Put a copy of `from` at `to`, executable, for a test to run: written under a
+/// temporary name beside it, synced and closed, then renamed into place, so
+/// `to` never names a file that is still being written.
 fn place_binary(from: &Path, to: &Path) {
-    std::fs::copy(from, to).expect("copy");
-    std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    use std::io::Write;
+    let staged = to.with_file_name(format!(
+        ".{}.placing",
+        to.file_name().unwrap().to_string_lossy()
+    ));
+    {
+        let mut file = std::fs::File::create(&staged).expect("staged copy");
+        file.write_all(&std::fs::read(from).expect("read"))
+            .expect("write");
+        file.set_permissions(std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        file.sync_all().expect("sync");
+    }
+    std::fs::rename(&staged, to).expect("rename");
 }
 
-/// Run `command` and wait for its output. (Once, for now.)
+/// Run `command` and wait for its output, retrying for up to two seconds
+/// while the program is "busy": another test thread may have forked while
+/// the file was open for writing, and its child holds it until it execs.
 fn output_retrying_busy(command: &mut std::process::Command) -> std::process::Output {
-    command.output().expect("the binary runs")
+    let mut retries = 0;
+    loop {
+        match command.output() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && retries < 80 =>
+            {
+                retries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            other => return other.expect("the binary runs"),
+        }
+    }
 }
 
 #[test]

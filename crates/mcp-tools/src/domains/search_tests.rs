@@ -8570,7 +8570,7 @@ mod scope_widening_tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     type Route = Box<dyn Fn(&str, &str) -> (u16, String) + Send + Sync>;
 
@@ -16638,11 +16638,31 @@ mod scope_widening_tests {
         let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
         let built = Arc::new(AtomicBool::new(false));
         let (api, is_built) = (graph_fixture(), built.clone());
-        let server = RoutedServer::spawn(Box::new(move |line, body| {
+        // A status that says the graph is not current answers the question at
+        // once, and the usages request sent beside it is dropped. Dropped
+        // before it is written, it never reaches the server; answered first
+        // (an error, for a name the graph knows only as a caller), the page
+        // would decide the answer. So the server answers each request on a
+        // thread of its own, recorded when it arrives. It answers the nth
+        // status read only once the nth usages request is here (two seconds
+        // at most), and while the graph is being built it holds the usages
+        // page past the search's whole wait. Every request a question sends
+        // is recorded by the time its answer comes back, and the status
+        // decides.
+        let status_reads = Arc::new(AtomicUsize::new(0));
+        let usages_sent = Arc::new(AtomicUsize::new(0));
+        let held = std::time::Duration::from_secs(2);
+        let server = RoutedServer::spawn_concurrent(Box::new(move |line, body| {
             if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
                 return (200, project_body(project, workspace));
             }
             if line.contains("/graph/") && line.contains("/status") {
+                let nth = status_reads.fetch_add(1, Ordering::SeqCst) + 1;
+                let until = std::time::Instant::now() + held;
+                let usages_here = || usages_sent.load(Ordering::SeqCst) >= nth;
+                while !usages_here() && std::time::Instant::now() < until {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
                 let state = if is_built.load(Ordering::SeqCst) {
                     "completed"
                 } else {
@@ -16651,6 +16671,10 @@ mod scope_widening_tests {
                 return (200, api.status(state));
             }
             if line.contains("/graph/usages") {
+                usages_sent.fetch_add(1, Ordering::SeqCst);
+                if !is_built.load(Ordering::SeqCst) {
+                    std::thread::sleep(held);
+                }
                 return api.usages(body);
             }
             if line.contains("/search/") {
@@ -16664,56 +16688,43 @@ mod scope_widening_tests {
             (404, json!({"error": "not found"}).to_string())
         }));
         let tool = hosted_graph_tool(&server, workspace, project).await;
-        // The status reads and usages requests sent so far. When the status
-        // answers first and says the graph is not current, the answer comes
-        // back at once and its usages request is dropped, while the request
-        // may already be on its way to the server, which records it after
-        // routing it. So the requests a step expects are waited for, a
-        // minute at most (only a request that never comes takes that long),
-        // and counted from one snapshot.
-        async fn requests(server: &RoutedServer, wanted: (usize, usize)) -> (usize, usize) {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            loop {
-                let sent = graph_requests(server);
-                let posts = sent
-                    .iter()
-                    .filter(|(line, _)| !line.contains("/status"))
-                    .count();
-                let seen = (sent.len() - posts, posts);
-                if seen == wanted || std::time::Instant::now() >= deadline {
-                    return seen;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
+        // The status reads and usages requests sent so far, from one snapshot.
+        fn requests(server: &RoutedServer) -> (usize, usize) {
+            let sent = graph_requests(server);
+            let posts = sent
+                .iter()
+                .filter(|(line, _)| !line.contains("/status"))
+                .count();
+            (sent.len() - posts, posts)
         }
         // The first question: the status is read beside the usages request.
         let first = take(&tool, &server, json!({"query": "who calls handle_request"})).await;
         assert!(first.ordinary(), "{}", first.text);
         assert_eq!(first.stages["graph_outcome"], json!("stale"));
-        assert_eq!(requests(&server, (1, 1)).await, (1, 1));
+        assert_eq!(requests(&server), (1, 1));
         // Within the minute nothing is sent.
         let again = take(&tool, &server, json!({"query": "who calls drain_queue"})).await;
         assert_eq!(again.stages["graph_outcome"], json!("stale"));
-        assert_eq!(requests(&server, (1, 1)).await, (1, 1));
+        assert_eq!(requests(&server), (1, 1));
         // More than a minute later, still being built: nothing is known,
         // and the question is asked as the first one was.
         crate::domains::search_structure::age_graph_status(project);
         let second = take(&tool, &server, json!({"query": "who calls route_all"})).await;
         assert!(second.ordinary(), "{}", second.text);
         assert_eq!(second.stages["graph_outcome"], json!("stale"));
-        assert_eq!(requests(&server, (2, 2)).await, (2, 2));
+        assert_eq!(requests(&server), (2, 2));
         // Built, a minute later again: the status says so, and the page
         // that came beside it is the answer.
         built.store(true, Ordering::SeqCst);
         crate::domains::search_structure::age_graph_status(project);
         let third = take(&tool, &server, json!({"query": "who calls parse()"})).await;
         assert!(third.graph_answered(), "{}", third.text);
-        assert_eq!(requests(&server, (3, 3)).await, (3, 3));
+        assert_eq!(requests(&server), (3, 3));
         // Within the minute of a status that says "current", only the
         // usages request is sent.
         let fourth = take(&tool, &server, json!({"query": "who calls SameIdFn"})).await;
         assert!(fourth.graph_answered(), "{}", fourth.text);
-        assert_eq!(requests(&server, (3, 4)).await, (3, 4));
+        assert_eq!(requests(&server), (3, 4));
     }
 
     /// A graph server, each request answered on a thread of its own, whose

@@ -13204,6 +13204,9 @@ enum CheckoutCurrency {
     Current,
     /// The checkout has uncommitted changes the index does not hold.
     Changed,
+    /// The checkout has uncommitted changes, and the service confirmed it
+    /// holds this checkout as synced (stub).
+    ChangedSynced,
     /// The checkout's HEAD is another commit than the indexed one.
     OtherCommit,
     /// The service confirmed it holds this checkout as synced (the sync
@@ -13242,6 +13245,7 @@ fn currency_words(currency: CheckoutCurrency) -> &'static str {
             "the index is this checkout's HEAD, with no uncommitted changes"
         }
         CheckoutCurrency::Changed => "this checkout's uncommitted changes were not searched",
+        CheckoutCurrency::ChangedSynced => "this checkout's uncommitted changes were not searched",
         CheckoutCurrency::OtherCommit => "this checkout's HEAD is not the indexed commit",
         CheckoutCurrency::Unknown => "not known whether this checkout matches the index",
         CheckoutCurrency::Synced => "the service confirmed it holds this checkout as synced",

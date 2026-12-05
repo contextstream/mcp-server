@@ -19420,7 +19420,14 @@ mod scope_widening_tests {
         );
         assert_eq!(
             checkout_currency(Some(true), false, Some(true), true),
-            Changed
+            ChangedSynced
+        );
+        // A checkout the service confirmed as synced may have had its
+        // uncommitted changes synced: they may not have been searched, not
+        // surely were not (delta review of round 3).
+        assert_eq!(
+            currency_words(ChangedSynced),
+            "this checkout's uncommitted changes may not have been searched"
         );
         assert_eq!(
             checkout_currency(Some(false), true, Some(true), false),

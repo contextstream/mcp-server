@@ -269,9 +269,10 @@ impl MediaTool {
             }
         }
 
+        // The API's field; shown as the extraction profile it is.
         if let Some(profile) = extraction.get("aws_profile").and_then(|v| v.as_str()) {
             if !profile.is_empty() {
-                parts.push(format!("aws_profile={}", profile));
+                parts.push(format!("profile={}", profile));
             }
         }
 

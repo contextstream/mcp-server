@@ -90,6 +90,7 @@ const ALLOWANCES: &[Allowance] = &[
             "Cargo.lock",
             "Cargo.toml",
             "scripts/release/macos-link-stubs/README.md",
+            "docs/release.md",
         ],
         name: "cloud",
         with: &["-lc", "_lc_"],

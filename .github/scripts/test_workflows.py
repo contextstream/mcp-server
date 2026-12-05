@@ -100,9 +100,8 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertNotIn("ref: ${{ needs.prepare.outputs.source_commit }}", release)
         self.assertEqual(release.count("ref: ${{ github.sha }}"), 6)
         self.assertEqual(release.count("environment: public-release"), 1)
-        self.assertNotIn("wrangler r2 object", release)
-        self.assertNotIn("CLOUDFLARE_API_TOKEN", release)
-        self.assertNotIn("publish-r2:", release)
+        # The storage provider's own CLI, token and job names are caught by the provider-name test
+        # (crates/mcp-server/tests/no_cloud_provider_names.rs), which reads every tracked file.
 
     def test_codeql_covers_workflows_and_source_languages(self) -> None:
         codeql = (WORKFLOWS / "codeql.yml").read_text(encoding="utf-8")

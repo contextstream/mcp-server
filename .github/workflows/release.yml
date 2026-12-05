@@ -204,7 +204,7 @@ jobs:
           compression-level: 0
 
   approval-gates:
-    name: Approve and publish immutable R2 payload
+    name: Approve and publish the immutable bucket payload
     if: needs.prepare.outputs.publish == 'true'
     needs: [prepare, assemble]
     runs-on: ubuntu-24.04
@@ -213,8 +213,8 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       SOURCE_COMMIT: ${{ needs.prepare.outputs.source_commit }}
       TAG: ${{ needs.prepare.outputs.tag }}
-      R2_BUCKET: ${{ vars.R2_BUCKET }}
-      R2_ENDPOINT: https://${{ secrets.CLOUDFLARE_ACCOUNT_ID }}.r2.cloudflarestorage.com
+      RELEASE_BUCKET: ${{ vars.R2_BUCKET }}
+      RELEASE_BUCKET_ENDPOINT: https://${{ secrets.CLOUDFLARE_ACCOUNT_ID }}.r2.cloudflarestorage.com
       AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
       AWS_DEFAULT_REGION: auto
@@ -257,8 +257,8 @@ jobs:
       - name: Require the bucket-scoped S3 credential
         run: |
           set -euo pipefail
-          test -n "$R2_BUCKET"
-          test -n "$R2_ENDPOINT"
+          test -n "$RELEASE_BUCKET"
+          test -n "$RELEASE_BUCKET_ENDPOINT"
           test -n "$AWS_ACCESS_KEY_ID"
           test -n "$AWS_SECRET_ACCESS_KEY"
           aws --version
@@ -280,15 +280,15 @@ jobs:
           mkdir -p remote
           s3_get() {
             aws s3api get-object \
-              --endpoint-url "$R2_ENDPOINT" \
-              --bucket "$R2_BUCKET" \
+              --endpoint-url "$RELEASE_BUCKET_ENDPOINT" \
+              --bucket "$RELEASE_BUCKET" \
               --key "$1" \
               "$2" >/dev/null
           }
           s3_put() {
             aws s3api put-object \
-              --endpoint-url "$R2_ENDPOINT" \
-              --bucket "$R2_BUCKET" \
+              --endpoint-url "$RELEASE_BUCKET_ENDPOINT" \
+              --bucket "$RELEASE_BUCKET" \
               --key "$1" \
               --body "$2" >/dev/null
           }

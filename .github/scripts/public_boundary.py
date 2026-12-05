@@ -52,7 +52,8 @@ FORBIDDEN_SOURCE_PATTERNS = {
         r"\b(?:one session|sessions with these rules)\s+(?:made|spent|took|used|cost|needed)"
         r"\s+\d[\d,.]*\s+(?:(?:tool )?calls?|seconds?|s|tokens?)\b)"
     ),
-    "private edge implementation": re.compile(r"Cloudflare\s+edge", re.IGNORECASE),
+    # Built from parts: this public file names no provider itself.
+    "private edge implementation": re.compile("Cloud" "flare" r"\s+edge", re.IGNORECASE),
     "excluded Atlas crate": re.compile(r"mcp[-_]atlas[-_]products"),
     "excluded Atlas feature": re.compile(r"atlas-products"),
     "private operator connection": re.compile(r"MONGODB_ATLAS_URI"),

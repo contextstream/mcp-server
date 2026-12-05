@@ -236,6 +236,9 @@ pub(crate) enum GraphFallback {
     SearchedElsewhere,
     /// The session's checkout is another project's.
     CheckoutProject,
+    /// The answer came from the rendered-result cache, which holds
+    /// ordinary answers only: the graph is not asked.
+    Cached,
 }
 
 impl GraphFallback {
@@ -261,6 +264,7 @@ impl GraphFallback {
             Self::OtherProject => "other_project",
             Self::SearchedElsewhere => "searched_elsewhere",
             Self::CheckoutProject => "checkout_project",
+            Self::Cached => "cached",
         }
     }
 }
@@ -336,7 +340,8 @@ impl GraphMiss {
             | GraphFallback::LocalTwin
             | GraphFallback::OtherProject
             | GraphFallback::SearchedElsewhere
-            | GraphFallback::CheckoutProject => None,
+            | GraphFallback::CheckoutProject
+            | GraphFallback::Cached => None,
             GraphFallback::Stale => (offset > 0).then(|| NOT_CURRENT.to_string()),
             GraphFallback::StatusUnread
             | GraphFallback::LocalPaths

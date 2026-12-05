@@ -43,7 +43,7 @@ class Client:
             body["id"] = self.n
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
                    "X-ContextStream-API-Key": self.key,
-                   # Cloudflare in front of the endpoint refuses urllib's default user agent.
+                   # The edge in front of the endpoint refuses urllib's default user agent.
                    "User-Agent": "agent-coach-kit-review-dry-run/1 (+https://contextstream.io)"}
         if self.sid:
             headers["Mcp-Session-Id"] = self.sid

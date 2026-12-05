@@ -5218,16 +5218,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn what_users_can_read_names_no_cloud_provider() {
-        // The owner's rule: nothing users can inspect names the providers the
-        // service runs on (the `about` text, the comments of this public file).
-        let source = include_str!("main.rs");
-        for name in [concat!("Cloud", "flare"), concat!("r2", ".dev")] {
-            assert!(!source.contains(name), "main.rs names {name}");
-        }
-    }
-
     /// The release bucket through its own domain: its development address is rate-limited, and
     /// a download from it often ran at 0.1 to 1 MB/s, slower than this update's 120 s allow.
     #[test]

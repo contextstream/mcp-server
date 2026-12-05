@@ -4,15 +4,16 @@
   plan          What this run does. The version is the one package.json, Cargo.toml and server.json name at the
                 pushed commit (a "prepare MCP X.Y.Z" commit raises it). A version whose every public channel is
                 done ships nothing. Once tag vX.Y.Z exists, its commit is the release, whatever main holds since.
-                Once R2 holds the complete bundle, a re-run publishes those bytes and builds nothing.
+                Once the bucket holds the complete bundle, a re-run publishes those bytes and builds nothing.
   macho-check   Check a darwin binary built on Linux: architecture, linked libraries, minimum macOS, signature.
   assemble      SBOM, version.json and checksums.txt for the six binaries (release_contract.py rules). It prints one
                 digest over the six; with --expect-binaries <digest> (the one a dry run of the commit printed) it
                 refuses any other six, before anything is published. The digest is exactly 64 lowercase hex digits:
                 any other value, a blank one included, is refused and never read as "no check".
-  fetch-bundle  Download the bundle a previous run put on R2 and verify it against the tag. --expect-binaries as above.
-  publish       In this order, each step a no-op when already done with the same bytes: the annotated tag, R2
-                mcp/vX.Y.Z then mcp/latest, a GitHub draft with the nine assets, npm, the MCP Registry, and the
+  fetch-bundle  Download the bundle a previous run put in the bucket and verify it against the tag. --expect-binaries
+                as above.
+  publish       In this order, each step a no-op when already done with the same bytes: the annotated tag, the
+                bucket's mcp/vX.Y.Z then mcp/latest, a GitHub draft with the nine assets, npm, the MCP Registry, and the
                 GitHub release published as Latest. A dry run packs and validates but publishes nothing.
   verify        Every public channel from the outside, as a user reaches it.
   await-hosted  Wait until the hosted gateway serves the version. The private deployment pins and rolls it on
@@ -20,8 +21,11 @@
 
 Credentials arrive as environment variables from secrets that only main's release workflow receives:
 MCP_RELEASE_GITHUB_TOKEN (tag, GitHub release, MCP Registry login), MCP_RELEASE_NPM_TOKEN,
-MCP_RELEASE_R2_BUCKET_URL, MCP_RELEASE_R2_ACCESS_KEY_ID and MCP_RELEASE_R2_SECRET_ACCESS_KEY. None is ever
-printed, written to a file or put on a command line.
+MCP_RELEASE_BUCKET_URL, MCP_RELEASE_BUCKET_ACCESS_KEY_ID and MCP_RELEASE_BUCKET_SECRET_ACCESS_KEY (each read under
+its former name while the release workflow's secrets keep it). None is ever printed, written to a file or put on a
+command line.
+
+  bucket-probe  Prove the bucket key on a probe object, touching no release (also run under its former name).
 """
 from __future__ import annotations
 
@@ -54,7 +58,7 @@ GITHUB_UPLOADS = "https://uploads.github.com"
 NPM_PACKAGE = "@contextstream/mcp-server"
 NPM_REGISTRY = "https://registry.npmjs.org"
 MCP_REGISTRY = "https://registry.modelcontextprotocol.io"
-R2_PUBLIC = "https://cs.contextstream.io/mcp"
+BUCKET_PUBLIC = "https://cs.contextstream.io/mcp"
 HOSTED_HEALTH = "https://mcp.contextstream.io/health"
 TAGGER = ("ContextStream MCP release", "noreply@contextstream.io")
 
@@ -76,8 +80,12 @@ DARWIN_ARCH = {"contextstream-mcp-darwin-arm64": (0x0100000C, (11, 0)), "context
 
 SHA = re.compile(r"[0-9a-f]{40}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
-SECRET_NAMES = ("MCP_RELEASE_GITHUB_TOKEN", "MCP_RELEASE_NPM_TOKEN", "MCP_RELEASE_R2_BUCKET_URL",
-                "MCP_RELEASE_R2_ACCESS_KEY_ID", "MCP_RELEASE_R2_SECRET_ACCESS_KEY")
+# The bucket's three secrets, each with the name the release workflow still gives it until it is renamed.
+BUCKET_SECRETS = (("MCP_RELEASE_BUCKET_URL", "MCP_RELEASE_R2_BUCKET_URL"),
+                  ("MCP_RELEASE_BUCKET_ACCESS_KEY_ID", "MCP_RELEASE_R2_ACCESS_KEY_ID"),
+                  ("MCP_RELEASE_BUCKET_SECRET_ACCESS_KEY", "MCP_RELEASE_R2_SECRET_ACCESS_KEY"))
+SECRET_NAMES = ("MCP_RELEASE_GITHUB_TOKEN", "MCP_RELEASE_NPM_TOKEN") + tuple(name for pair in BUCKET_SECRETS
+                                                                         for name in pair)
 
 
 def _load_contract():
@@ -90,11 +98,11 @@ def _load_contract():
 contract = _load_contract()
 PAYLOAD = tuple(contract.PAYLOAD_FILES)
 BINARIES = tuple(contract.RELEASE_ARTIFACTS)
-# mcp/latest/ is replaced at every release, and the public route to the bucket (R2_PUBLIC) is a Cloudflare zone that keeps
+# mcp/latest/ is replaced at every release, and the public route to the bucket (BUCKET_PUBLIC) is a CDN zone that keeps
 # an .exe for an hour unless the object says otherwise: after 1.0.145 it still served 1.0.144's Windows binary. Objects
 # under latest/ say never to keep them, as ContextCode's cs/latest/ objects do. Those under v<version>/ never change.
 LATEST_CACHE_CONTROL = "no-cache, no-store, must-revalidate"
-# R2 upload order: version.json last, so its presence means the bundle under mcp/vX.Y.Z is complete.
+# Upload order: version.json last, so its presence means the bundle under mcp/vX.Y.Z is complete.
 UPLOAD_ORDER = tuple(sorted(PAYLOAD, key=lambda name: (name == "version.json", name == "checksums.txt", name)))
 
 
@@ -128,6 +136,15 @@ def secret(name):
     value = os.environ.get(name, "").strip()
     require(value, name + " is not set (a secret of main's release workflow)")
     return value
+
+
+def bucket_secret(name, former):
+    """A bucket secret under its name, else under the name the release workflow still gives it."""
+    if os.environ.get(name, "").strip():
+        return secret(name)
+    if os.environ.get(former, "").strip():
+        return secret(former)
+    return secret(name)
 
 
 def sha256_bytes(data):
@@ -201,8 +218,8 @@ def github_release(tag, headers):
     return matching[0] if matching else None
 
 
-def r2_public(path):
-    status, body = http("GET", R2_PUBLIC + "/" + path, headers={"Cache-Control": "no-cache"})
+def bucket_public(path):
+    status, body = http("GET", BUCKET_PUBLIC + "/" + path, headers={"Cache-Control": "no-cache"})
     return body if status == 200 else None
 
 
@@ -213,16 +230,16 @@ def channel_state(version, headers):
     release = github_release(tag, headers)
     latest_status, latest = get_json(GITHUB_API + "/repos/" + REPO + "/releases/latest", headers)
     registry_status, _ = http("GET", registry_url(version))
-    r2_manifest = r2_public("v%s/version.json" % version)
-    r2_latest = r2_public("latest/version.json")
+    bucket_manifest = bucket_public("v%s/version.json" % version)
+    bucket_latest = bucket_public("latest/version.json")
     return {
         "npm": version in doc.get("versions", {}),
         "npm_latest": doc.get("dist-tags", {}).get("latest"),
         "github": "absent" if release is None else ("draft" if release.get("draft") else "published"),
         "github_latest": latest.get("tag_name") if latest_status == 200 else None,
         "registry": registry_status == 200,
-        "r2_commit": json.loads(r2_manifest)["source"]["commit"] if r2_manifest else None,
-        "r2_latest": json.loads(r2_latest).get("version") if r2_latest else None,
+        "bucket_commit": json.loads(bucket_manifest)["source"]["commit"] if bucket_manifest else None,
+        "bucket_latest": json.loads(bucket_latest).get("version") if bucket_latest else None,
     }
 
 
@@ -251,15 +268,15 @@ def decide(version, mode, tag_commit, head, state, explicit=False):
     """(ship, build, commit, reason) for a run. Pure: the tests drive it.
 
     A version that is out on every channel plans nothing, except when `explicit` (a person dispatched the run) and it
-    is still npm latest: the run then ships from the bundle on R2 without building. Every publish step skips what is
+    is still npm latest: the run then ships from the bundle in the bucket without building. Every publish step skips what is
     already done with the same bytes, so this re-runs the outside check and the hosted wait, which is what a run that
     failed there needs. A push to main never does this."""
     relation = contract.stable_version_relation
     if mode == "dry-run":
         return True, True, head, "dry run of %s at %s" % (version, head[:12])
     commit = tag_commit or head
-    done = (state["npm"] and state["registry"] and state["github"] == "published" and state["r2_commit"] == commit
-            and state["r2_latest"] is not None and relation(state["r2_latest"], version) != "older")
+    done = (state["npm"] and state["registry"] and state["github"] == "published" and state["bucket_commit"] == commit
+            and state["bucket_latest"] is not None and relation(state["bucket_latest"], version) != "older")
     if done:
         if explicit and state["npm_latest"] == version:
             return True, False, commit, "v%s is fully released: checking every channel again (dispatched)" % version
@@ -270,11 +287,12 @@ def decide(version, mode, tag_commit, head, state, explicit=False):
     if state["npm_latest"] and relation(version, state["npm_latest"]) == "older":
         raise Refused("v%s is older than npm latest %s; a release never goes back" % (version, state["npm_latest"]))
     if tag_commit is None:
-        require(not state["npm"] and state["github"] == "absent" and state["r2_commit"] is None,
+        require(not state["npm"] and state["github"] == "absent" and state["bucket_commit"] is None,
                 "v%s has public artifacts but no tag; this needs a person" % version)
-    if state["r2_commit"] is not None:
-        require(state["r2_commit"] == commit, "R2 holds v%s from %s, not %s" % (version, state["r2_commit"][:12], commit[:12]))
-        return True, False, commit, "resume v%s from the bundle on R2" % version
+    if state["bucket_commit"] is not None:
+        require(state["bucket_commit"] == commit,
+                "the bucket holds v%s from %s, not %s" % (version, state["bucket_commit"][:12], commit[:12]))
+        return True, False, commit, "resume v%s from the bundle in the bucket" % version
     return True, True, commit, ("resume" if tag_commit else "release") + " v%s at %s" % (version, commit[:12])
 
 
@@ -402,8 +420,8 @@ GO_ON = {
                 "again: the builder now holds this run's build, not the expected one. To go on, either start the release "
                 "without an expectation (it then ships what it builds, checked as every release is), or start a new dry "
                 "run and give the release the digest that dry run prints.",
-    "fetch-bundle": "R2 holds the complete bundle of this version and it stays what it is, so a run started again with "
-                    "the same expectation is refused again. To publish the bundle R2 holds, start the release without an "
+    "fetch-bundle": "The bucket holds the complete bundle of this version and it stays what it is, so a run started again with "
+                    "the same expectation is refused again. To publish the bundle the bucket holds, start the release without an "
                     "expectation.",
 }
 
@@ -464,22 +482,21 @@ def cmd_fetch_bundle(args):
     dist = Path(args.dist)
     dist.mkdir(parents=True, exist_ok=True)
     for name in PAYLOAD:
-        body = r2_public("v%s/%s" % (args.version, name))
-        require(body is not None, "R2 has no v%s/%s" % (args.version, name))
+        body = bucket_public("v%s/%s" % (args.version, name))
+        require(body is not None, "the bucket has no v%s/%s" % (args.version, name))
         (dist / name).write_bytes(body)
     check_binaries("fetch-bundle", dist, args.expect_binaries)
     contract.verify_release_files(dist, args.version, args.commit)
-    say(stage="fetch-bundle", version=args.version, commit=args.commit, source="R2 mcp/v" + args.version)
+    say(stage="fetch-bundle", version=args.version, commit=args.commit, source="bucket mcp/v" + args.version)
 
 
-# -- R2 (S3 API, SigV4, bucket-scoped key) -----------------------------------------------------------------------------
+# -- The bucket (S3 API, SigV4, bucket-scoped key) ---------------------------------------------------------------------
 
 
 class Bucket:
     def __init__(self):
-        self.base = secret("MCP_RELEASE_R2_BUCKET_URL").rstrip("/")
-        self.key_id = secret("MCP_RELEASE_R2_ACCESS_KEY_ID")
-        self.key = secret("MCP_RELEASE_R2_SECRET_ACCESS_KEY")
+        self.base, self.key_id, self.key = (bucket_secret(name, former) for name, former in BUCKET_SECRETS)
+        self.base = self.base.rstrip("/")
 
     def _signed(self, method, key, body, query=None, headers=None):
         url = self.base + "/" + urllib.parse.quote(key, safe="/")
@@ -513,39 +530,39 @@ class Bucket:
 
     def get(self, key):
         status, body = self._signed("GET", key, b"")
-        require(status in (200, 404), "R2 GET %s answered HTTP %d" % (key, status))
+        require(status in (200, 404), "bucket GET %s answered HTTP %d" % (key, status))
         return body if status == 200 else None
 
     def put(self, key, body, cache_control=None):
         status, _ = self._signed("PUT", key, body, headers={"Cache-Control": cache_control} if cache_control else None)
-        require(status == 200, "R2 PUT %s answered HTTP %d" % (key, status))
-        require(self.get(key) == body, "R2 read-back of %s differs" % key)
+        require(status == 200, "bucket PUT %s answered HTTP %d" % (key, status))
+        require(self.get(key) == body, "bucket read-back of %s differs" % key)
 
     def list(self, prefix):
         """The keys under `prefix` (one page of up to 1000)."""
         status, body = self._signed("GET", "", b"", {"list-type": "2", "prefix": prefix, "max-keys": "1000"})
-        require(status == 200, "R2 LIST %s answered HTTP %d" % (prefix, status))
+        require(status == 200, "bucket LIST %s answered HTTP %d" % (prefix, status))
         return re.findall(r"<Key>([^<]*)</Key>", body.decode())
 
     def delete(self, key):
         status, _ = self._signed("DELETE", key, b"")
-        require(status in (200, 204), "R2 DELETE %s answered HTTP %d" % (key, status))
+        require(status in (200, 204), "bucket DELETE %s answered HTTP %d" % (key, status))
 
 
-def cmd_r2_probe(args):
-    """Prove the R2 key on a probe object (list, put, get, delete) without touching a release."""
+def cmd_bucket_probe(args):
+    """Prove the bucket key on a probe object (list, put, get, delete) without touching a release."""
     bucket = Bucket()
     key = "mcp/.release-probe/%s-%d" % (os.environ.get("GITHUB_RUN_ID", "local"), int(time.time()))
     body = os.urandom(32)
-    require(bucket.get("mcp/latest/version.json") is not None, "R2 has no mcp/latest/version.json")
+    require(bucket.get("mcp/latest/version.json") is not None, "the bucket has no mcp/latest/version.json")
     bucket.put(key, body)
     require(key in bucket.list("mcp/.release-probe/"), "the probe object is not listed")
     bucket.delete(key)
     require(bucket.get(key) is None, "the probe object is still there after DELETE")
-    say(stage="r2-probe", result="R2_PROBE_OK", key=key)
+    say(stage="bucket-probe", result="BUCKET_PROBE_OK", key=key)
 
 
-def publish_r2(dist, version, npm_published):
+def publish_bucket(dist, version, npm_published):
     bucket = Bucket()
     prefix = "mcp/v" + version + "/"
     # Without version.json (written last) the bundle never finished, and npm, which points users at it, came after.
@@ -554,12 +571,12 @@ def publish_r2(dist, version, npm_published):
         local = (dist / name).read_bytes()
         remote = bucket.get(prefix + name)
         if remote == local:
-            say(stage="r2", key=prefix + name, result="same")
+            say(stage="bucket", key=prefix + name, result="same")
             continue
         if remote is not None:
             require(not complete and not npm_published, "refusing to overwrite different bytes at " + prefix + name)
         bucket.put(prefix + name, local)
-        say(stage="r2", key=prefix + name, result="put" if remote is None else "replaced unfinished upload")
+        say(stage="bucket", key=prefix + name, result="put" if remote is None else "replaced unfinished upload")
     current = bucket.get("mcp/latest/version.json")
     if current is not None:
         latest = json.loads(current)["version"]
@@ -571,12 +588,12 @@ def publish_r2(dist, version, npm_published):
             bucket.put("mcp/latest/" + name, local, cache_control=LATEST_CACHE_CONTROL)
     for path in ("v%s/version.json" % version, "v%s/checksums.txt" % version, "latest/version.json"):
         for attempt in range(20):
-            if r2_public(path) == (dist / Path(path).name).read_bytes():
+            if bucket_public(path) == (dist / Path(path).name).read_bytes():
                 break
             time.sleep(6)
         else:
-            raise Refused("the public R2 route does not serve the new " + path)
-    say(stage="r2", result="R2_OK", version=version)
+            raise Refused("the bucket's public route does not serve the new " + path)
+    say(stage="bucket", result="BUCKET_OK", version=version)
 
 
 # -- Tag ---------------------------------------------------------------------------------------------------------------
@@ -773,7 +790,7 @@ def cmd_publish(args):
                 notes=len(changelog_section((ROOT / "CHANGELOG.md").read_text(), version)))
             return
         ensure_tag(version, commit)
-        publish_r2(dist, version, version in npm_document().get("versions", {}))
+        publish_bucket(dist, version, version in npm_document().get("versions", {}))
         release_id = github_draft(dist, version)
         publish_npm(version, False, work)
         publish_registry(version, False, work)
@@ -862,7 +879,7 @@ def cmd_verify(args):
             check(npm_signatures_verified(install, env), "npm signature audit passes")
             shown, why = fresh_binary_version(install, env)
             check(shown == "contextstream-mcp " + version,
-                  "a fresh npm install downloads and runs the R2 binary: " + (shown or why))
+                  "a fresh npm install downloads and runs the bucket's binary: " + (shown or why))
         else:
             print("skip the signature audit and the binary check: nothing was installed", flush=True)
         check(registry_verify(version, work), "MCP Registry has %s, identical to server.json" % version)
@@ -877,8 +894,8 @@ def cmd_verify(args):
     check(sorted(assets) == sorted(PAYLOAD) and all(assets[name].get("digest") == "sha256:" + sha256_file(dist / name)
                                                     for name in PAYLOAD), "the nine GitHub assets equal the bundle")
     for prefix in ("v" + version, "latest"):
-        same = all(r2_public("%s/%s" % (prefix, name)) == (dist / name).read_bytes() for name in PAYLOAD)
-        check(same, "R2 mcp/%s/ holds the nine files of the bundle" % prefix)
+        same = all(bucket_public("%s/%s" % (prefix, name)) == (dist / name).read_bytes() for name in PAYLOAD)
+        check(same, "the bucket's mcp/%s/ holds the nine files of the bundle" % prefix)
     if failures:
         raise Refused("%d public check(s) failed" % len(failures))
     say(stage="verify", result="ALL_CHANNELS_OK", version=version)
@@ -923,13 +940,15 @@ def main(argv=None):
     verify = commands.add_parser("verify")
     verify.add_argument("--dist", required=True)
     verify.add_argument("--version", required=True)
-    commands.add_parser("r2-probe")
+    # Also under its former name, which the release workflow runs until it is renamed.
+    commands.add_parser("bucket-probe", aliases=["r2-probe"])
     hosted = commands.add_parser("await-hosted")
     hosted.add_argument("--version", required=True)
     hosted.add_argument("--timeout", type=int, default=4500)
     args = parser.parse_args(argv)
     handlers = {"plan": cmd_plan, "macho-check": cmd_macho_check, "assemble": cmd_assemble, "fetch-bundle": cmd_fetch_bundle,
-                "publish": cmd_publish, "verify": cmd_verify, "await-hosted": cmd_await_hosted, "r2-probe": cmd_r2_probe}
+                "publish": cmd_publish, "verify": cmd_verify, "await-hosted": cmd_await_hosted, "bucket-probe": cmd_bucket_probe,
+                "r2-probe": cmd_bucket_probe}
     try:
         handlers[args.command](args)
     except (Refused, contract.ReleaseError) as refused:

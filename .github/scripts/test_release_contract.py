@@ -375,27 +375,5 @@ class ReleaseContractTest(unittest.TestCase):
                 contract.verify_remote_tag(self.root, "v1.2.3", expected)
 
 
-class ReleaseFilesComeFromTheBucketsDomain(unittest.TestCase):
-    """Ticket 4d7bbe25: release files were fetched from the bucket's r2.dev address, which Cloudflare rate-limits and
-    calls a development address. From one host, 10 of 25 downloads of the 44.8 MB 1.0.142 binary from it ran at 0.1 to
-    1 MB/s, slower than the npm launcher's 30 s and Windows update's 120 s allow; the same file from
-    https://cs.contextstream.io/mcp, the bucket's own domain, took under a second each time."""
-
-    def test_no_tracked_file_names_an_r2_dev_address(self) -> None:
-        root = Path(__file__).resolve().parents[2]
-        tracked = subprocess.run(
-            ["git", "ls-files", "-z"], cwd=root, capture_output=True, check=True
-        ).stdout.decode().split("\0")
-        address = re.compile(r"https?://[^\s\"'`]*\.r2\.dev")
-        found = []
-        for name in filter(None, tracked):
-            path = root / name
-            if not path.is_file():
-                continue
-            text = path.read_bytes().decode("utf-8", errors="ignore")
-            found += [f"{name}:{number}" for number, line in enumerate(text.splitlines(), 1) if address.search(line)]
-        self.assertEqual(found, [])
-
-
 if __name__ == "__main__":
     unittest.main()

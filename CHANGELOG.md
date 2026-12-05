@@ -5,6 +5,7 @@
 - **A server's own auto-update never refuses a latest release older than its binary** (a release taken back, or a release folder that holds an older one). It installs nothing and succeeds, so the server no longer keeps a refusal for a day or shows `--allow-downgrade` advice in its notice.
 - **`--allow-downgrade` needs `--force`.** `contextstream-mcp update --allow-downgrade` alone is a usage error (status 2); before, it printed that it would install the older release and then said it was already up to date.
 - **An HTML error page from the network edge is summarized as `edge error <code>: <reason> (<host>)`**, with its ray id. The summary no longer names the provider whose page it is.
+- **A media extraction summary shows the API's profile as `profile=`, and archive search names its stage `archive`.** Both named a cloud provider. Nothing in this repository names one now, except where a user's own credentials or code, a dependency or a value the API sends needs the name; a test reads every tracked file and lists each exception with its reason.
 
 These changes shipped in 1.0.153 and were left out of its notes.
 

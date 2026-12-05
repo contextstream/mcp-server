@@ -559,7 +559,7 @@ mod extraction_summary_tests {
         let payload = json!({
             "metadata": {
                 "video_text_extraction": {
-                    "provider": "rekognition",
+                    "provider": "ocr",
                     "status": "succeeded",
                     "segments_count": 24,
                     "job_id": "job-123",
@@ -570,12 +570,12 @@ mod extraction_summary_tests {
         });
 
         let summary = MediaTool::video_text_extraction_summary(&payload).unwrap();
-        assert!(summary.contains("provider=rekognition"));
+        assert!(summary.contains("provider=ocr"));
         assert!(summary.contains("status=succeeded"));
         assert!(summary.contains("segments=24"));
         assert!(summary.contains("job_id=job-123"));
         assert!(summary.contains("doc_id=550e8400-e29b-41d4-a716-446655440001"));
-        assert!(summary.contains("aws_profile=v2"));
+        assert!(summary.contains("profile=v2"));
     }
 
     #[test]
@@ -591,7 +591,7 @@ mod extraction_summary_tests {
         let payload = json!({
             "metadata": {
                 "video_text_extraction": {
-                    "provider": "rekognition",
+                    "provider": "ocr",
                     "status": "failed",
                     "job_id": "",
                     "doc_id": "",
@@ -601,11 +601,11 @@ mod extraction_summary_tests {
         });
 
         let summary = MediaTool::video_text_extraction_summary(&payload).unwrap();
-        assert!(summary.contains("provider=rekognition"));
+        assert!(summary.contains("provider=ocr"));
         assert!(summary.contains("status=failed"));
         assert!(!summary.contains("job_id="));
         assert!(!summary.contains("doc_id="));
-        assert!(!summary.contains("aws_profile="));
+        assert!(!summary.contains("profile="));
     }
 }
 

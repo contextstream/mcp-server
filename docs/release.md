@@ -122,7 +122,7 @@ A maintainer starts it from the release tooling on `main`, with mode `dry-run`.
 
 It gates, builds and assembles the bundle, runs `npm publish --dry-run` and `mcp-publisher validate`, and publishes
 nothing. Dispatched on `main`, it also proves the bucket key: it puts, lists, reads and deletes a probe object under
-`mcp/.release-probe/` (`mcp_release.py r2-probe`). Any run that is not a clean checkout of `main` is a dry run,
+`mcp/.release-probe/` (`mcp_release.py bucket-probe`). Any run that is not a clean checkout of `main` is a dry run,
 whatever mode it asks for: a branch, or a local run with a patch.
 
 ## A release reuses its dry run's build
@@ -187,12 +187,15 @@ A bad artifact that is already public is never replaced: fix forward with the ne
 These are secrets of the release tooling, limited to this repository, branch `main` and the release workflow. The publish step of a release gets them, and the bucket probe of a dry run on
 `main` gets the three bucket ones. None is printed, written to a file or passed on a command line.
 
+Until the release tooling's three bucket secrets and its probe step are renamed to these names, `mcp_release.py`
+reads each secret under its former name when the new one is not set, and runs the probe under its former name too.
+
 | Secret | Used for |
 |---|---|
 | `MCP_RELEASE_GITHUB_TOKEN` | Pushing the tag, the GitHub release and its assets, and the MCP Registry login. It must be an org Owner's token, because the registry grants `io.github.contextstream/*` only to Owners. |
 | `MCP_RELEASE_NPM_TOKEN` | `npm publish` of `@contextstream/mcp-server`. It must publish without a one-time password: a granular token with "bypass 2FA" and write access to the package. |
-| `MCP_RELEASE_R2_BUCKET_URL` | The S3 endpoint and bucket of the release bucket. |
-| `MCP_RELEASE_R2_ACCESS_KEY_ID`, `MCP_RELEASE_R2_SECRET_ACCESS_KEY` | The S3 pair of an account-owned API token limited to object read and write on that one bucket. The access key id is the token id; the secret is the sha256 of the token. |
+| `MCP_RELEASE_BUCKET_URL` | The S3 endpoint and bucket of the release bucket. |
+| `MCP_RELEASE_BUCKET_ACCESS_KEY_ID`, `MCP_RELEASE_BUCKET_SECRET_ACCESS_KEY` | The S3 pair of an account-owned API token limited to object read and write on that one bucket. |
 
 ## Timings (MCP 1.0.30, 2026-10-26)
 

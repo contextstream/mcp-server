@@ -10,7 +10,9 @@
 //! guessed back; nor an API request's URL, path or body, a name in [`REQUEST_NAMES`] (`url`, `api_path`,
 //! `body_json`, ...), since a GET's query string and a body carry the query; nor the API's error to a request,
 //! which can repeat the query, other than its `.code()` or through `api_error_for_log` (which keeps its text only
-//! for a request that carried nothing). Its length (`.chars().count()`,
+//! for a request that carried nothing). Only an error a `let` binds from the API's error parser
+//! (`let error = self.parse_error_for_mode(..)`) is seen as one: a clone of it under another name, or an error built
+//! elsewhere, is not. Its length (`.chars().count()`,
 //! `.len()`) and whether there is one (`.is_some()`, `.is_empty()`) may be logged. It reads where a value comes
 //! from, so `query.workspace_id` is not a query and `query_chars = query.chars().count()` is allowed. Text a person
 //! wrote is kept out of logs at debug and trace too: someone may raise the level while looking into a problem.

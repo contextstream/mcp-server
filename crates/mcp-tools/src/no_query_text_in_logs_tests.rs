@@ -498,6 +498,28 @@ fn the_check_finds_a_logged_path_and_lets_its_length_through() {
     .is_empty());
     assert!(leaks(r#"debug!("watching {}", folder);"#).is_empty());
     assert!(leaks(r#"warn!("hooks for {}: {}", editor.display_name(), e);"#).is_empty());
+    // A path under other names and through other methods (the review's shapes), and in an
+    // `event!` or a span at info or above.
+    assert_eq!(leaks(r#"warn!(d = %dir.to_string_lossy());"#).len(), 1);
+    assert_eq!(leaks(r#"error!("{:?}", file_path);"#).len(), 1);
+    assert_eq!(leaks(r#"warn!("{}", x.p().to_string_lossy());"#).len(), 1);
+    assert_eq!(leaks(r#"warn!("x {}", local_root_abs);"#).len(), 1);
+    assert_eq!(leaks(r#"warn!("{}", h.join("x").display());"#).len(), 1);
+    assert_eq!(leaks(r#"event!(Level::WARN, "{}", folder);"#).len(), 1);
+    assert_eq!(leaks(r#"info_span!("s", r = %checkout_root);"#).len(), 1);
+    assert_eq!(leaks(r#"event!(Level::DEBUG, "{}", folder);"#).len(), 0);
+    let name_only = r#"warn!(f = %e.path().file_name().unwrap().to_string_lossy());"#;
+    assert_eq!(leaks(name_only).len(), 0);
+    // A name a `let` binds to a path, in that `let`'s block.
+    let bound = |line: &str| {
+        let source = format!("fn f() {{\n    {line}\n    info!(\"x {{}}\", v);\n}}\n");
+        leaks(&source).len()
+    };
+    assert_eq!(bound("let v = Path::new(raw);"), 1);
+    assert_eq!(bound("let v = folder_path.to_string();"), 1);
+    assert_eq!(bound("let v = home.join(\"x\");"), 1);
+    assert_eq!(bound("let v = folder_path.len();"), 0);
+    assert_eq!(bound("let v = mark(&target.folder_path);"), 0);
 }
 
 #[test]
@@ -625,4 +647,29 @@ fn the_check_finds_a_querys_text_and_lets_its_length_through() {
         1
     );
     assert!(leaks(r#"debug!("tool={} chars={}", tool, query.chars().count());"#).is_empty());
+    // The client's request logger, as it was: an API request's URL, which carries a GET's query
+    // string, and its body.
+    assert_eq!(leaks(r#"debug!("{} body: {}", url, body_json);"#).len(), 2);
+    assert_eq!(leaks(r#"debug!("{} (no body)", url);"#).len(), 1);
+    assert_eq!(leaks(r#"debug!("{} (review)", api_path);"#).len(), 1);
+    assert_eq!(leaks(r#"debug!("{} body: {} bytes", route, n);"#).len(), 0);
+    // A key under its usual names; a question's fixed key is not one.
+    assert_eq!(leaks(r#"debug!("hit: key={}", key);"#).len(), 1);
+    assert_eq!(leaks(r#"debug!(k = %scope.hash, "x");"#).len(), 1);
+    assert_eq!(leaks(r#"debug!("{}", fingerprint);"#).len(), 1);
+    assert_eq!(leaks(r#"debug!(%reason, key = question.key, "x");"#).len(), 0);
+    // A name a `let` binds to a query's value, or to a key made from one, in that `let`'s block.
+    let bound = |line: &str| {
+        let source = format!("fn f() {{\n    {line}\n    debug!(\"x {{}}\", v);\n}}\n");
+        leaks(&source).len()
+    };
+    assert_eq!(bound("let v = &cache_key;"), 1);
+    assert_eq!(bound("let v = input.query.clone();"), 1);
+    assert_eq!(bound("let v = sha256_hex(&input.query);"), 1);
+    assert_eq!(bound("let v = scope_hash_for_recall(ws);"), 1);
+    assert_eq!(bound("let v = format!(\"{}:{}\", ws, query);"), 1);
+    assert_eq!(bound("let v = input.query.chars().count();"), 0);
+    assert_eq!(bound("let v = workspace_id.to_string();"), 0);
+    let outside = "fn f() {\n {\n let v = query.clone();\n }\n debug!(\"x {}\", v);\n}\n";
+    assert_eq!(leaks(outside).len(), 0);
 }

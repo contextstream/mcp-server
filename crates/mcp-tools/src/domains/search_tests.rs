@@ -24198,8 +24198,10 @@ mod strict_answer_tests {
 
     /// An API that says whether its statement is routine wording
     /// (`literal_match.routine`) decides it: true cuts the account to its
-    /// counts whatever the wording (and keeps the line on files over 5 MiB),
-    /// false keeps the statement even in the routine wording. Only an API
+    /// counts (keeping the line on files over 5 MiB, and any sentence past
+    /// the routine wording), false keeps the statement even in the routine
+    /// wording. A statement that does not begin with the routine wording is
+    /// kept whatever the flag says (delta review of round 2, M2). Only an API
     /// that does not say is matched sentence by sentence.
     #[test]
     fn the_api_flag_decides_whether_a_literal_account_is_routine() {
@@ -24221,16 +24223,34 @@ mod strict_answer_tests {
                 .clone()
         };
 
+        let with_size_line = account(
+            Some(true),
+            &format!("{routine_wording} 4 files over 5 MiB were not indexed and not searched."),
+        );
+        assert!(literal_account_is_routine(&with_size_line));
+        assert_eq!(
+            minimal_of(&with_size_line),
+            json!({"found": true, "complete": true, "lines": 3, "files": 2,
+                   "not_searched": "4 files over 5 MiB were not indexed and not searched."})
+        );
+        // A sentence past the routine wording that the tool does not know is
+        // kept beside the counts.
+        let with_more = account(
+            Some(true),
+            &format!("{routine_wording} The text searched was `q`."),
+        );
+        assert_eq!(
+            minimal_of(&with_more),
+            json!({"found": true, "complete": true, "lines": 3, "files": 2,
+                   "note": "The text searched was `q`."})
+        );
+        // Wording the tool does not know is kept whole, whatever the flag.
         let reworded = account(
             Some(true),
             "All 2 indexed files were read; 3 lines hold the text. 4 files over 5 MiB were not indexed and not searched.",
         );
-        assert!(literal_account_is_routine(&reworded));
-        assert_eq!(
-            minimal_of(&reworded),
-            json!({"found": true, "complete": true, "lines": 3, "files": 2,
-                   "not_searched": "4 files over 5 MiB were not indexed and not searched."})
-        );
+        assert!(!literal_account_is_routine(&reworded));
+        assert!(minimal_of(&reworded)["statement"].is_string());
 
         let said_not = account(Some(false), routine_wording);
         assert!(!literal_account_is_routine(&said_not));

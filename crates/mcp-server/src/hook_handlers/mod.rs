@@ -23,7 +23,7 @@ pub mod git_post_checkout;
 pub mod git_post_commit;
 pub mod git_post_merge;
 pub mod git_pre_push;
-/// Opt-in prototype: the prompt hook runs `init` for a session's first message.
+/// Opt-in prototype: the session's server runs `init` for its first message, asked by the prompt hook.
 pub(crate) mod hook_init;
 pub mod host;
 pub mod instructions_loaded;

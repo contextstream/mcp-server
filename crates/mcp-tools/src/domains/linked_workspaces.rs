@@ -412,6 +412,14 @@ pub(crate) fn append_linked_code_in_format(
     notes
 }
 
+/// Where a linked row is from, as its text says it (stub).
+fn linked_source(workspace: &str, project: Option<&str>, _workspace_id: Option<&str>) -> String {
+    match project {
+        Some(project) => format!("from {workspace}, project {project}"),
+        None => format!("from {workspace}"),
+    }
+}
+
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -420,6 +428,18 @@ fn one_line(text: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A linked row's text names its workspace's id, which the structured
+    /// part carried and an answer that goes out as its text alone does not:
+    /// it is what reading that workspace fully takes (round-3 review, S4).
+    #[test]
+    fn a_linked_row_names_its_workspace_id() {
+        assert_eq!(
+            linked_source("Product", Some("web"), Some("w-1")),
+            "from Product (workspace_id w-1), project web"
+        );
+        assert_eq!(linked_source("Product", None, None), "from Product");
+    }
 
     #[test]
     fn a_linked_hit_names_its_workspace_from_the_item_or_its_metadata() {

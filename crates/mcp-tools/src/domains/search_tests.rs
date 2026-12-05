@@ -19408,7 +19408,13 @@ mod scope_widening_tests {
             checkout_currency(Some(false), false, Some(true), false),
             Current
         );
-        assert_eq!(checkout_currency(None, false, None, true), Current);
+        // A checkout the service confirmed is said to be held as synced: a
+        // hosted server cannot see uncommitted changes (round-3 review, S2).
+        assert_eq!(checkout_currency(None, false, None, true), Synced);
+        assert_eq!(
+            currency_words(Synced),
+            "the service confirmed it holds this checkout as synced"
+        );
         assert_eq!(
             checkout_currency(Some(true), false, Some(true), true),
             Changed
@@ -19423,11 +19429,24 @@ mod scope_widening_tests {
         );
         assert_eq!(checkout_currency(None, false, None, false), Unknown);
         assert_eq!(checkout_currency(Some(false), false, None, false), Unknown);
+        // "All" and "no file has it" speak of every file of the checkout:
+        // only when nothing lies outside the index (round-3 review, M1(a)).
         let found = json!({"found": true, "complete": true, "lines": 6, "files": 4,
             "not_searched": "297 tracked files left out by ignore rules were not indexed and not searched."});
         assert_eq!(
             places_literal_line(&found, Some(Current)),
-            "[LITERAL] All 6 line(s) in 4 file(s) contain the text; the index is this checkout's HEAD, with no uncommitted changes. 297 tracked files left out by ignore rules were not indexed and not searched."
+            "[LITERAL] 6 line(s) in 4 file(s) contain the text in the indexed commit; the index is this checkout's HEAD, with no uncommitted changes. 297 tracked files left out by ignore rules were not indexed and not searched."
+        );
+        let not_said = json!({"found": true, "complete": true, "lines": 6, "files": 4});
+        assert_eq!(
+            places_literal_line(&not_said, Some(Current)),
+            "[LITERAL] 6 line(s) in 4 file(s) contain the text in the indexed commit; the index is this checkout's HEAD, with no uncommitted changes."
+        );
+        let nothing = json!({"found": true, "complete": true, "lines": 6, "files": 4,
+            "nothing_left_out": true});
+        assert_eq!(
+            places_literal_line(&nothing, Some(Current)),
+            "[LITERAL] All 6 line(s) in 4 file(s) contain the text; the index is this checkout's HEAD, with no uncommitted changes."
         );
         assert_eq!(
             places_literal_line(&found, Some(Changed)),
@@ -19436,7 +19455,60 @@ mod scope_widening_tests {
         let absent = json!({"found": false, "complete": true});
         assert_eq!(
             places_no_results_text(SearchMode::Exhaustive, Some(9), Some(&absent), Some(Current)),
+            "No results (exhaustive, 9 ms): no indexed file has it; the index is this checkout's HEAD, with no uncommitted changes.\n"
+        );
+        let absent_nothing = json!({"found": false, "complete": true, "nothing_left_out": true});
+        assert_eq!(
+            places_no_results_text(
+                SearchMode::Exhaustive,
+                Some(9),
+                Some(&absent_nothing),
+                Some(Current)
+            ),
             "No results (exhaustive, 9 ms): no file has it; the index is this checkout's HEAD, with no uncommitted changes.\n"
+        );
+        // The commit compared with is the remote head the index holds, when
+        // the API says it is current; per-row provenance is not that
+        // (round-3 review, S1).
+        let trust = |canonical: serde_json::Value| -> mcp_types::api::SearchIndexTrustEnvelope {
+            serde_json::from_value(
+                json!({"project_id": uuid::Uuid::nil(), "committed_generation": 1,
+                "source_commit_sha": "row-provenance", "canonical": canonical}),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            indexed_commit_of(&trust(json!({"state": "current", "head_sha": "abc123"}))).as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(
+            indexed_commit_of(&trust(
+                json!({"state": "catching_up", "head_sha": "abc123"})
+            )),
+            None
+        );
+        assert_eq!(indexed_commit_of(&trust(serde_json::Value::Null)), None);
+        // The compact account keeps the API's word that nothing lies outside
+        // the index.
+        let flagged = json!({"found": true, "complete": true, "lines": 6, "files": 4,
+            "case_sensitive": true, "whole_query": true, "routine": true, "nothing_left_out": true,
+            "statement": "Every committed indexed file was checked, like `git grep -F -n`. 6 line(s) in 4 file(s) contain the text exactly (case-sensitive); one row per matching line, with its true line number."});
+        let compact = strict_literal_match(&flagged, SearchMode::Exhaustive).unwrap();
+        assert_eq!(compact["nothing_left_out"], true, "{compact}");
+        assert_eq!(
+            places_literal_match(compact, &flagged)["nothing_left_out"],
+            true
+        );
+        // A session with no checkout gets no clause about one (S5).
+        assert!(!checkout_clause_applies(false, false));
+        assert!(checkout_clause_applies(true, false));
+        assert!(checkout_clause_applies(false, true));
+        // A text-alone answer has the text's whole budget (S3), and its
+        // statement points at no field it does not send (S4).
+        assert!(search_text_alone_row_budget() > search_text_row_budget());
+        assert_eq!(
+            text_alone_statement("rows that contain it come first (metadata.literal_match), then files the ranking missed."),
+            "rows that contain it come first, then files the ranking missed."
         );
         assert_eq!(
             places_no_results_text(SearchMode::Exhaustive, Some(9), Some(&absent), Some(OtherCommit)),

@@ -3958,6 +3958,36 @@ mod transcript_match_tests {
         assert_eq!(pieces, ["one", "two", "three"]);
     }
 
+    /// Review: a literal query's excerpt is found wherever the transcript holds
+    /// it. The scan budget bounds the question passages' cost; the literal
+    /// match was always a plain find over every message, and a long
+    /// conversation's middle (a tool's output, an error message) is where a
+    /// literal often is.
+    #[test]
+    fn review_a_literal_in_the_middle_of_a_long_transcript_still_gives_its_excerpt() {
+        let filler = "Rename the cache directory and rerun the build. ".repeat(100);
+        let mut messages = vec![json!({"role": "user", "content": filler})];
+        for i in 0..300 {
+            messages.push(
+                json!({"role": if i % 2 == 0 { "assistant" } else { "user" }, "content": filler}),
+            );
+        }
+        messages.insert(
+            150,
+            json!({"role": "assistant", "content": "In the middle: a force merge around the rule is refused as well."}),
+        );
+        let text = format_transcript_matches(
+            &transcript(serde_json::Value::Array(messages)),
+            "force merge around the rule",
+            0,
+        );
+        println!("REVIEW literal middle: {text}");
+        assert!(
+            text.contains("a force merge around the rule is refused"),
+            "{text}"
+        );
+    }
+
     /// A transcript that holds none of the question's parts, or only one,
     /// shows no passage.
     #[test]

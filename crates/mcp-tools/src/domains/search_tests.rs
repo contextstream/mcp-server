@@ -26930,3 +26930,39 @@ fn a_memory_rows_kind_is_read_from_its_breadcrumb_or_its_location() {
         }
     }
 }
+
+/// Review: a code row is never a memory row, whatever its directory is called.
+/// A breadcrumb is the row's path (`services > pull > check.go > check`), so a
+/// top-level directory named `memory_events/` or `knowledge_nodes/` gives one
+/// that starts like a memory row's; without include_memory such a row would be
+/// taken out of a code search as "memory-only".
+#[test]
+fn review_a_code_row_in_a_directory_named_like_memory_is_not_memory() {
+    for (path, breadcrumb) in [
+        ("memory_events/store.go", "memory_events > store.go > store"),
+        (
+            "knowledge_nodes/graph.rs",
+            "knowledge_nodes > graph.rs > fn walk",
+        ),
+        ("memory_event.rs", "memory_event.rs > fn save"),
+    ] {
+        let item = SearchResult {
+            id: "row".to_string(),
+            file_path: Some(path.to_string()),
+            breadcrumb: Some(breadcrumb.to_string()),
+            location: Some(format!("{path}:1")),
+            ..Default::default()
+        };
+        let line = format_result_line(1, &item, false);
+        println!(
+            "REVIEW code row {path}: memory={} line={}",
+            is_memory_result(&item),
+            line.trim_end()
+        );
+        assert!(!is_memory_result(&item), "{path} is code");
+        assert!(
+            !line.contains("[memory]") && !line.contains("[node]"),
+            "{line}"
+        );
+    }
+}

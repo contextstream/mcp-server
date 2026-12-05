@@ -804,6 +804,70 @@ class TheBucketsSecretsStaySecretAndComeFirst(unittest.TestCase):
         self.assertNotIn("plain.example.invalid", str(refused.exception))
 
 
+class EverySecretComesFirst(unittest.TestCase):
+    """Review of the bucket fixes: a request that could not even be built (a malformed URL) raised urllib's message,
+    which quotes the URL; and the npm token was read only after the tag, the bucket upload and the GitHub draft. A
+    release now reads and checks all five secrets before anything is published, and a dry run reads none."""
+
+    SECRETS = {"MCP_RELEASE_BUCKET_URL": "https://secret-host.example.invalid/b", "MCP_RELEASE_BUCKET_ACCESS_KEY_ID": "id",
+               "MCP_RELEASE_BUCKET_SECRET_ACCESS_KEY": "key", "MCP_RELEASE_GITHUB_TOKEN": "gh", "MCP_RELEASE_NPM_TOKEN": "npm"}
+
+    def test_a_request_that_cannot_be_built_never_shows_its_url(self):
+        with mock.patch.object(release.time, "sleep", lambda seconds: None):
+            with self.assertRaises(release.Refused) as refused:
+                release.http("GET", "secret-host.example.invalid/b/mcp/latest/version.json", shown="bucket key k")
+        self.assertNotIn("secret-host", str(refused.exception))
+        self.assertIn("bucket key k", str(refused.exception))
+
+    def publish(self, environment, mode="release"):
+        steps = []
+        record = lambda name: (lambda *args, **kwargs: steps.append(name))
+        args = argparse.Namespace(dist="dist", version="1.0.31", commit=HEAD, mode=mode)
+        patches = [
+            mock.patch.dict(release.os.environ, environment, clear=True),
+            mock.patch.object(release.contract, "verify_release_files", lambda *args: None),
+            mock.patch.object(release.subprocess, "run", lambda *args, **kwargs: _Done(stdout=HEAD + "\n")),
+            mock.patch.object(release, "changelog_section", lambda *args: "notes"),
+            mock.patch.object(release, "npm_document", lambda: {"versions": {}}),
+            mock.patch.object(release, "ensure_tag", record("tag")),
+            mock.patch.object(release, "publish_bucket", record("bucket")),
+            mock.patch.object(release, "github_draft", record("draft")),
+            mock.patch.object(release, "publish_npm", lambda version, dry_run, work: steps.append(("npm", dry_run))),
+            mock.patch.object(release, "publish_registry", lambda version, dry_run, work: steps.append(("registry", dry_run))),
+            mock.patch.object(release, "github_finalize", record("finalize")),
+        ]
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            try:
+                printed(release.cmd_publish, args)
+            except release.Refused as refused:
+                return steps, str(refused)
+        return steps, None
+
+    def test_a_missing_secret_fails_before_any_tag_or_upload(self):
+        for missing in self.SECRETS:
+            with self.subTest(missing=missing):
+                environment = dict(self.SECRETS)
+                del environment[missing]
+                steps, refused = self.publish(environment)
+                self.assertEqual(steps, [], "something was published before %s was checked" % missing)
+                self.assertIn(missing + " is not set", refused or "")
+
+    def test_with_every_secret_the_release_publishes_in_order(self):
+        steps, refused = self.publish(self.SECRETS)
+        self.assertIsNone(refused)
+        self.assertEqual(steps, ["tag", "bucket", "draft", ("npm", False), ("registry", False), "finalize"])
+
+    def test_a_dry_run_reads_no_secret_and_publishes_nothing(self):
+        asked = []
+        with mock.patch.object(release, "secret", lambda name: asked.append(name) or "x"):
+            steps, refused = self.publish({}, mode="dry-run")
+        self.assertIsNone(refused)
+        self.assertEqual(steps, [("npm", True), ("registry", True)])
+        self.assertEqual(asked, [])
+
+
 class LatestFilesAreNeverCached(unittest.TestCase):
     """The public route to the bucket, https://cs.contextstream.io/mcp, is a CDN zone, which keeps an .exe
     for an hour unless the object says otherwise. mcp/latest/ is replaced at every release, so its objects carry

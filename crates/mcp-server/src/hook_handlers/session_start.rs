@@ -239,6 +239,19 @@ pub async fn handle() -> Result<()> {
         }
     }
 
+    // Opt-in for the measured A/B (ticket f2ef22bd): an exhaustive answer that
+    // says it is complete for this checkout needs no grep of the same text.
+    if exhaustive_rule_enabled(
+        std::env::var("CONTEXTSTREAM_EXHAUSTIVE_RULE")
+            .ok()
+            .as_deref(),
+        std::env::var("CONTEXTSTREAM_TOOLSET").ok().as_deref(),
+    ) {
+        output_text.push('\n');
+        output_text.push_str(EXHAUSTIVE_COMPLETE_RULE);
+        output_text.push('\n');
+    }
+
     if let Some(line) = guest_line.as_deref() {
         output_text.push_str("\n\n");
         output_text.push_str(line);
@@ -372,6 +385,45 @@ pub async fn handle() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Ticket f2ef22bd: after an exhaustive search the measured agent ran
+/// `git grep` for the same text again in 5 of 6 sessions that asked for
+/// callers, impact or exact text, a model call of its own each time. The rule
+/// depends on what the answer states, never on trusting search: it quotes
+/// `EXHAUSTIVE_COMPLETE_WORDS`, the words an exhaustive answer's literal
+/// line ends with only when its checkout is the index (its HEAD is the
+/// indexed commit and nothing is uncommitted, or the service confirmed the
+/// checkout), and anything else the answer says (files over 5 MiB or left out
+/// by ignore rules that were not searched, "in the indexed commit" with a
+/// reason) sends the agent to check locally. Opt-in
+/// (`exhaustive_rule_enabled`) until the A/B measures it. A setting in an MCP
+/// config's `env` block reaches the server, not the hooks: the A/B sets it
+/// where the hooks see it too.
+pub(super) const EXHAUSTIVE_COMPLETE_RULE: &str = "An exhaustive search answer that says \"the index is this checkout's HEAD, with no uncommitted changes\" is final for that text: answer from its rows and do not run `git grep` for the same text again. If it also says some files are not indexed or were not searched (files over 5 MiB, tracked files left out by ignore rules), or it does not say those words, check locally.";
+
+/// What an exhaustive answer's literal line says when the answer is every
+/// match in this checkout as it is now: "[LITERAL] All N line(s) in M file(s)
+/// contain the text; ..." or "No results (exhaustive, ...): no file has it;
+/// ...". The search tool writes it (`currency_words` of a current checkout in
+/// mcp-tools' search.rs); the two change together.
+#[cfg(test)]
+const EXHAUSTIVE_COMPLETE_WORDS: &str =
+    "the index is this checkout's HEAD, with no uncommitted changes";
+
+/// Whether the session-start text carries [`EXHAUSTIVE_COMPLETE_RULE`]:
+/// `CONTEXTSTREAM_EXHAUSTIVE_RULE` on, or the lean toolset
+/// (`CONTEXTSTREAM_TOOLSET=lean`), which the A/B turns on with it.
+pub(super) fn exhaustive_rule_enabled(rule: Option<&str>, toolset: Option<&str>) -> bool {
+    let on = |value: Option<&str>| {
+        matches!(
+            value
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("on" | "1" | "true" | "yes")
+        )
+    };
+    on(rule) || toolset.is_some_and(|toolset| toolset.trim().eq_ignore_ascii_case("lean"))
 }
 
 /// The longest session-start text whose standing lines count as delivered
@@ -1466,6 +1518,35 @@ mod tests {
             initial_context_url(api, None, Some(&format!(" {project}\n")))
                 .ends_with(&format!("&project_id={project}"))
         );
+    }
+
+    /// Ticket f2ef22bd: the exhaustive rule is opt-in and leaves the agent
+    /// to check whenever the answer does not say, in the search tool's own
+    /// words, that it is every match in this checkout.
+    #[test]
+    fn the_exhaustive_rule_is_opt_in_and_depends_on_what_the_answer_says() {
+        assert!(!exhaustive_rule_enabled(None, None));
+        assert!(!exhaustive_rule_enabled(Some("off"), Some("complete")));
+        assert!(exhaustive_rule_enabled(Some(" ON "), None));
+        assert!(exhaustive_rule_enabled(None, Some("lean")));
+        assert!(exhaustive_rule_enabled(Some("1"), Some("standard")));
+        // The words it waits for, quoted as the answer writes them.
+        assert!(
+            EXHAUSTIVE_COMPLETE_RULE.contains(&format!("\"{EXHAUSTIVE_COMPLETE_WORDS}\"")),
+            "{EXHAUSTIVE_COMPLETE_RULE}"
+        );
+        for condition in [
+            "is final for that text",
+            "do not run `git grep` for the same text again",
+            // What the same answer says of files nobody searched.
+            "some files are not indexed or were not searched",
+            "files over 5 MiB",
+            "left out by ignore rules",
+            "or it does not say those words, check locally",
+        ] {
+            assert!(EXHAUSTIVE_COMPLETE_RULE.contains(condition), "{condition}");
+        }
+        assert!(EXHAUSTIVE_COMPLETE_RULE.len() < 500);
     }
 
     #[test]

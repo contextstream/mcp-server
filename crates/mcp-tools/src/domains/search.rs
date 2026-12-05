@@ -1478,9 +1478,14 @@ fn search_text_output_budget() -> usize {
 /// the rows and for the text's JSON escaping. Within it the text's own cut
 /// fires (with its header and offset) and the final size cut never has to
 /// cut text.
-/// The text budget of an answer that goes out as its text alone (stub).
+/// The room the rows of an answer that goes out as its text alone have: the
+/// whole answer's size limit but a reserve for the notices, since no
+/// structured half goes beside it (and never less than the text budget).
 fn search_text_alone_row_budget() -> usize {
-    search_text_row_budget()
+    const TEXT_ENVELOPE_RESERVE: usize = 3_000;
+    search_tool_result_wire_budget()
+        .saturating_sub(TEXT_ENVELOPE_RESERVE)
+        .max(search_text_row_budget())
 }
 
 fn search_text_row_budget() -> usize {
@@ -12106,6 +12111,10 @@ fn strict_literal_match(literal: &Value, mode: SearchMode) -> Option<Value> {
     if ignoring_case {
         compact.insert("case_sensitive".to_string(), Value::Bool(false));
     }
+    // The API's word that nothing lies outside the index for this search.
+    if complete && literal.get("nothing_left_out").and_then(Value::as_bool) == Some(true) {
+        compact.insert("nothing_left_out".to_string(), Value::Bool(true));
+    }
     // A fragment stood in for the whole query: say which text was searched.
     if literal.get("whole_query").and_then(Value::as_bool) == Some(false) {
         compact.insert("whole_query".to_string(), Value::Bool(false));
@@ -12415,8 +12424,11 @@ fn places_literal_line(compact: &Value, currency: Option<CheckoutCurrency>) -> S
         (None, Some(files)) => format!("{files} file(s) contain the text"),
         (None, None) => "Indexed files contain the text".to_string(),
     };
+    // "All" speaks of every file of the checkout: only when nothing lies
+    // outside the index.
+    let nothing_left_out = compact.get("nothing_left_out").and_then(Value::as_bool) == Some(true);
     let mut line = match currency {
-        Some(CheckoutCurrency::Current) if found => {
+        Some(CheckoutCurrency::Current) if found && nothing_left_out => {
             format!(
                 "[LITERAL] All {counted}; {}.",
                 currency_words(CheckoutCurrency::Current)
@@ -12452,8 +12464,10 @@ fn places_no_results_text(
     let mut line = format!("No results ({}{timing})", mode.as_str());
     match absence {
         Some(compact) => {
+            let nothing_left_out =
+                compact.get("nothing_left_out").and_then(Value::as_bool) == Some(true);
             match currency {
-                Some(CheckoutCurrency::Current) => line.push_str(&format!(
+                Some(CheckoutCurrency::Current) if nothing_left_out => line.push_str(&format!(
                     ": no file has it; {}.",
                     currency_words(CheckoutCurrency::Current)
                 )),
@@ -12826,30 +12840,31 @@ fn checkout_status_now(folder: &str, deadline: Instant) -> Option<bool> {
 }
 
 /// A checkout's state as git says it now (or at most 2 s ago), read off the
-/// async workers: whether it has no uncommitted change (`None` when git did
-/// not answer in time or the folder is no checkout) and whether its HEAD is
-/// the commit the index holds ([`head_is_indexed_commit`]).
+/// async workers: whether it has no uncommitted change, and whether its HEAD
+/// is the commit the index holds ([`head_is_indexed_commit_by`]). `None` for
+/// either when nobody could tell: git did not answer in time, the folder is
+/// no checkout, or (for HEAD) the API names no commit to compare with.
 async fn checkout_state_now(
     folder: Option<String>,
     indexed_commit: Option<String>,
-) -> (Option<bool>, bool) {
+) -> (Option<bool>, Option<bool>) {
     let Some(folder) = folder else {
-        return (None, false);
+        return (None, None);
     };
     tokio::task::spawn_blocking(move || {
         // The two git reads share one 300 ms deadline.
         let deadline = Instant::now() + Duration::from_millis(300);
         let clean = checkout_status_now(&folder, deadline);
-        let head = clean.is_some()
-            && head_is_indexed_commit_by(&folder, indexed_commit.as_deref(), deadline);
+        let head = clean
+            .and_then(|_| head_is_indexed_commit_by(&folder, indexed_commit.as_deref(), deadline));
         (clean, head)
     })
     .await
-    .unwrap_or((None, false))
+    .unwrap_or((None, None))
 }
 
 /// Whether a checkout's HEAD is the commit the index holds, as the API
-/// names it (`index_trust.source_commit_sha`). False when the API names
+/// names it ([`indexed_commit_of`]). False when the API names
 /// none: a branch level with its own upstream is usually not what the index
 /// holds, one behind it may be older than the index, and the upstream ref is
 /// never fetched, so nothing says HEAD is the indexed commit and the note
@@ -12860,20 +12875,22 @@ fn head_is_indexed_commit(folder: &str, indexed_commit: Option<&str>) -> bool {
         folder,
         indexed_commit,
         Instant::now() + Duration::from_millis(300),
-    )
+    ) == Some(true)
 }
 
 /// [`head_is_indexed_commit`], its git read finished by `deadline`.
+/// [`head_is_indexed_commit`] as compared: `None` when nobody compared (no
+/// commit named, or the HEAD read did not finish by `deadline`).
 fn head_is_indexed_commit_by(
     folder: &str,
     indexed_commit: Option<&str>,
     deadline: Instant,
-) -> bool {
-    let Some(indexed) = indexed_commit.map(str::trim).filter(|sha| !sha.is_empty()) else {
-        return false;
-    };
+) -> Option<bool> {
+    let indexed = indexed_commit
+        .map(str::trim)
+        .filter(|sha| !sha.is_empty())?;
     current_git_output(folder, "head", &["rev-parse", "HEAD"], deadline)
-        .is_some_and(|head| String::from_utf8_lossy(&head).trim() == indexed)
+        .map(|head| String::from_utf8_lossy(&head).trim() == indexed)
 }
 
 /// The service did not say it searched the checkout the caller named.
@@ -13150,19 +13167,32 @@ fn breadcrumb_past_path(breadcrumb: &str, file_path: &str) -> Option<String> {
         .then(|| parts[at + 1..].join(" > "))
 }
 
-/// The commit the index holds, to compare a checkout's HEAD with (stub).
+/// The commit the index holds, to compare a checkout's HEAD with: the
+/// remote head of the branch the index follows, when the API says the index
+/// holds it now (`canonical.state == "current"`). Not `source_commit_sha`,
+/// the commit of the last row indexed (file provenance, not a HEAD). `None`
+/// otherwise, and then nobody can compare.
 fn indexed_commit_of(trust: &mcp_types::api::SearchIndexTrustEnvelope) -> Option<String> {
-    trust.source_commit_sha.clone()
+    trust
+        .canonical
+        .as_ref()
+        .filter(|canonical| canonical.state == "current")
+        .and_then(|canonical| canonical.head_sha.clone())
+        .map(|sha| sha.trim().to_string())
+        .filter(|sha| !sha.is_empty())
 }
 
-/// Whether an exhaustive answer says anything of a checkout (stub).
-fn checkout_clause_applies(_folder_known: bool, _service_confirmed: bool) -> bool {
-    true
+/// Whether an exhaustive answer says anything of a checkout: when the
+/// session names one, or the service confirmed it holds one.
+fn checkout_clause_applies(folder_known: bool, service_confirmed: bool) -> bool {
+    folder_known || service_confirmed
 }
 
-/// A statement as a text-alone answer says it (stub).
+/// A statement as an answer that goes out as its text alone says it: its
+/// pointer to a row field (`metadata.literal_match`) that such an answer
+/// does not send is left out.
 fn text_alone_statement(statement: &str) -> String {
-    statement.to_string()
+    statement.replace(" (metadata.literal_match)", "")
 }
 
 /// Whether an exhaustive answer is complete for the checkout as it is now.
@@ -13176,7 +13206,9 @@ enum CheckoutCurrency {
     Changed,
     /// The checkout's HEAD is another commit than the indexed one.
     OtherCommit,
-    /// The service confirmed it holds this checkout as synced (stub).
+    /// The service confirmed it holds this checkout as synced (the sync
+    /// bridge's heartbeat). A hosted server cannot see uncommitted changes,
+    /// so it says only that.
     Synced,
     /// Nobody can tell (a hosted session the service did not confirm).
     Unknown,
@@ -13192,8 +13224,10 @@ fn checkout_currency(
         CheckoutCurrency::Changed
     } else if commit_match == Some(false) {
         CheckoutCurrency::OtherCommit
-    } else if (commit_match == Some(true) && worktree_dirty == Some(false)) || service_confirmed {
+    } else if commit_match == Some(true) && worktree_dirty == Some(false) {
         CheckoutCurrency::Current
+    } else if service_confirmed {
+        CheckoutCurrency::Synced
     } else {
         CheckoutCurrency::Unknown
     }
@@ -13210,7 +13244,7 @@ fn currency_words(currency: CheckoutCurrency) -> &'static str {
         CheckoutCurrency::Changed => "this checkout's uncommitted changes were not searched",
         CheckoutCurrency::OtherCommit => "this checkout's HEAD is not the indexed commit",
         CheckoutCurrency::Unknown => "not known whether this checkout matches the index",
-        CheckoutCurrency::Synced => "not known whether this checkout matches the index",
+        CheckoutCurrency::Synced => "the service confirmed it holds this checkout as synced",
     }
 }
 
@@ -18891,23 +18925,24 @@ impl SearchTool {
         // This checkout's state, read now (never the older cached status a
         // search's drift check may use): what an exhaustive answer says of
         // the checkout, and whether a clean one drops the unconfirmed note.
-        let indexed_commit = result
-            .index_trust
-            .as_ref()
-            .and_then(|trust| trust.source_commit_sha.clone());
+        let indexed_commit = result.index_trust.as_ref().and_then(indexed_commit_of);
+        let service_confirmed = checkout_scope_requested && checkout_scope_confirmed;
         let checkout_state =
             if strict_answer && local_files_allowed && executed_mode == SearchMode::Exhaustive {
                 Some(checkout_state_now(folder_path.clone(), indexed_commit.clone()).await)
             } else {
                 None
             };
-        let currency = (executed_mode == SearchMode::Exhaustive).then(|| {
-            let (clean, head_matches) = checkout_state.unwrap_or((None, false));
+        // A session with no checkout gets no clause about one.
+        let currency = (executed_mode == SearchMode::Exhaustive
+            && checkout_clause_applies(folder_path.is_some(), service_confirmed))
+        .then(|| {
+            let (clean, head_matches) = checkout_state.unwrap_or((None, None));
             checkout_currency(
                 clean.map(|clean| !clean),
                 local_changes_detected,
-                clean.filter(|clean| *clean).map(|_| head_matches),
-                checkout_scope_requested && checkout_scope_confirmed,
+                clean.filter(|clean| *clean).and(head_matches),
+                service_confirmed,
             )
         });
         // How many such an answer holds is said in one place, from the
@@ -19001,7 +19036,13 @@ impl SearchTool {
                     literal
                         .get("statement")
                         .and_then(Value::as_str)
-                        .map(|statement| format!("[LITERAL] {statement}"))
+                        .map(|statement| {
+                            if text_only_answer {
+                                format!("[LITERAL] {}", text_alone_statement(statement))
+                            } else {
+                                format!("[LITERAL] {statement}")
+                            }
+                        })
                 }),
         };
 
@@ -19578,7 +19619,13 @@ impl SearchTool {
                 // row cap above bounds count; this bounds rendered bytes so
                 // pathological rows (large snippets) still cannot blow the
                 // harness tool-result limit.
-                let output_budget = search_text_row_budget();
+                // An answer that goes out as its text alone has the whole
+                // budget: no structured half goes beside it.
+                let output_budget = if text_only_answer {
+                    search_text_alone_row_budget()
+                } else {
+                    search_text_row_budget()
+                };
                 let mut lines: Vec<(String, Option<u64>)> = Vec::new();
                 // Each line row's place alone, for when its line does not fit.
                 let mut place_lines: Vec<Option<String>> = Vec::new();
@@ -20569,7 +20616,7 @@ impl SearchTool {
                 Some(state) => state,
                 None => checkout_state_now(folder_path.clone(), indexed_commit.clone()).await,
             };
-            clean == Some(true) && head_matches
+            clean == Some(true) && head_matches == Some(true)
         } else {
             false
         };

@@ -285,10 +285,7 @@ pub(crate) fn append_linked_code_in_format(
             (Some(path), None) => path.to_string(),
             _ => hit.location.clone().unwrap_or_else(|| hit.id.clone()),
         };
-        let source = match &project {
-            Some(project) => format!("from {workspace}, project {project}"),
-            None => format!("from {workspace}"),
-        };
+        let source = linked_source(&workspace, project.as_deref(), id);
         let mark = match check {
             crate::domains::search::RowCheck::Unchecked => " [not checked against the query]",
             crate::domains::search::RowCheck::Lacks => " [does not hold the query text]",
@@ -412,11 +409,18 @@ pub(crate) fn append_linked_code_in_format(
     notes
 }
 
-/// Where a linked row is from, as its text says it (stub).
-fn linked_source(workspace: &str, project: Option<&str>, _workspace_id: Option<&str>) -> String {
+/// Where a linked row is from, as its text says it: the workspace, with its
+/// id when known (what reading that workspace fully takes; an answer that
+/// goes out as its text alone sends nothing else of it), and the project.
+fn linked_source(workspace: &str, project: Option<&str>, workspace_id: Option<&str>) -> String {
+    let id = workspace_id
+        .map(one_line)
+        .filter(|id| !id.is_empty())
+        .map(|id| format!(" (workspace_id {id})"))
+        .unwrap_or_default();
     match project {
-        Some(project) => format!("from {workspace}, project {project}"),
-        None => format!("from {workspace}"),
+        Some(project) => format!("from {workspace}{id}, project {project}"),
+        None => format!("from {workspace}{id}"),
     }
 }
 

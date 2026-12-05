@@ -19570,7 +19570,7 @@ mod scope_widening_tests {
         let currency = checkout_currency(
             clean.map(|clean| !clean),
             false,
-            clean.filter(|clean| *clean).map(|_| head_matches),
+            clean.filter(|clean| *clean).and(head_matches),
             false,
         );
         assert_eq!(

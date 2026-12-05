@@ -5146,10 +5146,12 @@ mod tests {
         // (tool, definition budget, description budget). 1.0.140 had
         // search 805 / 127, session_capture 462 / 14, context 396 / 34 and
         // init 395 / 43; init has since gained `detail`, and its two include
-        // arguments say what leaving them out does.
+        // arguments say what leaving them out does. 1.0.151 had context 395
+        // and init 425; their arguments only a program passes are now named
+        // without a description (ticket f2ef22bd).
         const BUDGETS: [(&str, usize, usize); 4] = [
-            ("context", 400, 36),
-            ("init", 426, 45),
+            ("context", 320, 36),
+            ("init", 380, 45),
             ("search", 718, 90),
             ("session_capture", 450, 14),
         ];

@@ -4371,6 +4371,12 @@ impl ToolHandler for InitTool {
         })
     }
 
+    /// `init` is in every model call of a Claude Code session
+    /// (`ALWAYS_LOADED_TOOLS` in mcp-server), so the arguments only a program
+    /// or a client's setup passes are given by name and type alone
+    /// (`INIT_ARGUMENTS_BY_NAME_ONLY`): they are still declared, read and
+    /// normalized, and the manual (`help(action="reference", topic="init")`)
+    /// says what each does. Ticket f2ef22bd.
     fn input_schema(&self) -> Value {
         SchemaBuilder::new()
             .description("Initialize a ContextStream session")
@@ -4411,24 +4417,8 @@ impl ToolHandler for InitTool {
                 false,
             )
             .boolean(
-                "allow_no_workspace",
-                "Allow init with no workspace resolved",
-                false,
-            )
-            .boolean(
                 "skip_project_creation",
                 "true: never create a project for an unmatched folder; false: create one.",
-                false,
-            )
-            .string("client_name", "Client name, e.g. claude", false)
-            .boolean(
-                "auto_index",
-                "Index project files (default: true on first init)",
-                false,
-            )
-            .boolean(
-                "auto_update",
-                "Update the MCP binary when a newer one exists (default true)",
                 false,
             )
             .boolean(
@@ -4438,20 +4428,38 @@ impl ToolHandler for InitTool {
             )
             .boolean("force", "Re-initialize even if already initialized", false)
             .string_enum(
-                "account_mode",
-                "Execution mode override",
-                &["team", "personal", "auto"],
-                false,
-            )
-            .string_enum(
                 "detail",
                 "full: initialize again, return everything. Default compact.",
                 &["compact", "full"],
                 false,
             )
+            .property(
+                "allow_no_workspace",
+                serde_json::json!({"type": "boolean"}),
+                false,
+            )
+            .property("client_name", serde_json::json!({"type": "string"}), false)
+            .property("auto_index", serde_json::json!({"type": "boolean"}), false)
+            .property("auto_update", serde_json::json!({"type": "boolean"}), false)
+            .property(
+                "account_mode",
+                serde_json::json!({"type": "string", "enum": ["team", "personal", "auto"]}),
+                false,
+            )
             .build()
     }
 }
+
+/// `init` arguments its schema gives by name and type only (see
+/// `InitTool::input_schema`); the manual says what each does.
+#[cfg(test)]
+pub(crate) const INIT_ARGUMENTS_BY_NAME_ONLY: [&str; 5] = [
+    "allow_no_workspace",
+    "client_name",
+    "auto_index",
+    "auto_update",
+    "account_mode",
+];
 
 /// Tool description for `init`; the parameter details are in [`INIT_TOOL_REFERENCE`].
 const INIT_TOOL_DESCRIPTION: &str = "Initialize a ContextStream session. Call this FIRST in a conversation: it loads workspace context, lessons and rules and returns the workspace_id and project_id to reuse. Manual: help(action=\"reference\", topic=\"init\").";
@@ -11307,46 +11315,29 @@ impl ToolHandler for ContextTool {
         })
     }
 
+    /// `context` is in every model call of a Claude Code session
+    /// (`ALWAYS_LOADED_TOOLS` in mcp-server), so the arguments the server
+    /// fills in or only a program passes are given by name and type alone
+    /// (`CONTEXT_ARGUMENTS_BY_NAME_ONLY`): they are still declared, read and
+    /// normalized, and the manual (`help(action="reference", topic="context")`)
+    /// says what each does. Ticket f2ef22bd.
     fn input_schema(&self) -> Value {
         SchemaBuilder::new()
             .description("Get smart context for the current task")
             .string("user_message", "The user's message. Required.", true)
-            .string(
-                "grounding_handle",
-                "Server-issued grounding handle (normally automatic)",
-                false,
-            )
             .uuid("workspace_id", "Workspace UUID from init/context", false)
             .uuid("project_id", "Project UUID from init/context", false)
             .string("folder_path", "Project folder path", false)
             .string("session_id", "Session identifier", false)
-            .string_enum(
-                "format",
-                "Context format",
-                &["minified", "readable", "structured"],
-                false,
-            )
-            .string(
-                "tokenizer",
-                "Tokenizer encoding for wire-token accounting, e.g. o200k_base",
-                false,
-            )
             .string_enum(
                 "mode",
                 "Omit for adaptive; fast for quick turns; standard/pack for full grounding",
                 CONTEXT_MODES,
                 false,
             )
-            .boolean("distill", "Use distillation for context pack", false)
             .integer(
                 "max_tokens",
                 "Useful-context token target (default 2000)",
-                false,
-            )
-            .integer("session_tokens", "Cumulative session token count", false)
-            .integer(
-                "context_threshold",
-                "Context window threshold (default 70k)",
                 false,
             )
             .boolean(
@@ -11354,21 +11345,60 @@ impl ToolHandler for ContextTool {
                 "true saves this session's exchanges, false stops",
                 false,
             )
-            .string("client_name", "Client name for transcript metadata", false)
-            .string(
-                "assistant_message",
-                "Previous assistant response to save",
+            .property(
+                "grounding_handle",
+                serde_json::json!({"type": "string"}),
                 false,
             )
-            .string_enum(
+            .property(
+                "format",
+                serde_json::json!({
+                    "type": "string",
+                    "enum": ["minified", "readable", "structured"]
+                }),
+                false,
+            )
+            .property("tokenizer", serde_json::json!({"type": "string"}), false)
+            .property("distill", serde_json::json!({"type": "boolean"}), false)
+            .property(
+                "session_tokens",
+                serde_json::json!({"type": "integer"}),
+                false,
+            )
+            .property(
+                "context_threshold",
+                serde_json::json!({"type": "integer"}),
+                false,
+            )
+            .property("client_name", serde_json::json!({"type": "string"}), false)
+            .property(
+                "assistant_message",
+                serde_json::json!({"type": "string"}),
+                false,
+            )
+            .property(
                 "account_mode",
-                "Execution mode override",
-                &["team", "personal", "auto"],
+                serde_json::json!({"type": "string", "enum": ["team", "personal", "auto"]}),
                 false,
             )
             .build()
     }
 }
+
+/// `context` arguments its schema gives by name and type only (see
+/// `ContextTool::input_schema`); the manual says what each does.
+#[cfg(test)]
+pub(crate) const CONTEXT_ARGUMENTS_BY_NAME_ONLY: [&str; 9] = [
+    "grounding_handle",
+    "format",
+    "tokenizer",
+    "distill",
+    "session_tokens",
+    "context_threshold",
+    "client_name",
+    "assistant_message",
+    "account_mode",
+];
 
 // ============================================================================
 // Session Capture Tool

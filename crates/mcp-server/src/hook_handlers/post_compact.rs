@@ -97,8 +97,8 @@ fn load_config(cwd: &str) -> ApiConfig {
     let mut api_key = std::env::var("CONTEXTSTREAM_API_KEY").unwrap_or_default();
     let mut api_url = std::env::var("CONTEXTSTREAM_API_URL")
         .unwrap_or_else(|_| "https://api.contextstream.io".to_string());
-    let mut workspace_id = std::env::var("CONTEXTSTREAM_WORKSPACE_ID").ok();
-    let mut project_id = std::env::var("CONTEXTSTREAM_PROJECT_ID").ok();
+    // The session's scope as every hook reads it (`common::hook_scope`).
+    let (workspace_id, project_id) = super::common::hook_scope(cwd);
 
     let mut search_dir = std::path::PathBuf::from(cwd);
     for _ in 0..5 {
@@ -108,25 +108,6 @@ fn load_config(cwd: &str) -> ApiConfig {
                 api_key = key;
                 if let Some(u) = url {
                     api_url = u;
-                }
-            }
-        }
-        if workspace_id.is_none() || project_id.is_none() {
-            let cs_config = search_dir.join(".contextstream").join("config.json");
-            if let Ok(content) = std::fs::read_to_string(&cs_config) {
-                if let Ok(cfg) = serde_json::from_str::<Value>(&content) {
-                    if workspace_id.is_none() {
-                        workspace_id = cfg
-                            .get("workspace_id")
-                            .and_then(|w| w.as_str())
-                            .map(String::from);
-                    }
-                    if project_id.is_none() {
-                        project_id = cfg
-                            .get("project_id")
-                            .and_then(|p| p.as_str())
-                            .map(String::from);
-                    }
                 }
             }
         }

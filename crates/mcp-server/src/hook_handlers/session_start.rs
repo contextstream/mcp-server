@@ -522,8 +522,8 @@ fn load_config(cwd: &str) -> ApiConfig {
     let mut api_key = std::env::var("CONTEXTSTREAM_API_KEY").unwrap_or_default();
     let mut api_url = std::env::var("CONTEXTSTREAM_API_URL")
         .unwrap_or_else(|_| "https://api.contextstream.io".to_string());
-    let mut workspace_id = std::env::var("CONTEXTSTREAM_WORKSPACE_ID").ok();
-    let mut project_id = std::env::var("CONTEXTSTREAM_PROJECT_ID").ok();
+    // The session's scope as every hook reads it (`common::hook_scope`).
+    let (workspace_id, project_id) = super::common::hook_scope(cwd);
 
     // Walk up directories to find config files
     let mut search_dir = std::path::PathBuf::from(cwd);
@@ -534,25 +534,6 @@ fn load_config(cwd: &str) -> ApiConfig {
                 api_key = key;
                 if let Some(u) = url {
                     api_url = u;
-                }
-            }
-        }
-        if workspace_id.is_none() || project_id.is_none() {
-            let cs_config = search_dir.join(".contextstream").join("config.json");
-            if let Ok(content) = std::fs::read_to_string(&cs_config) {
-                if let Ok(cfg) = serde_json::from_str::<Value>(&content) {
-                    if workspace_id.is_none() {
-                        workspace_id = cfg
-                            .get("workspace_id")
-                            .and_then(|w| w.as_str())
-                            .map(String::from);
-                    }
-                    if project_id.is_none() {
-                        project_id = cfg
-                            .get("project_id")
-                            .and_then(|p| p.as_str())
-                            .map(String::from);
-                    }
                 }
             }
         }
@@ -732,16 +713,42 @@ fn check_index_status(folder_path: &str) -> IndexInfo {
 // Context Fetching
 // ============================================================================
 
+/// `GET /api/v1/context` for the session-start sections, for this folder's
+/// project when its config names one: the API then answers that project's
+/// lessons, decisions, plans and tasks (and those marked for the whole
+/// workspace). Without a project it answers the workspace's plans, tasks and
+/// decisions and no lessons at all, so a session in one project was shown
+/// every other project's plans and tasks (ticket f2ef22bd: two plans and five
+/// tasks of another project, about 260 tokens in each model call of a measured
+/// session) and none of its own lessons.
+pub(super) fn initial_context_url(
+    api_url: &str,
+    workspace_id: Option<&str>,
+    project_id: Option<&str>,
+) -> String {
+    let mut url = format!(
+        "{api_url}/api/v1/context?include_rules=true&include_lessons=true&include_decisions=true&include_plans=true&limit=5"
+    );
+    if let Some(id) = workspace_id {
+        url.push_str(&format!("&workspace_id={id}"));
+    }
+    // Only an id the API can read: a malformed one would fail the request.
+    if let Some(id) = project_id
+        .map(str::trim)
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+    {
+        url.push_str(&format!("&project_id={id}"));
+    }
+    url
+}
+
 /// The startup context from `GET /api/v1/context`, as the API answered it.
 async fn fetch_initial_context(config: &ApiConfig) -> Option<Value> {
-    let mut url = format!(
-        "{}/api/v1/context?include_rules=true&include_lessons=true&include_decisions=true&include_plans=true&limit=5",
-        config.api_url
+    let url = initial_context_url(
+        &config.api_url,
+        config.workspace_id.as_deref(),
+        config.project_id.as_deref(),
     );
-
-    if let Some(ref ws_id) = config.workspace_id {
-        url.push_str(&format!("&workspace_id={}", ws_id));
-    }
 
     let client = super::api_http_client();
     let response = client
@@ -1394,6 +1401,35 @@ mod tests {
         }
     }
 
+    /// Ticket f2ef22bd: the session-start sections are the folder's project's.
+    /// Without `project_id` the API answers every project's plans and tasks
+    /// and no lessons.
+    #[test]
+    fn the_session_start_sections_are_asked_for_the_folders_project() {
+        let workspace = "550e8400-e29b-41d4-a716-446655440000";
+        let project = "11111111-1111-4111-8111-111111111111";
+        let api = "https://api.example.invalid";
+        assert_eq!(
+            initial_context_url(api, Some(workspace), Some(project)),
+            format!("{api}/api/v1/context?include_rules=true&include_lessons=true&include_decisions=true&include_plans=true&limit=5&workspace_id={workspace}&project_id={project}")
+        );
+        // No project, or one that is not an id: the workspace's sections, as before.
+        for project in [None, Some(""), Some("web-app"), Some("<id>")] {
+            let url = initial_context_url(api, Some(workspace), project);
+            assert!(
+                url.ends_with(&format!("&workspace_id={workspace}")),
+                "{url}"
+            );
+            assert!(!url.contains("project_id="), "{url}");
+        }
+        assert!(!initial_context_url(api, None, None).contains("_id="));
+        // An id with spaces around it is the id.
+        assert!(
+            initial_context_url(api, None, Some(&format!(" {project}\n")))
+                .ends_with(&format!("&project_id={project}"))
+        );
+    }
+
     #[test]
     fn a_linked_folder_gets_the_init_call_with_its_real_values() {
         let workspace = "550e8400-e29b-41d4-a716-446655440000";
@@ -1510,5 +1546,68 @@ mod tests {
         );
         assert!(cursor_remote_checks_hint_from_cache(&without_check).is_none());
         assert!(remote_checks_hint_from_cache(&without_check, false).is_none());
+    }
+
+    /// Review S2 and D6 of ticket f2ef22bd: the workspace and the project the
+    /// session-start sections are asked for are one scope, read as every hook
+    /// reads it (`common::hook_scope`).
+    #[test]
+    fn the_session_start_ids_are_one_scope() {
+        use super::super::common::{nearest_folder_scope, scope_ids};
+        let id = |value: &str| Some(value.to_string());
+        let (w1, w2, p) = ("w-one", "w-two", "p-one");
+        // A folder whose own config names only a workspace, inside a parent
+        // bound to a project, has no project: its own config is the nearest.
+        let parent = tempfile::tempdir().expect("a folder");
+        let child = parent.path().join("child");
+        for (folder, config) in [
+            (
+                parent.path().to_path_buf(),
+                serde_json::json!({"workspace_id": w1, "project_id": p}),
+            ),
+            (child.clone(), serde_json::json!({"workspace_id": w1})),
+        ] {
+            std::fs::create_dir_all(folder.join(".contextstream")).unwrap();
+            std::fs::write(
+                folder.join(".contextstream").join("config.json"),
+                config.to_string(),
+            )
+            .unwrap();
+        }
+        assert_eq!(nearest_folder_scope(&child), Some((id(w1), None)));
+        assert_eq!(
+            nearest_folder_scope(&child.join("src")),
+            Some((id(w1), None))
+        );
+        assert_eq!(nearest_folder_scope(parent.path()), Some((id(w1), id(p))));
+        assert_eq!(
+            scope_ids(None, None, nearest_folder_scope(&child)),
+            (id(w1), None)
+        );
+        assert_eq!(
+            scope_ids(None, None, Some((id(w1), id(p)))),
+            (id(w1), id(p))
+        );
+        // The environment's workspace takes the folder's project only when
+        // the folder's config is of that workspace.
+        assert_eq!(
+            scope_ids(id(w1), None, Some((id(w1), id(p)))),
+            (id(w1), id(p))
+        );
+        assert_eq!(
+            scope_ids(id(w1), None, Some((id(w2), id(p)))),
+            (id(w1), None)
+        );
+        assert_eq!(scope_ids(id(w1), id(p), None), (id(w1), id(p)));
+        assert_eq!(scope_ids(None, None, None), (None, None));
+        // One workspace whose UUID is written in another case is the same one.
+        let (lower, upper) = (
+            "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE",
+        );
+        assert_eq!(
+            scope_ids(id(upper), None, Some((id(lower), id(p)))),
+            (id(upper), id(p))
+        );
     }
 }

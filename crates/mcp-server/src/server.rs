@@ -5180,6 +5180,9 @@ mod tests {
                 "memory",
                 "session",
                 "entity",
+                "capture_plan",
+                // The rules ask for live progress reports.
+                "progress",
                 "graph_read",
                 "help",
             ] {
@@ -5188,7 +5191,7 @@ mod tests {
                     "{needed}: {names:?}"
                 );
             }
-            assert!(names.len() <= 20, "{} tools: {names:?}", names.len());
+            assert!(names.len() <= 22, "{} tools: {names:?}", names.len());
             println!(
                 "lean (consolidated {consolidated_mode}): {} tools, complete: {complete}: {names:?}",
                 names.len()

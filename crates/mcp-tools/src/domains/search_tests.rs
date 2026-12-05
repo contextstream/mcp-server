@@ -17555,7 +17555,9 @@ mod scope_widening_tests {
             .expect("the search answers");
             let text = text_of(&result);
             let structured = result.structured_content.clone().unwrap();
-            assert!(text.contains("no indexed file has it."), "{format}: {text}");
+            // An exhaustive miss also says whether that holds for this
+            // checkout (round 3): the absence and the note are what count here.
+            assert!(text.contains("no indexed file has it"), "{format}: {text}");
             assert!(
                 text.contains("the text searched was `absent_marker`"),
                 "{format}: {text}"

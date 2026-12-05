@@ -21602,12 +21602,12 @@ mod scope_widening_tests {
                 "a hybrid search was sent"
             );
             assert!(!take.text.contains("[CONFIDENCE] Low"), "{}", take.text);
-            // The note that says which name was searched is the tool's own
-            // and keyword answered as asked, so the compact answer leaves it
-            // out; its header still quotes the question.
+            // The header still quotes the question, so the note that says
+            // which name was searched is kept although keyword answered as
+            // asked (review R2-S1; this test said it was left out).
             let note =
                 "Searched keyword for `handle_request`, the name the callers question asks about.";
-            assert!(!take.text.contains(note), "{}", take.text);
+            assert!(take.text.contains(note), "{}", take.text);
             assert!(
                 take.text.contains("for \"who calls handle_request\""),
                 "{}",
@@ -22888,6 +22888,7 @@ mod strict_answer_tests {
             project_id: Some("p-1".to_string()),
             searched_also: None,
             checkout_note: None,
+            callers_name: None,
         }
     }
 
@@ -23030,6 +23031,7 @@ mod strict_answer_tests {
                 project_id: Some("p-1".to_string()),
                 searched_also: None,
                 checkout_note: None,
+                callers_name: None,
             },
         );
         assert!(compact.get("active_index_repair").is_some(), "{compact}");
@@ -23338,6 +23340,7 @@ mod strict_answer_tests {
                 project_id: None,
                 searched_also: Some("Also searched 2 related projects: no match.".to_string()),
                 checkout_note: None,
+                callers_name: None,
             },
         );
         assert_eq!(compact["mode"], "semantic");

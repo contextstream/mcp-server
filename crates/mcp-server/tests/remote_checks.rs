@@ -408,6 +408,19 @@ async fn remote_checks_off_on_policy_locked_account_explains_and_exits_nonzero()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_piped_to_head_does_not_abort_with_sigpipe_and_preserves_pipestatus() {
+    run_piped_to_head(Duration::ZERO).await;
+}
+
+/// The same run on a host too busy to read the catalog within the run's budget (HINTS_BUDGET, 1.5 s), made certain:
+/// the catalog answers after 3 s. A lane gate failed so on 2026-12-05 (lanes-8f4fbd02af67e5a4, 13 compiles on the
+/// host): the catalog came late, the run went on here, and `cargo check` here met the slot's rustup proxy with HOME
+/// redirected and RUSTUP_HOME cleared, "rustup could not choose a version of cargo to run", PIPESTATUS=1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_piped_to_head_keeps_the_remote_answer_when_the_catalog_answers_late() {
+    run_piped_to_head(Duration::from_secs(3)).await;
+}
+
+async fn run_piped_to_head(catalog_delay: Duration) {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
@@ -470,7 +483,8 @@ async fn run_piped_to_head_does_not_abort_with_sigpipe_and_preserves_pipestatus(
     let api = Router::new()
         .route(
             "/api/v1/mcp/hosted-tools",
-            get(|| async {
+            get(move || async move {
+                tokio::time::sleep(catalog_delay).await;
                 Json(json!({"tools":[{"name":"check","description":"Remote checks","input_schema":{"type":"object"},
                     "transport":{"kind":"stream"}, "attachments":["checkout_snapshot"],
                     "command_hints":{"argument":"command","patterns":["^cargo check$"]}}]}))

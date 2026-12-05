@@ -930,5 +930,8 @@ fn the_check_finds_a_querys_text_and_lets_its_length_through() {
     };
     assert_eq!(refused("debug!(\"Error response: {:?}\", error);"), 1);
     assert_eq!(refused("debug!(\"{} {:?}\", status, error.code());"), 0);
-    assert_eq!(refused("debug!(\"{}\", api_error_for_log(&error, s, c));"), 0);
+    assert_eq!(
+        refused("debug!(\"{}\", api_error_for_log(&error, s, c));"),
+        0
+    );
 }

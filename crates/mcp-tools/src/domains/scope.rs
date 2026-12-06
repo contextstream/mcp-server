@@ -446,7 +446,10 @@ async fn resolve_write_scope_inner(
             // A project the API answers 404 for is gone, or one the caller may not open (the API
             // answers both alike): the write goes nowhere else without the user.
             Err(err) if err.is_resource_not_found() => {
-                return Err(project_not_found_for_write(explicit_id));
+                return Err(project_not_found_for_write(
+                    explicit_id,
+                    resolved_folder_project_id.or(local_index_project_id),
+                ));
             }
             Err(err) if is_not_found_error(&err) || is_project_scope_error(&err) => {
                 stale_project_id = Some(explicit_id);
@@ -617,13 +620,34 @@ pub async fn resolve_write_scope(
 
 /// The error for a write whose project the API answers 404 for: gone, or one the caller may not
 /// open (the API answers both alike). Nothing is written, and no other project is chosen for it:
-/// the user decides where it goes.
-fn project_not_found_for_write(project_id: Uuid) -> Error {
+/// the user decides where it goes. When the current folder is mapped to another project, the error
+/// names it, so a stale id (left in a config's CONTEXTSTREAM_PROJECT_ID, say) is easy to replace.
+fn project_not_found_for_write(project_id: Uuid, folder_project_id: Option<Uuid>) -> Error {
+    let next = match folder_project_id.filter(|folder_project| *folder_project != project_id) {
+        Some(folder_project) => format!(
+            "This folder's project is {folder_project}: pass project_id=\"{folder_project}\" to write there, \
+             and replace the stale id wherever it is set (CONTEXTSTREAM_PROJECT_ID, for one)."
+        ),
+        None => "Pass a project_id you can open, or run init(folder_path=\"...\") to see this folder's project."
+            .to_owned(),
+    };
     Error::Validation(format!(
         "Project {project_id} was not found: it was deleted, or you no longer have access to it. Nothing was written, \
-         and no other project was chosen for it. Pass a project_id you can open, or run init(folder_path=\"...\") \
-         to see this folder's project."
+         and no other project was chosen for it. {next}"
     ))
+}
+
+/// The project the current folder is mapped to on this machine, if any: what a write refused for a
+/// stale project id is pointed at.
+async fn folder_project_hint(session: &SessionManager) -> Option<Uuid> {
+    let folder = session.state().await.folder_path.clone()?;
+    match resolve_workspace(&folder)
+        .await
+        .and_then(|mapping| mapping.project_id)
+    {
+        Some(project_id) => Some(project_id),
+        None => ContextStreamClient::tracked_project_id_for_folder(&folder),
+    }
 }
 
 pub async fn recover_write_scope_after_project_error(
@@ -641,7 +665,9 @@ pub async fn recover_write_scope_after_project_error(
                 .ok()
                 .flatten()
             {
-                Some(project_id) => project_not_found_for_write(project_id),
+                Some(project_id) => {
+                    project_not_found_for_write(project_id, folder_project_hint(session).await)
+                }
                 None => Error::Validation(format!(
                     "This write's project was not found: it was deleted, or you no longer have access to it ({err}). \
                      Nothing was written, and no other project was chosen for it. Run init(folder_path=\"...\") to \
@@ -1886,6 +1912,27 @@ mod tests {
         assert_eq!(scope.workspace_id, Some(task_workspace));
         assert_eq!(scope.project_id, None);
         assert_eq!(scope.note, Some(foreign_project_ignored_note(project_id)));
+    }
+
+    /// A write refused for a stale project id names the current folder's project when it is
+    /// another one, so the stale id is easy to replace; it never offers the stale id itself.
+    #[test]
+    fn a_write_refused_for_a_stale_project_names_the_folders_project() {
+        let stale = Uuid::new_v4();
+        let folder = Uuid::new_v4();
+        let pointed = project_not_found_for_write(stale, Some(folder)).to_string();
+        assert!(pointed.contains(&stale.to_string()), "{pointed}");
+        assert!(pointed.contains("Nothing was written"), "{pointed}");
+        assert!(
+            pointed.contains(&format!("pass project_id=\"{folder}\"")),
+            "{pointed}"
+        );
+        assert!(pointed.contains("CONTEXTSTREAM_PROJECT_ID"), "{pointed}");
+        for hint in [None, Some(stale)] {
+            let plain = project_not_found_for_write(stale, hint).to_string();
+            assert!(plain.contains("Pass a project_id you can open"), "{plain}");
+            assert!(!plain.contains("This folder's project"), "{plain}");
+        }
     }
 
     /// A write named for a project the API answers 404 for (gone, or one the caller may not open:

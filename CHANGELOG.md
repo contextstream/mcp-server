@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.157
 
 - **The Agent Coach Kit's upload errors never show a query left over from the upload link** (`coach.py` 0.5.1). An error's reason can hold the link with its query after it; the whole address is now taken out, not the link alone. A `Retry-After` below zero or not a number waits no time instead of failing the upload; above ten seconds it still waits ten.
 

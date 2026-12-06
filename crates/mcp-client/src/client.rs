@@ -5813,6 +5813,7 @@ impl ContextStreamClient {
         // Add headers
         req = req.header("Content-Type", "application/json");
         req = req.header("User-Agent", &config.user_agent);
+        req = req.header(PROJECT_ANSWERS_HEADER, PROJECT_ANSWERS);
 
         let header_auth = effective_auth;
         if review_cred_only {
@@ -6240,6 +6241,7 @@ impl ContextStreamClient {
 
         req = req.header("Content-Type", "application/json");
         req = req.header("User-Agent", &config.user_agent);
+        req = req.header(PROJECT_ANSWERS_HEADER, PROJECT_ANSWERS);
         if let Some(accept) = accept {
             req = req.header("Accept", accept);
         }
@@ -6456,6 +6458,7 @@ impl ContextStreamClient {
             req = req.header("Accept", "application/json");
         }
         req = req.header("User-Agent", &config.user_agent);
+        req = req.header(PROJECT_ANSWERS_HEADER, PROJECT_ANSWERS);
 
         if review_cred_only {
             let cred = effective_review_credential(auth, &config).ok_or_else(|| {
@@ -6686,6 +6689,18 @@ impl ContextStreamClient {
         // says what that means for its action.
         if status == 403 && refuses_an_apps_token(code.as_deref(), &headers) {
             return Error::app_token_refused(message);
+        }
+
+        // The router's own answer for a path it does not have: an endpoint this deployment lacks,
+        // not a resource's 404 (a project the caller may not open answers 404 too, once this
+        // client says it takes that answer, `PROJECT_ANSWERS_HEADER`).
+        if status == 404
+            && headers
+                .get(crate::coach::ERROR_CODE_HEADER)
+                .and_then(|value| value.to_str().ok())
+                == Some(mcp_types::ROUTE_NOT_FOUND_CODE)
+        {
+            return Error::route_not_found(message);
         }
 
         Error::http_with_code(status, message, ErrorCode::from_status(status))
@@ -27370,6 +27385,14 @@ pub const API_FORWARDER_SECRET_ENV: &str = "CONTEXTSTREAM_API_FORWARDER_SECRET";
 /// The header the API's origin gate reads the forwarder secret from.
 pub const API_FORWARDER_SECRET_HEADER: &str = "x-contextmail-forwarder";
 
+/// The header with which this client tells the API which answers it takes, and the one it sends:
+/// it takes an unknown id's answer (404 "Project not found") for a project it may not open. The API
+/// keeps an installed client that does not send it on its older answers (403), because older
+/// clients took a 404 for a missing endpoint (the sync bridge), a passing failure (the watcher's
+/// ingest) or a stale id to replace (the write tools, init).
+pub const PROJECT_ANSWERS_HEADER: &str = "X-ContextStream-Accepts";
+pub const PROJECT_ANSWERS: &str = "project-not-found";
+
 /// The forwarder secret as a sensitive header value, read once. Unset, empty,
 /// or not a valid header value: none, and requests go out as before. The value
 /// is never logged; a malformed one is reported by the variable name only.
@@ -31608,6 +31631,14 @@ mod tests {
         assert!(requests[3]
             .contains("POST /api/v1/sync-bridge/refresh-requests/refresh-request-1/ack "));
         for request in &requests {
+            // It takes an unknown id's answer for a project it may not open (the API keeps an
+            // installed client that does not say so on its older 403s).
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("x-contextstream-accepts: project-not-found"),
+                "{request}"
+            );
             assert!(!request.contains("/Users/"));
             assert!(!request.contains("/home/"));
             assert!(!request.contains("local_root"));

@@ -570,14 +570,18 @@ fn target_for_refresh_claim<'a>(
         .map(|candidate| &candidate.target)
 }
 
+/// Whether the API has no sync-bridge control endpoint: the router's own answer for a path it does not have, or a
+/// method it does not serve. A resource's 404 (a checkout's project the caller may not open, which the API answers
+/// as an unknown id) is not one: it never turns the bridge off.
 fn bridge_control_endpoint_unsupported(error: &mcp_types::Error) -> bool {
-    matches!(
-        error,
-        mcp_types::Error::Http {
-            status: 404 | 405 | 501,
-            ..
-        }
-    )
+    error.is_route_not_found()
+        || matches!(
+            error,
+            mcp_types::Error::Http {
+                status: 405 | 501,
+                ..
+            }
+        )
 }
 
 fn bridge_ingest_summary(result: &Value) -> Value {
@@ -2710,6 +2714,28 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::tempdir;
+
+    /// Only the API router's own 404 for a path it lacks (or a method it does not serve) turns the
+    /// bridge off. A checkout's project the caller may not open answers 404 too, and must not stop
+    /// every other checkout's heartbeats and claims.
+    #[test]
+    fn only_the_routers_own_404_turns_the_bridge_off() {
+        assert!(bridge_control_endpoint_unsupported(
+            &mcp_types::Error::route_not_found("Endpoint not found")
+        ));
+        assert!(bridge_control_endpoint_unsupported(
+            &mcp_types::Error::http(405, "Method not allowed")
+        ));
+        assert!(bridge_control_endpoint_unsupported(
+            &mcp_types::Error::http(501, "Not implemented")
+        ));
+        assert!(!bridge_control_endpoint_unsupported(
+            &mcp_types::Error::http(404, "Not found: Project not found")
+        ));
+        assert!(!bridge_control_endpoint_unsupported(
+            &mcp_types::Error::http(403, "Forbidden")
+        ));
+    }
 
     fn target_for(folder: &str) -> WatchTarget {
         WatchTarget {

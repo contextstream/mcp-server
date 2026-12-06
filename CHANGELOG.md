@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.155
 
 - **A `minimal`, `paths` or `count` search answer, and an exhaustive or refactor answer of lines, is its text alone.** Claude Code, VS Code and Codex hand the model the structured part of a result whenever there is one and drop the text, so the model read every row as JSON, with its keys, and the wire carried each row twice. These answers now go out without `structuredContent` on the hosted gateway, as stdio has always sent them: the text holds every row (a page cut for size, now with the whole size budget, says where the next one starts), the paging, the literal account and every caveat. A five-row `minimal` answer takes about half the bytes and a quarter fewer tokens to read; an exhaustive answer about a quarter fewer tokens. The search tool declares no output schema, so a result without a structured part is a complete MCP result.
   - Migration: `explain: true`, or `output_format: "full"`, brings back the full structured part, with every diagnostic, in every format. A program that reads `structuredContent` of a `minimal`, `paths`, `count`, exhaustive or refactor answer passes one of them.

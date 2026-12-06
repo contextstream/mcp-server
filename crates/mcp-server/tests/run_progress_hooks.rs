@@ -2525,6 +2525,20 @@ fn review_a_stop_killed_before_it_removes_the_claim_leaves_the_run_waiting() {
     // Nothing but the hooks below touches the state: no keep-alive runs, and
     // the one the prompt hook may start has no key and leaves at once.
     kill_keep_alive(&sandbox, &session);
+    // A keep-alive killed between a send and its write leaves that report
+    // queued, to be sent again: it stays ahead of what this test queues.
+    let statuses = |state: &Value| -> Vec<String> {
+        state["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|body| body["status"].as_str().map(str::to_string))
+            .collect()
+    };
+    let left_over =
+        statuses(&serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap());
+    let mut expected = left_over.clone();
+    expected.extend(["working".to_string(), "waiting_input".to_string()]);
 
     let held = HeldLock::hold(&sandbox, &session);
     sandbox.hook_stdout_wrapped(
@@ -2559,13 +2573,7 @@ fn review_a_stop_killed_before_it_removes_the_claim_leaves_the_run_waiting() {
         sandbox.diagnose(&session)
     );
     let state: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
-    let queued: Vec<&str> = state["pending"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|body| body["status"].as_str())
-        .collect();
-    assert_eq!(queued, ["working", "waiting_input"], "{state}");
+    assert_eq!(statuses(&state), expected, "{state}");
     assert_eq!(state["runs"][0]["hook_waiting"], true, "{state}");
 
     // A later hook updates the state (and starts a keep-alive, past its
@@ -2582,25 +2590,22 @@ fn review_a_stop_killed_before_it_removes_the_claim_leaves_the_run_waiting() {
         |body| is_for(body, &key) && body["status"] == "working" && body.get("ticket_id").is_none(),
         "the prompt says working",
     );
-    api.wait_for_count(2, SOON, |report| {
-        is_for(&report.body, &key) && report.body["status"] == "waiting_input"
-    });
+    // Heartbeats carry no status.
+    let after = || -> Vec<String> {
+        api.reports()
+            .into_iter()
+            .filter(|report| report.at > waits.at && is_for(&report.body, &key))
+            .filter_map(|report| report.body["status"].as_str().map(str::to_string))
+            .collect()
+    };
+    let deadline = Instant::now() + SOON;
+    while after().len() < expected.len() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
     // A few of the keep-alive's looks.
     std::thread::sleep(Duration::from_secs(3));
-    let after: Vec<String> = api
-        .reports()
-        .into_iter()
-        .filter(|report| report.at > waits.at && is_for(&report.body, &key))
-        // Heartbeats carry no status.
-        .filter_map(|report| report.body["status"].as_str().map(str::to_string))
-        .collect();
     let state: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(
-        after,
-        ["working", "waiting_input"],
-        "{}",
-        sandbox.diagnose(&session)
-    );
+    assert_eq!(after(), expected, "{}", sandbox.diagnose(&session));
     assert_eq!(state["runs"][0]["hook_waiting"], true, "{state}");
     assert!(!claim.exists(), "the claim was removed by the next update");
 }

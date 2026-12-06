@@ -2379,3 +2379,61 @@ fn review_a_keep_alive_leaves_an_api_that_is_down_after_a_few_tries() {
         tries.len()
     );
 }
+
+/// A resumed session runs in a new host process. When its first prompt misses
+/// the state lock and leaves a marker, the marker carries the new host process
+/// so the keep-alive refreshes `host_pid` instead of ending the resumed run as
+/// belonging to the dead host.
+#[test]
+fn a_deferred_prompt_in_a_resumed_session_refreshes_the_host_process() {
+    let api = FakeApi::start();
+    let sandbox = Sandbox::new(&api, &[]);
+    let mut session = Session::new("host-session-a", SESSION_A);
+    let key = session.key(TICKET_A);
+    let waits = waiting_session(&sandbox, &session, &key);
+    let state_path = sandbox.state_path_for(&session).unwrap();
+
+    let held = HeldLock::hold(&sandbox, &session);
+    // Spawn the replacement before killing the old host so the PIDs cannot collide.
+    let replacement = Command::new("sleep").arg("600").spawn().unwrap();
+    let new_pid = replacement.id();
+    let old_pid = session.process.id();
+    assert_ne!(new_pid, old_pid);
+    session.die();
+    session.process = replacement;
+
+    sandbox.hook(&session, "user-prompt-submit", prompt());
+    assert!(held.is_held(), "the prompt hook kept to its wait");
+    held.release();
+
+    let working = sandbox.wait_for_or_diagnose(
+        &session,
+        SOON,
+        |body| is_for(body, &key) && body["status"] == "working" && body.get("ticket_id").is_none(),
+        "the resumed session's deferred prompt says working",
+    );
+    assert!(working.at > waits.at);
+
+    // Give the keep-alive multiple 1 s ticks to prove it watches the new host
+    // instead of declaring the old one gone and stopping the run.
+    std::thread::sleep(Duration::from_millis(2_500));
+    let state: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(
+        state["host_pid"],
+        json!(new_pid),
+        "deferred prompt must refresh host_pid from {old_pid} to {new_pid}\n{}",
+        sandbox.diagnose(&session)
+    );
+    assert!(
+        !api.reports()
+            .iter()
+            .any(|report| is_for(&report.body, &key) && report.body["status"] == "stopped"),
+        "keep-alive ended the resumed session's run\n{}",
+        sandbox.diagnose(&session)
+    );
+    assert!(
+        sandbox.keep_alive_pid(&session).is_some_and(runs),
+        "keep-alive exited after host refresh\n{}",
+        sandbox.diagnose(&session)
+    );
+}

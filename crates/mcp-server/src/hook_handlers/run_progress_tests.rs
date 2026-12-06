@@ -2279,3 +2279,81 @@ fn review_markers_written_while_claimers_race_are_each_recorded_once() {
         assert!(!read(&path).unwrap().runs[0].hook_waiting, "turn {turn}");
     }
 }
+
+/// If a claimer dies after writing state and before deleting the claim (or the
+/// OS refuses to unlink the claim, e.g. a Windows sharing violation), a later
+/// update that sees the exact same claim again must leave state untouched, even
+/// after the turn ended or the session closed. A brand-new marker (even at the
+/// same millisecond) still applies.
+#[test]
+fn a_reapplied_prompt_claim_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    waiting_state(&path);
+
+    write_prompt_marker(&path, 4_000, false);
+    let claim_bytes = std::fs::read(prompt_marker_path(&path)).unwrap();
+    update(&path, |_| {}).unwrap();
+    assert!(!has_prompt_marker(&path));
+    assert_eq!(queued_statuses(&path), ["working"]);
+    let after_first = read(&path).unwrap();
+    assert!(!after_first.runs[0].hook_waiting);
+    assert_eq!(after_first.prompt_ms, 4_000);
+
+    // Same claim left behind right after the state write.
+    std::fs::write(prompt_claim_path(&path), &claim_bytes).unwrap();
+    update(&path, |_| {}).unwrap();
+    assert!(!has_prompt_marker(&path));
+    assert_eq!(
+        read(&path).unwrap(),
+        after_first,
+        "immediate re-application of the same claim must be a no-op"
+    );
+
+    // Same claim still present after the turn ends (e.g. unlink failed on Windows).
+    update(&path, |file| {
+        file.turn_ended(5_000);
+        file.pending.clear();
+    })
+    .unwrap();
+    let waiting_again = read(&path).unwrap();
+    assert!(waiting_again.runs[0].hook_waiting);
+    std::fs::write(prompt_claim_path(&path), &claim_bytes).unwrap();
+    update(&path, |_| {}).unwrap();
+    assert!(!has_prompt_marker(&path));
+    assert_eq!(
+        read(&path).unwrap(),
+        waiting_again,
+        "re-applying an already-recorded claim after Stop must not resume the run"
+    );
+
+    // Same claim still present after the session closes.
+    update(&path, |file| file.closed = true).unwrap();
+    let closed = read(&path).unwrap();
+    std::fs::write(prompt_claim_path(&path), &claim_bytes).unwrap();
+    update(&path, |_| {}).unwrap();
+    assert!(!has_prompt_marker(&path));
+    assert_eq!(
+        read(&path).unwrap(),
+        closed,
+        "re-applying an already-recorded claim must not reopen a closed session"
+    );
+
+    // A distinct new marker resumes the run, even when it carries the same timestamp.
+    update(&path, |file| file.closed = false).unwrap();
+    write_prompt_marker(&path, 6_000, false);
+    update(&path, |_| {}).unwrap();
+    assert_eq!(queued_statuses(&path), ["working"]);
+    assert!(!read(&path).unwrap().runs[0].hook_waiting);
+    assert_eq!(read(&path).unwrap().prompt_ms, 6_000);
+
+    update(&path, |file| {
+        file.turn_ended(6_000);
+        file.pending.clear();
+    })
+    .unwrap();
+    write_prompt_marker(&path, 6_000, false);
+    update(&path, |_| {}).unwrap();
+    assert_eq!(queued_statuses(&path), ["working"]);
+    assert!(!read(&path).unwrap().runs[0].hook_waiting);
+}

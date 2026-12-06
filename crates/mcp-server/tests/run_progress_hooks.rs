@@ -2451,3 +2451,260 @@ fn a_deferred_prompt_in_a_resumed_session_refreshes_the_host_process() {
         sandbox.diagnose(&session)
     );
 }
+
+// ----------------------------------------------------------------------------
+// Cold review of the claim kept until the state is written
+// ----------------------------------------------------------------------------
+
+/// A preload library that kills the process (SIGKILL) as it removes a
+/// prompt claim, when `REVIEW_KILL_AT_CLAIM_UNLINK` is set: a process killed
+/// after it wrote the state and before it removed the claim. Built with the
+/// C compiler every Rust toolchain on Linux links with.
+#[cfg(target_os = "linux")]
+fn kill_at_claim_unlink_library(dir: &std::path::Path) -> PathBuf {
+    let source = dir.join("kill_at_claim_unlink.c");
+    let library = dir.join("kill_at_claim_unlink.so");
+    std::fs::write(
+        &source,
+        r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+int unlink(const char *path) {
+    static int (*real)(const char *);
+    static const char suffix[] = ".prompt.claim";
+    size_t length = path ? strlen(path) : 0;
+    size_t tail = sizeof(suffix) - 1;
+    if (!real) {
+        real = (int (*)(const char *))dlsym(RTLD_NEXT, "unlink");
+    }
+    if (getenv("REVIEW_KILL_AT_CLAIM_UNLINK") && length >= tail
+        && strcmp(path + length - tail, suffix) == 0) {
+        kill(getpid(), SIGKILL);
+    }
+    return real(path);
+}
+"#,
+    )
+    .unwrap();
+    let built = Command::new("cc")
+        .args(["-shared", "-fPIC", "-O2", "-o"])
+        .arg(&library)
+        .arg(&source)
+        .arg("-ldl")
+        .output()
+        .expect("this test needs a C compiler (cc)");
+    assert!(
+        built.status.success(),
+        "cc: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    library
+}
+
+/// Repeat: the Stop hook claims the deferred prompt, records it and its own
+/// turn's end, and is killed before it removes the claim (a hook timeout or
+/// a crash at that moment). The claim it leaves must change nothing when
+/// the next update sees it: the API gets the prompt's `working` and the
+/// turn's `waiting_input` once each, and the run keeps waiting.
+#[cfg(target_os = "linux")]
+#[test]
+fn review_a_stop_killed_before_it_removes_the_claim_leaves_the_run_waiting() {
+    let tools = tempfile::tempdir().unwrap();
+    let library = kill_at_claim_unlink_library(tools.path());
+    let api = FakeApi::start();
+    let sandbox = Sandbox::new(&api, &[]);
+    let session = Session::new("host-session-a", SESSION_A);
+    let key = session.key(TICKET_A);
+    let waits = waiting_session(&sandbox, &session, &key);
+    let state_path = sandbox.state_path_for(&session).unwrap();
+    // Nothing but the hooks below touches the state: no keep-alive runs, and
+    // the one the prompt hook may start has no key and leaves at once.
+    kill_keep_alive(&sandbox, &session);
+
+    let held = HeldLock::hold(&sandbox, &session);
+    sandbox.hook_stdout_wrapped(
+        &session,
+        "user-prompt-submit",
+        prompt(),
+        &["env", "-u", "CONTEXTSTREAM_API_KEY"],
+    );
+    assert!(held.is_held(), "the prompt hook kept to its wait");
+    held.release();
+    assert!(
+        state_path.with_extension("prompt").exists(),
+        "the prompt hook left word"
+    );
+
+    // The model answers without a tool call: the Stop hook claims the
+    // prompt, writes the state, and dies as it removes the claim.
+    let script = format!(
+        "env LD_PRELOAD='{}' REVIEW_KILL_AT_CLAIM_UNLINK=1 \"$@\"; exit 0",
+        library.display()
+    );
+    sandbox.hook_stdout_wrapped(
+        &session,
+        "stop",
+        json!({"hook_event_name": "Stop"}),
+        &["sh", "-c", &script, "sh"],
+    );
+    let claim = state_path.with_extension("prompt.claim");
+    assert!(
+        claim.exists(),
+        "the Stop hook died before it removed the claim\n{}",
+        sandbox.diagnose(&session)
+    );
+    let state: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    let queued: Vec<&str> = state["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|body| body["status"].as_str())
+        .collect();
+    assert_eq!(queued, ["working", "waiting_input"], "{state}");
+    assert_eq!(state["runs"][0]["hook_waiting"], true, "{state}");
+
+    // A later hook updates the state (and starts a keep-alive, past its
+    // respawn pause), which sends what is queued.
+    std::thread::sleep(Duration::from_secs(6));
+    sandbox.hook(
+        &session,
+        "subagent-stop",
+        json!({"hook_event_name": "SubagentStop", "agent_id": "agent-review"}),
+    );
+    sandbox.wait_for_or_diagnose(
+        &session,
+        SOON,
+        |body| is_for(body, &key) && body["status"] == "working" && body.get("ticket_id").is_none(),
+        "the prompt says working",
+    );
+    api.wait_for_count(2, SOON, |report| {
+        is_for(&report.body, &key) && report.body["status"] == "waiting_input"
+    });
+    // A few of the keep-alive's looks.
+    std::thread::sleep(Duration::from_secs(3));
+    let after: Vec<String> = api
+        .reports()
+        .into_iter()
+        .filter(|report| report.at > waits.at && is_for(&report.body, &key))
+        // Heartbeats carry no status.
+        .filter_map(|report| report.body["status"].as_str().map(str::to_string))
+        .collect();
+    let state: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(
+        after,
+        ["working", "waiting_input"],
+        "{}",
+        sandbox.diagnose(&session)
+    );
+    assert_eq!(state["runs"][0]["hook_waiting"], true, "{state}");
+    assert!(!claim.exists(), "the claim was removed by the next update");
+}
+
+/// Budget: a prompt hook that misses the lock in a resumed session looks
+/// for the session's process before it leaves word (from its environment,
+/// and from its ancestors when the environment names none). It still spends
+/// its one-second wait and little more, and the keep-alive keeps the run.
+#[test]
+fn review_a_deferred_prompt_that_looks_for_the_host_keeps_to_its_wait() {
+    let api = FakeApi::start();
+    let sandbox = Sandbox::new(&api, &[]);
+    let mut session = Session::new("host-session-a", SESSION_A);
+    let key = session.key(TICKET_A);
+    let mut waits = waiting_session(&sandbox, &session, &key);
+
+    let mut measured = Vec::new();
+    for (round, wrapper) in [
+        ("the environment names the host", Vec::<&str>::new()),
+        (
+            "the host is found among the ancestors",
+            vec!["env", "-u", "CONTEXTSTREAM_RUN_PROGRESS_HOST_PID"],
+        ),
+    ] {
+        let held = HeldLock::hold(&sandbox, &session);
+        // The session resumes in a new process; the old one is gone.
+        let replacement = Command::new("sleep").arg("600").spawn().unwrap();
+        session.die();
+        session.process = replacement;
+        sandbox.hook_stdout_wrapped(&session, "user-prompt-submit", prompt(), &wrapper);
+        let took = sandbox.last_hook.lock().unwrap().clone().unwrap().duration;
+        assert!(held.is_held(), "{round}: the prompt hook kept to its wait");
+        let marker = std::fs::read_to_string(
+            sandbox
+                .state_path_for(&session)
+                .unwrap()
+                .with_extension("prompt"),
+        )
+        .unwrap();
+        held.release();
+        measured.push((round, took));
+        let marker: Value = serde_json::from_str(&marker).unwrap();
+        assert!(
+            marker["host"]["pid"].is_u64(),
+            "{round}: the marker carries the host: {marker}"
+        );
+
+        let resumed = |report: &Report| {
+            is_for(&report.body, &key)
+                && report.body["status"] == "working"
+                && report.body.get("ticket_id").is_none()
+                && report.at > waits.at
+        };
+        api.wait_for_count(1, SOON, resumed);
+        let working = api
+            .reports()
+            .into_iter()
+            .find(|report| resumed(report))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{round}: the prompt says working\n{}",
+                    sandbox.diagnose(&session)
+                )
+            });
+        // Past a few of the keep-alive's looks: it watches a live process.
+        std::thread::sleep(Duration::from_millis(2_500));
+        assert!(
+            !api.reports()
+                .iter()
+                .any(|report| is_for(&report.body, &key) && report.body["status"] == "stopped"),
+            "{round}: the keep-alive ended the resumed run\n{}",
+            sandbox.diagnose(&session)
+        );
+        let before = api
+            .reports()
+            .iter()
+            .filter(|report| is_for(&report.body, &key) && report.body["status"] == "waiting_input")
+            .count();
+        sandbox.hook(&session, "stop", json!({"hook_event_name": "Stop"}));
+        api.wait_for_count(before + 1, SOON, |report| {
+            is_for(&report.body, &key) && report.body["status"] == "waiting_input"
+        });
+        waits = api
+            .reports()
+            .into_iter()
+            .rev()
+            .find(|report| is_for(&report.body, &key) && report.body["status"] == "waiting_input")
+            .unwrap();
+        assert!(waits.at > working.at, "{round}: the turn waits again");
+    }
+    let unheld = Instant::now();
+    sandbox.hook(
+        &session,
+        "pre-tool-use",
+        json!({"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {}}),
+    );
+    let baseline = unheld.elapsed();
+    eprintln!(
+        "deferred prompt hook that looks for the host: {measured:?}; a hook with the lock free: {baseline:?}"
+    );
+    for (round, took) in measured {
+        assert!(
+            took < Duration::from_millis(1_000) + baseline + Duration::from_millis(500),
+            "{round}: took {took:?} (baseline {baseline:?})"
+        );
+    }
+}

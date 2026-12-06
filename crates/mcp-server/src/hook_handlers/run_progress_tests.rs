@@ -2461,3 +2461,242 @@ fn a_deferred_prompt_marker_host_only_replaces_missing_or_dead_hosts() {
     assert_eq!(state.prompt_ms, 9_000);
     assert_eq!(state.last_prompt_marker_id, previous_id);
 }
+
+// ----------------------------------------------------------------------------
+// Cold review of the claim kept until the state is written
+// ----------------------------------------------------------------------------
+
+/// The names beside the state file that hold a prompt (marker, claim or a
+/// marker's temporary file).
+fn prompt_files_beside(path: &Path) -> Vec<String> {
+    std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("prompt"))
+        .collect()
+}
+
+/// Wherever the process that claims a deferred prompt dies (before it
+/// renames the marker, after the rename and before its write, after its
+/// write and before it removes the claim), the prompt says working once,
+/// the turn's end that follows has the last word, and later updates
+/// change nothing.
+#[test]
+fn review_every_crash_point_of_a_claimer_says_working_once_then_waits() {
+    for crash in [
+        "before the rename",
+        "before the write",
+        "before the claim is removed",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        waiting_state(&path);
+        write_prompt_marker(&path, 4_000, false);
+        match crash {
+            "before the rename" => {}
+            "before the write" => {
+                let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    update(&path, |_| panic!("the claimer dies before its write"))
+                }));
+                assert!(crashed.is_err());
+                assert!(read(&path).unwrap().runs[0].hook_waiting, "{crash}");
+            }
+            _ => {
+                let claim = std::fs::read(prompt_marker_path(&path)).unwrap();
+                update(&path, |_| {}).unwrap();
+                // The claimer died as it was about to remove the claim.
+                std::fs::write(prompt_claim_path(&path), claim).unwrap();
+            }
+        }
+        // The turn ends (Stop), and the keep-alive looks twice after it.
+        update(&path, |file| file.turn_ended(5_000)).unwrap();
+        update(&path, |_| {}).unwrap();
+        update(&path, |_| {}).unwrap();
+
+        assert_eq!(
+            queued_statuses(&path),
+            ["working", "waiting_input"],
+            "claimer died {crash}"
+        );
+        let state = read(&path).unwrap();
+        assert!(state.runs[0].hook_waiting, "claimer died {crash}");
+        assert_eq!(state.prompt_ms, 4_000, "claimer died {crash}");
+        assert!(
+            prompt_files_beside(&path).is_empty(),
+            "claimer died {crash}: left {:?}",
+            prompt_files_beside(&path)
+        );
+    }
+}
+
+/// A claim left behind after it was recorded, with the next prompt's marker
+/// beside it: the next prompt says working once, at its own time, and the
+/// old claim never comes back.
+#[test]
+fn review_a_recorded_claim_left_beside_the_next_prompts_marker_says_working_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    waiting_state(&path);
+
+    write_prompt_marker(&path, 4_000, false);
+    let first = std::fs::read(prompt_marker_path(&path)).unwrap();
+    update(&path, |_| {}).unwrap();
+    update(&path, |file| {
+        file.turn_ended(5_000);
+        file.pending.clear();
+    })
+    .unwrap();
+    // The first claimer died before it removed the claim, and the next
+    // prompt missed the lock too.
+    std::fs::write(prompt_claim_path(&path), &first).unwrap();
+    write_prompt_marker(&path, 6_000, false);
+    update(&path, |_| {}).unwrap();
+
+    assert_eq!(queued_statuses(&path), ["working"]);
+    let state = read(&path).unwrap();
+    assert!(!state.runs[0].hook_waiting);
+    assert_eq!(state.prompt_ms, 6_000);
+    assert!(prompt_files_beside(&path).is_empty());
+
+    update(&path, |file| file.turn_ended(7_000)).unwrap();
+    update(&path, |_| {}).unwrap();
+    assert_eq!(queued_statuses(&path), ["working", "waiting_input"]);
+    assert!(read(&path).unwrap().runs[0].hook_waiting);
+}
+
+/// Claimers race for each turn's prompt and some die after applying it and
+/// before their write (a panic here; an abort in a release build). Every
+/// prompt still says working exactly once.
+#[test]
+fn review_claimers_that_die_before_their_write_lose_and_repeat_no_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    waiting_state(&path);
+    let deaths = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    for turn in 0..60_u64 {
+        let at = 10_000 + turn * 10;
+        update(&path, |file| {
+            file.turn_ended(at);
+            file.pending.clear();
+        })
+        .unwrap();
+        assert!(read(&path).unwrap().runs[0].hook_waiting);
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let claimers: Vec<_> = (0..3_u64)
+            .map(|seed| {
+                let path = path.clone();
+                let stop = stop.clone();
+                let deaths = deaths.clone();
+                std::thread::spawn(move || {
+                    let mut state = turn * 7 + seed * 13 + 1;
+                    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        state = state
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1_442_695_040_888_963_407);
+                        let dies = (state >> 33) % 3 == 0;
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            update(&path, |_| {
+                                if dies {
+                                    deaths.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    panic!("a claimer dies before its write");
+                                }
+                            })
+                        }));
+                    }
+                })
+            })
+            .collect();
+        write_prompt_marker(&path, at + 5, false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while has_prompt_marker(&path) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        for claimer in claimers {
+            claimer.join().unwrap();
+        }
+
+        assert!(!has_prompt_marker(&path), "turn {turn}: never recorded");
+        assert_eq!(queued_statuses(&path), ["working"], "turn {turn}");
+        assert!(!read(&path).unwrap().runs[0].hook_waiting, "turn {turn}");
+    }
+    assert!(
+        deaths.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "no claimer died: the test proved nothing"
+    );
+}
+
+/// The host a deferred prompt carries never replaces a host that still runs
+/// (another live process included), and a carried host whose process id was
+/// reused (same id, another start) reads as gone, as on the direct path.
+#[cfg(target_os = "linux")]
+#[test]
+fn review_a_carried_host_never_replaces_a_live_one_and_a_reused_pid_reads_as_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    waiting_state(&path);
+    let own = std::process::id();
+    let own_start = process_start(own);
+    assert!(own_start.is_some());
+    update(&path, |file| {
+        file.host_pid = Some(own);
+        file.host_start = own_start;
+    })
+    .unwrap();
+
+    let mut other = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let other_pid = other.id();
+    let other_start = process_start(other_pid);
+    write_prompt_marker_with_host(
+        &path,
+        4_000,
+        false,
+        Some(MarkerHost {
+            pid: Some(other_pid),
+            start: other_start,
+        }),
+    );
+    update(&path, |_| {}).unwrap();
+    let state = read(&path).unwrap();
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(
+        (state.host_pid, state.host_start),
+        (Some(own), own_start),
+        "a live host was replaced"
+    );
+    assert!(!state.runs[0].hook_waiting, "the prompt still applies");
+
+    // The recorded host is gone; the carried one has this process's id with
+    // another start time: the id was reused.
+    update(&path, |file| {
+        file.turn_ended(5_000);
+        file.pending.clear();
+        file.host_pid = Some(other_pid);
+        file.host_start = other_start;
+    })
+    .unwrap();
+    assert_eq!(host_state(&read(&path).unwrap()), Host::Gone);
+    write_prompt_marker_with_host(
+        &path,
+        6_000,
+        false,
+        Some(MarkerHost {
+            pid: Some(own),
+            start: own_start.map(|start| start + 1),
+        }),
+    );
+    update(&path, |_| {}).unwrap();
+    let state = read(&path).unwrap();
+    assert_eq!(state.host_pid, Some(own));
+    assert_eq!(
+        host_state(&state),
+        Host::Gone,
+        "a reused process id was taken for the session's process"
+    );
+}

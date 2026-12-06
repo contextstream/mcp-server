@@ -45,8 +45,13 @@ If your environment limits internet access to a list of domains, include `api.co
 
 ### Images, audio, video and documents
 
-- **Up to 8 MiB:** the file goes to `api.contextstream.io` with the request, so nothing else needs allowing.
-- **Over 8 MiB:** the file is uploaded straight to ContextStream's file storage through a short-lived upload link, on the storage service's own host. `coach.py` prints the exact host before it uploads (`Uploading 9.3 MiB directly to <host>`), and names it again if the upload is blocked. To send big files, add that host to the environment's allowed domains; otherwise keep files under 8 MiB. The API key is never sent to the storage host.
+Every file goes to `api.contextstream.io`, so nothing else needs allowing.
+
+- **Up to 8 MiB:** the file goes with the request.
+- **Over 8 MiB:** the file goes to a short-lived upload link on `api.contextstream.io`, in one request up to 64 MiB and in parts of 64 MiB above that. A part that fails is sent again on its own. `coach.py` says where and how before it uploads (`Uploading 300.0 MiB to api.contextstream.io in 5 parts`). The link is the upload's permission: the API key is not sent with the file.
+- A file can be up to 500 MiB.
+
+Kit versions before 0.5.0 upload files over 8 MiB to the storage service's own host instead. Update `coach.py` to send them to `api.contextstream.io`.
 
 ## How a job goes
 

@@ -1957,3 +1957,80 @@ fn scope_line(workspace: Option<&str>, project: Option<&str>, identity: &Value) 
     .render()
     .expect("a scope line")
 }
+
+#[test]
+fn a_deferred_prompt_marker_resumes_waiting_runs_on_the_next_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+
+    // Seed a state file whose open run is waiting on a person.
+    update(&path, |file| {
+        *file = named_at(1_000);
+        file.ticket_changed(
+            &Actor::default(),
+            &json!({"id": TICKET, "status": "in_progress", "title": "Fix race"}),
+            &in_project(),
+            2_000,
+        );
+        file.pending.clear();
+        file.turn_ended(3_000);
+        file.pending.clear();
+    })
+    .unwrap();
+
+    // A prompt hook that missed the lock leaves a sidecar marker.
+    write_prompt_marker(&path, 4_000, false);
+    assert!(has_prompt_marker(&path));
+
+    // The next locked update consumes the marker, clears hook_waiting, and
+    // queues the working report.
+    update(&path, |_| {}).unwrap();
+    assert!(!has_prompt_marker(&path));
+    let state = read(&path).unwrap();
+    assert_eq!(state.runs.len(), 1);
+    assert!(!state.runs[0].hook_waiting);
+    assert_eq!(state.prompt_ms, 4_000);
+    assert_eq!(state.last_hook_ms, 4_000);
+    assert_eq!(state.pending.len(), 1);
+    assert_eq!(state.pending[0]["status"], "working");
+    assert!(state.pending[0]["waiting"].is_null());
+}
+
+#[test]
+fn a_deferred_prompt_marker_respects_signs_only_and_refused_states() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("signs.json");
+
+    update(&path, |file| {
+        *file = named_at(1_000);
+        file.ticket_changed(
+            &Actor::default(),
+            &json!({"id": TICKET, "status": "in_progress", "title": "Fix race"}),
+            &in_project(),
+            2_000,
+        );
+        file.pending.clear();
+        file.turn_ended(3_000);
+        file.pending.clear();
+    })
+    .unwrap();
+
+    // Signs-only marker records a hook event without resuming or queuing.
+    write_prompt_marker(&path, 2_500, true);
+    update(&path, |_| {}).unwrap();
+    assert!(!has_prompt_marker(&path));
+    let state = read(&path).unwrap();
+    assert!(state.runs[0].hook_waiting);
+    assert!(state.pending.is_empty());
+    // Timestamp stays monotonic even if the marker carried an older clock.
+    assert_eq!(state.last_hook_ms, 3_000);
+
+    // Refused state consumes the marker and queues nothing.
+    update(&path, SessionFile::refuse).unwrap();
+    write_prompt_marker(&path, 5_000, false);
+    update(&path, |_| {}).unwrap();
+    assert!(!has_prompt_marker(&path));
+    let state = read(&path).unwrap();
+    assert!(state.refused);
+    assert!(state.pending.is_empty());
+}

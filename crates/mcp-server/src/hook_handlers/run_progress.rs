@@ -1263,8 +1263,86 @@ fn read(path: &Path) -> Option<SessionFile> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
+/// Deferred prompt record written beside the state file without its lock when
+/// the prompt hook's bounded wait runs out.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct PromptMarker {
+    now: u64,
+    #[serde(default)]
+    signs_only: bool,
+}
+
+fn prompt_marker_path(path: &Path) -> PathBuf {
+    path.with_extension("prompt")
+}
+
+fn prompt_claim_path(path: &Path) -> PathBuf {
+    path.with_extension("prompt.claim")
+}
+
+fn has_prompt_marker(path: &Path) -> bool {
+    prompt_marker_path(path).exists() || prompt_claim_path(path).exists()
+}
+
+/// Leave word beside `path` without taking its lock when a prompt hook's
+/// bounded wait ran out, so the keep-alive or the next state update still
+/// records the prompt and resumes waiting runs.
+fn write_prompt_marker(path: &Path, now: u64, signs_only: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let marker = prompt_marker_path(path);
+    let Some(parent) = marker.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(&PromptMarker { now, signs_only }) else {
+        return;
+    };
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = marker.with_extension(format!("prompt.tmp.{}.{seq}", std::process::id()));
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        if std::fs::rename(&tmp, &marker).is_ok() {
+            return;
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    let _ = std::fs::write(&marker, &bytes);
+}
+
+/// Claim and apply any deferred prompt marker while `path`'s lock is held.
+/// Renaming to a claim file before removing ensures a newer marker written
+/// concurrently is never lost.
+fn apply_prompt_marker(path: &Path, file: &mut SessionFile) {
+    let marker = prompt_marker_path(path);
+    let claim = prompt_claim_path(path);
+    let claimed = std::fs::rename(&marker, &claim).is_ok();
+    if !claimed && !claim.exists() {
+        return;
+    }
+    let parsed = std::fs::read(&claim)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<PromptMarker>(&bytes).ok());
+    let _ = std::fs::remove_file(&claim);
+    if file.refused {
+        return;
+    }
+    let (raw_now, signs_only) = match parsed {
+        Some(record) => (record.now, record.signs_only),
+        None => (now_ms(), Settings::from_env().signs_only()),
+    };
+    let ts = raw_now.max(file.last_hook_ms);
+    if signs_only {
+        file.hook_event(ts);
+    } else {
+        file.prompt_submitted(ts);
+    }
+}
+
 fn update<T>(path: &Path, change: impl FnOnce(&mut SessionFile) -> T) -> Option<T> {
-    with_locked_json(path, change)
+    update_within(path, None, change)
 }
 
 /// [`update`] waiting at most `wait` for the state's lock (`None`: as long as
@@ -1274,9 +1352,15 @@ fn update_within<T>(
     wait: Option<std::time::Duration>,
     change: impl FnOnce(&mut SessionFile) -> T,
 ) -> Option<T> {
+    let run = |file: &mut SessionFile| {
+        if has_prompt_marker(path) {
+            apply_prompt_marker(path, file);
+        }
+        change(file)
+    };
     match wait {
-        Some(wait) => super::durable_capture::with_locked_json_within(path, wait, change),
-        None => with_locked_json(path, change),
+        Some(wait) => super::durable_capture::with_locked_json_within(path, wait, run),
+        None => with_locked_json(path, run),
     }
 }
 
@@ -1712,8 +1796,10 @@ pub(crate) fn prompt_submitted(input: &Value, cwd: &str) {
 }
 
 /// [`prompt_submitted`] for a prompt hook with a time limit: it waits at most
-/// `wait` in all for the session's run state, and records nothing when that
-/// runs out (`None`: as long as it takes).
+/// `wait` in all for the session's run state (`None`: as long as it takes).
+/// When the lock stays held past `wait`, word is left beside the state file
+/// without taking its lock so the keep-alive or next state update still
+/// records the prompt and resumes waiting runs.
 pub(crate) fn prompt_submitted_within(input: &Value, cwd: &str, wait: Option<std::time::Duration>) {
     let Some(path) = known_session(input) else {
         return;
@@ -1731,14 +1817,26 @@ pub(crate) fn prompt_submitted_within(input: &Value, cwd: &str, wait: Option<std
     let deadline = wait.map(|wait| std::time::Instant::now() + wait);
     let left =
         || deadline.map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
-    update_within(&path, left(), |file: &mut SessionFile| {
+    let recorded = update_within(&path, left(), |file: &mut SessionFile| {
         refresh_host(file);
         if signs_only {
             file.hook_event(now);
         } else {
             file.prompt_submitted(now);
         }
-    });
+    })
+    .is_some();
+    if !recorded {
+        write_prompt_marker(&path, now, signs_only);
+        if !cfg!(test)
+            && !known.runs.is_empty()
+            && !beater_running(&path)
+            && now.saturating_sub(known.spawned_ms) >= RESPAWN_AFTER_MS
+        {
+            spawn_beater(&path, cwd);
+        }
+        return;
+    }
     ensure_beater_within(&path, cwd, left());
 }
 
@@ -2150,6 +2248,7 @@ async fn send(config: &ApiConfig, body: &Value) -> Sent {
 #[derive(Debug, PartialEq, Eq)]
 enum Flush {
     Sent,
+    Idle,
     Refused,
     Failed,
 }
@@ -2169,17 +2268,19 @@ async fn flush(path: &Path, config: &ApiConfig) -> Flush {
     while fs2::FileExt::try_lock_exclusive(&gate).is_err() {
         // Another sender is at it; the queue is its to drain for now.
         if waited >= 60 {
-            return Flush::Sent;
+            return Flush::Idle;
         }
         waited += 1;
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    let mut sent_any = false;
     loop {
         let Some(next) = read(path).and_then(|file| file.pending.first().cloned()) else {
-            return Flush::Sent;
+            return if sent_any { Flush::Sent } else { Flush::Idle };
         };
         match send(config, &next).await {
             Sent::Ok(_) | Sent::Dropped => {
+                sent_any = true;
                 update(path, |file: &mut SessionFile| {
                     if file.pending.first() == Some(&next) {
                         file.pending.remove(0);
@@ -2260,9 +2361,16 @@ async fn beat(path: &Path, cwd: &str) {
     let mut last_sent: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     let mut failures = 0_u32;
     let mut idle_since: Option<u64> = None;
+    let mut first_tick = true;
     loop {
-        tokio::time::sleep(tick).await;
+        if !first_tick {
+            tokio::time::sleep(tick).await;
+        }
+        first_tick = false;
         let now = now_ms();
+        if has_prompt_marker(path) {
+            update(path, |_| {});
+        }
         let Some(file) = read(path) else {
             break;
         };
@@ -2282,7 +2390,8 @@ async fn beat(path: &Path, cwd: &str) {
         match flush(path, &config).await {
             Flush::Refused => break,
             Flush::Failed => failures += 1,
-            Flush::Sent => {}
+            Flush::Sent => failures = 0,
+            Flush::Idle => {}
         }
         let Some(file) = read(path) else {
             break;
@@ -2407,6 +2516,9 @@ async fn signs(path: &Path, config: &ApiConfig) {
     loop {
         tokio::time::sleep(TICK).await;
         let now = now_ms();
+        if has_prompt_marker(path) {
+            update(path, |_| {});
+        }
         let Some(file) = read(path) else {
             break;
         };

@@ -6681,6 +6681,13 @@ impl ContextStreamClient {
             return Self::credits_refused_error(message, required, available);
         }
 
+        // A token issued to an app (an OAuth sign-in) on a route that takes
+        // only an API key or the person's own session. The tool that called
+        // says what that means for its action.
+        if status == 403 && refuses_an_apps_token(code.as_deref(), &headers) {
+            return Error::app_token_refused(message);
+        }
+
         Error::http_with_code(status, message, ErrorCode::from_status(status))
     }
 
@@ -27331,6 +27338,17 @@ fn extract_validation_error_message(body: &serde_json::Value) -> Option<String> 
     }
 }
 
+/// Whether a 403 is the API's refusal of an app's token: its code in the
+/// body, or in the `x-contextstream-error-code` header when the body names
+/// none.
+fn refuses_an_apps_token(code: Option<&str>, headers: &reqwest::header::HeaderMap) -> bool {
+    code.or_else(|| {
+        headers
+            .get(crate::coach::ERROR_CODE_HEADER)
+            .and_then(|value| value.to_str().ok())
+    }) == Some(mcp_types::APP_TOKEN_REFUSED_CODE)
+}
+
 pub(crate) fn extract_error_code(body: &serde_json::Value) -> Option<String> {
     // Try nested error.code
     if let Some(error) = body.get("error") {
@@ -30198,6 +30216,52 @@ mod tests {
             assert!(!text.contains(wrong), "{wrong:?} in {text}");
         }
         assert_eq!(server.await.expect("server"), 1, "not retried");
+    }
+
+    #[tokio::test]
+    async fn an_apps_token_refused_by_its_code_is_told_from_any_other_403() {
+        // The API refuses a token issued to an app (an OAuth sign-in) on the
+        // routes that create credentials or manage the account: 403 with the
+        // code app_token_not_allowed, in the body and in the error-code header.
+        let refused = r#"{"success":false,"error":{"code":"app_token_not_allowed","message":"An app connected to your account can't create or read credentials or manage the account. Do this signed in to ContextStream, or with an API key."}}"#;
+        let restricted = r#"{"success":false,"error":{"code":"FORBIDDEN","message":"A review credential cannot be made for a restricted project."}}"#;
+        let (client, server) = client_with_raw_responses(
+            vec![
+                raw_response("403 Forbidden", "", refused),
+                raw_response(
+                    "403 Forbidden",
+                    "x-contextstream-error-code: app_token_not_allowed\r\n",
+                    r#"{"error":{"message":"Forbidden"}}"#,
+                ),
+                raw_response("403 Forbidden", "", restricted),
+            ],
+            Duration::from_millis(2_500),
+        )
+        .await;
+        let mut errors = Vec::new();
+        for _ in 0..3 {
+            errors.push(
+                client
+                    .post::<serde_json::Value, _>(
+                        "/capsules/capsule_demo/review/credentials",
+                        serde_json::json!({}),
+                    )
+                    .await
+                    .expect_err("403 must surface"),
+            );
+        }
+        assert!(errors[0].is_app_token_refusal(), "{:?}", errors[0]);
+        assert_eq!(
+            errors[0].to_string(),
+            "HTTP error (403): An app connected to your account can't create or read credentials or manage the account. Do this signed in to ContextStream, or with an API key."
+        );
+        assert!(errors[1].is_app_token_refusal(), "{:?}", errors[1]);
+        assert!(!errors[2].is_app_token_refusal(), "{:?}", errors[2]);
+        assert_eq!(
+            errors[2].to_string(),
+            "HTTP error (403): A review credential cannot be made for a restricted project."
+        );
+        assert_eq!(server.await.expect("server"), 3, "none retried");
     }
 
     fn out_of_credits_body() -> &'static str {

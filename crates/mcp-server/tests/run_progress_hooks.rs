@@ -24,7 +24,8 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const WORKSPACE: &str = "11111111-1111-4111-8111-111111111111";
@@ -56,6 +57,7 @@ struct Report {
 #[derive(Clone)]
 struct FakeApi {
     port: u16,
+    started: Instant,
     reports: Arc<Mutex<Vec<Report>>>,
 }
 
@@ -64,6 +66,7 @@ impl FakeApi {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let api = Self {
             port: listener.local_addr().unwrap().port(),
+            started: Instant::now(),
             reports: Arc::new(Mutex::new(Vec::new())),
         };
         let reports = api.reports.clone();
@@ -82,6 +85,22 @@ impl FakeApi {
 
     fn reports(&self) -> Vec<Report> {
         self.reports.lock().unwrap().clone()
+    }
+
+    fn format_reports(&self) -> String {
+        let reports = self.reports();
+        if reports.is_empty() {
+            return "  (none)".to_string();
+        }
+        reports
+            .iter()
+            .enumerate()
+            .map(|(i, report)| {
+                let elapsed = report.at.saturating_duration_since(self.started);
+                format!("  [{i}] +{:.3}s {}", elapsed.as_secs_f64(), report.body)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// The first report that fits, waiting up to `within` for it.
@@ -231,6 +250,14 @@ impl Drop for Session {
     }
 }
 
+#[derive(Clone)]
+struct HookRun {
+    hook: String,
+    status: String,
+    stderr: String,
+    duration: Duration,
+}
+
 struct Sandbox {
     home: tempfile::TempDir,
     repo: PathBuf,
@@ -238,6 +265,7 @@ struct Sandbox {
     /// Extra environment for every hook of this sandbox; [`UNSET`] takes a
     /// variable out of it.
     env: Vec<(&'static str, &'static str)>,
+    last_hook: Mutex<Option<HookRun>>,
 }
 
 impl Sandbox {
@@ -250,6 +278,7 @@ impl Sandbox {
             repo,
             api: api.clone(),
             env: env.to_vec(),
+            last_hook: Mutex::new(None),
         }
     }
 
@@ -259,6 +288,7 @@ impl Sandbox {
 
     /// Run a hook and give back what it printed.
     fn hook_stdout(&self, session: &Session, hook: &str, mut input: Value) -> String {
+        let started = Instant::now();
         input["session_id"] = session.host_session.into();
         input["cwd"] = self.repo.to_string_lossy().into_owned().into();
         let mut command = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"));
@@ -298,11 +328,14 @@ impl Sandbox {
             .write_all(input.to_string().as_bytes())
             .unwrap();
         let output = child.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "{hook}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        *self.last_hook.lock().unwrap() = Some(HookRun {
+            hook: hook.to_string(),
+            status: output.status.to_string(),
+            stderr: stderr.clone(),
+            duration: started.elapsed(),
+        });
+        assert!(output.status.success(), "{hook}: {stderr}");
         String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
@@ -402,8 +435,7 @@ impl Sandbox {
         self.home.path().join(".contextstream").join("run-progress")
     }
 
-    /// The process id of the session's keep-alive, as it wrote it.
-    fn keep_alive_pid(&self, session: &Session) -> Option<u32> {
+    fn state_path_for(&self, session: &Session) -> Option<PathBuf> {
         for entry in std::fs::read_dir(self.state_dir()).ok()?.flatten() {
             let path = entry.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
@@ -411,11 +443,61 @@ impl Sandbox {
             }
             let state: Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
             if state["session"] == session.server_session {
-                let pid = std::fs::read_to_string(path.with_extension("beater")).ok()?;
-                return pid.trim().parse().ok();
+                return Some(path);
             }
         }
         None
+    }
+
+    /// The process id of the session's keep-alive, as it wrote it.
+    fn keep_alive_pid(&self, session: &Session) -> Option<u32> {
+        let path = self.state_path_for(session)?;
+        let pid = std::fs::read_to_string(path.with_extension("beater")).ok()?;
+        pid.trim().parse().ok()
+    }
+
+    /// Snapshot of the session's state file, the last hook run, and all reports
+    /// the fake API received so far, for failure diagnostics.
+    fn diagnose(&self, session: &Session) -> String {
+        let state = match self.state_path_for(session) {
+            Some(path) => {
+                let body = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|err| format!("<read error: {err}>"));
+                let beater = std::fs::read_to_string(path.with_extension("beater"))
+                    .ok()
+                    .and_then(|raw| raw.trim().parse::<u32>().ok())
+                    .map(|pid| format!("pid={pid} running={}", runs(pid)))
+                    .unwrap_or_else(|| "none".to_string());
+                format!("{} (beater: {beater})\n{body}", path.display())
+            }
+            None => format!("<no state file in {}>", self.state_dir().display()),
+        };
+        let hook = match self.last_hook.lock().unwrap().clone() {
+            Some(run) => format!(
+                "{} status={} duration={:.3}s stderr={:?}",
+                run.hook,
+                run.status,
+                run.duration.as_secs_f64(),
+                run.stderr
+            ),
+            None => "(none)".to_string(),
+        };
+        format!(
+            "state file: {state}\nlast hook: {hook}\nreports:\n{}",
+            self.api.format_reports()
+        )
+    }
+
+    fn wait_for_or_diagnose(
+        &self,
+        session: &Session,
+        within: Duration,
+        fits: impl Fn(&Value) -> bool,
+        what: &str,
+    ) -> Report {
+        self.api
+            .wait_for(within, fits)
+            .unwrap_or_else(|| panic!("{what}\n{}", self.diagnose(session)))
     }
 }
 
@@ -593,10 +675,18 @@ fn two_sessions_have_a_keep_alive_each_and_report_only_for_themselves() {
     sandbox.init(&second);
     sandbox.set_ticket(&first, TICKET_A, "in_progress");
     sandbox.set_ticket(&second, TICKET_B, "in_progress");
-    api.wait_for(SOON, |body| is_for(body, &key_a))
-        .expect("the first run starts");
-    api.wait_for(SOON, |body| is_for(body, &key_b))
-        .expect("the second run starts");
+    sandbox.wait_for_or_diagnose(
+        &first,
+        SOON,
+        |body| is_for(body, &key_a),
+        "the first run starts",
+    );
+    sandbox.wait_for_or_diagnose(
+        &second,
+        SOON,
+        |body| is_for(body, &key_b),
+        "the second run starts",
+    );
     std::thread::sleep(Duration::from_secs(4));
 
     // Two processes, one a session.
@@ -625,22 +715,26 @@ fn two_sessions_have_a_keep_alive_each_and_report_only_for_themselves() {
 
     // The second session's turn ends, then its person answers.
     sandbox.hook(&second, "stop", json!({"hook_event_name": "Stop"}));
-    let waits = api
-        .wait_for(SOON, |body| {
-            is_for(body, &key_b) && body["status"] == "waiting_input"
-        })
-        .expect("a turn that ended waits on a person");
+    let waits = sandbox.wait_for_or_diagnose(
+        &second,
+        SOON,
+        |body| is_for(body, &key_b) && body["status"] == "waiting_input",
+        "a turn that ended waits on a person",
+    );
     assert_eq!(waits.body["waiting"], json!({"on": "person"}));
     sandbox.hook(
         &second,
         "user-prompt-submit",
         json!({"hook_event_name": "UserPromptSubmit", "prompt": "carry on"}),
     );
-    let resumed = api
-        .wait_for(SOON, |body| {
+    let resumed = sandbox.wait_for_or_diagnose(
+        &second,
+        SOON,
+        |body| {
             is_for(body, &key_b) && body["status"] == "working" && body.get("ticket_id").is_none()
-        })
-        .expect("a prompt says working again");
+        },
+        "a prompt says working again",
+    );
     assert!(resumed.at > waits.at);
     assert!(!resumed.body.to_string().contains("carry on"));
 
@@ -653,11 +747,12 @@ fn two_sessions_have_a_keep_alive_each_and_report_only_for_themselves() {
         "session-end",
         json!({"hook_event_name": "SessionEnd", "reason": "other"}),
     );
-    let ended = api
-        .wait_for(SOON, |body| {
-            is_for(body, &key_a) && body["status"] == "stopped"
-        })
-        .expect("a session that ends ends its run");
+    let ended = sandbox.wait_for_or_diagnose(
+        &first,
+        SOON,
+        |body| is_for(body, &key_a) && body["status"] == "stopped",
+        "a session that ends ends its run",
+    );
     assert_eq!(
         ended.body["summary"],
         "The session ended without a final report."
@@ -693,6 +788,81 @@ fn two_sessions_have_a_keep_alive_each_and_report_only_for_themselves() {
         pid_b,
         LEAVES_WITHIN - died.elapsed().min(LEAVES_WITHIN)
     ));
+}
+
+#[test]
+fn a_prompt_still_says_working_when_the_state_lock_is_held() {
+    let api = FakeApi::start();
+    let sandbox = Sandbox::new(&api, &[]);
+    let mut session = Session::new("host-session-a", SESSION_A);
+    let key = session.key(TICKET_A);
+
+    sandbox.init(&session);
+    sandbox.set_ticket(&session, TICKET_A, "in_progress");
+    sandbox.wait_for_or_diagnose(&session, SOON, |body| is_for(body, &key), "the run starts");
+
+    // The turn ends and waits on a person.
+    sandbox.hook(&session, "stop", json!({"hook_event_name": "Stop"}));
+    let waits = sandbox.wait_for_or_diagnose(
+        &session,
+        SOON,
+        |body| is_for(body, &key) && body["status"] == "waiting_input",
+        "a turn that ended waits on a person",
+    );
+    assert_eq!(waits.body["waiting"], json!({"on": "person"}));
+
+    // Hold the session state's lock past the prompt hook's bounded wait, as a
+    // descheduled keep-alive or another hook on a busy host can.
+    let lock_path = sandbox
+        .state_path_for(&session)
+        .expect("session state file exists")
+        .with_extension("lock");
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let released = Arc::new(AtomicBool::new(false));
+    let released_holder = released.clone();
+    let holder = std::thread::spawn(move || {
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        fs2::FileExt::lock_exclusive(&lock).unwrap();
+        locked_tx.send(()).unwrap();
+        let _ = release_rx.recv_timeout(Duration::from_secs(20));
+        released_holder.store(true, Ordering::SeqCst);
+        drop(lock);
+    });
+    locked_rx.recv().unwrap();
+
+    // The prompt hook must still finish within its bounded wait while the lock
+    // stays held.
+    sandbox.hook(
+        &session,
+        "user-prompt-submit",
+        json!({"hook_event_name": "UserPromptSubmit", "prompt": "carry on"}),
+    );
+    let returned_while_locked = !released.load(Ordering::SeqCst);
+    let _ = release_tx.send(());
+    holder.join().unwrap();
+    assert!(
+        returned_while_locked,
+        "prompt hook waited for the lock to clear instead of keeping to its bounded wait"
+    );
+
+    // Once the lock holder finishes, the keep-alive still reports working again.
+    let resumed = sandbox.wait_for_or_diagnose(
+        &session,
+        SOON,
+        |body| is_for(body, &key) && body["status"] == "working" && body.get("ticket_id").is_none(),
+        "a prompt recorded while the state lock was held still says working again",
+    );
+    assert!(resumed.at > waits.at);
+    assert!(!resumed.body.to_string().contains("carry on"));
+
+    let _ = session.die();
 }
 
 #[test]

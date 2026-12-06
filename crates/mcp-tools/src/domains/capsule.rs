@@ -905,10 +905,24 @@ impl CapsuleTool {
             expires_in_hours: input.expires_in_hours,
             max_answers: input.max_answers,
         };
-        let resp = self
-            .client
-            .create_review_credential(&capsule_id, req)
-            .await?;
+        let resp = match self.client.create_review_credential(&capsule_id, req).await {
+            Ok(resp) => resp,
+            // A token issued to an app (an OAuth sign-in) cannot mint one: a
+            // final answer that says what can, not an error to retry.
+            Err(error) if error.is_app_token_refusal() => {
+                let structured = json!({
+                    "capsule_id": capsule_id,
+                    "status": "not_allowed",
+                    "created": false,
+                    "message": REVIEW_CREDENTIAL_NEEDS_KEY,
+                });
+                let mut result =
+                    ToolResult::with_structured(REVIEW_CREDENTIAL_NEEDS_KEY, structured);
+                result.is_error = true;
+                return Ok(result);
+            }
+            Err(error) => return Err(error),
+        };
         let text = format!(
             "✓ Review credential minted · credential_id={} · capsule={} · digest={}\nCredential (shown once, send via X-Capsule-Credential): {}\nPermissions: allow_answer={} | max_answers={} | expires_at={}",
             resp.credential_id,
@@ -2449,6 +2463,11 @@ fn session_create_auto_share_audience(input: &CapsuleInput) -> Option<String> {
         Some(audience)
     }
 }
+
+/// What `review_credential` answers when the API refuses a token issued to an
+/// app: an OAuth sign-in cannot mint credentials, an API key or the person's
+/// own session can.
+const REVIEW_CREDENTIAL_NEEDS_KEY: &str = "Minting a reviewer credential needs an API key or your own ContextStream session. This connection signs in with a token issued to an app (an OAuth sign-in), and ContextStream does not let an app create credentials, so nothing was created. To mint one, call capsule(action=\"review_credential\") from a connection that uses an API key: a local contextstream-mcp set up with `contextstream-mcp setup`, or the hosted gateway with the X-ContextStream-API-Key header.";
 
 /// What the retired `schedule` action says when the API refuses it (410 Gone)
 /// with no message of its own.

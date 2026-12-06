@@ -250,6 +250,32 @@ impl Error {
         matches!(self, Self::Http { status: 401, .. })
     }
 
+    /// The API's refusal of an app's token ([`APP_TOKEN_REFUSED_CODE`]), with
+    /// the API's own message. It reads as any other 403.
+    pub fn app_token_refused(message: impl Into<String>) -> Self {
+        Self::Http {
+            status: 403,
+            message: message.into(),
+            code: ErrorCode::Forbidden,
+            source: Some(Box::new(AppTokenRefused)),
+        }
+    }
+
+    /// Whether the API refused the call because it came with a token issued to
+    /// an app (an OAuth sign-in) where only an API key or the person's own
+    /// session may act. Any other 403 (a restricted project, no write access)
+    /// is not one.
+    pub fn is_app_token_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::Http {
+                status: 403,
+                source: Some(source),
+                ..
+            } if source.is::<AppTokenRefused>()
+        )
+    }
+
     /// User-facing error text with known internal/non-blocking implementation
     /// details removed. The original error should still be sent to tracing logs
     /// before this sanitized message is returned to a client.
@@ -292,6 +318,19 @@ impl Error {
         }
     }
 }
+
+/// The code the API answers with (HTTP 403, as the body's `error.code` and in
+/// the `x-contextstream-error-code` header) when a call comes with a token
+/// issued to an app, such as an OAuth sign-in, on a route that takes only an
+/// API key or the person's own session: one that creates or reads credentials
+/// or manages the account.
+pub const APP_TOKEN_REFUSED_CODE: &str = "app_token_not_allowed";
+
+/// Marks an [`Error::Http`] as the API's refusal of an app's token; see
+/// [`Error::is_app_token_refusal`].
+#[derive(Debug, Error)]
+#[error("app_token_not_allowed")]
+pub struct AppTokenRefused;
 
 /// Guidance for API traffic behind an HTTPS-inspecting proxy.
 pub const TLS_HINT: &str =
@@ -478,6 +517,30 @@ mod tests {
             .contains("ContextStream did not accept the API key"));
         for error in [http(403), http(404), Error::Network("refused".into())] {
             assert!(!error.is_key_refusal(), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_apps_token_refusal_is_a_403_that_reads_as_any_other() {
+        let refused = Error::app_token_refused("An app connected to your account can't.");
+        assert!(refused.is_app_token_refusal());
+        assert_eq!(
+            refused.to_string(),
+            "HTTP error (403): An app connected to your account can't."
+        );
+        assert_eq!(refused.user_facing_message(), refused.to_string());
+        assert_eq!(refused.code(), ErrorCode::Forbidden);
+        assert!(!refused.is_key_refusal() && !refused.is_connection_failure());
+        assert!(!refused.is_retryable());
+        for other in [
+            Error::http(
+                403,
+                "A review credential cannot be made for a restricted project",
+            ),
+            Error::http(401, "Unauthorized"),
+            Error::Validation("app_token_not_allowed".into()),
+        ] {
+            assert!(!other.is_app_token_refusal(), "{other}");
         }
     }
 

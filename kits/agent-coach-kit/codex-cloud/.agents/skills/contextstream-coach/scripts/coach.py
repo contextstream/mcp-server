@@ -34,7 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 DEFAULT_API_URL = "https://api.contextstream.io"
 USER_AGENT = f"contextstream-coach-kit/{VERSION} (codex-cloud)"
 COACH = "/api/v1/coach"
@@ -239,8 +239,9 @@ class Api:
 
 
 def _retry_after(headers: dict, default: float) -> float:
+    """Retry-After in seconds, between 0 and 10 (a negative value, or not a number, waits no time)."""
     try:
-        return min(float(headers.get("retry-after", "")), 10.0)
+        return max(0.0, min(float(headers.get("retry-after", "")), 10.0))
     except ValueError:
         return default
 
@@ -551,9 +552,9 @@ class Uploader:
             urllib.request.HTTPSHandler(context=_ssl_context()), _NoRedirects())
 
     def scrub(self, text: str) -> str:
-        """`text` without the link, any other address, an upload path or anything token-like."""
-        text = text.replace(self.url, "<upload link>")
+        """`text` without any address (the link with its query first), an upload path or anything token-like."""
         text = _LINKS.sub("<address>", text)
+        text = text.replace(self.url, "<upload link>")
         text = _UPLOAD_PATHS.sub("<upload link>", text)
         return _TOKENS.sub("<token>", text)
 

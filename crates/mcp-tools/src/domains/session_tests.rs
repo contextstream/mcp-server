@@ -9114,6 +9114,82 @@ mod init_scope_resolution_tests {
             .contains("remote get-url origin"));
     }
 
+    /// An init naming a project the API answers 404 for (deleted, or one the caller may not open:
+    /// the API answers both alike) creates no project in its place: it tells the API not to create
+    /// one, and says why. `skip_project_creation=false` is the caller asking for one.
+    #[tokio::test]
+    async fn init_creates_no_project_in_place_of_a_named_one_that_answers_404() {
+        let workspace_id = Uuid::new_v4();
+        let missing = Uuid::new_v4();
+        // A folder this server can read, so only the 404 withholds the creation.
+        let folder = tempfile::tempdir().expect("folder");
+        let folder_path = folder.path().to_string_lossy().to_string();
+        for (asked, sent) in [(None, true), (Some(false), false)] {
+            let mock = workspace_mock(
+                workspace_id,
+                vec![project_json(Uuid::new_v4(), workspace_id, "billing")],
+            )
+            .await;
+            let (client, session) = mock.client_and_session();
+            let mut input = json!({
+                "folder_path": folder_path,
+                "workspace_id": workspace_id,
+                "project_id": missing,
+                "client_name": "claude",
+                "auto_update": false,
+                "auto_index": false,
+                "include_recent_memory": false,
+                "include_decisions": false,
+            });
+            if let Some(asked) = asked {
+                input["skip_project_creation"] = json!(asked);
+            }
+
+            let result = InitTool::new(client, session.clone())
+                .execute(input)
+                .await
+                .expect("init");
+
+            let bodies = mock.init_bodies();
+            assert_eq!(bodies.len(), 1, "{:?}", mock.calls());
+            assert_eq!(
+                bodies[0]["skip_project_creation"], sent,
+                "asked {asked:?}: {}",
+                bodies[0]
+            );
+            assert_ne!(
+                bodies[0]["project_id"],
+                json!(missing),
+                "the missing project is not sent: {}",
+                bodies[0]
+            );
+            let text = text_of(&result);
+            if sent {
+                assert!(
+                    !mock
+                        .calls()
+                        .iter()
+                        .any(|call| call.starts_with("POST /api/v1/projects")),
+                    "the client creates nothing itself: {:?}",
+                    mock.calls()
+                );
+                assert!(
+                    text.contains(&format!("Project {missing} was not found")),
+                    "{text}"
+                );
+                assert!(
+                    text.contains("No project was created in its place"),
+                    "{text}"
+                );
+            } else {
+                assert!(
+                    !text.contains("No project was created in its place"),
+                    "{text}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn hosted_init_leaves_the_question_to_the_api_when_it_names_candidates() {
         let workspace_id = Uuid::new_v4();

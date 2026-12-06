@@ -2306,8 +2306,8 @@ fn review_a_prompt_hook_that_misses_the_lock_keeps_to_its_wait() {
         waits = api
             .reports()
             .into_iter()
-            .filter(|report| is_for(&report.body, &key) && report.body["status"] == "waiting_input")
-            .last()
+            .rev()
+            .find(|report| is_for(&report.body, &key) && report.body["status"] == "waiting_input")
             .unwrap();
         assert!(waits.at > working.at, "the turn waits again");
     }

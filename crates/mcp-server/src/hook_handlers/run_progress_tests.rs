@@ -2034,3 +2034,248 @@ fn a_deferred_prompt_marker_respects_signs_only_and_refused_states() {
     assert!(state.refused);
     assert!(state.pending.is_empty());
 }
+
+// ----------------------------------------------------------------------------
+// Cold review of the deferred prompt marker: order, loss and duplication.
+// ----------------------------------------------------------------------------
+
+/// A state file at `path` whose one open run waits on a person (its turn
+/// ended at 3 000), with nothing queued.
+fn waiting_state(path: &Path) {
+    update(path, |file| {
+        *file = named_at(1_000);
+        file.ticket_changed(
+            &Actor::default(),
+            &json!({"id": TICKET, "status": "in_progress", "title": "Fix race"}),
+            &in_project(),
+            2_000,
+        );
+        file.turn_ended(3_000);
+        file.pending.clear();
+    })
+    .unwrap();
+}
+
+/// The statuses queued so far, oldest first.
+fn queued_statuses(path: &Path) -> Vec<String> {
+    read(path)
+        .unwrap()
+        .pending
+        .iter()
+        .map(|body| body["status"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+#[test]
+fn review_a_deferred_prompt_is_recorded_before_the_stop_of_its_own_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    waiting_state(&path);
+
+    // The prompt missed the lock; its turn then ends (Stop) before the
+    // keep-alive looked.
+    write_prompt_marker(&path, 4_000, false);
+    update(&path, |file| file.turn_ended(5_000)).unwrap();
+
+    assert!(!has_prompt_marker(&path));
+    assert_eq!(queued_statuses(&path), ["working", "waiting_input"]);
+    let state = read(&path).unwrap();
+    assert!(state.runs[0].hook_waiting, "the turn that ended waits");
+    assert_eq!(state.prompt_ms, 4_000);
+    assert_eq!(state.last_hook_ms, 5_000);
+}
+
+#[test]
+fn review_a_deferred_prompt_is_recorded_before_the_session_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    waiting_state(&path);
+
+    write_prompt_marker(&path, 4_000, false);
+    update(&path, |file| {
+        file.end_all("ended");
+        file.closed = true;
+    })
+    .unwrap();
+
+    assert!(!has_prompt_marker(&path));
+    assert_eq!(queued_statuses(&path), ["working", "stopped"]);
+    let state = read(&path).unwrap();
+    assert!(state.closed, "the session's end is the last word");
+    assert!(state.runs.is_empty());
+}
+
+#[test]
+fn review_a_deferred_prompt_and_the_next_prompt_say_working_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    waiting_state(&path);
+
+    write_prompt_marker(&path, 4_000, false);
+    // The next prompt gets the lock and records itself.
+    update(&path, |file| file.prompt_submitted(6_000)).unwrap();
+
+    assert!(!has_prompt_marker(&path));
+    assert_eq!(queued_statuses(&path), ["working"]);
+    assert_eq!(read(&path).unwrap().prompt_ms, 6_000);
+}
+
+#[test]
+fn review_two_prompts_that_miss_the_lock_back_to_back_say_working_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    waiting_state(&path);
+
+    write_prompt_marker(&path, 4_000, false);
+    write_prompt_marker(&path, 5_000, false);
+    update(&path, |_| {}).unwrap();
+
+    assert!(!has_prompt_marker(&path));
+    assert_eq!(queued_statuses(&path), ["working"]);
+    assert_eq!(read(&path).unwrap().prompt_ms, 5_000);
+    // Nothing is left beside the state file (temporary files included).
+    let left: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("prompt"))
+        .collect();
+    assert!(left.is_empty(), "left beside the state: {left:?}");
+}
+
+#[test]
+fn review_a_claim_a_crash_left_behind_is_recorded_by_the_next_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    waiting_state(&path);
+
+    // A claimer renamed the marker and died before reading it.
+    write_prompt_marker(&path, 4_000, false);
+    std::fs::rename(prompt_marker_path(&path), prompt_claim_path(&path)).unwrap();
+    update(&path, |_| {}).unwrap();
+
+    assert!(!has_prompt_marker(&path));
+    assert_eq!(queued_statuses(&path), ["working"]);
+    assert!(!read(&path).unwrap().runs[0].hook_waiting);
+}
+
+#[test]
+fn review_a_stale_claim_does_not_block_a_newer_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    waiting_state(&path);
+
+    write_prompt_marker(&path, 4_000, false);
+    std::fs::rename(prompt_marker_path(&path), prompt_claim_path(&path)).unwrap();
+    write_prompt_marker(&path, 5_000, false);
+    update(&path, |_| {}).unwrap();
+
+    assert!(!has_prompt_marker(&path));
+    assert_eq!(queued_statuses(&path), ["working"]);
+    assert_eq!(read(&path).unwrap().prompt_ms, 5_000);
+}
+
+/// The claim is removed before the state that records the prompt is
+/// written. A process that dies in between (here: a panic, which a release
+/// build turns into an abort) takes the prompt with it.
+#[test]
+fn review_a_crash_after_the_claim_before_the_state_is_written_keeps_the_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    waiting_state(&path);
+
+    write_prompt_marker(&path, 4_000, false);
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        update(&path, |_| {
+            panic!("the claimer dies before its state is written")
+        })
+    }));
+    assert!(crashed.is_err());
+    // The state file is as it was: nothing recorded the prompt.
+    assert!(read(&path).unwrap().runs[0].hook_waiting);
+
+    // The next update must still find the prompt and resume the run.
+    update(&path, |_| {}).unwrap();
+    assert_eq!(
+        queued_statuses(&path),
+        ["working"],
+        "the prompt is gone: marker left={}, run still waits={}",
+        has_prompt_marker(&path),
+        read(&path).unwrap().runs[0].hook_waiting
+    );
+}
+
+#[test]
+fn review_racing_claimers_record_one_marker_once() {
+    for round in 0..50 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        waiting_state(&path);
+        write_prompt_marker(&path, 4_000 + round, false);
+
+        let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let claimers: Vec<_> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    update(&path, |_| {}).unwrap();
+                })
+            })
+            .collect();
+        for claimer in claimers {
+            claimer.join().unwrap();
+        }
+
+        assert!(!has_prompt_marker(&path));
+        assert_eq!(queued_statuses(&path), ["working"], "round {round}");
+    }
+}
+
+/// Each turn ends, and its prompt misses the lock while other processes
+/// keep taking it: every prompt says working exactly once.
+#[test]
+fn review_markers_written_while_claimers_race_are_each_recorded_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    waiting_state(&path);
+    for turn in 0..100_u64 {
+        let at = 10_000 + turn * 10;
+        update(&path, |file| {
+            file.turn_ended(at);
+            file.pending.clear();
+        })
+        .unwrap();
+        assert!(read(&path).unwrap().runs[0].hook_waiting);
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let claimers: Vec<_> = (0..3)
+            .map(|_| {
+                let path = path.clone();
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        update(&path, |_| {}).unwrap();
+                    }
+                })
+            })
+            .collect();
+        write_prompt_marker(&path, at + 5, false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while has_prompt_marker(&path) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        for claimer in claimers {
+            claimer.join().unwrap();
+        }
+
+        assert!(
+            !has_prompt_marker(&path),
+            "turn {turn}: marker never claimed"
+        );
+        assert_eq!(queued_statuses(&path), ["working"], "turn {turn}");
+        assert!(!read(&path).unwrap().runs[0].hook_waiting, "turn {turn}");
+    }
+}

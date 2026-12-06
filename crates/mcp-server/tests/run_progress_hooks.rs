@@ -59,6 +59,8 @@ struct FakeApi {
     port: u16,
     started: Instant,
     reports: Arc<Mutex<Vec<Report>>>,
+    /// While set, every report is kept and answered 503 (the API is away).
+    down: Arc<AtomicBool>,
 }
 
 impl FakeApi {
@@ -68,12 +70,15 @@ impl FakeApi {
             port: listener.local_addr().unwrap().port(),
             started: Instant::now(),
             reports: Arc::new(Mutex::new(Vec::new())),
+            down: Arc::new(AtomicBool::new(false)),
         };
         let reports = api.reports.clone();
+        let down = api.down.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let reports = reports.clone();
-                std::thread::spawn(move || serve(stream, &reports));
+                let down = down.clone();
+                std::thread::spawn(move || serve(stream, &reports, &down));
             }
         });
         api
@@ -131,7 +136,7 @@ impl FakeApi {
     }
 }
 
-fn serve(mut stream: TcpStream, reports: &Mutex<Vec<Report>>) {
+fn serve(mut stream: TcpStream, reports: &Mutex<Vec<Report>>, down: &AtomicBool) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut request = Vec::new();
     let mut chunk = [0_u8; 4096];
@@ -169,6 +174,9 @@ fn serve(mut stream: TcpStream, reports: &Mutex<Vec<Report>>) {
         let body: Value = serde_json::from_slice(&request[head_end..]).unwrap_or(Value::Null);
         if body["project_id"] == READ_ONLY_PROJECT {
             status = "403 Forbidden";
+        }
+        if down.load(Ordering::SeqCst) {
+            status = "503 Service Unavailable";
         }
         let ended = body["status"]
             .as_str()
@@ -287,11 +295,31 @@ impl Sandbox {
     }
 
     /// Run a hook and give back what it printed.
-    fn hook_stdout(&self, session: &Session, hook: &str, mut input: Value) -> String {
+    fn hook_stdout(&self, session: &Session, hook: &str, input: Value) -> String {
+        self.hook_stdout_wrapped(session, hook, input, &[])
+    }
+
+    /// [`Sandbox::hook_stdout`], with the hook started by `wrapper` (a
+    /// command and its arguments, such as `prlimit --fsize=N --`).
+    fn hook_stdout_wrapped(
+        &self,
+        session: &Session,
+        hook: &str,
+        mut input: Value,
+        wrapper: &[&str],
+    ) -> String {
         let started = Instant::now();
         input["session_id"] = session.host_session.into();
         input["cwd"] = self.repo.to_string_lossy().into_owned().into();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"));
+        let binary = env!("CARGO_BIN_EXE_contextstream-mcp");
+        let mut command = match wrapper.split_first() {
+            Some((program, args)) => {
+                let mut command = Command::new(program);
+                command.args(args).arg(binary);
+                command
+            }
+            None => Command::new(binary),
+        };
         command
             .args(["hook", hook, "--contextstream-managed-hook=v1"])
             .env_clear()
@@ -2025,4 +2053,330 @@ fn words_scope_line(identity: &Value) -> String {
     }
     .render()
     .expect("a scope line")
+}
+
+// ----------------------------------------------------------------------------
+// Cold review of the deferred prompt (a prompt hook that misses the state's
+// lock leaves word beside the state file).
+// ----------------------------------------------------------------------------
+
+/// The session state's lock, held from the test as a descheduled keep-alive
+/// or another hook can hold it, until released.
+struct HeldLock {
+    release: mpsc::Sender<()>,
+    released: Arc<AtomicBool>,
+    holder: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HeldLock {
+    fn hold(sandbox: &Sandbox, session: &Session) -> Self {
+        let lock_path = sandbox
+            .state_path_for(session)
+            .expect("the session has a state file")
+            .with_extension("lock");
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let released = Arc::new(AtomicBool::new(false));
+        let released_by_holder = released.clone();
+        let holder = std::thread::spawn(move || {
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .unwrap();
+            fs2::FileExt::lock_exclusive(&lock).unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(60));
+            released_by_holder.store(true, Ordering::SeqCst);
+            drop(lock);
+        });
+        locked_rx.recv().unwrap();
+        Self {
+            release,
+            released,
+            holder: Some(holder),
+        }
+    }
+
+    fn is_held(&self) -> bool {
+        !self.released.load(Ordering::SeqCst)
+    }
+
+    fn release(mut self) {
+        let _ = self.release.send(());
+        if let Some(holder) = self.holder.take() {
+            holder.join().unwrap();
+        }
+    }
+}
+
+fn prompt() -> Value {
+    json!({"hook_event_name": "UserPromptSubmit", "prompt": "carry on"})
+}
+
+/// A session with a run whose turn ended: it waits on a person. Gives back
+/// the `waiting_input` report.
+fn waiting_session(sandbox: &Sandbox, session: &Session, key: &str) -> Report {
+    sandbox.init(session);
+    sandbox.set_ticket(session, TICKET_A, "in_progress");
+    sandbox.wait_for_or_diagnose(session, SOON, |body| is_for(body, key), "the run starts");
+    sandbox.hook(session, "stop", json!({"hook_event_name": "Stop"}));
+    sandbox.wait_for_or_diagnose(
+        session,
+        SOON,
+        |body| is_for(body, key) && body["status"] == "waiting_input",
+        "a turn that ended waits on a person",
+    )
+}
+
+fn kill_keep_alive(sandbox: &Sandbox, session: &Session) -> u32 {
+    let pid = sandbox
+        .keep_alive_pid(session)
+        .expect("the session has a keep-alive");
+    let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+    assert!(wait_until_gone(pid, SOON), "the keep-alive {pid} is gone");
+    pid
+}
+
+/// Order: the prompt missed the lock, and its turn ended (the model answered
+/// without a tool call) before the keep-alive looked. The prompt says
+/// working first, and the turn's end has the last word.
+#[test]
+fn review_a_prompt_that_misses_the_lock_and_the_stop_of_its_turn_end_waiting() {
+    let api = FakeApi::start();
+    let sandbox = Sandbox::new(&api, &[]);
+    let session = Session::new("host-session-a", SESSION_A);
+    let key = session.key(TICKET_A);
+    let waits = waiting_session(&sandbox, &session, &key);
+
+    let held = HeldLock::hold(&sandbox, &session);
+    sandbox.hook(&session, "user-prompt-submit", prompt());
+    assert!(held.is_held(), "the prompt hook kept to its wait");
+    std::thread::scope(|scope| {
+        // The turn ends while the lock is still held: the stop hook waits.
+        let stop =
+            scope.spawn(|| sandbox.hook(&session, "stop", json!({"hook_event_name": "Stop"})));
+        std::thread::sleep(Duration::from_millis(500));
+        held.release();
+        stop.join().unwrap();
+    });
+
+    let working = sandbox.wait_for_or_diagnose(
+        &session,
+        SOON,
+        |body| is_for(body, &key) && body["status"] == "working" && body.get("ticket_id").is_none(),
+        "the prompt that missed the lock says working",
+    );
+    assert!(working.at > waits.at);
+    // The turn that ended after the prompt waits on a person again.
+    api.wait_for_count(2, SOON, |report| {
+        is_for(&report.body, &key) && report.body["status"] == "waiting_input"
+    });
+    // Every status report after the first wait, in the order the API got it.
+    let after: Vec<String> = api
+        .reports()
+        .into_iter()
+        .filter(|report| report.at > waits.at && is_for(&report.body, &key))
+        .filter_map(|report| report.body["status"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        after,
+        ["working", "waiting_input"],
+        "{}",
+        sandbox.diagnose(&session)
+    );
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(sandbox.state_path_for(&session).unwrap()).unwrap())
+            .unwrap();
+    assert_eq!(state["runs"][0]["hook_waiting"], true, "{state}");
+}
+
+/// Loss: the keep-alive that claims the prompt dies before it has written
+/// the state that records it (here a file-size limit kills it as it writes
+/// the state; a kill, a crash or a shutdown at that moment does the same).
+/// The prompt must still say working once the session goes on.
+#[cfg(target_os = "linux")]
+#[test]
+fn review_a_keep_alive_that_dies_after_claiming_a_prompt_does_not_lose_it() {
+    assert!(
+        Command::new("prlimit").arg("--version").output().is_ok(),
+        "this test needs prlimit (util-linux)"
+    );
+    let api = FakeApi::start();
+    let sandbox = Sandbox::new(&api, &[]);
+    let session = Session::new("host-session-a", SESSION_A);
+    let key = session.key(TICKET_A);
+    let waits = waiting_session(&sandbox, &session, &key);
+    let state_path = sandbox.state_path_for(&session).unwrap();
+    let first = kill_keep_alive(&sandbox, &session);
+    // Past the keep-alive's respawn pause, so the prompt hook starts one.
+    std::thread::sleep(Duration::from_secs(6));
+
+    let held = HeldLock::hold(&sandbox, &session);
+    // The prompt hook and the keep-alive it starts may write files of 256
+    // bytes at most: the marker fits, the session's state does not.
+    sandbox.hook_stdout_wrapped(
+        &session,
+        "user-prompt-submit",
+        prompt(),
+        &["prlimit", "--fsize=256", "--"],
+    );
+    assert!(held.is_held(), "the prompt hook kept to its wait");
+    assert!(
+        state_path.with_extension("prompt").exists(),
+        "the prompt hook left word"
+    );
+    let deadline = Instant::now() + SOON;
+    let second = loop {
+        let pid = sandbox
+            .keep_alive_pid(&session)
+            .filter(|pid| *pid != first && runs(*pid));
+        if let Some(pid) = pid {
+            break pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the prompt hook started a keep-alive"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    held.release();
+    assert!(wait_until_gone(second, SOON), "the limited keep-alive died");
+    // It got as far as the claim, and no further.
+    assert!(!state_path.with_extension("prompt").exists());
+    assert!(!state_path.with_extension("prompt.claim").exists());
+    let state: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(state["runs"][0]["hook_waiting"], true, "{state}");
+
+    // The model answers without a tool call: the turn ends.
+    sandbox.hook(&session, "stop", json!({"hook_event_name": "Stop"}));
+    let working = sandbox.wait_for_or_diagnose(
+        &session,
+        SOON,
+        |body| is_for(body, &key) && body["status"] == "working" && body.get("ticket_id").is_none(),
+        "the prompt still says working after the keep-alive that claimed it died",
+    );
+    assert!(working.at > waits.at);
+}
+
+/// Budget: a prompt hook that misses the lock spends its one-second wait
+/// and little more, with a keep-alive running and with one to start.
+#[test]
+fn review_a_prompt_hook_that_misses_the_lock_keeps_to_its_wait() {
+    let api = FakeApi::start();
+    let sandbox = Sandbox::new(&api, &[]);
+    let session = Session::new("host-session-a", SESSION_A);
+    let key = session.key(TICKET_A);
+    let mut waits = waiting_session(&sandbox, &session, &key);
+
+    let mut measured = Vec::new();
+    for start_one in [false, true] {
+        if start_one {
+            kill_keep_alive(&sandbox, &session);
+            std::thread::sleep(Duration::from_secs(6));
+        }
+        let held = HeldLock::hold(&sandbox, &session);
+        sandbox.hook(&session, "user-prompt-submit", prompt());
+        let took = sandbox.last_hook.lock().unwrap().clone().unwrap().duration;
+        assert!(held.is_held());
+        held.release();
+        measured.push((start_one, took));
+        let resumed = |report: &Report| {
+            is_for(&report.body, &key)
+                && report.body["status"] == "working"
+                && report.body.get("ticket_id").is_none()
+                && report.at > waits.at
+        };
+        api.wait_for_count(1, SOON, resumed);
+        let working = api
+            .reports()
+            .into_iter()
+            .find(|report| resumed(report))
+            .unwrap_or_else(|| panic!("the prompt says working\n{}", sandbox.diagnose(&session)));
+        let before = api
+            .reports()
+            .iter()
+            .filter(|report| is_for(&report.body, &key) && report.body["status"] == "waiting_input")
+            .count();
+        sandbox.hook(&session, "stop", json!({"hook_event_name": "Stop"}));
+        api.wait_for_count(before + 1, SOON, |report| {
+            is_for(&report.body, &key) && report.body["status"] == "waiting_input"
+        });
+        waits = api
+            .reports()
+            .into_iter()
+            .filter(|report| is_for(&report.body, &key) && report.body["status"] == "waiting_input")
+            .last()
+            .unwrap();
+        assert!(waits.at > working.at, "the turn waits again");
+    }
+    // The hook's own start (a fresh process) is in these figures too.
+    let unheld = Instant::now();
+    sandbox.hook(
+        &session,
+        "pre-tool-use",
+        json!({"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {}}),
+    );
+    let baseline = unheld.elapsed();
+    eprintln!(
+        "prompt hook with the lock held: {measured:?}; a hook with the lock free: {baseline:?}"
+    );
+    for (start_one, took) in measured {
+        assert!(
+            took < Duration::from_millis(1_000) + baseline + Duration::from_millis(500),
+            "starting a keep-alive: {start_one}; took {took:?} (baseline {baseline:?})"
+        );
+    }
+}
+
+/// The keep-alive's first look now sends at once, and a sent flush counts
+/// the failures from zero again. An API that is down must still see a few
+/// tries a second at most, and the keep-alive must leave it.
+#[test]
+fn review_a_keep_alive_leaves_an_api_that_is_down_after_a_few_tries() {
+    let api = FakeApi::start();
+    let sandbox = Sandbox::new(&api, &[]);
+    let session = Session::new("host-session-a", SESSION_A);
+    let key = session.key(TICKET_A);
+    sandbox.init(&session);
+    sandbox.set_ticket(&session, TICKET_A, "in_progress");
+    sandbox.wait_for_or_diagnose(&session, SOON, |body| is_for(body, &key), "the run starts");
+    let pid = sandbox.keep_alive_pid(&session).expect("a keep-alive");
+
+    api.down.store(true, Ordering::SeqCst);
+    let down_at = Instant::now();
+    sandbox.hook(&session, "stop", json!({"hook_event_name": "Stop"}));
+    assert!(
+        wait_until_gone(pid, LEAVES_WITHIN),
+        "a keep-alive leaves an API that is down\n{}",
+        sandbox.diagnose(&session)
+    );
+    let tries: Vec<Instant> = api
+        .reports()
+        .into_iter()
+        .filter(|report| report.at > down_at)
+        .map(|report| report.at)
+        .collect();
+    let span = match (tries.first(), tries.last()) {
+        (Some(first), Some(last)) => last.saturating_duration_since(*first),
+        _ => Duration::ZERO,
+    };
+    eprintln!(
+        "{} tries over {span:?} before the keep-alive left",
+        tries.len()
+    );
+    assert!(!tries.is_empty(), "the keep-alive tried");
+    assert!(
+        tries.len() <= 10,
+        "{} tries\n{}",
+        tries.len(),
+        sandbox.diagnose(&session)
+    );
+    assert!(
+        tries.len() < 3 || span >= Duration::from_secs(1),
+        "{} tries within {span:?}",
+        tries.len()
+    );
 }

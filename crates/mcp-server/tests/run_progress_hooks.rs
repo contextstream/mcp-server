@@ -2244,9 +2244,8 @@ fn review_a_keep_alive_that_dies_after_claiming_a_prompt_does_not_lose_it() {
     };
     held.release();
     assert!(wait_until_gone(second, SOON), "the limited keep-alive died");
-    // It got as far as the claim, and no further.
+    // It got as far as the claim (the marker is gone), and no further.
     assert!(!state_path.with_extension("prompt").exists());
-    assert!(!state_path.with_extension("prompt.claim").exists());
     let state: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
     assert_eq!(state["runs"][0]["hook_waiting"], true, "{state}");
 

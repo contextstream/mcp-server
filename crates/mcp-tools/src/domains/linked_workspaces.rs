@@ -285,10 +285,7 @@ pub(crate) fn append_linked_code_in_format(
             (Some(path), None) => path.to_string(),
             _ => hit.location.clone().unwrap_or_else(|| hit.id.clone()),
         };
-        let source = match &project {
-            Some(project) => format!("from {workspace}, project {project}"),
-            None => format!("from {workspace}"),
-        };
+        let source = linked_source(&workspace, project.as_deref(), id);
         let mark = match check {
             crate::domains::search::RowCheck::Unchecked => " [not checked against the query]",
             crate::domains::search::RowCheck::Lacks => " [does not hold the query text]",
@@ -412,6 +409,21 @@ pub(crate) fn append_linked_code_in_format(
     notes
 }
 
+/// Where a linked row is from, as its text says it: the workspace, with its
+/// id when known (what reading that workspace fully takes; an answer that
+/// goes out as its text alone sends nothing else of it), and the project.
+fn linked_source(workspace: &str, project: Option<&str>, workspace_id: Option<&str>) -> String {
+    let id = workspace_id
+        .map(one_line)
+        .filter(|id| !id.is_empty())
+        .map(|id| format!(" (workspace_id {id})"))
+        .unwrap_or_default();
+    match project {
+        Some(project) => format!("from {workspace}{id}, project {project}"),
+        None => format!("from {workspace}{id}"),
+    }
+}
+
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -420,6 +432,18 @@ fn one_line(text: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A linked row's text names its workspace's id, which the structured
+    /// part carried and an answer that goes out as its text alone does not:
+    /// it is what reading that workspace fully takes (round-3 review, S4).
+    #[test]
+    fn a_linked_row_names_its_workspace_id() {
+        assert_eq!(
+            linked_source("Product", Some("web"), Some("w-1")),
+            "from Product (workspace_id w-1), project web"
+        );
+        assert_eq!(linked_source("Product", None, None), "from Product");
+    }
 
     #[test]
     fn a_linked_hit_names_its_workspace_from_the_item_or_its_metadata() {
@@ -509,8 +533,9 @@ mod tests {
         assert!(text.contains(
             "\n[LINKED_WORKSPACES] Also searched the workspaces linked to this one: Product (1 shown)."
         ));
-        assert!(text
-            .ends_with("  src/upload.rs:42  pub fn handle_upload(  · from Product, project api\n"));
+        assert!(text.ends_with(
+            "  src/upload.rs:42  pub fn handle_upload(  · from Product (workspace_id w-1), project api\n"
+        ));
         assert_eq!(structured["linked_results"][0]["workspace_id"], "w-1");
         assert_eq!(structured["linked_results"][0]["project_name"], "api");
         assert_eq!(structured["linked_workspaces"][0]["name"], "Product");
@@ -535,8 +560,9 @@ mod tests {
         assert!(text.contains("[LINKED_WORKSPACES] Also found in linked workspaces"));
         // The row's content starts at line 42 with an empty line: the text
         // is on the next one.
-        assert!(text
-            .ends_with("  src/upload.rs:43  pub fn handle_upload(  · from Product, project api\n"));
+        assert!(text.ends_with(
+            "  src/upload.rs:43  pub fn handle_upload(  · from Product (workspace_id w-1), project api\n"
+        ));
         assert_eq!(structured["linked_results"][0]["start_line"], 43);
 
         // A row that does not hold the query is not shown, whatever its

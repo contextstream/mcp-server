@@ -512,7 +512,9 @@ pub fn tool_result_payload(result: &ToolResult, context: &WireResponseContext) -
         "content": content,
         "isError": result.is_error,
     });
-    if context.include_structured && structured_content_enabled() {
+    // A result whose text is the whole answer goes out as its text on every
+    // transport ([`ToolResult::mark_text_is_the_answer`]).
+    if context.include_structured && structured_content_enabled() && !result.text_is_the_answer() {
         if let Some(structured) = result
             .structured_content
             .as_ref()
@@ -539,14 +541,23 @@ pub fn tool_result_payload(result: &ToolResult, context: &WireResponseContext) -
     }
     // The tool's own result metadata (host hints such as an output template
     // or an authentication challenge) joins the transport's `_meta`.
-    if let Some(Value::Object(meta)) = result.meta.as_ref() {
+    // The process's own mark that the text is the answer is not sent.
+    let meta: serde_json::Map<String, Value> = match result.meta.as_ref() {
+        Some(Value::Object(meta)) => meta
+            .iter()
+            .filter(|(key, _)| key.as_str() != mcp_types::tool::TEXT_IS_THE_ANSWER_META_KEY)
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+        _ => serde_json::Map::new(),
+    };
+    if !meta.is_empty() {
         match response.get_mut("_meta") {
             Some(Value::Object(existing)) => {
                 for (key, value) in meta {
-                    existing.insert(key.clone(), value.clone());
+                    existing.insert(key, value);
                 }
             }
-            _ => response["_meta"] = Value::Object(meta.clone()),
+            _ => response["_meta"] = Value::Object(meta),
         }
     }
     response
@@ -967,6 +978,54 @@ mod tests {
 
         let plain = tool_result_payload(&ToolResult::text("hello"), &untitled);
         assert!(plain.get("_meta").is_none());
+    }
+
+    /// A result whose text is the whole answer goes out as its text on every
+    /// transport: no structured part, and not the mark either. A client that
+    /// hands the model the structured part when there is one then hands it
+    /// the text. Other `_meta` the tool set still goes out.
+    #[test]
+    fn a_result_whose_text_is_the_answer_goes_out_without_its_structured_part() {
+        let result = ToolResult::with_structured("5 results (keyword, 9 ms)", json!({"total": 5}))
+            .with_meta(json!({"openai/outputTemplate": "ui://widget/example.html"}))
+            .mark_text_is_the_answer();
+        assert!(result.text_is_the_answer());
+        assert!(result.structured_content.is_some(), "the process keeps it");
+        let contexts = [
+            WireResponseContext::http_jsonrpc(Some(json!(1)), Some("Search".into()), None),
+            WireResponseContext::http_rest(None, None),
+            WireResponseContext::tool_result_body(),
+            WireResponseContext::stdio_jsonrpc(Some(json!(1)), None, None)
+                .with_structured_content(true),
+        ];
+        for context in contexts {
+            let payload = tool_result_payload(&result, &context);
+            assert!(payload.get("structuredContent").is_none(), "{payload}");
+            assert!(payload.get("structured").is_none(), "{payload}");
+            assert_eq!(payload["content"][0]["text"], "5 results (keyword, 9 ms)");
+            assert!(
+                payload["_meta"]
+                    .get(mcp_types::tool::TEXT_IS_THE_ANSWER_META_KEY)
+                    .is_none(),
+                "{payload}"
+            );
+            assert_eq!(
+                payload["_meta"]["openai/outputTemplate"],
+                "ui://widget/example.html"
+            );
+        }
+        // Marked alone, it adds no `_meta` of its own.
+        let bare = ToolResult::with_structured("x", json!({"total": 1})).mark_text_is_the_answer();
+        let untitled = WireResponseContext::http_jsonrpc(Some(json!(1)), None, None);
+        let payload = tool_result_payload(&bare, &untitled);
+        assert!(payload.get("_meta").is_none(), "{payload}");
+        assert!(payload.get("structuredContent").is_none(), "{payload}");
+        // Unmarked, the structured part goes out on HTTP as before.
+        let plain = ToolResult::with_structured("x", json!({"total": 1}));
+        assert_eq!(
+            tool_result_payload(&plain, &untitled)["structuredContent"]["total"],
+            1
+        );
     }
 
     #[test]

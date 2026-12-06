@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.159
+
+- **A project you may not open is answered like one that does not exist, and a write or a new project never lands somewhere else because of it.** MCP now takes the API's `404` "Project not found" for a project you may not open, the same answer the API gives for an id that names nothing. Every request says it takes that answer (`X-ContextStream-Accepts: project-not-found`); until the API sends it, a project you may not open answers `403` as before.
+  - Only the API's own `404` for a route it lacks (`x-contextstream-error-code: ROUTE_NOT_FOUND`), or a `405` or `501`, means a sync-bridge endpoint is missing. A checkout whose project answers `404` no longer turns the bridge off for every checkout until the watcher restarts.
+  - The watcher takes a project's `404` like a `403`: it pauses that checkout and warns instead of retrying.
+  - A write naming a project the API answers `404` for is refused: nothing is written, and no other project is chosen for it. When the current folder is mapped to another project, the refusal names it, with the `project_id` to pass, and says to replace the stale id wherever it is set (`CONTEXTSTREAM_PROJECT_ID`, for one).
+  - `init` naming a folder, session or project the API answers `404` for creates no project in its place and says so; pass `skip_project_creation: false` to have one created.
+
 ## 1.0.158
 
 - **`capsule(action="review_credential")` says plainly why a connection signed in through OAuth cannot mint a reviewer credential.** ContextStream does not let a token issued to an app create credentials, and answers such a call with 403 (`app_token_not_allowed`); an API key still mints one. The tool answered with that HTTP error. It now answers that minting a reviewer credential needs an API key or your own ContextStream session, that nothing was created, and how to connect with an API key (`contextstream-mcp setup`, or the `X-ContextStream-API-Key` header on the hosted gateway), as a final answer with `status: "not_allowed"`. Any other refusal from the route, such as a restricted project, keeps the API's own message.

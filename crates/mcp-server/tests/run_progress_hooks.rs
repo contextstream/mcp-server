@@ -17,6 +17,14 @@
 //! Every run gets its own HOME and a made-up key; the API is a listener on
 //! localhost. The "session's process" is a `sleep` this test starts and names
 //! to the hooks, because the test itself is not an editor.
+//!
+//! Harness note: `Sandbox::hook_stdout_wrapped` waits for each hook process to
+//! exit without enforcing a wall-clock timeout, so it does not model Claude
+//! Code's hook kill timeouts (`5 s` for `user-prompt-submit` and
+//! `pre-tool-use`, `10 s` for `post-tool-use`, `15 s` for `stop`, per
+//! `setup/hooks.rs`). Under heavy starvation stress loads, debug hooks took
+//! 10–21 s and still exited 0 here; in production Claude Code would kill a
+//! `user-prompt-submit` hook at 5 s before it could write a deferred marker.
 #![cfg(unix)]
 
 use serde_json::{json, Value};
@@ -301,6 +309,12 @@ impl Sandbox {
 
     /// [`Sandbox::hook_stdout`], with the hook started by `wrapper` (a
     /// command and its arguments, such as `prlimit --fsize=N --`).
+    ///
+    /// Note: this calls `wait_with_output()` with no timeout and therefore does
+    /// not model Claude Code's 5 s `user-prompt-submit` (and `pre-tool-use`),
+    /// 10 s `post-tool-use`, or 15 s `stop` kill timeouts (see
+    /// `setup/hooks.rs`). Under heavy load where hooks take 10–21 s, a real
+    /// prompt hook would be killed at 5 s before writing any deferred marker.
     fn hook_stdout_wrapped(
         &self,
         session: &Session,

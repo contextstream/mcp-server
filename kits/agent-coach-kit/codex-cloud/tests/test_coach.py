@@ -817,6 +817,184 @@ class CoachCliTest(unittest.TestCase):
         self.assertEqual(code, 0, out + err)
         self.assertEqual(len(self.paths("PUT")), 3)
 
+    # -- what an upload failure may print (review M3, M4) ------------------
+
+    FOREIGN = "files.storage-provider.example"
+
+    def failing_uploader(self, url, own, error):
+        uploader = coach.Uploader(url, coach.upload_label(url, self.base), own, self.sleeps.append)
+
+        class Opener:
+            def open(self, req, timeout=None):
+                raise error
+
+        uploader.opener = Opener()
+        return uploader
+
+    def test_a_network_failure_never_names_another_host_or_shows_a_link(self):
+        signed = f"https://{self.FOREIGN}/bucket/key?X-Sig=SECRETSIG"
+        for error in (
+            urllib.error.URLError(f"proxy blocked connection to {self.FOREIGN}:443"),
+            urllib.error.URLError(socket.gaierror(8, f"Failed to resolve {self.FOREIGN}")),
+            urllib.error.URLError(f"proxy rejected {signed}"),
+            urllib.error.URLError(f"timed out talking to {self.FOREIGN}"),
+        ):
+            uploader = self.failing_uploader(signed, False, error)
+            with self.assertRaises(coach.CoachError) as raised:
+                uploader.put_whole(b"0123456789", {"Content-Type": "image/png"})
+            text = str(raised.exception)
+            self.assertIn(raised.exception.exit_code, (coach.EXIT_NETWORK, coach.EXIT_NO_NETWORK), text)
+            self.assertIn("ContextStream's file storage", text)
+            for leak in (self.FOREIGN, "SECRETSIG", "X-Sig", "bucket/key"):
+                self.assertNotIn(leak, text)
+            self.assertNotIn("allows ContextStream's file storage", text, "no host to allow is named")
+
+    def test_a_network_failure_on_our_host_names_it_but_never_the_link(self):
+        link = f"{self.base}/uploads/v1/SECRETPAYLOAD.SECRETSIGNATURE0123456789abcdefghijkl"
+        for error in (
+            urllib.error.URLError(f"proxy rejected {link}"),
+            urllib.error.URLError(ConnectionRefusedError(111, f"refused for {link}")),
+            urllib.error.URLError(socket.timeout(f"timed out reading /uploads/v1/SECRETPAYLOAD.SECRETSIGNATURE0123")),
+        ):
+            uploader = self.failing_uploader(link, True, error)
+            with self.assertRaises(coach.CoachError) as raised:
+                uploader.put_whole(b"0123456789", {"Content-Type": "image/png"})
+            text = str(raised.exception)
+            self.assertIn("127.0.0.1", text)
+            for leak in ("SECRETPAYLOAD", "SECRETSIGNATURE", "/uploads/v1/"):
+                self.assertNotIn(leak, text)
+
+    def test_an_error_page_from_our_host_is_never_printed(self):
+        # The edge answers some failures with an HTML page of its own, which names the edge's provider and can echo
+        # the path. Only the Worker's JSON {error: {code, message}} is shown.
+        self.small_inline_limit()
+        image = self.media_file(b"0123456789", ".png")
+        self.route("POST", "/api/v1/coach/jobs/a%231/uploads",
+                   ok({"content_id": "c-11", "upload_url": f"{self.base}/uploads/v1/tok",
+                       "upload_headers": {"Content-Type": "image/png"}}))
+        page = (b"<html><head><title>413 Request Entity Too Large</title></head><body>"
+                b"<center>edge-provider</center> for /uploads/v1/tok</body></html>")
+        self.route("PUT", "/uploads/v1/tok", (413, {}, page))
+        code, out, err = self.run_cli("save-output", "a#1", "--media", image)
+        self.assertEqual(code, coach.EXIT_ERROR)
+        self.assertIn("(HTTP 413)", err)
+        for leak in ("<html", "edge-provider", "/uploads/v1/tok", "Request Entity"):
+            self.assertNotIn(leak, out + err)
+        # The Worker's own refusal is shown, without the link even if it held it.
+        Stub.log = []
+        self.route("PUT", "/uploads/v1/tok",
+                   (400, {}, {"error": {"code": "size_mismatch",
+                                        "message": "The upload declared 10 bytes; see /uploads/v1/tok"}}))
+        code, out, err = self.run_cli("save-output", "a#1", "--media", image)
+        self.assertEqual(code, coach.EXIT_ERROR)
+        self.assertIn("The upload declared 10 bytes", err)
+        self.assertNotIn("/uploads/v1/tok", out + err)
+
+    # -- the rest of the review's upload points (S7, and complete after M2) --
+
+    def parts_upload(self, job="v%231", content="c-12", data=b"01234567"):
+        self.small_inline_limit()
+        video = self.media_file(data, ".mp4")
+        self.route("POST", f"/api/v1/coach/jobs/{job}/uploads",
+                   ok({"content_id": content, "upload_url": f"{self.base}/uploads/v1/tok",
+                       "upload_headers": {"Content-Type": "video/mp4"}, "upload_part_bytes": 4}))
+        self.route("POST", "/api/v1/coach/jobs/v%231/outputs", ok({"ref": "v#1/v1"}))
+        return video
+
+    def test_a_complete_sent_again_that_finds_the_upload_gone_is_taken_as_done(self):
+        # The Worker answers 200 only for the upload it completes: a complete whose first answer was lost finds the
+        # upload gone (404). The kit then saves the output, and the API checks that the file is there.
+        video = self.parts_upload()
+        self.route("POST", "/uploads/v1/tok",
+                   (200, {}, {"upload_id": "u"}),
+                   (503, {}, {"error": {"code": "storage_failed", "message": "send it again"}}),
+                   (404, {}, {"error": {"code": "upload_not_found", "message": "No upload in progress has that id"}}))
+        self.route("PUT", "/uploads/v1/tok", (200, {}, {"part": 1, "etag": "e"}))
+        code, out, err = self.run_cli("save-output", "v#1", "--media", video)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(len(self.bodies("POST", "/api/v1/coach/jobs/v%231/outputs")), 1)
+
+    def test_a_complete_refused_at_once_is_not_taken_as_done(self):
+        video = self.parts_upload()
+        self.route("POST", "/uploads/v1/tok",
+                   (200, {}, {"upload_id": "u"}),
+                   (404, {}, {"error": {"code": "upload_not_found", "message": "No upload in progress has that id"}}))
+        self.route("PUT", "/uploads/v1/tok", (200, {}, {"part": 1, "etag": "e"}))
+        self.route("DELETE", "/uploads/v1/tok", (204, {}, b""))
+        code, _, err = self.run_cli("save-output", "v#1", "--media", video)
+        self.assertEqual(code, coach.EXIT_ERROR, err)
+        self.assertEqual(self.bodies("POST", "/api/v1/coach/jobs/v%231/outputs"), [])
+
+    def test_an_abort_is_tried_once_and_quickly(self):
+        video = self.parts_upload()
+        self.route("POST", "/uploads/v1/tok", (200, {}, {"upload_id": "u"}))
+        self.route("PUT", "/uploads/v1/tok", (403, {}, {"error": {"code": "token_expired", "message": "expired"}}))
+        self.route("DELETE", "/uploads/v1/tok", (503, {}, {"error": {"code": "storage_failed", "message": "again"}}))
+        code, _, err = self.run_cli("save-output", "v#1", "--media", video)
+        self.assertEqual(code, coach.EXIT_ERROR, err)
+        self.assertEqual(len(self.paths("DELETE")), 1)
+        self.assertEqual(self.sleeps, [], "an abort does not wait")
+        self.assertIn("expired", err, "the refusal is what is reported, not the abort")
+
+    def test_a_redirect_is_not_followed(self):
+        self.small_inline_limit()
+        image = self.media_file(b"0123456789", ".png")
+        self.route("POST", "/api/v1/coach/jobs/a%231/uploads",
+                   ok({"content_id": "c-13", "upload_url": f"{self.base}/uploads/v1/tok",
+                       "upload_headers": {"Content-Type": "image/png"}}))
+        self.route("PUT", "/uploads/v1/tok", (307, {"Location": f"{self.base}/elsewhere"}, b""))
+        self.route("PUT", "/elsewhere", (200, {}, b""))
+        code, _, err = self.run_cli("save-output", "a#1", "--media", image)
+        self.assertEqual(code, coach.EXIT_ERROR, err)
+        self.assertIn("(HTTP 307)", err)
+        self.assertNotIn("/elsewhere", [e["path"] for e in Stub.log])
+
+    def test_a_part_size_that_is_not_a_number_means_one_request(self):
+        self.small_inline_limit()
+        image = self.media_file(b"0123456789", ".png")
+        self.route("POST", "/api/v1/coach/jobs/a%231/uploads",
+                   ok({"content_id": "c-14", "upload_url": f"{self.base}/uploads/v1/tok",
+                       "upload_headers": {"Content-Type": "image/png"}, "upload_part_bytes": True}))
+        self.route("PUT", "/uploads/v1/tok", (200, {}, {"stored": True}))
+        self.route("POST", "/api/v1/coach/jobs/a%231/outputs", ok({"ref": "a#1/v1"}))
+        code, out, err = self.run_cli("save-output", "a#1", "--media", image)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.paths("PUT"), ["/uploads/v1/tok"])
+
+    def test_retry_after_is_honoured_on_an_upload(self):
+        video = self.parts_upload()
+        self.route("POST", "/uploads/v1/tok", (200, {}, {"upload_id": "u"}), (200, {}, {"stored": True}))
+        self.route("PUT", "/uploads/v1/tok",
+                   (503, {"Retry-After": "2"}, {"error": {"code": "storage_failed", "message": "again"}}),
+                   (200, {}, {"part": 1, "etag": "e"}))
+        code, out, err = self.run_cli("save-output", "v#1", "--media", video)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.sleeps, [2.0])
+
+    def test_a_whole_file_upload_never_reads_the_file_into_memory(self):
+        # Without a part size (an API with no host of its own answers a presigned link), a file of up to 500 MiB
+        # goes in one request: it is streamed from the file, not read whole.
+        self.small_inline_limit()
+        image = self.media_file(b"0123456789", ".png")
+        self.route("POST", "/api/v1/coach/jobs/a%231/uploads",
+                   ok({"content_id": "c-15", "upload_url": f"{self.base}/uploads/v1/tok",
+                       "upload_headers": {"Content-Type": "image/png"}}))
+        self.route("PUT", "/uploads/v1/tok", (200, {}, b""))
+        self.route("POST", "/api/v1/coach/jobs/a%231/outputs", ok({"ref": "a#1/v1"}))
+        real_read_bytes = pathlib.Path.read_bytes
+
+        def guarded(path):
+            if str(path) == image:
+                raise AssertionError("the whole file was read")
+            return real_read_bytes(path)
+
+        pathlib.Path.read_bytes = guarded
+        self.addCleanup(setattr, pathlib.Path, "read_bytes", real_read_bytes)
+        code, out, err = self.run_cli("save-output", "a#1", "--media", image)
+        self.assertEqual(code, 0, out + err)
+        put = [e for e in Stub.log if e["method"] == "PUT"][0]
+        self.assertEqual(put["body"], b"0123456789")
+
 
 if __name__ == "__main__":
     unittest.main()

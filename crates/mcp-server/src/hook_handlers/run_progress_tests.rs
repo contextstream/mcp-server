@@ -2357,3 +2357,107 @@ fn a_reapplied_prompt_claim_changes_nothing() {
     assert_eq!(queued_statuses(&path), ["working"]);
     assert!(!read(&path).unwrap().runs[0].hook_waiting);
 }
+
+#[test]
+fn a_deferred_prompt_marker_host_only_replaces_missing_or_dead_hosts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    waiting_state(&path);
+
+    let own = std::process::id();
+    let own_start = process_start(own);
+
+    // Unknown host (`None`) is populated from the marker.
+    write_prompt_marker_with_host(
+        &path,
+        4_000,
+        false,
+        Some(MarkerHost {
+            pid: Some(own),
+            start: own_start,
+        }),
+    );
+    update(&path, |_| {}).unwrap();
+    let state = read(&path).unwrap();
+    assert_eq!(state.host_pid, Some(own));
+    assert_eq!(state.host_start, own_start);
+
+    // A live host is NOT overwritten by a marker carrying another (or missing) host.
+    write_prompt_marker_with_host(
+        &path,
+        5_000,
+        false,
+        Some(MarkerHost {
+            pid: None,
+            start: None,
+        }),
+    );
+    update(&path, |_| {}).unwrap();
+    let state = read(&path).unwrap();
+    assert_eq!(state.host_pid, Some(own));
+    assert_eq!(state.host_start, own_start);
+
+    // A gone host is cleared to `None` when the hook could not discover a host
+    // (matching `refresh_host`), and replaced when the hook discovered one.
+    #[cfg(unix)]
+    {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead = child.id();
+        let _ = child.wait();
+        update(&path, |file| {
+            file.host_pid = Some(dead);
+            file.host_start = None;
+        })
+        .unwrap();
+        write_prompt_marker_with_host(
+            &path,
+            6_000,
+            false,
+            Some(MarkerHost {
+                pid: None,
+                start: None,
+            }),
+        );
+        update(&path, |_| {}).unwrap();
+        assert_eq!(read(&path).unwrap().host_pid, None);
+
+        update(&path, |file| {
+            file.host_pid = Some(dead);
+            file.host_start = None;
+        })
+        .unwrap();
+        write_prompt_marker_with_host(
+            &path,
+            7_000,
+            false,
+            Some(MarkerHost {
+                pid: Some(own),
+                start: own_start,
+            }),
+        );
+        update(&path, |_| {}).unwrap();
+        let state = read(&path).unwrap();
+        assert_eq!(state.host_pid, Some(own));
+        assert_eq!(state.host_start, own_start);
+    }
+
+    // A legacy marker without an `id` field still applies without erasing the
+    // last recorded marker id.
+    let previous_id = read(&path).unwrap().last_prompt_marker_id;
+    assert!(previous_id.is_some());
+    update(&path, |file| {
+        file.turn_ended(8_000);
+        file.pending.clear();
+    })
+    .unwrap();
+    std::fs::write(
+        prompt_marker_path(&path),
+        br#"{"now":9000,"signs_only":false}"#,
+    )
+    .unwrap();
+    update(&path, |_| {}).unwrap();
+    let state = read(&path).unwrap();
+    assert!(!state.runs[0].hook_waiting);
+    assert_eq!(state.prompt_ms, 9_000);
+    assert_eq!(state.last_prompt_marker_id, previous_id);
+}

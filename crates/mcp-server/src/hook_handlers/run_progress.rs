@@ -81,7 +81,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::common::{self, ApiConfig};
-use super::durable_capture::{sha256_hex, state_dir, with_locked_json};
+use super::durable_capture::{sha256_hex, state_dir, with_locked_json_then};
 use super::run_step_labels::step_for_tool;
 
 /// Whether the hooks report by themselves: the run that starts on a ticket
@@ -404,6 +404,11 @@ pub(crate) struct SessionFile {
     /// hooks open no run of their own for it (again).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spoken_for: Option<String>,
+    /// Identifier of the last deferred prompt marker recorded in this state,
+    /// so a claim left behind after the state write (a crash before unlink or
+    /// a sharing violation on Windows) is a no-op if seen again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_prompt_marker_id: Option<String>,
 }
 
 /// Who made a tool call: the session's main agent, or one of its subagents.
@@ -1263,13 +1268,27 @@ fn read(path: &Path) -> Option<SessionFile> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
+/// Host process captured by a prompt hook that deferred its update, carried in
+/// [`PromptMarker`] so a detached keep-alive never inspects its own ancestors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct MarkerHost {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start: Option<u64>,
+}
+
 /// Deferred prompt record written beside the state file without its lock when
 /// the prompt hook's bounded wait runs out.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PromptMarker {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
     now: u64,
     #[serde(default)]
     signs_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host: Option<MarkerHost>,
 }
 
 fn prompt_marker_path(path: &Path) -> PathBuf {
@@ -1287,7 +1306,17 @@ fn has_prompt_marker(path: &Path) -> bool {
 /// Leave word beside `path` without taking its lock when a prompt hook's
 /// bounded wait ran out, so the keep-alive or the next state update still
 /// records the prompt and resumes waiting runs.
+#[cfg_attr(not(test), allow(dead_code))]
 fn write_prompt_marker(path: &Path, now: u64, signs_only: bool) {
+    write_prompt_marker_with_host(path, now, signs_only, None);
+}
+
+fn write_prompt_marker_with_host(
+    path: &Path,
+    now: u64,
+    signs_only: bool,
+    host: Option<MarkerHost>,
+) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1298,7 +1327,13 @@ fn write_prompt_marker(path: &Path, now: u64, signs_only: bool) {
     if std::fs::create_dir_all(parent).is_err() {
         return;
     }
-    let Ok(bytes) = serde_json::to_vec(&PromptMarker { now, signs_only }) else {
+    let record = PromptMarker {
+        id: Some(uuid::Uuid::new_v4().simple().to_string()),
+        now,
+        signs_only,
+        host,
+    };
+    let Ok(bytes) = serde_json::to_vec(&record) else {
         return;
     };
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1312,33 +1347,56 @@ fn write_prompt_marker(path: &Path, now: u64, signs_only: bool) {
     let _ = std::fs::write(&marker, &bytes);
 }
 
-/// Claim and apply any deferred prompt marker while `path`'s lock is held.
-/// Renaming to a claim file before removing ensures a newer marker written
-/// concurrently is never lost.
-fn apply_prompt_marker(path: &Path, file: &mut SessionFile) {
+/// Claim and apply any deferred prompt marker while `path`'s lock is held,
+/// returning `true` when a claim file is present and should be removed once
+/// the updated state has been written atomically ([`update_within`]).
+///
+/// Renaming to a claim file prevents losing a newer marker written concurrently.
+/// Leaving the claim on disk until after `write_state_atomically` preserves the
+/// prompt if the claimer dies before the write finishes, and comparing `id`
+/// against `SessionFile::last_prompt_marker_id` makes re-application a no-op if
+/// the claimer dies after the write and before unlink (or if Windows cannot
+/// delete the claim file).
+fn apply_prompt_marker(path: &Path, file: &mut SessionFile) -> bool {
     let marker = prompt_marker_path(path);
     let claim = prompt_claim_path(path);
     let claimed = std::fs::rename(&marker, &claim).is_ok();
     if !claimed && !claim.exists() {
-        return;
+        return false;
     }
     let parsed = std::fs::read(&claim)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<PromptMarker>(&bytes).ok());
-    let _ = std::fs::remove_file(&claim);
     if file.refused {
-        return;
+        return true;
     }
-    let (raw_now, signs_only) = match parsed {
-        Some(record) => (record.now, record.signs_only),
-        None => (now_ms(), Settings::from_env().signs_only()),
+    let (marker_id, raw_now, signs_only, marker_host) = match parsed {
+        Some(record) => (
+            record.id.filter(|id| !id.is_empty()),
+            record.now,
+            record.signs_only,
+            record.host,
+        ),
+        None => (None, now_ms(), Settings::from_env().signs_only(), None),
     };
+    if let Some(id) = marker_id.as_deref() {
+        if file.last_prompt_marker_id.as_deref() == Some(id) {
+            return true;
+        }
+        file.last_prompt_marker_id = Some(id.to_string());
+    }
+    if let Some(host) = marker_host {
+        if host_state(file) != Host::Alive {
+            apply_host(file, host.pid.map(|pid| (pid, host.start)));
+        }
+    }
     let ts = raw_now.max(file.last_hook_ms);
     if signs_only {
         file.hook_event(ts);
     } else {
         file.prompt_submitted(ts);
     }
+    true
 }
 
 fn update<T>(path: &Path, change: impl FnOnce(&mut SessionFile) -> T) -> Option<T> {
@@ -1352,16 +1410,20 @@ fn update_within<T>(
     wait: Option<std::time::Duration>,
     change: impl FnOnce(&mut SessionFile) -> T,
 ) -> Option<T> {
-    let run = |file: &mut SessionFile| {
-        if has_prompt_marker(path) {
-            apply_prompt_marker(path, file);
-        }
-        change(file)
-    };
-    match wait {
-        Some(wait) => super::durable_capture::with_locked_json_within(path, wait, run),
-        None => with_locked_json(path, run),
-    }
+    let (_, value) = with_locked_json_then(
+        path,
+        wait,
+        |file: &mut SessionFile| {
+            let claimed = has_prompt_marker(path) && apply_prompt_marker(path, file);
+            (claimed, change(file))
+        },
+        |(claimed, _)| {
+            if *claimed {
+                let _ = std::fs::remove_file(prompt_claim_path(path));
+            }
+        },
+    )?;
+    Some(value)
 }
 
 /// Drop state files nothing has touched for a week.
@@ -1456,13 +1518,8 @@ fn host_state(file: &SessionFile) -> Host {
     }
 }
 
-/// Find the session's process again when it is unknown or gone (a resumed
-/// session runs in a new one).
-fn refresh_host(file: &mut SessionFile) {
-    if host_state(file) == Host::Alive {
-        return;
-    }
-    match host_process() {
+fn apply_host(file: &mut SessionFile, discovered: Option<(u32, Option<u64>)>) {
+    match discovered {
         Some((pid, start)) => {
             file.host_pid = Some(pid);
             file.host_start = start;
@@ -1472,6 +1529,15 @@ fn refresh_host(file: &mut SessionFile) {
             file.host_start = None;
         }
     }
+}
+
+/// Find the session's process again when it is unknown or gone (a resumed
+/// session runs in a new one).
+fn refresh_host(file: &mut SessionFile) {
+    if host_state(file) == Host::Alive {
+        return;
+    }
+    apply_host(file, host_process());
 }
 
 fn host_process() -> Option<(u32, Option<u64>)> {
@@ -1827,7 +1893,21 @@ pub(crate) fn prompt_submitted_within(input: &Value, cwd: &str, wait: Option<std
     })
     .is_some();
     if !recorded {
-        write_prompt_marker(&path, now, signs_only);
+        // Capture the host process inside the prompt hook itself (a child of
+        // the session's host) when the recorded host is missing or gone; a
+        // detached keep-alive applying the marker later cannot call
+        // `refresh_host` because its own ancestor chain is not the host.
+        let host = (host_state(&known) != Host::Alive).then(|| match host_process() {
+            Some((pid, start)) => MarkerHost {
+                pid: Some(pid),
+                start,
+            },
+            None => MarkerHost {
+                pid: None,
+                start: None,
+            },
+        });
+        write_prompt_marker_with_host(&path, now, signs_only, host);
         if !cfg!(test)
             && !known.runs.is_empty()
             && !beater_running(&path)

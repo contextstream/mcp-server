@@ -270,7 +270,7 @@ pub(crate) fn with_locked_json<S, T>(path: &Path, update: impl FnOnce(&mut S) ->
 where
     S: Default + Serialize + serde::de::DeserializeOwned,
 {
-    locked_json(path, None, update)
+    locked_json(path, None, update, |_| {})
 }
 
 /// [`with_locked_json`] for a caller with a time limit: `None`, and nothing
@@ -283,13 +283,30 @@ pub(crate) fn with_locked_json_within<S, T>(
 where
     S: Default + Serialize + serde::de::DeserializeOwned,
 {
-    locked_json(path, Some(wait), update)
+    locked_json(path, Some(wait), update, |_| {})
+}
+
+/// Read-modify-write a JSON state file under its sibling lock (waiting at most
+/// `wait`, or indefinitely when `None`), then run `after_write` only after the
+/// new state has been synced and renamed into place, while the lock is still
+/// held.
+pub(crate) fn with_locked_json_then<S, T>(
+    path: &Path,
+    wait: Option<Duration>,
+    update: impl FnOnce(&mut S) -> T,
+    after_write: impl FnOnce(&T),
+) -> Option<T>
+where
+    S: Default + Serialize + serde::de::DeserializeOwned,
+{
+    locked_json(path, wait, update, after_write)
 }
 
 fn locked_json<S, T>(
     path: &Path,
     wait: Option<Duration>,
     update: impl FnOnce(&mut S) -> T,
+    after_write: impl FnOnce(&T),
 ) -> Option<T>
 where
     S: Default + Serialize + serde::de::DeserializeOwned,
@@ -322,6 +339,8 @@ where
         .unwrap_or_default();
     let result = update(&mut state);
     write_state_atomically(path, &state).ok()?;
+    after_write(&result);
+    drop(lock);
     Some(result)
 }
 
@@ -1456,6 +1475,78 @@ mod tests {
                 Some(id.clone())
             );
         }
+    }
+
+    #[test]
+    fn with_locked_json_then_runs_after_write_under_lock_and_skips_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let lock_path = path.with_extension("lock");
+
+        let mut ran = false;
+        let out = with_locked_json_then(
+            &path,
+            None,
+            |state: &mut serde_json::Value| {
+                *state = serde_json::json!({"step": 1});
+                "ok"
+            },
+            |value| {
+                ran = true;
+                assert_eq!(*value, "ok");
+                // The written state is already visible on disk.
+                let on_disk: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                assert_eq!(on_disk, serde_json::json!({"step": 1}));
+                // The sibling lock is still exclusively held while `after_write` runs.
+                let probe = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&lock_path)
+                    .unwrap();
+                assert!(
+                    fs2::FileExt::try_lock_exclusive(&probe).is_err(),
+                    "lock must remain held during after_write"
+                );
+            },
+        );
+        assert_eq!(out, Some("ok"));
+        assert!(ran);
+
+        // Panic during `update`: `after_write` does not run and disk state is unchanged.
+        let panic_ran = std::sync::atomic::AtomicBool::new(false);
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_locked_json_then(
+                &path,
+                None,
+                |state: &mut serde_json::Value| {
+                    *state = serde_json::json!({"step": 2});
+                    panic!("abort before write");
+                },
+                |_: &()| panic_ran.store(true, std::sync::atomic::Ordering::SeqCst),
+            )
+        }));
+        assert!(crashed.is_err());
+        assert!(!panic_ran.load(std::sync::atomic::Ordering::SeqCst));
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk, serde_json::json!({"step": 1}));
+
+        // Write failure (`path` is a directory, so atomic rename fails): returns None
+        // and skips `after_write`.
+        let dir_target = dir.path().join("blocked.json");
+        std::fs::create_dir(&dir_target).unwrap();
+        let mut failed_ran = false;
+        let failed = with_locked_json_then(
+            &dir_target,
+            None,
+            |state: &mut serde_json::Value| {
+                *state = serde_json::json!({"step": 3});
+            },
+            |_| failed_ran = true,
+        );
+        assert_eq!(failed, None);
+        assert!(!failed_ran);
     }
 }
 

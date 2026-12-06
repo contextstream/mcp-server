@@ -270,7 +270,7 @@ pub(crate) fn with_locked_json<S, T>(path: &Path, update: impl FnOnce(&mut S) ->
 where
     S: Default + Serialize + serde::de::DeserializeOwned,
 {
-    locked_json(path, None, update)
+    locked_json(path, None, update, || {})
 }
 
 /// [`with_locked_json`] for a caller with a time limit: `None`, and nothing
@@ -283,13 +283,28 @@ pub(crate) fn with_locked_json_within<S, T>(
 where
     S: Default + Serialize + serde::de::DeserializeOwned,
 {
-    locked_json(path, Some(wait), update)
+    locked_json(path, Some(wait), update, || {})
+}
+
+/// [`with_locked_json`] (`wait: None`) or [`with_locked_json_within`] that
+/// runs `written` once the state is written, before the lock is let go.
+pub(crate) fn with_locked_json_then<S, T>(
+    path: &Path,
+    wait: Option<Duration>,
+    update: impl FnOnce(&mut S) -> T,
+    written: impl FnOnce(),
+) -> Option<T>
+where
+    S: Default + Serialize + serde::de::DeserializeOwned,
+{
+    locked_json(path, wait, update, written)
 }
 
 fn locked_json<S, T>(
     path: &Path,
     wait: Option<Duration>,
     update: impl FnOnce(&mut S) -> T,
+    written: impl FnOnce(),
 ) -> Option<T>
 where
     S: Default + Serialize + serde::de::DeserializeOwned,
@@ -322,6 +337,7 @@ where
         .unwrap_or_default();
     let result = update(&mut state);
     write_state_atomically(path, &state).ok()?;
+    written();
     Some(result)
 }
 

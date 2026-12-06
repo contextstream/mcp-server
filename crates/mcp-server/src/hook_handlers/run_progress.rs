@@ -81,7 +81,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::common::{self, ApiConfig};
-use super::durable_capture::{sha256_hex, state_dir, with_locked_json};
+use super::durable_capture::{sha256_hex, state_dir};
 use super::run_step_labels::step_for_tool;
 
 /// Whether the hooks report by themselves: the run that starts on a ticket
@@ -1312,22 +1312,22 @@ fn write_prompt_marker(path: &Path, now: u64, signs_only: bool) {
     let _ = std::fs::write(&marker, &bytes);
 }
 
-/// Claim and apply any deferred prompt marker while `path`'s lock is held.
-/// Renaming to a claim file before removing ensures a newer marker written
-/// concurrently is never lost.
-fn apply_prompt_marker(path: &Path, file: &mut SessionFile) {
+/// Claim and apply any deferred prompt marker while `path`'s lock is held;
+/// whether a claim was applied. The claim stays until the state that records
+/// it is written ([`update_within`]), so a claimer that dies first leaves it
+/// for the next update.
+fn apply_prompt_marker(path: &Path, file: &mut SessionFile) -> bool {
     let marker = prompt_marker_path(path);
     let claim = prompt_claim_path(path);
     let claimed = std::fs::rename(&marker, &claim).is_ok();
     if !claimed && !claim.exists() {
-        return;
+        return false;
     }
     let parsed = std::fs::read(&claim)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<PromptMarker>(&bytes).ok());
-    let _ = std::fs::remove_file(&claim);
     if file.refused {
-        return;
+        return true;
     }
     let (raw_now, signs_only) = match parsed {
         Some(record) => (record.now, record.signs_only),
@@ -1339,6 +1339,7 @@ fn apply_prompt_marker(path: &Path, file: &mut SessionFile) {
     } else {
         file.prompt_submitted(ts);
     }
+    true
 }
 
 fn update<T>(path: &Path, change: impl FnOnce(&mut SessionFile) -> T) -> Option<T> {
@@ -1352,16 +1353,19 @@ fn update_within<T>(
     wait: Option<std::time::Duration>,
     change: impl FnOnce(&mut SessionFile) -> T,
 ) -> Option<T> {
+    let claimed = std::cell::Cell::new(false);
     let run = |file: &mut SessionFile| {
         if has_prompt_marker(path) {
-            apply_prompt_marker(path, file);
+            claimed.set(apply_prompt_marker(path, file));
         }
         change(file)
     };
-    match wait {
-        Some(wait) => super::durable_capture::with_locked_json_within(path, wait, run),
-        None => with_locked_json(path, run),
-    }
+    let written = || {
+        if claimed.get() {
+            let _ = std::fs::remove_file(prompt_claim_path(path));
+        }
+    };
+    super::durable_capture::with_locked_json_then(path, wait, run, written)
 }
 
 /// Drop state files nothing has touched for a week.

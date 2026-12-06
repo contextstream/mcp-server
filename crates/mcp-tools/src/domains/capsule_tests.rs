@@ -2778,6 +2778,114 @@ async fn an_older_api_that_stores_the_schedule_is_answered_as_before() {
     );
 }
 
+// ============================================================================
+// review_credential refused for an app's token
+// ============================================================================
+
+/// The API's refusal to mint a reviewer credential for a token issued to an
+/// app (an OAuth sign-in), as it answers today.
+const APP_TOKEN_REFUSAL: &str = r#"{"success":false,"error":{"code":"app_token_not_allowed","message":"An app connected to your account can't create or read credentials or manage the account. Do this signed in to ContextStream, or with an API key.","details":{"route":"POST /capsules/:capsule_id/review/credentials"}}}"#;
+
+/// Another 403 from the same route: the capsule's project is restricted.
+const RESTRICTED_PROJECT_REFUSAL: &str = r#"{"success":false,"error":{"code":"FORBIDDEN","message":"A review credential cannot be made for a restricted project: it would open the capsule to someone outside the project's audience."}}"#;
+
+/// A minted credential (201).
+const REVIEW_CREDENTIAL_MINTED: &str = r#"{"success":true,"data":{"credential":"capsule_cred_example","credential_id":"11111111-1111-4111-8111-111111111111","capsule_id":"capsule_demo","digest":"0123456789abcdef0123456789abcdef","answer":true,"max_answers":3,"expires_at":"2026-12-08T00:00:00Z","shown_once":true}}"#;
+
+/// A hosted connection signed in through OAuth: its requests carry a bearer
+/// token issued to the app, not an API key.
+async fn run_capsule_signed_in(probe: &RequestProbe, input: Value) -> Result<ToolResult> {
+    let (tool, _session) = hosted_capsule_tool(&probe.base_url);
+    let auth = mcp_types::config::AuthOverride {
+        jwt: Some("header.payload.signature".to_string()),
+        workspace_id: Some(Uuid::new_v4()),
+        ..Default::default()
+    };
+    mcp_client::run_with_auth_override(auth, || tool.execute(input)).await
+}
+
+#[tokio::test]
+async fn review_credential_refused_for_an_apps_token_says_what_can_mint_one() {
+    // Over OAuth the API refuses to mint a reviewer credential (403
+    // app_token_not_allowed); an API key still mints one, and the tool's own
+    // reply to a review capsule's create offers this action. The refusal is
+    // answered in plain words, as a final answer.
+    let probe = RequestProbe::answering_status("403 Forbidden", APP_TOKEN_REFUSAL).await;
+    let result = run_capsule_signed_in(
+        &probe,
+        json!({"action": "review_credential", "capsule_id": "capsule_demo"}),
+    )
+    .await
+    .expect("a refusal is an answer, not a transport error");
+    assert!(result.is_error);
+    let text = text_of(&result);
+    assert!(
+        text.starts_with(
+            "Minting a reviewer credential needs an API key or your own ContextStream session."
+        ),
+        "{text}"
+    );
+    assert!(text.contains("nothing was created"), "{text}");
+    assert!(text.contains("contextstream-mcp setup"), "{text}");
+    assert!(text.contains("X-ContextStream-API-Key"), "{text}");
+    assert!(
+        !text.contains("403") && !text.to_lowercase().contains("retry"),
+        "{text}"
+    );
+    let structured = result.structured_content.clone().unwrap();
+    assert_eq!(structured["capsule_id"], "capsule_demo");
+    assert_eq!(structured["status"], "not_allowed");
+    assert_eq!(structured["created"], false);
+    // One request: a refusal is not retried.
+    let posts: Vec<String> = probe
+        .request_lines()
+        .into_iter()
+        .filter(|line| line.starts_with("POST "))
+        .collect();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert!(
+        posts[0].starts_with("POST /api/v1/capsules/capsule_demo/review/credentials "),
+        "{posts:?}"
+    );
+}
+
+#[tokio::test]
+async fn review_credential_keeps_the_apis_message_for_any_other_refusal() {
+    let probe = RequestProbe::answering_status("403 Forbidden", RESTRICTED_PROJECT_REFUSAL).await;
+    let error = run_capsule_signed_in(
+        &probe,
+        json!({"action": "review_credential", "capsule_id": "capsule_demo"}),
+    )
+    .await
+    .expect_err("another refusal stays the API's error");
+    let text = error.user_facing_message();
+    assert!(
+        text.contains("A review credential cannot be made for a restricted project"),
+        "{text}"
+    );
+    assert!(!text.contains("needs an API key"), "{text}");
+}
+
+#[tokio::test]
+async fn review_credential_minted_with_an_api_key_is_answered_as_before() {
+    let probe = RequestProbe::answering_status("201 Created", REVIEW_CREDENTIAL_MINTED).await;
+    let result = run_capsule(
+        &probe,
+        json!({"action": "review_credential", "capsule_id": "capsule_demo"}),
+    )
+    .await
+    .expect("an API key mints the credential");
+    assert!(!result.is_error);
+    let text = text_of(&result);
+    assert!(
+        text.starts_with(
+            "✓ Review credential minted · credential_id=11111111-1111-4111-8111-111111111111 · capsule=capsule_demo"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("capsule_cred_example"), "{text}");
+}
+
 #[test]
 fn schedule_list_shows_that_a_stored_schedule_never_runs() {
     let current = json!({"success": true, "data": {

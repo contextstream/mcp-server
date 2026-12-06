@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.158
 
 - **`capsule(action="review_credential")` says plainly why a connection signed in through OAuth cannot mint a reviewer credential.** ContextStream does not let a token issued to an app create credentials, and answers such a call with 403 (`app_token_not_allowed`); an API key still mints one. The tool answered with that HTTP error. It now answers that minting a reviewer credential needs an API key or your own ContextStream session, that nothing was created, and how to connect with an API key (`contextstream-mcp setup`, or the `X-ContextStream-API-Key` header on the hosted gateway), as a final answer with `status: "not_allowed"`. Any other refusal from the route, such as a restricted project, keeps the API's own message.
 

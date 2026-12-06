@@ -1360,18 +1360,6 @@ pub(crate) fn is_not_found_error(err: &Error) -> bool {
     )
 }
 
-pub(crate) async fn validate_project_for_workspace(
-    client: &ContextStreamClient,
-    workspace_id: Option<Uuid>,
-    project_id: Uuid,
-) -> Result<bool> {
-    match client.get_project_fresh(project_id).await {
-        Ok(project) => Ok(project_belongs_to_workspace(&project, workspace_id)),
-        Err(err) if is_not_found_error(&err) => Ok(false),
-        Err(err) => Err(err),
-    }
-}
-
 fn project_belongs_to_workspace(project: &Project, workspace_id: Option<Uuid>) -> bool {
     match (workspace_id, project.workspace_id) {
         (Some(expected), Some(actual)) => expected == actual,
@@ -3061,6 +3049,9 @@ impl ToolHandler for InitTool {
             }
         }
 
+        // The project this folder, the session or the caller named, when the API answered 404 for it:
+        // no project is created in its place without the user.
+        let mut project_not_found_here: Option<Uuid> = None;
         if let Some(candidate_project_id) = project_id {
             let prefetched = if project_prefetch_id == Some(candidate_project_id) {
                 match prefetched_project.take() {
@@ -3072,10 +3063,16 @@ impl ToolHandler for InitTool {
             };
             let valid_for_workspace = match prefetched {
                 Some(project) => project_belongs_to_workspace(&project, workspace_id),
-                None => {
-                    validate_project_for_workspace(&self.client, workspace_id, candidate_project_id)
-                        .await?
-                }
+                None => match self.client.get_project_fresh(candidate_project_id).await {
+                    Ok(project) => project_belongs_to_workspace(&project, workspace_id),
+                    // Gone, or one the caller may not open (the API answers both alike).
+                    Err(err) if err.is_resource_not_found() => {
+                        project_not_found_here = Some(candidate_project_id);
+                        false
+                    }
+                    Err(err) if is_not_found_error(&err) => false,
+                    Err(err) => return Err(err),
+                },
             };
             if !valid_for_workspace {
                 if project_arg.valid() == Some(candidate_project_id) {
@@ -3225,7 +3222,24 @@ impl ToolHandler for InitTool {
             )
         };
         let sent_no_repository = repository_url.is_none();
-        let skip_project_creation = if creation_withheld {
+        // A project named for this folder that the API answers 404 for (deleted, or one the caller may
+        // not open) is never replaced by a new one without the user: `skip_project_creation=false`
+        // is the caller asking for one.
+        let creation_withheld_for_missing_project =
+            project_not_found_here.is_some() && input.skip_project_creation != Some(false);
+        if let (true, Some(missing)) = (
+            creation_withheld_for_missing_project,
+            project_not_found_here,
+        ) {
+            let withheld = format!(
+                "Project {missing} was not found: it was deleted, or you no longer have access to it. No project was created in its place; pass a project_id you can open, or run init again with skip_project_creation=false to create one for this folder."
+            );
+            scope_repair_note = Some(match scope_repair_note.take() {
+                Some(note) => format!("{note} {withheld}"),
+                None => withheld,
+            });
+        }
+        let skip_project_creation = if creation_withheld || creation_withheld_for_missing_project {
             Some(true)
         } else {
             input.skip_project_creation

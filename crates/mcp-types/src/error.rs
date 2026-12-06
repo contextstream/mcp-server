@@ -137,6 +137,32 @@ impl Error {
         }
     }
 
+    /// The API router's own 404 for a path it does not have ([`RouteNotFound`]).
+    pub fn route_not_found(message: impl Into<String>) -> Self {
+        Self::Http {
+            status: 404,
+            message: message.into(),
+            code: ErrorCode::NotFound,
+            source: Some(Box::new(RouteNotFound)),
+        }
+    }
+
+    /// Whether this is the API router's own answer for a path it does not have ([`RouteNotFound`]): an endpoint
+    /// this deployment lacks, not a resource the caller may not open.
+    pub fn is_route_not_found(&self) -> bool {
+        matches!(
+            self,
+            Self::Http { status: 404, source: Some(source), .. }
+                if source.downcast_ref::<RouteNotFound>().is_some()
+        )
+    }
+
+    /// Whether this is a resource's 404: something the caller named is not there, or is one they may not open
+    /// (the API answers a project the caller may not open as it answers an unknown id), and not a missing route.
+    pub fn is_resource_not_found(&self) -> bool {
+        matches!(self, Self::Http { status: 404, .. }) && !self.is_route_not_found()
+    }
+
     /// A validation error whose reason is known where the call was refused
     /// (#490).
     pub fn refused(reason: ValidationReason, message: impl Into<String>) -> Self {
@@ -468,9 +494,40 @@ impl fmt::Display for ErrorCode {
     }
 }
 
+/// The code the API's router answers a path it does not have with, in `x-contextstream-error-code`. A 404 without it
+/// is a resource's: something named is not there, or the caller may not open it.
+pub const ROUTE_NOT_FOUND_CODE: &str = "ROUTE_NOT_FOUND";
+
+/// The source of an HTTP 404 that is the API router's own answer for a path it does not have
+/// ([`ROUTE_NOT_FOUND_CODE`]): an endpoint this deployment lacks. [`Error::is_route_not_found`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteNotFound;
+
+impl fmt::Display for RouteNotFound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the API has no such route")
+    }
+}
+
+impl std::error::Error for RouteNotFound {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The API router's own 404 for a path it lacks is told apart from a resource's 404 (something
+    /// named is not there, or the caller may not open it), which every other 404 is.
+    #[test]
+    fn the_routers_own_404_is_told_apart_from_a_resources() {
+        let route = Error::route_not_found("Endpoint not found");
+        assert!(route.is_route_not_found());
+        assert!(!route.is_resource_not_found());
+        assert_eq!(route.code(), ErrorCode::NotFound);
+        let project = Error::http(404, "Not found: Project not found");
+        assert!(project.is_resource_not_found());
+        assert!(!project.is_route_not_found());
+        assert!(!Error::http(403, "Forbidden").is_resource_not_found());
+    }
 
     #[test]
     fn a_refused_call_reads_as_a_validation_error_and_keeps_its_reason() {

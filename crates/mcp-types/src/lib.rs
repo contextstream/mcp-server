@@ -47,8 +47,8 @@ pub use config::{
     AuthOverride, Config, ConfigOverride, EdgeGeography, NearestRegion, SessionKey, TrafficClass,
 };
 pub use error::{
-    is_non_blocking_parser_error_message, AppTokenRefused, Error, ErrorCode, Result,
-    ValidationReason, APP_TOKEN_REFUSED_CODE,
+    is_non_blocking_parser_error_message, AppTokenRefused, Error, ErrorCode, Result, RouteNotFound,
+    ValidationReason, APP_TOKEN_REFUSED_CODE, ROUTE_NOT_FOUND_CODE,
 };
 pub use harness::{
     HarnessId, HarnessProfile, HarnessReadinessEvidence, HarnessReadinessStage, HookCapabilities,

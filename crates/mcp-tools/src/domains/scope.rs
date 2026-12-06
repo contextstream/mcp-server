@@ -443,6 +443,11 @@ async fn resolve_write_scope_inner(
                     }
                 }
             }
+            // A project the API answers 404 for is gone, or one the caller may not open (the API
+            // answers both alike): the write goes nowhere else without the user.
+            Err(err) if err.is_resource_not_found() => {
+                return Err(project_not_found_for_write(explicit_id));
+            }
             Err(err) if is_not_found_error(&err) || is_project_scope_error(&err) => {
                 stale_project_id = Some(explicit_id);
                 note = Some(format!(
@@ -610,6 +615,17 @@ pub async fn resolve_write_scope(
     .await
 }
 
+/// The error for a write whose project the API answers 404 for: gone, or one the caller may not
+/// open (the API answers both alike). Nothing is written, and no other project is chosen for it:
+/// the user decides where it goes.
+fn project_not_found_for_write(project_id: Uuid) -> Error {
+    Error::Validation(format!(
+        "Project {project_id} was not found: it was deleted, or you no longer have access to it. Nothing was written, \
+         and no other project was chosen for it. Pass a project_id you can open, or run init(folder_path=\"...\") \
+         to see this folder's project."
+    ))
+}
+
 pub async fn recover_write_scope_after_project_error(
     client: &ContextStreamClient,
     session: &SessionManager,
@@ -617,6 +633,23 @@ pub async fn recover_write_scope_after_project_error(
     raw_project_id: Option<&str>,
     err: Error,
 ) -> Result<ResolvedWriteScope> {
+    // A write refused with a project's 404 is never moved to another project: the project is gone,
+    // or one the caller may not open, and the user decides where the write goes.
+    if err.is_resource_not_found() {
+        return Err(
+            match parse_scope_uuid(raw_project_id, None, "project_id")
+                .ok()
+                .flatten()
+            {
+                Some(project_id) => project_not_found_for_write(project_id),
+                None => Error::Validation(format!(
+                    "This write's project was not found: it was deleted, or you no longer have access to it ({err}). \
+                     Nothing was written, and no other project was chosen for it. Run init(folder_path=\"...\") to \
+                     reconnect, or pass a project_id you can open."
+                )),
+            },
+        );
+    }
     if !is_project_scope_error(&err) {
         if is_scope_access_error(&err)
             && !scope_field_was_provided(raw_workspace_id)
@@ -1853,6 +1886,51 @@ mod tests {
         assert_eq!(scope.workspace_id, Some(task_workspace));
         assert_eq!(scope.project_id, None);
         assert_eq!(scope.note, Some(foreign_project_ignored_note(project_id)));
+    }
+
+    /// A write named for a project the API answers 404 for (gone, or one the caller may not open:
+    /// the API answers both alike) is refused, and never moved to another project.
+    #[tokio::test]
+    async fn write_scope_refuses_a_missing_explicit_project_and_moves_nothing() {
+        let missing_project_id = Uuid::new_v4();
+        let (api_url, server) = spawn_single_json_response(
+            "404 Not Found",
+            r#"{"error":{"code":"NOT_FOUND","message":"Project not found"}}"#.to_string(),
+        )
+        .await;
+        let config = mcp_types::Config {
+            api_url,
+            api_key: Some("test-key".to_string()),
+            default_workspace_id: Some(Uuid::new_v4()),
+            ..mcp_types::Config::default()
+        };
+        let client = ContextStreamClient::new(config.clone());
+        let session = SessionManager::new(client.clone(), config);
+        let missing = missing_project_id.to_string();
+        let refused = mcp_client::run_with_session_key(mcp_types::SessionKey::Local, || async {
+            resolve_write_scope(&client, &session, None, Some(&missing)).await
+        })
+        .await;
+        server.await.unwrap();
+        let message = refused
+            .expect_err("a missing project refuses the write")
+            .to_string();
+        assert!(message.contains(&missing), "{message}");
+        assert!(message.contains("Nothing was written"), "{message}");
+
+        // A write the API refused with a project's 404 is not retried in another project either.
+        let recovered = recover_write_scope_after_project_error(
+            &client,
+            &session,
+            None,
+            Some(&missing),
+            mcp_types::Error::http(404, "Not found: Project not found"),
+        )
+        .await;
+        let message = recovered
+            .expect_err("no recovery into another project")
+            .to_string();
+        assert!(message.contains("no other project was chosen"), "{message}");
     }
 
     #[tokio::test]

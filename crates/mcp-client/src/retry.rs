@@ -106,6 +106,10 @@ impl IngestFailure {
             Error::Http { status: 403, .. }
             | Error::PlanRestriction(_)
             | Error::PaymentRequired { .. } => Self::Denied,
+            // The project is gone, or one the caller may not open (the API answers both alike):
+            // denied as a 403 is, so the watcher pauses and warns instead of retrying it forever.
+            // The router's own 404 for a path it lacks is no project's answer.
+            Error::Http { status: 404, .. } if !error.is_route_not_found() => Self::Denied,
             Error::Http { status: 401, .. } | Error::MissingCredentials => Self::Unauthorized,
             Error::RateLimited { retry_after, .. } => Self::RateLimited {
                 retry_after: *retry_after,
@@ -205,6 +209,20 @@ mod tests {
         assert!(IngestFailure::Denied.halts_project());
         assert!(IngestFailure::Unauthorized.halts_project());
         assert!(IngestFailure::RateLimited { retry_after: None }.halts_project());
+    }
+
+    /// A project's 404 (gone, or one the caller may not open: the API answers both alike) pauses
+    /// the project as a 403 does; the router's own 404 for a path it lacks is no project's answer.
+    #[test]
+    fn a_project_404_is_denied_and_the_routers_own_is_not() {
+        assert_eq!(
+            IngestFailure::classify(&Error::http(404, "Not found: Project not found")),
+            IngestFailure::Denied
+        );
+        assert_eq!(
+            IngestFailure::classify(&Error::route_not_found("Endpoint not found")),
+            IngestFailure::Transient
+        );
     }
 
     #[test]

@@ -995,6 +995,35 @@ class CoachCliTest(unittest.TestCase):
         put = [e for e in Stub.log if e["method"] == "PUT"][0]
         self.assertEqual(put["body"], b"0123456789")
 
+    # -- the review's last two notes (scrub order, Retry-After's lower bound) --
+
+    def test_a_query_tail_on_our_own_link_is_never_shown(self):
+        # The link's query (an upload id, quoted with %2F) follows the link in an error's reason: the whole address goes,
+        # not the link alone with its tail left behind.
+        link = f"{self.base}/uploads/v1/tok"
+        tail = "?upload_id=tag%2FTAILMARK&part=2"
+        uploader = self.failing_uploader(link, True, urllib.error.URLError(f"proxy rejected {link}{tail}"))
+        with self.assertRaises(coach.CoachError) as raised:
+            uploader.put_whole(b"0123456789", {"Content-Type": "image/png"})
+        text = str(raised.exception)
+        self.assertIn("127.0.0.1", text)
+        for leak in ("TAILMARK", "upload_id", "%2F", "/uploads/v1/"):
+            self.assertNotIn(leak, text)
+        self.assertNotIn("TAILMARK", uploader.scrub(f"see {link}{tail} and {link}"))
+
+    def test_retry_after_is_never_negative_or_more_than_ten_seconds(self):
+        self.assertEqual(coach._retry_after({"retry-after": "-5"}, 1.0), 0.0)
+        self.assertEqual(coach._retry_after({"retry-after": "nan"}, 1.0), 0.0)
+        self.assertEqual(coach._retry_after({"retry-after": "30"}, 1.0), 10.0)
+        self.assertEqual(coach._retry_after({"retry-after": "2"}, 1.0), 2.0)
+        self.assertEqual(coach._retry_after({}, 3.0), 3.0)
+        self.route("GET", "/api/v1/coach/workflows",
+                   (503, {"Retry-After": "-5"}, {"error": {"code": "unavailable", "message": "again"}}),
+                   ok({"items": [], "total": 0, "page": 1, "per_page": 100, "total_pages": 1}, 200))
+        code, _, err = self.run_cli("list")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.sleeps, [0.0])
+
 
 if __name__ == "__main__":
     unittest.main()

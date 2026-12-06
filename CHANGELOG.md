@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **The Agent Coach Kit's upload errors never show a query left over from the upload link** (`coach.py` 0.5.1). An error's reason can hold the link with its query after it; the whole address is now taken out, not the link alone. A `Retry-After` below zero or not a number waits no time instead of failing the upload; above ten seconds it still waits ten.
+
 ## 1.0.156
 
 - **The Agent Coach Kit for Codex Cloud uploads every file to `api.contextstream.io`** (`coach.py` 0.5.0). A file over 8 MiB went to a short-lived link on the storage service's own host, which `coach.py` printed and the environment had to allow. It now goes to a link on `api.contextstream.io`, in one request up to 64 MiB and in parts of 64 MiB above that, each part sent again on its own if it fails, read from the file one part at a time. The upload sends the kit's own User-Agent and never the API key, and follows no redirect. When the API answers a link on any other host, `coach.py` still uploads there and calls it only ContextStream's file storage, in errors too. No message shows the upload link, its token or an error page; a refusal shows only the upload service's own reason. A file can be up to 500 MiB, as before.

@@ -620,12 +620,56 @@ fn declined_reasons_use_the_workers_explanation_for_exit_75() {
     );
     for frame in [
         json!({"ran": true, "exit": 75, "reason": "a command's own exit code"}),
-        json!({"ran": false, "exit": 2, "refused": "protocol error"}),
+        json!({"ran": true, "exit": 2, "refused": "a command's own exit code"}),
+        json!({"ran": false, "exit": 1, "refused": "neither 2 nor 75"}),
+        json!({"ran": false, "refused": "no exit"}),
         json!({"ran": false, "exit": 75, "refused_code": "busy", "detail": "cause only"}),
         json!({"ran": false, "exit": 75, "refused": ["busy"]}),
         json!({"ran": false, "exit": 75, "refused": " \u{1b}\n \u{7f} "}),
     ] {
         assert_eq!(declined_reason(&frame), None, "{frame}");
+    }
+}
+
+/// The gateway's refusal of a command's shape (exit 2) said only "the service
+/// declined to run it": its own words are the reason, as for exit 75.
+#[test]
+fn declined_reasons_use_the_gateways_explanation_for_exit_2() {
+    let frame = json!({
+        "type": "result", "ran": false, "exit": 2,
+        "refused": "this gateway does not run that command (a quoted argument it does not take)"
+    });
+    assert_eq!(
+        declined_reason(&frame).as_deref(),
+        Some("this gateway does not run that command (a quoted argument it does not take)")
+    );
+    assert_eq!(
+        declined_reason(&json!({"exit": 2, "reason": "not that shape"})).as_deref(),
+        Some("not that shape")
+    );
+}
+
+/// Only a refusal about the command itself is given again on the next call: exit 2, or class `repo`.
+#[test]
+fn a_refusal_is_for_the_command_only_for_its_shape_or_its_tree() {
+    for frame in [
+        json!({"ran": false, "exit": 2, "refused": "this gateway does not run that command"}),
+        json!({"ran": false, "exit": 2}),
+        json!({"ran": false, "exit": 75, "refused_class": "repo", "refused_code": "run_wrote_tree"}),
+        json!({"ran": false, "exit": 75, "refused_class": "repo", "refused_code": "command_missing"}),
+    ] {
+        assert!(refused_for_the_command(&frame), "{frame}");
+    }
+    for frame in [
+        json!({"ran": false, "exit": 75, "refused": "the repo-fddfdca1 workspace is busy"}),
+        json!({"ran": false, "exit": 75, "refused_class": "host", "refused_code": "host_disk"}),
+        json!({"ran": false, "exit": 75, "refused_class": "session", "refused": "Node 26 here"}),
+        json!({"ran": false, "exit": 75}),
+        json!({"ran": false}),
+        json!({"ran": true, "exit": 2}),
+        json!({"ran": true, "exit": 1, "refused_class": "repo"}),
+    ] {
+        assert!(!refused_for_the_command(&frame), "{frame}");
     }
 }
 

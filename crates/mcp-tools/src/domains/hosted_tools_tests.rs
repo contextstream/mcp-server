@@ -1720,6 +1720,25 @@ fn interpret_preserves_exit_75_cause_metadata_on_declined_frame() {
     assert_eq!(sc["detail"], "no such engine here (ruby)");
 }
 
+/// The gateway's refusal of a command's shape (exit 2) used to read "the service declined to run it" with its reason
+/// dropped; its reason is given now, and not as a machine that cannot match this one.
+#[test]
+fn interpret_gives_the_gateways_reason_for_a_command_it_does_not_run() {
+    let reason = "this gateway does not run that command (a quoted argument it does not take)";
+    let frame = json!({"type": "result", "ran": false, "exit": 2, "refused": reason});
+    let Streamed::NotRun(result) = interpret("check", "cargo test -- 'a b'", "", &frame) else {
+        panic!("expected Streamed::NotRun");
+    };
+    assert_eq!(
+        text_of(&result),
+        [format!("check was not run remotely: the service declined to run it ({reason}). Run it yourself: cargo test -- 'a b'")]
+    );
+    assert_eq!(
+        result.structured_content,
+        Some(json!({"ran": false, "declined_reason": reason}))
+    );
+}
+
 #[derive(Debug, Clone)]
 struct StubReq {
     method: String,

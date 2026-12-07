@@ -1730,12 +1730,13 @@ fn interpret(name: &str, command: &str, cwd: &str, frame: &Value) -> Streamed {
             ));
         };
         let explanation = frames::decline_explanation(&reason);
-        let mut result = not_run(
-            name,
-            command,
-            cwd,
-            &format!("the remote machine can't match this one ({explanation})"),
-        );
+        // Exit 2 is the gateway refusing the command as written, not a machine that differs from this one.
+        let why = if frame.get("exit").and_then(Value::as_i64) == Some(2) {
+            format!("the service declined to run it ({explanation})")
+        } else {
+            format!("the remote machine can't match this one ({explanation})")
+        };
+        let mut result = not_run(name, command, cwd, &why);
         if let Some(Value::Object(fields)) = &mut result.structured_content {
             fields.insert("declined_reason".into(), Value::String(reason));
             if frame.get("refused_code").is_some()

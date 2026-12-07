@@ -9,7 +9,8 @@
 //! just as a tool call does. Output is written as it arrives, with a first
 //! line on stderr, and the process ends with the command's own exit status.
 //! When the host declines or says a failure was its own, the command runs
-//! here after a line that says why.
+//! here after a line that says why, unless a program it needs is not
+//! installed here: then nothing runs, a line says so, and it ends with 75.
 //!
 //! A run whose stream breaks before its result is joined again when the
 //! service kept it (`mcp_tools::domains::hosted_tools::drive_run`): one line
@@ -67,6 +68,48 @@ pub struct RemoteRunReceipt {
     /// Whether the hosted run had already printed output when it was dropped.
     #[serde(default)]
     pub hosted_output_shown: bool,
+    /// Set with `ran_here_because` when the refusal was about the command
+    /// itself, so for the next day it runs here without asking the service.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept_here: bool,
+    /// Set when the command ran nowhere: the service did not run it and a
+    /// program it needs is not installed here. Its exit is [`NOT_RUN_EXIT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_run_because: Option<String>,
+}
+
+/// The exit status of a command that ran nowhere (EX_TEMPFAIL): no result of the command's own.
+const NOT_RUN_EXIT: i32 = 75;
+
+/// Why a command the service was asked to run is run here instead.
+#[derive(Debug, PartialEq)]
+struct Declined {
+    /// In words for the person.
+    reason: String,
+    /// The refusal was about the command itself (the gateway does not take it
+    /// as written, or its tree stood in the way): the next call would be
+    /// refused the same way, so for a day it is not sent again. A busy
+    /// machine, none to be had, the host's own trouble or a broken stream is
+    /// for now only, and the next call asks again.
+    for_the_command: bool,
+}
+
+impl Declined {
+    /// A reason that says nothing about the next call.
+    fn for_now(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            for_the_command: false,
+        }
+    }
+
+    /// The reason given for the service's `result` frame of a run that did not run.
+    fn of_frame(reason: String, frame: &Value) -> Self {
+        Self {
+            reason,
+            for_the_command: frames::refused_for_the_command(frame),
+        }
+    }
 }
 
 /// How a try at running the command on the service came out.
@@ -74,8 +117,8 @@ pub struct RemoteRunReceipt {
 enum Remote {
     /// The service ran it: its exit status, the line said after its output, and metadata for the receipt.
     Ran(i32, String, Option<RemoteRunReceipt>),
-    /// It was not run there, so it is run here; the reason when a call was tried.
-    Here(Option<String>),
+    /// It was not run there, so it is run here; why, when a call was tried.
+    Here(Option<Declined>),
     /// It started on the service and ended there without a result, its output already written:
     /// how it ended, and why it was not joined again when that was tried.
     Broken(String),
@@ -124,6 +167,10 @@ pub async fn run_with_verbosity(tool: Option<String>, command: String, verbose: 
             status
         }
         Remote::OutOfCredits => {
+            if let Some(program) = missing_program(&command) {
+                let reason = format!("{CREDIT_MESSAGE} {ADD_CREDITS}");
+                return not_run_here(&command, &cwd, &reason, &program, false);
+            }
             write_stderr_line(&out_of_credits_line());
             run_here_timed(&command, &cwd)
         }
@@ -135,13 +182,25 @@ pub async fn run_with_verbosity(tool: Option<String>, command: String, verbose: 
         // No hosted tool was asked (the switch is off, no account, no tool
         // takes it): the command runs as it would without ContextStream.
         Remote::Here(None) => run_here(&command, &cwd),
-        Remote::Here(Some(reason)) => {
+        Remote::Here(Some(declined)) => {
+            // A program it needs that is not installed here would end it with
+            // the shell's 127, which reads as a broken build: nothing runs.
+            if let Some(program) = missing_program(&command) {
+                return not_run_here(
+                    &command,
+                    &cwd,
+                    &declined.reason,
+                    &program,
+                    hosted_output_shown,
+                );
+            }
+            let reason = declined.reason;
             write_stderr_line(&format!(
                 "contextstream: running it here instead ({reason})"
             ));
-            // The host did not take it, or did not stand by what it ran: for a
-            // day this command is not sent again.
-            check_routing::remember(&cwd, &command, Outcome::HostRefused);
+            if let Some(outcome) = refusal_to_remember(declined.for_the_command) {
+                check_routing::remember(&cwd, &command, outcome);
+            }
             let ran = Instant::now();
             let status = run_here_timed(&command, &cwd);
             write_remote_receipt(&ran_here_receipt(
@@ -151,9 +210,63 @@ pub async fn run_with_verbosity(tool: Option<String>, command: String, verbose: 
                 ran.elapsed(),
                 &reason,
                 hosted_output_shown,
+                declined.for_the_command,
             ));
             status
         }
+    }
+}
+
+/// What a refusal leaves for the next routing decision. Only one about the
+/// command itself is remembered: for a day the command is not sent again.
+/// After a busy machine, none to be had, the host's own trouble or a broken
+/// stream, nothing is kept, and the next call (the hook's too) asks again.
+fn refusal_to_remember(for_the_command: bool) -> Option<Outcome> {
+    for_the_command.then_some(Outcome::HostRefused)
+}
+
+/// End a command the service did not run, without running it here: a program
+/// it needs is not installed here. Nothing is remembered for its routing.
+fn not_run_here(
+    command: &str,
+    cwd: &Path,
+    reason: &str,
+    program: &str,
+    hosted_output_shown: bool,
+) -> i32 {
+    let receipt = not_run_receipt(command, cwd, reason, program, hosted_output_shown);
+    if let Some(why) = receipt.not_run_because.as_deref() {
+        write_stderr_line(&format!("contextstream: not run: {why}"));
+    }
+    write_remote_receipt(&receipt);
+    NOT_RUN_EXIT
+}
+
+/// The receipt of a command that ran nowhere: the service did not run it, and
+/// `program`, which it needs, is not installed here.
+fn not_run_receipt(
+    command: &str,
+    cwd: &Path,
+    reason: &str,
+    program: &str,
+    hosted_output_shown: bool,
+) -> RemoteRunReceipt {
+    let why = format!(
+        "the service declined it ({reason}), and {program} is not installed on this machine"
+    );
+    RemoteRunReceipt {
+        written_at_ms: now_unix_ms(),
+        cwd: cwd.to_string_lossy().to_string(),
+        command: command.to_string(),
+        exit: NOT_RUN_EXIT,
+        seconds: None,
+        ran_seconds: None,
+        cached: false,
+        line: format!("[not run: {why}; exit {NOT_RUN_EXIT}]"),
+        ran_here_because: None,
+        hosted_output_shown,
+        kept_here: false,
+        not_run_because: Some(why),
     }
 }
 
@@ -173,6 +286,7 @@ fn ran_here_receipt(
     took: Duration,
     reason: &str,
     hosted_output_shown: bool,
+    kept_here: bool,
 ) -> RemoteRunReceipt {
     let seconds = took.as_secs_f64();
     RemoteRunReceipt {
@@ -188,6 +302,8 @@ fn ran_here_receipt(
         ),
         ran_here_because: Some(reason.to_string()),
         hosted_output_shown,
+        kept_here,
+        not_run_because: None,
     }
 }
 
@@ -462,7 +578,11 @@ async fn try_remote_inner(
     let pending = match begin_snapshot(&session, &tool).await {
         Ok(Some(pending)) => pending,
         Ok(None) => return Remote::Here(None),
-        Err(_) => return Remote::Here(Some("this checkout could not be described".to_string())),
+        Err(_) => {
+            return Remote::Here(Some(Declined::for_now(
+                "this checkout could not be described",
+            )))
+        }
     };
     let mut arguments = serde_json::Map::new();
     arguments.insert(
@@ -487,9 +607,9 @@ async fn try_remote_inner(
                 ContentItem::Text { text } => frames::display_text(text),
                 _ => None,
             });
-            return Remote::Here(Some(
+            return Remote::Here(Some(Declined::for_now(
                 reason.unwrap_or_else(|| "the call was not taken".into()),
-            ));
+            )));
         }
     };
     if verbose {
@@ -506,11 +626,15 @@ async fn try_remote_inner(
     }
     let call = match stream_call(&data) {
         Ok(call) => call,
-        Err(message) => return Remote::Here(Some(message)),
+        Err(message) => return Remote::Here(Some(Declined::for_now(message))),
     };
     let snapshot = match pending.finish(&tool.name).await {
         Ok(snapshot) => snapshot,
-        Err(_) => return Remote::Here(Some("this checkout could not be described".to_string())),
+        Err(_) => {
+            return Remote::Here(Some(Declined::for_now(
+                "this checkout could not be described",
+            )))
+        }
     };
 
     let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
@@ -619,7 +743,7 @@ fn outcome(result: Result<Value, NoResult>, wrote: bool) -> Remote {
         Ok(frame) if frame.get("ran").and_then(Value::as_bool) == Some(true) => {
             match host_fault(&frame) {
                 // The output shown is not the verdict: the command runs here, after a last line that says why.
-                Some(said) => Remote::Here(Some(said)),
+                Some(said) => Remote::Here(Some(Declined::for_now(said))),
                 None => {
                     let exit = exit_status(&frame);
                     let summary_line = ran_line(&frame);
@@ -634,6 +758,8 @@ fn outcome(result: Result<Value, NoResult>, wrote: bool) -> Remote {
                         line: summary_line.clone(),
                         ran_here_because: None,
                         hosted_output_shown: false,
+                        kept_here: false,
+                        not_run_because: None,
                     };
                     let mut line = summary_line;
                     if exit != 0 {
@@ -646,18 +772,22 @@ fn outcome(result: Result<Value, NoResult>, wrote: bool) -> Remote {
             }
         }
         // Refused after its output was shown (mcd's checks after the run): the output does not count; it runs here.
-        Ok(frame) if wrote => Remote::Here(Some(format!(
-            "the host did not stand by the output above: {}",
-            refusal_reason(&frame)
+        Ok(frame) if wrote => Remote::Here(Some(Declined::of_frame(
+            format!(
+                "the host did not stand by the output above: {}",
+                refusal_reason(&frame)
+            ),
+            &frame,
         ))),
-        Ok(frame) => Remote::Here(Some(
+        Ok(frame) => Remote::Here(Some(Declined::of_frame(
             frames::declined_reason(&frame)
                 .map(|reason| frames::decline_explanation(&reason).to_string())
                 .unwrap_or_else(|| "the service declined to run it".to_string()),
-        )),
+            &frame,
+        ))),
         Err(failure) if failure.stopped => Remote::Stopped,
         Err(failure) if wrote => Remote::Broken(failure.how()),
-        Err(failure) => Remote::Here(Some(failure.words())),
+        Err(failure) => Remote::Here(Some(Declined::for_now(failure.words()))),
     }
 }
 
@@ -897,6 +1027,9 @@ fn take_shell_word(input: &str) -> Option<(String, &str)> {
 /// Format a concise user-facing banner for Claude Code's `systemMessage` field
 /// (shown outside collapsed Bash output).
 pub(crate) fn format_user_notice(receipt: &RemoteRunReceipt) -> String {
+    if let Some(why) = receipt.not_run_because.as_deref() {
+        return format!("MachineStream: not run: {why} (exit {})", receipt.exit);
+    }
     if let Some(reason) = receipt.ran_here_because.as_deref() {
         return format!(
             "MachineStream: not used ({reason}); ran here (exit {})",
@@ -1008,14 +1141,30 @@ pub(crate) fn remote_run_hook_feedback_in(
         let ran_here: Vec<String> = receipts
             .iter()
             .filter_map(|receipt| {
+                if let Some(why) = receipt.not_run_because.as_deref() {
+                    let shown = if receipt.hosted_output_shown {
+                        " The output holds what the hosted run printed before it was dropped: it does not count."
+                    } else {
+                        ""
+                    };
+                    return Some(format!(
+                        "`{}` was not run, neither by the hosted runner nor on this machine: {why}. Nothing ran, so its exit {} is not a build or test result.{shown}",
+                        receipt.command, receipt.exit
+                    ));
+                }
                 let reason = receipt.ran_here_because.as_deref()?;
                 let shown = if receipt.hosted_output_shown {
                     " The output holds what the hosted run printed before it was dropped, then the run on this machine: only the later part counts."
                 } else {
                     ""
                 };
+                let next = if receipt.kept_here {
+                    "This command will run here for the next day; do not run it again to check."
+                } else {
+                    "Its result stands; do not run it again to check."
+                };
                 Some(format!(
-                    "The hosted runner did not complete `{}` ({reason}), so it ran on this machine instead: exit {}.{shown} This command will run here for the next day; do not run it again to check.",
+                    "The hosted runner did not complete `{}` ({reason}), so it ran on this machine instead: exit {}.{shown} {next}",
                     receipt.command, receipt.exit
                 ))
             })
@@ -1042,6 +1191,386 @@ pub(crate) fn remote_run_hook_feedback_in(
     let trimmed = line.trim_start_matches('[').trim_end_matches(']').trim();
     let user_msg = format!("MachineStream: {trimmed}");
     Some((user_msg, None))
+}
+
+/// The first program `command` would run that is not installed here, when
+/// that can be told with confidence. `None` when every program it runs is
+/// here, and when the line is beyond a simple reading of it: then it runs here
+/// as it always did. Not on Windows, where it runs with cmd.
+fn missing_program(command: &str) -> Option<String> {
+    if cfg!(windows) {
+        return None;
+    }
+    // bash reads functions from these before the command, and a name may be one of them.
+    if std::env::var_os("BASH_ENV").is_some_and(|value| !value.is_empty())
+        || std::env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with("BASH_FUNC_"))
+    {
+        return None;
+    }
+    missing_program_in(command, std::env::var_os("PATH").as_deref())
+}
+
+/// [`missing_program`], with `PATH` given: every step of the line must be
+/// read, or nothing is said.
+fn missing_program_in(command: &str, path_var: Option<&std::ffi::OsStr>) -> Option<String> {
+    let mut programs = Vec::new();
+    for step in shell_steps(command)? {
+        programs.extend(step_programs(&step)?);
+    }
+    programs
+        .into_iter()
+        .find(|program| !installed_here(program, path_var))
+}
+
+/// Whether `program` can be run here: when it names a path, an absolute one
+/// that exists (a relative one is taken as there); else a file in a folder of
+/// `path_var`. A relative folder in `PATH`, or no `PATH`, is taken as holding it.
+fn installed_here(program: &str, path_var: Option<&std::ffi::OsStr>) -> bool {
+    if program.contains('/') {
+        let path = Path::new(program);
+        return !path.is_absolute() || path.exists();
+    }
+    let Some(path_var) = path_var else {
+        return true;
+    };
+    std::env::split_paths(path_var)
+        .any(|folder| !folder.is_absolute() || folder.join(program).is_file())
+}
+
+/// bash's builtins: a step that starts with one runs no program by its name.
+const SHELL_BUILTINS: &[&str] = &[
+    ":",
+    ".",
+    "[",
+    "alias",
+    "bg",
+    "bind",
+    "break",
+    "builtin",
+    "caller",
+    "cd",
+    "command",
+    "compgen",
+    "complete",
+    "compopt",
+    "continue",
+    "declare",
+    "dirs",
+    "disown",
+    "echo",
+    "enable",
+    "eval",
+    "exec",
+    "exit",
+    "export",
+    "false",
+    "fc",
+    "fg",
+    "getopts",
+    "hash",
+    "help",
+    "history",
+    "jobs",
+    "kill",
+    "let",
+    "local",
+    "logout",
+    "mapfile",
+    "popd",
+    "printf",
+    "pushd",
+    "pwd",
+    "read",
+    "readarray",
+    "readonly",
+    "return",
+    "set",
+    "shift",
+    "shopt",
+    "source",
+    "suspend",
+    "test",
+    "times",
+    "trap",
+    "true",
+    "type",
+    "typeset",
+    "ulimit",
+    "umask",
+    "unalias",
+    "unset",
+    "wait",
+];
+
+/// bash's reserved words: a step that starts with one is beyond this reading.
+const SHELL_KEYWORDS: &[&str] = &[
+    "!", "[[", "]]", "{", "}", "case", "coproc", "do", "done", "elif", "else", "esac", "fi", "for",
+    "function", "if", "in", "select", "then", "time", "until", "while",
+];
+
+/// A word of a command line, as the shell reads it.
+#[derive(Debug, Default)]
+struct ShellWord {
+    /// Its text, its quotes taken off.
+    text: String,
+    /// The shell could make something else of it: a `$`, a glob, a brace, a leading `~`.
+    expands: bool,
+    /// A quote or an escape was met in it.
+    quoted: bool,
+    /// The bytes of `text` before its first quote or escape: an assignment's `=` is among them.
+    bare: usize,
+}
+
+impl ShellWord {
+    /// `NAME=value` (or `NAME+=value`), its name and `=` unquoted.
+    fn is_assignment(&self) -> bool {
+        self.text[..self.bare]
+            .split_once('=')
+            .is_some_and(|(name, _)| {
+                let name = name.strip_suffix('+').unwrap_or(name);
+                name.bytes()
+                    .next()
+                    .is_some_and(|first| !first.is_ascii_digit())
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            })
+    }
+}
+
+/// The steps of a command line being read, and the word being read.
+#[derive(Default)]
+struct StepReader {
+    steps: Vec<Vec<ShellWord>>,
+    step: Vec<ShellWord>,
+    word: Option<ShellWord>,
+    /// A redirection was read: the next word is its target, no word of the command.
+    target: bool,
+}
+
+impl StepReader {
+    fn word(&mut self) -> &mut ShellWord {
+        self.word.get_or_insert_with(ShellWord::default)
+    }
+
+    fn push(&mut self, ch: char) {
+        let word = self.word();
+        word.text.push(ch);
+        if !word.quoted {
+            word.bare = word.text.len();
+        }
+    }
+
+    fn push_quoted(&mut self, ch: char) {
+        let word = self.word();
+        word.quoted = true;
+        word.text.push(ch);
+    }
+
+    fn end_word(&mut self) {
+        if let Some(word) = self.word.take() {
+            if !std::mem::take(&mut self.target) {
+                self.step.push(word);
+            }
+        }
+    }
+
+    fn redirect(&mut self) -> Option<()> {
+        self.end_word();
+        if self.target {
+            return None;
+        }
+        self.target = true;
+        Some(())
+    }
+
+    fn end_step(&mut self) -> Option<()> {
+        self.end_word();
+        if self.target {
+            return None;
+        }
+        let step = std::mem::take(&mut self.step);
+        if !step.is_empty() {
+            self.steps.push(step);
+        }
+        Some(())
+    }
+}
+
+/// The steps of a command line (what `&&`, `||`, `;`, `&`, `|` and a newline
+/// separate), each as its words, its redirections taken out. `None` for a
+/// line beyond this simple reading: a subshell, a group, a substitution, a
+/// here-document, a comment, an unclosed quote.
+fn shell_steps(line: &str) -> Option<Vec<Vec<ShellWord>>> {
+    let mut reader = StepReader::default();
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            ' ' | '\t' => reader.end_word(),
+            ';' if chars.peek() == Some(&';') => return None,
+            '\n' | ';' => reader.end_step()?,
+            '&' if chars.peek() == Some(&'>') => {
+                chars.next();
+                if chars.peek() == Some(&'>') {
+                    chars.next();
+                }
+                reader.redirect()?;
+            }
+            '&' | '|' => {
+                if matches!(
+                    (ch, chars.peek()),
+                    ('&', Some('&')) | ('|', Some('|' | '&'))
+                ) {
+                    chars.next();
+                }
+                reader.end_step()?;
+            }
+            '>' | '<' => {
+                // A descriptor's number just before it is the redirection's own.
+                if reader.word.as_ref().is_some_and(|word| {
+                    !word.quoted
+                        && !word.text.is_empty()
+                        && word.text.bytes().all(|b| b.is_ascii_digit())
+                }) {
+                    reader.word = None;
+                }
+                match (ch, chars.peek()) {
+                    ('<', Some('<' | '(')) | ('>', Some('(')) => return None,
+                    ('>', Some('>' | '&' | '|')) | ('<', Some('&' | '>')) => {
+                        chars.next();
+                    }
+                    _ => {}
+                }
+                reader.redirect()?;
+            }
+            '\'' => {
+                reader.word().quoted = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        inner => reader.push_quoted(inner),
+                    }
+                }
+            }
+            '"' => {
+                reader.word().quoted = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '`' => return None,
+                        '$' if matches!(chars.peek(), Some('(')) => return None,
+                        '$' => {
+                            reader.word().expands = true;
+                            reader.push_quoted('$');
+                        }
+                        '\\' => match chars.next()? {
+                            '\n' => {}
+                            escaped @ ('$' | '`' | '"' | '\\') => reader.push_quoted(escaped),
+                            other => {
+                                reader.push_quoted('\\');
+                                reader.push_quoted(other);
+                            }
+                        },
+                        inner => reader.push_quoted(inner),
+                    }
+                }
+            }
+            '\\' => match chars.next()? {
+                // The line goes on.
+                '\n' => {}
+                escaped => reader.push_quoted(escaped),
+            },
+            '$' if matches!(chars.peek(), Some('(' | '{' | '\'' | '"')) => return None,
+            '`' | '(' | ')' => return None,
+            '#' if reader.word.is_none() => return None,
+            '$' | '*' | '?' | '[' | '{' | '}' => {
+                reader.word().expands = true;
+                reader.push(ch);
+            }
+            '~' if reader.word.is_none() => {
+                reader.word().expands = true;
+                reader.push(ch);
+            }
+            other => reader.push(other),
+        }
+    }
+    reader.end_step()?;
+    Some(reader.steps)
+}
+
+/// The programs one step runs by name or by path: its first word after its
+/// assignments, and the command an `env` or a `timeout` in front of it runs.
+/// None for a builtin (`cd`, `echo`, `export`, ...). `None` for a step beyond
+/// this reading: a reserved word (`if`, `for`, `{`, ...), a program word the
+/// shell would expand, a wrapper's option this does not know.
+fn step_programs(words: &[ShellWord]) -> Option<Vec<String>> {
+    let mut programs = Vec::new();
+    let mut rest = words;
+    loop {
+        let start = rest.iter().take_while(|word| word.is_assignment()).count();
+        let Some((first, after)) = rest[start..].split_first() else {
+            return Some(programs);
+        };
+        let text = first.text.as_str();
+        if SHELL_KEYWORDS.contains(&text) {
+            return None;
+        }
+        if SHELL_BUILTINS.contains(&text) {
+            return Some(programs);
+        }
+        if first.expands || text.is_empty() {
+            return None;
+        }
+        programs.push(text.to_string());
+        rest = match text.rsplit('/').next().unwrap_or(text) {
+            "env" => after_env(after)?,
+            "timeout" => after_timeout(after)?,
+            _ => return Some(programs),
+        };
+    }
+}
+
+/// What `env` runs: the words after its options (its assignments are read as a step's).
+fn after_env(words: &[ShellWord]) -> Option<&[ShellWord]> {
+    let mut rest = words;
+    while let Some((word, after)) = rest.split_first() {
+        match word.text.as_str() {
+            "-i" | "--ignore-environment" | "-" => rest = after,
+            "-u" | "--unset" => rest = after.get(1..)?,
+            "--" => return Some(after),
+            option if option.starts_with("--unset=") || option.starts_with("-u") => rest = after,
+            option if option.starts_with('-') => return None,
+            _ => break,
+        }
+    }
+    Some(rest)
+}
+
+/// What `timeout` runs: the words after its options and its duration.
+fn after_timeout(words: &[ShellWord]) -> Option<&[ShellWord]> {
+    let mut rest = words;
+    loop {
+        let (word, after) = rest.split_first()?;
+        match word.text.as_str() {
+            "-k" | "-s" | "--kill-after" | "--signal" => rest = after.get(1..)?,
+            "-v" | "--verbose" | "--preserve-status" | "--foreground" => rest = after,
+            "--" => {
+                rest = after;
+                break;
+            }
+            option
+                if option.starts_with("--kill-after=")
+                    || option.starts_with("--signal=")
+                    || option.starts_with("-k")
+                    || option.starts_with("-s") =>
+            {
+                rest = after
+            }
+            option if option.starts_with('-') => return None,
+            _ => break,
+        }
+    }
+    rest.get(1..)
 }
 
 /// The shell a command runs with here, outside Windows: bash, the shell the
@@ -1146,6 +1675,11 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Why a command runs here, when that says nothing about the next call.
+    fn for_now(reason: String) -> Option<Declined> {
+        Some(Declined::for_now(reason))
+    }
+
     /// The stream of a remote run opens as soon as `stop_on_signal` returns,
     /// and a signal that comes once it is open must close it with a closing
     /// frame. Here the thread that waits for the signals does not start
@@ -1203,7 +1737,10 @@ mod tests {
         let frame = json!({"ran": true, "exit": 1, "seconds": 3.2, "environment": {
             "refused_code": "host_oom", "detail": "the host ran out of memory during the run", "stage": "after the run"}});
         match outcome(Ok(frame), true) {
-            Remote::Here(Some(said)) => {
+            Remote::Here(Some(Declined {
+                reason: said,
+                for_the_command: false,
+            })) => {
                 assert!(
                     said.starts_with("the host's fault, not your change"),
                     "{said}"
@@ -1219,7 +1756,7 @@ mod tests {
         let frame = json!({"ran": true, "exit": 1, "environment": {"refused_code": "host_disk"}});
         assert_eq!(
             outcome(Ok(frame), true),
-            Remote::Here(Some(
+            Remote::Here(for_now(
                 "the host's fault, not your change: host_disk".to_string()
             ))
         );
@@ -1227,7 +1764,7 @@ mod tests {
         let frame = json!({"ran": true, "exit": 1, "environment": {}});
         assert_eq!(
             outcome(Ok(frame), false),
-            Remote::Here(Some("the host's fault, not your change".to_string()))
+            Remote::Here(for_now("the host's fault, not your change".to_string()))
         );
     }
 
@@ -1244,14 +1781,14 @@ mod tests {
         }
         assert_eq!(
             outcome(Ok(json!({"ran": false})), true),
-            Remote::Here(Some(
+            Remote::Here(for_now(
                 "the host did not stand by the output above: the service did not finish it"
                     .to_string()
             ))
         );
         assert_eq!(
             outcome(Ok(json!({"ran": false})), false),
-            Remote::Here(Some("the service declined to run it".to_string()))
+            Remote::Here(for_now("the service declined to run it".to_string()))
         );
         let gone = NoResult {
             reason: "gone".to_string(),
@@ -1265,7 +1802,7 @@ mod tests {
         );
         assert_eq!(
             outcome(Err(gone), false),
-            Remote::Here(Some("gone".to_string()))
+            Remote::Here(for_now("gone".to_string()))
         );
     }
 
@@ -1291,7 +1828,7 @@ mod tests {
         // With no output shown it runs here, as before, and the reason carries the same words.
         assert_eq!(
             outcome(Err(cut.clone()), false),
-            Remote::Here(Some(
+            Remote::Here(for_now(
                 "the connection ended before a result: the stream was cut 624 s into the call, with no closing exchange"
                     .to_string()
             ))
@@ -1331,6 +1868,7 @@ mod tests {
             Duration::from_millis(6900),
             "the host's fault, not your change: the test database is not set",
             true,
+            false,
         );
         assert_eq!(
             format_user_notice(&receipt),
@@ -1374,6 +1912,7 @@ mod tests {
             Duration::from_secs(2),
             "the service declined to run it",
             false,
+            false,
         );
         write_remote_receipt_in(tmp.path(), &quiet);
         let (_, agent) = remote_run_hook_feedback_in(
@@ -1400,7 +1939,7 @@ mod tests {
             "refused": "command not found on the check host (exit 127); the session runs it itself"});
         assert_eq!(
             outcome(Ok(frame.clone()), true),
-            Remote::Here(Some(
+            Remote::Here(for_now(
                 "the host did not stand by the output above: command not found on the check host (exit 127); \
                  the session runs it itself"
                     .to_string()
@@ -1410,7 +1949,7 @@ mod tests {
             json!({"type": "result", "ran": false, "exit": 75, "refused_code": "run_wrote_tree"});
         assert_eq!(
             outcome(Ok(frame), true),
-            Remote::Here(Some(
+            Remote::Here(for_now(
                 "the host did not stand by the output above: run_wrote_tree".to_string()
             ))
         );
@@ -1420,8 +1959,294 @@ mod tests {
                 Ok(json!({"ran": false, "exit": 75, "refused": "busy"})),
                 false
             ),
-            Remote::Here(Some("busy".to_string()))
+            Remote::Here(for_now("busy".to_string()))
         );
+    }
+
+    /// The gateway's refusal of a command's shape (exit 2) read "the service declined to run it": its own reason is
+    /// said now, and as a refusal about the command itself.
+    #[test]
+    fn a_command_the_gateway_does_not_run_says_the_gateways_reason() {
+        let reason = "this gateway does not run that command (a quoted argument it does not take)";
+        let frame = json!({"type": "result", "ran": false, "exit": 2, "refused": reason});
+        assert_eq!(
+            outcome(Ok(frame), false),
+            Remote::Here(Some(Declined {
+                reason: reason.to_string(),
+                for_the_command: true,
+            }))
+        );
+        // With no words of its own, the generic line, still about the command.
+        assert_eq!(
+            outcome(Ok(json!({"ran": false, "exit": 2})), false),
+            Remote::Here(Some(Declined {
+                reason: "the service declined to run it".to_string(),
+                for_the_command: true,
+            }))
+        );
+    }
+
+    /// A busy workspace pinned the command to this machine for a day. Only a refusal about the command itself (exit
+    /// 2, or class `repo`) is remembered; the next call asks the service again after any other, the hook's too.
+    #[test]
+    fn only_a_refusal_about_the_command_keeps_it_here_for_a_day() {
+        use mcp_client::check_routing::{decide, evidence_with, Route, Store, Why};
+        let lasting = [
+            json!({"ran": false, "exit": 2, "refused": "this gateway does not run that command"}),
+            json!({"ran": false, "exit": 75, "refused_class": "repo", "refused_code": "run_wrote_tree",
+                "refused": "the run wrote to the tree"}),
+        ];
+        let passing = [
+            json!({"ran": false, "exit": 75, "refused": "the repo-fddfdca1 workspace is busy"}),
+            json!({"ran": false, "exit": 75, "refused": "no machine could be had"}),
+            json!({"ran": false, "exit": 75, "refused_class": "host", "refused_code": "host_disk",
+                "refused": "the host's disk is full"}),
+            json!({"ran": false, "exit": 75, "refused_class": "session", "refused": "Node 26 here"}),
+        ];
+        let declined = |frame: &Value, wrote: bool| match outcome(Ok(frame.clone()), wrote) {
+            Remote::Here(Some(declined)) => declined,
+            other => panic!("{other:?}"),
+        };
+        for frame in &lasting {
+            for wrote in [false, true] {
+                assert!(declined(frame, wrote).for_the_command, "{frame} {wrote}");
+            }
+        }
+        for frame in &passing {
+            for wrote in [false, true] {
+                assert!(!declined(frame, wrote).for_the_command, "{frame} {wrote}");
+            }
+        }
+        // Nor the host's own fault, a broken stream or a call that was not taken.
+        let fault = json!({"ran": true, "exit": 1, "environment": {"refused_code": "host_oom"}});
+        assert!(!declined(&fault, true).for_the_command);
+        let cut = NoResult {
+            reason: "the connection ended before a result".to_string(),
+            ended: None,
+            not_joined: None,
+            stopped: false,
+        };
+        assert_eq!(
+            outcome(Err(cut), false),
+            Remote::Here(for_now("the connection ended before a result".to_string()))
+        );
+
+        // What the routing (the hook's) makes of each, for a command installed here and never timed.
+        let folder = tempfile::tempdir().unwrap();
+        let bin = folder.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(bin.join("make"), "").unwrap();
+        let path_var = std::env::join_paths([&bin]).unwrap();
+        let command = "make check";
+        let now = SystemTime::now();
+        let route_after = |frame: &Value| {
+            let mut store = Store::default();
+            let checkout = check_routing::checkout_key(folder.path());
+            if let Some(remembered) = refusal_to_remember(declined(frame, false).for_the_command) {
+                store.record(&checkout, command, remembered, now);
+            }
+            decide(&evidence_with(
+                &store,
+                command,
+                folder.path(),
+                Some(path_var.as_os_str()),
+                None,
+                |_| None,
+                false,
+                now,
+            ))
+        };
+        for frame in &lasting {
+            assert_eq!(
+                route_after(frame),
+                Route::Here(Why::HostRefusedIt),
+                "{frame}"
+            );
+        }
+        for frame in &passing {
+            assert!(route_after(frame).is_hosted(), "{frame}");
+        }
+    }
+
+    /// The receipt and the hook's words for a command that ran nowhere: not a build or test result.
+    #[test]
+    fn a_command_that_ran_nowhere_is_said_to_be_no_result() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cmd = "cargo check -p mcp-server";
+        let receipt = not_run_receipt(
+            cmd,
+            Path::new("/work/mcp"),
+            "the repo-fddfdca1 workspace is busy",
+            "cargo",
+            false,
+        );
+        let why = "the service declined it (the repo-fddfdca1 workspace is busy), and cargo is not installed on this machine";
+        assert_eq!(receipt.exit, NOT_RUN_EXIT);
+        assert_eq!(receipt.not_run_because.as_deref(), Some(why));
+        assert_eq!(receipt.ran_here_because, None);
+        assert_eq!(receipt.line, format!("[not run: {why}; exit 75]"));
+        assert_eq!(
+            format_user_notice(&receipt),
+            format!("MachineStream: not run: {why} (exit 75)")
+        );
+        write_remote_receipt_in(tmp.path(), &receipt);
+        let wrapped = format!("'/usr/local/bin/contextstream-mcp' run --tool 'check' -- '{cmd}'");
+        let (user, agent) = remote_run_hook_feedback_in(
+            &json!({"tool_response": {"stderr": ""}}),
+            &wrapped,
+            "/work/mcp",
+            Some(tmp.path()),
+            receipt.written_at_ms + 1_000,
+        )
+        .expect("the hook says what happened");
+        assert!(
+            user.contains("not run") && !user.contains("ran here"),
+            "{user}"
+        );
+        let agent = agent.expect("the agent is told");
+        assert!(agent.contains(why), "{agent}");
+        assert!(agent.contains("not a build or test result"), "{agent}");
+        assert!(!agent.contains("ran on this machine"), "{agent}");
+        // An older receipt, without the newer fields, is still read.
+        let old: RemoteRunReceipt = serde_json::from_value(json!({
+            "written_at_ms": 1, "cwd": "/w", "command": "c", "exit": 0, "seconds": null,
+            "ran_seconds": null, "cached": false, "line": "[ran remotely]"
+        }))
+        .unwrap();
+        assert!(!old.kept_here && old.not_run_because.is_none());
+    }
+
+    /// The hook said "this command will run here for the next day" after every refusal; only after one about the
+    /// command itself is that so.
+    #[test]
+    fn the_hook_says_the_next_day_only_when_the_command_is_kept_here() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cmd = "cargo test --workspace";
+        let wrapped = format!("'/usr/local/bin/contextstream-mcp' run --tool 'check' -- '{cmd}'");
+        for kept in [true, false] {
+            let receipt = ran_here_receipt(
+                cmd,
+                Path::new("/work/x"),
+                0,
+                Duration::from_secs(3),
+                "a reason",
+                false,
+                kept,
+            );
+            write_remote_receipt_in(tmp.path(), &receipt);
+            let (_, agent) = remote_run_hook_feedback_in(
+                &json!({}),
+                &wrapped,
+                "/work/x",
+                Some(tmp.path()),
+                receipt.written_at_ms + 1_000,
+            )
+            .unwrap();
+            let agent = agent.unwrap();
+            assert_eq!(agent.contains("for the next day"), kept, "{agent}");
+            assert!(agent.contains("do not run it again"), "{agent}");
+        }
+    }
+
+    /// A declined command whose program is not installed here (no Rust toolchain, a declined `cargo check`) ended
+    /// `cargo: command not found`, 127, as if the build were broken. The program of every step is found; a line it
+    /// cannot read with confidence says nothing, and runs here as before.
+    #[test]
+    fn the_programs_a_declined_command_needs_are_found_on_path() {
+        let folder = tempfile::tempdir().unwrap();
+        let bin = folder.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for name in ["present", "env", "timeout", "tail", "grep"] {
+            std::fs::write(bin.join(name), "").unwrap();
+        }
+        let path_var = std::env::join_paths([&bin]).unwrap();
+        let missing = |line: &str| missing_program_in(line, Some(path_var.as_os_str()));
+        let absent = Some("absent".to_string());
+
+        for line in [
+            "absent check --workspace",
+            "'absent' check",
+            "cd crates/x && absent check",
+            "RUSTFLAGS=-Dwarnings FOO='a b' absent clippy -- -D warnings",
+            "present fmt --check && absent test",
+            "present a; absent b",
+            "present a || absent b",
+            "present a & absent b",
+            "present a\nabsent b",
+            "present a \\\n  --flag && absent b",
+            "absent test 2>&1 | tail -n 20",
+            "present 2>&1 | absent",
+            ">out absent",
+            "absent >>log 2>/dev/null",
+            "absent &>log",
+            "env FOO=1 absent test",
+            "env -i -u HOME -- absent test",
+            "timeout 600 absent test",
+            "timeout -k 5 --signal=KILL 10m absent test",
+            "echo \"exit: ${PIPESTATUS[0]}\"; absent",
+        ] {
+            assert_eq!(missing(line), absent, "{line:?}");
+        }
+        assert_eq!(
+            missing("/no/such/folder/absent run"),
+            Some("/no/such/folder/absent".to_string())
+        );
+        // Every program is here, or the step runs none by its name.
+        for line in [
+            "present test",
+            "present build 2>&1 | tail -n 20",
+            "present test 2>&1 | grep -E '^(FAIL|ok)' | tail -n 40",
+            "timeout --preserve-status 60 present",
+            "env A=1 present",
+            "cd sub && export A=1 && echo hi && [ -d x ] && test -f y && present",
+            "A+=1 present",
+            "present &",
+            "./gradlew test",
+            "sub/tool run",
+            "",
+        ] {
+            assert_eq!(missing(line), None, "{line:?}");
+        }
+        // Beyond this reading: nothing is said, even with a program that is not here.
+        for line in [
+            "absent $(present)",
+            "absent `present`",
+            "absent && $(present)",
+            "(absent)",
+            "{ absent; }",
+            "f() { absent; }; f",
+            "if absent; then present; fi",
+            "for i in 1; do absent; done",
+            "case x in x) absent;; esac",
+            "[[ -f x ]] && absent",
+            "time absent",
+            "! absent",
+            "absent <<EOF\nx\nEOF",
+            "absent <<< x",
+            "absent <(present)",
+            "absent 'unclosed",
+            "absent \"unclosed",
+            "$TOOL test; absent",
+            "${TOOL} test",
+            "$'absent' x",
+            "abs* test",
+            "~/bin/absent",
+            "absent # a comment",
+            "env -S 'absent x'",
+            "timeout",
+            "present >",
+            "a=(x y) absent",
+        ] {
+            assert_eq!(missing(line), None, "{line:?}");
+        }
+        // A folder of PATH that is relative, or no PATH, may hold anything.
+        let relative =
+            std::env::join_paths([Path::new("node_modules/.bin"), bin.as_path()]).unwrap();
+        assert_eq!(
+            missing_program_in("absent", Some(relative.as_os_str())),
+            None
+        );
+        assert_eq!(missing_program_in("absent", None), None);
     }
 
     #[test]
@@ -1455,6 +2280,8 @@ mod tests {
             line: "[ran remotely: 0.8 s, verified exact-tree cache hit (previously ran in 12.9 s; identical git tree and command, no rerun needed)]".to_string(),
             ran_here_because: None,
             hosted_output_shown: false,
+            kept_here: false,
+            not_run_because: None,
         };
         write_remote_receipt_in(tmp.path(), &receipt);
 

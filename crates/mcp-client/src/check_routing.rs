@@ -14,8 +14,10 @@
 //! 1. the person forced the hosted runner: there;
 //! 2. the command's program is not installed here: there;
 //! 3. the command is a formatter: here;
-//! 4. the host declined or failed this command for its own reasons in the
-//!    last day: here;
+//! 4. the host refused this command for a reason about the command itself
+//!    (the gateway does not take it as written, or its tree stood in the
+//!    way) in the last day: here. A busy machine, none to be had or the
+//!    host's own trouble is not remembered, and the next call asks again;
 //! 5. this command was timed in both places: where it was faster;
 //! 6. timed here only: here when it took at most [`FAST_HERE`], else there;
 //! 7. timed there only: here when it was small there and the build cache
@@ -44,7 +46,7 @@ pub const FAST_HERE: Duration = Duration::from_secs(20);
 
 /// How long a timing is evidence.
 const EVIDENCE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
-/// How long a command the host declined, or failed for its own reasons, is not sent again.
+/// How long a command the host refused for a reason about the command itself is not sent again.
 const REFUSAL_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 /// How recently a build cache must have been written to count as warm.
 const WARM_CACHE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -326,7 +328,7 @@ pub struct Evidence {
     /// The command's program can be run here.
     pub installed: bool,
     pub formatter: bool,
-    /// The host declined this command, or failed it for its own reasons, lately.
+    /// The host refused this command, for a reason about the command itself, lately.
     pub refused_lately: bool,
     /// The last run of this command here.
     pub here: Option<Duration>,
@@ -479,7 +481,10 @@ pub enum Outcome {
     RanHere(Duration),
     /// The hosted runner ran it (not from its cache) and the whole call took this long.
     RanHosted(Duration),
-    /// The host declined it, or failed it for its own reasons.
+    /// The host refused it for a reason about the command itself (the gateway
+    /// does not take it as written, or its tree stood in the way): the next
+    /// call would be refused the same way. A refusal for now (a busy machine,
+    /// none to be had, the host's own trouble) is not one.
     HostRefused,
 }
 

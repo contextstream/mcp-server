@@ -129,11 +129,14 @@ fn stage_progress_from_info(frame: &Value) -> Option<Event> {
     })
 }
 
-/// The worker's explanation when it declined a run. A command that ran and
-/// exited with 75 still has its own result.
+/// The worker's explanation when it declined a run: the `refused` (or
+/// `reason`) text of a result that did not run, with exit 75 (not now: the
+/// machine is busy, none could be had, the host or the tree stood in the way)
+/// or exit 2 (the gateway does not run the command as written). A command
+/// that ran and exited with 75 or 2 still has its own result.
 pub fn declined_reason(frame: &Value) -> Option<String> {
     if frame.get("ran").and_then(Value::as_bool) == Some(true)
-        || frame.get("exit").and_then(Value::as_i64) != Some(75)
+        || !matches!(frame.get("exit").and_then(Value::as_i64), Some(2 | 75))
     {
         return None;
     }
@@ -143,6 +146,17 @@ pub fn declined_reason(frame: &Value) -> Option<String> {
             .and_then(Value::as_str)
             .and_then(display_text)
     })
+}
+
+/// Whether a result that did not run was refused for the command itself, so
+/// that asking again soon gets the same answer: the gateway does not run the
+/// command as written (exit 2), or the refusal's class is `repo` (the tree or
+/// the command stood in the way). A busy machine, no machine to be had, the
+/// host's own trouble (class `host`) or any other refusal is for now only.
+pub fn refused_for_the_command(frame: &Value) -> bool {
+    frame.get("ran").and_then(Value::as_bool) != Some(true)
+        && (frame.get("exit").and_then(Value::as_i64) == Some(2)
+            || frame.get("refused_class").and_then(Value::as_str) == Some("repo"))
 }
 
 /// Bounded, single-line text from the service for a tool result or terminal.

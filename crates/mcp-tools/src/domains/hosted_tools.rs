@@ -1372,12 +1372,25 @@ fn hello_of(
     frames::hello(call.request, snapshot.request_fields(), env, delivery)
 }
 
-/// When a call comes back for a run whose stream broke: at once, and once
-/// more two seconds later.
-const REJOIN_WAITS: [Duration; 2] = [Duration::ZERO, Duration::from_secs(2)];
-/// How long after the break a call may still come back. The service keeps a
-/// run for a minute.
-const REJOIN_WINDOW: Duration = Duration::from_secs(50);
+/// When a call comes back for a run whose stream broke, counted from the
+/// break in [`REJOIN_UNIT`]s: at once, then at 2, 5, 10, 15, 25, 35 and 45,
+/// for as long as the service keeps the run ([`REJOIN_WINDOW`]). A try that
+/// takes longer moves the next one to its own time, never later. Two tries
+/// two seconds apart were too few (ticket c965d86d, 2026-12-07): a check's
+/// stream was closed 1,274 s into the call while its machine was deep in
+/// swap. The machine's door answered 502 to both tries, and the run went on
+/// there with nobody to take its result.
+const REJOIN_AT: [u32; 8] = [0, 2, 5, 10, 15, 25, 35, 45];
+/// How long after the break a call may still come back, in
+/// [`REJOIN_UNIT`]s. The service keeps a run for a minute.
+const REJOIN_WINDOW: u32 = 50;
+/// The unit of [`REJOIN_AT`] and [`REJOIN_WINDOW`]: a second. In this
+/// crate's tests it is a fiftieth of one, so a test of a run that is given up
+/// on does not wait out the whole window.
+#[cfg(not(test))]
+const REJOIN_UNIT: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const REJOIN_UNIT: Duration = Duration::from_millis(20);
 /// How long the API is given to answer the call that comes back.
 const REJOIN_CALL_WAIT: Duration = Duration::from_secs(15);
 /// The most times one run is joined again.
@@ -1451,8 +1464,9 @@ pub struct Driven {
 /// and what this client holds of the run. A call that is answered `joined`
 /// goes on where the output stopped; `events` is told once per break
 /// ([`Event::Notice`]). A service that no longer has the run, or cannot be
-/// reached in [`REJOIN_WAITS`], ends the call as it ended before, with the
-/// reason. When `stop` is given, the socket is closed with a closing frame so
+/// reached at any of [`REJOIN_AT`] within [`REJOIN_WINDOW`], ends the call as
+/// it ended before, with the last reason and how many tries were made. When
+/// `stop` is given, the socket is closed with a closing frame so
 /// the service stops the run at once.
 pub async fn drive_run<F, Fut>(
     call: &StreamCall<'_>,
@@ -1510,16 +1524,21 @@ where
         run.join_next();
         let mut why = String::new();
         let mut next = None;
-        for wait in REJOIN_WAITS {
+        let mut tries = 0;
+        for at in REJOIN_AT {
+            let wait = (REJOIN_UNIT * at).saturating_sub(broke.elapsed());
             tokio::select! {
                 biased;
                 () = stopping.given() => return Err(stopped(failure)),
                 () = tokio::time::sleep(wait) => {}
             }
-            if broke.elapsed() >= REJOIN_WINDOW {
-                why = "the time the service keeps a run for had passed".to_string();
+            if broke.elapsed() >= REJOIN_UNIT * REJOIN_WINDOW {
+                if why.is_empty() {
+                    why = "the time the service keeps a run for had passed".to_string();
+                }
                 break;
             }
+            tries += 1;
             let answer = tokio::select! {
                 biased;
                 () = stopping.given() => return Err(stopped(failure)),
@@ -1566,6 +1585,12 @@ where
         match next {
             Some(result) => outcome = result,
             None => {
+                if tries > 1 {
+                    why = format!(
+                        "{why} ({tries} tries in {} s)",
+                        broke.elapsed().as_secs_f64().round()
+                    );
+                }
                 failure.not_joined = Some(why);
                 return Err(failure);
             }

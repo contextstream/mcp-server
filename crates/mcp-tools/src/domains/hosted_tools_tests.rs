@@ -3675,7 +3675,77 @@ async fn a_service_that_knows_nothing_of_kept_runs_ends_as_before_with_how_the_s
 }
 
 #[tokio::test]
-async fn a_run_that_cannot_be_asked_for_again_is_given_up_on_after_two_tries() {
+async fn a_run_whose_machine_does_not_answer_at_first_is_joined_at_a_later_try() {
+    // Ticket c965d86d: the machine's door answered 502 for a while after the stream was closed,
+    // and the run went on there.
+    let run = KeptRun::begin(vec![
+        vec![accepted(), kept_frame(), Step::Output("one\n"), Step::Close],
+        vec![
+            Step::Joined,
+            Step::Output("two\n"),
+            Step::Json(json!({"type": "result", "ran": true, "exit": 0, "seconds": 9.0})),
+        ],
+    ])
+    .await;
+    let call = stream_call(&run.data).unwrap();
+    let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+    let asked = std::cell::Cell::new(0);
+    let arguments = json!({"command": "run the thing"});
+    let (held, arguments) = (&run, &arguments);
+    let started = Instant::now();
+    let driven = drive_run(
+        &call,
+        &run.snapshot,
+        Delivery::Streamed,
+        events,
+        frames::Stop::never(),
+        || {
+            asked.set(asked.get() + 1);
+            let refused = asked.get() <= 3;
+            async move {
+                if refused {
+                    return Err("the worker answered 502".to_string());
+                }
+                call_api(
+                    &held.client,
+                    &held.session,
+                    &held.tool,
+                    arguments,
+                    Some(held.checkout.clone()),
+                )
+                .await
+                .map_err(|refusal| refusal.reason())
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (driven.frame["ran"].clone(), driven.frame["exit"].clone()),
+        (json!(true), json!(0))
+    );
+    assert!(driven.joined_call.is_some());
+    assert_eq!(asked.get(), 4, "three answered 502, the fourth joined");
+    assert!(
+        started.elapsed() >= REJOIN_UNIT * REJOIN_AT[3],
+        "the fourth try at its own time"
+    );
+    assert_eq!(
+        shown(&mut inbox),
+        [
+            "one\n".to_string(),
+            format!("[{REJOIN_NOTICE}]"),
+            "two\n".to_string()
+        ],
+        "one line for the break, not one for each try"
+    );
+    let sockets = run.sockets();
+    assert_eq!(sockets.len(), 2);
+    assert_eq!(sockets[1].hello["run_key"], sockets[0].hello["run_key"]);
+}
+
+#[tokio::test]
+async fn a_run_that_cannot_be_asked_for_again_is_tried_through_the_window_and_then_given_up_on() {
     let run = KeptRun::begin(vec![vec![
         accepted(),
         kept_frame(),
@@ -3700,14 +3770,22 @@ async fn a_run_that_cannot_be_asked_for_again_is_given_up_on_after_two_tries() {
     )
     .await
     .unwrap_err();
-    assert_eq!(asked.get(), 2, "at once, and once more");
-    assert!(
-        started.elapsed() >= Duration::from_secs(2),
-        "with a short wait between"
-    );
+    // Ticket c965d86d: two tries two seconds apart met a machine that could not answer for longer.
     assert_eq!(
-        failure.not_joined.as_deref(),
-        Some("the call was not taken")
+        asked.get(),
+        REJOIN_AT.len(),
+        "once at each time of the window"
+    );
+    assert!(
+        started.elapsed() >= REJOIN_UNIT * REJOIN_AT[REJOIN_AT.len() - 1],
+        "spread over the window, not at once"
+    );
+    assert!(started.elapsed() < REJOIN_UNIT * REJOIN_WINDOW + Duration::from_secs(5));
+    let not_joined = failure.not_joined.clone().unwrap();
+    assert!(
+        not_joined.starts_with("the call was not taken (8 tries in ")
+            && not_joined.ends_with(" s)"),
+        "{not_joined}"
     );
     assert_eq!(
         shown(&mut inbox),

@@ -1508,6 +1508,13 @@ fn step_programs(words: &[ShellWord]) -> Option<Vec<String>> {
     let mut rest = words;
     loop {
         let start = rest.iter().take_while(|word| word.is_assignment()).count();
+        // A step that sets its own PATH finds its program where this one does not look.
+        if rest[..start].iter().any(|word| {
+            word.text[..word.bare].starts_with("PATH=")
+                || word.text[..word.bare].starts_with("PATH+=")
+        }) {
+            return None;
+        }
         let Some((first, after)) = rest[start..].split_first() else {
             return Some(programs);
         };
@@ -2236,6 +2243,10 @@ mod tests {
             "timeout",
             "present >",
             "a=(x y) absent",
+            "PATH=/opt/tools/bin absent test",
+            "PATH+=:/opt/tools/bin absent test",
+            "env PATH=/opt/tools/bin absent test",
+            "cd x && PATH=\"/opt/tools/bin\" absent test",
         ] {
             assert_eq!(missing(line), None, "{line:?}");
         }

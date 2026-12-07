@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.160
+
+- **`contextstream-mcp run` says why the service declined a command, and no longer runs it here when its program is not installed here.**
+  - A command whose shape the hosted runner refuses (exit 2) now says `the service declined to run it (<reason>)` with the service's own reason. It used to say only that the remote machine could not match this one.
+  - A command the service did not run used to run on this machine even without its program. With no Rust toolchain here, `cargo test` ended in `cargo: command not found` (exit 127), which read as a broken build. Before running such a command here, the program of each step is looked up on `PATH`. Steps are split on `&&`, `||`, `;`, `&`, `|` and newlines; assignments, `env` and `timeout` are skipped. When a program is missing, nothing runs. One stderr line, `contextstream: not run: <why>`, says so, the receipt and the hook say the command ran nowhere, and the exit is 75, never a build or test result.
+  - A line that cannot be read with confidence still runs here as before. That covers substitutions, subshells, groups, shell keywords, here-documents, an expansion in a program word, `BASH_ENV`, exported functions, and a step that sets its own `PATH` (`PATH=/opt/tools/bin cargo test`). Windows is unchanged.
+- **Only a refusal about the command itself keeps it on this machine for a day.** Every refusal used to do that, including a busy workspace or a host with trouble of its own. Now only exit 2, or a refusal the service marks as caused by the command or the tree (`refused_class: "repo"`), is remembered. A busy workspace, no machine free, the host's own trouble, a broken stream or any other exit-75 answer is not remembered, so the next call, the hook's routing included, asks the service again. The hook's text says "for the next day" only when that is so.
+- **A prompt is never lost from live run progress when another hook holds the session's lock.** When the prompt hook's bounded wait for the run-progress lock ran out, the prompt was dropped: the session did not show as working again, and runs waiting on it did not resume. The hook now leaves a marker beside the state file. The keep-alive or the next state update applies it under the lock.
+  - A marker is claimed before it is applied, and the claim is kept until the state is written. A hook killed in between, such as by a Claude Code hook timeout, leaves the claim for the next update to apply.
+  - Each marker has an id, and the session records the last one applied, so a claim applied twice changes nothing, even after `Stop` or the session's close. Markers without an id, written by earlier versions, still apply.
+  - A marker written while the session's host is not known carries the host the prompt hook found. Applying it replaces the recorded host only when that host is no longer alive.
+
 ## 1.0.159
 
 - **A project you may not open is answered like one that does not exist, and a write or a new project never lands somewhere else because of it.** MCP now takes the API's `404` "Project not found" for a project you may not open, the same answer the API gives for an id that names nothing. Every request says it takes that answer (`X-ContextStream-Accepts: project-not-found`); until the API sends it, a project you may not open answers `403` as before.

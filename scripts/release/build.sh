@@ -86,6 +86,13 @@ case "$kind" in
       "$XWIN_SHA256" "$tools/xwin.tgz"
     tar -xzf "$tools/xwin.tgz" -C "$tools"
     export PATH="$tools:$PATH" XWIN_ACCEPT_LICENSE=1
+    # Two builds of one commit differed in the Windows binary alone (MCP 1.0.160 and 1.0.161), so a release could not
+    # be checked against its dry run. Measured on 2026-12-07: the linker writes a debug record ("RSDS", an id, the PDB's
+    # name) into .rdata, and the id is new at every link; with /Brepro alone the id and the header's timestamp become a
+    # hash of the PDB, whose content differs from build to build as well. No PDB is shipped (strip = true), so none is
+    # made: /DEBUG:NONE after rustc's own /DEBUG, and /Brepro makes the timestamp a hash of the file's own content.
+    # cargo-xwin adds its own flags to this variable.
+    export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="${CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS:+$CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS }-C link-arg=/DEBUG:NONE -C link-arg=/Brepro"
     cargo xwin build --locked --release --package mcp-server --target "$target"
     ;;
   darwin)

@@ -116,5 +116,19 @@ class DarwinBuild(unittest.TestCase):
         self.assertIn('"CARGO_TARGET_${upper}_LINKER=$tools/darwin-cc"', BUILD.read_text())
 
 
+class WindowsBuild(unittest.TestCase):
+    def test_the_windows_link_makes_no_pdb_and_is_reproducible(self):
+        """Two builds of one commit differed in the Windows binary until the link got both flags (2026-12-07): without
+        /Brepro the linker writes a new id at every link; with /Brepro and a PDB the id is a hash of the PDB, which
+        differs too. /DEBUG:NONE must come after rustc's own /DEBUG, so it is a link-arg, and before the build."""
+        lines = commands(BUILD.read_text()).splitlines()
+        flags = [n for n, line in enumerate(lines) if "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=" in line]
+        build = [n for n, line in enumerate(lines) if line.strip().startswith("cargo xwin build ")]
+        self.assertEqual((len(flags), len(build)), (1, 1))
+        self.assertLess(flags[0], build[0])
+        self.assertTrue(lines[flags[0]].strip().startswith("export "))
+        self.assertIn("-C link-arg=/DEBUG:NONE -C link-arg=/Brepro", lines[flags[0]])
+
+
 if __name__ == "__main__":
     unittest.main()

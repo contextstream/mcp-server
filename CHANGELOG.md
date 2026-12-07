@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.161
+
+- **`contextstream-mcp run` keeps trying to join a remote run whose stream broke, for as long as the service keeps it.** When the stream of a kept run broke, the client asked to join it again twice, at once and two seconds later. If the remote machine could not answer in those two seconds, as when it was busy swapping during a large build, the call ended with `the run could not be joined again`, while the run went on remotely with nobody to take its result. The client now asks at 0, 2, 5, 10, 15, 25, 35 and 45 seconds after the break, within the 50 seconds the service keeps a run, and stops at once when the service says it no longer has the run. When no try joins, the reason names the last answer and how many tries were made, for example `the worker answered 502 (8 tries in 45 s)`.
+- **`contextstream-mcp run` keeps the remote result when the program the host lacks is missing here too.** The service reads a failed run's output for a program the host does not have and, when it finds one, says the failure was the host's, so the client ran the command again here. A test suite that runs a missing program on purpose (`bash: no-such-command-here-x: command not found`) therefore made a `cargo test` whose real failure was another test's run again here, on a machine without cargo, and end with 127 instead of the remote exit 101 and its failing test. When the named program is not on this machine's `PATH` either, the remote result and its exit now stand.
+
 ## 1.0.160
 
 - **`contextstream-mcp run` says why the service declined a command, and no longer runs it here when its program is not installed here.**

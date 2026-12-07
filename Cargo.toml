@@ -111,6 +111,14 @@ wiremock = "0.6"
 tempfile = "3.14"
 fake = { version = "5.1", features = ["derive"] }
 
+# Dev and test builds keep file and line for backtraces and drop the rest of the debug info. With full debug info
+# the workspace's 84 test executables need more than the 50 GB a MachineStream machine has for a workspace (the full
+# suite ended "the host ran out of disk"); with line tables the whole target directory is 8.9 GB and
+# `cargo test --workspace` passes there (measured 2026-12-07). For a debugger session with variables:
+# CARGO_PROFILE_DEV_DEBUG=2.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 lto = true
 codegen-units = 1

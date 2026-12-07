@@ -11,6 +11,7 @@
   - A marker is claimed before it is applied, and the claim is kept until the state is written. A hook killed in between, such as by a Claude Code hook timeout, leaves the claim for the next update to apply.
   - Each marker has an id, and the session records the last one applied, so a claim applied twice changes nothing, even after `Stop` or the session's close. Markers without an id, written by earlier versions, still apply.
   - A marker written while the session's host is not known carries the host the prompt hook found. Applying it replaces the recorded host only when that host is no longer alive.
+- **`serde_json` 1.0.157.** It fixes RUSTSEC-2026-0649: a `RawValue` read from a `Map` of untrusted data could hold more than one JSON value. 1.0.154 was locked before.
 
 ## 1.0.159
 

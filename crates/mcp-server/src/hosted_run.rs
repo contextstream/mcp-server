@@ -723,8 +723,12 @@ fn refusal_reason(frame: &Value) -> String {
 }
 
 /// What the host says when a run's failure was its own (mcd's `environment` on the result): its detail, else its code.
+/// None when the host names a program it lacks that this machine lacks too ([`missing_here_too`]).
 fn host_fault(frame: &Value) -> Option<String> {
     let cause = frame.get("environment").filter(|cause| cause.is_object())?;
+    if missing_here_too(cause, std::env::var_os("PATH").as_deref()) {
+        return None;
+    }
     let reason = ["detail", "refused_code"].into_iter().find_map(|key| {
         cause
             .get(key)
@@ -735,6 +739,32 @@ fn host_fault(frame: &Value) -> Option<String> {
         Some(why) => format!("the host's fault, not your change: {why}"),
         None => "the host's fault, not your change".to_string(),
     })
+}
+
+/// Whether the host's cause is a program it lacks (`command_missing`, "<name> is not on the host") that is not
+/// installed here either. Running the command here would then meet the same gap, so the host's result stands. The
+/// host finds such a name in the output of a failed run. A test suite that runs a missing program on purpose
+/// ("bash: no-such-command-here-x: command not found") made a cargo test whose real failure was another test's run
+/// here, on a machine with no cargo, and end with 127. On Windows, where names carry extensions, the host's word is
+/// taken as before.
+fn missing_here_too(cause: &Value, path_var: Option<&std::ffi::OsStr>) -> bool {
+    if cfg!(windows) || cause.get("refused_code").and_then(Value::as_str) != Some("command_missing")
+    {
+        return false;
+    }
+    let Some(name) = cause
+        .get("detail")
+        .and_then(Value::as_str)
+        .and_then(|detail| detail.strip_suffix(" is not on the host"))
+    else {
+        return false;
+    };
+    let plain = !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'));
+    plain && path_var.is_some() && !installed_here(name, path_var)
 }
 
 /// What the service's `result` frame (or the reason there is none) comes to, and whether output was already written.
@@ -1773,6 +1803,46 @@ mod tests {
             outcome(Ok(frame), false),
             Remote::Here(for_now("the host's fault, not your change".to_string()))
         );
+    }
+
+    /// A program the host says it lacks, that this machine lacks too, is no difference between the two: the host's
+    /// result stands, and the command does not run here.
+    #[test]
+    fn a_program_missing_on_the_host_and_here_too_leaves_the_hosts_result_standing() {
+        let frame = json!({"ran": true, "exit": 101, "seconds": 27.3, "environment": {
+            "refused_code": "command_missing", "refused_class": "repo",
+            "detail": "no-such-command-here-x is not on the host"}});
+        match outcome(Ok(frame), true) {
+            Remote::Ran(101, _, _) => {}
+            other => panic!("{other:?}"),
+        }
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("jq"), "").unwrap();
+        let path = std::env::join_paths([folder.path()]).unwrap();
+        let named = |detail: &str| json!({"refused_code": "command_missing", "refused_class": "repo", "detail": detail});
+        // Here too: no difference.
+        assert!(missing_here_too(
+            &named("no-such-command-here-x is not on the host"),
+            Some(&path)
+        ));
+        // Here and not there: the host's gap, so it runs here as before.
+        assert!(!missing_here_too(
+            &named("jq is not on the host"),
+            Some(&path)
+        ));
+        // A name the host could not give, another cause, or no PATH: the host's word as before.
+        assert!(!missing_here_too(
+            &named("a tool the command needs is not on the host"),
+            Some(&path)
+        ));
+        assert!(!missing_here_too(
+            &json!({"refused_code": "host_oom", "detail": "x is not on the host"}),
+            Some(&path)
+        ));
+        assert!(!missing_here_too(
+            &named("no-such-command-here-x is not on the host"),
+            None
+        ));
     }
 
     #[test]

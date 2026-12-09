@@ -921,6 +921,10 @@ fn hook_context_body(
     if let Some(ref agent_name) = config.agent_name {
         body.insert("agent_name".to_string(), Value::String(agent_name.clone()));
     }
+    // The Agent Hub names the session by its branch when it has no name.
+    if let Some(branch) = super::git_common::branch_at(cwd) {
+        body.insert("git_branch".to_string(), Value::String(branch));
+    }
 
     body
 }
@@ -1154,6 +1158,32 @@ mod tests {
         let body = hook_context_body(&config, EditorFormat::Claude, "/repo");
         assert_eq!(body["coordination_session_id"], "api-session-7");
         assert_eq!(body["session_id"], "claude-session");
+    }
+
+    #[test]
+    fn the_prompt_hook_names_the_checkouts_branch_for_the_agent_hub() {
+        let root = tempfile::tempdir().expect("a folder");
+        std::fs::create_dir_all(root.path().join(".git")).unwrap();
+        std::fs::write(root.path().join(".git/HEAD"), "ref: refs/heads/fix/hub\n").unwrap();
+        let config = ApiConfig {
+            api_key: "key".to_string(),
+            api_url: "https://api.example".to_string(),
+            workspace_id: Some("ws".to_string()),
+            project_id: None,
+            session_id: Some("claude-session".to_string()),
+            task_summary: None,
+            coordination_session_id: None,
+            agent_name: None,
+        };
+        let body = hook_context_body(&config, EditorFormat::Claude, root.path().to_str().unwrap());
+        assert_eq!(body["git_branch"], "fix/hub");
+        let outside = tempfile::tempdir().expect("a folder");
+        let body = hook_context_body(
+            &config,
+            EditorFormat::Claude,
+            outside.path().to_str().unwrap(),
+        );
+        assert!(!body.contains_key("git_branch"));
     }
 
     #[test]

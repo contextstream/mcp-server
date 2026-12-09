@@ -10,8 +10,62 @@ use mcp_tools::domains::remote_checks::{local_languages, settings};
 use super::ui::{self, Mark};
 use super::{prompts, safe_edit, wizard};
 
+/// What a person gets, in one sentence. It promises no speed: the published recording times checks on
+/// MachineStream and has no run on a developer's machine to compare them with.
 const BENEFIT: &str =
-    "Run builds, tests and type-checks on your own warm remote machine. Slow commands can finish in a fraction of the time.";
+    "Your agent's builds, tests and type checks run on a machine kept for your account, not on this one.";
+
+/// The one number the step shows, with its date and its source: MachineStream's published recording of
+/// December 5, 2026 (`RECORDING_URL`), workload "ruff", `parallel.elapsedNs`. Four checkouts of Ruff 0.17.6, each
+/// with a one-line edit of its own, ran `cargo check --workspace --all-targets --locked` at the same time through
+/// the live service (`scale.single`: 49 crates each). The clock starts when all four are let go and stops when
+/// the last client exits. A newer recording replaces the date, the address and the number together.
+const RECORDED_ON: &str = "December 5, 2026";
+const RECORDING_URL: &str = "https://machinestream.io/benchmarks/2026-12-05.json";
+const RUFF_FOUR_AT_ONCE_NS: u64 = 13_779_110_769;
+
+fn recorded_line() -> String {
+    format!(
+        "Recorded {RECORDED_ON}: four agents each ran cargo check on Ruff (49 crates) at the same time, with an edit of their own. The last finished in {:.2} s.",
+        RUFF_FOUR_AT_ONCE_NS as f64 / 1e9
+    )
+}
+
+/// Where the answer is changed afterwards: the `remote-checks` command of this binary, and the account's own
+/// switch in the web app.
+const CHANGE_LATER: &str =
+    "Change it any time: contextstream-mcp remote-checks off, or Settings → Profile in the app.";
+
+/// How a line of the step is drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Tone {
+    Plain,
+    Muted,
+    Strong,
+}
+
+/// What the step says before it asks, in order: the recorded number, where it is published, what remote checks
+/// cost this account, and the account's balance when the API gave one.
+fn pitch(state: &RemoteChecks) -> Vec<(String, Tone)> {
+    let mut lines = vec![
+        (recorded_line(), Tone::Plain),
+        (RECORDING_URL.to_owned(), Tone::Muted),
+        (state.price_line(), Tone::Plain),
+    ];
+    lines.extend(state.balance_line().map(|balance| (balance, Tone::Strong)));
+    lines
+}
+
+/// The answers, in the order the question lists them.
+const CHOICES: [Choice; 3] = [Choice::Standard, Choice::More, Choice::Off];
+
+/// The row Enter accepts for `choice`.
+fn default_answer(choice: Choice) -> usize {
+    CHOICES
+        .iter()
+        .position(|listed| *listed == choice)
+        .unwrap_or(2)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Choice {
@@ -133,9 +187,19 @@ impl Step {
 
     pub(super) fn prompt(&mut self) -> Result<()> {
         let ui = ui::ui();
-        println!("{}{}", ui::GUTTER, self.state.price_line());
-        if let Some(balance) = self.state.balance_line() {
-            println!("{}{}", ui::GUTTER, ui.strong(&balance));
+        for (line, tone) in pitch(&self.state) {
+            for row in ui::wrap(&line, ui.card_width()) {
+                let row = match tone {
+                    Tone::Plain => row,
+                    Tone::Muted => ui.muted(&row),
+                    Tone::Strong => ui.strong(&row),
+                };
+                println!("{}{row}", ui::GUTTER);
+            }
+            // The number and its source stand apart from the price.
+            if tone == Tone::Muted {
+                println!();
+            }
         }
         let summary = self
             .project
@@ -153,14 +217,13 @@ impl Step {
             rows.push("No detected language runs remotely.".into());
         }
         println!("{}", ui.card(&rows));
-        let choices = [Choice::Standard, Choice::More, Choice::Off];
-        let selected = choices
-            .iter()
-            .position(|choice| *choice == self.choice)
-            .unwrap_or(2);
+        for row in ui::wrap(CHANGE_LATER, ui.card_width()) {
+            println!("{}{}", ui::GUTTER, ui.muted(&row));
+        }
+        let selected = default_answer(self.choice);
         let recommended = Choice::recommended(self.project.as_ref());
         let options = option_labels(self.project.as_ref(), recommended);
-        self.choice = choices[prompts::select_with_default(
+        self.choice = CHOICES[prompts::select_with_default(
             "Where should checks run?",
             &options.each_ref().map(String::as_str),
             selected,
@@ -322,7 +385,10 @@ mod tests {
     fn the_one_number_is_the_december_5_recordings_and_says_what_it_measures() {
         // https://machinestream.io/benchmarks/2026-12-05.json, workload "ruff": parallel.elapsedNs, scale.single.
         assert_eq!(RUFF_FOUR_AT_ONCE_NS, 13_779_110_769);
-        assert_eq!(RECORDING_URL, "https://machinestream.io/benchmarks/2026-12-05.json");
+        assert_eq!(
+            RECORDING_URL,
+            "https://machinestream.io/benchmarks/2026-12-05.json"
+        );
         assert_eq!(
             recorded_line(),
             "Recorded December 5, 2026: four agents each ran cargo check on Ruff (49 crates) at the same time, with an edit of their own. The last finished in 13.78 s."

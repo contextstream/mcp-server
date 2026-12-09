@@ -313,13 +313,18 @@ impl RemoteChecks {
         }
     }
 
+    /// What remote checks cost this account, as the API priced them. The line never calls remote checks free:
+    /// what is not charged is said in those words, an account the API marks `no_charge` has them included, and
+    /// an answer that carries no price is not read as a price of nothing.
     pub fn price_line(&self) -> String {
-        match &self.pricing {
-            Some(price) if !self.credits.as_ref().is_some_and(|c| c.no_charge) => format!(
-                "{} {} per 10 s of run time. Exact repeats and checks that run on your machine are free.",
+        let no_charge = self.credits.as_ref().is_some_and(|c| c.no_charge);
+        match (&self.pricing, no_charge) {
+            (_, true) => "Remote checks are included with this account.".into(),
+            (Some(price), false) => format!(
+                "{} {} per 10 s of run time. Exact repeats and checks that run on your machine are not charged.",
                 price.credits_per_10s, price.unit
             ),
-            _ => "Remote checks are free for this account.".into(),
+            (None, false) => "Remote checks use Context Credits by run time.".into(),
         }
     }
 

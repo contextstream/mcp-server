@@ -296,6 +296,80 @@ mod tests {
         assert_eq!(labels[2], "Keep checks on this machine (recommended)");
     }
 
+    /// The state the API gives an account that is charged: 20 Context Credits per 10 s, 9,400 credits left.
+    fn charged() -> RemoteChecks {
+        serde_json::from_value(serde_json::json!({
+            "tool":"check","enabled":false,"available":true,"more_engines":false,
+            "pricing":{"credits_per_10s":20,"unit":"Context Credits","billing":"run_time","free":["cache hits"]},
+            "credits":{"available":9400,"no_charge":false}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_step_says_what_you_get_in_one_plain_sentence_and_promises_no_speed() {
+        assert_eq!(
+            BENEFIT,
+            "Your agent's builds, tests and type checks run on a machine kept for your account, not on this one."
+        );
+        assert_eq!(BENEFIT.matches('.').count(), 1);
+        for word in ["fraction", "faster", "free", "warm", "instant"] {
+            assert!(!BENEFIT.to_lowercase().contains(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn the_one_number_is_the_december_5_recordings_and_says_what_it_measures() {
+        // https://machinestream.io/benchmarks/2026-12-05.json, workload "ruff": parallel.elapsedNs, scale.single.
+        assert_eq!(RUFF_FOUR_AT_ONCE_NS, 13_779_110_769);
+        assert_eq!(RECORDING_URL, "https://machinestream.io/benchmarks/2026-12-05.json");
+        assert_eq!(
+            recorded_line(),
+            "Recorded December 5, 2026: four agents each ran cargo check on Ruff (49 crates) at the same time, with an edit of their own. The last finished in 13.78 s."
+        );
+    }
+
+    #[test]
+    fn before_it_asks_the_step_gives_the_number_its_source_the_price_and_the_balance() {
+        assert_eq!(
+            pitch(&charged()),
+            [
+                (recorded_line(), Tone::Plain),
+                (RECORDING_URL.to_owned(), Tone::Muted),
+                (
+                    "20 Context Credits per 10 s of run time. Exact repeats and checks that run on your machine are not charged."
+                        .to_owned(),
+                    Tone::Plain
+                ),
+                ("You have 9,400 credits".to_owned(), Tone::Strong),
+            ]
+        );
+        // Nothing the step says before the question calls remote checks free.
+        for (line, _) in pitch(&charged()) {
+            assert!(!line.to_lowercase().contains("free"), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_step_says_where_to_change_the_answer_later() {
+        assert_eq!(
+            CHANGE_LATER,
+            "Change it any time: contextstream-mcp remote-checks off, or Settings → Profile in the app."
+        );
+    }
+
+    #[test]
+    fn the_default_answer_is_still_the_projects_recommendation() {
+        // The step does not opt anyone in: Enter accepts what the project's languages recommend, as before.
+        let mut project = ProjectLanguages::default();
+        assert_eq!(default_answer(Choice::recommended(None)), 2);
+        project.standard.push("Rust".into());
+        assert_eq!(default_answer(Choice::recommended(Some(&project))), 0);
+        project.more.push("Ruby".into());
+        assert_eq!(default_answer(Choice::recommended(Some(&project))), 1);
+        assert_eq!(CHOICES, [Choice::Standard, Choice::More, Choice::Off]);
+    }
+
     #[test]
     fn already_on_shows_only_the_projects_active_engines() {
         let mut state: RemoteChecks = serde_json::from_value(serde_json::json!({

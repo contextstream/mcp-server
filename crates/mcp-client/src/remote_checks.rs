@@ -442,6 +442,11 @@ mod tests {
         ] {
             assert!(status.contains(phrase), "{status}");
         }
+        // What is not charged is said in those words: the line never calls remote checks free.
+        assert_eq!(
+            state.price_line(),
+            "20 Context Credits per 10 s of run time. Exact repeats and checks that run on your machine are not charged."
+        );
         state.credits.as_mut().unwrap().no_charge = true;
         assert_eq!(
             state.balance_line().as_deref(),
@@ -449,14 +454,15 @@ mod tests {
         );
         assert_eq!(
             state.price_line(),
-            "Remote checks are free for this account."
+            "Remote checks are included with this account."
         );
+        // An answer with no price is not a price of nothing.
         state.credits = None;
         state.pricing = None;
         assert!(state.balance_line().is_none());
         assert_eq!(
             state.price_line(),
-            "Remote checks are free for this account."
+            "Remote checks use Context Credits by run time."
         );
     }
 

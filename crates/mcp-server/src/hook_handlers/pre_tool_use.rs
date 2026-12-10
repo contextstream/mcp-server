@@ -3452,9 +3452,16 @@ pub async fn handle() -> Result<()> {
         let is_local_discovery_tool =
             is_local_discovery_tool_during_index_wait(&tool_lower, &tool_input);
         if is_local_discovery_tool {
-            let was_already_active = prompt_state::index_wait_remaining_seconds(&cwd).is_some();
-            prompt_state::start_index_wait_window(&cwd, wait_seconds);
-            if let Some(remaining) = prompt_state::index_wait_remaining_seconds(&cwd) {
+            // The window is started (or kept) once the answer is printed: an
+            // answer never printed leaves the first call's stop for the next.
+            let (was_already_active, remaining) = prompt_state::index_wait_plan(&cwd, wait_seconds);
+            let start_window: Vec<Record> = {
+                let cwd = cwd.clone();
+                vec![Arc::new(move || {
+                    prompt_state::start_index_wait_window(&cwd, wait_seconds)
+                })]
+            };
+            if let Some(remaining) = remaining {
                 // First call in the window: emit a strong block so the agent
                 // pivots to ContextStream. Subsequent calls within the same
                 // window allow-with-context (silent steer) so the user doesn't
@@ -3464,18 +3471,18 @@ pub async fn handle() -> Result<()> {
                     let msg = format!(
                         "Project index is warming up (~{remaining}s). Use {search} — it returns committed results now and fills in as indexing completes. Use local discovery only if search itself returns nothing."
                     );
-                    emit(HookDecision::BlockWithMessage(msg))?;
+                    emit_telling(HookDecision::BlockWithMessage(msg), start_window)?;
                 } else {
-                    emit(HookDecision::AllowWithContext(format!(
+                    emit_telling(HookDecision::AllowWithContext(format!(
                         "Project index is still warming up (~{remaining}s). Run {search} first — it returns committed results now and fills in as indexing completes. Use local discovery only if search itself returns nothing."
-                    )))?;
+                    )), start_window)?;
                 }
                 return Ok(());
             }
-            emit(HookDecision::AllowWithContext(format!(
+            emit_telling(HookDecision::AllowWithContext(format!(
                 "Indexing is still catching up (~{}s elapsed). Prefer ContextStream search; use local discovery only if search itself returns nothing — don't skip ContextStream.",
                 wait_seconds
-            )))?;
+            )), start_window)?;
             return Ok(());
         }
 
@@ -3485,9 +3492,16 @@ pub async fn handle() -> Result<()> {
         if tool_lower == "bash" {
             let command = first_str(&tool_input, &["command"]).unwrap_or("").trim();
             if let Some(msg) = unindexed_shell_search_nudge(&editor, command) {
-                if prompt_state::claim_shell_search_nudge(&cwd, SHELL_SEARCH_NUDGE_COOLDOWN_SECONDS)
-                {
-                    emit(HookDecision::AllowWithContext(msg))?;
+                // The cooldown starts once the nudge is printed.
+                if prompt_state::shell_search_nudge_due(&cwd, SHELL_SEARCH_NUDGE_COOLDOWN_SECONDS) {
+                    let cwd = cwd.clone();
+                    let claim: Record = Arc::new(move || {
+                        prompt_state::claim_shell_search_nudge(
+                            &cwd,
+                            SHELL_SEARCH_NUDGE_COOLDOWN_SECONDS,
+                        );
+                    });
+                    emit_telling(HookDecision::AllowWithContext(msg), vec![claim])?;
                     return Ok(());
                 }
             }

@@ -670,47 +670,9 @@ fn answered(home: &Path, cwd: &Path, api_url: &str, input: &Value) -> Ran {
     ran
 }
 
-/// Claude Code about to call `tool` with `tool_input` in `cwd`.
-fn claude_call(cwd: &Path, session: &str, tool: &str, tool_input: Value) -> Value {
-    json!({
-        "session_id": session,
-        "hook_event_name": "PreToolUse",
-        "cwd": cwd,
-        "tool_name": tool,
-        "tool_input": tool_input,
-    })
-}
-
 fn write_json(path: &Path, value: &Value) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
-}
-
-fn read_json(path: &Path) -> Value {
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
-}
-
-/// `~/.contextstream/prompt-state.json` with the folder `cwd`'s entry.
-fn prompt_state(home: &Path, cwd: &Path, entry: Value) {
-    let mut entry = entry;
-    entry["updated_at"] = json!(chrono::Utc::now().to_rfc3339());
-    if entry.get("require_context").is_none() {
-        entry["require_context"] = json!(false);
-    }
-    write_json(
-        &home.join(".contextstream/prompt-state.json"),
-        &json!({ "workspaces": { cwd.to_str().unwrap(): entry } }),
-    );
-}
-
-/// The folder `cwd` recorded as indexed on this machine.
-fn indexed(home: &Path, cwd: &Path) {
-    write_json(
-        &home.join(".contextstream/indexed-projects.json"),
-        &json!({ "projects": { cwd.to_str().unwrap(): {
-            "indexed_at": chrono::Utc::now().to_rfc3339(),
-        } } }),
-    );
 }
 
 /// The session state file the mid-run notices keep for the host session
@@ -764,4 +726,34 @@ fn a_notice_the_hook_did_not_print_is_shown_with_a_later_call() {
     // Shown once: the call after that one has nothing to show.
     let ran = answered(home.path(), &cwd, &api_url, &call);
     assert_eq!(ran.answer(), json!({}));
+}
+
+/// The disk stalls after the hook took a notice to show: the deadline's
+/// answer carries the notice, and counts it as shown once printed.
+#[test]
+fn a_notice_the_deadline_answers_with_is_shown_once() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = work_folder(home.path());
+    let notice = "[COORDINATION] (high) from cc-qa: Rebase onto main before you push.";
+    write_json(
+        &mid_run_state(home.path(), "stalled-notice-session"),
+        &json!({
+            "last_poll_unix_ms": now_unix_ms(),
+            "checked_in_summary": true,
+            "pending": [notice],
+            "updated_at": chrono::Utc::now().to_rfc3339(),
+        }),
+    );
+    stalled_file(&home.path().join(".contextstream/prompt-state.json"));
+    let api_url = quick_api();
+    let call = claude_read(&cwd, "stalled-notice-session");
+    let ran = answered(home.path(), &cwd, &api_url, &call);
+    assert!(
+        ran.stdout.contains("Rebase onto main before you push."),
+        "the deadline answered {:?} after {:?}",
+        ran.stdout,
+        ran.took
+    );
+    let ran = answered(home.path(), &cwd, &api_url, &call);
+    assert_eq!(ran.answer(), json!({}), "shown twice");
 }

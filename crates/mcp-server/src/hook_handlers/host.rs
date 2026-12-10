@@ -510,7 +510,7 @@ pub(super) fn render(output: &HookOutput) -> Option<Option<String>> {
                 }
             }
             HostEvent::Prompt => {
-                if let Some(held) = held_text::take(host, session.as_deref()) {
+                if let Some(held) = held_text::read(host, session.as_deref()) {
                     context = Some(match context {
                         Some(own) => format!("{held}\n\n{own}"),
                         None => held,
@@ -520,6 +520,13 @@ pub(super) fn render(output: &HookOutput) -> Option<Option<String>> {
         }
     }
     Some(Some(answer_for(host, event, context.as_deref(), output)))
+}
+
+/// This process's answer is printed (`super::answer`, through which a
+/// named client's prompt answer is printed): what it carried for the client
+/// is given (the session-start text a prompt's answer took along).
+pub(super) fn answer_printed() {
+    held_text::given();
 }
 
 /// The text `output` carries for the model, with ContextStream's tools named
@@ -643,12 +650,36 @@ mod held_text {
         }
     }
 
-    /// The text kept for this session, which is then no longer kept.
-    pub(super) fn take(host: HookHost, session: Option<&str>) -> Option<String> {
+    /// The file of the text this process's answer carries, given up once
+    /// that answer is printed ([`given`]).
+    static CARRIED: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+    /// The text kept for this session. It is kept until the answer that
+    /// carries it is printed ([`given`]): an answer never printed (the
+    /// client has gone, the output fails) leaves it for the next prompt.
+    pub(super) fn read(host: HookHost, session: Option<&str>) -> Option<String> {
         let path = file(host, session?)?;
         let text = std::fs::read_to_string(&path).ok()?;
-        let _ = std::fs::remove_file(&path);
-        (!text.trim().is_empty()).then_some(text)
+        if text.trim().is_empty() {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        *CARRIED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(path);
+        Some(text)
+    }
+
+    /// The answer that carries the text [`read`] gave is printed: it is no
+    /// longer kept.
+    pub(super) fn given() {
+        let carried = CARRIED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(path) = carried {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     fn forget_old(dir: &std::path::Path) {

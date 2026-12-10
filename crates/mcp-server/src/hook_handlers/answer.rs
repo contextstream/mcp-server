@@ -134,6 +134,7 @@ fn print(answer: &Answer) -> std::io::Result<()> {
         out.write_all(line.as_bytes())?;
         out.write_all(b"\n")?;
         out.flush()?;
+        super::host::answer_printed();
     }
     if let Some(line) = answer.error_line.as_deref() {
         let mut err = std::io::stderr().lock();

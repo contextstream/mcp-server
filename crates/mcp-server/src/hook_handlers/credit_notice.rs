@@ -25,19 +25,7 @@ fn held_project(cwd: &str) -> Option<uuid::Uuid> {
     Some(super::post_tool_use::find_project_config(cwd, cwd)?.project_id)
 }
 
-/// The notice to deliver now for the checkout at `cwd`, if its project has a
-/// credit hold nobody was told about yet. Marks it told.
-pub(crate) fn take(cwd: &str) -> Option<credit_hold::CreditHold> {
-    let project_id = held_project(cwd)?;
-    credit_hold::take_unshown_notice_within(
-        &credit_hold::default_dir()?,
-        Some(project_id),
-        chrono::Utc::now(),
-        Some(LOCK_WAIT),
-    )
-}
-
-/// The notice the prompt hook would print for the checkout at `cwd`, not
+/// The notice a hook would print for the checkout at `cwd`, not
 /// yet marked told: it is marked once the answer that carries it has been
 /// printed (see [`credit_hold::UnshownNotice`]). Waits at most `wait` for the
 /// holds file's lock.
@@ -102,7 +90,7 @@ mod tests {
 
     #[test]
     fn no_working_folder_means_no_notice() {
-        assert!(take("").is_none());
-        assert!(take("   ").is_none());
+        assert!(peek("", LOCK_WAIT).is_none());
+        assert!(peek("   ", LOCK_WAIT).is_none());
     }
 }

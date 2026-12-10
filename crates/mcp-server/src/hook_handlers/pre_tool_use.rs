@@ -2713,10 +2713,11 @@ pub async fn handle() -> Result<()> {
         }
         _ => None,
     };
-    // What the answer that shows the notice records once it is printed.
-    let mut shown: Vec<Record> = Vec::new();
+    // What every answer from here on records once it is printed: that the
+    // notice it carries was shown, that the context call was let through.
+    let kept: std::cell::RefCell<Vec<Record>> = std::cell::RefCell::new(Vec::new());
     let mid_run_notice = mid_run_notice.map(|notice| {
-        shown.push(notice.printed);
+        kept.borrow_mut().push(notice.printed);
         notice.text
     });
 
@@ -2741,10 +2742,12 @@ pub async fn handle() -> Result<()> {
     };
     // Taken to show: the deadline prints it too.
     if mid_run_notice.is_some() {
-        deadline_answer(mid_run_notice.as_deref(), &shown);
+        deadline_answer(mid_run_notice.as_deref(), &kept.borrow());
     }
 
-    let emit = |decision: HookDecision| -> Result<()> {
+    // The hook's answer, `decision`, making `told` (what it tells) once it is
+    // printed, besides what every answer records.
+    let emit_telling = |decision: HookDecision, told: Vec<Record>| -> Result<()> {
         if !matches!(decision, HookDecision::BlockWithMessage(_)) && record_state_change {
             prompt_state::mark_state_changed(&cwd);
         }
@@ -2758,8 +2761,11 @@ pub async fn handle() -> Result<()> {
             }
             (None, decision) => decision,
         };
-        give(&editor, decision, shown.clone())
+        let mut records = kept.borrow().clone();
+        records.extend(told);
+        give(&editor, decision, records)
     };
+    let emit = |decision: HookDecision| emit_telling(decision, Vec::new());
 
     if is_contextstream_call {
         if let Some(msg) = team_memory_action_guard(
@@ -2830,7 +2836,12 @@ pub async fn handle() -> Result<()> {
 
         if prompt_state::is_context_required(&cwd) {
             if clears_context_gate(is_contextstream_call, &normalized_contextstream_tool) {
-                prompt_state::clear_context_required(&cwd);
+                // Cleared once an answer that lets the call go on is
+                // printed, the deadline's too.
+                let cwd = cwd.clone();
+                kept.borrow_mut()
+                    .push(Arc::new(move || prompt_state::clear_context_required(&cwd)));
+                deadline_answer(mid_run_notice.as_deref(), &kept.borrow());
                 emit_compliance(ComplianceEvent {
                     rule_key: compliance::RULE_CONTEXT_REQUIRED,
                     rule_class: RuleClass::Procedural,
@@ -2863,11 +2874,24 @@ pub async fn handle() -> Result<()> {
                 // something. Let the write proceed with a one-time nudge, and
                 // clear the gate so the reminder shows at most once per prompt
                 // rather than on every subsequent tool call this turn.
-                prompt_state::clear_context_required(&cwd);
                 // The tip text is the same every time; showing it once per
                 // editor session is enough, and repeating it on later turns
-                // only adds tokens to the conversation.
-                let show_tip = prompt_state::claim_session_context_tip(&cwd, &input);
+                // only adds tokens to the conversation. Both records are
+                // made once the answer is printed: an answer never printed
+                // leaves the tip owed and the requirement up.
+                let show_tip = prompt_state::session_context_tip_unshown(&input);
+                let mut told: Vec<Record> = Vec::new();
+                {
+                    let cwd = cwd.clone();
+                    told.push(Arc::new(move || prompt_state::clear_context_required(&cwd)));
+                }
+                if show_tip {
+                    let cwd = cwd.clone();
+                    let input = input.clone();
+                    told.push(Arc::new(move || {
+                        prompt_state::claim_session_context_tip(&cwd, &input);
+                    }));
+                }
                 let required = format!(
                     "{}(user_message=\"...\", session_id=\"session-...\")",
                     context_tool_name(&editor)
@@ -2891,9 +2915,9 @@ pub async fn handle() -> Result<()> {
                     ..Default::default()
                 });
                 if show_tip {
-                    emit(HookDecision::AllowWithContext(msg))?;
+                    emit_telling(HookDecision::AllowWithContext(msg), told)?;
                 } else {
-                    emit(HookDecision::Allow)?;
+                    emit_telling(HookDecision::Allow, told)?;
                 }
                 return Ok(());
             }

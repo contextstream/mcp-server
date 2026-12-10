@@ -40,12 +40,14 @@ pub(super) fn print_step(step: usize, title: &str, detail: &str) {
     println!();
 }
 
-/// A step's sentence as the rows printed under its title, for a card `card_width` columns wide.
-fn detail_rows(detail: &str, _card_width: usize) -> Vec<String> {
+/// A step's sentence as the rows printed under its title, for a card `card_width` columns wide. It wraps
+/// between words and ends where a card would (the card's width has the gutter in it), so a sentence longer than
+/// the terminal is not cut in the middle of a word.
+fn detail_rows(detail: &str, card_width: usize) -> Vec<String> {
     if detail.is_empty() {
         Vec::new()
     } else {
-        vec![detail.to_owned()]
+        ui::wrap(detail, card_width.saturating_sub(ui::GUTTER.len()))
     }
 }
 

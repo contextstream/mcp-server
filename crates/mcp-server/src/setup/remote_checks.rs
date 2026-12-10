@@ -24,6 +24,9 @@ const RECORDED_ON: &str = "December 5, 2026";
 const RECORDING_URL: &str = "https://machinestream.io/benchmarks/2026-12-05.json";
 const RUFF_FOUR_AT_ONCE_NS: u64 = 13_779_110_769;
 
+/// The page for a person: the film, how it works, and every number of the recording with what it measured.
+const PAGE_URL: &str = "https://contextstream.io/machinestream";
+
 fn recorded_line() -> String {
     format!(
         "Recorded {RECORDED_ON}: four agents each ran cargo check on Ruff (49 crates) at the same time, with an edit of their own. The last finished in {:.2} s.",
@@ -44,21 +47,23 @@ enum Tone {
     Strong,
 }
 
-/// What the step says before it asks, in order: the recorded number, where it is published, what remote checks
-/// cost this account, and the account's balance when the API gave one.
+/// What the step says before it asks, in order: the recorded number, where it is published, the page where it
+/// can be watched, what remote checks cost this account, and the account's balance when the API gave one.
 fn pitch(state: &RemoteChecks) -> Vec<(String, Tone)> {
     let mut lines = vec![
         (recorded_line(), Tone::Plain),
         (RECORDING_URL.to_owned(), Tone::Muted),
+        (format!("Watch it run: {PAGE_URL}"), Tone::Muted),
         (state.price_line(), Tone::Plain),
     ];
     lines.extend(state.balance_line().map(|balance| (balance, Tone::Strong)));
     lines
 }
 
-/// `text` as the rows the step prints behind the gutter, for a card `card_width` columns wide.
+/// `text` as the rows the step prints behind the gutter, for a card `card_width` columns wide. A row ends
+/// where the card below it ends: the card's width has the gutter in it (`Ui::card`), so a row has that much less.
 fn gutter_rows(text: &str, card_width: usize) -> Vec<String> {
-    ui::wrap(text, card_width)
+    ui::wrap(text, card_width.saturating_sub(ui::GUTTER.len()))
 }
 
 /// The answers, in the order the question lists them.
@@ -192,7 +197,8 @@ impl Step {
 
     pub(super) fn prompt(&mut self) -> Result<()> {
         let ui = ui::ui();
-        for (line, tone) in pitch(&self.state) {
+        let mut said = pitch(&self.state).into_iter().peekable();
+        while let Some((line, tone)) = said.next() {
             for row in gutter_rows(&line, ui.card_width()) {
                 let row = match tone {
                     Tone::Plain => row,
@@ -201,8 +207,9 @@ impl Step {
                 };
                 println!("{}{row}", ui::GUTTER);
             }
-            // The number and its source stand apart from the price.
-            if tone == Tone::Muted {
+            // The number and its two addresses stand apart from the price.
+            let next_is_muted = said.peek().is_some_and(|(_, next)| *next == Tone::Muted);
+            if tone == Tone::Muted && !next_is_muted {
                 println!();
             }
         }
@@ -407,6 +414,10 @@ mod tests {
             [
                 (recorded_line(), Tone::Plain),
                 (RECORDING_URL.to_owned(), Tone::Muted),
+                (
+                    "Watch it run: https://contextstream.io/machinestream".to_owned(),
+                    Tone::Muted
+                ),
                 (
                     "20 Context Credits per 10 s of run time. Exact repeats and checks that run on your machine are not charged."
                         .to_owned(),

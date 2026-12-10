@@ -1146,3 +1146,158 @@ fn review2_a_prompt_answered_at_once_still_reaches_the_transcript_queue() {
         "the prompt never reached the transcript queue: {missed:?}"
     );
 }
+
+// ----------------------------------------------------------------------------
+// Third round (2026-12-10): the second review's should-fixes.
+// ----------------------------------------------------------------------------
+
+/// An API that answers `/tasks/agents/auto` with automatic runs on and the
+/// Dependency Upgrader granted, and every other request at once with
+/// `context`.
+fn api_with_agents(context: &'static str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let text = String::from_utf8_lossy(&head).to_string();
+                let length = text
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0u8; length];
+                let _ = stream.read_exact(&mut body);
+                let path = text.split_whitespace().nth(1).unwrap_or_default();
+                let body = if path.contains("/tasks/agents/auto") {
+                    json!({"success": true, "data": {
+                        "auto_run": {"mcp": true, "contextcode": "off", "per_run_credit_limit": 2500},
+                        "blocked": null,
+                        "agents": [{
+                            "id": "dependency-upgrader",
+                            "name": "Dependency Upgrader",
+                            "job": "Upgrades a public GitHub repo within its semver ranges and runs its tests; when the upgrade breaks them, fixes the project's code.",
+                            "enabled": true,
+                            "scopes_ok": true,
+                            "inputs_required": ["repo_url"],
+                        }],
+                    }})
+                    .to_string()
+                } else {
+                    json!({ "data": { "context": context } }).to_string()
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    url
+}
+
+/// The agents the shared ledger (`~/.contextstream/agents-auto/ledger.json`,
+/// one per person and machine) holds as suggested.
+fn agents_suggested(home: &Path) -> Vec<String> {
+    let ledger = home.join(".contextstream/agents-auto/ledger.json");
+    std::fs::read(&ledger)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|ledger| ledger.get("suggested").and_then(Value::as_object).cloned())
+        .map(|suggested| suggested.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Review 2's should-fix S2: a ContextAgents suggestion is recorded in a
+/// ledger shared per person and workspace on the machine, and a recorded
+/// one is not suggested again for 30 minutes, in any client. Cursor's
+/// prompt answer only lets the prompt go on and Windsurf's is its exit code:
+/// a suggestion their prompt fits is never shown there, and must not be
+/// recorded, or that person's Claude Code sessions do not get it either.
+#[test]
+fn a_prompt_answer_that_carries_no_text_does_not_use_up_a_contextagents_suggestion() {
+    let home = tempfile::tempdir().unwrap();
+    let root = bound_checkout(&home.path().join("repo"));
+    git(
+        &root,
+        &["remote", "add", "origin", "https://github.com/acme/api.git"],
+    );
+    let api_url = api_with_agents("[DEADLINE_PROBE] context from the API");
+    let words = "upgrade the deps and make tests pass";
+
+    let windsurf = json!({
+        "hook_event_name": "pre_user_prompt",
+        "trajectory_id": "windsurf-session",
+        "cwd": root,
+        "prompt": words,
+    });
+    let (output, _) = hook_in(
+        home.path(),
+        &root,
+        &api_url,
+        &[],
+        "user-prompt-submit",
+        &windsurf,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        agents_suggested(home.path()).is_empty(),
+        "Windsurf's prompt printed nothing and the ledger holds {:?} as suggested",
+        agents_suggested(home.path())
+    );
+
+    let cursor = json!({
+        "hook_event_name": "beforeSubmitPrompt",
+        "conversation_id": "cursor-session",
+        "workspace_roots": [root],
+        "prompt": words,
+    });
+    let (output, _) = hook_in(
+        home.path(),
+        &root,
+        &api_url,
+        &[],
+        "user-prompt-submit",
+        &cursor,
+    );
+    assert_eq!(printed(&output), json!({ "continue": true }));
+    assert!(
+        agents_suggested(home.path()).is_empty(),
+        "Cursor's prompt answered {} and the ledger holds {:?} as suggested",
+        printed(&output),
+        agents_suggested(home.path())
+    );
+
+    // The same request in Claude Code shows the suggestion, and records it.
+    let mut claude = claude_prompt(&root, "claude-session");
+    claude["prompt"] = words.into();
+    let (output, _) = hook_in(
+        home.path(),
+        &root,
+        &api_url,
+        &[],
+        "user-prompt-submit",
+        &claude,
+    );
+    let context = context_of(&output).unwrap_or_default();
+    assert!(
+        context.contains("agent=\"dependency-upgrader\""),
+        "the Claude Code prompt was not given the suggestion: {}",
+        printed(&output)
+    );
+    assert_eq!(agents_suggested(home.path()).len(), 1);
+}

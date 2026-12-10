@@ -280,3 +280,304 @@ fn only_the_clients_that_stop_the_tool_hook_get_its_deadline() {
         );
     }
 }
+
+// ----------------------------------------------------------------------------
+// Verification gates: a block is never turned into an allow.
+// ----------------------------------------------------------------------------
+
+const WORKSPACE_ID: &str = "11111111-1111-4111-8111-111111111111";
+const PROJECT_ID: &str = "33333333-3333-4333-8333-333333333333";
+
+/// How the fake API answers the gate's receipt check.
+#[derive(Clone, Copy)]
+enum Receipts {
+    /// The tree has no passing receipt; the answer comes after this long.
+    MissingAfter(Duration),
+    /// Neither the policy nor the receipt check is ever answered.
+    Silent,
+}
+
+/// An API whose workspace requires a verified tree before a push, and whose
+/// receipt check answers as `receipts` says. Everything else is answered at
+/// once with an empty success.
+fn gate_api(receipts: Receipts) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or_default();
+                let gate_call = path.contains("/gate-policy") || path.contains("/receipts/check");
+                let body = match receipts {
+                    Receipts::Silent if gate_call => {
+                        std::thread::sleep(Duration::from_secs(60));
+                        return;
+                    }
+                    _ if path.contains("/gate-policy") => json!({"success": true, "data": {
+                        "workspace_id": WORKSPACE_ID,
+                        "project_id": PROJECT_ID,
+                        "inherited": false,
+                        "policy": {
+                            "require_verified_tree_before_push": true,
+                            "require_verified_tree_before_pr": true,
+                            "require_verified_tree_before_complete": false,
+                            "required_command_families": ["cargo test"],
+                            "receipt_ttl_secs": 3600,
+                        },
+                    }}),
+                    Receipts::MissingAfter(delay) if path.contains("/receipts/check") => {
+                        std::thread::sleep(delay);
+                        json!({"success": true, "data": {
+                            "allowed": false,
+                            "gate": "push",
+                            "gate_enabled": true,
+                            "workspace_id": WORKSPACE_ID,
+                            "project_id": PROJECT_ID,
+                            "target_tree": "0123456789abcdef0123456789abcdef01234567",
+                            "ttl_secs": 3600,
+                            "missing_command_families": ["cargo test"],
+                            "required_command_families": ["cargo test"],
+                        }})
+                    }
+                    _ => json!({ "data": {} }),
+                }
+                .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    url
+}
+
+/// A committed checkout under `home` bound to the workspace's project.
+fn bound_checkout(home: &Path) -> PathBuf {
+    let repo = home.join("repo");
+    std::fs::create_dir_all(repo.join(".contextstream")).unwrap();
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(repo.join("lib.rs"), "pub fn ready() {}\n").unwrap();
+    git(&["add", "lib.rs"]);
+    git(&["commit", "-qm", "init"]);
+    std::fs::write(
+        repo.join(".contextstream/config.json"),
+        json!({ "workspace_id": WORKSPACE_ID, "project_id": PROJECT_ID }).to_string(),
+    )
+    .unwrap();
+    repo
+}
+
+/// Claude Code about to push from `cwd`.
+fn claude_push(cwd: &Path) -> Value {
+    json!({
+        "session_id": "gate-session",
+        "hook_event_name": "PreToolUse",
+        "cwd": cwd,
+        "tool_name": "Bash",
+        "tool_input": { "command": "git push origin main" },
+    })
+}
+
+/// Cursor about to push from `cwd`.
+fn cursor_push(cwd: &Path) -> Value {
+    json!({
+        "hook_event_name": "beforeShellExecution",
+        "conversation_id": "gate-session",
+        "workspace_roots": [cwd],
+        "cwd": cwd,
+        "command": "git push origin main",
+    })
+}
+
+/// Whether the answer `ran` printed is the editor's deny with the gate's
+/// message.
+fn denied_by_the_gate(client: &str, ran: &Ran) -> bool {
+    let answer = ran.answer();
+    let (decision, message) = match client {
+        "Cursor" => (&answer["permission"], &answer["agent_message"]),
+        _ => (
+            &answer["hookSpecificOutput"]["permissionDecision"],
+            &answer["hookSpecificOutput"]["permissionDecisionReason"],
+        ),
+    };
+    decision == "deny"
+        && message
+            .as_str()
+            .is_some_and(|message| message.contains("Verification gate blocked (push)"))
+}
+
+/// The verification gate decides to block a push just before the hook's
+/// deadline, and after it: either way the hook prints the gate's block. A
+/// call that names a gate gets its deadline only once the gate has let it
+/// through, so the deadline never answers allow for a call the gate blocks.
+#[test]
+fn a_block_the_gate_decides_near_or_past_the_deadline_is_the_answer() {
+    for (when, delay) in [
+        ("just before", Duration::from_millis(600)),
+        ("past", Duration::from_millis(1_400)),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let repo = bound_checkout(home.path());
+        let api_url = gate_api(Receipts::MissingAfter(delay));
+        for (client, input) in [
+            ("Claude Code", claude_push(&repo)),
+            ("Cursor", cursor_push(&repo)),
+        ] {
+            let ran = tool_hook(
+                home.path(),
+                &repo,
+                &api_url,
+                &[(BUDGET_ENV, "800")],
+                &input,
+                Duration::from_secs(8),
+            );
+            assert_eq!(ran.exit, Some(0), "{client}: {:?}", ran.stderr);
+            assert!(
+                denied_by_the_gate(client, &ran),
+                "{client}: the gate decided its block {when} the deadline, and the hook answered {:?} after {:?}",
+                ran.stdout,
+                ran.took
+            );
+        }
+    }
+}
+
+/// The gate's API never answers. The hook does not answer for the gate at
+/// its deadline: the gate gives up at its own limit (2.5 s) and lets the
+/// call through, as it does whenever it cannot reach the API, and the hook
+/// then answers allow at once, well inside the client's 5 s.
+#[test]
+fn a_gate_that_cannot_decide_lets_the_call_through_at_its_own_limit() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = bound_checkout(home.path());
+    let api_url = gate_api(Receipts::Silent);
+    for (client, input, allow) in [
+        ("Claude Code", claude_push(&repo), json!({})),
+        (
+            "Cursor",
+            cursor_push(&repo),
+            json!({ "permission": "allow" }),
+        ),
+    ] {
+        let ran = tool_hook(
+            home.path(),
+            &repo,
+            &api_url,
+            &[(BUDGET_ENV, "800")],
+            &input,
+            Duration::from_secs(8),
+        );
+        assert_eq!(ran.exit, Some(0), "{client}: {:?}", ran.stderr);
+        assert_eq!(ran.answer(), allow, "{client}");
+        assert!(
+            ran.took >= Duration::from_millis(2_400) && ran.took < Duration::from_millis(4_000),
+            "{client}: took {:?}",
+            ran.took
+        );
+    }
+}
+
+/// An API whose account has no team, said after `delay`.
+fn personal_account_api(delay: Duration) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or_default();
+                let body = if path.contains("/account/context") {
+                    std::thread::sleep(delay);
+                    let account = json!({
+                        "user_id": "44444444-4444-4444-8444-444444444444",
+                        "account_type": "personal",
+                        "has_team_membership": false,
+                    });
+                    let mut body = account.clone();
+                    body["success"] = json!(true);
+                    body["data"] = account;
+                    body
+                } else {
+                    json!({ "data": {} })
+                }
+                .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    url
+}
+
+/// The team memory guard learns past the hook's deadline that the account
+/// has no team: the hook prints its block, not the deadline's allow.
+#[test]
+fn a_team_memory_block_decided_past_the_deadline_is_the_answer() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = bound_checkout(home.path());
+    let api_url = personal_account_api(Duration::from_millis(1_400));
+    let input = json!({
+        "session_id": "team-session",
+        "hook_event_name": "PreToolUse",
+        "cwd": repo,
+        "tool_name": "mcp__contextstream__memory",
+        "tool_input": { "action": "team_decisions" },
+    });
+    let ran = tool_hook(
+        home.path(),
+        &repo,
+        &api_url,
+        &[(BUDGET_ENV, "800")],
+        &input,
+        Duration::from_secs(8),
+    );
+    assert_eq!(ran.exit, Some(0), "{:?}", ran.stderr);
+    let answer = ran.answer();
+    assert_eq!(
+        answer["hookSpecificOutput"]["permissionDecision"], "deny",
+        "after {:?}: {answer}",
+        ran.took
+    );
+    assert!(
+        answer["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("Team memory action blocked")),
+        "{answer}"
+    );
+}

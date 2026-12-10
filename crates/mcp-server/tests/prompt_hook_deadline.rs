@@ -1433,3 +1433,99 @@ fn a_transcript_send_the_deadline_cuts_is_not_counted_as_a_failure() {
         "a send the deadline cut counted as a failure: {counted:#?}"
     );
 }
+
+/// The session states the mid-run notices keep under `home` that name the
+/// notice `id` as delivered.
+fn notice_delivered_in(home: &Path, id: &str) -> Vec<String> {
+    let folder = home.join(".contextstream").join("mid-run-notices");
+    let Ok(entries) = std::fs::read_dir(&folder) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let state: Value = serde_json::from_slice(&std::fs::read(entry.path()).ok()?).ok()?;
+            let delivered = state["delivered_notice_ids"].as_array()?;
+            delivered
+                .iter()
+                .any(|delivered| delivered == id)
+                .then(|| entry.file_name().to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
+/// Review 2's nit: Cursor's prompt answer only lets the prompt go on and
+/// Windsurf's is its exit code, so a coordination notice in the API's
+/// context is never shown there. It must not count as delivered, or a
+/// mid-run poll for that session would never show it.
+#[test]
+fn a_notice_in_a_prompt_answer_that_carries_no_text_is_not_counted_as_delivered() {
+    let home = tempfile::tempdir().unwrap();
+    let root = bound_checkout(&home.path().join("repo"));
+    let api_url = quick_api(CONTEXT_WITH_NOTICE);
+
+    let windsurf = json!({
+        "hook_event_name": "pre_user_prompt",
+        "trajectory_id": "windsurf-session",
+        "cwd": root,
+        "prompt": "Explain this module.",
+    });
+    let (output, _) = hook_in(
+        home.path(),
+        &root,
+        &api_url,
+        &[],
+        "user-prompt-submit",
+        &windsurf,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        notice_delivered_in(home.path(), NOTICE_ID),
+        Vec::<String>::new(),
+        "Windsurf's prompt printed nothing and the notice counts as delivered"
+    );
+
+    let cursor = json!({
+        "hook_event_name": "beforeSubmitPrompt",
+        "conversation_id": "cursor-session",
+        "workspace_roots": [root],
+        "prompt": "Explain this module.",
+    });
+    let (output, _) = hook_in(
+        home.path(),
+        &root,
+        &api_url,
+        &[],
+        "user-prompt-submit",
+        &cursor,
+    );
+    assert_eq!(printed(&output), json!({ "continue": true }));
+    assert_eq!(
+        notice_delivered_in(home.path(), NOTICE_ID),
+        Vec::<String>::new(),
+        "Cursor's prompt answered {} and the notice counts as delivered",
+        printed(&output)
+    );
+
+    // The same context in Claude Code is shown, and counts as delivered.
+    let (output, _) = hook_in(
+        home.path(),
+        &root,
+        &api_url,
+        &[],
+        "user-prompt-submit",
+        &claude_prompt(&root, "claude-session"),
+    );
+    let context = context_of(&output).unwrap_or_default();
+    assert!(
+        context.contains(NOTICE_ID),
+        "the Claude Code prompt was not shown the notice: {}",
+        printed(&output)
+    );
+    assert_eq!(notice_delivered_in(home.path(), NOTICE_ID).len(), 1);
+}

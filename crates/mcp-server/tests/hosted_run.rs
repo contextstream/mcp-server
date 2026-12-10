@@ -355,11 +355,17 @@ const QUEUED: &str = "pool-heavy sh -c 'printf local-output; exit 7'";
 /// A `pool-heavy` on `PATH` that notes each command it is given, then runs it: the `PATH` to run
 /// with, and the file of its notes.
 fn queue_wrapper(cli: &Cli) -> (std::ffi::OsString, std::path::PathBuf) {
+    wrapper_named(cli, "pool-heavy")
+}
+
+/// A program called `name` on `PATH` that notes each command it is given, then runs it: the
+/// `PATH` to run with, and the file of its notes.
+fn wrapper_named(cli: &Cli, name: &str) -> (std::ffi::OsString, std::path::PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let bin = cli.home.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    let notes = cli.home.path().join("pool-heavy.log");
-    let wrapper = bin.join("pool-heavy");
+    let notes = cli.home.path().join(format!("{name}.log"));
+    let wrapper = bin.join(name);
     std::fs::write(
         &wrapper,
         format!(
@@ -507,11 +513,17 @@ fn path_without_a_wrapper() -> std::ffi::OsString {
 }
 
 /// The command the editor hook hands a Claude Code `Bash` call of `line` over as, with `path` as
-/// the hook's `PATH`; `None` when it leaves the call as it is.
-async fn handed_over(cli: &Cli, path: &std::ffi::OsStr, line: &str) -> Option<String> {
+/// the hook's `PATH` and `wrappers`, if any, as its `CONTEXTSTREAM_QUEUE_WRAPPERS`; `None` when it
+/// leaves the call as it is.
+async fn handed_over(
+    cli: &Cli,
+    path: &std::ffi::OsStr,
+    wrappers: Option<&str>,
+    line: &str,
+) -> Option<String> {
     use tokio::io::AsyncWriteExt;
-    let mut hook = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"))
-        .args(["hook", "pre-tool-use", "--contextstream-managed-hook=v1"])
+    let mut hook = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"));
+    hook.args(["hook", "pre-tool-use", "--contextstream-managed-hook=v1"])
         .current_dir(cli.repo.path())
         .env_clear()
         .env("HOME", cli.home.path())
@@ -524,9 +536,11 @@ async fn handed_over(cli: &Cli, path: &std::ffi::OsStr, line: &str) -> Option<St
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+        .kill_on_drop(true);
+    if let Some(wrappers) = wrappers {
+        hook.env("CONTEXTSTREAM_QUEUE_WRAPPERS", wrappers);
+    }
+    let mut hook = hook.spawn().unwrap();
     let input = json!({
         "hook_event_name": "PreToolUse", "session_id": "queued-check", "tool_use_id": "toolu_queued",
         "cwd": cli.repo.path(), "tool_name": "Bash", "tool_input": {"command": line},
@@ -604,8 +618,14 @@ async fn a_line_whose_wrapper_is_not_on_path_is_left_to_the_shell_as_before() {
         command_hints::shell_quote("check"),
         command_hints::shell_quote(QUEUED)
     );
-    assert_eq!(handed_over(&cli, &with_wrapper, QUEUED).await, Some(run));
-    assert_eq!(handed_over(&cli, &without_wrapper, QUEUED).await, None);
+    assert_eq!(
+        handed_over(&cli, &with_wrapper, None, QUEUED).await,
+        Some(run)
+    );
+    assert_eq!(
+        handed_over(&cli, &without_wrapper, None, QUEUED).await,
+        None
+    );
 
     // `run`, routing it itself: the service is not asked, and the shell says the line's word.
     let output = cli
@@ -624,6 +644,49 @@ async fn a_line_whose_wrapper_is_not_on_path_is_left_to_the_shell_as_before() {
         String::from_utf8_lossy(&output.stderr).contains("pool-heavy"),
         "{output:?}"
     );
+}
+
+/// A program's name is no reason to read past it. Unless `CONTEXTSTREAM_QUEUE_WRAPPERS` names it,
+/// `pool-heavy` (a real wrapper's name, used here on purpose), even one on `PATH`, is a program
+/// like any other, and a line behind it is handled exactly as before wrappers were read past: no
+/// tool takes it as typed, so `run` runs it here and the hook leaves it alone; a tool named by
+/// hand is sent it as typed.
+#[tokio::test]
+async fn with_no_queue_wrapper_named_a_line_behind_one_is_handled_as_before() {
+    const POOL: &str = "pool-heavy sh -c 'printf local-output; exit 7'";
+    let (worker_url, _) = scripted_worker(vec![vec![
+        output("remote-output"),
+        json_frame(json!({"type": "result", "ran": true, "exit": 23, "seconds": 1.5})),
+    ]])
+    .await;
+    let (api, sent) = queue_api(worker_url).await;
+    let cli = Cli::new(api);
+    let (path, notes) = wrapper_named(&cli, "pool-heavy");
+
+    let routed = cli
+        .run_command(&[], POOL)
+        .env("PATH", &path)
+        .output()
+        .await
+        .unwrap();
+    assert_local(&routed);
+    assert_eq!(slots_taken(&notes), 1);
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "{:?}",
+        sent.lock().unwrap()
+    );
+    assert_eq!(handed_over(&cli, &path, None, POOL).await, None);
+
+    let named = cli
+        .run_command(&["--tool", "check"], POOL)
+        .env("PATH", &path)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(named.status.code(), Some(23), "{named:?}");
+    assert_eq!(*sent.lock().unwrap(), [POOL]);
+    assert_eq!(slots_taken(&notes), 1);
 }
 
 /// Every way a hosted run falls back to this machine runs the line as typed, so it waits for its

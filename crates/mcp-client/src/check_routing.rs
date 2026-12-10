@@ -1027,6 +1027,19 @@ mod tests {
         }
     }
 
+    /// A program's name is no reason to read past it. Unless
+    /// `CONTEXTSTREAM_QUEUE_WRAPPERS` names it, `pool-heavy` (a real wrapper's
+    /// name, used here on purpose) is a program like any other, and a line
+    /// behind it is read as typed, as it was before wrappers were read past.
+    #[test]
+    fn with_no_queue_wrapper_named_a_line_behind_one_is_read_as_typed() {
+        let line = "pool-heavy cargo test -p api";
+        assert_eq!(program(line), Some("pool-heavy"));
+        assert_eq!(family(line).as_deref(), Some("pool-heavy cargo"));
+        assert!(!is_formatter("pool-heavy cargo fmt --all -- --check"));
+        assert_eq!(program("pool-heavy"), Some("pool-heavy"));
+    }
+
     /// On a shared machine a heavy check waits for a local slot (`pool-heavy
     /// cargo test`): the check is the command the wrapper runs, as it is the
     /// command `timeout` runs. The wrapper stands after the assignments and

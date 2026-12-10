@@ -25,7 +25,6 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::borrow::Cow;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -152,14 +151,15 @@ pub async fn run_with_verbosity(tool: Option<String>, command: String, verbose: 
     // or by the person.
     // With the switch off nothing is asked and nothing is kept.
     let off = command_hints::off_in_env() || command_hints::off_in_command(&command);
-    // The local queue wrappers the person named: none unless named.
-    let wrappers = check_routing::queue_wrappers_in_env();
+    // The local queue wrappers the person named: none unless named. Once a
+    // tool's hints are read, those that apply to this line (see `try_remote`).
+    let mut wrappers = check_routing::queue_wrappers_in_env();
     if tool.is_none() && !off && !check_routing::route(&command, &wrappers, &cwd).is_hosted() {
         return run_here_timed(&command, &cwd);
     }
     let started = Instant::now();
     let (remote, hosted_output_shown) =
-        try_remote(tool.as_deref(), &command, &wrappers, &cwd, verbose).await;
+        try_remote(tool.as_deref(), &command, &mut wrappers, &cwd, verbose).await;
     match remote {
         Remote::Ran(status, said, receipt) => {
             if let Some(mut receipt) = receipt {
@@ -525,10 +525,13 @@ fn out_of_credits_line() -> String {
 
 /// Try the hosted runner. The second value says whether the hosted run's
 /// output was already written when it was not used.
+/// Ask the service to run `command`. `wrappers` is left as the local queue
+/// wrappers that apply to the line: without its own program where a tool's
+/// hints take it as typed.
 async fn try_remote(
     tool: Option<&str>,
     command: &str,
-    wrappers: &[String],
+    wrappers: &mut Vec<String>,
     cwd: &Path,
     verbose: bool,
 ) -> (Remote, bool) {
@@ -541,7 +544,7 @@ async fn try_remote(
 async fn try_remote_inner(
     tool: Option<&str>,
     command: &str,
-    wrappers: &[String],
+    wrappers: &mut Vec<String>,
     cwd: &Path,
     verbose: bool,
     wrote_output: &mut bool,
@@ -576,17 +579,17 @@ async fn try_remote_inner(
     // The service is sent the check: a local queue wrapper has no queue there, and is no command it takes.
     // A wrapper that is no program here is left in: what it does cannot be told, as before.
     // A line a tool takes as typed is the check already: a listed name that is its own program
-    // (`cargo`) is not read past, or `cargo test` would be sent as `test`.
-    let sent = if cache.tool_for(command).is_some() {
-        Cow::Borrowed(command)
-    } else {
-        check_routing::without_queue_wrapper_in(
-            command,
-            wrappers,
-            cwd,
-            std::env::var_os("PATH").as_deref(),
-        )
-    };
+    // (`cargo`) is not read past, or `cargo test` would be sent as `test`, and where it falls back
+    // here `cargo clippy` would be taken for a `clippy` program that is not installed.
+    if cache.tool_for(command).is_some() {
+        *wrappers = check_routing::queue_wrappers_of_check(command, wrappers);
+    }
+    let sent = check_routing::without_queue_wrapper_in(
+        command,
+        wrappers,
+        cwd,
+        std::env::var_os("PATH").as_deref(),
+    );
     let cached = match tool {
         Some(name) => cache.tool_named(name),
         None => cache.tool_for(&sent),

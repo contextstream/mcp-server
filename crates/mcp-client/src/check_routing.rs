@@ -133,6 +133,20 @@ pub fn queue_wrappers_in_env() -> Vec<String> {
     queue_wrappers(std::env::var(QUEUE_WRAPPERS_ENV).ok().as_deref())
 }
 
+/// The local queue wrappers that apply to `line`, a line a tool's hints take
+/// as typed: `wrappers` without the line's own program. Such a line is the
+/// check already, so its program is no wrapper even where the list names it
+/// (with `cargo` named, `cargo clippy` is not a `clippy` program behind a
+/// wrapper), while a wrapper in front of another line is read past as before.
+pub fn queue_wrappers_of_check(line: &str, wrappers: &[String]) -> Vec<String> {
+    let own = program(line).map(program_name);
+    wrappers
+        .iter()
+        .filter(|name| Some(name.as_str()) != own)
+        .cloned()
+        .collect()
+}
+
 /// Whether the switch asks for every supported check to go to the hosted runner.
 pub fn forced_value(value: Option<&str>) -> bool {
     value.is_some_and(|value| {
@@ -1205,6 +1219,47 @@ mod tests {
         assert_eq!(
             queue_wrappers(Some("sudo-slot,bash.v2,env_queue")),
             ["sudo-slot", "bash.v2", "env_queue"]
+        );
+    }
+
+    /// A line a tool takes as typed is the check: its own program is no
+    /// wrapper for it, wherever it is read (its family, whether it is a
+    /// formatter, its build cache, whether its program is installed). A
+    /// wrapper in front of another line is read past as before.
+    #[test]
+    fn a_check_taken_as_typed_is_read_as_typed_with_its_program_named() {
+        let named = queue_wrappers(Some("cargo,queue-slot"));
+        for (line, left) in [
+            ("cargo clippy --workspace", &["queue-slot"][..]),
+            (
+                "RUSTFLAGS=-Dwarnings /usr/bin/cargo fmt --check",
+                &["queue-slot"],
+            ),
+            (
+                "cd api && timeout 60 cargo test 2>&1 | tail",
+                &["queue-slot"],
+            ),
+            ("npm test", &["cargo", "queue-slot"]),
+            ("queue-slot cargo test", &["cargo"]),
+        ] {
+            assert_eq!(queue_wrappers_of_check(line, &named), left, "{line}");
+        }
+        let of_check = queue_wrappers_of_check("cargo fmt --check", &named);
+        assert_eq!(
+            behind_queue_wrapper("cargo fmt --check", &of_check),
+            "cargo fmt --check"
+        );
+        assert!(is_formatter(behind_queue_wrapper(
+            "cargo fmt --check",
+            &of_check
+        )));
+        assert_eq!(
+            family(behind_queue_wrapper(
+                "queue-slot cargo test -p api",
+                &of_check
+            ))
+            .as_deref(),
+            Some("cargo test")
         );
     }
 

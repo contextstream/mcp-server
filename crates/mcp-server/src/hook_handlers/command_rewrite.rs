@@ -70,7 +70,17 @@ pub fn routed_bash(tool_input: &Value, cwd: &str) -> Rewrite {
         tool_input,
         &binary.to_string_lossy(),
         &cache,
-        &|check| check_routing::route(check, &wrappers, Path::new(cwd)).is_hosted(),
+        &|check| {
+            // A line a tool takes as typed is the check already: its program is no wrapper here.
+            let of_check;
+            let wrappers = if cache.tool_for(check).is_some() {
+                of_check = check_routing::queue_wrappers_of_check(check, &wrappers);
+                &of_check
+            } else {
+                &wrappers
+            };
+            check_routing::route(check, wrappers, Path::new(cwd)).is_hosted()
+        },
         &|line| {
             check_routing::without_queue_wrapper_in(
                 line,

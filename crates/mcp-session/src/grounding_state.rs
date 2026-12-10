@@ -74,17 +74,73 @@ fn read_state() -> GroundingStateFile {
         .unwrap_or_default()
 }
 
+/// Replace the state whole: written beside it, then renamed over it. Every
+/// folder's unread grounding is in this one file, and a hook rewrites it
+/// after its answer, where its deadline may end the process: a write cut
+/// there must leave the old state, not a cut one that reads as nothing
+/// unread anywhere. Not synced to the disk, as before.
 fn write_state(state: &GroundingStateFile) -> bool {
+    use std::io::Write as _;
     let Some(path) = state_path() else {
         return false;
     };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    serde_json::to_string_pretty(state)
-        .ok()
-        .and_then(|json| std::fs::write(&path, json).ok())
-        .is_some()
+    let Ok(json) = serde_json::to_string_pretty(state) else {
+        return false;
+    };
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let temporary = path.with_file_name(format!("{name}.{}.tmp", uuid::Uuid::new_v4()));
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(json.as_bytes())?;
+        drop(file);
+        std::fs::rename(&temporary, &path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    remove_leftover_copies(&path, name);
+    written.is_ok()
+}
+
+/// How old a copy of the state a writer left behind (it was ended between
+/// the copy and its rename) must be before the next write removes it: no
+/// writer takes an hour between the two.
+const LEFTOVER_COPY_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Remove the copies of the state at `path` (named `name`) older than
+/// [`LEFTOVER_COPY_AGE`]: `<name>.<uuid>.tmp`, beside it.
+fn remove_leftover_copies(path: &std::path::Path, name: &str) {
+    let Some(Ok(entries)) = path.parent().map(std::fs::read_dir) else {
+        return;
+    };
+    let prefix = format!("{name}.");
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        if !file_name.starts_with(&prefix) || !file_name.ends_with(".tmp") {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > LEFTOVER_COPY_AGE);
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn workspace_paths_match(tracked_cwd: &str, cwd: &str) -> bool {

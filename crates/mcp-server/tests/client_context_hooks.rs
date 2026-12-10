@@ -19,8 +19,8 @@ mod clients;
 mod test_home;
 
 use clients::{
-    assert_refuses_nothing, doctor_hooks, read_json, run_hook, run_hook_with_open_input, said,
-    setup, write_json,
+    assert_refuses_nothing, doctor_hooks, read_json, run_hook, run_hook_with_open_input,
+    run_hook_without_output, said, setup, write_json,
 };
 use test_home::{commands, managed, the_handler, Home, MARKER};
 
@@ -442,6 +442,34 @@ mod gemini {
         );
         let text = specific_context(&answer, "BeforeAgent");
         assert!(text.starts_with("⬡ ContextStream"), "{text}");
+    }
+
+    /// Review 2's nit: the prompt hook took the held session-start text
+    /// (and removed it) before its answer was printed. An answer that is
+    /// never printed (the client has gone, the output fails) lost it, and
+    /// the session never got it. It is given up only once the answer that
+    /// carries it is printed.
+    #[test]
+    fn a_held_session_start_text_the_prompt_hook_could_not_print_is_kept() {
+        let home = Home::new();
+        run_hook(&home, "gemini-session-start", &session_start(&home), &[]);
+        run_hook_without_output(
+            &home,
+            "gemini-user-prompt-submit",
+            &before_agent(&home, "which constant holds the header name"),
+            &[],
+        );
+        let answer = run_hook(
+            &home,
+            "gemini-user-prompt-submit",
+            &before_agent(&home, "which constant holds the header name"),
+            &[],
+        );
+        let text = specific_context(&answer, "BeforeAgent");
+        assert!(
+            text.starts_with("⬡ ContextStream"),
+            "the session-start text went with an answer that was never printed: {text}"
+        );
     }
 }
 

@@ -5,7 +5,7 @@
 //! transcripts are enabled, appends the final assistant reply to the session's
 //! transcript so saved sessions hold both prompts and replies.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::Value;
@@ -63,7 +63,7 @@ pub async fn handle() -> Result<()> {
         return Ok(());
     }
 
-    let started = Instant::now();
+    let started = answer::process_started();
     let input = read_stdin_json()?;
     if let Some(budget) =
         stop_hook_budget(&input, std::env::var(STOP_HOOK_BUDGET_ENV).ok().as_deref())

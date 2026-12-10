@@ -332,6 +332,30 @@ pub fn claim_session_context_tip(_cwd: &str, input: &Value) -> bool {
         .unwrap_or(true)
 }
 
+/// Whether the PreToolUse "Tip: call context(...)" nudge is still to be
+/// shown in this editor session, read without claiming it: the hook claims
+/// it ([`claim_session_context_tip`]) once the answer that carries it is
+/// printed. As [`claim_session_context_tip`] does, a session the state
+/// cannot be read for is shown the tip.
+pub fn session_context_tip_unshown(input: &Value) -> bool {
+    let Some(key) = session_init_key(input) else {
+        return true;
+    };
+    let Some(path) = session_init_state_path() else {
+        return true;
+    };
+    std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<SessionInitStateFile>(&bytes).ok())
+        .and_then(|state| {
+            state
+                .sessions
+                .get(&key)
+                .map(|entry| entry.context_tip_shown)
+        })
+        != Some(true)
+}
+
 /// One local caller and checkout. Only the latest edit can claim or finish a tree.
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct SpeculativeEdit {
@@ -390,6 +414,11 @@ fn read_state() -> PromptStateFile {
         .unwrap_or_default()
 }
 
+/// Replace the state whole: written beside it, then renamed over it. Every
+/// session's context gate is in this one file, so a hook ended mid-write
+/// (its deadline's exit, a client's kill, a full disk) must leave the old
+/// state, not a cut one that reads as no gate at all. Not synced to the
+/// disk, as before: a power cut costs a gate shown again or not.
 fn write_state(state: &PromptStateFile) -> bool {
     let Some(path) = state_path() else {
         return false;
@@ -397,10 +426,23 @@ fn write_state(state: &PromptStateFile) -> bool {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    serde_json::to_string_pretty(state)
-        .ok()
-        .and_then(|json| std::fs::write(&path, json).ok())
-        .is_some()
+    let Ok(json) = serde_json::to_string_pretty(state) else {
+        return false;
+    };
+    let temporary = path.with_file_name(format!("prompt-state.json.{}.tmp", uuid::Uuid::new_v4()));
+    let written = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(json.as_bytes())?;
+        drop(file);
+        std::fs::rename(&temporary, &path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written.is_ok()
 }
 
 fn workspace_paths_match(tracked_cwd: &str, cwd: &str) -> bool {
@@ -672,6 +714,39 @@ pub fn index_wait_remaining_seconds(cwd: &str) -> Option<u64> {
     (remaining > 0).then_some(remaining as u64)
 }
 
+/// The index warm-up window as [`start_index_wait_window`] would leave it
+/// for `cwd`, read without writing: whether a window was already running,
+/// and the seconds left in it (a new one of `wait_seconds` when none was).
+/// The window is started once the answer that tells it is printed.
+pub fn index_wait_plan(cwd: &str, wait_seconds: u64) -> (bool, Option<u64>) {
+    let running = index_wait_remaining_seconds(cwd);
+    if running.is_some() || cwd.trim().is_empty() || wait_seconds == 0 {
+        return (running.is_some(), running);
+    }
+    // Counted as the hook counted it when it started the window first: a
+    // window started now, read back an instant later.
+    let until = chrono::Utc::now() + chrono::Duration::seconds(wait_seconds as i64);
+    let remaining = until
+        .signed_duration_since(chrono::Utc::now())
+        .num_seconds();
+    (false, (remaining > 0).then_some(remaining as u64))
+}
+
+/// Whether the shell-search "no index recorded" nudge may be shown for
+/// `cwd` now, read without claiming it: the hook claims it
+/// ([`claim_shell_search_nudge`]) once the answer that shows it is printed.
+pub fn shell_search_nudge_due(cwd: &str, cooldown_seconds: u64) -> bool {
+    if cwd.trim().is_empty() {
+        return false;
+    }
+    let state = read_state();
+    let last = state
+        .workspaces
+        .get(cwd)
+        .and_then(|entry| entry.shell_search_nudged_at.as_deref());
+    nudge_cooldown_elapsed(last, chrono::Utc::now(), cooldown_seconds)
+}
+
 /// Whether a nudge last shown at `last` may be shown again at `now`.
 fn nudge_cooldown_elapsed(
     last: Option<&str>,
@@ -722,6 +797,14 @@ pub fn claim_shell_search_nudge(cwd: &str, cooldown_seconds: u64) -> bool {
 }
 
 pub fn cleanup_stale(max_age_minutes: u64) {
+    // The copies a writer ended between its copy and its rename left
+    // ([`write_state`]); no writer takes an hour between the two.
+    if let Some(path) = state_path() {
+        super::durable_capture::remove_leftover_copies(
+            &path,
+            super::durable_capture::LEFTOVER_COPY_AGE,
+        );
+    }
     let mut state = read_state();
     let now = chrono::Utc::now();
     let original_count = state.workspaces.len();

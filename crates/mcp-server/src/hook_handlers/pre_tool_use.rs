@@ -14,12 +14,14 @@
 use anyhow::Result;
 use serde_json::Value;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
+use super::answer::{self, Answer, Record};
 use super::compliance::{self, CheckResult, CheckType, ComplianceEvent, RuleClass};
 use super::durable_paths::DurableWrite;
 use super::prompt_state;
-use super::{read_stdin_json, write_stdout_json, HookOutput};
+use super::{read_stdin_json, stdout_json_line, HookOutput};
 
 /// Discovery glob patterns that indicate broad file searching.
 const DISCOVERY_GLOBS: &[&str] = &[
@@ -2328,6 +2330,17 @@ fn is_scope_sensitive_contextstream_tool(tool_name: &str) -> bool {
 /// the agent. Note that `allow` cannot inject context — only `deny.agent_message`
 /// (here) and `postToolUse.additional_context` can — so allow-with-context is
 /// downgraded to a plain allow and the nudge is delivered post-tool.
+/// Whether the editor's answer to a call it lets go on carries the hook's
+/// text. Cursor's is `{"permission": "allow"}` alone
+/// ([`cursor_pre_tool_output`]): what the hook would tell it there is never
+/// read, so it is neither made (an edit safety card's fetch) nor recorded
+/// as told (a grounding reminder counted, a nudge's cooldown started, a
+/// once-per-session reminder claimed; some of it kept by folder, for every
+/// client's session there).
+fn answer_carries_context(editor: &EditorFormat) -> bool {
+    !matches!(editor, EditorFormat::Cursor)
+}
+
 fn cursor_pre_tool_output(decision: &HookDecision) -> Value {
     match decision {
         HookDecision::Allow | HookDecision::AllowWithContext(_) => {
@@ -2341,59 +2354,128 @@ fn cursor_pre_tool_output(decision: &HookDecision) -> Value {
     }
 }
 
-/// Write output in the appropriate editor format.
-fn write_output(editor: &EditorFormat, decision: HookDecision) -> Result<()> {
-    match editor {
-        EditorFormat::Claude => match decision {
-            HookDecision::Allow => write_stdout_json(&HookOutput::empty())?,
-            HookDecision::AllowWithContext(msg) => {
-                write_stdout_json(&HookOutput::context(msg))?;
-            }
-            HookDecision::BlockWithMessage(msg) => {
-                write_stdout_json(&HookOutput::deny_pre_tool_use(msg))?;
-            }
-        },
-        EditorFormat::Cline => match decision {
-            HookDecision::Allow => {
-                println!(
-                    "{}",
-                    serde_json::to_string(&serde_json::json!({"cancel": false}))?
-                );
-            }
-            HookDecision::AllowWithContext(msg) => {
-                let output = serde_json::json!({
+/// The answer `decision` is in the editor's format, and the exit code the
+/// process ends with after it when that is not success (Windsurf reads a
+/// block from exit code 2).
+fn reply(editor: &EditorFormat, decision: HookDecision) -> Result<(Answer, Option<i32>)> {
+    Ok(match editor {
+        EditorFormat::Claude => {
+            let output = match decision {
+                HookDecision::Allow => HookOutput::empty(),
+                HookDecision::AllowWithContext(msg) => HookOutput::context(msg),
+                HookDecision::BlockWithMessage(msg) => HookOutput::deny_pre_tool_use(msg),
+            };
+            (Answer::new(stdout_json_line(&output)?), None)
+        }
+        EditorFormat::Cline => {
+            let output = match decision {
+                HookDecision::Allow => serde_json::json!({"cancel": false}),
+                HookDecision::AllowWithContext(msg) => serde_json::json!({
                     "cancel": false,
                     "contextModification": format!("[CONTEXTSTREAM] {}", msg),
-                });
-                println!("{}", serde_json::to_string(&output)?);
-            }
-            HookDecision::BlockWithMessage(msg) => {
-                let output = serde_json::json!({
+                }),
+                HookDecision::BlockWithMessage(msg) => serde_json::json!({
                     "cancel": true,
                     "errorMessage": msg,
                     "contextModification": format!("[CONTEXTSTREAM] {}", msg),
-                });
-                println!("{}", serde_json::to_string(&output)?);
-            }
-        },
-        EditorFormat::Cursor => {
-            println!(
-                "{}",
-                serde_json::to_string(&cursor_pre_tool_output(&decision))?
-            );
+                }),
+            };
+            (Answer::new(Some(serde_json::to_string(&output)?)), None)
         }
+        EditorFormat::Cursor => (
+            Answer::new(Some(serde_json::to_string(&cursor_pre_tool_output(
+                &decision,
+            ))?)),
+            None,
+        ),
         EditorFormat::Windsurf => match decision {
-            HookDecision::Allow => {}
-            HookDecision::AllowWithContext(msg) => {
-                eprintln!("[CONTEXTSTREAM] {}", msg);
-            }
+            HookDecision::Allow => (Answer::new(None), None),
+            HookDecision::AllowWithContext(msg) => (
+                Answer::new(None).with_error_line(Some(format!("[CONTEXTSTREAM] {}", msg))),
+                None,
+            ),
             HookDecision::BlockWithMessage(msg) => {
-                eprintln!("{}", msg);
-                std::process::exit(2);
+                (Answer::new(None).with_error_line(Some(msg)), Some(2))
             }
         },
+    })
+}
+
+/// Print the hook's one answer, `decision`, and make `records` once it is
+/// printed; end with the exit code the editor reads it by. Every answer of
+/// the hook goes through here. The answer is first made the one the deadline
+/// prints, so that a block decided as the deadline comes is the block
+/// printed, never the allow the deadline had before it.
+fn give(editor: &EditorFormat, decision: HookDecision, records: Vec<Record>) -> Result<()> {
+    let (answer, exit_code) = reply(editor, decision)?;
+    let answer = answer.recording_all(records);
+    answer::publish(answer.clone());
+    if answer::give(answer) {
+        if let Some(code) = exit_code {
+            std::process::exit(code);
+        }
     }
     Ok(())
+}
+
+/// How long the tool-call hook takes at most before it answers, in a client
+/// that stops it at a limit of its own ([`stops_the_tool_hook`]): Claude Code
+/// and Cursor stop a hook ahead of a tool call at 5 s, and Claude Code shows
+/// the person an error with that call. The hook waits for other hooks'
+/// locks, for the disk and for the API, and on a busy machine those waits
+/// add up past it. At this deadline the hook prints what it had by then (the
+/// editor's plain allow, with a notice it had taken to show), and ends; what
+/// it did not print is not recorded as shown. A call that names a
+/// verification gate or a team memory action gets its deadline only once
+/// that check has let it through: the deadline never answers for a call
+/// those checks would block. `CONTEXTSTREAM_PRE_TOOL_HOOK_BUDGET_MS` changes
+/// it, within 500 to 4500.
+const PRE_TOOL_HOOK_BUDGET: Duration = Duration::from_millis(3_000);
+const PRE_TOOL_HOOK_BUDGET_ENV: &str = "CONTEXTSTREAM_PRE_TOOL_HOOK_BUDGET_MS";
+const MIN_PRE_TOOL_HOOK_BUDGET_MS: u64 = 500;
+const MAX_PRE_TOOL_HOOK_BUDGET_MS: u64 = 4_500;
+
+fn pre_tool_hook_budget() -> Duration {
+    pre_tool_hook_budget_from(std::env::var(PRE_TOOL_HOOK_BUDGET_ENV).ok().as_deref())
+}
+
+fn pre_tool_hook_budget_from(raw: Option<&str>) -> Duration {
+    raw.and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(|ms| {
+            Duration::from_millis(
+                ms.clamp(MIN_PRE_TOOL_HOOK_BUDGET_MS, MAX_PRE_TOOL_HOOK_BUDGET_MS),
+            )
+        })
+        .unwrap_or(PRE_TOOL_HOOK_BUDGET)
+}
+
+/// Whether the client stops the tool-call hook at a time limit of its own:
+/// setup gives Claude Code's and Cursor's 5 s. Windsurf, Cline, Roo and Kilo
+/// are given none; Codex and the clients with hook names of their own keep
+/// the hook as released.
+fn stops_the_tool_hook(editor: &EditorFormat, input: &Value) -> bool {
+    super::host::named_host().is_none()
+        && match editor {
+            EditorFormat::Claude => !super::input_is_codex(input),
+            EditorFormat::Cursor => true,
+            EditorFormat::Cline | EditorFormat::Windsurf => false,
+        }
+}
+
+/// Whether the call is a team memory action, which
+/// [`team_memory_action_guard`] may block.
+fn is_team_memory_action(
+    is_contextstream_call: bool,
+    normalized_tool: &str,
+    tool_input: &Value,
+) -> bool {
+    is_contextstream_call
+        && normalized_tool == "memory"
+        && tool_input
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .starts_with("team_")
 }
 
 async fn team_memory_action_guard(
@@ -2474,6 +2556,7 @@ fn should_predrain_for_tool(is_contextstream_call: bool, normalized_tool: &str) 
 }
 
 pub async fn handle() -> Result<()> {
+    let started = answer::process_started();
     let input = read_stdin_json()?;
 
     let editor = detect_editor(&input);
@@ -2483,10 +2566,68 @@ pub async fn handle() -> Result<()> {
     let mcp_server_name = extract_mcp_server_name(&input);
     let normalized_contextstream_tool = normalize_contextstream_tool_name(&tool);
     let tool_lower = tool.to_ascii_lowercase();
-    // A run this session has open hears that a tool call starts (no network).
-    super::run_progress::tool_started(&input, &cwd, &tool);
     let is_contextstream_call =
         is_contextstream_tool_call(&editor, &input, &mcp_server_name, &tool, &tool_input);
+    let record_state_change = is_likely_state_changing_tool(
+        &tool_lower,
+        &tool_input,
+        is_contextstream_call,
+        &normalized_contextstream_tool,
+    );
+
+    // The deadline (Claude Code and Cursor, see `stops_the_tool_hook`)
+    // prints the editor's plain allow, with the notice the hook took to show
+    // once it has one. The call then goes on, so a call that changes state is
+    // recorded as such once that answer is printed, as the hook's own allow
+    // records it.
+    let deadline = stops_the_tool_hook(&editor, &input).then(|| started + pre_tool_hook_budget());
+    let deadline_answer = |notice: Option<&str>, shown: &[Record]| {
+        if deadline.is_none() {
+            return;
+        }
+        let decision = notice.map_or(HookDecision::Allow, |notice| {
+            HookDecision::AllowWithContext(notice.to_string())
+        });
+        if let Ok((answer, _)) = reply(&editor, decision) {
+            let mut records: Vec<Record> = shown.to_vec();
+            if record_state_change {
+                let cwd = cwd.clone();
+                records.push(Arc::new(move || prompt_state::mark_state_changed(&cwd)));
+            }
+            answer::publish(answer.recording_all(records));
+        }
+    };
+    let deadline_running = std::cell::Cell::new(false);
+    let start_deadline = || {
+        if let Some(deadline) = deadline {
+            if !deadline_running.replace(true) {
+                answer::answer_by(deadline, answer::process_end(started, deadline));
+            }
+        }
+    };
+    deadline_answer(None, &[]);
+    // A call a verification gate or the team memory guard may block gets its
+    // deadline once that check has let it through (below): the deadline
+    // must never answer for a call they would block.
+    let waits_for_gate = super::verification_gate::names_a_gate(
+        &input,
+        &tool_lower,
+        &tool_input,
+        &cwd,
+        is_contextstream_call,
+        &normalized_contextstream_tool,
+    );
+    let waits_for_team_guard = is_team_memory_action(
+        is_contextstream_call,
+        &normalized_contextstream_tool,
+        &tool_input,
+    );
+    if !waits_for_gate && !waits_for_team_guard {
+        start_deadline();
+    }
+
+    // A run this session has open hears that a tool call starts (no network).
+    super::run_progress::tool_started(&input, &cwd, &tool);
     // Verification gates run before command_rewrite::routed_bash so blocked
     // git push / gh pr create / completion calls cannot be rewritten and skipped.
     if let Some(msg) = super::verification_gate::check_pre_tool_use(
@@ -2499,8 +2640,10 @@ pub async fn handle() -> Result<()> {
     )
     .await
     {
-        write_output(&editor, HookDecision::BlockWithMessage(msg))?;
-        return Ok(());
+        return give(&editor, HookDecision::BlockWithMessage(msg), Vec::new());
+    }
+    if !waits_for_team_guard {
+        start_deadline();
     }
     // A shell command that a tool the account has says it takes is handed to
     // `contextstream-mcp run`, which sends it there or runs it here. Nothing
@@ -2516,17 +2659,13 @@ pub async fn handle() -> Result<()> {
         // decision about it rests on a measurement.
         super::check_timing::stamp(&input, &cwd, &routed);
         if let Some(rewritten) = routed.output {
-            println!("{rewritten}");
+            let rewritten = Answer::new(Some(rewritten.to_string()));
+            answer::publish(rewritten.clone());
+            answer::give(rewritten);
             return Ok(());
         }
     }
     let is_mcp_tool = is_mcp_tool_call(&input, &mcp_server_name, &tool);
-    let record_state_change = is_likely_state_changing_tool(
-        &tool_lower,
-        &tool_input,
-        is_contextstream_call,
-        &normalized_contextstream_tool,
-    );
 
     // Keep the index hot for the turn's searches: when the agent is about to
     // call ContextStream search/context, synchronously flush this folder's
@@ -2581,23 +2720,40 @@ pub async fn handle() -> Result<()> {
             } else {
                 "cline"
             };
-            super::mid_run_notices::notice_for_hook(&input, &cwd, api_editor)
+            super::mid_run_notices::notice_to_show(&input, &cwd, api_editor)
         }
         _ => None,
     };
+    // What every answer from here on records once it is printed: that the
+    // notice it carries was shown, that the context call was let through.
+    let kept: std::cell::RefCell<Vec<Record>> = std::cell::RefCell::new(Vec::new());
+    let mid_run_notice = mid_run_notice.map(|notice| {
+        kept.borrow_mut().push(notice.printed);
+        notice.text
+    });
+    // Taken to show: the deadline prints it too.
+    if mid_run_notice.is_some() {
+        deadline_answer(mid_run_notice.as_deref(), &kept.borrow());
+    }
 
     // ContextAgents: a step that fits one (a dependency, audit, release or CI command; an
     // edit to a lockfile, the docs or the changelog) gets the call that starts it, when the
-    // workspace's automatic runs are on. Nothing is read unless the step fits a moment.
+    // workspace's automatic runs are on. Nothing is read unless the step fits a moment. The
+    // suggestion is recorded in the ledger once an answer that carries it is printed.
     let contextagents_notice = if matches!(editor, EditorFormat::Claude) && !is_contextstream_call {
         let fitting = super::contextagents::step_moments(&tool, &tool_input);
-        super::contextagents::step_hint(
+        super::contextagents::step_hint_unrecorded(
             &input,
             &cwd,
             &fitting,
             super::contextagents::CLAUDE_AGENTS_TOOL,
         )
         .await
+        .map(|suggested| {
+            let record = suggested.record;
+            kept.borrow_mut().push(Arc::new(move || record.make()));
+            suggested.text
+        })
     } else {
         None
     };
@@ -2605,8 +2761,14 @@ pub async fn handle() -> Result<()> {
         (Some(notice), Some(agents)) => Some(format!("{notice}\n\n{agents}")),
         (notice, agents) => notice.or(agents),
     };
+    // The deadline prints the suggestion too.
+    if mid_run_notice.is_some() {
+        deadline_answer(mid_run_notice.as_deref(), &kept.borrow());
+    }
 
-    let emit = |decision: HookDecision| -> Result<()> {
+    // The hook's answer, `decision`, making `told` (what it tells) once it is
+    // printed, besides what every answer records.
+    let emit_telling = |decision: HookDecision, told: Vec<Record>| -> Result<()> {
         if !matches!(decision, HookDecision::BlockWithMessage(_)) && record_state_change {
             prompt_state::mark_state_changed(&cwd);
         }
@@ -2620,8 +2782,11 @@ pub async fn handle() -> Result<()> {
             }
             (None, decision) => decision,
         };
-        write_output(&editor, decision)
+        let mut records = kept.borrow().clone();
+        records.extend(told);
+        give(&editor, decision, records)
     };
+    let emit = |decision: HookDecision| emit_telling(decision, Vec::new());
 
     if is_contextstream_call {
         if let Some(msg) = team_memory_action_guard(
@@ -2634,6 +2799,7 @@ pub async fn handle() -> Result<()> {
             return emit(HookDecision::BlockWithMessage(msg));
         }
     }
+    start_deadline();
 
     // Session-start requirement: enforce init(...) before other MCP calls.
     // Prompt requirement: enforce context(...) before other MCP calls.
@@ -2691,7 +2857,12 @@ pub async fn handle() -> Result<()> {
 
         if prompt_state::is_context_required(&cwd) {
             if clears_context_gate(is_contextstream_call, &normalized_contextstream_tool) {
-                prompt_state::clear_context_required(&cwd);
+                // Cleared once an answer that lets the call go on is
+                // printed, the deadline's too.
+                let cwd = cwd.clone();
+                kept.borrow_mut()
+                    .push(Arc::new(move || prompt_state::clear_context_required(&cwd)));
+                deadline_answer(mid_run_notice.as_deref(), &kept.borrow());
                 emit_compliance(ComplianceEvent {
                     rule_key: compliance::RULE_CONTEXT_REQUIRED,
                     rule_class: RuleClass::Procedural,
@@ -2724,11 +2895,24 @@ pub async fn handle() -> Result<()> {
                 // something. Let the write proceed with a one-time nudge, and
                 // clear the gate so the reminder shows at most once per prompt
                 // rather than on every subsequent tool call this turn.
-                prompt_state::clear_context_required(&cwd);
                 // The tip text is the same every time; showing it once per
                 // editor session is enough, and repeating it on later turns
-                // only adds tokens to the conversation.
-                let show_tip = prompt_state::claim_session_context_tip(&cwd, &input);
+                // only adds tokens to the conversation. Both records are
+                // made once the answer is printed: an answer never printed
+                // leaves the tip owed and the requirement up.
+                let show_tip = prompt_state::session_context_tip_unshown(&input);
+                let mut told: Vec<Record> = Vec::new();
+                {
+                    let cwd = cwd.clone();
+                    told.push(Arc::new(move || prompt_state::clear_context_required(&cwd)));
+                }
+                if show_tip {
+                    let cwd = cwd.clone();
+                    let input = input.clone();
+                    told.push(Arc::new(move || {
+                        prompt_state::claim_session_context_tip(&cwd, &input);
+                    }));
+                }
                 let required = format!(
                     "{}(user_message=\"...\", session_id=\"session-...\")",
                     context_tool_name(&editor)
@@ -2752,9 +2936,9 @@ pub async fn handle() -> Result<()> {
                     ..Default::default()
                 });
                 if show_tip {
-                    emit(HookDecision::AllowWithContext(msg))?;
+                    emit_telling(HookDecision::AllowWithContext(msg), told)?;
                 } else {
-                    emit(HookDecision::Allow)?;
+                    emit_telling(HookDecision::Allow, told)?;
                 }
                 return Ok(());
             }
@@ -3251,19 +3435,32 @@ pub async fn handle() -> Result<()> {
     // ContextStream search; blocking CS tools would create a circular block.
     if is_contextstream_call {
         let action = contextstream_action_name.clone();
-        let nudge = contextstream_surface_nudge(
-            &editor,
-            &normalized_contextstream_tool,
-            &action,
-            &tool_input,
-        )
-        .filter(|_| {
-            surface_nudge_once_token(&normalized_contextstream_tool, &action).is_none_or(|token| {
-                super::mid_run_notices::claim_once_per_session(&input, &cwd, token)
+        // A reminder shown once per session is claimed once the answer that
+        // shows it is printed.
+        let mut told: Vec<Record> = Vec::new();
+        let nudge = answer_carries_context(&editor)
+            .then(|| {
+                contextstream_surface_nudge(
+                    &editor,
+                    &normalized_contextstream_tool,
+                    &action,
+                    &tool_input,
+                )
             })
-        });
+            .flatten()
+            .and_then(|msg| {
+                match surface_nudge_once_token(&normalized_contextstream_tool, &action) {
+                    None => Some(msg),
+                    Some(token) => {
+                        told.push(super::mid_run_notices::once_per_session_claim(
+                            &input, &cwd, token,
+                        )?);
+                        Some(msg)
+                    }
+                }
+            });
         if let Some(msg) = nudge {
-            emit(HookDecision::AllowWithContext(msg))?;
+            emit_telling(HookDecision::AllowWithContext(msg), told)?;
         } else {
             emit(HookDecision::Allow)?;
         }
@@ -3280,9 +3477,16 @@ pub async fn handle() -> Result<()> {
         let is_local_discovery_tool =
             is_local_discovery_tool_during_index_wait(&tool_lower, &tool_input);
         if is_local_discovery_tool {
-            let was_already_active = prompt_state::index_wait_remaining_seconds(&cwd).is_some();
-            prompt_state::start_index_wait_window(&cwd, wait_seconds);
-            if let Some(remaining) = prompt_state::index_wait_remaining_seconds(&cwd) {
+            // The window is started (or kept) once the answer is printed: an
+            // answer never printed leaves the first call's stop for the next.
+            let (was_already_active, remaining) = prompt_state::index_wait_plan(&cwd, wait_seconds);
+            let start_window: Vec<Record> = {
+                let cwd = cwd.clone();
+                vec![Arc::new(move || {
+                    prompt_state::start_index_wait_window(&cwd, wait_seconds)
+                })]
+            };
+            if let Some(remaining) = remaining {
                 // First call in the window: emit a strong block so the agent
                 // pivots to ContextStream. Subsequent calls within the same
                 // window allow-with-context (silent steer) so the user doesn't
@@ -3292,30 +3496,37 @@ pub async fn handle() -> Result<()> {
                     let msg = format!(
                         "Project index is warming up (~{remaining}s). Use {search} — it returns committed results now and fills in as indexing completes. Use local discovery only if search itself returns nothing."
                     );
-                    emit(HookDecision::BlockWithMessage(msg))?;
+                    emit_telling(HookDecision::BlockWithMessage(msg), start_window)?;
                 } else {
-                    emit(HookDecision::AllowWithContext(format!(
+                    emit_telling(HookDecision::AllowWithContext(format!(
                         "Project index is still warming up (~{remaining}s). Run {search} first — it returns committed results now and fills in as indexing completes. Use local discovery only if search itself returns nothing."
-                    )))?;
+                    )), start_window)?;
                 }
                 return Ok(());
             }
-            emit(HookDecision::AllowWithContext(format!(
+            emit_telling(HookDecision::AllowWithContext(format!(
                 "Indexing is still catching up (~{}s elapsed). Prefer ContextStream search; use local discovery only if search itself returns nothing — don't skip ContextStream.",
                 wait_seconds
-            )))?;
+            )), start_window)?;
             return Ok(());
         }
 
         // Shell code search is the same discovery the indexed path redirects,
         // but it used to fall through to the silent Allow below, so a checkout
         // missing from the local registry never got a nudge at all.
-        if tool_lower == "bash" {
+        if tool_lower == "bash" && answer_carries_context(&editor) {
             let command = first_str(&tool_input, &["command"]).unwrap_or("").trim();
             if let Some(msg) = unindexed_shell_search_nudge(&editor, command) {
-                if prompt_state::claim_shell_search_nudge(&cwd, SHELL_SEARCH_NUDGE_COOLDOWN_SECONDS)
-                {
-                    emit(HookDecision::AllowWithContext(msg))?;
+                // The cooldown starts once the nudge is printed.
+                if prompt_state::shell_search_nudge_due(&cwd, SHELL_SEARCH_NUDGE_COOLDOWN_SECONDS) {
+                    let cwd = cwd.clone();
+                    let claim: Record = Arc::new(move || {
+                        prompt_state::claim_shell_search_nudge(
+                            &cwd,
+                            SHELL_SEARCH_NUDGE_COOLDOWN_SECONDS,
+                        );
+                    });
+                    emit_telling(HookDecision::AllowWithContext(msg), vec![claim])?;
                     return Ok(());
                 }
             }
@@ -3336,6 +3547,8 @@ pub async fn handle() -> Result<()> {
         .map(|a| a.agent_type.eq_ignore_ascii_case("explore"))
         .unwrap_or(false);
 
+    // What the answer tells that it records once printed.
+    let mut told: Vec<Record> = Vec::new();
     let decision = match tool_lower.as_str() {
         // Claude Code tools
         "glob" => {
@@ -3585,7 +3798,9 @@ pub async fn handle() -> Result<()> {
             }
         }
 
-        _ if super::edit_safety_card::is_code_edit_tool(&tool_lower) => {
+        _ if super::edit_safety_card::is_code_edit_tool(&tool_lower)
+            && answer_carries_context(&editor) =>
+        {
             let graph_read = contextstream_tool_name(&editor, "graph_read");
             match super::edit_safety_card::maybe_safety_card_for_edit(
                 &input,
@@ -3597,7 +3812,13 @@ pub async fn handle() -> Result<()> {
             )
             .await
             {
-                Some(card) => HookDecision::AllowWithContext(card),
+                Some(turn) => {
+                    told.push(turn.claim);
+                    match turn.card {
+                        Some(card) => HookDecision::AllowWithContext(card),
+                        None => HookDecision::Allow,
+                    }
+                }
                 None => HookDecision::Allow,
             }
         }
@@ -3607,8 +3828,8 @@ pub async fn handle() -> Result<()> {
 
     // Auto-grounding nudge: when `context()` left unread `[GROUNDING]` hits,
     // upgrade a bare `Allow` to `AllowWithContext` for local code-discovery tools.
-    let grounding_target =
-        is_grounding_target_tool(is_contextstream_call, &tool_lower, &tool_input);
+    let grounding_target = answer_carries_context(&editor)
+        && is_grounding_target_tool(is_contextstream_call, &tool_lower, &tool_input);
     let unread_grounding = if grounding_target {
         mcp_session::grounding_state::peek_unread_summary(&cwd)
     } else {
@@ -3620,7 +3841,11 @@ pub async fn handle() -> Result<()> {
     if grounding_target {
         let session = session_tool_name(&editor);
         decision = maybe_nudge_unread_grounding(decision, unread_grounding, session);
-        mcp_session::grounding_state::record_grounding_target_tool(&cwd);
+        // Counted toward the three reminders once the answer is printed.
+        let cwd = cwd.clone();
+        told.push(Arc::new(move || {
+            mcp_session::grounding_state::record_grounding_target_tool(&cwd)
+        }));
     }
 
     if grounding_target && had_unread_grounding {
@@ -3700,13 +3925,34 @@ pub async fn handle() -> Result<()> {
         }
     }
 
-    emit(decision)?;
+    emit_telling(decision, told)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tool_hook_budget_is_three_seconds_unless_set_within_its_bounds() {
+        assert_eq!(pre_tool_hook_budget_from(None), Duration::from_secs(3));
+        assert_eq!(
+            pre_tool_hook_budget_from(Some("not a number")),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            pre_tool_hook_budget_from(Some(" 1200 ")),
+            Duration::from_millis(1_200)
+        );
+        assert_eq!(
+            pre_tool_hook_budget_from(Some("10")),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            pre_tool_hook_budget_from(Some("60000")),
+            Duration::from_millis(4_500)
+        );
+    }
 
     // mcp-server#371: a Grep whose path is the project root was let through
     // because only "", ".", "*" and globs counted as repo-wide.

@@ -5,6 +5,7 @@
 //! Uses a local 5-minute TTL cache for sub-millisecond hits and a strict 150 ms
 //! timeout on cold misses, failing open silently so edits are never blocked or slowed.
 
+use super::answer::Record;
 use super::common::ApiConfig;
 use super::durable_capture::{state_dir, with_locked_json};
 use serde::{Deserialize, Serialize};
@@ -455,7 +456,17 @@ pub(crate) fn format_safety_card(
     Some(lines.join("\n"))
 }
 
-/// Fetch (cached or tightly budgeted) pre-edit safety card for a file edit tool call.
+/// A file's turn for its pre-edit safety card this session: the card, when
+/// there is one to show, and the claim of the turn, made once the answer is
+/// printed (with the card or without one: the file is not looked up again
+/// this session).
+pub(crate) struct SafetyCardTurn {
+    pub card: Option<String>,
+    pub claim: Record,
+}
+
+/// Fetch (cached or tightly budgeted) pre-edit safety card for a file edit
+/// tool call. `None` when the file had its turn this session.
 pub(crate) async fn maybe_safety_card_for_edit(
     input: &Value,
     cwd: &str,
@@ -463,7 +474,7 @@ pub(crate) async fn maybe_safety_card_for_edit(
     tool_input: &Value,
     config: &ApiConfig,
     graph_read_tool: &str,
-) -> Option<String> {
+) -> Option<SafetyCardTurn> {
     if !is_enabled() || !is_code_edit_tool(tool_lower) || !config.is_configured() {
         return None;
     }
@@ -476,10 +487,21 @@ pub(crate) async fn maybe_safety_card_for_edit(
 
     // Emit at most once per file per session to prevent noise on consecutive edits.
     let once_token = format!("edit_safety:{rel_path}");
-    if !super::mid_run_notices::claim_once_per_session(input, cwd, &once_token) {
-        return None;
-    }
+    let claim = super::mid_run_notices::once_per_session_claim(input, cwd, &once_token)?;
+    let card = safety_card(config, project_id, workspace_id, &rel_path, graph_read_tool).await;
+    Some(SafetyCardTurn { card, claim })
+}
 
+/// The safety card for `rel_path`, from the cache or a tightly budgeted
+/// fetch.
+async fn safety_card(
+    config: &ApiConfig,
+    project_id: &str,
+    workspace_id: &str,
+    rel_path: &str,
+    graph_read_tool: &str,
+) -> Option<String> {
+    let rel_path = rel_path.to_string();
     let cache_key = format!("{project_id}:{rel_path}");
     let now = now_epoch();
     let cache_file = cache_path();

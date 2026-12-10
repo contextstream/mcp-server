@@ -57,26 +57,24 @@ fn stops_the_prompt_hook(editor: EditorFormat) -> bool {
     matches!(editor, EditorFormat::Claude | EditorFormat::Cursor)
 }
 
-/// How long after its deadline the process may still make the records of the
-/// answer it printed. The process ends then, and inside the editor's 5 s
-/// however late the deadline was set ([`PROCESS_END_LIMIT`]).
-const RECORD_TIME: Duration = Duration::from_millis(500);
-const PROCESS_END_LIMIT: Duration = Duration::from_millis(4_750);
-
-/// When the prompt hook's process ends at the latest.
-fn process_end(started: Instant, deadline: Instant) -> Instant {
-    (deadline + RECORD_TIME)
-        .min(started + PROCESS_END_LIMIT)
-        .max(deadline)
-}
-
 /// How long before its deadline the prompt hook stops waiting for anything:
 /// the context, the transcript's request, the run's lock, ContextAgents, the
 /// file sync, the opt-in hook init and coaching. It then has the time to put
 /// its answer together and print it itself. (A prompt the transcript did not
 /// send waits in its queue for the next hook; a prompt the run's lock kept
 /// out is left beside it as a marker; a coaching reply not sent stays.)
+/// A quarter of a smaller budget ([`answer_margin`]).
 const ANSWER_MARGIN: Duration = Duration::from_millis(500);
+
+/// The margin a hook with `budget` keeps: [`ANSWER_MARGIN`], or a quarter of
+/// a budget under 2 s, so that the least budget the variable takes still
+/// leaves three quarters of it to wait for the API.
+fn answer_margin(budget: Duration) -> Duration {
+    ANSWER_MARGIN.min(budget / 4)
+}
+
+/// The margin of this hook's budget, set with its deadline.
+static MARGIN: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
 
 /// How long the hook may still wait, at most `wait`: `wait` itself without a
 /// deadline.
@@ -85,7 +83,7 @@ fn wait_before_answer(deadline: Option<Instant>, wait: Duration) -> Duration {
         wait.min(
             deadline
                 .saturating_duration_since(Instant::now())
-                .saturating_sub(ANSWER_MARGIN),
+                .saturating_sub(*MARGIN.get().unwrap_or(&ANSWER_MARGIN)),
         )
     })
 }
@@ -670,7 +668,7 @@ struct ContextPart {
 /// is recorded once the answer has been printed, by whichever prints it,
 /// the hook or its deadline (`super::answer`).
 pub async fn handle() -> Result<()> {
-    let started = Instant::now();
+    let started = answer::process_started();
     let input: Value =
         serde_json::from_reader(std::io::stdin().lock()).unwrap_or_else(|_| serde_json::json!({}));
     // A client with hook names of its own (`super::host`) sends its own
@@ -690,11 +688,13 @@ pub async fn handle() -> Result<()> {
     // (`mid_run_notices::hook_state_wait`), and so do the editors that give
     // the hook no time limit; Claude Code's and Cursor's prompt hooks answer
     // by their deadline.
-    let deadline = (!codex && named.is_none() && stops_the_prompt_hook(editor))
-        .then(|| started + prompt_hook_budget());
+    let budget = prompt_hook_budget();
+    let deadline =
+        (!codex && named.is_none() && stops_the_prompt_hook(editor)).then(|| started + budget);
     if let Some(deadline) = deadline {
+        let _ = MARGIN.set(answer_margin(budget));
         answer::publish(empty_answer(editor));
-        answer::answer_by(deadline, process_end(started, deadline));
+        answer::answer_by(deadline, answer::process_end(started, deadline));
     }
     // What the deadline prints if it comes first. Only a hook with a
     // deadline builds it: a named client's answer is rendered once, to be
@@ -831,10 +831,17 @@ pub async fn handle() -> Result<()> {
             HookContext::Fallback => (fallback_reminder(), false),
         };
         // The API's notices, lessons and preferences the person was shown
-        // count as delivered (a mid-run poll does not show them again).
+        // count as delivered (a mid-run poll does not show them again). An
+        // answer that carries no text showed none of them: the session is
+        // still checked in, with nothing delivered.
         let delivered = |printed: String| -> Option<Record> {
             let input = input.clone();
             let cwd = cwd.clone();
+            let printed = if answer_carries_text(editor) {
+                printed
+            } else {
+                String::new()
+            };
             fetched.then(|| -> Record {
                 Arc::new(move || {
                     super::mid_run_notices::record_prompt_delivery(
@@ -890,7 +897,9 @@ pub async fn handle() -> Result<()> {
     // Coaching loop: the reply the Stop hook kept is answered by this prompt.
     // Sent alongside the context fetch so the prompt path does not wait on it.
     // The reply is cleared once the server has it: a send that was cut leaves
-    // it for the next prompt.
+    // it for the next prompt, and it goes again as the same turn with the
+    // message it was first sent with (noted before the process ends, as the
+    // server may have it).
     let coaching_fut = async {
         if !super::coaching_turn::enabled() || config.api_key.is_empty() {
             return;
@@ -906,9 +915,36 @@ pub async fn handle() -> Result<()> {
         else {
             return;
         };
-        let Some((reply, turn_number)) = super::coaching_turn::peek_reply(&session) else {
+        let Some(super::coaching_turn::KeptReply {
+            reply,
+            turn_number,
+            sent_with,
+        }) = super::coaching_turn::peek_reply(&session)
+        else {
             return;
         };
+        let first_send = sent_with.is_none();
+        let message = sent_with.unwrap_or_else(|| prompt.to_string());
+        let unsettled = Arc::new(Mutex::new(first_send.then(|| message.clone())));
+        if first_send {
+            let unsettled = unsettled.clone();
+            let session = session.clone();
+            let reply = reply.clone();
+            answer::wait_before_ending(Arc::new(move || {
+                let message = unsettled
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                if let Some(message) = message {
+                    super::coaching_turn::note_unsettled_send(
+                        &session,
+                        &reply,
+                        &message,
+                        RECORD_LOCK_WAIT,
+                    );
+                }
+            }));
+        }
         let sent = until_answer(
             deadline,
             super::coaching_turn::send(
@@ -921,7 +957,7 @@ pub async fn handle() -> Result<()> {
                 &super::coaching_turn::Turn {
                     session_id: &session,
                     turn_number,
-                    user_message: prompt,
+                    user_message: &message,
                     assistant_message: &reply,
                 },
             ),
@@ -930,6 +966,10 @@ pub async fn handle() -> Result<()> {
         // The lock wait holds the runtime's one thread: it ends before the
         // answer, and a reply not cleared is sent again with the next prompt.
         if sent == Some(true) {
+            unsettled
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
             super::coaching_turn::settle_reply(
                 &session,
                 &reply,
@@ -939,8 +979,13 @@ pub async fn handle() -> Result<()> {
     };
     // ContextAgents: when the request fits one and the workspace's automatic runs are on,
     // the call that starts it. Nothing is read unless the request fits a moment. The
-    // suggestion is recorded once it has been printed.
+    // suggestion is recorded once it has been printed, in a ledger the person's other
+    // clients on this machine share: an answer that carries no text (Cursor, Windsurf)
+    // neither shows nor records one.
     let contextagents_fut = async {
+        if !answer_carries_text(editor) {
+            return None;
+        }
         let prompt = input
             .get("prompt")
             .and_then(Value::as_str)
@@ -1012,12 +1057,34 @@ pub async fn handle() -> Result<()> {
             return;
         }
         let budget = wait_before_answer(deadline, super::transcript_capture::PROMPT_CAPTURE_BUDGET);
+        let has_deadline = deadline.is_some();
         let config = transcript_config.clone();
         let input = input.clone();
         let client = editor.as_api_str();
+        // The prompt is queued within the queue's own lock wait, whatever
+        // the deadline leaves for sending it, and the process does not end
+        // before it is: a hook that answers at once (or its deadline) would
+        // otherwise end the capture's thread before the prompt is anywhere.
+        let (queued, is_queued) = std::sync::mpsc::channel::<()>();
+        let is_queued = Mutex::new(is_queued);
+        answer::wait_before_ending(Arc::new(move || {
+            let _ = is_queued
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .recv_timeout(super::transcript_capture::PROMPT_QUEUE_WAIT);
+        }));
         super::dirty_drain::off_runtime(budget, move || async move {
-            super::transcript_capture::append_user_prompt(&config, &input, Some(client), budget)
-                .await;
+            super::transcript_capture::append_user_prompt(
+                &config,
+                &input,
+                Some(client),
+                budget,
+                has_deadline,
+                move || {
+                    let _ = queued.send(());
+                },
+            )
+            .await;
         })
         .await;
     };
@@ -1105,7 +1172,10 @@ pub async fn handle() -> Result<()> {
     // to the mark, so no other prompt tells it meanwhile. With a deadline the
     // wait for the lock may run to it: the answer without the notice is
     // published, and the deadline prints that. An answer that carries no
-    // text (Cursor, Windsurf) leaves it for one that does.
+    // text (Cursor, Windsurf) leaves it for one that does. Its record runs
+    // first after the print: the others may wait for other hooks (with no
+    // limit for Codex and the named clients), and the sync bridge waits for
+    // the holds file's lock with no limit.
     let credit_wait = deadline.map_or(super::credit_notice::LOCK_WAIT, |deadline| {
         deadline.saturating_duration_since(Instant::now())
     });
@@ -1121,15 +1191,18 @@ pub async fn handle() -> Result<()> {
             .map(|notice| notice.hold().clone())
     });
     if let Some(notice) = credit.clone() {
-        records.push(Arc::new(move || {
-            let taken = notice
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take();
-            if let Some(notice) = taken {
-                notice.mark_told(chrono::Utc::now());
-            }
-        }));
+        records.insert(
+            0,
+            Arc::new(move || {
+                let taken = notice
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                if let Some(notice) = taken {
+                    notice.mark_told(chrono::Utc::now());
+                }
+            }),
+        );
     }
     let text = composer.text(message, hold.as_ref(), hint, note);
     answer::give(composer.answer(text, hold.as_ref())?.recording_all(records));
@@ -1375,6 +1448,12 @@ mod tests {
         assert_eq!(
             prompt_hook_budget_from(Some("0")),
             Duration::from_millis(500)
+        );
+        // Every budget leaves the waits most of it.
+        assert_eq!(answer_margin(Duration::from_secs(3)), ANSWER_MARGIN);
+        assert_eq!(
+            answer_margin(Duration::from_millis(500)),
+            Duration::from_millis(125)
         );
     }
 

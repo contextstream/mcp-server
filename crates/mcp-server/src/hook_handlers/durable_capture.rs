@@ -270,6 +270,11 @@ fn write_state_atomically<S: Serialize>(path: &Path, state: &S) -> std::io::Resu
     result
 }
 
+/// How old a leftover copy of a state file must be before its file's next
+/// write removes it ([`remove_leftover_copies`]): no writer takes an hour
+/// between its copy and its rename.
+pub(crate) const LEFTOVER_COPY_AGE: Duration = Duration::from_secs(60 * 60);
+
 /// Remove the copies of the state file at `path` that a writer left behind
 /// (`<name>.<uuid>.tmp`, written beside it and never renamed over it: the
 /// writer was ended between the two) once they are older than `older_than`.

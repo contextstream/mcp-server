@@ -2324,6 +2324,56 @@ fn review_a_prompt_hook_with_its_least_budget_still_leaves_word_when_it_misses_t
     assert!(working.at > waits.at);
 }
 
+/// The run's lock keeps a prompt hook with the least budget (500 ms) until
+/// its margin, so the prompt hook has no time left for the transcript when it
+/// gets there: it answers at once. The prompt must still be in the session's
+/// transcript queue when the process has ended, every time (review 2's
+/// should-fix S1: the capture runs on a thread of its own, and the end of the
+/// process used to cut it before it had queued the prompt).
+#[test]
+fn a_prompt_the_runs_lock_kept_to_its_margin_still_reaches_the_transcript_queue() {
+    use sha2::{Digest, Sha256};
+    let api = FakeApi::start();
+    let sandbox = Sandbox::new(
+        &api,
+        &[
+            ("CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS", "500"),
+            ("CONTEXTSTREAM_REMINDER_ENABLED", "true"),
+        ],
+    );
+    let session = Session::new("host-session-a", SESSION_A);
+    let key = session.key(TICKET_A);
+    waiting_session(&sandbox, &session, &key);
+    let queue = sandbox
+        .home
+        .path()
+        .join(".contextstream/transcript-hook-state")
+        .join(format!(
+            "{}.json",
+            hex::encode(Sha256::digest(session.host_session.as_bytes()))
+        ));
+    let mut missed = Vec::new();
+    for attempt in 0..5 {
+        let words = format!("Queue this prompt, attempt {attempt}.");
+        let held = HeldLock::hold(&sandbox, &session);
+        sandbox.hook(
+            &session,
+            "user-prompt-submit",
+            json!({"hook_event_name": "UserPromptSubmit", "prompt": words}),
+        );
+        let took = sandbox.last_hook.lock().unwrap().clone().unwrap().duration;
+        held.release();
+        let queued = std::fs::read_to_string(&queue).unwrap_or_default();
+        if !queued.contains(&words) {
+            missed.push(format!("attempt {attempt}: ended after {took:?}"));
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "the prompt never reached the transcript queue: {missed:?}"
+    );
+}
+
 /// Budget: a prompt hook that misses the lock spends its one-second wait
 /// and little more, with a keep-alive running and with one to start.
 #[test]

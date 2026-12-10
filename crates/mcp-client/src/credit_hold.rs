@@ -95,9 +95,44 @@ fn read_holds(dir: &Path) -> CreditHoldFile {
         .unwrap_or_default()
 }
 
+/// How old a copy of the holds file a writer left behind (it was ended
+/// between the copy and its rename) must be before the next write removes
+/// it: no writer takes an hour between the two.
+const LEFTOVER_COPY_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// Remove the copies of the holds file older than [`LEFTOVER_COPY_AGE`]
+/// (`.ingest-credit-holds.json.<pid>.<uuid>.tmp`). Called under the holds
+/// file's lock, which every writer holds from its copy to its rename.
+fn remove_leftover_copies(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let prefix = format!(".{CREDIT_HOLDS_FILE}.");
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(&prefix) || !name.ends_with(".tmp") {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > LEFTOVER_COPY_AGE);
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn write_holds(dir: &Path, file: &CreditHoldFile) -> std::io::Result<()> {
     use std::io::Write as _;
 
+    remove_leftover_copies(dir);
     let path = file_path(dir);
     if file.holds.is_empty() {
         return match std::fs::remove_file(&path) {

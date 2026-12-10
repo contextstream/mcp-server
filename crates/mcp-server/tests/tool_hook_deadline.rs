@@ -1042,3 +1042,34 @@ fn an_index_warm_up_stop_the_hook_did_not_print_is_the_next_calls_answer() {
     assert_ne!(decision(&ran), json!("deny"), "stopped twice in one window");
     assert!(ran.stdout.contains("still warming up"), "{:?}", ran.stdout);
 }
+
+/// `context()` left grounding hits unread: a code discovery call is
+/// reminded of them, and each reminder counts toward the three after which
+/// they are dropped. The count was made before the answer was printed: an
+/// answer never printed spent a reminder unseen (here the last one).
+#[test]
+fn a_grounding_reminder_the_hook_did_not_print_is_not_counted() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = work_folder(home.path());
+    indexed(home.path(), &cwd);
+    write_json(
+        &home.path().join(".contextstream/grounding-state.json"),
+        &json!({ "workspaces": { cwd.to_str().unwrap(): {
+            "unread_hits": 4,
+            "skip_counter": 2,
+            "summary": { "hit_count": 4, "decision_count": 1 },
+            "updated_at": chrono::Utc::now().to_rfc3339(),
+        } } }),
+    );
+    let api_url = quick_api();
+    let call = claude_read(&cwd, "grounding-session");
+    cut_before_print(home.path(), &cwd, &api_url, &call);
+    let ran = answered(home.path(), &cwd, &api_url, &call);
+    assert!(
+        ran.stdout.contains("[GROUNDING_AVAILABLE]"),
+        "the reminder the first hook never printed was counted: {:?}",
+        ran.stdout
+    );
+    let ran = answered(home.path(), &cwd, &api_url, &call);
+    assert_eq!(ran.answer(), json!({}), "reminded past the third time");
+}

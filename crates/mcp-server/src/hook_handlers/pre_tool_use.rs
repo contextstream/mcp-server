@@ -2720,19 +2720,29 @@ pub async fn handle() -> Result<()> {
         kept.borrow_mut().push(notice.printed);
         notice.text
     });
+    // Taken to show: the deadline prints it too.
+    if mid_run_notice.is_some() {
+        deadline_answer(mid_run_notice.as_deref(), &kept.borrow());
+    }
 
     // ContextAgents: a step that fits one (a dependency, audit, release or CI command; an
     // edit to a lockfile, the docs or the changelog) gets the call that starts it, when the
-    // workspace's automatic runs are on. Nothing is read unless the step fits a moment.
+    // workspace's automatic runs are on. Nothing is read unless the step fits a moment. The
+    // suggestion is recorded in the ledger once an answer that carries it is printed.
     let contextagents_notice = if matches!(editor, EditorFormat::Claude) && !is_contextstream_call {
         let fitting = super::contextagents::step_moments(&tool, &tool_input);
-        super::contextagents::step_hint(
+        super::contextagents::step_hint_unrecorded(
             &input,
             &cwd,
             &fitting,
             super::contextagents::CLAUDE_AGENTS_TOOL,
         )
         .await
+        .map(|suggested| {
+            let record = suggested.record;
+            kept.borrow_mut().push(Arc::new(move || record.make()));
+            suggested.text
+        })
     } else {
         None
     };
@@ -2740,7 +2750,7 @@ pub async fn handle() -> Result<()> {
         (Some(notice), Some(agents)) => Some(format!("{notice}\n\n{agents}")),
         (notice, agents) => notice.or(agents),
     };
-    // Taken to show: the deadline prints it too.
+    // The deadline prints the suggestion too.
     if mid_run_notice.is_some() {
         deadline_answer(mid_run_notice.as_deref(), &kept.borrow());
     }

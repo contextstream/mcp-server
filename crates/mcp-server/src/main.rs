@@ -1249,7 +1249,11 @@ fn prepare_hook_environment(name: &str, args: &[String]) {
 }
 
 async fn run_hook(name: &str) {
-    if let Err(e) = mcp_server::hook_handlers::dispatch_hook(name).await {
+    let result = mcp_server::hook_handlers::dispatch_hook(name).await;
+    // Every end of the process below waits for a hook deadline that took
+    // the answer to print it and make its records.
+    mcp_server::hook_handlers::hook_done();
+    if let Err(e) = result {
         eprintln!("Hook error: {}", e);
         std::process::exit(1);
     }

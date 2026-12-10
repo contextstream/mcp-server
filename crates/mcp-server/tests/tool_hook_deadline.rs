@@ -675,6 +675,34 @@ fn write_json(path: &Path, value: &Value) {
     std::fs::write(path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
 }
 
+/// Claude Code about to call `tool` with `tool_input` in `cwd`.
+fn claude_call(cwd: &Path, session: &str, tool: &str, tool_input: Value) -> Value {
+    json!({
+        "session_id": session,
+        "hook_event_name": "PreToolUse",
+        "cwd": cwd,
+        "tool_name": tool,
+        "tool_input": tool_input,
+    })
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// `~/.contextstream/prompt-state.json` with the folder `cwd`'s entry.
+fn prompt_state(home: &Path, cwd: &Path, entry: Value) {
+    let mut entry = entry;
+    entry["updated_at"] = json!(chrono::Utc::now().to_rfc3339());
+    if entry.get("require_context").is_none() {
+        entry["require_context"] = json!(false);
+    }
+    write_json(
+        &home.join(".contextstream/prompt-state.json"),
+        &json!({ "workspaces": { cwd.to_str().unwrap(): entry } }),
+    );
+}
+
 /// The session state file the mid-run notices keep for the host session
 /// `session` under `home`.
 fn mid_run_state(home: &Path, session: &str) -> PathBuf {
@@ -756,4 +784,58 @@ fn a_notice_the_deadline_answers_with_is_shown_once() {
     );
     let ran = answered(home.path(), &cwd, &api_url, &call);
     assert_eq!(ran.answer(), json!({}), "shown twice");
+}
+
+/// The prompt asked for a `context(...)` call first. A call of another MCP
+/// tool goes on with a one-time tip, and clears the requirement. Both were
+/// recorded before the answer was printed: an answer never printed left the
+/// tip told and the requirement gone, so the agent never heard it.
+#[test]
+fn a_context_tip_the_hook_did_not_print_is_still_owed() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = work_folder(home.path());
+    prompt_state(home.path(), &cwd, json!({ "require_context": true }));
+    let api_url = quick_api();
+    let call = claude_call(
+        &cwd,
+        "tip-session",
+        "mcp__github__list_issues",
+        json!({ "repo": "acme/api" }),
+    );
+    cut_before_print(home.path(), &cwd, &api_url, &call);
+    let ran = answered(home.path(), &cwd, &api_url, &call);
+    assert!(
+        ran.stdout.contains("Tip: call"),
+        "the tip the first hook never printed is not told: {:?}",
+        ran.stdout
+    );
+    let ran = answered(home.path(), &cwd, &api_url, &call);
+    assert_eq!(ran.answer(), json!({}), "the tip was told twice");
+}
+
+/// The `context(...)` call itself clears the requirement, once the answer
+/// that lets it go on is printed.
+#[test]
+fn the_context_requirement_is_cleared_once_the_context_call_is_let_through() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = work_folder(home.path());
+    prompt_state(home.path(), &cwd, json!({ "require_context": true }));
+    let api_url = quick_api();
+    let state = home.path().join(".contextstream/prompt-state.json");
+    let required =
+        || read_json(&state)["workspaces"][cwd.to_str().unwrap()]["require_context"].clone();
+    let call = claude_call(
+        &cwd,
+        "context-session",
+        "mcp__contextstream__context",
+        json!({ "user_message": "Explain this module.", "session_id": "s-1" }),
+    );
+    cut_before_print(home.path(), &cwd, &api_url, &call);
+    assert_eq!(
+        required(),
+        json!(true),
+        "cleared by an answer never printed"
+    );
+    answered(home.path(), &cwd, &api_url, &call);
+    assert_eq!(required(), json!(false));
 }

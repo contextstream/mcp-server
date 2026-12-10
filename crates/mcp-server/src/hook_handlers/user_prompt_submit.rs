@@ -45,6 +45,25 @@ fn prompt_hook_budget_from(raw: Option<&str>) -> Duration {
         .unwrap_or(PROMPT_HOOK_BUDGET)
 }
 
+/// How long before its deadline the prompt hook stops waiting for what its
+/// answer does not need: the transcript's request, the run's lock. The
+/// answer it has is then printed by the deadline, not the empty one. (A
+/// prompt the transcript did not send waits in its queue for the next hook;
+/// a prompt the run's lock kept out is left beside it as a marker.)
+const ANSWER_MARGIN: Duration = Duration::from_millis(500);
+
+/// How long the hook may still wait for what its answer does not need, at
+/// most `wait`: `wait` itself without a deadline.
+fn wait_before_answer(deadline: Option<Instant>, wait: Duration) -> Duration {
+    deadline.map_or(wait, |deadline| {
+        wait.min(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .saturating_sub(ANSWER_MARGIN),
+        )
+    })
+}
+
 /// Taken by whichever answers first, the hook or its deadline: the editor
 /// reads one answer.
 static ANSWERED: AtomicBool = AtomicBool::new(false);
@@ -565,17 +584,20 @@ pub async fn handle() -> Result<()> {
     // Codex and the clients with hook names of their own wait as released
     // (`mid_run_notices::hook_state_wait`); every other editor's prompt hook
     // answers by its deadline.
-    if !codex && named.is_none() {
-        answer_by(started + prompt_hook_budget(), editor);
+    let deadline = (!codex && named.is_none()).then(|| started + prompt_hook_budget());
+    if let Some(deadline) = deadline {
+        answer_by(deadline, editor);
     }
     // The person spoke: this session's waiting runs are at work again. The
     // record waits for the run's state within the hook's budget (Codex,
     // Droid, Qwen Code, Gemini CLI, Copilot CLI and Kimi Code: as long as it
-    // takes, as before).
+    // takes, as before), and ends before the deadline, so that a prompt
+    // the lock kept out is left beside it as a marker.
     super::run_progress::prompt_submitted_within(
         &input,
         &extract_cwd(&input),
-        super::mid_run_notices::hook_state_wait(&input),
+        super::mid_run_notices::hook_state_wait(&input)
+            .map(|wait| wait_before_answer(deadline, wait)),
     );
 
     if std::env::var("CONTEXTSTREAM_REMINDER_ENABLED")
@@ -749,6 +771,7 @@ pub async fn handle() -> Result<()> {
             &transcript_config,
             &input,
             Some(editor.as_api_str()),
+            wait_before_answer(deadline, super::transcript_capture::PROMPT_CAPTURE_BUDGET),
         )
         .await;
     };

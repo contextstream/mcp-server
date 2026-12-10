@@ -144,7 +144,9 @@ fn with_session_init_state_within<T>(
         }
     }
     let mut state = match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other)?,
+        // A state a power cut left empty or cut short (it is replaced
+        // without an fsync) is no state: written over, not kept for ever.
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             SessionInitStateFile::default()
         }

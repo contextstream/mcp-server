@@ -233,6 +233,76 @@ fn end_now() -> ! {
 const RECORD_TIME: Duration = Duration::from_millis(500);
 const PROCESS_END_LIMIT: Duration = Duration::from_millis(4_750);
 
+/// When this process began, for the hooks' deadlines: a client's time limit
+/// runs from when it started the hook, and exec, the binary's page-in, the
+/// command line and the runtime come before any handler runs (seconds, on a
+/// stalled disk). On Linux it is the start time in `/proc/self/stat`;
+/// elsewhere, or when that cannot be read or makes no sense, the first time
+/// it was asked: `main` asks first thing ([`super::note_process_start`]).
+pub(crate) fn process_started() -> Instant {
+    static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(|| {
+        let now = Instant::now();
+        process_age()
+            .and_then(|age| now.checked_sub(age))
+            .unwrap_or(now)
+    })
+}
+
+/// A process this old when it first asks ([`process_started`]) is not
+/// counted from its start: its clock reading is off, or what ran in it
+/// before the hook (a wrapper that ends in `exec`) is not the hook's.
+const MAX_PROCESS_AGE: Duration = Duration::from_secs(60);
+
+/// How long ago this process began ([`age_from_stat`]).
+#[cfg(target_os = "linux")]
+fn process_age() -> Option<Duration> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // SAFETY: sysconf reads a constant of the system.
+    let per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid timespec for the call to fill.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) } != 0 {
+        return None;
+    }
+    let since_boot = Duration::new(
+        u64::try_from(now.tv_sec).ok()?,
+        u32::try_from(now.tv_nsec).ok()?,
+    );
+    age_from_stat(&stat, per_second, since_boot)
+}
+
+/// How long ago a process began, from its `/proc/<pid>/stat` line (field
+/// 22: its start, in clock ticks after boot, `per_second` of them a second)
+/// and the time since boot now. `None` when the line cannot be read, the
+/// start is after now, or the age is past [`MAX_PROCESS_AGE`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn age_from_stat(
+    stat: &str,
+    per_second: std::ffi::c_long,
+    since_boot: Duration,
+) -> Option<Duration> {
+    // The command name (field 2) may hold spaces and parentheses: the
+    // fields after it start at the last ')'. Field 22 is the 20th of those.
+    let after_name = &stat[stat.rfind(')')? + 1..];
+    let ticks: u64 = after_name.split_whitespace().nth(19)?.parse().ok()?;
+    if per_second <= 0 {
+        return None;
+    }
+    let began = Duration::from_secs_f64(ticks as f64 / per_second as f64);
+    since_boot
+        .checked_sub(began)
+        .filter(|age| *age <= MAX_PROCESS_AGE)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_age() -> Option<Duration> {
+    None
+}
+
 /// When the process of a hook that `started` with `deadline` ends at the
 /// latest.
 pub(crate) fn process_end(started: Instant, deadline: Instant) -> Instant {
@@ -244,3 +314,43 @@ pub(crate) fn process_end(started: Instant, deadline: Instant) -> Instant {
 /// How long a record made after the answer waits for a state file's lock.
 /// The answer is out; a record not made shows a line again.
 pub(crate) const RECORD_LOCK_WAIT: Duration = Duration::from_millis(500);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `/proc/<pid>/stat` line whose command name holds spaces and
+    /// parentheses, started `ticks` clock ticks after boot.
+    fn stat(ticks: u64) -> String {
+        format!(
+            "4242 (hook (a) b) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 0 0 0 20 0 1 0 {ticks} 1000 10 18446744073709551615"
+        )
+    }
+
+    #[test]
+    fn a_process_age_is_read_from_its_start_after_boot() {
+        assert_eq!(
+            age_from_stat(&stat(10_000), 100, Duration::from_millis(101_500)),
+            Some(Duration::from_millis(1_500))
+        );
+        // Started later than now, or so long ago that the hook is not what
+        // ran in it: not counted from its start.
+        assert_eq!(
+            age_from_stat(&stat(10_000), 100, Duration::from_secs(99)),
+            None
+        );
+        assert_eq!(
+            age_from_stat(&stat(10_000), 100, Duration::from_secs(161)),
+            None
+        );
+        assert_eq!(
+            age_from_stat(&stat(10_000), 100, Duration::from_secs(160)),
+            Some(MAX_PROCESS_AGE)
+        );
+        assert_eq!(
+            age_from_stat(&stat(10_000), 0, Duration::from_secs(101)),
+            None
+        );
+        assert_eq!(age_from_stat("4242 (hook) S 1", 100, Duration::ZERO), None);
+    }
+}

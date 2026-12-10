@@ -15,7 +15,7 @@ use anyhow::Result;
 use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::answer::{self, Answer, Record};
 use super::compliance::{self, CheckResult, CheckType, ComplianceEvent, RuleClass};
@@ -2545,7 +2545,7 @@ fn should_predrain_for_tool(is_contextstream_call: bool, normalized_tool: &str) 
 }
 
 pub async fn handle() -> Result<()> {
-    let started = Instant::now();
+    let started = answer::process_started();
     let input = read_stdin_json()?;
 
     let editor = detect_editor(&input);

@@ -677,3 +677,100 @@ fn calls_the_warm_up_stop_and_the_write_guards_let_through_still_answer_by_the_d
     }
     assert_none(failures);
 }
+
+/// Review 3's nit: the guard that makes a block the deadline's answer as
+/// soon as it is decided (it was the publish in `give`) had no test. The
+/// plan checks and the write guards decide in place, then report the block
+/// (a compliance event, which looks up the session's model in a cache on
+/// the disk), then print it. The disk stalls in that report (the cache, a
+/// FIFO no one writes): the deadline prints the block that was decided.
+#[test]
+fn a_block_decided_before_its_report_stalls_is_the_deadlines_answer() {
+    let mut failures = Vec::new();
+    let client = Client::ClaudeCode;
+    for (kind, tool, why) in [
+        (
+            "plan event check",
+            "plan-event",
+            "Do not save plans as generic events",
+        ),
+        (
+            "plan quality check",
+            "thin-plan",
+            "capture_plan requires structured steps",
+        ),
+        (
+            "handoff file guard",
+            "handoff",
+            "Blocked local handoff substitute",
+        ),
+        (
+            "auto memory guard",
+            "memory",
+            "keeps memory in ContextStream",
+        ),
+    ] {
+        let (home, cwd) = home_and_folder();
+        stalled_file(
+            &home
+                .path()
+                .join(".local/state/contextstream-mcp/session-models.json"),
+        );
+        let claude = home.path().join(".claude");
+        let session = format!("{tool}-report-session");
+        let mut input = match tool {
+            "plan-event" => call(
+                client,
+                &cwd,
+                &session,
+                "mcp__contextstream__session",
+                json!({ "action": "capture", "event_type": "plan", "title": "Plan" }),
+            ),
+            "thin-plan" => call(
+                client,
+                &cwd,
+                &session,
+                "mcp__contextstream__session",
+                json!({ "action": "capture_plan", "title": "Plan" }),
+            ),
+            "handoff" => call(
+                client,
+                &cwd,
+                &session,
+                "Write",
+                json!({ "file_path": cwd.join("HANDOFF.md"), "content": "# Handoff\n" }),
+            ),
+            _ => call(
+                client,
+                &cwd,
+                &session,
+                "Write",
+                json!({
+                    "file_path": claude.join("projects/-work/memory/feedback_tests.md"),
+                    "content": "---\ntype: feedback\n---\nRun the tests first.\n",
+                }),
+            ),
+        };
+        if tool == "handoff" {
+            let transcript = home.path().join("transcript.jsonl");
+            let record = json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{ "type": "text", "text": "Please prepare a handoff for the next agent." }],
+                },
+            });
+            std::fs::write(&transcript, format!("{record}\n")).unwrap();
+            input["transcript_path"] = json!(transcript);
+        }
+        failures.extend(not_answered_by_the_deadline(
+            client,
+            home.path(),
+            &cwd,
+            &input,
+            |ran| denied(client, ran, why),
+            &format!("the {kind} decided its block before its report stalled"),
+        ));
+    }
+    assert_none(failures);
+}

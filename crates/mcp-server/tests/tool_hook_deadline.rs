@@ -810,6 +810,48 @@ fn a_notice_the_deadline_answers_with_is_shown_once() {
     assert_eq!(ran.answer(), json!({}), "shown twice");
 }
 
+/// Review 3's nit: the deadline's allow records that a call which changes
+/// state went on, as the hook's own allow does (the prompt state's
+/// `last_state_change_at`, which tells later hooks that the context is no
+/// longer fresh), and that record had no test. The disk stalls after the
+/// hook has started (the active subagents, a FIFO no one writes) on an
+/// edit, in both clients: the deadline's allow records the change.
+#[test]
+fn the_deadlines_allow_records_that_a_call_changed_state() {
+    for (client, cursor) in [("Claude Code", false), ("Cursor", true)] {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = work_folder(home.path());
+        stalled_file(&home.path().join(".contextstream/active-subagents.json"));
+        let api_url = quick_api();
+        let edit = json!({
+            "file_path": cwd.join("lib.rs"),
+            "old_string": "pub fn ready() {}",
+            "new_string": "pub fn ready() -> bool { true }",
+        });
+        let call = if cursor {
+            cursor_call(&cwd, "changed-session", "Edit", edit)
+        } else {
+            claude_call(&cwd, "changed-session", "Edit", edit)
+        };
+        let ran = answered(home.path(), &cwd, &api_url, &call);
+        let allow = if cursor {
+            json!({ "permission": "allow" })
+        } else {
+            json!({})
+        };
+        assert_eq!(ran.answer(), allow, "{client} after {:?}", ran.took);
+        // No prompt state at all is no record either.
+        let state: Value = std::fs::read(home.path().join(".contextstream/prompt-state.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or(Value::Null);
+        assert!(
+            state["workspaces"][cwd.to_str().unwrap()]["last_state_change_at"].is_string(),
+            "{client}: the deadline's allow of an edit did not record the change: {state}"
+        );
+    }
+}
+
 /// The prompt asked for a `context(...)` call first. A call of another MCP
 /// tool goes on with a one-time tip, and clears the requirement. Both were
 /// recorded before the answer was printed: an answer never printed left the

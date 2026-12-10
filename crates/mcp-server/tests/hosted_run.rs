@@ -1368,6 +1368,89 @@ mod tests_here {
         assert!(said.contains(&link), "{said}");
     }
 
+    /// The test switch that refuses namespaces, given as one of the line's own variables: the
+    /// executables run with those, and so does the helper that binds the path for each. The
+    /// question asked of the kernel before any executable runs is asked as they will run, and the
+    /// line runs here as typed; no executable ends 125.
+    #[tokio::test]
+    async fn tests_here_asks_the_kernel_with_the_lines_own_variables() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.elsewhere();
+        let file = script("api", &tree_at, 3);
+        let (worker_url, _) =
+            scripted_worker(vec![
+                [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat()
+            ])
+            .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        // Named, as no hint takes a line that begins with a variable.
+        let output = checkout
+            .run(&format!("{REFUSE}=1 {LINE}"), &["--tool", "check"])
+            .output()
+            .await
+            .unwrap();
+        assert_ran_as_typed(&checkout, &output);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            said.contains(&format!(
+                "user namespaces are refused here ({REFUSE} is set)"
+            )),
+            "{said}"
+        );
+        let link = format!(
+            "mkdir -p {} && ln -s {} {}",
+            tree_at.parent().unwrap().display(),
+            checkout.root().display(),
+            tree_at.display()
+        );
+        assert!(said.contains(&link), "{said}");
+    }
+
+    /// A stream that decodes to far more than the size the service named, through the decoder's
+    /// own process: what comes out is read no further than that size, the decoder is stopped
+    /// while it still has more to give, and the call ends as any stream that did not come whole.
+    #[tokio::test]
+    async fn tests_here_stops_a_decoder_whose_file_comes_out_larger_than_named() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let file = script("api", &tree_at, 3);
+        // 16 MiB of zeros pack to a few kilobytes: far more than the decoder's pipe holds.
+        let mut bomb = file.clone();
+        bomb.resize(16 << 20, 0);
+        let mut once = frames_of(EXE, &bomb, &sha256(&file), 512 << 10);
+        let Act::Frame(b'J', begin) = &once[0] else {
+            unreachable!()
+        };
+        let mut begin: Value = serde_json::from_slice(begin).unwrap();
+        begin["bytes"] = json!(file.len());
+        once[0] = json_frame(begin);
+        once.push(built(&tree_at, &[&file]));
+        let (worker_url, _) = scripted_worker(vec![once.clone(), once]).await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = tokio::time::timeout(
+            Duration::from_secs(120),
+            checkout.run(LINE, &[]).output(),
+        )
+        .await
+        .expect("run ends")
+        .unwrap();
+        assert_ran_as_typed(&checkout, &output);
+        let why = format!(
+            "contextstream: {EXE} came as more than the {} bytes the service named; asking the \
+             service once more",
+            file.len()
+        );
+        assert!(
+            stderr_lines(&output).contains(&why),
+            "{:?}",
+            stderr_lines(&output)
+        );
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        assert!(checkout.kept().is_empty(), "{:?}", checkout.kept());
+    }
+
     /// A stream the decoder cannot survive (a panic in it ends its process in a release build,
     /// which aborts on a panic) ends as any stream that did not come whole: a line that says
     /// why, the call once more, then the line here as typed, and nothing of it kept or run.

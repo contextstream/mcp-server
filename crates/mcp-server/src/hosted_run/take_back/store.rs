@@ -833,6 +833,36 @@ mod tests {
         }
     }
 
+    /// A folder others could write to may hold what they put there while they could: their own
+    /// files, which they can still change, and a `.sums.json` that names one of them with the
+    /// sha256 of the file the service built, so that the service answers that it is here
+    /// already. Taking their write bit away leaves all of that; what is said is to remove the
+    /// folder, which the next run makes again for this user alone.
+    #[test]
+    fn a_folder_others_could_write_to_is_to_be_removed_not_only_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(FOLDER);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, Permissions::from_mode(0o775)).unwrap();
+        let why = Store::open(root.path()).err().expect("a folder of mode 775");
+        assert!(why.contains("can be written by"), "{why}");
+        assert!(!why.contains("chmod"), "{why}");
+        assert!(why.contains(&format!("rm -r {}", dir.display())), "{why}");
+    }
+
+    /// Another user's folder, tried by a user who is not root: the root folder is root's.
+    #[test]
+    fn a_folder_of_another_user_is_refused_whoever_runs_this() {
+        // SAFETY: geteuid takes nothing and only reads this process's own user id.
+        if unsafe { libc::geteuid() } == 0 {
+            // Root owns the root folder; the test above tries another user's as root.
+            eprintln!("skipped: run as root, which owns the root folder");
+            return;
+        }
+        let why = own_folder(Path::new("/")).expect_err("the root folder is root's");
+        assert!(why.contains("is another user's (uid 0)"), "{why}");
+    }
+
     /// A `target` that is a link (to a larger disk, say) is followed, as cargo follows it: the
     /// folder is made where it leads.
     #[test]

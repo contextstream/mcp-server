@@ -882,6 +882,33 @@ mod tests {
         }
     }
 
+    /// Two names that differ only in case are one file where the folder's file system folds
+    /// case (a casefolded ext4 folder, a CIFS or a Windows drive under WSL): the second would
+    /// take the first's place as one name twice does. Cargo's names never differ so, the hash
+    /// in each being another, so a call that names two so is one that names one twice.
+    #[test]
+    fn two_names_that_differ_only_in_case_are_one_name_twice() {
+        let (one, two) = (
+            b"#!/bin/sh\nexit 1\n".to_vec(),
+            b"#!/bin/sh\nexit 0\n".to_vec(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut taking = taking(&dir);
+        for (name, file) in [("api-1", &one), ("API-1", &two)] {
+            taking.receive(artifact(name, file, &sha(file)));
+            taking.receive(Event::ArtifactData(packed(file)));
+            taking.receive(end(name));
+        }
+        taking.ended(&result(took(2)), true);
+        match taking.verdict(ran(), false) {
+            Verdict::Again(why) => assert!(why.contains("twice"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        for name in ["api-1", "api-1.part", "API-1", "API-1.part"] {
+            assert!(!dir.path().join(name).exists(), "{name}");
+        }
+    }
+
     fn failed_end(name: &str) -> Event {
         Event::Artifact(json!({"type": "artifact_end",
             "path": format!("target/debug/deps/{name}"), "compressed": 1,

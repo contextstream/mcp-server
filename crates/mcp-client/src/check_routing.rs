@@ -1063,6 +1063,41 @@ mod tests {
         }
     }
 
+    /// The wrapper is the word the shell runs, and the line is cut at it: a
+    /// `pool-heavy` the shell reads as part of another word (in a quoted or
+    /// escaped value, in a substitution, glued to an escape) is no wrapper.
+    /// Cut there, the line sent would set another value, or run something
+    /// else, than the line typed: it is sent, and read, as typed.
+    #[test]
+    fn a_wrapper_word_the_shell_reads_inside_another_word_is_no_wrapper() {
+        for (line, first) in [
+            // FOO is `a pool-heavy b`.
+            (r#"FOO="a pool-heavy b" cargo test -p api"#, "pool-heavy"),
+            // A is `'`, B is ` pool-heavy x`.
+            (r#"A="'" B=' pool-heavy x' cargo test -p api"#, "pool-heavy"),
+            // FOO is `a pool-heavy`, and the command is `cargo test`.
+            ("FOO=a\\ pool-heavy cargo test -p api", "pool-heavy"),
+            (
+                "FOO=$( pool-heavy cargo build) cargo test -p api",
+                "pool-heavy",
+            ),
+            (
+                "FOO=` pool-heavy cargo build` cargo test -p api",
+                "pool-heavy",
+            ),
+            // The program is `xpool-heavy`.
+            ("x\\pool-heavy cargo test -p api", "x\\pool-heavy"),
+        ] {
+            assert!(
+                matches!(without_queue_wrapper(line), Cow::Borrowed(same) if same == line),
+                "{line:?} was sent as {:?}",
+                without_queue_wrapper(line)
+            );
+            // Read as it was before wrappers were read past.
+            assert_eq!(program(line), Some(first), "{line:?}");
+        }
+    }
+
     /// A queued check needs its wrapper and its program here, and its build
     /// cache is its program's. Its timings are kept under the line as typed,
     /// as a `timeout` line's are, and count for its family: a queued run here

@@ -633,7 +633,7 @@ pub async fn handle() -> Result<()> {
     // cooldown makes the vast majority of prompts a cheap no-op.
     let context_fut = async {
         if !config.api_key.is_empty() {
-            match fetch_hook_context(&config, editor, &effective_folder).await {
+            match fetch_hook_context(&config, editor, &effective_folder, &cwd).await {
                 Some(ctx) => {
                     super::mid_run_notices::record_prompt_delivery(&input, &cwd, &ctx);
                     ctx
@@ -882,11 +882,14 @@ pub async fn handle() -> Result<()> {
 
 /// Body for POST /api/v1/context/hook. The prompt's summary rides along so the
 /// server checks this session in for live coordination on every turn, without
-/// relying on the model to call `context()`.
+/// relying on the model to call `context()`. `cwd` is the folder the scope is
+/// read for (the repository a scratch session works on); `working_dir` is the
+/// session's own folder, whose branch it is on.
 fn hook_context_body(
     config: &ApiConfig,
     editor: EditorFormat,
     cwd: &str,
+    working_dir: &str,
 ) -> serde_json::Map<String, Value> {
     let mut body = serde_json::Map::new();
     if let Some(ref ws_id) = config.workspace_id {
@@ -921,8 +924,11 @@ fn hook_context_body(
     if let Some(ref agent_name) = config.agent_name {
         body.insert("agent_name".to_string(), Value::String(agent_name.clone()));
     }
-    // The Agent Hub names the session by its branch when it has no name.
-    if let Some(branch) = super::git_common::branch_at(cwd) {
+    // The Agent Hub names the session by its branch when it has no name: the
+    // branch of the folder the session works in (a worktree's, for a session
+    // in one), not of the repository its scope was read for, and none where
+    // Git capture is off.
+    if let Some(branch) = super::git_common::branch_to_send(working_dir) {
         body.insert("git_branch".to_string(), Value::String(branch));
     }
 
@@ -962,9 +968,14 @@ fn prompt_task_summary(input: &Value) -> Option<String> {
 
 /// Fetch hook context from the fast /api/v1/context/hook endpoint.
 /// Returns None if the API is unreachable or returns an error.
-async fn fetch_hook_context(config: &ApiConfig, editor: EditorFormat, cwd: &str) -> Option<String> {
+async fn fetch_hook_context(
+    config: &ApiConfig,
+    editor: EditorFormat,
+    cwd: &str,
+    working_dir: &str,
+) -> Option<String> {
     let url = format!("{}/api/v1/context/hook", config.api_url);
-    let body = hook_context_body(config, editor, cwd);
+    let body = hook_context_body(config, editor, cwd, working_dir);
 
     let client = super::api_http_client();
     let response = client
@@ -1141,13 +1152,13 @@ mod tests {
             coordination_session_id: None,
             agent_name: None,
         };
-        let body = hook_context_body(&config, EditorFormat::Claude, "/repo");
+        let body = hook_context_body(&config, EditorFormat::Claude, "/repo", "/repo");
         assert!(!body.contains_key("task_summary"));
         assert_eq!(body["session_id"], "claude-session");
         assert_eq!(body["hook_type"], "user_prompt_submit");
 
         config.task_summary = Some("Add free shipping when order.total is $50 or more".to_string());
-        let body = hook_context_body(&config, EditorFormat::Claude, "/repo");
+        let body = hook_context_body(&config, EditorFormat::Claude, "/repo", "/repo");
         assert_eq!(
             body["task_summary"],
             "Add free shipping when order.total is $50 or more"
@@ -1155,13 +1166,16 @@ mod tests {
         assert!(!body.contains_key("coordination_session_id"));
 
         config.coordination_session_id = Some("api-session-7".to_string());
-        let body = hook_context_body(&config, EditorFormat::Claude, "/repo");
+        let body = hook_context_body(&config, EditorFormat::Claude, "/repo", "/repo");
         assert_eq!(body["coordination_session_id"], "api-session-7");
         assert_eq!(body["session_id"], "claude-session");
     }
 
     #[test]
     fn the_prompt_hook_names_the_checkouts_branch_for_the_agent_hub() {
+        let _guard = crate::env_test_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let root = tempfile::tempdir().expect("a folder");
         std::fs::create_dir_all(root.path().join(".git")).unwrap();
         std::fs::write(root.path().join(".git/HEAD"), "ref: refs/heads/fix/hub\n").unwrap();
@@ -1175,14 +1189,12 @@ mod tests {
             coordination_session_id: None,
             agent_name: None,
         };
-        let body = hook_context_body(&config, EditorFormat::Claude, root.path().to_str().unwrap());
+        let repo = root.path().to_str().unwrap();
+        let body = hook_context_body(&config, EditorFormat::Claude, repo, repo);
         assert_eq!(body["git_branch"], "fix/hub");
         let outside = tempfile::tempdir().expect("a folder");
-        let body = hook_context_body(
-            &config,
-            EditorFormat::Claude,
-            outside.path().to_str().unwrap(),
-        );
+        let outside = outside.path().to_str().unwrap();
+        let body = hook_context_body(&config, EditorFormat::Claude, outside, outside);
         assert!(!body.contains_key("git_branch"));
     }
 

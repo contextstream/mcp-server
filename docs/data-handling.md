@@ -131,6 +131,17 @@ on macOS and Linux or `cmd` on Windows. If you stop `run` (Ctrl-C, or a
 caller's timeout that sends a hang-up or termination signal) while the
 command runs remotely, it closes the stream with a normal WebSocket close
 first, which tells the service to stop the run at once.
+
+With `contextstream-mcp run --tests-here`, the stream also carries what to
+take back: the kind (`cargo-test-executables`), this machine's target
+(`x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`) and glibc
+version, and the file names and SHA-256 digests of up to 64 test executables
+already in the checkout's `target/take-back/` folder. The service sends the
+compiled test executables back on the same stream, and they run on this
+machine. Where their tests expect the checkout at the path it had on the
+runner, they run in a user and mount namespace of their own that shows the
+checkout at that path; nothing is mounted for any other process.
+
 For a supported failing check with structured failure details, the client
 can send a follow-up to `/api/v1/mcp/hosted-tools/calls/<call_id>/diagnose`
 with those details, the base comparison if available, the time budget and

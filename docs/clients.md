@@ -119,6 +119,40 @@ call, and why the run was not joined again. If no output had been shown yet,
 `run` runs the command locally instead, as it does for any check the
 service did not run. Ctrl-C stops the remote run at once.
 
+Tests that need services running on your machine, such as a database in
+Docker, can be compiled remotely and run here:
+`contextstream-mcp run --tests-here -- cargo test -p api -- --nocapture`.
+The line must be one `cargo test` (or `cargo +toolchain test`, after any
+`NAME=value` words) with no `cd` in front and no pipe, redirection or
+substitution; run it from the folder it's for. The hosted
+runner compiles cargo's part with `--no-run`, and its output prints as it
+arrives. The test executables then come back to `target/take-back/` in your
+checkout, each checked against its SHA-256, and run here in cargo's order:
+from their package's folder, with the arguments after `--`, the line's
+variables and `CARGO_MANIFEST_DIR`. The last line names both halves, for
+example `[built remotely: 41.0 s; ran here: 12.3 s]`. An executable already
+in `target/take-back/` isn't sent again, and the folder keeps only the
+newest set. It is always `target/take-back/` under the checkout's root:
+`CARGO_TARGET_DIR` doesn't move it. Two runs in one checkout take turns.
+
+A test executable carries the path its checkout had where it was compiled.
+When that isn't your checkout's path, `run` starts each executable in a user
+and mount namespace of its own, in which your checkout appears at that path;
+no other process sees it. If the kernel doesn't allow that, or the path would
+hide your checkout, your home folder or the temporary folder, `run` prints
+the two commands an administrator can run once to link that path to your
+checkout, then runs the line here.
+
+`--tests-here` needs Linux on x86_64 or aarch64 with glibc, and an account
+that may take test executables back. Otherwise, or when any step on the way
+fails, `run` prints why and runs the line here as typed. A stream that's cut
+and an executable that doesn't match its SHA-256 are asked for once more
+first. Two cases don't fall back. When cargo fails remotely, its output and
+exit status are the result. When an executable needs a shared library this
+machine doesn't have, nothing runs: `run` lists the missing libraries and
+exits with status 75. Doctests, nextest, and tests that read `OUT_DIR` or a
+`CARGO_BIN_EXE_*` path at run time aren't supported.
+
 The managed session-start hooks in Claude Code, Cursor, Codex, Factory Droid,
 Qwen Code, Gemini CLI, Copilot CLI and Kimi Code can send `:prepare` in the
 background. With speculative checks on, a managed

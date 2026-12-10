@@ -1888,3 +1888,106 @@ fn a_coaching_send_the_deadline_cut_goes_again_as_it_was_first_sent() {
         "the server has the reply and it is still kept"
     );
 }
+
+/// Review 2's nit: `prompt-state.json` (the context gate's state, every
+/// session's in one file) was written in place, so a hook that ended
+/// mid-write left it empty or cut, and every session's gate fell open.
+/// Here the hook may not write a file past 8 KiB (`RLIMIT_FSIZE`; a full
+/// disk or a kill cuts a write the same way): its rewrite of a larger state
+/// ends it, and the state the other sessions read must still be whole.
+#[test]
+fn a_hook_ended_while_writing_the_context_gates_state_leaves_it_whole() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let home = tempfile::tempdir().unwrap();
+    let state = home.path().join(".contextstream");
+    std::fs::create_dir_all(&state).unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    let workspaces: serde_json::Map<String, Value> = (0..200)
+        .map(|index| {
+            (
+                format!("/work/other-{index:03}"),
+                json!({ "require_context": true, "require_init": false, "updated_at": now }),
+            )
+        })
+        .collect();
+    let gate = state.join("prompt-state.json");
+    std::fs::write(
+        &gate,
+        serde_json::to_vec_pretty(&json!({ "workspaces": workspaces })).unwrap(),
+    )
+    .unwrap();
+    assert!(std::fs::metadata(&gate).unwrap().len() > 16 * 1024);
+
+    let api_url = quick_api("[DEADLINE_PROBE] context from the API");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"));
+    command
+        .args([
+            "hook",
+            "user-prompt-submit",
+            "--contextstream-managed-hook=v1",
+        ])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path())
+        .env("CLAUDE_CONFIG_DIR", home.path().join(".claude"))
+        .env("CONTEXTSTREAM_WATCH", "0")
+        .env("CONTEXTSTREAM_API_URL", &api_url)
+        .env("CONTEXTSTREAM_API_KEY", "loopback-test-key")
+        .current_dir(home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: only signal and setrlimit, async-signal-safe, between fork
+    // and exec. A write past the limit ends the process (the default for
+    // SIGXFSZ, which the runner may have set to be ignored).
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+            let limit = libc::rlimit {
+                rlim_cur: 8 * 1024,
+                rlim_max: 8 * 1024,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            claude_prompt(home.path(), "gate-session")
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.signal(),
+        Some(libc::SIGXFSZ),
+        "the hook did not end on a write past the limit (the setup no longer reaches it): {:?} {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let after = std::fs::read(&gate).unwrap();
+    let after: Value = serde_json::from_slice(&after).unwrap_or_else(|error| {
+        panic!(
+            "the context gate's state is cut ({error}), {} bytes left",
+            after.len()
+        )
+    });
+    let kept = after["workspaces"].as_object().cloned().unwrap_or_default();
+    for index in 0..200 {
+        let other = format!("/work/other-{index:03}");
+        assert_eq!(
+            kept.get(&other)
+                .map(|entry| entry["require_context"].clone()),
+            Some(json!(true)),
+            "the gate of {other} fell open"
+        );
+    }
+}

@@ -581,3 +581,187 @@ fn a_team_memory_block_decided_past_the_deadline_is_the_answer() {
         "{answer}"
     );
 }
+
+// ----------------------------------------------------------------------------
+// Nothing is recorded as shown, told, claimed or consumed before it is
+// printed.
+// ----------------------------------------------------------------------------
+
+/// A pipe that is full and that nobody reads: a write to it blocks until
+/// the reader takes something, which here it never does. Its read end, kept
+/// open so that the write blocks rather than fails, and its write end.
+fn full_pipe() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0; 2];
+    // SAFETY: `fds` has room for the two descriptors pipe() writes.
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    // SAFETY: pipe() just opened both, and nothing else owns them.
+    let (read, write) = unsafe {
+        (
+            std::os::fd::OwnedFd::from_raw_fd(fds[0]),
+            std::os::fd::OwnedFd::from_raw_fd(fds[1]),
+        )
+    };
+    // SAFETY: plain fcntl/write calls on a descriptor this function owns.
+    unsafe {
+        let flags = libc::fcntl(fds[1], libc::F_GETFL);
+        libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK);
+        let chunk = [b'x'; 4096];
+        while libc::write(fds[1], chunk.as_ptr().cast(), chunk.len()) > 0 {}
+        while libc::write(fds[1], chunk.as_ptr().cast(), 1) > 0 {}
+        libc::fcntl(fds[1], libc::F_SETFL, flags);
+    }
+    (read, write)
+}
+
+/// Run the hook as [`tool_hook`] does, with a stdout it can never finish
+/// writing to (a [`full_pipe`]): its answer is not printed, as when the
+/// client stops the hook, or it crashes, between its decision and its
+/// answer. Whatever the hook records before its print is recorded; nothing
+/// after it is. A hook still running after 4 s is killed.
+fn cut_before_print(home: &Path, cwd: &Path, api_url: &str, input: &Value) {
+    let (read_end, write_end) = full_pipe();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"));
+    command
+        .args(["hook", "pre-tool-use"])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("CONTEXTSTREAM_WATCH", "0")
+        .env("CONTEXTSTREAM_API_URL", api_url)
+        .env("CONTEXTSTREAM_API_KEY", "loopback-test-key")
+        .env(BUDGET_ENV, "800")
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(write_end))
+        .stderr(Stdio::null());
+    let mut child = command.spawn().unwrap();
+    let started = Instant::now();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > Duration::from_secs(4) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(read_end);
+}
+
+/// The hook run as [`tool_hook`] does, with a budget of 0.8 s.
+fn answered(home: &Path, cwd: &Path, api_url: &str, input: &Value) -> Ran {
+    let ran = tool_hook(
+        home,
+        cwd,
+        api_url,
+        &[(BUDGET_ENV, "800")],
+        input,
+        Duration::from_secs(8),
+    );
+    assert_eq!(ran.exit, Some(0), "{:?}", ran.stderr);
+    ran
+}
+
+/// Claude Code about to call `tool` with `tool_input` in `cwd`.
+fn claude_call(cwd: &Path, session: &str, tool: &str, tool_input: Value) -> Value {
+    json!({
+        "session_id": session,
+        "hook_event_name": "PreToolUse",
+        "cwd": cwd,
+        "tool_name": tool,
+        "tool_input": tool_input,
+    })
+}
+
+fn write_json(path: &Path, value: &Value) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// `~/.contextstream/prompt-state.json` with the folder `cwd`'s entry.
+fn prompt_state(home: &Path, cwd: &Path, entry: Value) {
+    let mut entry = entry;
+    entry["updated_at"] = json!(chrono::Utc::now().to_rfc3339());
+    if entry.get("require_context").is_none() {
+        entry["require_context"] = json!(false);
+    }
+    write_json(
+        &home.join(".contextstream/prompt-state.json"),
+        &json!({ "workspaces": { cwd.to_str().unwrap(): entry } }),
+    );
+}
+
+/// The folder `cwd` recorded as indexed on this machine.
+fn indexed(home: &Path, cwd: &Path) {
+    write_json(
+        &home.join(".contextstream/indexed-projects.json"),
+        &json!({ "projects": { cwd.to_str().unwrap(): {
+            "indexed_at": chrono::Utc::now().to_rfc3339(),
+        } } }),
+    );
+}
+
+/// The session state file the mid-run notices keep for the host session
+/// `session` under `home`.
+fn mid_run_state(home: &Path, session: &str) -> PathBuf {
+    use sha2::Digest;
+    let key = hex::encode(sha2::Sha256::digest(
+        format!("session:{session}").as_bytes(),
+    ));
+    home.join(".contextstream")
+        .join("mid-run-notices")
+        .join(format!("{key}.json"))
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// A coordination notice a background poll left for the session's next
+/// hook. The hook took it out of the session's state before it printed its
+/// answer: an answer that is never printed (the client stops the hook, it
+/// crashes) lost the notice for good. A notice the hook takes is now only
+/// lent to it until its answer is printed; one whose hook ended without
+/// printing goes to a later call.
+#[test]
+fn a_notice_the_hook_did_not_print_is_shown_with_a_later_call() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = work_folder(home.path());
+    let notice = "[COORDINATION] (high) from cc-qa: Rebase onto main before you push.";
+    write_json(
+        &mid_run_state(home.path(), "notice-session"),
+        &json!({
+            "last_poll_unix_ms": now_unix_ms(),
+            "checked_in_summary": true,
+            "pending": [notice],
+            "updated_at": chrono::Utc::now().to_rfc3339(),
+        }),
+    );
+    let api_url = quick_api();
+    let call = claude_read(&cwd, "notice-session");
+    cut_before_print(home.path(), &cwd, &api_url, &call);
+    let ran = answered(home.path(), &cwd, &api_url, &call);
+    assert!(
+        ran.stdout.contains("Rebase onto main before you push."),
+        "the notice the first hook never printed is gone: {:?}",
+        ran.stdout
+    );
+    // Shown once: the call after that one has nothing to show.
+    let ran = answered(home.path(), &cwd, &api_url, &call);
+    assert_eq!(ran.answer(), json!({}));
+}

@@ -148,8 +148,8 @@ fn a_tool_takes_slowcheck(home: &Path, api_url: &str) {
 }
 
 /// Make `path` a file on a slow disk: a FIFO whose read waits until
-/// `answers_after` has passed, and then reads an empty JSON object.
-fn slow_file(path: &Path, answers_after: Duration) {
+/// `answers_after` has passed, and then reads `content`.
+fn slow_file(path: &Path, answers_after: Duration, content: Vec<u8>) {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let fifo = std::ffi::CString::new(path.to_string_lossy().into_owned()).unwrap();
@@ -166,7 +166,7 @@ fn slow_file(path: &Path, answers_after: Duration) {
                 .custom_flags(libc::O_NONBLOCK)
                 .open(&path)
             {
-                let _ = writer.write_all(b"{}");
+                let _ = writer.write_all(&content);
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -209,7 +209,11 @@ fn a_rewrite_the_routing_decides_near_or_past_the_deadline_is_the_answer() {
         std::fs::create_dir_all(&cwd).unwrap();
         let api_url = quick_api();
         a_tool_takes_slowcheck(home.path(), &api_url);
-        slow_file(&home.path().join(".contextstream/check-times.json"), delay);
+        slow_file(
+            &home.path().join(".contextstream/check-times.json"),
+            delay,
+            b"{}".to_vec(),
+        );
         let ran = tool_hook(
             home.path(),
             &cwd,
@@ -248,4 +252,53 @@ fn a_line_no_tool_takes_still_answers_by_the_deadline() {
         ran.took
     );
     assert_eq!(ran.answer(), json!({}));
+}
+
+// ----------------------------------------------------------------------------
+// Review 3, must-fix M2 (left to the author): the hook's own policy blocks
+// (the init gate, the plan checks, the handoff and memory write guards, the
+// index warm-up stop) are decided after the deadline has started. One
+// decided between the deadline (3 s) and the client's limit (5 s) was the
+// answer in the released hook; now the deadline's allow is.
+// ----------------------------------------------------------------------------
+
+/// The init gate: the session started and has not called `init`, so the
+/// released hook denies another MCP tool. The gate's state answers from a
+/// slow disk past the deadline: the hook answers the deadline's allow, and
+/// the call goes on. (Past the client's own 5 s the released hook was cut
+/// too, and the call went on as well.)
+#[test]
+#[ignore = "review 3 must-fix M2: a policy block decided past the tool hook's deadline is answered with an allow"]
+fn review3_an_init_gate_block_decided_past_the_deadline_is_the_answer() {
+    use sha2::Digest;
+    let home = tempfile::tempdir().unwrap();
+    let cwd = home.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let api_url = quick_api();
+    let key = hex::encode(sha2::Sha256::digest(b"routing-session"));
+    let state = json!({ "sessions": { key: {
+        "require_init": true,
+        "context_tip_shown": false,
+        "updated_at": chrono::Utc::now().to_rfc3339(),
+    } } });
+    slow_file(
+        &home.path().join(".contextstream/session-init-state.json"),
+        Duration::from_millis(1_500),
+        state.to_string().into_bytes(),
+    );
+    let input = json!({
+        "session_id": "routing-session",
+        "hook_event_name": "PreToolUse",
+        "cwd": cwd,
+        "tool_name": "mcp__github__list_issues",
+        "tool_input": { "repo": "acme/api" },
+    });
+    let ran = tool_hook(home.path(), &cwd, &api_url, &input);
+    assert_eq!(ran.exit, Some(0), "{:?}", ran.stderr);
+    let answer = ran.answer();
+    assert_eq!(
+        answer["hookSpecificOutput"]["permissionDecision"], "deny",
+        "the init gate decided its block past the deadline, and the hook answered {answer} after {:?}",
+        ran.took
+    );
 }

@@ -39,6 +39,10 @@ use mcp_tools::domains::hosted_tools::{
 use mcp_types::tool::ContentItem;
 use serde_json::Value;
 
+mod take_back;
+pub use take_back::{bound_exec_if_asked, run_tests_here};
+use take_back::TakeBack;
+
 /// How long a command will wait to discover the caller's hosted tools.
 const HINTS_BUDGET: Duration = Duration::from_millis(1500);
 
@@ -151,7 +155,20 @@ pub async fn run_with_verbosity(tool: Option<String>, command: String, verbose: 
         return run_here_timed(&command, &cwd);
     }
     let started = Instant::now();
-    let (remote, hosted_output_shown) = try_remote(tool.as_deref(), &command, &cwd, verbose).await;
+    let (remote, hosted_output_shown) =
+        try_remote(tool.as_deref(), &command, &cwd, verbose, None).await;
+    conclude(remote, hosted_output_shown, command, cwd, started)
+}
+
+/// End `run` as its try on the service came out: the command's own status, its receipt and its
+/// last line. The command runs here when the service did not run it.
+fn conclude(
+    remote: Remote,
+    hosted_output_shown: bool,
+    command: String,
+    cwd: PathBuf,
+    started: Instant,
+) -> i32 {
     match remote {
         Remote::Ran(status, said, receipt) => {
             if let Some(mut receipt) = receipt {
@@ -349,6 +366,7 @@ fn stop_on_signal() -> frames::Stop {
             while REMOTE_IN_FLIGHT.load(Ordering::SeqCst) && asked.elapsed() < STOP_GRACE {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
+            take_back::pass_on(signal);
             end_by_signal(signal)
         });
     };
@@ -516,15 +534,17 @@ fn out_of_credits_line() -> String {
 }
 
 /// Try the hosted runner. The second value says whether the hosted run's
-/// output was already written when it was not used.
+/// output was already written when it was not used. `take` is given for a
+/// call that takes the test executables back (`run --tests-here`).
 async fn try_remote(
     tool: Option<&str>,
     command: &str,
     cwd: &Path,
     verbose: bool,
+    take: Option<&mut dyn TakeBack>,
 ) -> (Remote, bool) {
     let mut wrote = false;
-    let remote = try_remote_inner(tool, command, cwd, verbose, &mut wrote).await;
+    let remote = try_remote_inner(tool, command, cwd, verbose, take, &mut wrote).await;
     let shown = wrote && matches!(remote, Remote::Here(_));
     (remote, shown)
 }
@@ -534,6 +554,7 @@ async fn try_remote_inner(
     command: &str,
     cwd: &Path,
     verbose: bool,
+    mut take: Option<&mut dyn TakeBack>,
     wrote_output: &mut bool,
 ) -> Remote {
     if command_hints::off_in_env() || command_hints::off_in_command(command) {
@@ -612,6 +633,15 @@ async fn try_remote_inner(
             )));
         }
     };
+    // A call that takes the test executables back asks for them only where the account may, and
+    // every hello of its run asks the same, a call that comes back for the run too.
+    let mut data = data;
+    if let Some(take) = take.as_deref_mut() {
+        if let Err(reason) = take.prepare(&mut data) {
+            return Remote::Here(Some(Declined::for_now(reason)));
+        }
+    }
+    let take_again = take.as_deref().map(|take| take.request());
     if verbose {
         if let Some(id) = ["/call/id", "/stream/request/id"]
             .into_iter()
@@ -656,7 +686,12 @@ async fn try_remote_inner(
                 }
                 // The stream broke and the run is being joined again: one line, where the output stopped.
                 Event::Notice(text) => write_stderr_line(&format!("contextstream: {text}")),
-                _ => {}
+                // The files a call takes back, and the rest the receiver has no use for.
+                event => {
+                    if let Some(take) = take.as_deref_mut() {
+                        take.receive(event);
+                    }
+                }
             }
         }
         wrote
@@ -665,6 +700,12 @@ async fn try_remote_inner(
     let call_again = || async {
         call_api(&client, &session, &tool, &arguments, Some(checkout.clone()))
             .await
+            .map(|mut again| {
+                if let Some(take) = &take_again {
+                    take_back::ask_in(&mut again, take);
+                }
+                again
+            })
             .map_err(|refusal| refusal.reason())
     };
     let stop = stop_on_signal();
@@ -674,6 +715,9 @@ async fn try_remote_inner(
     );
     REMOTE_IN_FLIGHT.store(false, Ordering::SeqCst);
     *wrote_output = wrote;
+    if let Some(take) = take.as_deref_mut() {
+        take.ended(&result, wrote);
+    }
     let result = match result {
         Ok(Driven {
             mut frame,

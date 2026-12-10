@@ -1703,7 +1703,8 @@ where
                     };
                     peer.progress(progress, total, Some(&text)).await;
                 }
-                Event::Output(_) => {}
+                // A tool call takes nothing back: only `contextstream-mcp run` asks for files.
+                Event::Output(_) | Event::Artifact(_) | Event::ArtifactData(_) => {}
             }
         }
     };

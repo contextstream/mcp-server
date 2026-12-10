@@ -101,6 +101,12 @@ pub enum Event {
     /// A line of this client's own for the person, in order with the output:
     /// the stream broke and the run is being joined again.
     Notice(String),
+    /// A file the service sends back after the run, when the hello asked for
+    /// it (`take`): the `artifact` frame that names it, or the `artifact_end`
+    /// frame after its bytes, as the service sent it.
+    Artifact(Value),
+    /// A piece of the file the last [`Event::Artifact`] named: an `A` frame.
+    ArtifactData(Vec<u8>),
 }
 
 fn stage_progress_from_info(frame: &Value) -> Option<Event> {

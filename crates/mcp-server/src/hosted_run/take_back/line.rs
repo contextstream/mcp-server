@@ -1,0 +1,140 @@
+//! Which lines `run --tests-here` takes: one `cargo test`, its words read as the shell reads them.
+
+/// What take-back adds to cargo's arguments: compile only, and say what was built.
+pub(super) const ADDED: &str = "--no-run --message-format=json-render-diagnostics";
+
+/// A line that is one `cargo test`, taken apart.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct TestLine {
+    /// What the service runs: the line up to its first `--`, as typed, and [`ADDED`].
+    pub remote: String,
+    /// The `NAME=value` words before `cargo`: the executables run with them, as under cargo.
+    pub assignments: Vec<(String, String)>,
+    /// The words after the first `--`: each executable's own arguments.
+    pub test_args: Vec<String>,
+    /// `--no-fail-fast` is among cargo's arguments: every executable runs, whatever the one before
+    /// it did.
+    pub no_fail_fast: bool,
+}
+
+impl TestLine {
+    /// Read `line`, or say in a few words why take-back does not take it.
+    pub fn read(line: &str) -> Result<Self, String> {
+        let _ = line;
+        Err("not read yet".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn taken(line: &str) -> TestLine {
+        TestLine::read(line).unwrap_or_else(|why| panic!("{line:?} was not taken: {why}"))
+    }
+
+    #[test]
+    fn a_plain_cargo_test_is_sent_with_the_two_flags_and_no_test_arguments() {
+        assert_eq!(
+            taken("cargo test"),
+            TestLine {
+                remote: format!("cargo test {ADDED}"),
+                assignments: Vec::new(),
+                test_args: Vec::new(),
+                no_fail_fast: false,
+            }
+        );
+        assert_eq!(
+            taken("  cargo test -p api  ").remote,
+            format!("cargo test -p api {ADDED}")
+        );
+    }
+
+    #[test]
+    fn the_line_is_split_at_its_first_double_dash_and_read_as_the_shell_reads_it() {
+        let line = taken(
+            r#"RUST_LOG=debug A="x y" cargo +nightly test -p api --features 'a -- b' -- --exact 'one two' --nocapture -- three"#,
+        );
+        assert_eq!(
+            line.remote,
+            format!(r#"RUST_LOG=debug A="x y" cargo +nightly test -p api --features 'a -- b' {ADDED}"#)
+        );
+        assert_eq!(
+            line.assignments,
+            [
+                ("RUST_LOG".to_string(), "debug".to_string()),
+                ("A".to_string(), "x y".to_string())
+            ]
+        );
+        assert_eq!(
+            line.test_args,
+            ["--exact", "one two", "--nocapture", "--", "three"]
+        );
+        assert!(!line.no_fail_fast);
+        // Cargo's own --no-fail-fast counts; the tests' is theirs.
+        assert!(taken("cargo test --no-fail-fast -p api").no_fail_fast);
+        assert!(!taken("cargo test -p api -- --no-fail-fast").no_fail_fast);
+        // After the split, a flag take-back adds is the tests' own.
+        assert_eq!(taken("cargo test -- --no-run").test_args, ["--no-run"]);
+        // A split with nothing after it.
+        let line = taken("cargo test -p api --");
+        assert_eq!(line.remote, format!("cargo test -p api {ADDED}"));
+        assert!(line.test_args.is_empty());
+        // An escaped space, and a quoted `--` that is a split all the same.
+        assert_eq!(taken(r"cargo test -- a\ b").test_args, ["a b"]);
+        let quoted = taken("cargo test -p api '--' one");
+        assert_eq!(quoted.remote, format!("cargo test -p api {ADDED}"));
+        assert_eq!(quoted.test_args, ["one"]);
+    }
+
+    #[test]
+    fn a_line_that_is_not_one_plain_cargo_test_is_not_taken() {
+        for line in [
+            "",
+            "cargo",
+            "cargo build",
+            "cargo +nightly build",
+            "cargo --locked test",
+            "npm test",
+            "cargotest",
+            "'A=b' cargo test",
+            "A+=b cargo test",
+            "env A=b cargo test",
+            "cargo test | tail -5",
+            "cargo test 2>&1",
+            "cargo test > out.txt",
+            "cargo test && echo done",
+            "cargo test; echo done",
+            "cargo test &",
+            "cargo test -p $PKG",
+            "cargo test -- \"$X\"",
+            "cargo test -- `x`",
+            "cargo test -- $(x)",
+            "cargo test -- 'unclosed",
+            "cargo test -- *",
+            "(cargo test)",
+            "cargo test # a note",
+            "cargo test -- ~/x",
+            "cargo test -p api\ncargo test",
+            // The service refuses these anywhere in the line, quoted or not.
+            "cargo test -- 'a$(b)'",
+            "cargo test -- 'a`b'",
+            "cargo test -- 'one\ntwo'",
+        ] {
+            assert!(TestLine::read(line).is_err(), "{line:?} was taken");
+        }
+    }
+
+    #[test]
+    fn a_line_with_a_flag_take_back_adds_or_with_doctests_only_says_why_it_is_not_taken() {
+        for (line, flag) in [
+            ("cargo test --no-run", "--no-run"),
+            ("cargo test --message-format=json", "--message-format"),
+            ("cargo test --message-format json -p api", "--message-format"),
+            ("cargo test --doc", "--doc"),
+        ] {
+            let why = TestLine::read(line).unwrap_err();
+            assert!(why.contains(flag), "{line}: {why}");
+        }
+    }
+}

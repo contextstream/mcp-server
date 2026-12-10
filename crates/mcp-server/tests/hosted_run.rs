@@ -745,3 +745,625 @@ async fn a_signal_while_the_command_runs_here_ends_the_process_at_once_as_before
         "it did not wait for the command"
     );
 }
+
+// ---- run --tests-here: the tests are compiled remotely and their executables run here ---------
+
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod tests_here {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    const KIND: &str = "cargo-test-executables";
+    /// A line as a person types it, and what the service is asked to run for it.
+    const LINE: &str = "cargo test -p api -- --exact one";
+    const SENT: &str = "cargo test -p api --no-run --message-format=json-render-diagnostics";
+    /// The words the fake `cargo` is given when the line runs here as typed, and its exit.
+    const AS_TYPED: &str = "test -p api -- --exact one";
+    const CARGO_HERE: i32 = 9;
+    const MARKER: &str = "read through the path the tests were built at";
+    const EXE: &str = "api-0123456789abcdef";
+    const REFUSE: &str = "CONTEXTSTREAM_TEST_REFUSE_NAMESPACES";
+    const BIN: &str = env!("CARGO_BIN_EXE_contextstream-mcp");
+
+    /// A checkout set up for take-back: a package folder, a file its tests read, `target`
+    /// ignored, a fake `cargo` on PATH that notes each call, and a folder elsewhere for a path
+    /// the tests were built at that is not this checkout.
+    struct Checkout {
+        cli: Cli,
+        bin: tempfile::TempDir,
+        elsewhere: tempfile::TempDir,
+    }
+
+    impl Checkout {
+        /// Its API is set once the fake service, which needs its paths, is up.
+        fn new() -> Self {
+            let cli = Cli::new(String::new());
+            let repo = cli.repo.path();
+            std::fs::create_dir_all(repo.join("crates/api")).unwrap();
+            std::fs::write(repo.join("marker.txt"), MARKER).unwrap();
+            std::fs::write(repo.join(".gitignore"), "/target\n").unwrap();
+            let bin = tempfile::tempdir().unwrap();
+            let cargo = bin.path().join("cargo");
+            let calls = bin.path().join("calls");
+            std::fs::write(
+                &cargo,
+                format!(
+                    "#!/bin/sh\necho \"$*\" >> '{}'\nexit {CARGO_HERE}\n",
+                    calls.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Self {
+                cli,
+                bin,
+                elsewhere: tempfile::tempdir().unwrap(),
+            }
+        }
+
+        /// The checkout's root, as git names it.
+        fn root(&self) -> PathBuf {
+            std::fs::canonicalize(self.cli.repo.path()).unwrap()
+        }
+
+        /// A path the tests were built at that is not this checkout: they run with it bound.
+        fn elsewhere(&self) -> PathBuf {
+            std::fs::canonicalize(self.elsewhere.path())
+                .unwrap()
+                .join("at/family/tree")
+        }
+
+        fn run(&self, line: &str, options: &[&str]) -> Command {
+            let options = [&["--tests-here"][..], options].concat();
+            let mut command = self.cli.run_command(&options, line);
+            let path = std::env::join_paths(
+                std::iter::once(self.bin.path().to_path_buf())
+                    .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+            )
+            .unwrap();
+            command.env("PATH", path);
+            command
+        }
+
+        /// What the fake `cargo` was called with, one line a call.
+        fn cargo_calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.bin.path().join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn folder(&self) -> PathBuf {
+            self.cli.repo.path().join("target/take-back")
+        }
+
+        /// The files in the take-back folder, its own dot-files aside.
+        fn kept(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(self.folder())
+                .map(|entries| {
+                    entries
+                        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                        .filter(|name| !name.starts_with('.'))
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names
+        }
+    }
+
+    fn sha256(bytes: &[u8]) -> String {
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    /// A test executable as the fake service sends it: a script that prints its folder, its
+    /// arguments, `CARGO_MANIFEST_DIR` and the file it reads through `tree_at`, then exits.
+    fn script(label: &str, tree_at: &Path, exit: i32) -> Vec<u8> {
+        format!(
+            "#!/bin/sh\necho \"{label} cwd=$(pwd)\"\necho \"{label} args=$*\"\n\
+             echo \"{label} manifest=$CARGO_MANIFEST_DIR\"\n\
+             echo \"{label} through=$(cat '{}/marker.txt')\"\nexit {exit}\n",
+            tree_at.display()
+        )
+        .into_bytes()
+    }
+
+    /// The frames of one executable: its `artifact` frame naming `sha256`, its zstd stream in
+    /// `A` frames of `piece` bytes, and its `artifact_end`.
+    fn frames_of(name: &str, file: &[u8], sha256: &str, piece: usize) -> Vec<Act> {
+        let packed =
+            ruzstd::encoding::compress_to_vec(file, ruzstd::encoding::CompressionLevel::Fastest);
+        let path = format!("target/debug/deps/{name}");
+        let mut acts = vec![json_frame(json!({"type": "artifact", "take": true,
+            "path": path, "name": name, "package": "crates/api", "target": "api", "kind": "lib",
+            "bytes": file.len(), "sha256": sha256, "encoding": "zstd"}))];
+        acts.extend(
+            packed
+                .chunks(piece)
+                .map(|chunk| Act::Frame(b'A', chunk.to_vec())),
+        );
+        acts.push(json_frame(
+            json!({"type": "artifact_end", "path": path, "compressed": packed.len()}),
+        ));
+        acts
+    }
+
+    /// An executable sent whole, in `A` frames of 512 KiB at most.
+    fn sent(name: &str, file: &[u8]) -> Vec<Act> {
+        frames_of(name, file, &sha256(file), 512 << 10)
+    }
+
+    /// An executable the hello said is here already with the sha256 it has.
+    fn same(name: &str, file: &[u8]) -> Vec<Act> {
+        let path = format!("target/debug/deps/{name}");
+        vec![
+            json_frame(json!({"type": "artifact", "take": true, "path": path, "name": name,
+                "package": "crates/api", "target": "api", "kind": "lib", "bytes": file.len(),
+                "sha256": sha256(file), "same": true})),
+            json_frame(json!({"type": "artifact_end", "path": path, "compressed": 0})),
+        ]
+    }
+
+    /// The result of a build whose executables are `files`, built at `tree_at`.
+    fn built(tree_at: &Path, files: &[&[u8]]) -> Act {
+        let bytes: usize = files.iter().map(|file| file.len()).sum();
+        json_frame(json!({"type": "result", "ran": true, "exit": 0, "seconds": 2.5,
+            "take": {"tree_at": tree_at,
+                "host": {"triple": "x86_64-unknown-linux-gnu", "glibc": "2.39"},
+                "executables": files.len(), "bytes": bytes, "sent": bytes, "seconds": 0.1}}))
+    }
+
+    /// An API whose `check` takes `cargo test` lines and answers each call with a stream at
+    /// `worker_url`; the account may take test executables back when `allowed`. The body of each
+    /// call is kept.
+    async fn take_api(worker_url: String, allowed: bool) -> (String, Arc<Mutex<Vec<Value>>>) {
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let kept = bodies.clone();
+        let catalog = json!({"tools": [{
+            "name": "check", "description": "Remote checks", "input_schema": {"type": "object"},
+            "transport": {"kind": "stream"}, "attachments": ["checkout_snapshot"],
+            "command_hints": {"argument": "command", "patterns": ["^cargo test "]}
+        }]});
+        let url = serve(
+            Router::new()
+                .route(
+                    CATALOG,
+                    get(move || async move { Json(json!({"success": true, "data": catalog})) }),
+                )
+                .route(
+                    CALL,
+                    post(move |Json(body): Json<Value>| async move {
+                        kept.lock().unwrap().push(body.clone());
+                        let mut stream = json!({
+                            "url": worker_url, "token": "one-call", "protocol": "frames/1",
+                            "request": {"id": CALL_ID, "repo_key": "test-repo",
+                                "command": body["arguments"]["command"], "timeout_s": 60,
+                                "wait_s": 5}
+                        });
+                        if allowed {
+                            stream["take"] = json!([KIND]);
+                        }
+                        Json(json!({"call": {"id": CALL_ID}, "stream": stream}))
+                    }),
+                ),
+        )
+        .await;
+        (url, bodies)
+    }
+
+    /// Why this machine does not let a process of this user bind a path in namespaces of its
+    /// own, when it does not: the CLI's helper is asked to try it and run nothing.
+    fn namespaces_refused() -> Option<String> {
+        let at = tempfile::tempdir().unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(BIN)
+            .args(["__bound-exec", "--probe", "--at"])
+            .arg(at.path().join("at/family/tree"))
+            .arg("--tree")
+            .arg(tree.path())
+            .arg("--cwd")
+            .arg(tree.path())
+            .output()
+            .unwrap();
+        (!output.status.success()).then(|| {
+            format!(
+                "{}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )
+        })
+    }
+
+    /// The line ran here as typed after a line that says why, and no executable ran.
+    fn assert_ran_as_typed(checkout: &Checkout, output: &Output) {
+        assert_eq!(output.status.code(), Some(CARGO_HERE), "{output:?}");
+        assert_eq!(checkout.cargo_calls(), [AS_TYPED], "{output:?}");
+        assert!(
+            stderr_lines(output)
+                .iter()
+                .any(|line| line.starts_with("contextstream: running it here instead (")),
+            "{output:?}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("api cwd="),
+            "{output:?}"
+        );
+    }
+
+    /// The line is compiled remotely with the two flags, the executable comes back in small
+    /// pieces, is put in place, and runs here from its package's folder with the tests'
+    /// arguments, reading a file through the path it was built at.
+    async fn compiled_remotely_and_run_here(built_at: impl Fn(&Checkout) -> PathBuf) {
+        let mut checkout = Checkout::new();
+        let tree_at = built_at(&checkout);
+        let file = script("api", &tree_at, 3);
+        let (worker_url, opened) = scripted_worker(vec![[
+            vec![output("   Compiling api v0.1.0\n")],
+            frames_of(EXE, &file, &sha256(&file), 5),
+            vec![built(&tree_at, &[&file])],
+        ]
+        .concat()])
+        .await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        // The tests' own exit, and their own output after cargo's; nothing ran as typed.
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let folder = checkout.root().join("crates/api");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(stdout.starts_with("   Compiling api v0.1.0\n"), "{stdout}");
+        for line in [
+            format!("api cwd={}", folder.display()),
+            "api args=--exact one".to_string(),
+            format!("api manifest={}", folder.display()),
+            format!("api through={MARKER}"),
+        ] {
+            assert!(stdout.lines().any(|seen| seen == line), "{line} in {stdout}");
+        }
+        assert!(checkout.cargo_calls().is_empty(), "{output:?}");
+        let lines = stderr_lines(&output);
+        let last = lines.last().map(String::as_str).unwrap_or_default();
+        assert!(
+            last.starts_with("[built remotely: 2.5 s; ran here: ") && last.ends_with(" s]"),
+            "{lines:?}"
+        );
+        // In place as it was sent, mode 0755, and nothing left on its way in.
+        assert_eq!(checkout.kept(), [EXE]);
+        let taken = checkout.folder().join(EXE);
+        assert_eq!(std::fs::read(&taken).unwrap(), file);
+        let mode = std::fs::metadata(&taken).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+        // The service was asked for cargo's part and the two flags, and the hello says what may
+        // come back: the kind, this machine, and nothing here yet.
+        let bodies = bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["arguments"]["command"], SENT);
+        let opened = opened.lock().unwrap().clone();
+        assert_eq!(opened.len(), 1);
+        let hello = &opened[0].hello;
+        assert_eq!(hello["command"], SENT);
+        let take = &hello["take"];
+        assert_eq!(take["kind"], KIND);
+        assert_eq!(
+            take["host"]["triple"],
+            format!("{}-unknown-linux-gnu", std::env::consts::ARCH)
+        );
+        let glibc = take["host"]["glibc"].as_str().unwrap_or_default();
+        assert!(glibc.starts_with("2."), "{take}");
+        assert!(take.get("have").is_none(), "{take}");
+    }
+
+    #[tokio::test]
+    async fn tests_here_compiles_remotely_and_runs_the_executables_here() {
+        compiled_remotely_and_run_here(Checkout::root).await;
+    }
+
+    #[tokio::test]
+    async fn tests_here_runs_an_executable_with_the_checkout_bound_where_it_was_built() {
+        if let Some(why) = namespaces_refused() {
+            eprintln!("skipped: user namespaces are refused here ({why})");
+            return;
+        }
+        compiled_remotely_and_run_here(Checkout::elsewhere).await;
+    }
+
+    #[tokio::test]
+    async fn tests_here_says_what_is_here_and_runs_it_when_the_service_has_the_same() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let file = script("api", &tree_at, 0);
+        let (worker_url, opened) = scripted_worker(vec![
+            [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat(),
+            [same(EXE, &file), vec![built(&tree_at, &[&file])]].concat(),
+        ])
+        .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        for _ in 0..2 {
+            let output = checkout.run(LINE, &[]).output().await.unwrap();
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains(&format!("api through={MARKER}")), "{stdout}");
+        }
+        let opened = opened.lock().unwrap().clone();
+        assert_eq!(opened.len(), 2);
+        assert!(opened[0].hello["take"].get("have").is_none());
+        assert_eq!(opened[1].hello["take"]["have"], json!({EXE: sha256(&file)}));
+        assert_eq!(checkout.kept(), [EXE]);
+    }
+
+    #[tokio::test]
+    async fn tests_here_asks_once_more_for_an_executable_that_does_not_verify() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let file = script("api", &tree_at, 3);
+        let wrong = sha256(b"another file");
+        let (worker_url, opened) = scripted_worker(vec![
+            [
+                frames_of(EXE, &file, &wrong, 512 << 10),
+                vec![built(&tree_at, &[&file])],
+            ]
+            .concat(),
+            [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat(),
+        ])
+        .await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let lines = stderr_lines(&output);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(EXE) && line.ends_with("; asking the service once more")),
+            "{lines:?}"
+        );
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        assert_eq!(opened.lock().unwrap().len(), 2);
+        assert!(checkout.cargo_calls().is_empty());
+        assert_eq!(checkout.kept(), [EXE]);
+    }
+
+    #[tokio::test]
+    async fn tests_here_runs_the_line_here_when_an_executable_does_not_verify_twice() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let file = script("api", &tree_at, 3);
+        let wrong = sha256(b"another file");
+        let once = [
+            frames_of(EXE, &file, &wrong, 512 << 10),
+            vec![built(&tree_at, &[&file])],
+        ]
+        .concat();
+        let (worker_url, _) = scripted_worker(vec![once.clone(), once]).await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_ran_as_typed(&checkout, &output);
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        assert!(checkout.kept().is_empty(), "{:?}", checkout.kept());
+    }
+
+    #[tokio::test]
+    async fn tests_here_asks_once_more_when_the_stream_is_cut_in_the_middle_of_an_executable() {
+        let mut checkout = Checkout::new();
+        // What a stream cut in an earlier run left is removed.
+        std::fs::create_dir_all(checkout.folder()).unwrap();
+        std::fs::write(checkout.folder().join("api-old.part"), b"cut").unwrap();
+        let tree_at = checkout.root();
+        let file = script("api", &tree_at, 3);
+        let pieces = frames_of(EXE, &file, &sha256(&file), 16);
+        let (worker_url, _) = scripted_worker(vec![
+            [
+                vec![output("   Compiling api v0.1.0\n")],
+                pieces[..3].to_vec(),
+                vec![Act::Cut],
+            ]
+            .concat(),
+            [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat(),
+        ])
+        .await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        assert!(
+            stderr_lines(&output)
+                .iter()
+                .any(|line| line.ends_with("; asking the service once more")),
+            "{output:?}"
+        );
+        assert_eq!(checkout.kept(), [EXE]);
+    }
+
+    #[tokio::test]
+    async fn tests_here_runs_the_line_here_when_the_service_will_not_send_the_executables() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let refused = "the executables are 5 GiB, over the 4 GiB one call may send";
+        let (worker_url, _) = scripted_worker(vec![vec![
+            output("   Compiling api v0.1.0\n"),
+            json_frame(json!({"type": "result", "ran": true, "exit": 0, "seconds": 2.5,
+                "take": {"refused": refused, "tree_at": tree_at,
+                    "host": {"triple": "x86_64-unknown-linux-gnu", "glibc": "2.39"}}})),
+        ]])
+        .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_ran_as_typed(&checkout, &output);
+        assert!(
+            stderr_lines(&output).iter().any(|line| line.contains(refused)),
+            "{output:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tests_here_runs_the_line_here_when_the_machine_builds_for_another_host() {
+        let mut checkout = Checkout::new();
+        let refused = "take-back: this machine builds for x86_64-unknown-linux-gnu glibc 2.41; \
+                       the session is x86_64-unknown-linux-gnu glibc 2.39";
+        let (worker_url, _) = scripted_worker(vec![vec![json_frame(
+            json!({"type": "result", "ran": false, "exit": 75, "refused": refused}),
+        )]])
+        .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_ran_as_typed(&checkout, &output);
+        assert!(
+            stderr_lines(&output)
+                .iter()
+                .any(|line| line.contains("this machine builds for")),
+            "{output:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tests_here_asks_the_service_nothing_when_the_account_may_not_take_back() {
+        let mut checkout = Checkout::new();
+        let (worker_url, opened) = scripted_worker(Vec::new()).await;
+        let (api, bodies) = take_api(worker_url, false).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_ran_as_typed(&checkout, &output);
+        assert!(
+            stderr_lines(&output).iter().any(|line| line
+                == "contextstream: running it here instead (take-back is not on for this account)"),
+            "{output:?}"
+        );
+        assert_eq!(bodies.lock().unwrap().len(), 1);
+        assert!(opened.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn tests_here_ends_with_cargos_exit_when_the_build_fails_remotely() {
+        let mut checkout = Checkout::new();
+        let (worker_url, _) = scripted_worker(vec![vec![
+            output("error[E0308]: mismatched types\n"),
+            json_frame(json!({"type": "result", "ran": true, "exit": 101, "seconds": 3.0})),
+        ]])
+        .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(101), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("error[E0308]"));
+        assert!(checkout.cargo_calls().is_empty(), "{output:?}");
+        assert_eq!(
+            stderr_lines(&output).last().map(String::as_str),
+            Some("[ran remotely: 3.0 s]")
+        );
+        assert!(checkout.kept().is_empty());
+    }
+
+    #[tokio::test]
+    async fn tests_here_stops_at_the_first_executable_that_fails_unless_cargo_is_told_not_to() {
+        for (line, second_runs) in [
+            (LINE, false),
+            ("cargo test -p api --no-fail-fast -- --exact one", true),
+        ] {
+            let mut checkout = Checkout::new();
+            let tree_at = checkout.root();
+            let (first, second) = (script("first", &tree_at, 1), script("second", &tree_at, 0));
+            let (worker_url, _) = scripted_worker(vec![[
+                sent("api-1111111111111111", &first),
+                sent("api_two-2222222222222222", &second),
+                vec![built(&tree_at, &[&first, &second])],
+            ]
+            .concat()])
+            .await;
+            let (api, _) = take_api(worker_url, true).await;
+            checkout.cli.url = api;
+            let output = checkout.run(line, &[]).output().await.unwrap();
+            assert_eq!(output.status.code(), Some(1), "{line}: {output:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains("first args=--exact one"), "{line}: {stdout}");
+            assert_eq!(
+                stdout.contains("second args=--exact one"),
+                second_runs,
+                "{line}: {stdout}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tests_here_where_namespaces_are_refused_runs_the_line_here_and_says_how_to_link() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.elsewhere();
+        let file = script("api", &tree_at, 3);
+        let (worker_url, _) =
+            scripted_worker(vec![[sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat()])
+                .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout
+            .run(LINE, &[])
+            .env(REFUSE, "1")
+            .output()
+            .await
+            .unwrap();
+        assert_ran_as_typed(&checkout, &output);
+        let said = String::from_utf8_lossy(&output.stderr);
+        let link = format!(
+            "mkdir -p {} && ln -s {} {}",
+            tree_at.parent().unwrap().display(),
+            checkout.root().display(),
+            tree_at.display()
+        );
+        assert!(said.contains(&link), "{said}");
+    }
+
+    /// The helper itself, run for real: inside, the checkout is seen at the bound path, the
+    /// folder the tmpfs covers shows nothing else, and the user is itself; outside nothing
+    /// changed. Skipped where the kernel refuses user namespaces to this user.
+    #[test]
+    fn the_bound_path_helper_binds_the_checkout_for_its_own_process_only() {
+        if let Some(why) = namespaces_refused() {
+            eprintln!("skipped: user namespaces are refused here ({why})");
+            return;
+        }
+        let elsewhere = tempfile::tempdir().unwrap();
+        let elsewhere = std::fs::canonicalize(elsewhere.path()).unwrap();
+        std::fs::write(elsewhere.join("covered.txt"), b"covered").unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        let tree = std::fs::canonicalize(tree.path()).unwrap();
+        std::fs::write(tree.join("marker.txt"), MARKER).unwrap();
+        let at = elsewhere.join("at/family/tree");
+        let output = std::process::Command::new(BIN)
+            .arg("__bound-exec")
+            .arg("--at")
+            .arg(&at)
+            .arg("--tree")
+            .arg(&tree)
+            .arg("--cwd")
+            .arg(&tree)
+            .args(["--", "/bin/sh", "-c"])
+            .arg(format!(
+                "pwd; cat '{}/marker.txt'; echo; ls '{}'; id -u",
+                at.display(),
+                elsewhere.display()
+            ))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let uid = std::process::Command::new("id").arg("-u").output().unwrap();
+        let uid = String::from_utf8(uid.stdout).unwrap();
+        let shown = tree.display().to_string();
+        let seen = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            seen.lines().collect::<Vec<_>>(),
+            [shown.as_str(), MARKER, "at", uid.trim()]
+        );
+        assert!(!at.exists());
+        assert!(elsewhere.join("covered.txt").exists());
+    }
+}

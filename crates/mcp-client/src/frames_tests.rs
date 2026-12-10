@@ -1056,9 +1056,78 @@ async fn a_call_without_a_key_sends_none_and_a_run_with_one_counts_what_it_holds
             Event::Heartbeat,
             Event::Heartbeat,
             Event::Heartbeat,
-            Event::Output(b"some output".to_vec())
+            Event::Output(b"some output".to_vec()),
+            Event::ArtifactData(b"an artifact".to_vec())
         ]
     );
+}
+
+/// A run that takes files back (`contextstream-mcp run --tests-here`): the
+/// `artifact` and `artifact_end` frames, and the `A` frames of the file
+/// between them, are passed on as they came, in order with the output.
+#[tokio::test]
+async fn the_files_a_run_sends_back_are_passed_on_in_order() {
+    let repo = changed_repo(0);
+    let snapshot = CheckoutSnapshot::capture(repo.path()).await.unwrap();
+    let hello = hello_for(&snapshot).await;
+    let (client, mut worker) = pair().await;
+    let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let artifact = json!({"type": "artifact", "take": true, "path": "target/debug/deps/api-1",
+        "name": "api-1", "package": "", "target": "api", "kind": "lib", "bytes": 7,
+        "sha256": "00", "encoding": "zstd"});
+    let end = json!({"type": "artifact_end", "path": "target/debug/deps/api-1", "compressed": 7});
+    let service = tokio::spawn({
+        let (artifact, end) = (artifact.clone(), end.clone());
+        async move {
+            worker.recv().await.unwrap();
+            worker.recv().await.unwrap();
+            worker.send(b'O', b"   Compiling api\n").await;
+            worker.send_json(artifact).await;
+            worker.send(b'A', b"abc").await;
+            worker.send(b'A', b"defg").await;
+            worker.send_json(end).await;
+            worker
+                .send_json(json!({"type": "result", "ran": true, "exit": 0}))
+                .await;
+        }
+    });
+    let result = exchange(client, &hello, &snapshot, Duration::from_secs(30), events)
+        .await
+        .unwrap();
+    assert_eq!(result["exit"], 0);
+    service.await.unwrap();
+    let mut got = Vec::new();
+    while let Ok(event) = seen.try_recv() {
+        got.push(event);
+    }
+    assert_eq!(
+        got,
+        vec![
+            Event::Output(b"   Compiling api\n".to_vec()),
+            Event::Artifact(artifact),
+            Event::ArtifactData(b"abc".to_vec()),
+            Event::ArtifactData(b"defg".to_vec()),
+            Event::Artifact(end),
+        ]
+    );
+}
+
+/// The client puts what a call asks to take back into the request it was
+/// given (`take`); the hello carries it as it is, and only as an object.
+#[test]
+fn the_hello_carries_what_the_call_asks_to_take_back() {
+    let take = json!({"kind": "cargo-test-executables",
+        "host": {"triple": "x86_64-unknown-linux-gnu", "glibc": "2.39"},
+        "have": {"api-1": "ab"}});
+    let mut asking = request();
+    asking["take"] = take.clone();
+    let asked = hello(&asking, Map::new(), Map::new(), Delivery::Streamed).unwrap();
+    assert_eq!(asked["take"], take);
+    asking["take"] = json!("cargo-test-executables");
+    let odd = hello(&asking, Map::new(), Map::new(), Delivery::Streamed).unwrap();
+    assert!(odd.get("take").is_none(), "{odd}");
+    let plain = hello(&request(), Map::new(), Map::new(), Delivery::Streamed).unwrap();
+    assert!(plain.get("take").is_none(), "{plain}");
 }
 
 #[tokio::test]

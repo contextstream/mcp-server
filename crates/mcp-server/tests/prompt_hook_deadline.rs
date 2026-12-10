@@ -1382,3 +1382,54 @@ fn a_hook_that_answers_by_itself_lets_go_of_its_output_before_it_ends() {
         );
     }
 }
+
+/// The transcript's send is cut by the prompt hook's own deadline (here an
+/// API that takes the request and never answers, and a budget of 1 s that
+/// leaves the send most of it). That is no failure of the API: the prompt
+/// waits in the queue for the next hook with no try counted against it (a
+/// message is dropped after 12), and nothing is written to stderr, where
+/// the client reads that something went wrong. (The request's own timeout
+/// ends with the hook's time: which of the two is seen first is a race, so
+/// the prompt is sent sixteen times: on MachineStream one in about sixteen
+/// counted the try.)
+#[test]
+fn a_transcript_send_the_deadline_cuts_is_not_counted_as_a_failure() {
+    use sha2::{Digest, Sha256};
+    let api_url = silent_api();
+    let mut counted = Vec::new();
+    for attempt in 0..16 {
+        let home = tempfile::tempdir().unwrap();
+        let (output, took) = prompt(
+            home.path(),
+            &api_url,
+            &[("CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS", "1000")],
+        );
+        assert!(output.status.success());
+        assert_eq!(printed(&output), json!({}));
+        let queue = home
+            .path()
+            .join(".contextstream/transcript-hook-state")
+            .join(format!(
+                "{}.json",
+                hex::encode(Sha256::digest(b"deadline-session"))
+            ));
+        let queued: Value = serde_json::from_slice(&std::fs::read(&queue).unwrap_or_default())
+            .unwrap_or_default();
+        let pending = &queued["pending"][0];
+        assert_eq!(
+            pending["content"], "Explain this module.",
+            "the prompt is not queued: {queued}"
+        );
+        let tries = pending["attempts"].as_u64().unwrap_or(0);
+        if tries != 0 || !output.stderr.is_empty() {
+            counted.push(format!(
+                "attempt {attempt} after {took:?}: {tries} tries, stderr {:?}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+    }
+    assert!(
+        counted.is_empty(),
+        "a send the deadline cut counted as a failure: {counted:#?}"
+    );
+}

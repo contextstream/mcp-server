@@ -1650,3 +1650,166 @@ fn the_credit_notice_is_marked_before_the_records_that_wait_for_other_hooks() {
     assert!(ended.success());
     assert!(credit_told(&holds));
 }
+
+/// How the API answers one coaching send.
+#[derive(Clone, Copy, Debug)]
+enum CoachingAnswer {
+    /// A proxy's error page: 502, HTML.
+    BadGateway,
+    /// The server has the turn.
+    Taken,
+}
+
+/// An API that answers every request at once with `context`, and the
+/// coaching sends in turn as `answers` says (the last answer for the rest).
+/// Also gives the coaching sends' bodies, in the order they came.
+fn coaching_api(
+    context: &'static str,
+    answers: &'static [CoachingAnswer],
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+    use std::sync::{Arc, Mutex};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let sends: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let seen = sends.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let seen = seen.clone();
+            std::thread::spawn(move || {
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 8192];
+                let (end, length) = loop {
+                    let Ok(read) = stream.read(&mut buffer) else {
+                        return;
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text[..end]
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break (end, length);
+                        }
+                    }
+                };
+                let text = String::from_utf8_lossy(&request[..end]).to_string();
+                let path = text.split_whitespace().nth(1).unwrap_or_default();
+                let (status, kind, body) = if path.starts_with("/api/v1/context/coaching") {
+                    let sent: Value = serde_json::from_slice(&request[end + 4..end + 4 + length])
+                        .unwrap_or_default();
+                    let answer = {
+                        let mut seen = seen.lock().unwrap();
+                        seen.push(sent);
+                        answers[(seen.len() - 1).min(answers.len() - 1)]
+                    };
+                    match answer {
+                        CoachingAnswer::BadGateway => (
+                            "502 Bad Gateway",
+                            "text/html",
+                            "<html><body><h1>502 Bad Gateway</h1></body></html>".to_string(),
+                        ),
+                        CoachingAnswer::Taken => (
+                            "200 OK",
+                            "application/json",
+                            json!({ "data": { "accepted": true } }).to_string(),
+                        ),
+                    }
+                } else {
+                    (
+                        "200 OK",
+                        "application/json",
+                        json!({ "data": { "context": context } }).to_string(),
+                    )
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    (url, sends)
+}
+
+/// A coaching state under `home` holding `reply` for the session
+/// `deadline-session`, as its third turn.
+fn kept_coaching_reply(home: &Path, reply: &str) -> std::path::PathBuf {
+    let state = home.join(".contextstream");
+    std::fs::create_dir_all(&state).unwrap();
+    let kept = state.join("coaching-turns.json");
+    std::fs::write(
+        &kept,
+        serde_json::to_vec(&json!({
+            "sessions": {
+                "deadline-session": {
+                    "pending_reply": reply,
+                    "turns": 3,
+                    "updated_at": chrono::Utc::now().to_rfc3339(),
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    kept
+}
+
+/// Review 2's nit: a coaching send the API answered with an error page (a
+/// proxy's 502, not JSON) counted as "the server has it", and the reply
+/// was cleared. The server never had it: the reply must stay for the next
+/// prompt.
+#[test]
+fn a_coaching_send_answered_with_an_error_page_is_kept() {
+    let home = tempfile::tempdir().unwrap();
+    let reply = "I moved the retry policy to config/retry.toml.";
+    let kept = kept_coaching_reply(home.path(), reply);
+    let (api_url, sends) = coaching_api(
+        "[DEADLINE_PROBE] context from the API",
+        &[CoachingAnswer::BadGateway, CoachingAnswer::Taken],
+    );
+    let (output, _) = prompt(
+        home.path(),
+        &api_url,
+        &[("CONTEXTSTREAM_COACHING_TURNS", "1")],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        sends.lock().unwrap().len(),
+        1,
+        "the prompt hook did not send the kept reply"
+    );
+    let after = std::fs::read_to_string(&kept).unwrap_or_default();
+    assert!(
+        after.contains("config/retry.toml"),
+        "the API answered 502 and the reply was cleared: {after}"
+    );
+
+    // The next prompt sends it again; the server has it, and it is cleared.
+    let (output, _) = prompt(
+        home.path(),
+        &api_url,
+        &[("CONTEXTSTREAM_COACHING_TURNS", "1")],
+    );
+    assert!(output.status.success());
+    assert_eq!(sends.lock().unwrap().len(), 2);
+    let after = std::fs::read_to_string(&kept).unwrap_or_default();
+    assert!(
+        !after.contains("config/retry.toml"),
+        "the server has the reply and it is still kept: {after}"
+    );
+}

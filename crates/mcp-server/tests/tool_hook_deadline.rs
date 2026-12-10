@@ -359,40 +359,54 @@ fn gate_api(receipts: Receipts) -> String {
     url
 }
 
-/// A committed checkout under `home` bound to the workspace's project.
+/// Run git in `repo` with no user or system configuration.
+fn git(repo: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .current_dir(repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?} failed");
+}
+
+/// A committed checkout under `home` bound to the workspace's project, as
+/// `connect` leaves one. Its canonical root.
 fn bound_checkout(home: &Path) -> PathBuf {
     let repo = home.join("repo");
     std::fs::create_dir_all(repo.join(".contextstream")).unwrap();
-    let git = |args: &[&str]| {
-        let status = Command::new("git")
-            .args([
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.invalid",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .current_dir(&repo)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {args:?} failed");
-    };
-    git(&["init", "-q"]);
+    git(&repo, &["init", "-q"]);
     std::fs::write(repo.join("lib.rs"), "pub fn ready() {}\n").unwrap();
-    git(&["add", "lib.rs"]);
-    git(&["commit", "-qm", "init"]);
+    git(&repo, &["add", "lib.rs"]);
+    git(&repo, &["commit", "-qm", "init"]);
+    let marker = repo.join(".git").join("contextstream");
+    std::fs::create_dir_all(&marker).unwrap();
+    let fingerprint = "git-common-dir-v1:55555555-5555-4555-8555-555555555555";
+    std::fs::write(marker.join("repository-id"), fingerprint).unwrap();
+    let root = std::fs::canonicalize(&repo).unwrap();
     std::fs::write(
         repo.join(".contextstream/config.json"),
-        json!({ "workspace_id": WORKSPACE_ID, "project_id": PROJECT_ID }).to_string(),
+        json!({
+            "workspace_id": WORKSPACE_ID,
+            "project_id": PROJECT_ID,
+            "checkout_root": root,
+            "repository_fingerprint": fingerprint,
+        })
+        .to_string(),
     )
     .unwrap();
-    repo
+    root
 }
 
 /// Claude Code about to push from `cwd`.
@@ -1072,4 +1086,109 @@ fn a_grounding_reminder_the_hook_did_not_print_is_not_counted() {
     );
     let ran = answered(home.path(), &cwd, &api_url, &call);
     assert_eq!(ran.answer(), json!({}), "reminded past the third time");
+}
+
+/// An API whose workspace runs agents automatically and grants the
+/// Dependency Upgrader; everything else is answered at once with an empty
+/// success.
+fn api_with_agents() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let text = String::from_utf8_lossy(&head).to_string();
+                let length = text
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0u8; length];
+                let _ = stream.read_exact(&mut body);
+                let path = text.split_whitespace().nth(1).unwrap_or_default();
+                let body = if path.contains("/tasks/agents/auto") {
+                    json!({"success": true, "data": {
+                        "auto_run": {"mcp": true, "contextcode": "off", "per_run_credit_limit": 2500},
+                        "blocked": null,
+                        "agents": [{
+                            "id": "dependency-upgrader",
+                            "name": "Dependency Upgrader",
+                            "job": "Upgrades a public GitHub repo within its semver ranges and runs its tests; when the upgrade breaks them, fixes the project's code.",
+                            "enabled": true,
+                            "scopes_ok": true,
+                            "inputs_required": ["repo_url"],
+                        }],
+                    }})
+                } else {
+                    json!({ "data": {} })
+                }
+                .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    url
+}
+
+/// The agents the shared ledger (`~/.contextstream/agents-auto/ledger.json`,
+/// one per person and machine) holds as suggested.
+fn agents_suggested(home: &Path) -> Vec<String> {
+    std::fs::read(home.join(".contextstream/agents-auto/ledger.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|ledger| ledger.get("suggested").and_then(Value::as_object).cloned())
+        .map(|suggested| suggested.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// A dependency command gets the ContextAgents call that runs it for the
+/// repo, and the suggestion is recorded in the ledger every client of the
+/// person on the machine shares (not suggested again for 30 minutes). The
+/// record was made before the answer was printed: an answer never printed
+/// used the suggestion up unseen, in every client.
+#[test]
+fn a_contextagents_suggestion_the_hook_did_not_print_is_not_used_up() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = bound_checkout(home.path());
+    git(
+        &repo,
+        &["remote", "add", "origin", "https://github.com/acme/api.git"],
+    );
+    let api_url = api_with_agents();
+    let call = claude_call(
+        &repo,
+        "agents-session",
+        "Bash",
+        json!({ "command": "npm outdated" }),
+    );
+    cut_before_print(home.path(), &repo, &api_url, &call);
+    assert!(
+        agents_suggested(home.path()).is_empty(),
+        "an answer never printed recorded {:?} as suggested",
+        agents_suggested(home.path())
+    );
+    let ran = answered(home.path(), &repo, &api_url, &call);
+    let context = ran.answer()["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        context.contains("agent=\"dependency-upgrader\""),
+        "the suggestion was not made: {:?}",
+        ran.stdout
+    );
+    assert_eq!(agents_suggested(home.path()).len(), 1);
 }

@@ -27,7 +27,7 @@ Default configuration (run progress off as shipped, routing on, no queue wrapper
 | Gate calls, `team_*` memory actions | their decisions | the gate (git, API), account context (API) | API | no |
 | **Read, Grep, WebFetch, WebSearch, TodoWrite, Task (other), Cursor's shell** | nothing | covered from `:2940` | — | — |
 
-What share of a session: **not measured on the owner's sessions** (none here). The one Claude Code session on this machine (this review) made 71 tool calls: 65 Bash (92 %), 6 Read. In an ordinary coding session Bash, Edit/Write, Glob and MCP calls together are the large majority; only Read/Grep/TodoWrite/Web/Task are covered from the start. Runbook step 1 counts the owner's own.
+What share of a session: **not measured on the owner's sessions** (none here). The one Claude Code session on this machine (this review, counted with runbook step 1 near its end) made 142 tool calls: 131 Bash (92 %), 6 Read, 5 Write; 136 of 142 (96 %) had an uncovered prefix under this branch. In an ordinary coding session Bash, Edit/Write, Glob and MCP calls together are the large majority; only Read/Grep/TodoWrite/Web/Task are covered from the start. Runbook step 1 counts the owner's own.
 
 **Plainly:** every Claude Code `Bash` call (the largest class) again has no deadline while the routing reads its configuration and hints, exactly as on 1.0.164 for those reads; the rest of the call (notices, ContextAgents, state reads and writes, nudges) is covered. Shown with one stalled file (`tool_hook_undecided_deadline.rs`): a `Read` answers `{}` by its 0.8 s deadline; `Bash ls -la` with the same stalled `<cwd>/.contextstream/config.json` is still running when killed at 8 s. The owner's complaint is back for Bash only when one of those small reads stalls (a cold read on a saturated disk); the causes 1.0.163/1.0.164 named (fsync'd writes, other hooks' locks, the API) are not in that prefix as shipped, except: the stamp write (kept checks), the hourly init touch and the sweep's rewrite (S-A), and the run-progress lock when opted in (S-B).
 
@@ -51,7 +51,7 @@ Tests for it, committed **ignored** (`8b9c532c`, `0b2e8743`), `tool_hook_undecid
 
 None inside the process. Checked:
 - Every block site is a `Rule`, and each early predicate is the same expression as its site or a superset: init gate (`init_gate_applies` = the site's conditions), plan checks (the same two pure functions on the same `contextstream_action`), write guards (`is_conventional_handoff_file_path` ⊇ the handoff block; `classify` = the memory block, `local_memory_writes_allowed` only narrows), warm-up (the same status and window reused). Team guard and gate as at the base.
-- A rule can become `Blocks` only while it is `Open` or was decided early as that block, so no block is decided after the deadline started; `settle()` publishes before it starts the deadline; `give` never runs before the hook's last block site without the rule's block published first.
+- A rule can become `Blocks` only while it is `Open` or was decided early as that block, so no block is decided after the deadline started; `settle()` publishes before it starts the deadline, and every block site calls `deadline.rule(…, Blocks)` (which publishes) before its compliance report and its `give`.
 - Precedence: `Rulings` order = the code's order; a non-rule allow earlier in the code (context tip, scope warning) only prints while the later rule is still `Open`, i.e. the hook's own print, as released.
 - The rewrite: Routing is `Open` whenever `routed_bash` can rewrite (`off_in_env` is checked by both).
 - Both clients' six kinds: the author's 12 cases pass, 5 rounds.
@@ -110,7 +110,7 @@ See S-C. Cause established (not a loopback artefact): the spawned sends are neve
 | six deadline suites `-- --skip zz_no_such_test_1` … `_5` | `9e9c187c` | 69/69 each round (113.2, 29.6, 29.5, 29.5, 29.5 s) |
 | `cargo fmt --all -- --check` | `0b2e8743` | clean (3.9 s) |
 | `cargo clippy --workspace --all-targets -- -D warnings` | `0b2e8743` | clean (86.7 s) |
-| `cargo test --workspace --all-targets --no-fail-fast` | `0b2e8743` | HEAD_WORKSPACE_RESULT |
+| `cargo test --workspace --all-targets --no-fail-fast` | `0b2e8743` | 6485 passed, 0 failed, 29 ignored (the 24 + my 5) (436.4 s) |
 
 The ignored count is 24 on `--all-targets` (the author's 25 was without `--all-targets`); all 24 are the opt-in/credential tests that predate this branch.
 

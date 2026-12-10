@@ -1029,6 +1029,48 @@ mod tests {
         }
     }
 
+    /// Only a check is handed over from behind the wrapper, and only the
+    /// check: what follows it that no tool takes (a removal, a shell, a run, a
+    /// publish, the wrapper again) is left as typed, and a second line stays
+    /// outside `run`, as it does after a bare check.
+    #[test]
+    fn only_a_check_behind_the_wrapper_is_handed_over() {
+        let cache = test_cache();
+        let bin = "/usr/local/bin/contextstream-mcp";
+        let found = |_: &str| true;
+        let handed = |line: &str| {
+            rewrite_routed(&json!({"command": line}), bin, &cache, &found, &found)
+                .output
+                .map(|out| out["hookSpecificOutput"]["updatedInput"]["command"].clone())
+        };
+        for line in [
+            "pool-heavy rm -rf target",
+            "pool-heavy bash -c 'cargo test -p api'",
+            "pool-heavy cargo run -p api",
+            "pool-heavy cargo publish",
+            "pool-heavy pool-heavy cargo test -p api",
+            "echo \"pool-heavy cargo test -p api\"",
+        ] {
+            assert_eq!(handed(line), None, "{line}");
+        }
+        let run = |command: &str| format!("'{bin}' run --tool 'check' -- '{command}'");
+        assert_eq!(
+            handed("pool-heavy cargo test -p api\nrm -rf target"),
+            Some(Value::String(format!(
+                "{}\nrm -rf target",
+                run("pool-heavy cargo test -p api")
+            )))
+        );
+        // The wrapper alone on its line runs nothing; the check on the next is a bare one.
+        assert_eq!(
+            handed("pool-heavy\ncargo test -p api"),
+            Some(Value::String(format!(
+                "pool-heavy\n{}",
+                run("cargo test -p api")
+            )))
+        );
+    }
+
     /// A wrapper that is no program found here (a person's own shell function
     /// or alias of that name, or none at all) is left to the person's shell:
     /// the line is matched as typed, as it was before wrappers were read

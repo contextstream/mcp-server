@@ -1394,3 +1394,116 @@ fn a_cursor_answer_that_carries_no_text_records_none_of_it_as_told() {
         "claimed as shown in Cursor's session, which was shown nothing"
     );
 }
+
+/// `grounding-state.json` holds every folder's unread grounding and was
+/// written in place. The tool hook rewrites it after its answer, in a record
+/// its deadline may cut, so a hook ended mid-write left it cut and every
+/// folder's reminders were gone. Here the hook may not write a file past
+/// 8 KiB (`RLIMIT_FSIZE`; a kill or a full disk cuts a write the same way):
+/// its rewrite of a larger state ends it, and the state must still be whole.
+#[test]
+fn a_tool_hook_ended_while_writing_the_grounding_state_leaves_it_whole() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let home = tempfile::tempdir().unwrap();
+    let cwd = work_folder(home.path());
+    indexed(home.path(), &cwd);
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut workspaces: serde_json::Map<String, Value> = (0..200)
+        .map(|index| {
+            (
+                format!("/work/other-{index:03}"),
+                json!({
+                    "unread_hits": 4,
+                    "skip_counter": 0,
+                    "summary": { "hit_count": 4, "decision_count": 1 },
+                    "updated_at": now,
+                }),
+            )
+        })
+        .collect();
+    workspaces.insert(
+        cwd.to_str().unwrap().to_string(),
+        json!({
+            "unread_hits": 4,
+            "skip_counter": 0,
+            "summary": { "hit_count": 4, "decision_count": 1 },
+            "updated_at": now,
+        }),
+    );
+    let grounding = home.path().join(".contextstream/grounding-state.json");
+    write_json(&grounding, &json!({ "workspaces": workspaces }));
+    assert!(std::fs::metadata(&grounding).unwrap().len() > 16 * 1024);
+
+    let api_url = quick_api();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"));
+    command
+        .args(["hook", "pre-tool-use"])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path())
+        .env("CLAUDE_CONFIG_DIR", home.path().join(".claude"))
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
+        .env("CONTEXTSTREAM_WATCH", "0")
+        .env("CONTEXTSTREAM_API_URL", &api_url)
+        .env("CONTEXTSTREAM_API_KEY", "loopback-test-key")
+        .current_dir(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: only signal and setrlimit, async-signal-safe, between fork
+    // and exec. A write past the limit ends the process (the default for
+    // SIGXFSZ, which the runner may have set to be ignored).
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+            let limit = libc::rlimit {
+                rlim_cur: 8 * 1024,
+                rlim_max: 8 * 1024,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            claude_read(&cwd, "grounding-write-session")
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("[GROUNDING_AVAILABLE]"),
+        "the hook did not remind of the grounding (the setup no longer reaches its count): {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        output.status.signal(),
+        Some(libc::SIGXFSZ),
+        "the hook did not end on a write past the limit (the setup no longer reaches it): {:?}",
+        output.status
+    );
+
+    let after = std::fs::read(&grounding).unwrap();
+    let after: Value = serde_json::from_slice(&after).unwrap_or_else(|error| {
+        panic!(
+            "the grounding state is cut ({error}), {} bytes left",
+            after.len()
+        )
+    });
+    let kept = after["workspaces"].as_object().cloned().unwrap_or_default();
+    for index in 0..200 {
+        let other = format!("/work/other-{index:03}");
+        assert_eq!(
+            kept.get(&other).map(|entry| entry["unread_hits"].clone()),
+            Some(json!(4)),
+            "the unread grounding of {other} is gone"
+        );
+    }
+}

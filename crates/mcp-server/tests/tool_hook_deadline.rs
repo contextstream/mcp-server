@@ -895,8 +895,11 @@ fn the_deadlines_allow_of_the_context_call_clears_the_requirement() {
     );
     let ran = answered(home.path(), &repo, &api_url, &call);
     assert_eq!(ran.answer(), json!({}));
+    // The deadline (0.8 s) counts from the process's start, a little before
+    // the hook's `spawn` returns here; an answer that did not stall comes in
+    // tens of milliseconds.
     assert!(
-        ran.took >= Duration::from_millis(800),
+        ran.took >= Duration::from_millis(700),
         "the hook did not stall: {:?}",
         ran.took
     );

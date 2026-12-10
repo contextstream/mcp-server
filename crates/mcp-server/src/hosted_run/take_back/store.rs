@@ -537,6 +537,36 @@ mod tests {
         assert!(!dir.path().join("api-4").exists());
     }
 
+    /// A stream that decodes to more than the service named (a few bytes of zstd can stand for
+    /// gigabytes) stops being written once it passes that size: it does not fill the disk before
+    /// its sha256 is found wrong at its end.
+    #[test]
+    fn a_stream_that_decodes_to_more_than_the_service_named_is_written_no_further() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = 1000_usize;
+        let file = vec![0_u8; 8 << 20];
+        let stream = packed(&file);
+        assert!(stream.len() < 64 << 10, "{} bytes", stream.len());
+        let mut incoming =
+            Incoming::begin(dir.path(), "api", named as u64, &sha(&file[..named])).unwrap();
+        incoming.push(stream);
+        // The stream has not ended: only the size it passed can stop its writer.
+        let writer = incoming.writer.as_ref().unwrap();
+        let waited = std::time::Instant::now();
+        while !writer.is_finished() && waited.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let on_disk = std::fs::metadata(dir.path().join("api.part")).map_or(0, |meta| meta.len());
+        assert!(
+            writer.is_finished(),
+            "the writer goes on past the {named} bytes named ({on_disk} bytes on disk)"
+        );
+        assert!(on_disk <= named as u64, "{on_disk} bytes on disk");
+        assert!(matches!(incoming.finish(), Err(Failure::Stream(_))));
+        assert!(!dir.path().join("api.part").exists());
+        assert!(!dir.path().join("api").exists());
+    }
+
     #[test]
     fn a_stream_of_several_frames_and_a_frame_to_skip_is_one_file() {
         let dir = tempfile::tempdir().unwrap();

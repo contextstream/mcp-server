@@ -368,8 +368,9 @@ fn output(text: &str) -> Act {
     Act::Frame(b'O', text.as_bytes().to_vec())
 }
 
+/// The worker's first word, as it sends it: for this client, with the machine's name in it.
 fn accepted() -> Act {
-    json_frame(json!({"type": "info", "text": "accepted"}))
+    json_frame(json!({"type": "info", "text": "accepted by host-7", "accepted": true}))
 }
 
 /// The `info` frame a worker that keeps runs sends once it asks its client for nothing more.
@@ -744,6 +745,122 @@ async fn a_signal_while_the_command_runs_here_ends_the_process_at_once_as_before
         asked.elapsed() < Duration::from_secs(30),
         "it did not wait for the command"
     );
+}
+
+// ---- What the service says for the person is shown; what it says to this client is not --------
+
+/// The line before the first byte of a run's output.
+const MARK: &str = "contextstream: running remotely on MachineStream (output as it prints; if the host does not stand by it, it runs here)";
+
+/// An `info` frame that is only its text: the service's word for the person.
+fn info(text: &str) -> Act {
+    json_frame(json!({"type": "info", "text": text}))
+}
+
+/// The `info` frames the service sends this client and no person, as it sends them: the
+/// gateway's timings, the worker's first word, that the run is kept, a beat while the call is
+/// quiet, and a stage of a chain. Each has a text, and each carries something besides.
+fn for_this_client() -> Vec<Act> {
+    vec![
+        json_frame(json!({"type": "info", "text": "gateway timings",
+            "gateway_timings_ms": {"admission": 3, "route": 12}})),
+        accepted(),
+        kept(),
+        json_frame(json!({"type": "info", "beat": true, "text": "still working (20 s)"})),
+        json_frame(
+            json!({"type": "info", "stage": "cargo test", "step": 1, "total": 2,
+            "message": "Step 1/2: cargo test"}),
+        ),
+    ]
+}
+
+fn ran() -> Act {
+    json_frame(json!({"type": "result", "ran": true, "exit": 0, "seconds": 1.5}))
+}
+
+/// What `run` wrote besides the command's output, for a call the worker answers with `acts`.
+async fn said_on_stderr(acts: Vec<Act>) -> String {
+    let (worker_url, _) = scripted_worker(vec![acts]).await;
+    let (api, _) = calls_api(worker_url).await;
+    let cli = Cli::new(api);
+    let output = cli.run(&["--tool", "check"]).output().await.unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "one\n");
+    String::from_utf8(output.stderr).unwrap()
+}
+
+/// A call in which the service says nothing for the person: what `run` writes is byte for
+/// byte what it always wrote, whatever the service said to this client meanwhile.
+#[tokio::test]
+async fn hosted_run_shows_nothing_of_what_the_service_says_to_this_client() {
+    let acts = [
+        for_this_client(),
+        vec![output("one\n")],
+        for_this_client()[3..].to_vec(),
+        vec![ran()],
+    ]
+    .concat();
+    assert_eq!(
+        said_on_stderr(acts).await,
+        format!("{MARK}\n[ran remotely: 1.5 s]\n")
+    );
+}
+
+/// What the service says for the person (a machine that lacks a library the tests need, say,
+/// so that its fault is not taken for the code's) is shown where it came, as one plain line of
+/// `run`'s own, and never twice in one call.
+#[tokio::test]
+async fn hosted_run_shows_what_the_service_says_for_the_person_once_as_one_plain_line() {
+    let lacks = "this machine lacks libpq.so.5, which the test executables need: a failure to \
+                 load it is this machine's, not the code's";
+    let acts = [
+        for_this_client(),
+        vec![
+            info(lacks),
+            output("one\n"),
+            info(lacks),
+            // Several lines, an escape sequence, a character that turns the text around.
+            info("the install failed (exit 1):\n\u{1b}[31mnpm ERR!\u{202e} code\0 E404\r\n  not found"),
+            info(&"x".repeat(2000)),
+            info(lacks),
+        ],
+        for_this_client()[3..].to_vec(),
+        vec![ran()],
+    ]
+    .concat();
+    let expected = [
+        format!("contextstream: {lacks}"),
+        MARK.to_string(),
+        "contextstream: the install failed (exit 1): [31mnpm ERR! code E404 not found".to_string(),
+        format!("contextstream: {}", "x".repeat(500)),
+        "[ran remotely: 1.5 s]".to_string(),
+        String::new(),
+    ];
+    assert_eq!(said_on_stderr(acts).await, expected.join("\n"));
+}
+
+/// A service that says a great deal is shown twenty lines of it in one call, and one line
+/// more that says the rest is left out.
+#[tokio::test]
+async fn hosted_run_shows_twenty_lines_of_what_the_service_says_and_says_that_more_came() {
+    let notes: Vec<String> = (1..=25).map(|note| format!("note {note}")).collect();
+    let acts = [
+        notes.iter().map(|note| info(note)).collect(),
+        vec![output("one\n"), info("note 26"), ran()],
+    ]
+    .concat();
+    let mut expected: Vec<String> = notes[..20]
+        .iter()
+        .map(|note| format!("contextstream: {note}"))
+        .collect();
+    expected.extend([
+        "contextstream: the service said more than these 20 lines, and the rest is left out"
+            .to_string(),
+        MARK.to_string(),
+        "[ran remotely: 1.5 s]".to_string(),
+        String::new(),
+    ]);
+    assert_eq!(said_on_stderr(acts).await, expected.join("\n"));
 }
 
 // ---- run --tests-here: the tests are compiled remotely and their executables run here ---------

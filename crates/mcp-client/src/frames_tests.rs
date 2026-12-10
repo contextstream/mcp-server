@@ -822,7 +822,7 @@ async fn stage_progress_info_frames_parse_into_stage_progress_events() {
         worker.recv().await.unwrap();
         worker.recv().await.unwrap();
         worker
-            .send_json(json!({"type": "info", "text": "accepted by host-1"}))
+            .send_json(json!({"type": "info", "text": "accepted by host-1", "accepted": true}))
             .await;
         worker
             .send_json(json!({
@@ -1001,7 +1001,7 @@ async fn a_call_without_a_key_sends_none_and_a_run_with_one_counts_what_it_holds
             .send_json(json!({"type": "info", "text": "gateway timings", "gateway_timings_ms": {"admission": 3}}))
             .await;
         let run = [
-            info(json!({"text": "accepted"})),
+            info(json!({"text": "accepted by host-1", "accepted": true})),
             kept_frame(),
             (b'O', b"some output".to_vec()),
             (b'A', b"an artifact".to_vec()),

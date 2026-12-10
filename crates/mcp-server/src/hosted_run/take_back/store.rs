@@ -252,7 +252,7 @@ impl Incoming {
         let named = name.to_string();
         let writer = std::thread::Builder::new()
             .name("contextstream-take-back".to_string())
-            .spawn(move || write_decoded(&named, file, waiting));
+            .spawn(move || write_decoded(&named, file, waiting, bytes));
         let writer = match writer {
             Ok(writer) => writer,
             Err(error) => {
@@ -342,8 +342,14 @@ impl Drop for Incoming {
 }
 
 /// The writer's side: decode the stream that comes in `waiting` into `file`, hashing what is
-/// written. One zstd stream may hold several frames, and frames to skip.
-fn write_decoded(name: &str, file: File, waiting: Receiver<Vec<u8>>) -> Result<Written, Failure> {
+/// written, and stop once it decodes to more than the `most` bytes the service named. One zstd
+/// stream may hold several frames, and frames to skip.
+fn write_decoded(
+    name: &str,
+    file: File,
+    waiting: Receiver<Vec<u8>>,
+    most: u64,
+) -> Result<Written, Failure> {
     let mut stream = Pieces {
         waiting,
         piece: Vec::new(),
@@ -353,6 +359,7 @@ fn write_decoded(name: &str, file: File, waiting: Receiver<Vec<u8>>) -> Result<W
         file: BufWriter::with_capacity(CHUNK, file),
         hasher: Sha256::new(),
         bytes: 0,
+        most,
     };
     let mut buffer = vec![0; CHUNK];
     while stream.more() {
@@ -448,10 +455,18 @@ struct Hashing {
     file: BufWriter<File>,
     hasher: Sha256,
     bytes: u64,
+    /// The size the service named: nothing beyond it is written.
+    most: u64,
 }
 
 impl Hashing {
     fn write(&mut self, name: &str, data: &[u8]) -> Result<(), Failure> {
+        if self.bytes.saturating_add(data.len() as u64) > self.most {
+            return Err(Failure::Stream(format!(
+                "{name} came as more than the {} bytes the service named",
+                self.most
+            )));
+        }
         self.file
             .write_all(data)
             .map_err(|error| Failure::Disk(format!("{name} could not be written ({error})")))?;

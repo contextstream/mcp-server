@@ -14,10 +14,86 @@ use anyhow::Result;
 use mcp_types::{build_harness_teaching, HarnessId, HarnessTeachingDelivery};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use super::prompt_state;
 use super::save_intent;
 use super::{write_stdout_json, HookOutput};
+
+/// How long the prompt hook takes at most before it answers. Claude Code
+/// stops a prompt hook at 5 s and shows the person an error with that
+/// prompt; the hook waits for the API, for other hooks' locks and for the
+/// disk, and on a busy machine those waits add up past it. At this deadline
+/// the hook answers with nothing added and ends, and what it was still doing
+/// is left for the next hook. `CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS` changes
+/// it, within 500 to 4500.
+const PROMPT_HOOK_BUDGET: Duration = Duration::from_millis(3_000);
+const PROMPT_HOOK_BUDGET_ENV: &str = "CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS";
+const MIN_PROMPT_HOOK_BUDGET_MS: u64 = 500;
+const MAX_PROMPT_HOOK_BUDGET_MS: u64 = 4_500;
+
+fn prompt_hook_budget() -> Duration {
+    prompt_hook_budget_from(std::env::var(PROMPT_HOOK_BUDGET_ENV).ok().as_deref())
+}
+
+fn prompt_hook_budget_from(raw: Option<&str>) -> Duration {
+    raw.and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(|ms| {
+            Duration::from_millis(ms.clamp(MIN_PROMPT_HOOK_BUDGET_MS, MAX_PROMPT_HOOK_BUDGET_MS))
+        })
+        .unwrap_or(PROMPT_HOOK_BUDGET)
+}
+
+/// Taken by whichever answers first, the hook or its deadline: the editor
+/// reads one answer.
+static ANSWERED: AtomicBool = AtomicBool::new(false);
+
+fn claim_answer() -> bool {
+    !ANSWERED.swap(true, Ordering::SeqCst)
+}
+
+/// At `deadline`, unless the hook has answered by then, answer for it with
+/// the editor's empty answer and end the process with success. The hook's
+/// own thread may be inside a blocking call (a lock, the disk) that no
+/// timeout of its runtime can cut, so the deadline keeps a thread of its own.
+fn answer_by(deadline: Instant, editor: EditorFormat) {
+    let _ = std::thread::Builder::new()
+        .name("contextstream-prompt-deadline".to_string())
+        .spawn(move || {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            if !claim_answer() {
+                return;
+            }
+            let _ = write_editor_output(editor, None, None);
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            end_now();
+        });
+}
+
+/// End the process at once, with success. On Unix the editor's pipes are
+/// let go first: a thread still inside the kernel (waiting for the disk)
+/// would otherwise hold them open until it returns.
+#[cfg(unix)]
+fn end_now() -> ! {
+    use std::os::fd::AsRawFd;
+    if let Ok(null) = std::fs::OpenOptions::new().write(true).open("/dev/null") {
+        // SAFETY: dup2 replaces each descriptor atomically; the answer was
+        // written and flushed, and nothing writes to either after this.
+        unsafe {
+            libc::dup2(null.as_raw_fd(), libc::STDOUT_FILENO);
+            libc::dup2(null.as_raw_fd(), libc::STDERR_FILENO);
+        }
+    }
+    // SAFETY: `_exit` ends the process without running handlers that could
+    // wait for a lock the hook's own thread holds.
+    unsafe { libc::_exit(0) }
+}
+
+#[cfg(not(unix))]
+fn end_now() -> ! {
+    std::process::exit(0)
+}
 
 /// Static fallback reminder base, sent when the hook API is unreachable.
 const FALLBACK_REMINDER_BASE: &str = r#"[CONTEXTSTREAM EXTENDED GUIDANCE]
@@ -470,6 +546,7 @@ struct ApiConfig {
 /// Fast path: call /api/v1/context/hook (Redis-cached, ~20-50ms).
 /// Fallback: output static reminder if API unavailable.
 pub async fn handle() -> Result<()> {
+    let started = Instant::now();
     let input: Value =
         serde_json::from_reader(std::io::stdin().lock()).unwrap_or_else(|_| serde_json::json!({}));
     // A client with hook names of its own (`super::host`) sends its own
@@ -485,6 +562,12 @@ pub async fn handle() -> Result<()> {
     } else {
         detect_editor(&input)
     };
+    // Codex and the clients with hook names of their own wait as released
+    // (`mid_run_notices::hook_state_wait`); every other editor's prompt hook
+    // answers by its deadline.
+    if !codex && named.is_none() {
+        answer_by(started + prompt_hook_budget(), editor);
+    }
     // The person spoke: this session's waiting runs are at work again. The
     // record waits for the run's state within the hook's budget (Codex,
     // Droid, Qwen Code, Gemini CLI, Copilot CLI and Kimi Code: as long as it
@@ -499,7 +582,9 @@ pub async fn handle() -> Result<()> {
         .map(|v| v == "false")
         .unwrap_or(false)
     {
-        write_editor_output(editor, None, None)?;
+        if claim_answer() {
+            write_editor_output(editor, None, None)?;
+        }
         return Ok(());
     }
 
@@ -781,6 +866,10 @@ pub async fn handle() -> Result<()> {
     // are written their text as before.
     let may_be_empty = matches!(editor, EditorFormat::Claude) && !codex && named.is_none();
     let combined = Some(combined).filter(|text| !may_be_empty || !text.trim().is_empty());
+    if !claim_answer() {
+        // The deadline answered; the process is ending.
+        return Ok(());
+    }
     write_editor_output(
         editor,
         combined,
@@ -996,6 +1085,27 @@ fn home_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_prompt_hooks_deadline_stays_inside_claude_codes_five_seconds() {
+        assert_eq!(prompt_hook_budget_from(None), Duration::from_secs(3));
+        assert_eq!(
+            prompt_hook_budget_from(Some("soon")),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            prompt_hook_budget_from(Some(" 1200 ")),
+            Duration::from_millis(1200)
+        );
+        assert_eq!(
+            prompt_hook_budget_from(Some("60000")),
+            Duration::from_millis(4500)
+        );
+        assert_eq!(
+            prompt_hook_budget_from(Some("0")),
+            Duration::from_millis(500)
+        );
+    }
 
     #[test]
     fn prompt_summary_is_one_capped_line() {

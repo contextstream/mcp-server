@@ -1165,8 +1165,12 @@ mod tests_here {
     #[tokio::test]
     async fn tests_here_asks_once_more_when_the_stream_is_cut_in_the_middle_of_an_executable() {
         let mut checkout = Checkout::new();
-        // What a stream cut in an earlier run left is removed.
+        // What a stream cut in an earlier run left is removed. The folder is as that run made
+        // it: under a umask that leaves the group its write bit, one made here would be a
+        // folder others can write to, which is not used.
         std::fs::create_dir_all(checkout.folder()).unwrap();
+        std::fs::set_permissions(checkout.folder(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
         std::fs::write(checkout.folder().join("api-old.part"), b"cut").unwrap();
         let tree_at = checkout.root();
         let file = script("api", &tree_at, 3);
@@ -1395,8 +1399,139 @@ mod tests_here {
                 && line.ends_with("; asking the service once more")),
             "{lines:?}"
         );
+        // It was the decoder's process that ended so, and `run` says how.
+        let how = format!(
+            "the zstd stream of {EXE} was not decoded: its decoder ended with signal: 6 (SIGABRT)"
+        );
+        let said = |start: &str, end: &str| {
+            lines.iter().any(|line| {
+                line.strip_prefix(start)
+                    .and_then(|rest| rest.strip_prefix(how.as_str()))
+                    .is_some_and(|rest| rest.ends_with(end))
+            })
+        };
+        assert!(
+            said("contextstream: ", "; asking the service once more"),
+            "{lines:?}"
+        );
+        assert!(
+            said(
+                "contextstream: running it here instead (",
+                ", the second time too)"
+            ),
+            "{lines:?}"
+        );
         assert_eq!(bodies.lock().unwrap().len(), 2);
         assert!(checkout.kept().is_empty(), "{:?}", checkout.kept());
+    }
+
+    /// An executable of several megabytes, more than the pipes to and from its decoder hold at
+    /// once: its stream goes in while what it decodes to comes out, and the file verifies.
+    #[tokio::test]
+    async fn tests_here_takes_back_an_executable_larger_than_its_decoders_pipes() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        // The shell reads no further than `exit`: what follows only makes the file large, and
+        // packs to about half its size.
+        let mut file = script("api", &tree_at, 3);
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        while file.len() < 6 << 20 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            file.extend_from_slice(format!("# {state:016x}\n").as_bytes());
+        }
+        let frames = sent(EXE, &file);
+        assert!(frames.len() > 4, "{} frames", frames.len());
+        let (worker_url, _) =
+            scripted_worker(vec![[frames, vec![built(&tree_at, &[&file])]].concat()]).await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(3), "{:?}", stderr_lines(&output));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(&format!("api through={MARKER}")),
+            "{stdout}"
+        );
+        assert_eq!(checkout.kept(), [EXE]);
+        assert!(std::fs::read(checkout.folder().join(EXE)).unwrap() == file);
+    }
+
+    /// A stream that is no zstd: its decoder says so and ends, and `run` passes that on.
+    #[tokio::test]
+    async fn tests_here_says_why_the_stream_of_an_executable_was_not_decoded() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let file = script("api", &tree_at, 3);
+        let mut once = sent(EXE, &file);
+        once[1] = Act::Frame(b'A', b"no zstd at all".to_vec());
+        once.push(built(&tree_at, &[&file]));
+        let (worker_url, _) = scripted_worker(vec![once.clone(), once]).await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_ran_as_typed(&checkout, &output);
+        let lines = stderr_lines(&output);
+        let why = format!(
+            "contextstream: the zstd stream of {EXE} was not decoded: it is no zstd stream this \
+             client reads ("
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with(&why)
+                    && line.ends_with("; asking the service once more")),
+            "{lines:?}"
+        );
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        assert!(checkout.kept().is_empty(), "{:?}", checkout.kept());
+    }
+
+    /// The decoder itself, run for real: the stream on its input comes out decoded on its
+    /// output, a stream that is none ends it with a line that says why, and a panic in it (an
+    /// abort, in a release build) ends its own process and no other.
+    #[test]
+    fn the_decoder_helper_decodes_its_input_and_ends_alone_when_it_cannot() {
+        use std::io::Write;
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Stdio;
+        let decoded = |input: &[u8], aborts: bool| {
+            let mut helper = std::process::Command::new(BIN);
+            helper
+                .arg("__zstd-decode")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if aborts {
+                helper.env(DECODER_ABORTS, "1");
+            }
+            let mut helper = helper.spawn().unwrap();
+            // A helper that has ended takes no more of it.
+            let _ = helper.stdin.take().unwrap().write_all(input);
+            helper.wait_with_output().unwrap()
+        };
+        // Small enough to wait in the helper's pipes while its input is written.
+        let file = b"a test executable\n".repeat(2000);
+        let packed = ruzstd::encoding::compress_to_vec(
+            file.as_slice(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        let whole = decoded(&packed, false);
+        assert!(whole.status.success(), "{whole:?}");
+        assert!(whole.stdout == file);
+        assert!(whole.stderr.is_empty(), "{whole:?}");
+        let none = decoded(b"#!/bin/sh\nexit 0\n", false);
+        assert_eq!(none.status.code(), Some(1), "{none:?}");
+        assert!(none.stdout.is_empty(), "{none:?}");
+        let said = String::from_utf8_lossy(&none.stderr);
+        assert!(
+            said.starts_with("contextstream: it is no zstd stream this client reads ("),
+            "{said}"
+        );
+        let aborted = decoded(&packed, true);
+        assert_eq!(aborted.status.signal(), Some(6), "{aborted:?}");
+        assert!(aborted.stdout.is_empty(), "{aborted:?}");
     }
 
     /// One name for two executables: the second would take the first's place and run twice, a

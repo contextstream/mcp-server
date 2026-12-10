@@ -23,7 +23,7 @@ pub(super) const SUBCOMMAND: &str = "__bound-exec";
 /// A test hook: set, the helper acts as a kernel that refuses user namespaces to this user.
 pub(super) const REFUSE_FOR_TESTS: &str = "CONTEXTSTREAM_TEST_REFUSE_NAMESPACES";
 /// This program as the kernel holds it, even when its file was replaced since it started.
-const THIS_PROGRAM: &str = "/proc/self/exe";
+pub(super) const THIS_PROGRAM: &str = "/proc/self/exe";
 /// The helper's exit when it could not enter the namespaces or start the executable.
 const NOT_STARTED: i32 = 125;
 

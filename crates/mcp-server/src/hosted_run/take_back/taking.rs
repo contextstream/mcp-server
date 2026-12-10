@@ -112,6 +112,8 @@ pub(super) struct Taking {
     dir: PathBuf,
     /// The executable whose frames are coming.
     open: Option<Open>,
+    /// The name and the path of each executable the call began.
+    begun: Vec<(String, String)>,
     /// The executables that came whole or were here already, in cargo's order.
     executables: Vec<Executable>,
     /// The first thing that went wrong with them.
@@ -141,6 +143,7 @@ impl Taking {
             have,
             dir,
             open: None,
+            begun: Vec::new(),
             executables: Vec::new(),
             trouble: None,
             result: None,
@@ -256,6 +259,12 @@ impl Taking {
                 return;
             }
         };
+        if let Some(why) = self.twice(&announced) {
+            self.trouble(Failure::Stream(why));
+            return;
+        }
+        self.begun
+            .push((announced.name.clone(), announced.path.clone()));
         let incoming = if announced.same {
             None
         } else {
@@ -277,6 +286,34 @@ impl Taking {
             announced,
             incoming,
         });
+    }
+
+    /// Why `announced` is not begun, when the call began an executable of its name or its path
+    /// before. Put in place, the second would take the first's place and run twice, and the
+    /// first would never run: a run could end well with tests that never ran. Which of the two
+    /// the name stands for cannot be known, so the one that came is removed too.
+    fn twice(&mut self, announced: &Announced) -> Option<String> {
+        let before: Vec<String> = self
+            .begun
+            .iter()
+            .filter(|(name, path)| *name == announced.name || *path == announced.path)
+            .map(|(name, _)| name.clone())
+            .collect();
+        let first = before.first()?;
+        let why = if before.contains(&announced.name) {
+            format!("the service named {} twice in one call", announced.name)
+        } else {
+            format!(
+                "the service named one path twice in one call, for {first} and for {}",
+                announced.name
+            )
+        };
+        for name in &before {
+            store::forget(&self.dir, name);
+        }
+        self.executables
+            .retain(|executable| !before.contains(&executable.name));
+        Some(why)
     }
 
     /// A piece of the executable that is coming.
@@ -340,7 +377,7 @@ impl Taking {
             },
             None if announced.same => {
                 let here = self.have.get(&name) == Some(&announced.sha256)
-                    && self.dir.join(&name).is_file();
+                    && store::is_here(&self.dir, &name);
                 if here {
                     self.executables.push(announced.executable());
                 } else {

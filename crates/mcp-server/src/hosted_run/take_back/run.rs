@@ -46,7 +46,7 @@ pub(super) async fn tests_here(tool: Option<String>, command: String, verbose: b
     };
     let mut asked_again = false;
     loop {
-        let mut taking = Taking::new(host.clone(), store.have(), store.dir().to_path_buf());
+        let mut taking = Taking::new(host.clone(), store.have(), store.held().to_path_buf());
         let (remote, shown) = try_remote(
             tool.as_deref(),
             &line.remote,
@@ -125,7 +125,7 @@ fn run_taken(
     let bound_at = if runs.is_empty() || bound::resolves_to(&taken.tree_at, root) {
         None
     } else {
-        if let Err(why) = can_bind(&taken.tree_at, root, &runs) {
+        if let Err(why) = can_bind(&taken.tree_at, root, &runs, store.dir()) {
             drop(store);
             let advice = bound::advice(&taken.tree_at, root);
             return here_as_typed(
@@ -183,11 +183,33 @@ fn run_taken(
 
 /// Whether the executables can run with the checkout bound at `at`: the folders they need stay
 /// as they are, and the kernel lets this user enter the namespaces.
-fn can_bind(at: &Path, root: &Path, runs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+fn can_bind(
+    at: &Path,
+    root: &Path,
+    runs: &[(PathBuf, PathBuf)],
+    taken_to: &Path,
+) -> Result<(), String> {
+    stays_in_sight(at, root, runs, taken_to)?;
+    let first = runs.first().map_or(root, |(_, folder)| folder.as_path());
+    bound::probe(at, root, first)
+}
+
+/// Why binding the checkout at `at` would cover a folder the executables need, when it would:
+/// the checkout itself, their working folders, HOME, the temporary folder, or `taken_to`, the
+/// take-back folder they are run from. That one is asked by the place it is in, not by its path
+/// in the checkout: where `target` is a link, the executables lie where the link leads, and with
+/// that covered none of them would be found.
+fn stays_in_sight(
+    at: &Path,
+    root: &Path,
+    runs: &[(PathBuf, PathBuf)],
+    taken_to: &Path,
+) -> Result<(), String> {
     let cover = bound::cover_of(at)
         .ok_or_else(|| format!("{} is not a path this client binds", at.display()))?;
     let home = dirs::home_dir();
     let temporary = std::env::temp_dir();
+    let taken_to = std::fs::canonicalize(taken_to).unwrap_or_else(|_| taken_to.to_path_buf());
     let mut kept: Vec<(&str, &Path)> = runs
         .iter()
         .map(|(_, folder)| ("the working folder", folder.as_path()))
@@ -196,11 +218,11 @@ fn can_bind(at: &Path, root: &Path, runs: &[(PathBuf, PathBuf)]) -> Result<(), S
         kept.push(("HOME", home.as_path()));
     }
     kept.push(("the temporary folder", temporary.as_path()));
-    if let Some(why) = bound::refusal(at, &cover, root, &kept) {
-        return Err(why);
+    kept.push(("the take-back folder", taken_to.as_path()));
+    match bound::refusal(at, &cover, root, &kept) {
+        Some(why) => Err(why),
+        None => Ok(()),
     }
-    let first = runs.first().map_or(root, |(_, folder)| folder.as_path());
-    bound::probe(at, root, first)
 }
 
 /// Run one executable, its streams this process's own, and return its exit status. A signal that
@@ -321,6 +343,34 @@ mod tests {
             last_line(None, Duration::from_secs(2)),
             "[built remotely; ran here: 2.0 s]"
         );
+    }
+
+    /// A `target` that is a link into the folder the tmpfs would go on: bound there, none of the
+    /// executables would be found. A `target` of the checkout's own stays in sight.
+    #[test]
+    fn binding_is_refused_where_it_would_cover_the_take_back_folder() {
+        let base = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(base.path()).unwrap();
+        let (root, builds) = (base.join("work/repo"), base.join("srv/builds"));
+        for folder in [root.join("crates/api"), builds.join("take-back")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let at = base.join("srv/at/family/tree");
+        let runs = [(root.join("target/take-back/api-1"), root.join("crates/api"))];
+        let taken_to = root.join("target/take-back");
+        // Its own folder under the checkout.
+        std::fs::create_dir_all(&taken_to).unwrap();
+        assert_eq!(stays_in_sight(&at, &root, &runs, &taken_to), Ok(()));
+        // A link to where the tmpfs would go.
+        std::fs::remove_dir_all(root.join("target")).unwrap();
+        std::os::unix::fs::symlink(&builds, root.join("target")).unwrap();
+        let why = stays_in_sight(&at, &root, &runs, &taken_to).expect_err("covered");
+        let named = format!(
+            "the take-back folder {} lies under {}",
+            builds.join("take-back").display(),
+            base.join("srv").display()
+        );
+        assert!(why.starts_with(&named), "{why}");
     }
 
     #[test]

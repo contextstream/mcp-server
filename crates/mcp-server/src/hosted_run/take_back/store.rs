@@ -1,17 +1,28 @@
 //! Where the executables a call takes back are kept, `<checkout>/target/take-back/`, and how one
 //! comes in.
+//!
+//! The folder is its user's alone. It is made with mode 0700, and it is used only when it is a
+//! folder itself and no link to one, this user's own, and one that neither its group nor anyone
+//! else can write to: an executable is run after its sha256 was checked, and nobody else may put
+//! another file in its place in between. A `target` that is a link (to a larger disk, say) is
+//! followed, as cargo follows it, and the same is asked of the folder it leads to.
+//!
+//! Once opened, the folder is held open, and every file in it is reached through that handle and
+//! by its own name: no link is followed to write, replace or remove a file, and nothing done to
+//! the folder's path afterwards leads elsewhere.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, Permissions};
-use std::io::{BufWriter, Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::fs::{DirBuilder, File, OpenOptions, Permissions};
+use std::io::{BufWriter, ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::thread::JoinHandle;
 
-use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
-use ruzstd::decoding::StreamingDecoder;
 use sha2::{Digest, Sha256};
+
+use super::decode::Decoder;
 
 /// The folder, under the checkout's root.
 pub(super) const FOLDER: &str = "target/take-back";
@@ -20,17 +31,18 @@ pub(super) const FOLDER: &str = "target/take-back";
 const HASHES: &str = ".sums.json";
 /// Held while a run uses the folder.
 const LOCK: &str = ".lock";
+/// Tells git that nothing in the folder is the person's work.
+const IGNORE: &str = ".gitignore";
+/// What [`IGNORE`] holds: every file of the folder, itself too.
+const IGNORED: &str = "# Test executables `contextstream-mcp run --tests-here` took back.\n*\n";
 /// What the name of a file on its way in ends with.
 const PART: &str = ".part";
 /// The most files the hello names as here already.
 pub(super) const HAVE_MAX: usize = 64;
-/// How many pieces of a stream wait for its writer at most: beyond that the stream waits.
+/// How many pieces of a stream wait for its decoder at most: beyond that the stream waits.
 const WAITING: usize = 8;
 /// How much is read or written at once.
 const CHUNK: usize = 1 << 20;
-/// A test hook: set, the decoder of a stream ends as a panic in it ends in a release build, which
-/// is built with `panic = "abort"`: the process it runs in is aborted.
-pub(super) const ABORT_FOR_TESTS: &str = "CONTEXTSTREAM_TEST_DECODER_ABORTS";
 
 /// What [`HASHES`] keeps of each file: its size, its modification time in nanoseconds, its sha256.
 type Kept = BTreeMap<String, (u64, i64, String)>;
@@ -48,22 +60,26 @@ pub(super) enum Failure {
 /// The folder of one checkout, held for one run: another run in the same checkout waits for it.
 pub(super) struct Store {
     dir: PathBuf,
+    held: PathBuf,
+    _folder: File,
     _lock: File,
 }
 
 impl Store {
     /// Open the folder of the checkout at `root`, made when missing, once no other run uses it,
-    /// and remove the `.part` files a cut stream left in it.
+    /// and remove the `.part` files a cut stream left in it. Why not, when it is no folder
+    /// take-back keeps executables in.
     pub fn open(root: &Path) -> Result<Self, String> {
         let dir = root.join(FOLDER);
-        std::fs::create_dir_all(&dir)
-            .map_err(|error| format!("{} could not be made ({error})", dir.display()))?;
-        let lock = File::options()
+        let folder = own_folder(&dir)?;
+        let held = PathBuf::from(format!("/proc/self/fd/{}", folder.as_raw_fd()));
+        let lock = in_folder()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(dir.join(LOCK))
+            .mode(0o600)
+            .open(held.join(LOCK))
             .map_err(|error| format!("{} could not be opened ({error})", dir.display()))?;
         // A file system that cannot lock files: the run goes on without.
         if let Err(std::fs::TryLockError::WouldBlock) = lock.try_lock() {
@@ -72,25 +88,47 @@ impl Store {
             );
             let _ = lock.lock();
         }
-        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        for entry in std::fs::read_dir(&held).into_iter().flatten().flatten() {
             if entry.file_name().to_string_lossy().ends_with(PART) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-        Ok(Self { dir, _lock: lock })
+        // Where nothing ignores `target`, git would list the executables, and a snapshot of the
+        // checkout would carry them. One that could not be written is written next time.
+        if read_in(&held, IGNORE).as_deref() != Some(IGNORED.as_bytes()) {
+            let _ = replace(&held, IGNORE, IGNORED.as_bytes());
+        }
+        Ok(Self {
+            dir,
+            held,
+            _folder: folder,
+            _lock: lock,
+        })
     }
 
+    /// The folder's path: where its executables are run from.
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// The folder as it is held open, for reading and writing its files: a path that leads to
+    /// the folder that was opened whatever becomes of [`Store::dir`], and only while this store
+    /// lives.
+    pub fn held(&self) -> &Path {
+        &self.held
     }
 
     /// The executables here, newest first and at most [`HAVE_MAX`], each with its sha256. A
     /// sha256 kept for a file whose size and modification time are unchanged is not read again:
     /// a file of a gigabyte is read once.
     pub fn have(&self) -> BTreeMap<String, String> {
-        let kept = read_kept(&self.dir);
+        let kept = read_kept(&self.held);
         let mut found = Vec::new();
-        for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+        for entry in std::fs::read_dir(&self.held)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             let Some(name) = entry
                 .file_name()
                 .to_str()
@@ -125,7 +163,7 @@ impl Store {
         });
         found.truncate(HAVE_MAX);
         let kept: Kept = found.into_iter().collect();
-        write_kept(&self.dir, &kept);
+        write_kept(&self.held, &kept);
         kept.into_iter()
             .map(|(name, (_, _, sha256))| (name, sha256))
             .collect()
@@ -133,7 +171,11 @@ impl Store {
 
     /// Keep only the files a call named: one checkout keeps its newest set.
     pub fn keep_only(&self, names: &BTreeSet<&str>) {
-        for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+        for entry in std::fs::read_dir(&self.held)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
                 continue;
@@ -145,21 +187,136 @@ impl Store {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-        let mut kept = read_kept(&self.dir);
+        let mut kept = read_kept(&self.held);
         kept.retain(|name, _| names.contains(name.as_str()));
-        write_kept(&self.dir, &kept);
+        write_kept(&self.held, &kept);
     }
+}
+
+/// Open the folder `dir`, made when missing for its user alone, when it is one take-back keeps
+/// executables in: a folder itself, this user's own, and written to by nobody else. The checks
+/// are made of the folder as it was opened, so they are of the folder that is used.
+fn own_folder(dir: &Path) -> Result<File, String> {
+    let made = |error: std::io::Error| format!("{} could not be made ({error})", dir.display());
+    // `target` is cargo's, made as cargo makes it; a link there is followed.
+    if let Some(target) = dir.parent() {
+        std::fs::create_dir_all(target).map_err(made)?;
+    }
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(made(error)),
+    }
+    let opened = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir);
+    let folder = match opened {
+        Ok(folder) => folder,
+        Err(_) if std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_symlink()) => {
+            return Err(format!(
+                "{} is a link, and take-back keeps its files only in a folder of its own; \
+                 remove the link",
+                dir.display()
+            ));
+        }
+        Err(error) => return Err(format!("{} could not be opened ({error})", dir.display())),
+    };
+    let meta = folder
+        .metadata()
+        .map_err(|error| format!("{} could not be read ({error})", dir.display()))?;
+    // SAFETY: geteuid takes nothing and only reads this process's own user id.
+    let user = unsafe { libc::geteuid() };
+    if meta.uid() != user {
+        return Err(format!(
+            "{} is another user's (uid {}), and take-back keeps its files only in a folder of \
+             this user's own",
+            dir.display(),
+            meta.uid()
+        ));
+    }
+    let mode = meta.mode() & 0o7777;
+    if mode & 0o022 != 0 {
+        return Err(format!(
+            "{} can be written by other users (mode {mode:o}), and take-back keeps its files \
+             only where this user alone can write; take that away with chmod go-w",
+            dir.display()
+        ));
+    }
+    Ok(folder)
+}
+
+/// How a file of the folder is opened: itself, never what a link with its name leads to.
+fn in_folder() -> OpenOptions {
+    let mut options = File::options();
+    options.custom_flags(libc::O_NOFOLLOW);
+    options
+}
+
+/// Begin the file at `path` anew, for its user alone: whatever had its name, a link too, is
+/// removed first and not written through.
+fn begin_new(path: &Path) -> std::io::Result<File> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    in_folder()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// Put `bytes` in the folder `dir` as its file `name`, in place of whatever has that name.
+fn replace(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let part = dir.join(format!("{name}{PART}"));
+    let done = begin_new(&part)
+        .and_then(|mut file| file.write_all(bytes))
+        .and_then(|()| std::fs::rename(&part, dir.join(name)));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    done
+}
+
+/// What the file `name` of the folder `dir` holds; none when it is missing or not a file.
+fn read_in(dir: &Path, name: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    in_folder()
+        .read(true)
+        .open(dir.join(name))
+        .and_then(|mut file| file.read_to_end(&mut bytes))
+        .ok()?;
+    Some(bytes)
+}
+
+/// Whether `name` is a file of the folder `dir`: a file itself, not a link to one.
+pub(super) fn is_here(dir: &Path, name: &str) -> bool {
+    std::fs::symlink_metadata(dir.join(name)).is_ok_and(|meta| meta.is_file())
 }
 
 /// Keep the sha256 of a file just put in place, by its size and modification time.
 pub(super) fn remember(dir: &Path, name: &str, sha256: &str) {
-    let Ok(meta) = std::fs::metadata(dir.join(name)) else {
+    let Some(meta) = std::fs::symlink_metadata(dir.join(name))
+        .ok()
+        .filter(|meta| meta.is_file())
+    else {
         return;
     };
     let (size, mtime) = stamp(&meta);
     let mut kept = read_kept(dir);
     kept.insert(name.to_string(), (size, mtime, sha256.to_string()));
     write_kept(dir, &kept);
+}
+
+/// Remove the file `name` of the folder `dir`, and the sha256 kept for it: it is not a file a
+/// run may use.
+pub(super) fn forget(dir: &Path, name: &str) {
+    let _ = std::fs::remove_file(dir.join(name));
+    let mut kept = read_kept(dir);
+    if kept.remove(name).is_some() {
+        write_kept(dir, &kept);
+    }
 }
 
 /// Whether `name` is a file name an executable may have here: letters, digits and `._+-`, not
@@ -195,40 +352,36 @@ fn stamp(meta: &std::fs::Metadata) -> (u64, i64) {
 
 /// The kept sha256s; none when the file is missing or not one.
 fn read_kept(dir: &Path) -> Kept {
-    std::fs::read(dir.join(HASHES))
-        .ok()
+    read_in(dir, HASHES)
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
 }
 
 /// Replace the kept sha256s. One that could not be written is read again next time.
 fn write_kept(dir: &Path, kept: &Kept) {
-    let Ok(bytes) = serde_json::to_vec(kept) else {
-        return;
-    };
-    let part = dir.join(format!("{HASHES}{PART}"));
-    if std::fs::write(&part, bytes).is_err() || std::fs::rename(&part, dir.join(HASHES)).is_err() {
-        let _ = std::fs::remove_file(&part);
+    if let Ok(bytes) = serde_json::to_vec(kept) {
+        let _ = replace(dir, HASHES, &bytes);
     }
 }
 
 fn hash_file(path: &Path) -> std::io::Result<String> {
-    let mut file = File::open(path)?;
+    let mut file = in_folder().read(true).open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0; CHUNK];
     loop {
         match file.read(&mut buffer) {
             Ok(0) => return Ok(hex::encode(hasher.finalize())),
             Ok(read) => hasher.update(&buffer[..read]),
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
     }
 }
 
-/// A file on its way in. A thread of its own decodes the zstd stream into `<name>.part` and hashes
-/// what it writes, so the file is never held in memory; the pieces wait for it in a short queue,
-/// and the stream waits for them when it is full.
+/// A file on its way in. Its zstd stream is decoded in a process of its own ([`Decoder`]); a
+/// thread here writes what that decodes to into `<name>.part` and hashes it, so the file is never
+/// held in memory. The pieces of the stream wait for the decoder in a short queue, and the stream
+/// waits for them when it is full.
 pub(super) struct Incoming {
     name: String,
     part: PathBuf,
@@ -242,14 +395,18 @@ pub(super) struct Incoming {
 struct Written {
     bytes: u64,
     sha256: String,
+    /// The file itself, still open: it is made executable by this handle once it verifies.
+    file: File,
 }
 
 impl Incoming {
     /// Begin `<name>.part` in `dir`, for a file of `bytes` bytes with this `sha256`.
     pub fn begin(dir: &Path, name: &str, bytes: u64, sha256: &str) -> Result<Self, Failure> {
         let part = dir.join(format!("{name}{PART}"));
-        let file = File::create(&part).map_err(|error| {
-            Failure::Disk(format!("{} could not be written ({error})", part.display()))
+        let file = begin_new(&part).map_err(|error| {
+            Failure::Disk(format!(
+                "{name} could not be written to the take-back folder ({error})"
+            ))
         })?;
         let (pieces, waiting) = sync_channel(WAITING);
         let named = name.to_string();
@@ -275,8 +432,8 @@ impl Incoming {
         })
     }
 
-    /// One piece of the zstd stream. It waits while the writer is behind; once the writer has
-    /// stopped the rest is let go, and [`Incoming::finish`] says why.
+    /// One piece of the zstd stream. It waits while the decoder is behind; once the decoder has
+    /// ended the rest is let go, and [`Incoming::finish`] says why.
     pub fn push(&mut self, piece: Vec<u8>) {
         if let Some(pieces) = &self.pieces {
             if pieces.send(piece).is_err() {
@@ -290,8 +447,8 @@ impl Incoming {
     pub fn finish(mut self) -> Result<PathBuf, Failure> {
         let done = self
             .close()
-            .and_then(|written| self.check(&written))
-            .and_then(|()| self.put_in_place());
+            .and_then(|written| self.check(written))
+            .and_then(|file| self.put_in_place(&file));
         if done.is_err() {
             let _ = std::fs::remove_file(&self.part);
         }
@@ -310,9 +467,10 @@ impl Incoming {
         }
     }
 
-    fn check(&self, written: &Written) -> Result<(), Failure> {
+    /// The file a writer made, when it is the one the service named.
+    fn check(&self, written: Written) -> Result<File, Failure> {
         if written.bytes == self.bytes && written.sha256 == self.sha256 {
-            return Ok(());
+            return Ok(written.file);
         }
         Err(Failure::Stream(format!(
             "{} came as {} bytes with sha256 {}, not the {} bytes with sha256 {} the service named",
@@ -320,15 +478,14 @@ impl Incoming {
         )))
     }
 
-    fn put_in_place(&self) -> Result<PathBuf, Failure> {
+    /// Make the verified `file` executable, by its own handle, and give it its name: whatever
+    /// had the name is replaced, a link too, and not written through.
+    fn put_in_place(&self, file: &File) -> Result<PathBuf, Failure> {
         let path = self.part.with_file_name(&self.name);
-        std::fs::set_permissions(&self.part, Permissions::from_mode(0o755))
+        file.set_permissions(Permissions::from_mode(0o755))
             .and_then(|()| std::fs::rename(&self.part, &path))
             .map_err(|error| {
-                Failure::Disk(format!(
-                    "{} could not be put in place ({error})",
-                    path.display()
-                ))
+                Failure::Disk(format!("{} could not be put in place ({error})", self.name))
             })?;
         Ok(path)
     }
@@ -344,23 +501,36 @@ impl Drop for Incoming {
     }
 }
 
-/// The writer's side: decode the stream that comes in `waiting` into `file`, hashing what is
-/// written, and stop once it decodes to more than the `most` bytes the service named. One zstd
-/// stream may hold several frames, and frames to skip.
+/// The writer's side: have the stream that comes in `waiting` decoded, and write what it decodes
+/// to into `file`, hashing what is written. It stops once that is more than the `most` bytes the
+/// service named, and the decoder with it.
 fn write_decoded(
     name: &str,
     file: File,
     waiting: Receiver<Vec<u8>>,
     most: u64,
 ) -> Result<Written, Failure> {
-    if std::env::var_os(ABORT_FOR_TESTS).is_some_and(|value| !value.is_empty()) {
-        std::process::abort();
+    let Decoder {
+        packed,
+        file: mut decoded,
+        ending,
+    } = Decoder::start().map_err(|error| {
+        Failure::Disk(format!(
+            "{name} could not be decoded: its decoder could not be started ({error})"
+        ))
+    })?;
+    // The stream goes in on a thread of its own, so that it is not waited for here while what
+    // it decodes to waits to be read.
+    let feeder = std::thread::Builder::new()
+        .name("contextstream-take-back-stream".to_string())
+        .spawn(move || feed(waiting, packed));
+    if let Err(error) = feeder {
+        drop(decoded);
+        let _ = ending.wait(true);
+        return Err(Failure::Disk(format!(
+            "{name} could not be decoded: no thread to pass its stream on ({error})"
+        )));
     }
-    let mut stream = Pieces {
-        waiting,
-        piece: Vec::new(),
-        at: 0,
-    };
     let mut out = Hashing {
         file: BufWriter::with_capacity(CHUNK, file),
         hasher: Sha256::new(),
@@ -368,92 +538,43 @@ fn write_decoded(
         most,
     };
     let mut buffer = vec![0; CHUNK];
-    while stream.more() {
-        if let Some(skip) = decode_frame(name, &mut stream, &mut out, &mut buffer)? {
-            stream.skip(name, skip)?;
+    let copied = loop {
+        match decoded.read(&mut buffer) {
+            Ok(0) => break Ok(()),
+            Ok(read) => {
+                if let Err(failure) = out.write(name, &buffer[..read]) {
+                    break Err(failure);
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => {
+                break Err(Failure::Stream(format!(
+                    "what the zstd stream of {name} decodes to could not be read ({error})"
+                )));
+            }
         }
-    }
+    };
+    // The decoder's end is waited for whatever became of its file; one still at work on a file
+    // that is not used is stopped.
+    drop(decoded);
+    let ended = ending.wait(copied.is_err());
+    copied?;
+    ended.map_err(|why| {
+        Failure::Stream(format!("the zstd stream of {name} was not decoded: {why}"))
+    })?;
     out.finish(name)
 }
 
-/// Decode the frame that begins here into `out`; for a frame to skip, how long it is.
-fn decode_frame(
-    name: &str,
-    stream: &mut Pieces,
-    out: &mut Hashing,
-    buffer: &mut [u8],
-) -> Result<Option<u32>, Failure> {
-    let mut frame = match StreamingDecoder::new(&mut *stream) {
-        Ok(frame) => frame,
-        Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
-            length,
-            ..
-        })) => return Ok(Some(length)),
-        Err(error) => {
-            return Err(Failure::Stream(format!(
-                "{name} came in no zstd stream this client reads ({error})"
-            )));
+/// The stream's side of a decoder: each piece is passed on as it comes, and the stream's end
+/// is the decoder's. A decoder that takes no more has ended, which its writer says: the rest of
+/// the stream is let go.
+fn feed(waiting: Receiver<Vec<u8>>, mut packed: Box<dyn Write + Send>) {
+    for piece in waiting {
+        if packed.write_all(&piece).is_err() {
+            return;
         }
-    };
-    loop {
-        let read = frame.read(buffer).map_err(|error| {
-            Failure::Stream(format!("the zstd stream of {name} broke off ({error})"))
-        })?;
-        if read == 0 {
-            return Ok(None);
-        }
-        out.write(name, &buffer[..read])?;
     }
-}
-
-/// The stream as it comes, a piece at a time.
-struct Pieces {
-    waiting: Receiver<Vec<u8>>,
-    piece: Vec<u8>,
-    at: usize,
-}
-
-impl Pieces {
-    /// Whether more of the stream is to come: it waits for the next piece when it must.
-    fn more(&mut self) -> bool {
-        while self.at == self.piece.len() {
-            match self.waiting.recv() {
-                Ok(piece) => {
-                    self.piece = piece;
-                    self.at = 0;
-                }
-                Err(_) => return false,
-            }
-        }
-        true
-    }
-
-    fn skip(&mut self, name: &str, length: u32) -> Result<(), Failure> {
-        let mut left = usize::try_from(length).unwrap_or(usize::MAX);
-        while left > 0 {
-            if !self.more() {
-                return Err(Failure::Stream(format!(
-                    "the zstd stream of {name} ended inside a frame to skip"
-                )));
-            }
-            let step = left.min(self.piece.len() - self.at);
-            self.at += step;
-            left -= step;
-        }
-        Ok(())
-    }
-}
-
-impl Read for Pieces {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        if buffer.is_empty() || !self.more() {
-            return Ok(0);
-        }
-        let count = buffer.len().min(self.piece.len() - self.at);
-        buffer[..count].copy_from_slice(&self.piece[self.at..self.at + count]);
-        self.at += count;
-        Ok(count)
-    }
+    let _ = packed.flush();
 }
 
 /// The file being written, and the sha256 and size of what was written to it.
@@ -481,13 +602,14 @@ impl Hashing {
         Ok(())
     }
 
-    fn finish(mut self, name: &str) -> Result<Written, Failure> {
-        self.file
-            .flush()
-            .map_err(|error| Failure::Disk(format!("{name} could not be written ({error})")))?;
+    fn finish(self, name: &str) -> Result<Written, Failure> {
+        let file = self.file.into_inner().map_err(|error| {
+            Failure::Disk(format!("{name} could not be written ({})", error.error()))
+        })?;
         Ok(Written {
             bytes: self.bytes,
             sha256: hex::encode(self.hasher.finalize()),
+            file,
         })
     }
 }
@@ -610,6 +732,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join(FOLDER);
         std::fs::create_dir_all(&dir).unwrap();
+        // As an earlier run made it: under a umask that leaves the group its write bit, a
+        // folder made here would be one others can write to, which is not used.
+        std::fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
         std::fs::write(dir.join("api-1.part"), b"cut").unwrap();
         std::fs::write(dir.join("api-1"), b"kept").unwrap();
         let store = Store::open(root.path()).unwrap();
@@ -628,6 +753,26 @@ mod tests {
         let store = Store::open(root.path()).unwrap();
         let mode = std::fs::metadata(store.dir()).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700, "{:o}", mode & 0o777);
+    }
+
+    /// The files are reached through the folder as it was opened: what becomes of its path
+    /// afterwards does not lead them elsewhere.
+    #[test]
+    fn the_folder_that_was_opened_is_the_one_used_whatever_becomes_of_its_path() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        std::fs::write(store.held().join("api-1"), b"one").unwrap();
+        let moved = root.path().join("target/moved");
+        std::fs::rename(store.dir(), &moved).unwrap();
+        std::fs::create_dir(store.dir()).unwrap();
+        std::fs::write(store.dir().join("api-9"), b"another folder's").unwrap();
+        assert_eq!(
+            store.have(),
+            BTreeMap::from([("api-1".to_string(), sha(b"one"))])
+        );
+        store.keep_only(&BTreeSet::new());
+        assert!(!moved.join("api-1").exists());
+        assert!(store.dir().join("api-9").exists());
     }
 
     /// A `take-back` that is a link leads to a folder that is not take-back's: it is not used,

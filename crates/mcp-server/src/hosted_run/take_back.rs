@@ -6,10 +6,16 @@
 //! part of it with `--no-run --message-format=json-render-diagnostics`, and the hello says what may
 //! come back: the kind, this machine's target and C library, and the executables already here with
 //! their sha256 ([`taking`]). Cargo's own output prints as it comes, as for any run. Each executable
-//! then comes as one zstd stream, written to `<checkout>/target/take-back/<name>.part` as it
-//! arrives and put in place once it is the file the service named ([`store`]). The folder is always
-//! that one, under the checkout's root: a `target` that is a link is followed, and
-//! `CARGO_TARGET_DIR` is not read.
+//! then comes as one zstd stream, decoded in a process of its own ([`decode`]), written to
+//! `<checkout>/target/take-back/<name>.part` as it arrives and put in place once it is the file the
+//! service named ([`store`]). The folder is always that one, under the checkout's root: a `target`
+//! that is a link is followed, and `CARGO_TARGET_DIR` is not read. It is its user's alone, and it
+//! ignores itself for git.
+//!
+//! The sha256 a file is checked against comes on the same stream as the file. It shows that the
+//! file came whole and is the one the service named; it does not show what the service built.
+//! Taking executables back and running them trusts the service as running its build output
+//! anywhere does.
 //!
 //! The executables run here in cargo's order, from their package's folder, with the tests'
 //! arguments, the line's own variables and `CARGO_MANIFEST_DIR`. An executable carries the path its
@@ -38,6 +44,12 @@ use super::{Declined, Remote};
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod bound;
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod decode;
 #[cfg(all(
     target_os = "linux",
     target_env = "gnu",
@@ -147,16 +159,18 @@ pub async fn run_tests_here(tool: Option<String>, command: String, verbose: bool
     }
 }
 
-/// When this process was started as the helper that runs one test executable at its bound path
-/// (`__bound-exec`), run it and return its exit status. `main` calls this before anything else.
-pub fn bound_exec_if_asked() -> Option<i32> {
+/// When this process was started as one of take-back's helpers, be it and return its exit
+/// status: the one that runs a test executable at its bound path (`__bound-exec`), or the one
+/// that decodes the zstd stream of a file that comes back (`__zstd-decode`). `main` calls this
+/// before anything else.
+pub fn helper_if_asked() -> Option<i32> {
     #[cfg(all(
         target_os = "linux",
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     {
-        bound::main_if_asked()
+        bound::main_if_asked().or_else(decode::main_if_asked)
     }
     #[cfg(not(all(
         target_os = "linux",

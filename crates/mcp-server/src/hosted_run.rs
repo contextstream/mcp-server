@@ -41,7 +41,7 @@ use serde_json::Value;
 
 mod take_back;
 use take_back::TakeBack;
-pub use take_back::{bound_exec_if_asked, run_tests_here};
+pub use take_back::{helper_if_asked, run_tests_here};
 
 /// How long a command will wait to discover the caller's hosted tools.
 const HINTS_BUDGET: Duration = Duration::from_millis(1500);

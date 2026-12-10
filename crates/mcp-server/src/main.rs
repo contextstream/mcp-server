@@ -997,9 +997,11 @@ Non-interactive shortcuts (CI, scripts, refresh after login):
 const HOOK_EXIT_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 fn main() -> Result<()> {
-    // The helper that runs one test executable at the path it was built at (`run --tests-here`)
-    // enters a user namespace, which takes a process with one thread: it runs before anything else.
-    if let Some(status) = mcp_server::hosted_run::bound_exec_if_asked() {
+    // The helpers of `run --tests-here` are this program started again. The one that runs a test
+    // executable at the path it was built at enters a user namespace, which takes a process with
+    // one thread, and the one that decodes a file that comes back does nothing else: they run
+    // before anything else.
+    if let Some(status) = mcp_server::hosted_run::helper_if_asked() {
         std::process::exit(status);
     }
     let cli = Cli::parse();

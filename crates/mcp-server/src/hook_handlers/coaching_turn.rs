@@ -213,12 +213,18 @@ fn with_state_within<T>(
     Ok(result)
 }
 
-fn remember_reply_at(path: &Path, now: DateTime<Utc>, session: &str, reply: &str) {
+fn remember_reply_at(
+    path: &Path,
+    now: DateTime<Utc>,
+    session: &str,
+    reply: &str,
+    wait: Option<Duration>,
+) {
     let reply = prefix_within_bytes(reply.trim(), MAX_KEPT_BYTES).to_string();
     if reply.is_empty() {
         return;
     }
-    let _ = with_state_at(path, now, |state| {
+    let _ = with_state_within(path, now, wait, |state| {
         let entry = state.sessions.entry(session.to_string()).or_default();
         entry.pending_reply = Some(reply);
         entry.turns = entry.turns.saturating_add(1);
@@ -279,7 +285,15 @@ fn pause_for_learning_off_at(path: &Path, now: DateTime<Utc>) {
 /// Keep the agent's reply for this session until the person answers it.
 pub fn remember_reply(session: &str, reply: &str) {
     if let Some(path) = state_path() {
-        remember_reply_at(&path, Utc::now(), session, reply);
+        remember_reply_at(&path, Utc::now(), session, reply, None);
+    }
+}
+
+/// [`remember_reply`] waiting at most `wait` for another process's lock on
+/// the state; past it the reply is not kept (that turn is not judged).
+pub fn remember_reply_within(session: &str, reply: &str, wait: Duration) {
+    if let Some(path) = state_path() {
+        remember_reply_at(&path, Utc::now(), session, reply, Some(wait));
     }
 }
 
@@ -521,13 +535,13 @@ mod tests {
     fn a_reply_is_paired_with_the_next_message_once() {
         let (_dir, path) = state_file();
         assert_eq!(take_reply_at(&path, at(0), "s1"), None);
-        remember_reply_at(&path, at(0), "s1", "  I used spaces.  ");
+        remember_reply_at(&path, at(0), "s1", "  I used spaces.  ", None);
         assert_eq!(
             take_reply_at(&path, at(0), "s1"),
             Some(("I used spaces.".to_string(), 1))
         );
         assert_eq!(take_reply_at(&path, at(0), "s1"), None);
-        remember_reply_at(&path, at(1), "s1", "Switched to tabs.");
+        remember_reply_at(&path, at(1), "s1", "Switched to tabs.", None);
         assert_eq!(
             take_reply_at(&path, at(1), "s1"),
             Some(("Switched to tabs.".to_string(), 2))
@@ -542,7 +556,7 @@ mod tests {
         let (_dir, path) = state_file();
         let wait = Duration::from_millis(100);
         assert_eq!(peek_reply_at(&path, at(0), "s1"), None);
-        remember_reply_at(&path, at(0), "s1", "I used spaces.");
+        remember_reply_at(&path, at(0), "s1", "I used spaces.", None);
         let peeked = peek_reply_at(&path, at(0), "s1");
         assert_eq!(peeked, Some(("I used spaces.".to_string(), 1)));
         assert_eq!(
@@ -550,7 +564,7 @@ mod tests {
             peeked,
             "a send not settled sends it again"
         );
-        remember_reply_at(&path, at(1), "s1", "Switched to tabs.");
+        remember_reply_at(&path, at(1), "s1", "Switched to tabs.", None);
         settle_reply_at(&path, at(1), "s1", "I used spaces.", wait);
         assert_eq!(
             peek_reply_at(&path, at(1), "s1"),
@@ -564,8 +578,8 @@ mod tests {
     #[test]
     fn sessions_do_not_share_replies() {
         let (_dir, path) = state_file();
-        remember_reply_at(&path, at(0), "a", "reply a");
-        remember_reply_at(&path, at(0), "b", "reply b");
+        remember_reply_at(&path, at(0), "a", "reply a", None);
+        remember_reply_at(&path, at(0), "b", "reply b", None);
         assert_eq!(take_reply_at(&path, at(0), "b").unwrap().0, "reply b");
         assert_eq!(take_reply_at(&path, at(0), "a").unwrap().0, "reply a");
     }
@@ -573,14 +587,14 @@ mod tests {
     #[test]
     fn a_blank_reply_is_not_kept() {
         let (_dir, path) = state_file();
-        remember_reply_at(&path, at(0), "s1", " \n ");
+        remember_reply_at(&path, at(0), "s1", " \n ", None);
         assert_eq!(take_reply_at(&path, at(0), "s1"), None);
     }
 
     #[test]
     fn a_stale_reply_is_dropped() {
         let (_dir, path) = state_file();
-        remember_reply_at(&path, at(0), "s1", "old reply");
+        remember_reply_at(&path, at(0), "s1", "old reply", None);
         assert_eq!(
             take_reply_at(&path, at(PENDING_REPLY_MAX_AGE_HOURS + 1), "s1"),
             None
@@ -593,7 +607,7 @@ mod tests {
         let start = at(0);
         for index in 0..(MAX_SESSIONS + 5) {
             let now = start + chrono::Duration::seconds(index as i64);
-            remember_reply_at(&path, now, &format!("s{index}"), "reply");
+            remember_reply_at(&path, now, &format!("s{index}"), "reply", None);
         }
         let now = start + chrono::Duration::seconds((MAX_SESSIONS + 5) as i64);
         assert_eq!(take_reply_at(&path, now, "s0"), None);
@@ -604,7 +618,7 @@ mod tests {
     fn a_long_reply_is_cut_at_a_character_boundary() {
         let (_dir, path) = state_file();
         let long = "é".repeat(MAX_KEPT_BYTES);
-        remember_reply_at(&path, at(0), "s1", &long);
+        remember_reply_at(&path, at(0), "s1", &long, None);
         let (kept, _) = take_reply_at(&path, at(0), "s1").unwrap();
         assert!(kept.len() <= MAX_KEPT_BYTES);
         assert!(kept.chars().all(|ch| ch == 'é'));
@@ -614,9 +628,15 @@ mod tests {
     fn learning_off_pauses_sending_for_a_day() {
         let (_dir, path) = state_file();
         pause_for_learning_off_at(&path, at(0));
-        remember_reply_at(&path, at(1), "s1", "reply");
+        remember_reply_at(&path, at(1), "s1", "reply", None);
         assert_eq!(take_reply_at(&path, at(2), "s1"), None);
-        remember_reply_at(&path, at(LEARNING_OFF_PAUSE_HOURS + 1), "s1", "later reply");
+        remember_reply_at(
+            &path,
+            at(LEARNING_OFF_PAUSE_HOURS + 1),
+            "s1",
+            "later reply",
+            None,
+        );
         assert_eq!(
             take_reply_at(&path, at(LEARNING_OFF_PAUSE_HOURS + 1), "s1").map(|(reply, _)| reply),
             Some("later reply".to_string())
@@ -627,7 +647,7 @@ mod tests {
     fn an_unreadable_state_file_is_replaced() {
         let (_dir, path) = state_file();
         std::fs::write(&path, b"not json").unwrap();
-        remember_reply_at(&path, at(0), "s1", "reply");
+        remember_reply_at(&path, at(0), "s1", "reply", None);
         assert!(take_reply_at(&path, at(0), "s1").is_some());
     }
 

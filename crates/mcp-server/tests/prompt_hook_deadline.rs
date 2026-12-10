@@ -1413,8 +1413,8 @@ fn a_transcript_send_the_deadline_cuts_is_not_counted_as_a_failure() {
                 "{}.json",
                 hex::encode(Sha256::digest(b"deadline-session"))
             ));
-        let queued: Value = serde_json::from_slice(&std::fs::read(&queue).unwrap_or_default())
-            .unwrap_or_default();
+        let queued: Value =
+            serde_json::from_slice(&std::fs::read(&queue).unwrap_or_default()).unwrap_or_default();
         let pending = &queued["pending"][0];
         assert_eq!(
             pending["content"], "Explain this module.",

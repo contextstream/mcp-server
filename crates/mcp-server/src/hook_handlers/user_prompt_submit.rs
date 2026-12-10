@@ -1030,6 +1030,7 @@ pub async fn handle() -> Result<()> {
             return;
         }
         let budget = wait_before_answer(deadline, super::transcript_capture::PROMPT_CAPTURE_BUDGET);
+        let has_deadline = deadline.is_some();
         let config = transcript_config.clone();
         let input = input.clone();
         let client = editor.as_api_str();
@@ -1051,6 +1052,7 @@ pub async fn handle() -> Result<()> {
                 &input,
                 Some(client),
                 budget,
+                has_deadline,
                 move || {
                     let _ = queued.send(());
                 },

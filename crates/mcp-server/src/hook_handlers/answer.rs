@@ -27,6 +27,9 @@ pub(crate) struct Answer {
     /// The line printed, without its newline; `None` prints nothing (an
     /// editor that reads the exit code alone).
     line: Option<String>,
+    /// A line printed on stderr after it (Windsurf reads a hook's text
+    /// there).
+    error_line: Option<String>,
     records: Vec<Record>,
 }
 
@@ -34,8 +37,15 @@ impl Answer {
     pub(crate) fn new(line: Option<String>) -> Self {
         Self {
             line,
+            error_line: None,
             records: Vec::new(),
         }
+    }
+
+    /// This answer, with `line` printed on stderr after its own.
+    pub(crate) fn with_error_line(mut self, line: Option<String>) -> Self {
+        self.error_line = line;
+        self
     }
 
     /// This answer, making each of `records` once it is printed.
@@ -102,7 +112,7 @@ pub(crate) fn give(answer: Answer) -> bool {
         }
         *ready = None;
     }
-    let printed = print(answer.line.as_deref()).is_ok();
+    let printed = print(&answer).is_ok();
     let_go_of_output();
     if printed {
         for record in &answer.records {
@@ -115,16 +125,23 @@ pub(crate) fn give(answer: Answer) -> bool {
     true
 }
 
-/// Write `line` and its newline, and flush. A write that fails (the editor
-/// has gone) is an answer nobody read: its records are not made.
-fn print(line: Option<&str>) -> std::io::Result<()> {
-    let Some(line) = line else {
-        return Ok(());
-    };
-    let mut out = std::io::stdout().lock();
-    out.write_all(line.as_bytes())?;
-    out.write_all(b"\n")?;
-    out.flush()
+/// Write the answer's line and its newline, then its stderr line, and
+/// flush. A write that fails (the editor has gone) is an answer nobody read:
+/// its records are not made.
+fn print(answer: &Answer) -> std::io::Result<()> {
+    if let Some(line) = answer.line.as_deref() {
+        let mut out = std::io::stdout().lock();
+        out.write_all(line.as_bytes())?;
+        out.write_all(b"\n")?;
+        out.flush()?;
+    }
+    if let Some(line) = answer.error_line.as_deref() {
+        let mut err = std::io::stderr().lock();
+        err.write_all(line.as_bytes())?;
+        err.write_all(b"\n")?;
+        err.flush()?;
+    }
+    Ok(())
 }
 
 /// At `deadline`, unless the hook has answered by then, print the version it
@@ -145,7 +162,7 @@ pub(crate) fn answer_by(deadline: Instant, end_by: Instant) {
             };
             match taken {
                 Some(answer) => {
-                    let printed = print(answer.line.as_deref()).is_ok();
+                    let printed = print(&answer).is_ok();
                     let_go_of_output();
                     let mut work = if printed { answer.records } else { Vec::new() };
                     work.extend(waits_before_end());
@@ -207,6 +224,21 @@ fn end_now() -> ! {
 #[cfg(not(unix))]
 fn end_now() -> ! {
     std::process::exit(0)
+}
+
+/// How long after its deadline a hook's process may still make the records
+/// of the answer it printed. The process ends then, and inside the 5 s Claude
+/// Code and Cursor give a prompt or tool-call hook however late the deadline
+/// was set ([`PROCESS_END_LIMIT`]).
+const RECORD_TIME: Duration = Duration::from_millis(500);
+const PROCESS_END_LIMIT: Duration = Duration::from_millis(4_750);
+
+/// When the process of a hook that `started` with `deadline` ends at the
+/// latest.
+pub(crate) fn process_end(started: Instant, deadline: Instant) -> Instant {
+    (deadline + RECORD_TIME)
+        .min(started + PROCESS_END_LIMIT)
+        .max(deadline)
 }
 
 /// How long a record made after the answer waits for a state file's lock.

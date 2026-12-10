@@ -14,12 +14,14 @@
 use anyhow::Result;
 use serde_json::Value;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
+use super::answer::{self, Answer, Record};
 use super::compliance::{self, CheckResult, CheckType, ComplianceEvent, RuleClass};
 use super::durable_paths::DurableWrite;
 use super::prompt_state;
-use super::{read_stdin_json, write_stdout_json, HookOutput};
+use super::{read_stdin_json, stdout_json_line, HookOutput};
 
 /// Discovery glob patterns that indicate broad file searching.
 const DISCOVERY_GLOBS: &[&str] = &[
@@ -2341,59 +2343,128 @@ fn cursor_pre_tool_output(decision: &HookDecision) -> Value {
     }
 }
 
-/// Write output in the appropriate editor format.
-fn write_output(editor: &EditorFormat, decision: HookDecision) -> Result<()> {
-    match editor {
-        EditorFormat::Claude => match decision {
-            HookDecision::Allow => write_stdout_json(&HookOutput::empty())?,
-            HookDecision::AllowWithContext(msg) => {
-                write_stdout_json(&HookOutput::context(msg))?;
-            }
-            HookDecision::BlockWithMessage(msg) => {
-                write_stdout_json(&HookOutput::deny_pre_tool_use(msg))?;
-            }
-        },
-        EditorFormat::Cline => match decision {
-            HookDecision::Allow => {
-                println!(
-                    "{}",
-                    serde_json::to_string(&serde_json::json!({"cancel": false}))?
-                );
-            }
-            HookDecision::AllowWithContext(msg) => {
-                let output = serde_json::json!({
+/// The answer `decision` is in the editor's format, and the exit code the
+/// process ends with after it when that is not success (Windsurf reads a
+/// block from exit code 2).
+fn reply(editor: &EditorFormat, decision: HookDecision) -> Result<(Answer, Option<i32>)> {
+    Ok(match editor {
+        EditorFormat::Claude => {
+            let output = match decision {
+                HookDecision::Allow => HookOutput::empty(),
+                HookDecision::AllowWithContext(msg) => HookOutput::context(msg),
+                HookDecision::BlockWithMessage(msg) => HookOutput::deny_pre_tool_use(msg),
+            };
+            (Answer::new(stdout_json_line(&output)?), None)
+        }
+        EditorFormat::Cline => {
+            let output = match decision {
+                HookDecision::Allow => serde_json::json!({"cancel": false}),
+                HookDecision::AllowWithContext(msg) => serde_json::json!({
                     "cancel": false,
                     "contextModification": format!("[CONTEXTSTREAM] {}", msg),
-                });
-                println!("{}", serde_json::to_string(&output)?);
-            }
-            HookDecision::BlockWithMessage(msg) => {
-                let output = serde_json::json!({
+                }),
+                HookDecision::BlockWithMessage(msg) => serde_json::json!({
                     "cancel": true,
                     "errorMessage": msg,
                     "contextModification": format!("[CONTEXTSTREAM] {}", msg),
-                });
-                println!("{}", serde_json::to_string(&output)?);
-            }
-        },
-        EditorFormat::Cursor => {
-            println!(
-                "{}",
-                serde_json::to_string(&cursor_pre_tool_output(&decision))?
-            );
+                }),
+            };
+            (Answer::new(Some(serde_json::to_string(&output)?)), None)
         }
+        EditorFormat::Cursor => (
+            Answer::new(Some(serde_json::to_string(&cursor_pre_tool_output(
+                &decision,
+            ))?)),
+            None,
+        ),
         EditorFormat::Windsurf => match decision {
-            HookDecision::Allow => {}
-            HookDecision::AllowWithContext(msg) => {
-                eprintln!("[CONTEXTSTREAM] {}", msg);
-            }
+            HookDecision::Allow => (Answer::new(None), None),
+            HookDecision::AllowWithContext(msg) => (
+                Answer::new(None).with_error_line(Some(format!("[CONTEXTSTREAM] {}", msg))),
+                None,
+            ),
             HookDecision::BlockWithMessage(msg) => {
-                eprintln!("{}", msg);
-                std::process::exit(2);
+                (Answer::new(None).with_error_line(Some(msg)), Some(2))
             }
         },
+    })
+}
+
+/// Print the hook's one answer, `decision`, and make `records` once it is
+/// printed; end with the exit code the editor reads it by. Every answer of
+/// the hook goes through here. The answer is first made the one the deadline
+/// prints, so that a block decided as the deadline comes is the block
+/// printed, never the allow the deadline had before it.
+fn give(editor: &EditorFormat, decision: HookDecision, records: Vec<Record>) -> Result<()> {
+    let (answer, exit_code) = reply(editor, decision)?;
+    let answer = answer.recording_all(records);
+    answer::publish(answer.clone());
+    if answer::give(answer) {
+        if let Some(code) = exit_code {
+            std::process::exit(code);
+        }
     }
     Ok(())
+}
+
+/// How long the tool-call hook takes at most before it answers, in a client
+/// that stops it at a limit of its own ([`stops_the_tool_hook`]): Claude Code
+/// and Cursor stop a hook ahead of a tool call at 5 s, and Claude Code shows
+/// the person an error with that call. The hook waits for other hooks'
+/// locks, for the disk and for the API, and on a busy machine those waits
+/// add up past it. At this deadline the hook prints what it had by then (the
+/// editor's plain allow, with a notice it had taken to show), and ends; what
+/// it did not print is not recorded as shown. A call that names a
+/// verification gate or a team memory action gets its deadline only once
+/// that check has let it through: the deadline never answers for a call
+/// those checks would block. `CONTEXTSTREAM_PRE_TOOL_HOOK_BUDGET_MS` changes
+/// it, within 500 to 4500.
+const PRE_TOOL_HOOK_BUDGET: Duration = Duration::from_millis(3_000);
+const PRE_TOOL_HOOK_BUDGET_ENV: &str = "CONTEXTSTREAM_PRE_TOOL_HOOK_BUDGET_MS";
+const MIN_PRE_TOOL_HOOK_BUDGET_MS: u64 = 500;
+const MAX_PRE_TOOL_HOOK_BUDGET_MS: u64 = 4_500;
+
+fn pre_tool_hook_budget() -> Duration {
+    pre_tool_hook_budget_from(std::env::var(PRE_TOOL_HOOK_BUDGET_ENV).ok().as_deref())
+}
+
+fn pre_tool_hook_budget_from(raw: Option<&str>) -> Duration {
+    raw.and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(|ms| {
+            Duration::from_millis(
+                ms.clamp(MIN_PRE_TOOL_HOOK_BUDGET_MS, MAX_PRE_TOOL_HOOK_BUDGET_MS),
+            )
+        })
+        .unwrap_or(PRE_TOOL_HOOK_BUDGET)
+}
+
+/// Whether the client stops the tool-call hook at a time limit of its own:
+/// setup gives Claude Code's and Cursor's 5 s. Windsurf, Cline, Roo and Kilo
+/// are given none; Codex and the clients with hook names of their own keep
+/// the hook as released.
+fn stops_the_tool_hook(editor: &EditorFormat, input: &Value) -> bool {
+    super::host::named_host().is_none()
+        && match editor {
+            EditorFormat::Claude => !super::input_is_codex(input),
+            EditorFormat::Cursor => true,
+            EditorFormat::Cline | EditorFormat::Windsurf => false,
+        }
+}
+
+/// Whether the call is a team memory action, which
+/// [`team_memory_action_guard`] may block.
+fn is_team_memory_action(
+    is_contextstream_call: bool,
+    normalized_tool: &str,
+    tool_input: &Value,
+) -> bool {
+    is_contextstream_call
+        && normalized_tool == "memory"
+        && tool_input
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .starts_with("team_")
 }
 
 async fn team_memory_action_guard(
@@ -2474,6 +2545,7 @@ fn should_predrain_for_tool(is_contextstream_call: bool, normalized_tool: &str) 
 }
 
 pub async fn handle() -> Result<()> {
+    let started = Instant::now();
     let input = read_stdin_json()?;
 
     let editor = detect_editor(&input);
@@ -2483,10 +2555,68 @@ pub async fn handle() -> Result<()> {
     let mcp_server_name = extract_mcp_server_name(&input);
     let normalized_contextstream_tool = normalize_contextstream_tool_name(&tool);
     let tool_lower = tool.to_ascii_lowercase();
-    // A run this session has open hears that a tool call starts (no network).
-    super::run_progress::tool_started(&input, &cwd, &tool);
     let is_contextstream_call =
         is_contextstream_tool_call(&editor, &input, &mcp_server_name, &tool, &tool_input);
+    let record_state_change = is_likely_state_changing_tool(
+        &tool_lower,
+        &tool_input,
+        is_contextstream_call,
+        &normalized_contextstream_tool,
+    );
+
+    // The deadline (Claude Code and Cursor, see `stops_the_tool_hook`)
+    // prints the editor's plain allow, with the notice the hook took to show
+    // once it has one. The call then goes on, so a call that changes state is
+    // recorded as such once that answer is printed, as the hook's own allow
+    // records it.
+    let deadline = stops_the_tool_hook(&editor, &input).then(|| started + pre_tool_hook_budget());
+    let deadline_answer = |notice: Option<&str>| {
+        if deadline.is_none() {
+            return;
+        }
+        let decision = notice.map_or(HookDecision::Allow, |notice| {
+            HookDecision::AllowWithContext(notice.to_string())
+        });
+        if let Ok((answer, _)) = reply(&editor, decision) {
+            let mut records: Vec<Record> = Vec::new();
+            if record_state_change {
+                let cwd = cwd.clone();
+                records.push(Arc::new(move || prompt_state::mark_state_changed(&cwd)));
+            }
+            answer::publish(answer.recording_all(records));
+        }
+    };
+    let deadline_running = std::cell::Cell::new(false);
+    let start_deadline = || {
+        if let Some(deadline) = deadline {
+            if !deadline_running.replace(true) {
+                answer::answer_by(deadline, answer::process_end(started, deadline));
+            }
+        }
+    };
+    deadline_answer(None);
+    // A call a verification gate or the team memory guard may block gets its
+    // deadline once that check has let it through (below): the deadline
+    // must never answer for a call they would block.
+    let waits_for_gate = super::verification_gate::names_a_gate(
+        &input,
+        &tool_lower,
+        &tool_input,
+        &cwd,
+        is_contextstream_call,
+        &normalized_contextstream_tool,
+    );
+    let waits_for_team_guard = is_team_memory_action(
+        is_contextstream_call,
+        &normalized_contextstream_tool,
+        &tool_input,
+    );
+    if !waits_for_gate && !waits_for_team_guard {
+        start_deadline();
+    }
+
+    // A run this session has open hears that a tool call starts (no network).
+    super::run_progress::tool_started(&input, &cwd, &tool);
     // Verification gates run before command_rewrite::routed_bash so blocked
     // git push / gh pr create / completion calls cannot be rewritten and skipped.
     if let Some(msg) = super::verification_gate::check_pre_tool_use(
@@ -2499,8 +2629,10 @@ pub async fn handle() -> Result<()> {
     )
     .await
     {
-        write_output(&editor, HookDecision::BlockWithMessage(msg))?;
-        return Ok(());
+        return give(&editor, HookDecision::BlockWithMessage(msg), Vec::new());
+    }
+    if !waits_for_team_guard {
+        start_deadline();
     }
     // A shell command that a tool the account has says it takes is handed to
     // `contextstream-mcp run`, which sends it there or runs it here. Nothing
@@ -2516,17 +2648,13 @@ pub async fn handle() -> Result<()> {
         // decision about it rests on a measurement.
         super::check_timing::stamp(&input, &cwd, &routed);
         if let Some(rewritten) = routed.output {
-            println!("{rewritten}");
+            let rewritten = Answer::new(Some(rewritten.to_string()));
+            answer::publish(rewritten.clone());
+            answer::give(rewritten);
             return Ok(());
         }
     }
     let is_mcp_tool = is_mcp_tool_call(&input, &mcp_server_name, &tool);
-    let record_state_change = is_likely_state_changing_tool(
-        &tool_lower,
-        &tool_input,
-        is_contextstream_call,
-        &normalized_contextstream_tool,
-    );
 
     // Keep the index hot for the turn's searches: when the agent is about to
     // call ContextStream search/context, synchronously flush this folder's
@@ -2605,6 +2733,10 @@ pub async fn handle() -> Result<()> {
         (Some(notice), Some(agents)) => Some(format!("{notice}\n\n{agents}")),
         (notice, agents) => notice.or(agents),
     };
+    // Taken to show: the deadline prints it too.
+    if mid_run_notice.is_some() {
+        deadline_answer(mid_run_notice.as_deref());
+    }
 
     let emit = |decision: HookDecision| -> Result<()> {
         if !matches!(decision, HookDecision::BlockWithMessage(_)) && record_state_change {
@@ -2620,7 +2752,7 @@ pub async fn handle() -> Result<()> {
             }
             (None, decision) => decision,
         };
-        write_output(&editor, decision)
+        give(&editor, decision, Vec::new())
     };
 
     if is_contextstream_call {
@@ -2634,6 +2766,7 @@ pub async fn handle() -> Result<()> {
             return emit(HookDecision::BlockWithMessage(msg));
         }
     }
+    start_deadline();
 
     // Session-start requirement: enforce init(...) before other MCP calls.
     // Prompt requirement: enforce context(...) before other MCP calls.
@@ -3707,6 +3840,27 @@ pub async fn handle() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tool_hook_budget_is_three_seconds_unless_set_within_its_bounds() {
+        assert_eq!(pre_tool_hook_budget_from(None), Duration::from_secs(3));
+        assert_eq!(
+            pre_tool_hook_budget_from(Some("not a number")),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            pre_tool_hook_budget_from(Some(" 1200 ")),
+            Duration::from_millis(1_200)
+        );
+        assert_eq!(
+            pre_tool_hook_budget_from(Some("10")),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            pre_tool_hook_budget_from(Some("60000")),
+            Duration::from_millis(4_500)
+        );
+    }
 
     // mcp-server#371: a Grep whose path is the project root was let through
     // because only "", ".", "*" and globs counted as repo-wide.

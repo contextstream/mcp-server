@@ -179,11 +179,7 @@ fn a_tool_hook_stuck_on_the_disk_answers_and_ends_by_its_deadline() {
     stalled_file(&home.path().join(".contextstream/prompt-state.json"));
     let api_url = quick_api();
     for (client, input, allow) in [
-        (
-            "Claude Code",
-            claude_read(&cwd, "stuck-session"),
-            json!({}),
-        ),
+        ("Claude Code", claude_read(&cwd, "stuck-session"), json!({})),
         (
             "Cursor",
             cursor_read(&cwd, "stuck-session"),

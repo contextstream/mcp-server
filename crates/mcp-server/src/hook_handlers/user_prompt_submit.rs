@@ -1139,7 +1139,10 @@ pub async fn handle() -> Result<()> {
     // to the mark, so no other prompt tells it meanwhile. With a deadline the
     // wait for the lock may run to it: the answer without the notice is
     // published, and the deadline prints that. An answer that carries no
-    // text (Cursor, Windsurf) leaves it for one that does.
+    // text (Cursor, Windsurf) leaves it for one that does. Its record runs
+    // first after the print: the others may wait for other hooks (with no
+    // limit for Codex and the named clients), and the sync bridge waits for
+    // the holds file's lock with no limit.
     let credit_wait = deadline.map_or(super::credit_notice::LOCK_WAIT, |deadline| {
         deadline.saturating_duration_since(Instant::now())
     });
@@ -1155,15 +1158,18 @@ pub async fn handle() -> Result<()> {
             .map(|notice| notice.hold().clone())
     });
     if let Some(notice) = credit.clone() {
-        records.push(Arc::new(move || {
-            let taken = notice
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take();
-            if let Some(notice) = taken {
-                notice.mark_told(chrono::Utc::now());
-            }
-        }));
+        records.insert(
+            0,
+            Arc::new(move || {
+                let taken = notice
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                if let Some(notice) = taken {
+                    notice.mark_told(chrono::Utc::now());
+                }
+            }),
+        );
     }
     let text = composer.text(message, hold.as_ref(), hint, note);
     answer::give(composer.answer(text, hold.as_ref())?.recording_all(records));

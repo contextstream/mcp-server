@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.0.164
+
+- **The prompt hook answers within 3 s in Claude Code and Cursor, with what it had by then.**
+  - Before, a slow API, another hook's lock or a busy disk could run past Claude Code's 5 s, which showed "UserPromptSubmit hook timed out".
+  - What a deadline costs you: that prompt carries the context only if the API answered before the deadline, and nothing extra otherwise.
+  - Guidance, notices, ContextAgents suggestions and the out-of-credits notice count as shown only once printed, so a cut prompt shows them again next time.
+  - A prompt not yet sent to the transcript waits for the next hook.
+  - `CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS` sets the deadline (500 to 4500; below about 1500 there is no time to fetch context).
+  - Codex, Cline, Roo, Kilo, Windsurf and the clients with hook names of their own have no deadline, as before.
+- **The Stop hook ends by 12 s in Claude Code (limit 15 s) and 7 s in Cursor (limit 10 s).**
+  - A reply it has not sent to the transcript by then is sent by your next prompt.
+  - That turn's Stop checkpoint is not saved.
+  - `CONTEXTSTREAM_STOP_HOOK_BUDGET_MS` sets it, from 1000 up to the client's limit.
+- **The out-of-credits notice is marked told only once an answer that shows it has been printed.**
+  - A session start or prompt that could not print it tells it again next time.
+  - A Cursor or Windsurf prompt, which cannot show it, no longer uses it up: Cursor tells it at the next session start.
+- **The coaching turns and credit holds files are no longer synced to disk on each write.** A session removes its own leftover `*.tmp` copies older than an hour.
+
 ## 1.0.163
 
 - **Hooks no longer force their state files to disk, so a busy disk no longer makes Claude Code report that a hook timed out.** Every prompt and tool call made a hook write several small state files under `~/.contextstream`, each with an fsync. On a disk busy with other work one such write could take seconds, and Claude Code showed `UserPromptSubmit hook ... timed out after 5s`. The files are still replaced whole (a copy is written and renamed over the old one), without the fsync, and reading the init gate no longer rewrites the shared state file on every tool call.

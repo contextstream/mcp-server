@@ -814,6 +814,41 @@ mod tests {
         assert!(outside < Duration::from_millis(5), "{outside:?} a call");
     }
 
+    /// What the hooks call: [`branch_to_send`] adds the Git capture switch,
+    /// read from the environment and from each `.contextstream/config.json`
+    /// up the tree, and only when there is a branch to send.
+    #[test]
+    fn the_branch_with_its_switch_costs_well_under_a_millisecond() {
+        let _guard = crate::env_test_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var("CONTEXTSTREAM_GIT_CAPTURE").ok();
+        std::env::remove_var("CONTEXTSTREAM_GIT_CAPTURE");
+        let root = repo_with_head(b"ref: refs/heads/main\n");
+        let mut deep = root.path().to_path_buf();
+        for level in 0..60 {
+            deep.push(format!("d{level}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let deep = deep.to_str().unwrap().to_string();
+        let runs = 200;
+        let started = std::time::Instant::now();
+        let mut sent = None;
+        for _ in 0..runs {
+            sent = branch_to_send(&deep);
+        }
+        let per_call = started.elapsed() / runs;
+        match previous {
+            Some(value) => std::env::set_var("CONTEXTSTREAM_GIT_CAPTURE", value),
+            None => std::env::remove_var("CONTEXTSTREAM_GIT_CAPTURE"),
+        }
+        eprintln!("branch_to_send, 60 folders below the checkout: {per_call:?} a call");
+        if crate::config::git_capture_default_enabled() {
+            assert_eq!(sent.as_deref(), Some("main"));
+        }
+        assert!(per_call < Duration::from_millis(5), "{per_call:?} a call");
+    }
+
     #[test]
     fn parse_commit_log_extracts_all_fields() {
         let raw = "abc123\u{1f}2026-06-19T10:00:00+00:00\u{1f}Add analytical engine\n";

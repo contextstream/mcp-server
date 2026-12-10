@@ -3,8 +3,9 @@
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
-use mcp_client::frames::{self, Event};
+use mcp_client::frames::{self, Acknowledged, Acknowledger, Event};
 use mcp_tools::domains::hosted_tools::{Driven, NoResult};
 use serde_json::{json, Value};
 
@@ -126,6 +127,15 @@ pub(super) struct Taking {
     began: bool,
     /// Output of the call was shown.
     wrote: bool,
+    /// Where the service is told how many bytes of the call's `A` frames were taken.
+    acknowledger: Acknowledger,
+    /// The end of that the call's stream sends from.
+    acknowledged: Acknowledged,
+    /// The bytes of the call's `A` frames that nothing waits on any more: those of every
+    /// executable whose frames ended, and those nothing took. The service is told this and,
+    /// while an executable comes, what its decoder has taken of it besides. A call made once
+    /// more is another [`Taking`], and counts from nothing.
+    done: u64,
 }
 
 /// An executable whose `artifact` frame came and whose end has not.
@@ -133,11 +143,14 @@ struct Open {
     announced: Announced,
     /// Where its bytes go: none for one here already, or one that could not be begun.
     incoming: Option<Incoming>,
+    /// The bytes of its `A` frames that were passed on to `incoming`.
+    arrived: u64,
 }
 
 impl Taking {
     /// A call from this `host`, with `have` in the take-back folder `dir`.
     pub fn new(host: Host, have: BTreeMap<String, String>, dir: PathBuf) -> Self {
+        let (acknowledger, acknowledged) = frames::acknowledgements();
         Self {
             host,
             have,
@@ -150,6 +163,9 @@ impl Taking {
             cut: false,
             began: false,
             wrote: false,
+            acknowledger,
+            acknowledged,
+            done: 0,
         }
     }
 
@@ -243,10 +259,18 @@ impl Taking {
         }
     }
 
+    /// The executable whose frames were coming, if one was, is let go of: nothing waits on
+    /// its bytes any more once what is returned is finished or dropped.
+    fn close_open(&mut self) -> Option<Open> {
+        let open = self.open.take()?;
+        self.done += open.arrived;
+        Some(open)
+    }
+
     /// An `artifact` frame: an executable begins, or is here already.
     fn begin(&mut self, frame: &Value) {
         self.began = true;
-        if let Some(open) = self.open.take() {
+        if let Some(open) = self.close_open() {
             self.trouble(Failure::Stream(format!(
                 "the service began another executable before the end of {}",
                 open.announced.name
@@ -268,11 +292,15 @@ impl Taking {
         let incoming = if announced.same {
             None
         } else {
+            // The service is told what the decoder has taken of this executable, on top of
+            // what was done with before it.
+            let (before, acknowledger) = (self.done, self.acknowledger.clone());
             let begun = Incoming::begin(
                 &self.dir,
                 &announced.name,
                 announced.bytes,
                 &announced.sha256,
+                Arc::new(move |of_this: u64| acknowledger.taken(before + of_this)),
             );
             match begun {
                 Ok(incoming) => Some(incoming),
@@ -285,6 +313,7 @@ impl Taking {
         self.open = Some(Open {
             announced,
             incoming,
+            arrived: 0,
         });
     }
 
@@ -331,23 +360,33 @@ impl Taking {
 
     /// A piece of the executable that is coming.
     fn data(&mut self, piece: Vec<u8>) {
+        let bytes = piece.len() as u64;
         let why = match self.open.as_mut() {
             Some(Open {
                 incoming: Some(incoming),
+                arrived,
                 ..
             }) => {
+                // Said to be taken once its decoder has it, not here.
+                *arrived += bytes;
                 incoming.push(piece);
                 return;
             }
-            Some(open) if open.announced.same => format!(
+            Some(open) if open.announced.same => Some(format!(
                 "the service sent bytes of {}, which it said is here already",
                 open.announced.name
-            ),
+            )),
             // One that could not be begun: why was said then.
-            Some(_) => return,
-            None => "the service sent bytes of no executable".to_string(),
+            Some(_) => None,
+            None => Some("the service sent bytes of no executable".to_string()),
         };
-        self.trouble(Failure::Stream(why));
+        // Nothing takes these bytes: they are let go, and the service is told so at once,
+        // that it does not wait for a word on them.
+        self.done += bytes;
+        self.acknowledger.taken(self.done);
+        if let Some(why) = why {
+            self.trouble(Failure::Stream(why));
+        }
     }
 
     /// An `artifact_end` frame: the executable is put in place when it came whole.
@@ -355,7 +394,8 @@ impl Taking {
         let Some(Open {
             announced,
             incoming,
-        }) = self.open.take()
+            ..
+        }) = self.close_open()
         else {
             self.trouble(Failure::Stream(
                 "the service ended an executable it had not begun".to_string(),
@@ -415,9 +455,12 @@ impl TakeBack for Taking {
     }
 
     fn request(&self) -> Value {
+        // `ack`: this client says what it takes of the executables as it takes it, and the
+        // service sends them to no client that does not.
         let mut take = json!({
             "kind": KIND,
             "host": {"triple": self.host.triple, "glibc": self.host.glibc},
+            "ack": 1,
         });
         if !self.have.is_empty() {
             take["have"] = json!(self.have);
@@ -429,7 +472,16 @@ impl TakeBack for Taking {
         match event {
             Event::Artifact(frame) => match frame.get("type").and_then(Value::as_str) {
                 Some("artifact") => self.begin(&frame),
-                Some("artifact_end") => self.end(&frame),
+                Some("artifact_end") => {
+                    // One that is here already sent no byte, and nothing is said for it.
+                    let came = self.open.as_ref().is_some_and(|open| !open.announced.same);
+                    self.end(&frame);
+                    // Its writer is done with, whatever became of the file: all that came for
+                    // it is taken, and the service is told so once more at its end.
+                    if came {
+                        self.acknowledger.taken_at_end(self.done);
+                    }
+                }
                 _ => {}
             },
             Event::ArtifactData(piece) => self.data(piece),
@@ -437,10 +489,14 @@ impl TakeBack for Taking {
         }
     }
 
+    fn acknowledged(&self) -> Acknowledged {
+        self.acknowledged.clone()
+    }
+
     fn ended(&mut self, outcome: &Result<Driven, NoResult>, wrote: bool) {
         self.wrote = wrote;
         // What came of an executable whose end did not is removed with it.
-        if let Some(open) = self.open.take() {
+        if let Some(open) = self.close_open() {
             self.trouble(Failure::Stream(format!(
                 "the stream ended before the end of {}",
                 open.announced.name
@@ -533,6 +589,7 @@ fn in_checkout(package: &str) -> bool {
 mod tests {
     use super::super::super::Declined;
     use super::*;
+    use futures::FutureExt;
     use sha2::{Digest, Sha256};
 
     fn host() -> Host {
@@ -923,6 +980,98 @@ mod tests {
         for name in ["api-1", "api-1.part", "API-1", "API-1.part"] {
             assert!(!dir.path().join(name).exists(), "{name}");
         }
+    }
+
+    /// What the call said it has taken since this was last asked: each count, and whether it
+    /// was said at the end of an executable.
+    fn said(taking: &Taking) -> Vec<(u64, bool)> {
+        let acknowledged = taking.acknowledged();
+        std::iter::from_fn(|| acknowledged.next().now_or_never().flatten()).collect()
+    }
+
+    /// The count is of the call: it grows as the decoder of each executable takes its pieces,
+    /// the second executable's goes on from the first's, and it is said once more at the end
+    /// of each.
+    #[test]
+    fn what_was_taken_is_said_as_it_is_taken_and_at_the_end_of_each_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (
+            b"#!/bin/sh\necho one\n".to_vec(),
+            b"#!/bin/sh\necho two\n".to_vec(),
+        );
+        let (first, second) = (packed(&one), packed(&two));
+        let (head, tail) = first.split_at(first.len() / 2);
+        let mut taking = taking(&dir);
+        assert!(said(&taking).is_empty());
+        taking.receive(artifact("api-1", &one, &sha(&one)));
+        taking.receive(Event::ArtifactData(head.to_vec()));
+        taking.receive(Event::ArtifactData(tail.to_vec()));
+        // Nothing is said of what the service says besides.
+        taking.receive(Event::Heartbeat);
+        taking.receive(end("api-1"));
+        let (half, whole) = (head.len() as u64, first.len() as u64);
+        assert_eq!(
+            said(&taking),
+            [(half, false), (whole, false), (whole, true)]
+        );
+        taking.receive(artifact("api-2", &two, &sha(&two)));
+        taking.receive(Event::ArtifactData(second.clone()));
+        taking.receive(end("api-2"));
+        let all = whole + second.len() as u64;
+        assert_eq!(said(&taking), [(all, false), (all, true)]);
+        taking.ended(&result(took(2)), true);
+        assert!(matches!(taking.verdict(ran(), false), Verdict::Run(_)));
+        // The call made once more is another one, and counts from nothing.
+        let mut again = self::taking(&dir);
+        again.receive(artifact("api-1", &one, &sha(&one)));
+        again.receive(Event::ArtifactData(first.clone()));
+        again.receive(end("api-1"));
+        assert_eq!(said(&again), [(whole, false), (whole, true)]);
+    }
+
+    /// An executable that is here already sends no byte, and nothing is said for it. Bytes
+    /// nothing takes (of an executable that could not be begun, of none at all, of one whose
+    /// decoder ended on them) are let go, and said to be taken all the same: the service is
+    /// not to wait for a word on them.
+    #[test]
+    fn nothing_is_said_for_what_is_here_already_and_what_is_let_go_is_said_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = b"#!/bin/sh\necho two\n".to_vec();
+        std::fs::write(dir.path().join("api-2"), &file).unwrap();
+        let have = BTreeMap::from([("api-2".to_string(), sha(&file))]);
+        let mut here = Taking::new(host(), have, dir.path().to_path_buf());
+        let Event::Artifact(mut same) = artifact("api-2", &file, &sha(&file)) else {
+            unreachable!()
+        };
+        same["same"] = json!(true);
+        here.receive(Event::Artifact(same));
+        here.receive(end("api-2"));
+        assert!(said(&here).is_empty());
+
+        // Bytes of no executable.
+        let mut none = taking(&dir);
+        none.receive(Event::ArtifactData(vec![1, 2, 3]));
+        assert_eq!(said(&none), [(3, false)]);
+
+        // An executable this machine cannot write: its bytes go nowhere.
+        let mut full = Taking::new(host(), BTreeMap::new(), dir.path().join("no-such-folder"));
+        full.receive(artifact("api-1", &file, &sha(&file)));
+        full.receive(Event::ArtifactData(vec![0; 40]));
+        full.receive(Event::ArtifactData(vec![0; 2]));
+        full.receive(end("api-1"));
+        assert_eq!(said(&full), [(40, false), (42, false), (42, true)]);
+
+        // A stream its decoder ends on: every byte that came is said by its end, and no more.
+        let mut broken = taking(&dir);
+        broken.receive(artifact("api-1", &file, &sha(&file)));
+        for _ in 0..20 {
+            broken.receive(Event::ArtifactData(b"no zstd at all".repeat(1000)));
+        }
+        broken.receive(end("api-1"));
+        let all = 20 * 14_000;
+        let said = said(&broken);
+        assert!(said.contains(&(all, true)), "{said:?}");
+        assert!(said.iter().all(|(taken, _)| *taken <= all), "{said:?}");
     }
 
     fn failed_end(name: &str) -> Event {

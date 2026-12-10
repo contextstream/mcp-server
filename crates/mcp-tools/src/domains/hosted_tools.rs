@@ -1474,6 +1474,26 @@ pub async fn drive_run<F, Fut>(
     delivery: Delivery,
     events: tokio::sync::mpsc::UnboundedSender<Event>,
     stop: frames::Stop,
+    call_again: F,
+) -> Result<Driven, NoResult>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
+    drive_run_acknowledging(call, snapshot, delivery, events, stop, None, call_again).await
+}
+
+/// [`drive_run`] for a run that takes files back (`take`): every call of the
+/// run tells the service what `acknowledged` hears was taken of them
+/// ([`frames::Run::acknowledge`]), so the service sends no further ahead than
+/// its window.
+pub async fn drive_run_acknowledging<F, Fut>(
+    call: &StreamCall<'_>,
+    snapshot: &CheckoutSnapshot,
+    delivery: Delivery,
+    events: tokio::sync::mpsc::UnboundedSender<Event>,
+    stop: frames::Stop,
+    acknowledged: Option<frames::Acknowledged>,
     mut call_again: F,
 ) -> Result<Driven, NoResult>
 where
@@ -1484,6 +1504,9 @@ where
     let hello = hello_of(call, snapshot, delivery).map_err(NoResult::plain)?;
     let mut stopping = stop.clone();
     let mut run = frames::Run::new(stop);
+    if let Some(acknowledged) = acknowledged {
+        run.acknowledge(acknowledged);
+    }
     let mut described = None;
     let mut outcome = one_call(call, hello, snapshot, &events, &mut run, &mut described).await;
     let mut joined_call = None;

@@ -17,6 +17,13 @@
 //! the run's frames (`have`) is answered `{"joined": true}` and then gets the
 //! rest, so no output is lost or repeated. A service that knows nothing of
 //! keys ignores both fields and never says `kept`, and nothing changes.
+//!
+//! The frames reach this client through a gateway that relays them without
+//! waiting for it, so a call that takes files back (`take`) paces the transfer
+//! with the service: the caller says how many payload bytes of the call's `A`
+//! frames it has taken ([`Acknowledger`]), this client sends each count as a
+//! `J` frame `{"type": "take_ack", "received": N}`, and the service sends no
+//! further than one window past the last one.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,7 +33,8 @@ use futures::{SinkExt, StreamExt};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc::UnboundedSender, watch, Mutex};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::{watch, Mutex};
 use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -626,6 +634,51 @@ impl Stop {
     }
 }
 
+/// Where whoever takes the files a call sends back (`take`) says how much of
+/// them it has taken: the payload bytes of the call's `A` frames, all files of
+/// the call together, as they travelled. The service is told each count
+/// ([`Run::acknowledge`]) and sends no further than one window past the last.
+/// A count is what has left the caller's hands for good, never what has only
+/// arrived: a caller that is behind then holds the service back.
+#[derive(Debug, Clone)]
+pub struct Acknowledger(UnboundedSender<(u64, bool)>);
+
+/// The other end of an [`Acknowledger`], for the run whose calls tell the
+/// service ([`Run::acknowledge`]).
+#[derive(Debug, Clone)]
+pub struct Acknowledged(Arc<Mutex<UnboundedReceiver<(u64, bool)>>>);
+
+/// An [`Acknowledger`] and the [`Acknowledged`] that hears it.
+pub fn acknowledgements() -> (Acknowledger, Acknowledged) {
+    let (sender, receiver) = unbounded_channel();
+    (
+        Acknowledger(sender),
+        Acknowledged(Arc::new(Mutex::new(receiver))),
+    )
+}
+
+impl Acknowledger {
+    /// `received` bytes have been taken so far.
+    pub fn taken(&self, received: u64) {
+        // A run that is over hears nothing more, and needs nothing more.
+        let _ = self.0.send((received, false));
+    }
+
+    /// The same at the end of a file (its `artifact_end` frame): the service
+    /// is told once more, even when the count is the one it was told last.
+    pub fn taken_at_end(&self, received: u64) {
+        let _ = self.0.send((received, true));
+    }
+}
+
+impl Acknowledged {
+    /// What was said next: the bytes taken so far, and whether that was said
+    /// at the end of a file. `None` once nobody is left to say more.
+    pub async fn next(&self) -> Option<(u64, bool)> {
+        self.0.lock().await.recv().await
+    }
+}
+
 /// One run, across the calls that carry it: its key, how many bytes of the
 /// service's frames this client holds, how the last call's stream ended, and
 /// the word that stops it.
@@ -638,6 +691,7 @@ pub struct Run {
     joined: bool,
     end: Option<StreamEnd>,
     stop: Stop,
+    acknowledged: Option<Acknowledged>,
 }
 
 impl Run {
@@ -651,7 +705,14 @@ impl Run {
             joined: false,
             end: None,
             stop,
+            acknowledged: None,
         }
+    }
+
+    /// Have every call of this run tell the service what `acknowledged`
+    /// hears was taken of the files it sends back, as it hears it.
+    pub fn acknowledge(&mut self, acknowledged: Acknowledged) {
+        self.acknowledged = Some(acknowledged);
     }
 
     /// The key every hello of this run carries.
@@ -708,6 +769,31 @@ where
     Ok(())
 }
 
+/// Tell the service what the caller says it has taken of the files the call
+/// sends back, as it says so: a `take_ack` frame for each count larger than
+/// the last, and one for each count said at the end of a file. The sink is
+/// locked for one frame at a time, and never while the caller's next word is
+/// waited for: the frames the reader sends itself wait for one of these at
+/// most.
+async fn send_acknowledgements<S>(
+    sink: &Mutex<Sink<S>>,
+    acknowledged: &Acknowledged,
+) -> Result<(), ExchangeError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let mut said = 0;
+    while let Some((received, at_end)) = acknowledged.next().await {
+        if received <= said && !at_end {
+            continue;
+        }
+        said = said.max(received);
+        let frame = json!({"type": "take_ack", "received": said});
+        send_frame(sink, b'J', frame.to_string().as_bytes()).await?;
+    }
+    Ok(())
+}
+
 /// Aborts its task when dropped, so a call that is given up on stops sending.
 struct AbortOnDrop(tokio::task::JoinHandle<Result<(), ExchangeError>>);
 
@@ -760,7 +846,10 @@ where
 /// frames and how its stream ended. When the run's [`Stop`] is given the
 /// socket is closed with a closing frame, as it is when the call ends here
 /// for any reason but the stream's own end, so the service never keeps a run
-/// nobody will come back for.
+/// nobody will come back for. A run that acknowledges what it takes
+/// ([`Run::acknowledge`]) sends its `take_ack` frames on the same socket from
+/// the task that sent the hello and the pack, so the service's frames are
+/// read meanwhile.
 ///
 /// A call that comes back is answered `{"joined": true}` before anything of
 /// the run. If it is answered anything else the service no longer has the
@@ -874,11 +963,17 @@ where
         serde_json::to_vec(hello).map_err(|e| ExchangeError::Protocol(e.to_string()))?;
     let (sink, mut stream) = ws.split();
     let sink = Arc::new(Mutex::new(sink));
+    let acknowledged = run.as_ref().and_then(|run| run.acknowledged.clone());
     let _sender = AbortOnDrop(tokio::spawn({
         let sink = sink.clone();
         async move {
             send_frame(&sink, b'J', &hello_bytes).await?;
-            send_frame(&sink, b'D', &first_pack).await
+            send_frame(&sink, b'D', &first_pack).await?;
+            // From here to the call's end: what the caller takes of the files that come back.
+            match acknowledged {
+                Some(acknowledged) => send_acknowledgements(&sink, &acknowledged).await,
+                None => Ok(()),
+            }
         }
     }));
     let mut open = CloseOnDrop(run.is_some().then(|| sink.clone()));

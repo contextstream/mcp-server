@@ -12,6 +12,11 @@
 //! that is a link is followed, and `CARGO_TARGET_DIR` is not read. It is its user's alone, and it
 //! ignores itself for git.
 //!
+//! The service sends the executables no further ahead than one window past what this client says
+//! it has taken (`take_ack`), since the gateway between them relays without waiting for the
+//! client. A byte is said to be taken once its decoder has it, never when it has only arrived:
+//! a slow decoder or a slow disk then holds the service back, and nothing piles up on the way.
+//!
 //! The sha256 a file is checked against comes on the same stream as the file. It shows that the
 //! file came whole and is the one the service named; it does not show what the service built.
 //! Taking executables back and running them trusts the service as running its build output
@@ -32,7 +37,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use mcp_client::frames::Event;
+use mcp_client::frames::{Acknowledged, Event};
 use mcp_tools::domains::hosted_tools::{Driven, NoResult};
 use serde_json::Value;
 
@@ -84,6 +89,9 @@ pub(super) trait TakeBack: Send {
     fn request(&self) -> Value;
     /// What the service sends while the call runs: the files it sends back are written here.
     fn receive(&mut self, event: Event);
+    /// Where the call says how much of those files it has taken, for the service to pace
+    /// itself by: every call of the run sends it on (`take_ack`).
+    fn acknowledged(&self) -> Acknowledged;
     /// The call is over: its result frame, or why there is none, and whether output was shown.
     fn ended(&mut self, outcome: &Result<Driven, NoResult>, wrote: bool);
 }

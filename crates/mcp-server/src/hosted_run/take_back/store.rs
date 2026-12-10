@@ -19,7 +19,9 @@ use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use sha2::{Digest, Sha256};
@@ -383,6 +385,27 @@ fn hash_file(path: &Path) -> std::io::Result<String> {
     }
 }
 
+/// Told how many bytes of a file's stream have left its queue so far, each time more have.
+pub(super) type Told = Arc<dyn Fn(u64) + Send + Sync>;
+
+/// How much of a file's stream has left its queue: its decoder has the bytes, or nothing takes
+/// them any more and they were let go. What still waits is not counted, whether here or behind
+/// a decoder that is behind: this is what the service is told the client has taken, and a
+/// decoder or a disk that is behind must hold the service back.
+struct Left {
+    bytes: AtomicU64,
+    tell: Told,
+}
+
+impl Left {
+    /// `bytes` more of the stream have left the queue.
+    fn more(&self, bytes: usize) {
+        let more = bytes as u64;
+        let so_far = self.bytes.fetch_add(more, Ordering::SeqCst) + more;
+        (self.tell)(so_far);
+    }
+}
+
 /// A file on its way in. Its zstd stream is decoded in a process of its own ([`Decoder`]); a
 /// thread here writes what that decodes to into `<name>.part` and hashes it, so the file is never
 /// held in memory. The pieces of the stream wait for the decoder in a short queue, and the stream
@@ -394,6 +417,7 @@ pub(super) struct Incoming {
     sha256: String,
     pieces: Option<SyncSender<Vec<u8>>>,
     writer: Option<JoinHandle<Result<Written, Failure>>>,
+    left: Arc<Left>,
 }
 
 /// What a writer made of its stream.
@@ -405,8 +429,15 @@ struct Written {
 }
 
 impl Incoming {
-    /// Begin `<name>.part` in `dir`, for a file of `bytes` bytes with this `sha256`.
-    pub fn begin(dir: &Path, name: &str, bytes: u64, sha256: &str) -> Result<Self, Failure> {
+    /// Begin `<name>.part` in `dir`, for a file of `bytes` bytes with this `sha256`. `told`
+    /// hears how much of its stream has left the queue, as it does ([`Left`]).
+    pub fn begin(
+        dir: &Path,
+        name: &str,
+        bytes: u64,
+        sha256: &str,
+        told: Told,
+    ) -> Result<Self, Failure> {
         let part = dir.join(format!("{name}{PART}"));
         let file = begin_new(&part).map_err(|error| {
             Failure::Disk(format!(
@@ -415,9 +446,14 @@ impl Incoming {
         })?;
         let (pieces, waiting) = sync_channel(WAITING);
         let named = name.to_string();
+        let left = Arc::new(Left {
+            bytes: AtomicU64::new(0),
+            tell: told,
+        });
+        let taken = left.clone();
         let writer = std::thread::Builder::new()
             .name("contextstream-take-back".to_string())
-            .spawn(move || write_decoded(&named, file, waiting, bytes));
+            .spawn(move || write_decoded(&named, file, waiting, bytes, taken));
         let writer = match writer {
             Ok(writer) => writer,
             Err(error) => {
@@ -434,16 +470,22 @@ impl Incoming {
             sha256: sha256.to_string(),
             pieces: Some(pieces),
             writer: Some(writer),
+            left,
         })
     }
 
     /// One piece of the zstd stream. It waits while the decoder is behind; once the decoder has
-    /// ended the rest is let go, and [`Incoming::finish`] says why.
+    /// ended the rest is let go, and [`Incoming::finish`] says why. A piece nothing takes off
+    /// the queue any more is let go here, and counted as one that left it.
     pub fn push(&mut self, piece: Vec<u8>) {
-        if let Some(pieces) = &self.pieces {
-            if pieces.send(piece).is_err() {
-                self.pieces = None;
-            }
+        let bytes = piece.len();
+        let queued = self
+            .pieces
+            .as_ref()
+            .is_some_and(|pieces| pieces.send(piece).is_ok());
+        if !queued {
+            self.pieces = None;
+            self.left.more(bytes);
         }
     }
 
@@ -514,21 +556,29 @@ fn write_decoded(
     file: File,
     waiting: Receiver<Vec<u8>>,
     most: u64,
+    left: Arc<Left>,
 ) -> Result<Written, Failure> {
     let Decoder {
         packed,
         file: mut decoded,
         ending,
-    } = Decoder::start().map_err(|error| {
-        Failure::Disk(format!(
-            "{name} could not be decoded: its decoder could not be started ({error})"
-        ))
-    })?;
+    } = match Decoder::start() {
+        Ok(decoder) => decoder,
+        Err(error) => {
+            // No decoder takes the stream: it is let go as it comes, to its end.
+            for piece in waiting {
+                left.more(piece.len());
+            }
+            return Err(Failure::Disk(format!(
+                "{name} could not be decoded: its decoder could not be started ({error})"
+            )));
+        }
+    };
     // The stream goes in on a thread of its own, so that it is not waited for here while what
     // it decodes to waits to be read.
     let feeder = std::thread::Builder::new()
         .name("contextstream-take-back-stream".to_string())
-        .spawn(move || feed(waiting, packed));
+        .spawn(move || feed(waiting, packed, &left));
     if let Err(error) = feeder {
         drop(decoded);
         let _ = ending.wait(true);
@@ -571,15 +621,22 @@ fn write_decoded(
 }
 
 /// The stream's side of a decoder: each piece is passed on as it comes, and the stream's end
-/// is the decoder's. A decoder that takes no more has ended, which its writer says: the rest of
-/// the stream is let go.
-fn feed(waiting: Receiver<Vec<u8>>, mut packed: Box<dyn Write + Send>) {
+/// is the decoder's. A piece has left the queue (`left`) once the decoder took all of it: while
+/// the decoder is behind, or the disk its file is written to, the piece waits here, the queue
+/// behind it fills, and nothing more is counted. A decoder that takes no more has ended, which
+/// its writer says: the rest of the stream is let go as it comes, and counted as it is, since
+/// nothing will ever take it and the service is not to wait for it.
+fn feed(waiting: Receiver<Vec<u8>>, mut packed: Box<dyn Write + Send>, left: &Left) {
+    let mut decoding = true;
     for piece in waiting {
-        if packed.write_all(&piece).is_err() {
-            return;
+        if decoding && packed.write_all(&piece).is_err() {
+            decoding = false;
         }
+        left.more(piece.len());
     }
-    let _ = packed.flush();
+    if decoding {
+        let _ = packed.flush();
+    }
 }
 
 /// The file being written, and the sha256 and size of what was written to it.
@@ -639,13 +696,108 @@ mod tests {
             .collect()
     }
 
+    /// Nobody is told how much of a stream has left its queue.
+    fn nobody() -> Told {
+        Arc::new(|_: u64| {})
+    }
+
+    /// Whoever is told, and each count it was told, in order.
+    fn listener() -> (Told, Arc<std::sync::Mutex<Vec<u64>>>) {
+        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let told = heard.clone();
+        (
+            Arc::new(move |so_far: u64| told.lock().unwrap().push(so_far)),
+            heard,
+        )
+    }
+
+    /// The count of a file's stream grows by each piece once the decoder took it, and at the
+    /// stream's end it is all of the stream: every piece once, whatever became of the file.
+    #[test]
+    fn each_piece_of_a_stream_is_counted_once_as_its_decoder_takes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = big_file();
+        let stream = packed(&file);
+        let size = file.len() as u64;
+        let (told, heard) = listener();
+        let mut incoming = Incoming::begin(dir.path(), "api-1", size, &sha(&file), told).unwrap();
+        let mut so_far = 0;
+        let mut expected = Vec::new();
+        for piece in stream.chunks(7_001) {
+            so_far += piece.len() as u64;
+            expected.push(so_far);
+            incoming.push(piece.to_vec());
+        }
+        incoming.finish().unwrap();
+        assert_eq!(*heard.lock().unwrap(), expected);
+        assert_eq!(so_far, stream.len() as u64);
+
+        // A stream that is no zstd: its decoder ends on the first piece, and the rest is let
+        // go. All of it is counted all the same, each piece once, so that the service is not
+        // left waiting for a word on bytes nothing will ever take.
+        let (told, heard) = listener();
+        let mut incoming = Incoming::begin(dir.path(), "api-2", size, &sha(&file), told).unwrap();
+        let junk = vec![7_u8; 100_000];
+        for piece in junk.chunks(10_000) {
+            incoming.push(piece.to_vec());
+        }
+        assert!(matches!(incoming.finish(), Err(Failure::Stream(_))));
+        // What the queue still held at the end is let go on its own thread, a moment later.
+        let waited = std::time::Instant::now();
+        while heard.lock().unwrap().len() < 10 && waited.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let expected: Vec<u64> = (1..=10).map(|piece| piece * 10_000).collect();
+        assert_eq!(*heard.lock().unwrap(), expected);
+    }
+
+    /// A piece that waits behind a decoder that is behind is not counted: the count is of what
+    /// the decoder has, not of what came. Here the decoder is a pipe nobody reads, which holds
+    /// less than one piece.
+    #[test]
+    fn a_piece_its_decoder_has_not_taken_is_not_counted() {
+        let (mut behind, decoder) = std::io::pipe().unwrap();
+        let (told, heard) = listener();
+        let left = Left {
+            bytes: AtomicU64::new(0),
+            tell: told,
+        };
+        let (pieces, waiting) = sync_channel::<Vec<u8>>(WAITING);
+        let piece = vec![0_u8; 1 << 20];
+        std::thread::scope(|scope| {
+            scope.spawn(|| feed(waiting, Box::new(decoder), &left));
+            for _ in 0..3 {
+                pieces.send(piece.clone()).unwrap();
+            }
+            // The decoder has part of the first piece, and takes no more until it is read.
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(*heard.lock().unwrap(), [0_u64; 0]);
+            // It reads one piece: that one is counted, and no other.
+            let mut read = vec![0_u8; 1 << 20];
+            behind.read_exact(&mut read).unwrap();
+            let waited = std::time::Instant::now();
+            while heard.lock().unwrap().is_empty() && waited.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(*heard.lock().unwrap(), [1_u64 << 20]);
+            // It reads the rest, and the stream ends: all three are counted.
+            drop(pieces);
+            let mut rest = Vec::new();
+            behind.read_to_end(&mut rest).unwrap();
+            assert_eq!(rest.len(), 2 << 20);
+        });
+        assert_eq!(*heard.lock().unwrap(), [1_u64 << 20, 2 << 20, 3 << 20]);
+    }
+
     #[test]
     fn a_file_that_verifies_is_put_in_place_executable_and_one_that_does_not_is_removed() {
         let dir = tempfile::tempdir().unwrap();
         let file = big_file();
         let stream = packed(&file);
         let size = file.len() as u64;
-        let mut incoming = Incoming::begin(dir.path(), "api-1", size, &sha(&file)).unwrap();
+        let mut incoming =
+            Incoming::begin(dir.path(), "api-1", size, &sha(&file), nobody()).unwrap();
         for piece in stream.chunks(7_001) {
             incoming.push(piece.to_vec());
         }
@@ -657,7 +809,8 @@ mod tests {
         assert!(!dir.path().join("api-1.part").exists());
 
         // Another sha256 than the service named: removed, and asking again may help.
-        let mut incoming = Incoming::begin(dir.path(), "api-2", size, &sha(b"other")).unwrap();
+        let mut incoming =
+            Incoming::begin(dir.path(), "api-2", size, &sha(b"other"), nobody()).unwrap();
         for piece in stream.chunks(65_536) {
             incoming.push(piece.to_vec());
         }
@@ -670,7 +823,8 @@ mod tests {
             stream[..stream.len() / 2].to_vec(),
             b"no zstd at all".to_vec(),
         ] {
-            let mut incoming = Incoming::begin(dir.path(), "api-3", size, &sha(&file)).unwrap();
+            let mut incoming =
+                Incoming::begin(dir.path(), "api-3", size, &sha(&file), nobody()).unwrap();
             incoming.push(broken);
             assert!(matches!(incoming.finish(), Err(Failure::Stream(_))));
             assert!(!dir.path().join("api-3").exists());
@@ -678,7 +832,8 @@ mod tests {
         }
 
         // Let go of half-way, as when the stream ends: nothing is left of it.
-        let mut incoming = Incoming::begin(dir.path(), "api-4", size, &sha(&file)).unwrap();
+        let mut incoming =
+            Incoming::begin(dir.path(), "api-4", size, &sha(&file), nobody()).unwrap();
         incoming.push(stream[..100].to_vec());
         drop(incoming);
         assert!(!dir.path().join("api-4.part").exists());
@@ -695,8 +850,9 @@ mod tests {
         let file = vec![0_u8; 8 << 20];
         let stream = packed(&file);
         assert!(stream.len() < 64 << 10, "{} bytes", stream.len());
+        let told = nobody();
         let mut incoming =
-            Incoming::begin(dir.path(), "api", named as u64, &sha(&file[..named])).unwrap();
+            Incoming::begin(dir.path(), "api", named as u64, &sha(&file[..named]), told).unwrap();
         incoming.push(stream);
         // The stream has not ended: only the size it passed can stop its writer.
         let writer = incoming.writer.as_ref().unwrap();
@@ -724,8 +880,9 @@ mod tests {
         stream.extend_from_slice(&[0x50, 0x2a, 0x4d, 0x18, 3, 0, 0, 0, 1, 2, 3]);
         stream.extend(packed(&two));
         let whole = [one, two].concat();
+        let size = whole.len() as u64;
         let mut incoming =
-            Incoming::begin(dir.path(), "api", whole.len() as u64, &sha(&whole)).unwrap();
+            Incoming::begin(dir.path(), "api", size, &sha(&whole), nobody()).unwrap();
         for piece in stream.chunks(3) {
             incoming.push(piece.to_vec());
         }
@@ -899,7 +1056,8 @@ mod tests {
         // Where a file on its way in goes.
         std::os::unix::fs::symlink(&mine, dir.join("api-1.part")).unwrap();
         let file = big_file();
-        let mut incoming = Incoming::begin(&dir, "api-1", file.len() as u64, &sha(&file)).unwrap();
+        let size = file.len() as u64;
+        let mut incoming = Incoming::begin(&dir, "api-1", size, &sha(&file), nobody()).unwrap();
         incoming.push(packed(&file));
         let path = incoming.finish().unwrap();
         let untouched = || std::fs::read(&mine).unwrap() == b"mine";

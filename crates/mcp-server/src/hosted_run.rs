@@ -32,9 +32,9 @@ use mcp_client::frames::{self, Delivery, Event};
 use mcp_client::ContextStreamClient;
 use mcp_session::SessionManager;
 use mcp_tools::domains::hosted_tools::{
-    begin_snapshot, call_api, command_hints_for_run, drive_run, format_diagnostic_report,
-    stream_call, Attachment, CallRefusal, Driven, HostedTool, NoResult, Transport, ADD_CREDITS,
-    CREDIT_MESSAGE,
+    begin_snapshot, call_api, command_hints_for_run, drive_run_acknowledging,
+    format_diagnostic_report, stream_call, Attachment, CallRefusal, Driven, HostedTool, NoResult,
+    Transport, ADD_CREDITS, CREDIT_MESSAGE,
 };
 use mcp_types::tool::ContentItem;
 use serde_json::Value;
@@ -642,6 +642,8 @@ async fn try_remote_inner(
         }
     }
     let take_again = take.as_deref().map(|take| take.request());
+    // What such a call takes of the executables is said to the service as it is taken.
+    let acknowledged = take.as_deref().map(|take| take.acknowledged());
     if verbose {
         if let Some(id) = ["/call/id", "/stream/request/id"]
             .into_iter()
@@ -710,7 +712,15 @@ async fn try_remote_inner(
     };
     let stop = stop_on_signal();
     let (result, wrote) = tokio::join!(
-        drive_run(&call, &snapshot, DELIVERY, events, stop, call_again),
+        drive_run_acknowledging(
+            &call,
+            &snapshot,
+            DELIVERY,
+            events,
+            stop,
+            acknowledged,
+            call_again,
+        ),
         writer
     );
     REMOTE_IN_FLIGHT.store(false, Ordering::SeqCst);

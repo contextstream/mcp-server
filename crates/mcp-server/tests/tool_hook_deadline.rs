@@ -810,6 +810,119 @@ fn a_notice_the_deadline_answers_with_is_shown_once() {
     assert_eq!(ran.answer(), json!({}), "shown twice");
 }
 
+/// Make `path` a file on a disk that is slow once: its first read waits
+/// until `answers_after` has passed and then reads `content`; every read
+/// after it finds `content` at once. (A FIFO, with a plain file put in its
+/// place just before the first read is answered.)
+fn slow_once(path: &Path, answers_after: Duration, content: Vec<u8>) {
+    use std::os::unix::fs::OpenOptionsExt;
+    stalled_file(path);
+    let plain = path.with_file_name(format!(
+        "{}.slow-once",
+        path.file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::write(&plain, &content).unwrap();
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        std::thread::sleep(answers_after);
+        let until = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < until {
+            if let Ok(mut writer) = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+            {
+                let _ = std::fs::rename(&plain, &path);
+                let _ = writer.write_all(&content);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+}
+
+/// Review 3's S1: the deadline printed its answer (a notice), and its
+/// record of that print waits for the notice state's lock (another hook
+/// holds it until 1.15 s). The hook's own thread gets past the disk at
+/// 0.9 s, finds the answer taken, and returned: the process ended from
+/// `main`, cutting the deadline's record, and the notice, printed once, was
+/// shown again with the next call. The hook's thread now waits for the
+/// deadline to end the process, by its end (1.3 s) at the latest.
+#[test]
+fn a_hook_that_finds_its_answer_taken_by_the_deadline_lets_the_deadline_finish() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = work_folder(home.path());
+    let notice = "[COORDINATION] (high) from cc-qa: Rebase onto main before you push.";
+    let state = mid_run_state(home.path(), "cut-record-session");
+    write_json(
+        &state,
+        &json!({
+            "last_poll_unix_ms": now_unix_ms(),
+            "checked_in_summary": true,
+            "pending": [notice],
+            "updated_at": chrono::Utc::now().to_rfc3339(),
+        }),
+    );
+    let started = Instant::now();
+    // The disk, read after the notice is taken, answers past the deadline.
+    slow_once(
+        &home.path().join(".contextstream/prompt-state.json"),
+        Duration::from_millis(900),
+        json!({ "workspaces": {} }).to_string().into_bytes(),
+    );
+    // Another hook takes the notice state's lock once the notice is lent
+    // to this one, and keeps it until 1.15 s.
+    let holder = {
+        let state = state.clone();
+        std::thread::spawn(move || {
+            use std::os::fd::AsRawFd;
+            while Instant::now() < started + Duration::from_secs(3) {
+                let lent = std::fs::read(&state)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    .is_some_and(|state| {
+                        state["lent"]
+                            .as_array()
+                            .is_some_and(|lent| !lent.is_empty())
+                    });
+                if lent {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(state.with_extension("lock"))
+                .unwrap();
+            // SAFETY: flock on a descriptor this thread owns.
+            assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+            std::thread::sleep(
+                (started + Duration::from_millis(1_150)).saturating_duration_since(Instant::now()),
+            );
+            drop(lock);
+        })
+    };
+    let api_url = quick_api();
+    let call = claude_read(&cwd, "cut-record-session");
+    let ran = answered(home.path(), &cwd, &api_url, &call);
+    holder.join().unwrap();
+    assert!(
+        ran.stdout.contains("Rebase onto main before you push."),
+        "the deadline answered {:?} after {:?}",
+        ran.stdout,
+        ran.took
+    );
+    let ran = answered(home.path(), &cwd, &api_url, &call);
+    assert_eq!(
+        ran.answer(),
+        json!({}),
+        "shown twice: the deadline's record of its print was cut when the hook's own thread ended the process"
+    );
+}
+
 /// Review 3's nit: the deadline's allow records that a call which changes
 /// state went on, as the hook's own allow does (the prompt state's
 /// `last_state_change_at`, which tells later hooks that the context is no

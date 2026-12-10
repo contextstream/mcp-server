@@ -2330,6 +2330,17 @@ fn is_scope_sensitive_contextstream_tool(tool_name: &str) -> bool {
 /// the agent. Note that `allow` cannot inject context — only `deny.agent_message`
 /// (here) and `postToolUse.additional_context` can — so allow-with-context is
 /// downgraded to a plain allow and the nudge is delivered post-tool.
+/// Whether the editor's answer to a call it lets go on carries the hook's
+/// text. Cursor's is `{"permission": "allow"}` alone
+/// ([`cursor_pre_tool_output`]): what the hook would tell it there is never
+/// read, so it is neither made (an edit safety card's fetch) nor recorded
+/// as told (a grounding reminder counted, a nudge's cooldown started, a
+/// once-per-session reminder claimed; some of it kept by folder, for every
+/// client's session there).
+fn answer_carries_context(editor: &EditorFormat) -> bool {
+    !matches!(editor, EditorFormat::Cursor)
+}
+
 fn cursor_pre_tool_output(decision: &HookDecision) -> Value {
     match decision {
         HookDecision::Allow | HookDecision::AllowWithContext(_) => {
@@ -3427,23 +3438,27 @@ pub async fn handle() -> Result<()> {
         // A reminder shown once per session is claimed once the answer that
         // shows it is printed.
         let mut told: Vec<Record> = Vec::new();
-        let nudge = contextstream_surface_nudge(
-            &editor,
-            &normalized_contextstream_tool,
-            &action,
-            &tool_input,
-        )
-        .and_then(|msg| {
-            match surface_nudge_once_token(&normalized_contextstream_tool, &action) {
-                None => Some(msg),
-                Some(token) => {
-                    told.push(super::mid_run_notices::once_per_session_claim(
-                        &input, &cwd, token,
-                    )?);
-                    Some(msg)
+        let nudge = answer_carries_context(&editor)
+            .then(|| {
+                contextstream_surface_nudge(
+                    &editor,
+                    &normalized_contextstream_tool,
+                    &action,
+                    &tool_input,
+                )
+            })
+            .flatten()
+            .and_then(|msg| {
+                match surface_nudge_once_token(&normalized_contextstream_tool, &action) {
+                    None => Some(msg),
+                    Some(token) => {
+                        told.push(super::mid_run_notices::once_per_session_claim(
+                            &input, &cwd, token,
+                        )?);
+                        Some(msg)
+                    }
                 }
-            }
-        });
+            });
         if let Some(msg) = nudge {
             emit_telling(HookDecision::AllowWithContext(msg), told)?;
         } else {
@@ -3499,7 +3514,7 @@ pub async fn handle() -> Result<()> {
         // Shell code search is the same discovery the indexed path redirects,
         // but it used to fall through to the silent Allow below, so a checkout
         // missing from the local registry never got a nudge at all.
-        if tool_lower == "bash" {
+        if tool_lower == "bash" && answer_carries_context(&editor) {
             let command = first_str(&tool_input, &["command"]).unwrap_or("").trim();
             if let Some(msg) = unindexed_shell_search_nudge(&editor, command) {
                 // The cooldown starts once the nudge is printed.
@@ -3783,7 +3798,9 @@ pub async fn handle() -> Result<()> {
             }
         }
 
-        _ if super::edit_safety_card::is_code_edit_tool(&tool_lower) => {
+        _ if super::edit_safety_card::is_code_edit_tool(&tool_lower)
+            && answer_carries_context(&editor) =>
+        {
             let graph_read = contextstream_tool_name(&editor, "graph_read");
             match super::edit_safety_card::maybe_safety_card_for_edit(
                 &input,
@@ -3811,8 +3828,8 @@ pub async fn handle() -> Result<()> {
 
     // Auto-grounding nudge: when `context()` left unread `[GROUNDING]` hits,
     // upgrade a bare `Allow` to `AllowWithContext` for local code-discovery tools.
-    let grounding_target =
-        is_grounding_target_tool(is_contextstream_call, &tool_lower, &tool_input);
+    let grounding_target = answer_carries_context(&editor)
+        && is_grounding_target_tool(is_contextstream_call, &tool_lower, &tool_input);
     let unread_grounding = if grounding_target {
         mcp_session::grounding_state::peek_unread_summary(&cwd)
     } else {

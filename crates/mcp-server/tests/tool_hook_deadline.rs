@@ -1507,3 +1507,60 @@ fn a_tool_hook_ended_while_writing_the_grounding_state_leaves_it_whole() {
         );
     }
 }
+
+/// The grounding state is written to a copy and renamed over itself; a
+/// hook ended between the two leaves the copy behind. Copies older than an
+/// hour go when the state is next written; a fresh one stays, its writer
+/// may be at work.
+#[test]
+fn the_grounding_state_sweeps_its_own_old_leftover_copies() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = work_folder(home.path());
+    indexed(home.path(), &cwd);
+    let grounding = home.path().join(".contextstream/grounding-state.json");
+    write_json(
+        &grounding,
+        &json!({ "workspaces": { cwd.to_str().unwrap(): {
+            "unread_hits": 4,
+            "skip_counter": 0,
+            "summary": { "hit_count": 4, "decision_count": 1 },
+            "updated_at": chrono::Utc::now().to_rfc3339(),
+        } } }),
+    );
+    let copy = |age: Duration| {
+        let path = PathBuf::from(format!(
+            "{}.{}.tmp",
+            grounding.display(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, b"{\"cut").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+        path
+    };
+    let old = copy(Duration::from_secs(2 * 60 * 60));
+    let fresh = copy(Duration::ZERO);
+    let api_url = quick_api();
+    let ran = answered(
+        home.path(),
+        &cwd,
+        &api_url,
+        &claude_read(&cwd, "grounding-sweep-session"),
+    );
+    assert!(
+        ran.stdout.contains("[GROUNDING_AVAILABLE]"),
+        "{:?}",
+        ran.stdout
+    );
+    assert_eq!(
+        read_json(&grounding)["workspaces"][cwd.to_str().unwrap()]["skip_counter"],
+        json!(1),
+        "the grounding state was not written"
+    );
+    assert!(!old.exists(), "an old leftover copy stayed");
+    assert!(fresh.exists(), "a fresh copy was removed");
+}

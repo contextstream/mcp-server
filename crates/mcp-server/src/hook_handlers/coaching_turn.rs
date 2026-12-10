@@ -149,7 +149,10 @@ fn write_atomically(path: &Path, state: &CoachingTurnState) -> std::io::Result<(
         }
         let mut file = options.open(&temporary)?;
         file.write_all(&json)?;
-        file.sync_all()?;
+        // Not synced to the disk: the prompt and Stop hooks rewrite this file
+        // every turn, and syncing waits for the filesystem's journal,
+        // seconds on a busy disk. A power cut costs one turn not judged.
+        drop(file);
         std::fs::rename(&temporary, path)
     })();
     if result.is_err() {
@@ -166,6 +169,17 @@ fn with_state_at<T>(
     now: DateTime<Utc>,
     update: impl FnOnce(&mut CoachingTurnState) -> T,
 ) -> std::io::Result<T> {
+    with_state_within(path, now, None, update)
+}
+
+/// [`with_state_at`] waiting at most `wait` for another process's lock
+/// (`None`: as long as it takes): `TimedOut`, and nothing changed, past it.
+fn with_state_within<T>(
+    path: &Path,
+    now: DateTime<Utc>,
+    wait: Option<Duration>,
+    update: impl FnOnce(&mut CoachingTurnState) -> T,
+) -> std::io::Result<T> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -175,7 +189,18 @@ fn with_state_at<T>(
         .create(true)
         .truncate(false)
         .open(path.with_extension("lock"))?;
-    fs2::FileExt::lock_exclusive(&lock)?;
+    match wait {
+        None => fs2::FileExt::lock_exclusive(&lock)?,
+        Some(wait) => {
+            let deadline = std::time::Instant::now() + wait;
+            while fs2::FileExt::try_lock_exclusive(&lock).is_err() {
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
     // An unreadable file is replaced rather than blocking every later turn.
     let mut state = match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
@@ -215,6 +240,35 @@ fn take_reply_at(path: &Path, now: DateTime<Utc>, session: &str) -> Option<(Stri
     .flatten()
 }
 
+/// The reply waiting for this session's next message, and its turn number,
+/// left where it is: the prompt hook clears it once the server has it
+/// ([`settle_reply_at`]), so a send its deadline cut leaves the reply for
+/// the next prompt instead of losing it. Read without the lock (the file is
+/// replaced whole). None while sending is paused.
+fn peek_reply_at(path: &Path, now: DateTime<Utc>, session: &str) -> Option<(String, u32)> {
+    let mut state: CoachingTurnState = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    prune(&mut state, now);
+    if state.learning_off_until.is_some() {
+        return None;
+    }
+    let entry = state.sessions.get(session)?;
+    Some((entry.pending_reply.clone()?, entry.turns))
+}
+
+/// The server has `reply`: clear it, unless a newer reply took its place.
+/// Waits at most `wait` for the lock; a reply not cleared is sent again with
+/// the next prompt, under the same turn number.
+fn settle_reply_at(path: &Path, now: DateTime<Utc>, session: &str, reply: &str, wait: Duration) {
+    let _ = with_state_within(path, now, Some(wait), |state| {
+        if let Some(entry) = state.sessions.get_mut(session) {
+            if entry.pending_reply.as_deref() == Some(reply) {
+                entry.pending_reply = None;
+                entry.updated_at = now.to_rfc3339();
+            }
+        }
+    });
+}
+
 fn pause_for_learning_off_at(path: &Path, now: DateTime<Utc>) {
     let until = now + chrono::Duration::hours(LEARNING_OFF_PAUSE_HOURS);
     let _ = with_state_at(path, now, |state| {
@@ -232,6 +286,19 @@ pub fn remember_reply(session: &str, reply: &str) {
 /// Take the reply the person's new message answers, if one is waiting.
 pub fn take_reply(session: &str) -> Option<(String, u32)> {
     state_path().and_then(|path| take_reply_at(&path, Utc::now(), session))
+}
+
+/// The reply the person's new message answers, if one is waiting, left in
+/// place until [`settle_reply`].
+pub fn peek_reply(session: &str) -> Option<(String, u32)> {
+    state_path().and_then(|path| peek_reply_at(&path, Utc::now(), session))
+}
+
+/// The server has the reply [`peek_reply`] gave: it is not sent again.
+pub fn settle_reply(session: &str, reply: &str, wait: Duration) {
+    if let Some(path) = state_path() {
+        settle_reply_at(&path, Utc::now(), session, reply, wait);
+    }
 }
 
 /// Where and as whom a turn is sent.
@@ -275,13 +342,15 @@ fn says_learning_off(response: &Value) -> bool {
         && data.get("reason").and_then(Value::as_str) == Some("learning_off")
 }
 
-/// Send one turn. Best effort: network and API errors are ignored.
-pub async fn send(destination: &Destination<'_>, turn: &Turn<'_>) {
+/// Send one turn. Best effort: network and API errors are ignored. Whether
+/// the server answered (it has the turn, or refused it for good): `false`
+/// when nothing was sent or no answer came.
+pub async fn send(destination: &Destination<'_>, turn: &Turn<'_>) -> bool {
     if destination.api_key.is_empty()
         || turn.user_message.trim().is_empty()
         || turn.assistant_message.trim().is_empty()
     {
-        return;
+        return false;
     }
     let response = super::api_http_client()
         .post(format!(
@@ -294,15 +363,18 @@ pub async fn send(destination: &Destination<'_>, turn: &Turn<'_>) {
         .timeout(SEND_TIMEOUT)
         .send()
         .await;
-    let Ok(response) = response else { return };
+    let Ok(response) = response else {
+        return false;
+    };
     let Ok(body) = response.json::<Value>().await else {
-        return;
+        return true;
     };
     if says_learning_off(&body) {
         if let Some(path) = state_path() {
             pause_for_learning_off_at(&path, Utc::now());
         }
     }
+    true
 }
 
 /// A Codex `agent-turn-complete` notification reduced to what coaching needs.
@@ -460,6 +532,33 @@ mod tests {
             take_reply_at(&path, at(1), "s1"),
             Some(("Switched to tabs.".to_string(), 2))
         );
+    }
+
+    /// The prompt hook sends the reply first and clears it after: a send
+    /// that was cut leaves it for the next prompt, and a newer reply the Stop
+    /// hook kept meanwhile is not cleared in its place.
+    #[test]
+    fn a_reply_is_cleared_once_sent_and_never_a_newer_one() {
+        let (_dir, path) = state_file();
+        let wait = Duration::from_millis(100);
+        assert_eq!(peek_reply_at(&path, at(0), "s1"), None);
+        remember_reply_at(&path, at(0), "s1", "I used spaces.");
+        let peeked = peek_reply_at(&path, at(0), "s1");
+        assert_eq!(peeked, Some(("I used spaces.".to_string(), 1)));
+        assert_eq!(
+            peek_reply_at(&path, at(0), "s1"),
+            peeked,
+            "a send not settled sends it again"
+        );
+        remember_reply_at(&path, at(1), "s1", "Switched to tabs.");
+        settle_reply_at(&path, at(1), "s1", "I used spaces.", wait);
+        assert_eq!(
+            peek_reply_at(&path, at(1), "s1"),
+            Some(("Switched to tabs.".to_string(), 2))
+        );
+        settle_reply_at(&path, at(1), "s1", "Switched to tabs.", wait);
+        assert_eq!(peek_reply_at(&path, at(1), "s1"), None);
+        assert_eq!(take_reply_at(&path, at(1), "s1"), None);
     }
 
     #[test]

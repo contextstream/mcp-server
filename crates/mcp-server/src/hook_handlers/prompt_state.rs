@@ -36,6 +36,9 @@ const MAX_SESSION_INIT_ENTRIES: usize = 8192;
 /// How old a session's entry may get before a read of its gate rewrites it,
 /// far inside the retention.
 const SESSION_INIT_TOUCH_INTERVAL: chrono::Duration = chrono::Duration::hours(1);
+/// How long a read of the gate waits for the lock to touch the entry; it
+/// reads the gate without the lock, so the touch can wait for another read.
+const SESSION_INIT_TOUCH_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
 fn session_init_state_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".contextstream").join("session-init-state.json"))
@@ -186,8 +189,19 @@ fn mark_session_init_required_within(
     })
 }
 
+#[cfg(test)]
 fn clear_session_init_required_at(path: &Path, key: &str) -> std::io::Result<()> {
-    with_session_init_state(path, |state| {
+    clear_session_init_required_within(path, key, None)
+}
+
+/// [`clear_session_init_required_at`] waiting at most `wait` for another
+/// process's lock (`None`: as long as it takes).
+fn clear_session_init_required_within(
+    path: &Path,
+    key: &str,
+    wait: Option<std::time::Duration>,
+) -> std::io::Result<()> {
+    with_session_init_state_within(path, wait, |state| {
         // Also record success when an editor omitted SessionStart. A later
         // replayed SessionStart then recognizes this session as initialized.
         let now = chrono::Utc::now().to_rfc3339();
@@ -249,12 +263,17 @@ fn is_session_init_required_at(path: &Path, key: &str) -> std::io::Result<bool> 
     if touched_lately {
         return Ok(entry.require_init);
     }
-    with_session_init_state(path, |state| {
+    // The touch only keeps the entry from retention: when another process
+    // holds the lock, the answer read above stands and a later read touches.
+    match with_session_init_state_within(path, Some(SESSION_INIT_TOUCH_LOCK_WAIT), |state| {
         state.sessions.get_mut(key).is_some_and(|entry| {
             entry.updated_at = chrono::Utc::now().to_rfc3339();
             entry.require_init
         })
-    })
+    }) {
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Ok(entry.require_init),
+        other => other,
+    }
 }
 
 /// Arm the init gate for the host session of `input`. With `wait`, the hook
@@ -271,12 +290,23 @@ pub fn mark_session_init_required(cwd: &str, input: &Value, wait: Option<std::ti
 }
 
 pub fn clear_session_init_required(cwd: &str, input: &Value) {
+    clear_session_init_required_waiting(cwd, input, None);
+}
+
+/// [`clear_session_init_required`] waiting at most `wait` for another
+/// process's lock on the gate's state (`None`: as long as it takes); past
+/// it the gate stays up.
+pub fn clear_session_init_required_waiting(
+    cwd: &str,
+    input: &Value,
+    wait: Option<std::time::Duration>,
+) {
     let Some(key) = session_init_key(input) else {
         clear_init_required(cwd);
         return;
     };
     if let Some(path) = session_init_state_path() {
-        let _ = clear_session_init_required_at(&path, &key);
+        let _ = clear_session_init_required_within(&path, &key, wait);
     }
 }
 

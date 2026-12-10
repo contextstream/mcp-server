@@ -7,17 +7,42 @@
 //! later prompt repeats it. The record is cleared by the first accepted ingest,
 //! so a later refusal is told again.
 
+use std::time::Duration;
+
 use mcp_client::credit_hold;
+
+/// How long a hook without a deadline of its own waits for the holds file's
+/// lock, which the sync bridge and other hooks take to write it. Past it the
+/// notice waits for a later prompt.
+pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(1);
+
+/// The project of the checkout at `cwd`, when this machine has a credit hold
+/// at all (the common case, no hold anywhere, costs one stat).
+fn held_project(cwd: &str) -> Option<uuid::Uuid> {
+    if !credit_hold::any_holds() || cwd.trim().is_empty() {
+        return None;
+    }
+    Some(super::post_tool_use::find_project_config(cwd, cwd)?.project_id)
+}
 
 /// The notice to deliver now for the checkout at `cwd`, if its project has a
 /// credit hold nobody was told about yet. Marks it told.
 pub(crate) fn take(cwd: &str) -> Option<credit_hold::CreditHold> {
-    // The common case, no hold anywhere on this machine, costs one stat.
-    if !credit_hold::any_holds() || cwd.trim().is_empty() {
-        return None;
-    }
-    let project_id = super::post_tool_use::find_project_config(cwd, cwd)?.project_id;
-    credit_hold::take_unshown_notice(Some(project_id))
+    let project_id = held_project(cwd)?;
+    credit_hold::take_unshown_notice_within(
+        &credit_hold::default_dir()?,
+        Some(project_id),
+        chrono::Utc::now(),
+        Some(LOCK_WAIT),
+    )
+}
+
+/// The notice the prompt hook would print for the checkout at `cwd`, not
+/// yet marked told: it is marked once the answer that carries it has been
+/// printed (see [`credit_hold::UnshownNotice`]). Waits at most `wait` for the
+/// holds file's lock.
+pub(crate) fn peek(cwd: &str, wait: Duration) -> Option<credit_hold::UnshownNotice> {
+    credit_hold::unshown_notice(Some(held_project(cwd)?), wait)
 }
 
 /// What the person reads (a hook's `systemMessage`, where the editor shows one).

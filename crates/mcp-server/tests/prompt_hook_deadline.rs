@@ -1087,7 +1087,6 @@ fn review2_a_prompt_answer_that_carries_no_text_does_not_tell_the_credit_notice(
 /// A budget the variable takes must leave the hook time to fetch a quick
 /// answer.
 #[test]
-#[ignore = "review 2 should-fix S1: the least budget the variable takes leaves no time for the context"]
 fn review2_the_least_budget_the_hook_takes_still_fetches_a_quick_context() {
     let home = tempfile::tempdir().unwrap();
     let api_url = quick_api("[DEADLINE_PROBE] context from the API");
@@ -1114,7 +1113,6 @@ fn review2_the_least_budget_the_hook_takes_still_fetches_a_quick_context() {
 /// hook answers at once, and the thread that queues the prompt must not be
 /// cut before it has queued it.
 #[test]
-#[ignore = "review 2 should-fix S1: at the least budget the prompt can miss the transcript queue"]
 fn review2_a_prompt_answered_at_once_still_reaches_the_transcript_queue() {
     use sha2::{Digest, Sha256};
     let api_url = silent_api();

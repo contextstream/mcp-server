@@ -831,10 +831,17 @@ pub async fn handle() -> Result<()> {
             HookContext::Fallback => (fallback_reminder(), false),
         };
         // The API's notices, lessons and preferences the person was shown
-        // count as delivered (a mid-run poll does not show them again).
+        // count as delivered (a mid-run poll does not show them again). An
+        // answer that carries no text showed none of them: the session is
+        // still checked in, with nothing delivered.
         let delivered = |printed: String| -> Option<Record> {
             let input = input.clone();
             let cwd = cwd.clone();
+            let printed = if answer_carries_text(editor) {
+                printed
+            } else {
+                String::new()
+            };
             fetched.then(|| -> Record {
                 Arc::new(move || {
                     super::mid_run_notices::record_prompt_delivery(

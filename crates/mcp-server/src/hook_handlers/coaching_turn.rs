@@ -87,6 +87,11 @@ struct SessionEntry {
     /// Replies seen in this session; the server keys judged turns on it.
     #[serde(default)]
     turns: u32,
+    /// The person's message the pending reply was first sent with, when
+    /// that send did not settle (cut by the hook's deadline, or no answer
+    /// from the server): the turn goes again as it was first sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent_with: Option<String>,
     updated_at: String,
 }
 
@@ -227,6 +232,7 @@ fn remember_reply_at(
     let _ = with_state_within(path, now, wait, |state| {
         let entry = state.sessions.entry(session.to_string()).or_default();
         entry.pending_reply = Some(reply);
+        entry.sent_with = None;
         entry.turns = entry.turns.saturating_add(1);
         entry.updated_at = now.to_rfc3339();
     });
@@ -239,6 +245,7 @@ fn take_reply_at(path: &Path, now: DateTime<Utc>, session: &str) -> Option<(Stri
         let paused = state.learning_off_until.is_some();
         let entry = state.sessions.get_mut(session)?;
         let reply = entry.pending_reply.take()?;
+        entry.sent_with = None;
         entry.updated_at = now.to_rfc3339();
         (!paused).then_some((reply, entry.turns))
     })
@@ -246,29 +253,67 @@ fn take_reply_at(path: &Path, now: DateTime<Utc>, session: &str) -> Option<(Stri
     .flatten()
 }
 
+/// A reply waiting for the person's next message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeptReply {
+    pub reply: String,
+    pub turn_number: u32,
+    /// The message a send of it that did not settle went with: it goes again
+    /// with that message, not the new one.
+    pub sent_with: Option<String>,
+}
+
 /// The reply waiting for this session's next message, and its turn number,
 /// left where it is: the prompt hook clears it once the server has it
 /// ([`settle_reply_at`]), so a send its deadline cut leaves the reply for
 /// the next prompt instead of losing it. Read without the lock (the file is
 /// replaced whole). None while sending is paused.
-fn peek_reply_at(path: &Path, now: DateTime<Utc>, session: &str) -> Option<(String, u32)> {
+fn peek_reply_at(path: &Path, now: DateTime<Utc>, session: &str) -> Option<KeptReply> {
     let mut state: CoachingTurnState = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     prune(&mut state, now);
     if state.learning_off_until.is_some() {
         return None;
     }
     let entry = state.sessions.get(session)?;
-    Some((entry.pending_reply.clone()?, entry.turns))
+    Some(KeptReply {
+        reply: entry.pending_reply.clone()?,
+        turn_number: entry.turns,
+        sent_with: entry.sent_with.clone(),
+    })
 }
 
 /// The server has `reply`: clear it, unless a newer reply took its place.
 /// Waits at most `wait` for the lock; a reply not cleared is sent again with
-/// the next prompt, under the same turn number.
+/// the next prompt, under the same turn number and with the message it was
+/// first sent with ([`note_unsettled_send_at`]).
 fn settle_reply_at(path: &Path, now: DateTime<Utc>, session: &str, reply: &str, wait: Duration) {
     let _ = with_state_within(path, now, Some(wait), |state| {
         if let Some(entry) = state.sessions.get_mut(session) {
             if entry.pending_reply.as_deref() == Some(reply) {
                 entry.pending_reply = None;
+                entry.sent_with = None;
+                entry.updated_at = now.to_rfc3339();
+            }
+        }
+    });
+}
+
+/// A send of `reply` with `message` did not settle: the server may have the
+/// turn. It goes again with the same message, so the turn number keeps one
+/// pair. Nothing changes when a newer reply took its place or a message is
+/// noted already; waits at most `wait` for the lock.
+fn note_unsettled_send_at(
+    path: &Path,
+    now: DateTime<Utc>,
+    session: &str,
+    reply: &str,
+    message: &str,
+    wait: Duration,
+) {
+    let _ = with_state_within(path, now, Some(wait), |state| {
+        if let Some(entry) = state.sessions.get_mut(session) {
+            if entry.pending_reply.as_deref() == Some(reply) && entry.sent_with.is_none() {
+                entry.sent_with = Some(prefix_within_bytes(message, MAX_KEPT_BYTES).to_string());
                 entry.updated_at = now.to_rfc3339();
             }
         }
@@ -304,7 +349,7 @@ pub fn take_reply(session: &str) -> Option<(String, u32)> {
 
 /// The reply the person's new message answers, if one is waiting, left in
 /// place until [`settle_reply`].
-pub fn peek_reply(session: &str) -> Option<(String, u32)> {
+pub fn peek_reply(session: &str) -> Option<KeptReply> {
     state_path().and_then(|path| peek_reply_at(&path, Utc::now(), session))
 }
 
@@ -312,6 +357,14 @@ pub fn peek_reply(session: &str) -> Option<(String, u32)> {
 pub fn settle_reply(session: &str, reply: &str, wait: Duration) {
     if let Some(path) = state_path() {
         settle_reply_at(&path, Utc::now(), session, reply, wait);
+    }
+}
+
+/// A send of the reply [`peek_reply`] gave, with `message`, did not settle:
+/// see [`note_unsettled_send_at`].
+pub fn note_unsettled_send(session: &str, reply: &str, message: &str, wait: Duration) {
+    if let Some(path) = state_path() {
+        note_unsettled_send_at(&path, Utc::now(), session, reply, message, wait);
     }
 }
 
@@ -533,6 +586,51 @@ mod tests {
         (dir, path)
     }
 
+    /// A send that did not settle is noted with the message it went with,
+    /// the first one only and only for its own reply; the note goes with
+    /// the reply (settled, taken, or a newer reply kept in its place).
+    #[test]
+    fn a_send_that_did_not_settle_goes_again_with_its_first_message() {
+        let (_dir, path) = state_file();
+        let wait = Duration::from_millis(100);
+        let sent_with = |path: &Path| {
+            let state: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            state["sessions"]["s1"].get("sent_with").cloned()
+        };
+        remember_reply_at(&path, at(0), "s1", "I used spaces.", None);
+        note_unsettled_send_at(&path, at(0), "s1", "Another reply.", "Use tabs.", wait);
+        assert_eq!(sent_with(&path), None, "another reply's send was noted");
+        note_unsettled_send_at(&path, at(0), "s1", "I used spaces.", "Why spaces?", wait);
+        note_unsettled_send_at(&path, at(0), "s1", "I used spaces.", "Use tabs.", wait);
+        assert_eq!(
+            peek_reply_at(&path, at(0), "s1"),
+            Some(KeptReply {
+                reply: "I used spaces.".to_string(),
+                turn_number: 1,
+                sent_with: Some("Why spaces?".to_string()),
+            })
+        );
+        settle_reply_at(&path, at(0), "s1", "I used spaces.", wait);
+        assert_eq!(peek_reply_at(&path, at(0), "s1"), None);
+        assert_eq!(sent_with(&path), None, "a settled send left its note");
+
+        remember_reply_at(&path, at(1), "s1", "Switched to tabs.", None);
+        note_unsettled_send_at(&path, at(1), "s1", "Switched to tabs.", "Why?", wait);
+        remember_reply_at(&path, at(1), "s1", "Tabs everywhere now.", None);
+        assert_eq!(
+            peek_reply_at(&path, at(1), "s1").and_then(|kept| kept.sent_with),
+            None,
+            "a newer reply took the older one's note"
+        );
+
+        note_unsettled_send_at(&path, at(1), "s1", "Tabs everywhere now.", "Good.", wait);
+        assert_eq!(
+            take_reply_at(&path, at(1), "s1"),
+            Some(("Tabs everywhere now.".to_string(), 3))
+        );
+        assert_eq!(sent_with(&path), None, "a taken reply left its note");
+    }
+
     #[test]
     fn only_a_server_that_has_the_turn_or_refused_it_for_good_answered() {
         use reqwest::StatusCode;
@@ -596,7 +694,14 @@ mod tests {
         assert_eq!(peek_reply_at(&path, at(0), "s1"), None);
         remember_reply_at(&path, at(0), "s1", "I used spaces.", None);
         let peeked = peek_reply_at(&path, at(0), "s1");
-        assert_eq!(peeked, Some(("I used spaces.".to_string(), 1)));
+        assert_eq!(
+            peeked,
+            Some(KeptReply {
+                reply: "I used spaces.".to_string(),
+                turn_number: 1,
+                sent_with: None,
+            })
+        );
         assert_eq!(
             peek_reply_at(&path, at(0), "s1"),
             peeked,
@@ -606,7 +711,11 @@ mod tests {
         settle_reply_at(&path, at(1), "s1", "I used spaces.", wait);
         assert_eq!(
             peek_reply_at(&path, at(1), "s1"),
-            Some(("Switched to tabs.".to_string(), 2))
+            Some(KeptReply {
+                reply: "Switched to tabs.".to_string(),
+                turn_number: 2,
+                sent_with: None,
+            })
         );
         settle_reply_at(&path, at(1), "s1", "Switched to tabs.", wait);
         assert_eq!(peek_reply_at(&path, at(1), "s1"), None);

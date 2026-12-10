@@ -283,6 +283,48 @@ fn a_slow_transcript_does_not_cost_the_prompt_the_context_it_fetched() {
     assert!(took < Duration::from_millis(3_500), "took {took:?}");
 }
 
+/// Round two: the transcript's own waits must not cost the prompt its
+/// context either. Another hook of this session (a Stop hook sending the
+/// last reply to a slow transcript endpoint) holds the session's drain lock.
+/// The prompt's transcript waits for that lock until shortly before the
+/// deadline; the API answers the context at once, and the prompt must get
+/// it. A wait that holds the hook's one runtime thread keeps the context's
+/// request from being made until the time for it has run out.
+#[test]
+fn a_transcript_drain_another_hook_holds_does_not_cost_the_prompt_its_context() {
+    use sha2::{Digest, Sha256};
+    let home = tempfile::tempdir().unwrap();
+    let api_url = quick_api("[DEADLINE_PROBE] context from the API");
+    let state = home.path().join(".contextstream/transcript-hook-state");
+    std::fs::create_dir_all(&state).unwrap();
+    let key = hex::encode(Sha256::digest(b"deadline-session"));
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state.join(format!("{key}.drain.lock")))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    // Held while the hook runs: its deadline ends it whatever it waits for.
+    let (output, took) = prompt(home.path(), &api_url, &[]);
+    drop(lock);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let answer = printed(&output);
+    let context = answer["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no context after {took:?}: {answer}"));
+    assert!(
+        context.contains("[DEADLINE_PROBE]"),
+        "the API answered at once, and the prompt got the fallback after {took:?} while the transcript waited for its lock:\n{context}"
+    );
+    assert!(took < Duration::from_millis(3_500), "took {took:?}");
+}
+
 /// The hook records what it shows before it prints it: the standing lines
 /// (shown once per window), the notices a mid-run poll must not repeat, the
 /// credit notice ("told once"). Here the record of the standing lines is

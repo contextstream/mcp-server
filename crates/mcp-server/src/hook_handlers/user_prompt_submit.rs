@@ -897,7 +897,9 @@ pub async fn handle() -> Result<()> {
     // Coaching loop: the reply the Stop hook kept is answered by this prompt.
     // Sent alongside the context fetch so the prompt path does not wait on it.
     // The reply is cleared once the server has it: a send that was cut leaves
-    // it for the next prompt.
+    // it for the next prompt, and it goes again as the same turn with the
+    // message it was first sent with (noted before the process ends, as the
+    // server may have it).
     let coaching_fut = async {
         if !super::coaching_turn::enabled() || config.api_key.is_empty() {
             return;
@@ -913,9 +915,36 @@ pub async fn handle() -> Result<()> {
         else {
             return;
         };
-        let Some((reply, turn_number)) = super::coaching_turn::peek_reply(&session) else {
+        let Some(super::coaching_turn::KeptReply {
+            reply,
+            turn_number,
+            sent_with,
+        }) = super::coaching_turn::peek_reply(&session)
+        else {
             return;
         };
+        let first_send = sent_with.is_none();
+        let message = sent_with.unwrap_or_else(|| prompt.to_string());
+        let unsettled = Arc::new(Mutex::new(first_send.then(|| message.clone())));
+        if first_send {
+            let unsettled = unsettled.clone();
+            let session = session.clone();
+            let reply = reply.clone();
+            answer::wait_before_ending(Arc::new(move || {
+                let message = unsettled
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                if let Some(message) = message {
+                    super::coaching_turn::note_unsettled_send(
+                        &session,
+                        &reply,
+                        &message,
+                        RECORD_LOCK_WAIT,
+                    );
+                }
+            }));
+        }
         let sent = until_answer(
             deadline,
             super::coaching_turn::send(
@@ -928,7 +957,7 @@ pub async fn handle() -> Result<()> {
                 &super::coaching_turn::Turn {
                     session_id: &session,
                     turn_number,
-                    user_message: prompt,
+                    user_message: &message,
                     assistant_message: &reply,
                 },
             ),
@@ -937,6 +966,10 @@ pub async fn handle() -> Result<()> {
         // The lock wait holds the runtime's one thread: it ends before the
         // answer, and a reply not cleared is sent again with the next prompt.
         if sent == Some(true) {
+            unsettled
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
             super::coaching_turn::settle_reply(
                 &session,
                 &reply,

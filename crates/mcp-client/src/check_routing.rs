@@ -89,7 +89,9 @@ const FORMATTERS: &[&[&str]] = &[
 /// takes no options. The check is that command: it is matched, routed and
 /// sent to the hosted runner without the wrapper, which has no queue to wait
 /// in there and which the service would not take; where the line runs here,
-/// it runs as typed, so it waits for its slot.
+/// it runs as typed, so it waits for its slot. Only a wrapper that is a
+/// program on `PATH` is read past ([`without_queue_wrapper_in`]): a line with
+/// any other word of that name is the person's shell's, as it always was.
 pub const LOCAL_QUEUE_WRAPPERS: &[&str] = &["pool-heavy"];
 
 /// Whether the switch asks for every supported check to go to the hosted runner.
@@ -165,27 +167,66 @@ fn is_assignment(word: &str) -> bool {
     })
 }
 
+/// What makes the shell read a blank as part of a word, or a word as
+/// something else: a quote, an escape, a substitution, a subshell.
+const NOT_PLAIN: &[char] = &['\'', '"', '\\', '`', '$', '(', ')'];
+
 /// The local queue wrapper ([`LOCAL_QUEUE_WRAPPERS`]) in front of a line's
 /// check, after its assignments, when what follows it is a command: it runs
 /// its first word as a program, so an option or an assignment there is not.
+/// The words up to it and the wrapper itself are plain: a quote, an escape or
+/// a substitution among them can make it part of another word
+/// (`FOO="a pool-heavy b" cargo test` sets FOO to `a pool-heavy b`).
 fn queue_wrapper(line: &str) -> Option<&str> {
-    let mut words = check_of(line)
-        .1
+    let check = check_of(line).1;
+    let mut words = check
         .split_whitespace()
         .skip_while(|word| is_assignment(word));
     let wrapper = words
         .next()
         .filter(|word| LOCAL_QUEUE_WRAPPERS.contains(&program_name(word)))?;
+    // The wrapper is a slice of the check: what stands before it, and it.
+    let through = wrapper.as_ptr() as usize + wrapper.len() - check.as_ptr() as usize;
+    if check[..through].contains(NOT_PLAIN) {
+        return None;
+    }
     words
         .next()
         .is_none_or(|next| !next.starts_with('-') && !is_assignment(next))
         .then_some(wrapper)
 }
 
+/// Whether the local queue wrapper in front of a line's check is a program
+/// found from `cwd` (after the line's own `cd`) with `path_var`, as
+/// [`installed_in`] finds one. One that is not may be a person's own shell
+/// function or alias of that name, or nothing at all: what it does cannot be
+/// told here.
+pub fn queue_wrapper_found(line: &str, cwd: &Path, path_var: Option<&std::ffi::OsStr>) -> bool {
+    let folder = check_of(line).0.map(|folder| cwd.join(folder));
+    let run_in = folder.as_deref().unwrap_or(cwd);
+    queue_wrapper(line).is_some_and(|wrapper| installed_in(wrapper, run_in, path_var))
+}
+
+/// [`without_queue_wrapper`] where the wrapper is found
+/// ([`queue_wrapper_found`]); where it is not, the line as typed, read as it
+/// was before wrappers were read past: it is the person's shell's to run.
+pub fn without_queue_wrapper_in<'a>(
+    line: &'a str,
+    cwd: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Cow<'a, str> {
+    if queue_wrapper_found(line, cwd, path_var) {
+        without_queue_wrapper(line)
+    } else {
+        Cow::Borrowed(line)
+    }
+}
+
 /// The line as the hosted runner is to be sent it, and as its hints are
 /// matched: without the local queue wrapper in front of its check
 /// (`cd api && pool-heavy cargo test` is `cd api && cargo test`). Any other
-/// line is returned as it is.
+/// line is returned as it is. Where the line comes from a shell, see
+/// [`without_queue_wrapper_in`].
 pub fn without_queue_wrapper(line: &str) -> Cow<'_, str> {
     let Some(wrapper) = queue_wrapper(line) else {
         return Cow::Borrowed(line);
@@ -1096,6 +1137,50 @@ mod tests {
             // Read as it was before wrappers were read past.
             assert_eq!(program(line), Some(first), "{line:?}");
         }
+    }
+
+    /// A line comes from a shell, which runs the wrapper by name or by path.
+    /// Only a wrapper that is a program found there is read past; any other
+    /// (a person's own function or alias of that name, or none) leaves the
+    /// line as typed, as it was before wrappers were read past.
+    #[test]
+    fn only_a_wrapper_found_on_path_is_read_past() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(repo.join("tools")).unwrap();
+        let path_var = std::env::join_paths([&bin]).unwrap();
+        let read = |line: &str| without_queue_wrapper_in(line, &repo, Some(&path_var)).into_owned();
+        let absolute = format!("{}/pool-heavy cargo test", bin.display());
+        let lines = [
+            "pool-heavy cargo test",
+            "cd tools && ./pool-heavy cargo test",
+            absolute.as_str(),
+        ];
+
+        // Nowhere: each is as typed.
+        for line in lines {
+            assert_eq!(read(line), line);
+            assert!(!queue_wrapper_found(line, &repo, Some(&path_var)), "{line}");
+        }
+        assert_eq!(
+            without_queue_wrapper_in("pool-heavy cargo test", &repo, None),
+            "pool-heavy cargo test"
+        );
+
+        // On PATH, by its path, and in the folder the line changes to.
+        std::fs::write(bin.join("pool-heavy"), "").unwrap();
+        std::fs::write(repo.join("tools/pool-heavy"), "").unwrap();
+        assert_eq!(read(lines[0]), "cargo test");
+        assert_eq!(read(lines[1]), "cd tools && cargo test");
+        assert_eq!(read(lines[2]), "cargo test");
+        // A line with no wrapper, found or not, is as typed.
+        assert_eq!(read("cargo test -p api"), "cargo test -p api");
+        assert_eq!(
+            read(r#"FOO="a pool-heavy b" cargo test"#),
+            r#"FOO="a pool-heavy b" cargo test"#
+        );
     }
 
     /// A queued check needs its wrapper and its program here, and its build

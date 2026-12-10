@@ -11,9 +11,11 @@
 //! answers with the call's own input, its `command` replaced by
 //! `'<this binary>' run --tool <name> -- '<the command as typed>'`.
 //! A check behind a local queue wrapper (`pool-heavy cargo test`,
-//! `check_routing::LOCAL_QUEUE_WRAPPERS`) is matched as the check it runs and
-//! handed over as typed: `run` sends the check without the wrapper, and where
-//! it runs here it waits for its slot.
+//! `check_routing::LOCAL_QUEUE_WRAPPERS`) that is a program on `PATH` is
+//! matched as the check it runs and handed over as typed: `run` sends the
+//! check without the wrapper, and where it runs here it waits for its slot.
+//! Any other word of that name (a person's own function or alias) is left to
+//! the person's shell, as it always was.
 //! The hook makes no network call and gives no permission decision, so what
 //! the editor would have asked about the original command it asks about the
 //! changed one, which it shows.
@@ -21,6 +23,7 @@
 use mcp_client::check_routing;
 use mcp_client::command_hints::{self, shell_quote};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::path::Path;
 
 /// What the hook says to the editor about the model of the change.
@@ -59,9 +62,14 @@ pub fn routed_bash(tool_input: &Value, cwd: &str) -> Rewrite {
     let Some((cache, binary)) = read() else {
         return Rewrite::default();
     };
-    rewrite_routed(tool_input, &binary.to_string_lossy(), &cache, &|check| {
-        check_routing::route(check, Path::new(cwd)).is_hosted()
-    })
+    let path_var = std::env::var_os("PATH");
+    rewrite_routed(
+        tool_input,
+        &binary.to_string_lossy(),
+        &cache,
+        &|check| check_routing::route(check, Path::new(cwd)).is_hosted(),
+        &|line| check_routing::queue_wrapper_found(line, Path::new(cwd), path_var.as_deref()),
+    )
 }
 
 /// Every check a tool takes goes to it: what the hook did before it asked
@@ -72,17 +80,19 @@ fn rewrite_with_cache(
     binary: &str,
     cache: &command_hints::Cache,
 ) -> Option<Value> {
-    rewrite_routed(tool_input, binary, cache, &|_| true).output
+    rewrite_routed(tool_input, binary, cache, &|_| true, &|_| true).output
 }
 
 /// Hand the checks of the line to `run` that a tool takes and `hosted` says
 /// belong on the hosted runner; the others stay as typed and are named in
-/// [`Rewrite::kept_here`].
+/// [`Rewrite::kept_here`]. `wrapper_found` says whether the local queue
+/// wrapper in front of a check is a program found here ([`hinted`]).
 fn rewrite_routed(
     tool_input: &Value,
     binary: &str,
     cache: &command_hints::Cache,
     hosted: &dyn Fn(&str) -> bool,
+    wrapper_found: &dyn Fn(&str) -> bool,
 ) -> Rewrite {
     let mut rewrite = Rewrite::default();
     let Some(command) = tool_input.get("command").and_then(Value::as_str) else {
@@ -98,7 +108,7 @@ fn rewrite_routed(
         return rewrite;
     }
     // The hints are of the check: one behind a local queue wrapper is matched without it.
-    if let Some(tool) = cache.tool_for(&check_routing::without_queue_wrapper(command)) {
+    if let Some(tool) = cache.tool_for(&hinted(command, wrapper_found)) {
         if hosted(command) {
             rewrite.output = wrap(tool_input, binary, &tool.name, command);
         } else {
@@ -106,12 +116,30 @@ fn rewrite_routed(
         }
         return rewrite;
     }
-    if let Some(rewritten) =
-        rewrite_wrapped_command(command, &prefix, cache, hosted, &mut rewrite.kept_here)
-    {
+    if let Some(rewritten) = rewrite_wrapped_command(
+        command,
+        &prefix,
+        cache,
+        hosted,
+        wrapper_found,
+        &mut rewrite.kept_here,
+    ) {
         rewrite.output = Some(build_rewrite_output(tool_input, rewritten));
     }
     rewrite
+}
+
+/// The line a tool's hints are matched against: without the local queue
+/// wrapper in front of its check when that wrapper is a program found here
+/// (`check_routing::queue_wrapper_found`), else as typed. A wrapper that is
+/// not (a person's own shell function or alias of that name, or none) is
+/// left to the person's shell, which the line then runs in as it always did.
+fn hinted<'a>(line: &'a str, wrapper_found: &dyn Fn(&str) -> bool) -> Cow<'a, str> {
+    if wrapper_found(line) {
+        check_routing::without_queue_wrapper(line)
+    } else {
+        Cow::Borrowed(line)
+    }
 }
 
 /// The hook's answer that replaces `command` in `tool_input` with `run` of it.
@@ -616,6 +644,7 @@ fn rewrite_wrapped_command(
     prefix: &str,
     cache: &command_hints::Cache,
     hosted: &dyn Fn(&str) -> bool,
+    wrapper_found: &dyn Fn(&str) -> bool,
     kept_here: &mut Vec<String>,
 ) -> Option<String> {
     let tokens = tokenize_shell(command)?;
@@ -708,7 +737,7 @@ fn rewrite_wrapped_command(
         if candidate.is_empty() {
             continue;
         }
-        if let Some(tool) = cache.tool_for(&check_routing::without_queue_wrapper(candidate)) {
+        if let Some(tool) = cache.tool_for(&hinted(candidate, wrapper_found)) {
             if !hosted(candidate) {
                 kept_here.push(candidate.to_string());
                 continue;
@@ -859,14 +888,20 @@ mod tests {
         let hosted = |check: &str| check.contains("cargo test");
 
         // A line whose only check stays here is not changed at all.
-        let kept = rewrite_routed(&input("cargo clippy --workspace"), bin, &cache, &hosted);
+        let kept = rewrite_routed(
+            &input("cargo clippy --workspace"),
+            bin,
+            &cache,
+            &hosted,
+            &|_| true,
+        );
         assert_eq!(kept.output, None);
         assert_eq!(kept.kept_here, vec!["cargo clippy --workspace".to_string()]);
 
         // A line with both: only the check that goes there is wrapped, and
         // chaining with `&&` or `;` is no obstacle.
         let line = "sed -i s/a/b/ src/lib.rs && cargo clippy --workspace; cargo test -p api 2>&1 | tail -5";
-        let mixed = rewrite_routed(&input(line), bin, &cache, &hosted);
+        let mixed = rewrite_routed(&input(line), bin, &cache, &hosted, &|_| true);
         assert_eq!(
             mixed.output.as_ref().unwrap()["hookSpecificOutput"]["updatedInput"]["command"],
             format!(
@@ -879,7 +914,13 @@ mod tests {
         );
 
         // Nothing a tool takes: nothing sent, nothing kept.
-        let none = rewrite_routed(&input("ls -la && git status"), bin, &cache, &hosted);
+        let none = rewrite_routed(
+            &input("ls -la && git status"),
+            bin,
+            &cache,
+            &hosted,
+            &|_| true,
+        );
         assert_eq!(none, Rewrite::default());
 
         // The switch on the line still keeps everything as typed, and is not timed as a check.
@@ -887,6 +928,7 @@ mod tests {
             &input("CONTEXTSTREAM_HOSTED_TOOLS=off cargo test -p api"),
             bin,
             &cache,
+            &|_| true,
             &|_| true,
         );
         assert_eq!(off, Rewrite::default());
@@ -909,8 +951,10 @@ mod tests {
             asked.borrow_mut().push(check.to_string());
             !check.contains("clippy")
         };
-        let routed =
-            |command: &str| rewrite_routed(&json!({"command": command}), bin, &cache, &hosted);
+        let found = |_: &str| true;
+        let routed = |command: &str| {
+            rewrite_routed(&json!({"command": command}), bin, &cache, &hosted, &found)
+        };
 
         for (line, expected) in [
             (
@@ -978,11 +1022,52 @@ mod tests {
             "CONTEXTSTREAM_HOSTED_TOOLS=off pool-heavy cargo test -p api",
         ] {
             assert_eq!(
-                rewrite_routed(&json!({"command": line}), bin, &cache, &|_| true),
+                rewrite_routed(&json!({"command": line}), bin, &cache, &|_| true, &|_| true),
                 Rewrite::default(),
                 "{line}"
             );
         }
+    }
+
+    /// A wrapper that is no program found here (a person's own shell function
+    /// or alias of that name, or none at all) is left to the person's shell:
+    /// the line is matched as typed, as it was before wrappers were read
+    /// past, so it is neither handed over nor kept here and timed.
+    #[test]
+    fn a_line_whose_wrapper_is_not_found_here_is_left_as_typed() {
+        let cache = test_cache();
+        let bin = "/usr/local/bin/contextstream-mcp";
+        let asked = std::cell::RefCell::new(Vec::new());
+        let hosted = |check: &str| {
+            asked.borrow_mut().push(check.to_string());
+            true
+        };
+        for line in [
+            "pool-heavy cargo test --locked -p api",
+            "RUSTFLAGS=-Dwarnings pool-heavy cargo check --workspace",
+            "cd crates/api && pool-heavy cargo test -p api 2>&1 | tail -5",
+            "git status && pool-heavy cargo clippy --workspace",
+        ] {
+            assert_eq!(
+                rewrite_routed(&json!({"command": line}), bin, &cache, &hosted, &|_| false),
+                Rewrite::default(),
+                "{line}"
+            );
+        }
+        assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+        // A word of that name inside a quoted value is no wrapper: the line is the bare check's.
+        let quoted = r#"FOO="a pool-heavy b" cargo test -p api"#;
+        let found = |_: &str| true;
+        let rewrite = rewrite_routed(&json!({"command": quoted}), bin, &cache, &found, &found);
+        assert_eq!(
+            rewrite
+                .output
+                .as_ref()
+                .map(|out| out["hookSpecificOutput"]["updatedInput"]["command"].clone()),
+            Some(Value::String(format!(
+                "'{bin}' run --tool 'check' -- '{quoted}'"
+            )))
+        );
     }
 
     #[test]

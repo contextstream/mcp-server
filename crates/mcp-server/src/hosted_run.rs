@@ -2417,6 +2417,36 @@ mod tests {
         );
     }
 
+    /// A named wrapper is read past only in front of a step's command, as the hook and `run` read
+    /// one: a name listed beside it that stands after it (a check's own program, `cargo`) is that
+    /// command. Read past too, `queue-slot cargo clippy` would need a `clippy` program here, and
+    /// a declined check would end unrun.
+    #[test]
+    fn only_the_wrapper_in_front_of_a_step_is_read_past() {
+        let folder = tempfile::tempdir().unwrap();
+        let bin = folder.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for name in ["queue-slot", "cargo", "tail"] {
+            std::fs::write(bin.join(name), "").unwrap();
+        }
+        let path_var = std::env::join_paths([&bin]).unwrap();
+        let named = check_routing::queue_wrappers(Some("cargo,queue-slot"));
+        let missing = |line: &str| missing_program_in(line, &named, Some(path_var.as_os_str()));
+        for line in [
+            "queue-slot cargo clippy --workspace",
+            "RUSTFLAGS=-Dwarnings queue-slot cargo clippy --workspace",
+            "cd crates/x && queue-slot cargo check -p api 2>&1 | tail -5",
+            "queue-slot cargo build && queue-slot cargo nextest run",
+        ] {
+            assert_eq!(missing(line), None, "{line:?}");
+        }
+        // The wrapper in front is still read past to the program it runs.
+        assert_eq!(
+            missing("queue-slot absent clippy"),
+            Some("absent".to_string())
+        );
+    }
+
     #[test]
     fn the_ran_line_names_no_host() {
         let line =

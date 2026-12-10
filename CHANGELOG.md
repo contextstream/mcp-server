@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.162
+
+- **The setup wizard's Remote checks step says what you get, one recorded number, the price and where to change it.** The step now reads "Your agent's builds, tests and type checks run on a machine kept for your account, not on this one." Under it are one recorded run with its date ("Recorded December 5, 2026: four agents each ran cargo check on Ruff (49 crates) at the same time, with an edit of their own. The last finished in 13.78 s."), `Watch it run: https://contextstream.io/machinestream`, the price as the service gives it, your credits, and "Change it any time: contextstream-mcp remote-checks off, or Settings → Profile in the app." It no longer promises "a fraction of the time".
+- **A wizard step's sentence wraps between words.** On an 80-column terminal a sentence longer than the card was cut in the middle of a word. Every step's sentence now wraps behind the gutter, and the Remote checks step fits 80 columns.
+- **`contextstream-mcp remote-checks status` no longer calls remote checks free.** The price line ends "Exact repeats and checks that run on your machine are not charged." An account the service does not charge reads "Remote checks are included with this account." where it read "Remote checks are free for this account.", and an answer that carries no price reads "Remote checks use Context Credits by run time." instead of being read as a price of nothing.
+
 ## 1.0.161
 
 - **`contextstream-mcp run` keeps trying to join a remote run whose stream broke, for as long as the service keeps it.** When the stream of a kept run broke, the client asked to join it again twice, at once and two seconds later. If the remote machine could not answer in those two seconds, as when it was busy swapping during a large build, the call ended with `the run could not be joined again`, while the run went on remotely with nobody to take its result. The client now asks at 0, 2, 5, 10, 15, 25, 35 and 45 seconds after the break, within the 50 seconds the service keeps a run, and stops at once when the service says it no longer has the run. When no try joins, the reason names the last answer and how many tries were made, for example `the worker answered 502 (8 tries in 45 s)`.

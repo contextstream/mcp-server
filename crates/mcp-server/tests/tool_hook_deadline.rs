@@ -703,6 +703,16 @@ fn prompt_state(home: &Path, cwd: &Path, entry: Value) {
     );
 }
 
+/// The folder `cwd` recorded as indexed on this machine.
+fn indexed(home: &Path, cwd: &Path) {
+    write_json(
+        &home.join(".contextstream/indexed-projects.json"),
+        &json!({ "projects": { cwd.to_str().unwrap(): {
+            "indexed_at": chrono::Utc::now().to_rfc3339(),
+        } } }),
+    );
+}
+
 /// The session state file the mid-run notices keep for the host session
 /// `session` under `home`.
 fn mid_run_state(home: &Path, session: &str) -> PathBuf {
@@ -880,5 +890,99 @@ fn the_deadlines_allow_of_the_context_call_clears_the_requirement() {
     assert_eq!(
         state["workspaces"][repo.to_str().unwrap()]["require_context"],
         json!(false)
+    );
+}
+
+/// A reminder shown at most once per session (before a skill is shared)
+/// was claimed before the answer was printed: an answer never printed used
+/// it up unseen.
+#[test]
+fn a_once_per_session_reminder_the_hook_did_not_print_is_shown_with_a_later_call() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = work_folder(home.path());
+    let api_url = quick_api();
+    let call = claude_call(
+        &cwd,
+        "share-session",
+        "mcp__contextstream__skill",
+        json!({ "action": "share", "skill_id": "deploy-checklist", "scope": "team" }),
+    );
+    cut_before_print(home.path(), &cwd, &api_url, &call);
+    let ran = answered(home.path(), &cwd, &api_url, &call);
+    assert!(
+        ran.stdout.contains("Team skill sharing reminder"),
+        "the reminder the first hook never printed is used up: {:?}",
+        ran.stdout
+    );
+    let ran = answered(home.path(), &cwd, &api_url, &call);
+    assert_eq!(ran.answer(), json!({}), "shown twice in a session");
+}
+
+/// An API whose impact analysis finds three modules a change to any file
+/// affects; everything else is answered at once with an empty success.
+fn impact_api() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or_default();
+                let body = if path.contains("/graph/impact-analysis") {
+                    json!({ "data": {
+                        "directly_affected": 3,
+                        "affected_modules": ["billing", "orders", "api"],
+                        "risk_level": "High",
+                    } })
+                } else {
+                    json!({ "data": {} })
+                }
+                .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    url
+}
+
+/// The edit safety card for a file is shown once per session; it was
+/// claimed before the answer was printed.
+#[test]
+fn an_edit_safety_card_the_hook_did_not_print_is_shown_with_a_later_edit() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = bound_checkout(home.path());
+    indexed(home.path(), &repo);
+    let api_url = impact_api();
+    let call = claude_call(
+        &repo,
+        "card-session",
+        "Edit",
+        json!({
+            "file_path": repo.join("lib.rs"),
+            "old_string": "pub fn ready() {}",
+            "new_string": "pub fn ready() -> bool { true }",
+        }),
+    );
+    cut_before_print(home.path(), &repo, &api_url, &call);
+    let ran = answered(home.path(), &repo, &api_url, &call);
+    assert!(
+        ran.stdout.contains("[EDIT_SAFETY_CARD] lib.rs"),
+        "the card the first hook never printed is used up: {:?}",
+        ran.stdout
+    );
+    let ran = answered(home.path(), &repo, &api_url, &call);
+    assert!(
+        !ran.stdout.contains("[EDIT_SAFETY_CARD]"),
+        "shown twice in a session: {:?}",
+        ran.stdout
     );
 }

@@ -2364,7 +2364,7 @@ mod tests {
         let path_var = std::env::join_paths([&bin]).unwrap();
         let missing = |line: &str| missing_program_in(line, Some(path_var.as_os_str()));
         for line in [
-            "pool-heavy absent test --locked -p vecpg",
+            "pool-heavy absent test --locked -p api",
             "FOO=1 pool-heavy absent test",
             "pool-heavy timeout 560 absent test",
             "cd crates/x && pool-heavy absent test 2>&1 | tail -5",

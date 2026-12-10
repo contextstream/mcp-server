@@ -1036,11 +1036,11 @@ mod tests {
     #[test]
     fn a_check_behind_a_local_queue_wrapper_is_read_as_the_check_it_runs() {
         assert_eq!(
-            program("pool-heavy cargo test --locked -p vecpg"),
+            program("pool-heavy cargo test --locked -p api"),
             Some("cargo")
         );
         assert_eq!(
-            family("pool-heavy cargo test --locked -p vecpg").as_deref(),
+            family("pool-heavy cargo test --locked -p api").as_deref(),
             Some("cargo test")
         );
         assert_eq!(
@@ -1078,8 +1078,8 @@ mod tests {
     fn the_hosted_runner_is_sent_the_check_without_its_queue_wrapper() {
         for (line, sent) in [
             (
-                "pool-heavy cargo test --locked -p vecpg",
-                "cargo test --locked -p vecpg",
+                "pool-heavy cargo test --locked -p api",
+                "cargo test --locked -p api",
             ),
             (
                 "cd crates/api && FOO=1 /usr/local/bin/pool-heavy \ttimeout 560 cargo test -p api 2>&1 | tail -5",
@@ -1089,7 +1089,7 @@ mod tests {
             assert_eq!(without_queue_wrapper(line), sent, "{line}");
         }
         for line in [
-            "cargo test --locked -p vecpg",
+            "cargo test --locked -p api",
             "timeout 560 pool-heavy go test ./tests/integration",
             "pool-heavy FOO=1 cargo test",
             "pool-heavy -n 2 cargo test",
@@ -1216,7 +1216,7 @@ mod tests {
                 now,
             )
         };
-        let queued = "pool-heavy cargo test --locked -p vecpg";
+        let queued = "pool-heavy cargo test --locked -p api";
 
         // The wrapper is here and cargo is not: the check cannot run here.
         assert!(!evidence(&Store::default(), queued).installed);
@@ -1242,7 +1242,7 @@ mod tests {
             decide(&evidence(&store, queued)),
             Route::Hosted(Why::SlowHere)
         );
-        let bare = evidence(&store, "cargo test --locked -p vecpg");
+        let bare = evidence(&store, "cargo test --locked -p api");
         assert_eq!(bare.here, None, "the bare line is timed on its own");
         assert_eq!(decide(&bare), Route::Hosted(Why::FamilySlowHere));
     }

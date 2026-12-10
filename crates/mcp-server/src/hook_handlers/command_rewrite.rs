@@ -958,8 +958,8 @@ mod tests {
 
         for (line, expected) in [
             (
-                "pool-heavy cargo test --locked -p vecpg",
-                run("pool-heavy cargo test --locked -p vecpg"),
+                "pool-heavy cargo test --locked -p api",
+                run("pool-heavy cargo test --locked -p api"),
             ),
             (
                 "/usr/local/bin/pool-heavy cargo test -p api 2>&1 | tail -5",

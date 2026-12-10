@@ -1,32 +1,310 @@
 //! The flow of `run --tests-here`: read the line, make the call (once more when what came back was
 //! broken), then run the executables.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use mcp_client::command_hints;
+
+use super::super::{
+    conclude, now_unix_ms, status_code, try_remote, write_remote_receipt, write_stderr_line,
+    RemoteRunReceipt, NOT_RUN_EXIT,
+};
+use super::bound;
+use super::line::TestLine;
+use super::store::Store;
+use super::taking::{Host, Taken, Taking, Verdict};
+use super::{here_as_typed, RUNNING};
 
 /// Run `command`, a `cargo test` line, with its tests compiled remotely and run here.
 pub(super) async fn tests_here(tool: Option<String>, command: String, verbose: bool) -> i32 {
-    let _ = (tool, verbose);
     let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-    super::here_as_typed(&command, &cwd, "take-back is not built yet".to_string(), false)
+    let here = |reason: String, shown: bool| here_as_typed(&command, &cwd, reason, shown);
+    let line = match TestLine::read(&command) {
+        Ok(line) => line,
+        Err(why) => return here(why, false),
+    };
+    if command_hints::off_in_env() || command_hints::off_in_command(&command) {
+        return here(
+            format!("hosted tools are off ({}=off)", command_hints::ENV_SWITCH),
+            false,
+        );
+    }
+    let host = match Host::here() {
+        Ok(host) => host,
+        Err(why) => return here(why, false),
+    };
+    let Some(root) = checkout_root(&cwd) else {
+        return here("this folder is in no git checkout".to_string(), false);
+    };
+    let store = match Store::open(&root) {
+        Ok(store) => store,
+        Err(why) => return here(why, false),
+    };
+    let mut asked_again = false;
+    loop {
+        let mut taking = Taking::new(host.clone(), store.have(), store.dir().to_path_buf());
+        let (remote, shown) = try_remote(
+            tool.as_deref(),
+            &line.remote,
+            &cwd,
+            verbose,
+            Some(&mut taking),
+        )
+        .await;
+        // The folder is let go of before the line runs here: another run in this checkout need
+        // not wait for that.
+        match taking.verdict(remote, shown) {
+            Verdict::Run(taken) => return run_taken(taken, &line, &root, store, &command, &cwd),
+            Verdict::Again(why) if !asked_again => {
+                write_stderr_line(&format!(
+                    "contextstream: {why}; asking the service once more"
+                ));
+                asked_again = true;
+            }
+            Verdict::Again(why) => {
+                drop(store);
+                return here(format!("{why}, the second time too"), true);
+            }
+            Verdict::Here(why, shown) => {
+                drop(store);
+                return here(why, shown);
+            }
+            Verdict::Failed(status, said, receipt) => {
+                drop(store);
+                return ended(&command, &cwd, receipt, &said, status);
+            }
+            Verdict::AsRun(remote, shown) => {
+                drop(store);
+                return conclude(remote, shown, command.clone(), cwd.clone(), Instant::now());
+            }
+        }
+    }
+}
+
+/// Run the executables a call brought back, in cargo's order.
+fn run_taken(
+    taken: Taken,
+    line: &TestLine,
+    root: &Path,
+    store: Store,
+    command: &str,
+    cwd: &Path,
+) -> i32 {
+    let names: BTreeSet<&str> = taken
+        .executables
+        .iter()
+        .map(|executable| executable.name.as_str())
+        .collect();
+    store.keep_only(&names);
+    let runs: Vec<(PathBuf, PathBuf)> = taken
+        .executables
+        .iter()
+        .map(|executable| {
+            (
+                store.dir().join(&executable.name),
+                package_folder(root, &executable.package),
+            )
+        })
+        .collect();
+    let mut missing: Vec<String> = Vec::new();
+    for library in runs
+        .iter()
+        .flat_map(|(executable, _)| bound::missing_libraries(executable))
+    {
+        if !missing.contains(&library) {
+            missing.push(library);
+        }
+    }
+    if !missing.is_empty() {
+        return not_run(command, cwd, &missing);
+    }
+    let bound_at = if runs.is_empty() || bound::resolves_to(&taken.tree_at, root) {
+        None
+    } else {
+        if let Err(why) = can_bind(&taken.tree_at, root, &runs) {
+            drop(store);
+            let advice = bound::advice(&taken.tree_at, root);
+            return here_as_typed(
+                command,
+                cwd,
+                format!(
+                    "the tests cannot run at the path they were built at: {why}; for them to run \
+                     here with no namespace, an administrator can run once: {advice}"
+                ),
+                taken.shown,
+            );
+        }
+        Some(taken.tree_at.as_path())
+    };
+    let started = Instant::now();
+    let mut exit = 0;
+    for (executable, folder) in &runs {
+        let mut run = match bound_at {
+            Some(at) => bound::command(at, root, folder, executable, &line.test_args),
+            None => {
+                let mut run = Command::new(executable);
+                run.args(&line.test_args).current_dir(folder);
+                run
+            }
+        };
+        run.envs(line.assignments.iter().map(|(name, value)| (name, value)))
+            .env("CARGO_MANIFEST_DIR", folder);
+        let status = run_one(run, executable);
+        if status != 0 {
+            if exit == 0 {
+                exit = status;
+            }
+            if !line.no_fail_fast {
+                break;
+            }
+        }
+    }
+    let said = last_line(taken.built, started.elapsed());
+    let receipt = RemoteRunReceipt {
+        written_at_ms: now_unix_ms(),
+        cwd: String::new(),
+        command: String::new(),
+        exit,
+        seconds: taken.built,
+        ran_seconds: None,
+        cached: false,
+        line: said.clone(),
+        ran_here_because: None,
+        hosted_output_shown: false,
+        kept_here: false,
+        not_run_because: None,
+    };
+    ended(command, cwd, Some(receipt), &said, exit)
+}
+
+/// Whether the executables can run with the checkout bound at `at`: the folders they need stay
+/// as they are, and the kernel lets this user enter the namespaces.
+fn can_bind(at: &Path, root: &Path, runs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    let cover = bound::cover_of(at)
+        .ok_or_else(|| format!("{} is not a path this client binds", at.display()))?;
+    let home = dirs::home_dir();
+    let temporary = std::env::temp_dir();
+    let mut kept: Vec<(&str, &Path)> = runs
+        .iter()
+        .map(|(_, folder)| ("the working folder", folder.as_path()))
+        .collect();
+    if let Some(home) = &home {
+        kept.push(("HOME", home.as_path()));
+    }
+    kept.push(("the temporary folder", temporary.as_path()));
+    if let Some(why) = bound::refusal(at, &cover, root, &kept) {
+        return Err(why);
+    }
+    let first = runs.first().map_or(root, |(_, folder)| folder.as_path());
+    bound::probe(at, root, first)
+}
+
+/// Run one executable, its streams this process's own, and return its exit status. A signal that
+/// ends this process reaches it ([`super::pass_on`]).
+fn run_one(mut run: Command, executable: &Path) -> i32 {
+    let mut child = match run.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            write_stderr_line(&format!(
+                "contextstream: {} could not be started ({error})",
+                executable.display()
+            ));
+            return 126;
+        }
+    };
+    RUNNING.store(child.id(), Ordering::SeqCst);
+    let status = child.wait();
+    RUNNING.store(0, Ordering::SeqCst);
+    match status {
+        Ok(status) => status_code(status),
+        Err(error) => {
+            write_stderr_line(&format!(
+                "contextstream: {} could not be waited for ({error})",
+                executable.display()
+            ));
+            126
+        }
+    }
+}
+
+/// The end of a call whose result is the command's: its receipt, then its last line.
+fn ended(
+    command: &str,
+    cwd: &Path,
+    receipt: Option<RemoteRunReceipt>,
+    said: &str,
+    status: i32,
+) -> i32 {
+    if let Some(mut receipt) = receipt {
+        receipt.cwd = cwd.to_string_lossy().to_string();
+        receipt.command = command.to_string();
+        write_remote_receipt(&receipt);
+    }
+    write_stderr_line(said);
+    status
+}
+
+/// End without running anything: the executables need libraries this machine does not have, and
+/// compiling the tests here would not give them any.
+fn not_run(command: &str, cwd: &Path, missing: &[String]) -> i32 {
+    let why = format!(
+        "the test executables need what this machine does not have: {}; install it, then run \
+         the line again",
+        missing.join(", ")
+    );
+    write_stderr_line(&format!("contextstream: not run: {why}"));
+    write_remote_receipt(&RemoteRunReceipt {
+        written_at_ms: now_unix_ms(),
+        cwd: cwd.to_string_lossy().to_string(),
+        command: command.to_string(),
+        exit: NOT_RUN_EXIT,
+        seconds: None,
+        ran_seconds: None,
+        cached: false,
+        line: format!("[not run: {why}; exit {NOT_RUN_EXIT}]"),
+        ran_here_because: None,
+        hosted_output_shown: true,
+        kept_here: false,
+        not_run_because: Some(why),
+    });
+    NOT_RUN_EXIT
 }
 
 /// The root of the checkout `cwd` is in, as git names it: the root the snapshot is taken from.
 fn checkout_root(cwd: &Path) -> Option<PathBuf> {
-    let _ = cwd;
-    None
+    let output = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let top = String::from_utf8(output.stdout).ok()?;
+    let top = top.trim_end_matches(['\n', '\r']);
+    (output.status.success() && !top.is_empty()).then(|| PathBuf::from(top))
 }
 
 /// The folder of a package, `package` being relative to the checkout's root.
 fn package_folder(root: &Path, package: &str) -> PathBuf {
-    let _ = package;
-    root.to_path_buf()
+    if package.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(package)
+    }
 }
 
 /// The last line: how long the build took on the service, and the tests here.
 fn last_line(built: Option<f64>, ran: Duration) -> String {
-    let _ = (built, ran);
-    String::new()
+    let ran = ran.as_secs_f64();
+    match built {
+        Some(built) => format!("[built remotely: {built:.1} s; ran here: {ran:.1} s]"),
+        None => format!("[built remotely; ran here: {ran:.1} s]"),
+    }
 }
 
 #[cfg(test)]

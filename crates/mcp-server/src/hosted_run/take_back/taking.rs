@@ -2,13 +2,14 @@
 //! the call's outcome comes to.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
-use mcp_client::frames::Event;
+use mcp_client::frames::{self, Event};
 use mcp_tools::domains::hosted_tools::{Driven, NoResult};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::super::{Remote, RemoteRunReceipt};
+use super::store::{self, Failure, Incoming};
 use super::TakeBack;
 
 /// The kind of file `run --tests-here` takes back.
@@ -25,13 +26,45 @@ impl Host {
     /// This machine: its target and the version of its C library, or why the service could not
     /// compare them with its own.
     pub fn here() -> Result<Self, String> {
-        Err("not read yet".to_string())
+        // SAFETY: glibc's own call: it takes nothing and returns its version, a static C string.
+        let glibc = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) };
+        Self::checked(
+            &format!("{}-unknown-linux-gnu", std::env::consts::ARCH),
+            &glibc.to_string_lossy(),
+        )
     }
 
-    /// `triple` and `glibc` when they are what the service compares.
+    /// `triple` and `glibc` when they are in the form the service compares: short plain words,
+    /// and the version a dotted number.
     fn checked(triple: &str, glibc: &str) -> Result<Self, String> {
-        let _ = (triple, glibc);
-        Err("not checked yet".to_string())
+        let plain = |word: &str| {
+            word.len() <= 64
+                && word
+                    .bytes()
+                    .next()
+                    .is_some_and(|first| first.is_ascii_alphanumeric())
+                && word.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-')
+                })
+        };
+        let dotted = glibc.split('.').count() <= 4
+            && glibc.split('.').all(|part| {
+                (1..=4).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
+            });
+        if !plain(triple) {
+            return Err(format!(
+                "this machine's target {triple:?} is not one the service compares"
+            ));
+        }
+        if !plain(glibc) || !dotted {
+            return Err(format!(
+                "this machine's C library gives its version as {glibc:?}, which the service does not compare"
+            ));
+        }
+        Ok(Self {
+            triple: triple.to_string(),
+            glibc: glibc.to_string(),
+        })
     }
 }
 
@@ -77,45 +110,379 @@ pub(super) struct Taking {
     host: Host,
     have: BTreeMap<String, String>,
     dir: PathBuf,
+    /// The executable whose frames are coming.
+    open: Option<Open>,
+    /// The executables that came whole or were here already, in cargo's order.
+    executables: Vec<Executable>,
+    /// The first thing that went wrong with them.
+    trouble: Option<Failure>,
+    /// The service's result frame.
+    result: Option<Value>,
+    /// The stream ended by itself before a result: it was cut.
+    cut: bool,
+    /// An executable began to come back: the run was over and its transfer under way.
+    began: bool,
+    /// Output of the call was shown.
+    wrote: bool,
+}
+
+/// An executable whose `artifact` frame came and whose end has not.
+struct Open {
+    announced: Announced,
+    /// Where its bytes go: none for one here already, or one that could not be begun.
+    incoming: Option<Incoming>,
 }
 
 impl Taking {
     /// A call from this `host`, with `have` in the take-back folder `dir`.
     pub fn new(host: Host, have: BTreeMap<String, String>, dir: PathBuf) -> Self {
-        Self { host, have, dir }
+        Self {
+            host,
+            have,
+            dir,
+            open: None,
+            executables: Vec::new(),
+            trouble: None,
+            result: None,
+            cut: false,
+            began: false,
+            wrote: false,
+        }
     }
 
-    /// What the call came to, `remote` being what `run` made of it.
+    /// What the call came to, `remote` being what `run` made of it and `shown` whether output
+    /// was shown before it did not run there.
     pub fn verdict(self, remote: Remote, shown: bool) -> Verdict {
-        let _ = (remote, &self.host, &self.have, &self.dir);
-        Verdict::Here("not judged yet".to_string(), shown)
+        match remote {
+            Remote::Stopped | Remote::OutOfCredits => Verdict::AsRun(remote, shown),
+            Remote::Here(None) => Verdict::Here(
+                "no hosted tool of this account takes the line".to_string(),
+                shown,
+            ),
+            // A call that passes its deadline while the executables come back ends 75: the run
+            // was over, and the call made again is only bytes.
+            Remote::Here(Some(declined)) if self.cut || self.began => {
+                Verdict::Again(declined.reason)
+            }
+            Remote::Here(Some(declined)) => Verdict::Here(declined.reason, shown),
+            Remote::Broken(how) => {
+                Verdict::Again(format!("the remote run ended without a result ({how})"))
+            }
+            Remote::Ran(0, _, _) => self.taken(),
+            Remote::Ran(status, said, receipt) => Verdict::Failed(status, said, receipt),
+        }
+    }
+
+    /// What a build that ended with 0 brought back.
+    fn taken(self) -> Verdict {
+        let wrote = self.wrote;
+        // No `take` at all: a service that does not know take-back, or one that voided the run.
+        let Some(take) = self
+            .result
+            .as_ref()
+            .and_then(|frame| frame.get("take"))
+            .filter(|take| take.is_object())
+        else {
+            return Verdict::Here(
+                "the service sent no test executables back".to_string(),
+                wrote,
+            );
+        };
+        if let Some(refused) = take.get("refused") {
+            let why = refused
+                .as_str()
+                .and_then(frames::display_text)
+                .unwrap_or_else(|| "it gave no reason".to_string());
+            return Verdict::Here(
+                format!("the service did not send the test executables back: {why}"),
+                wrote,
+            );
+        }
+        match self.trouble {
+            Some(Failure::Stream(why)) => return Verdict::Again(why),
+            Some(Failure::Disk(why)) => return Verdict::Here(why, wrote),
+            None => {}
+        }
+        let named = take.get("executables").and_then(Value::as_u64);
+        if named != Some(self.executables.len() as u64) {
+            return Verdict::Again(format!(
+                "{} test executables came, and the service named {}",
+                self.executables.len(),
+                named.map_or_else(|| "no number".to_string(), |count| count.to_string())
+            ));
+        }
+        let Some(tree_at) = take
+            .get("tree_at")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+        else {
+            return Verdict::Here(
+                "the service did not say where it built the tests".to_string(),
+                wrote,
+            );
+        };
+        Verdict::Run(Taken {
+            tree_at: PathBuf::from(tree_at),
+            built: self
+                .result
+                .as_ref()
+                .and_then(|frame| frame.get("seconds"))
+                .and_then(Value::as_f64),
+            executables: self.executables,
+            shown: wrote,
+        })
+    }
+
+    /// Keep the first thing that went wrong.
+    fn trouble(&mut self, failure: Failure) {
+        if self.trouble.is_none() {
+            self.trouble = Some(failure);
+        }
+    }
+
+    /// An `artifact` frame: an executable begins, or is here already.
+    fn begin(&mut self, frame: &Value) {
+        self.began = true;
+        if let Some(open) = self.open.take() {
+            self.trouble(Failure::Stream(format!(
+                "the service began another executable before the end of {}",
+                open.announced.name
+            )));
+        }
+        let announced = match Announced::read(frame) {
+            Ok(announced) => announced,
+            Err(why) => {
+                self.trouble(Failure::Stream(why));
+                return;
+            }
+        };
+        let incoming = if announced.same {
+            None
+        } else {
+            let begun = Incoming::begin(
+                &self.dir,
+                &announced.name,
+                announced.bytes,
+                &announced.sha256,
+            );
+            match begun {
+                Ok(incoming) => Some(incoming),
+                Err(failure) => {
+                    self.trouble(failure);
+                    None
+                }
+            }
+        };
+        self.open = Some(Open {
+            announced,
+            incoming,
+        });
+    }
+
+    /// A piece of the executable that is coming.
+    fn data(&mut self, piece: Vec<u8>) {
+        let why = match self.open.as_mut() {
+            Some(Open {
+                incoming: Some(incoming),
+                ..
+            }) => {
+                incoming.push(piece);
+                return;
+            }
+            Some(open) if open.announced.same => format!(
+                "the service sent bytes of {}, which it said is here already",
+                open.announced.name
+            ),
+            // One that could not be begun: why was said then.
+            Some(_) => return,
+            None => "the service sent bytes of no executable".to_string(),
+        };
+        self.trouble(Failure::Stream(why));
+    }
+
+    /// An `artifact_end` frame: the executable is put in place when it came whole.
+    fn end(&mut self, frame: &Value) {
+        let Some(Open {
+            announced,
+            incoming,
+        }) = self.open.take()
+        else {
+            self.trouble(Failure::Stream(
+                "the service ended an executable it had not begun".to_string(),
+            ));
+            return;
+        };
+        let name = announced.name.clone();
+        if frame.get("path").and_then(Value::as_str) != Some(announced.path.as_str()) {
+            self.trouble(Failure::Stream(format!(
+                "the service ended another executable than {name}"
+            )));
+            return;
+        }
+        // The service could not send all of it: what came is thrown away.
+        if let Some(error) = frame.get("error") {
+            let why = error
+                .as_str()
+                .and_then(frames::display_text)
+                .unwrap_or_else(|| "it gave no reason".to_string());
+            self.trouble(Failure::Stream(format!(
+                "the service could not send {name} whole: {why}"
+            )));
+            return;
+        }
+        match incoming {
+            Some(incoming) => match incoming.finish() {
+                Ok(_) => {
+                    store::remember(&self.dir, &name, &announced.sha256);
+                    self.executables.push(announced.executable());
+                }
+                Err(failure) => self.trouble(failure),
+            },
+            None if announced.same => {
+                let here = self.have.get(&name) == Some(&announced.sha256)
+                    && self.dir.join(&name).is_file();
+                if here {
+                    self.executables.push(announced.executable());
+                } else {
+                    self.trouble(Failure::Stream(format!(
+                        "the service said {name} is here already, and it is not"
+                    )));
+                }
+            }
+            // One that could not be begun: why was said then.
+            None => {}
+        }
     }
 }
 
 impl TakeBack for Taking {
     fn prepare(&mut self, answer: &mut Value) -> Result<(), String> {
-        let _ = answer;
-        Err("not prepared yet".to_string())
+        if !kinds_allowed(answer).contains(&KIND) {
+            return Err("take-back is not on for this account".to_string());
+        }
+        super::ask_in(answer, &self.request());
+        Ok(())
     }
 
     fn request(&self) -> Value {
-        Value::Null
+        let mut take = json!({
+            "kind": KIND,
+            "host": {"triple": self.host.triple, "glibc": self.host.glibc},
+        });
+        if !self.have.is_empty() {
+            take["have"] = json!(self.have);
+        }
+        take
     }
 
     fn receive(&mut self, event: Event) {
-        let _ = event;
+        match event {
+            Event::Artifact(frame) => match frame.get("type").and_then(Value::as_str) {
+                Some("artifact") => self.begin(&frame),
+                Some("artifact_end") => self.end(&frame),
+                _ => {}
+            },
+            Event::ArtifactData(piece) => self.data(piece),
+            _ => {}
+        }
     }
 
     fn ended(&mut self, outcome: &Result<Driven, NoResult>, wrote: bool) {
-        let _ = (outcome, wrote);
+        self.wrote = wrote;
+        // What came of an executable whose end did not is removed with it.
+        if let Some(open) = self.open.take() {
+            self.trouble(Failure::Stream(format!(
+                "the stream ended before the end of {}",
+                open.announced.name
+            )));
+        }
+        match outcome {
+            Ok(driven) => self.result = Some(driven.frame.clone()),
+            Err(failure) => self.cut = !failure.stopped && failure.ended.is_some(),
+        }
     }
+}
+
+/// The kinds of file the account may take back, as the API's answer for the check tool lists
+/// them: `take` beside the stream's `request`, never in it (`{"stream": {"url": ..., "token":
+/// ..., "request": {...}, "take": ["cargo-test-executables"]}}`). The API says it only for a
+/// `cargo test` line, which is why the call is made with the line the service is to run.
+fn kinds_allowed(answer: &Value) -> Vec<&str> {
+    answer
+        .pointer("/stream/take")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+/// What an `artifact` frame says of the executable it names. Fields it does not know are no
+/// concern of this client's.
+struct Announced {
+    name: String,
+    path: String,
+    package: String,
+    bytes: u64,
+    sha256: String,
+    /// Here already: no byte of it follows.
+    same: bool,
+}
+
+impl Announced {
+    fn read(frame: &Value) -> Result<Self, String> {
+        let text = |key: &str| frame.get(key).and_then(Value::as_str);
+        let name = text("name")
+            .filter(|name| store::plain_name(name))
+            .ok_or("the service named an executable whose name is no plain file name")?;
+        let path = text("path")
+            .filter(|path| !path.is_empty())
+            .ok_or_else(|| format!("the service gave no path for {name}"))?;
+        let package = text("package")
+            .filter(|package| in_checkout(package))
+            .ok_or_else(|| format!("the service put {name} in a package outside the checkout"))?;
+        let bytes = frame
+            .get("bytes")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("the service did not say how large {name} is"))?;
+        let sha256 = text("sha256")
+            .filter(|sha256| store::is_sha256(sha256))
+            .ok_or_else(|| format!("the service gave no sha256 for {name}"))?;
+        let same = frame.get("same").and_then(Value::as_bool) == Some(true);
+        if !same && text("encoding") != Some("zstd") {
+            return Err(format!(
+                "the service sent {name} in a form this client does not read"
+            ));
+        }
+        Ok(Self {
+            name: name.to_string(),
+            path: path.to_string(),
+            package: package.to_string(),
+            bytes,
+            sha256: sha256.to_string(),
+            same,
+        })
+    }
+
+    fn executable(&self) -> Executable {
+        Executable {
+            name: self.name.clone(),
+            package: self.package.clone(),
+        }
+    }
+}
+
+/// Whether `package` names a folder in the checkout: `""` for its root, else plain names only.
+fn in_checkout(package: &str) -> bool {
+    Path::new(package)
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::super::Declined;
     use super::*;
-    use serde_json::json;
     use sha2::{Digest, Sha256};
 
     fn host() -> Host {
@@ -166,7 +533,9 @@ mod tests {
     fn cut() -> NoResult {
         NoResult {
             reason: "the connection ended before a result".to_string(),
-            ended: Some("the stream was cut 3 s into the call, with no closing exchange".to_string()),
+            ended: Some(
+                "the stream was cut 3 s into the call, with no closing exchange".to_string(),
+            ),
             not_joined: None,
             stopped: false,
         }
@@ -220,7 +589,10 @@ mod tests {
             ("-x86_64", "2.39"),
             (long.as_str(), "2.39"),
         ] {
-            assert!(Host::checked(triple, glibc).is_err(), "{triple:?} {glibc:?}");
+            assert!(
+                Host::checked(triple, glibc).is_err(),
+                "{triple:?} {glibc:?}"
+            );
         }
     }
 
@@ -247,16 +619,26 @@ mod tests {
         let mut with = answer(Some(json!([KIND])));
         assert_eq!(taking.prepare(&mut with), Ok(()));
         assert_eq!(with["stream"]["request"]["take"], taking.request());
-        // Read at the answer's top level too, until the API's shape is settled.
+        // Only beside the stream's request: at the answer's top level, or in the request, it is
+        // not the API's word.
         let mut top = answer(None);
         top["take"] = json!([KIND]);
-        assert_eq!(taking.prepare(&mut top), Ok(()));
+        assert!(taking.prepare(&mut top).is_err());
+        let mut inside = answer(None);
+        inside["stream"]["request"]["take"] = json!([KIND]);
+        assert!(taking.prepare(&mut inside).is_err());
+        // What goes into the request always says the host, and is never null.
+        let asked = &with["stream"]["request"]["take"];
+        assert!(asked["host"]["triple"].is_string() && asked["host"]["glibc"].is_string());
     }
 
     #[test]
     fn executables_that_came_whole_or_were_here_already_run_in_cargos_order() {
         let dir = tempfile::tempdir().unwrap();
-        let (one, two) = (b"#!/bin/sh\necho one\n".to_vec(), b"#!/bin/sh\necho two\n".to_vec());
+        let (one, two) = (
+            b"#!/bin/sh\necho one\n".to_vec(),
+            b"#!/bin/sh\necho two\n".to_vec(),
+        );
         std::fs::write(dir.path().join("api-2"), &two).unwrap();
         let have = BTreeMap::from([("api-2".to_string(), sha(&two))]);
         let mut taking = Taking::new(host(), have, dir.path().to_path_buf());
@@ -321,6 +703,26 @@ mod tests {
             early.verdict(Remote::Here(Some(Declined::for_now("gone"))), false),
             Verdict::Again(_)
         ));
+        // The call passed its deadline while the executables came back: it ends 75, and the call
+        // is made again, where a 75 before any of them runs the line here.
+        let mut late = taking(&dir);
+        late.receive(artifact("api-1", &file, &sha(&file)));
+        late.receive(Event::ArtifactData(stream[..3].to_vec()));
+        late.ended(
+            &Ok(Driven {
+                frame: json!({"type": "result", "ran": false, "exit": 75,
+                    "refused": "the call passed its deadline"}),
+                joined_call: None,
+            }),
+            false,
+        );
+        assert!(!dir.path().join("api-1.part").exists());
+        let deadline = || Remote::Here(Some(Declined::for_now("the call passed its deadline")));
+        assert!(matches!(late.verdict(deadline(), false), Verdict::Again(_)));
+        assert!(matches!(
+            taking(&dir).verdict(deadline(), false),
+            Verdict::Here(_, false)
+        ));
         // Another sha256 than the service named.
         let mut wrong = taking(&dir);
         for event in [
@@ -349,13 +751,20 @@ mod tests {
             Event::Artifact(frame)
         };
         for events in [
-            vec![artifact("api-1", &file, &sha(&file)), Event::ArtifactData(stream.clone()), end("api-9")],
+            vec![
+                artifact("api-1", &file, &sha(&file)),
+                Event::ArtifactData(stream.clone()),
+                end("api-9"),
+            ],
             vec![Event::ArtifactData(vec![1, 2, 3])],
             vec![odd("same", json!(true)), end("api-1")],
             vec![odd("name", json!("../api-1"))],
             vec![odd("package", json!("../elsewhere"))],
             vec![odd("package", json!("/srv/crates/api"))],
-            vec![artifact("api-1", &file, &sha(&file)), Event::ArtifactData(stream.clone())],
+            vec![
+                artifact("api-1", &file, &sha(&file)),
+                Event::ArtifactData(stream.clone()),
+            ],
             // The service's zstd failed part-way: what came is thrown away, whole as it looks.
             vec![
                 artifact("api-1", &file, &sha(&file)),
@@ -370,7 +779,10 @@ mod tests {
             }
             taking.ended(&result(took(1)), true);
             let verdict = taking.verdict(ran(), false);
-            assert!(matches!(verdict, Verdict::Again(_)), "{events:?}: {verdict:?}");
+            assert!(
+                matches!(verdict, Verdict::Again(_)),
+                "{events:?}: {verdict:?}"
+            );
             assert!(!dir.path().join("api-1.part").exists(), "{events:?}");
             assert!(!dir.path().join("api-1").exists(), "{events:?}");
         }
@@ -398,8 +810,10 @@ mod tests {
         }
         assert!(!dir.path().join("api-1").exists());
         refused.ended(
-            &result(json!({"refused": "the executables are 5 GiB, over the 4 GiB a call sends",
-                "tree_at": "/srv/at/f/tree"})),
+            &result(
+                json!({"refused": "the executables are 5 GiB, over the 4 GiB a call sends",
+                "tree_at": "/srv/at/f/tree"}),
+            ),
             true,
         );
         match refused.verdict(ran(), false) {
@@ -418,7 +832,10 @@ mod tests {
             }),
             false,
         );
-        assert!(matches!(silent.verdict(ran(), false), Verdict::Here(_, false)));
+        assert!(matches!(
+            silent.verdict(ran(), false),
+            Verdict::Here(_, false)
+        ));
         // Declined (another host, the account, the gateway), or no tool takes it.
         let declined = "take-back: this machine builds for x86_64-unknown-linux-gnu glibc 2.41";
         assert_eq!(
@@ -431,7 +848,10 @@ mod tests {
         ));
         // Cargo failed on the runner: its own exit and line, and nothing runs here.
         assert_eq!(
-            taking(&dir).verdict(Remote::Ran(101, "[ran remotely: 3.0 s]".into(), None), false),
+            taking(&dir).verdict(
+                Remote::Ran(101, "[ran remotely: 3.0 s]".into(), None),
+                false
+            ),
             Verdict::Failed(101, "[ran remotely: 3.0 s]".to_string(), None)
         );
         // A stop and no credits end as `run` ends them.

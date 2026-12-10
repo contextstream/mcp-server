@@ -2,16 +2,35 @@
 //! comes in.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
+use std::fs::{File, Permissions};
+use std::io::{BufWriter, Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::thread::JoinHandle;
+
+use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+use ruzstd::decoding::StreamingDecoder;
+use sha2::{Digest, Sha256};
 
 /// The folder, under the checkout's root.
 pub(super) const FOLDER: &str = "target/take-back";
 /// The sha256 of each file in the folder, kept by its size and modification time: `{name: [size,
 /// mtime_ns, sha256]}`, the file and form the service's own command-line client keeps too.
 const HASHES: &str = ".sums.json";
+/// Held while a run uses the folder.
+const LOCK: &str = ".lock";
+/// What the name of a file on its way in ends with.
+const PART: &str = ".part";
 /// The most files the hello names as here already.
 pub(super) const HAVE_MAX: usize = 64;
+/// How many pieces of a stream wait for its writer at most: beyond that the stream waits.
+const WAITING: usize = 8;
+/// How much is read or written at once.
+const CHUNK: usize = 1 << 20;
+
+/// What [`HASHES`] keeps of each file: its size, its modification time in nanoseconds, its sha256.
+type Kept = BTreeMap<String, (u64, i64, String)>;
 
 /// Why a file did not come in whole.
 #[derive(Debug, PartialEq, Eq)]
@@ -33,68 +52,428 @@ impl Store {
     /// Open the folder of the checkout at `root`, made when missing, once no other run uses it,
     /// and remove the `.part` files a cut stream left in it.
     pub fn open(root: &Path) -> Result<Self, String> {
-        let _ = root;
-        Err("not open yet".to_string())
+        let dir = root.join(FOLDER);
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| format!("{} could not be made ({error})", dir.display()))?;
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join(LOCK))
+            .map_err(|error| format!("{} could not be opened ({error})", dir.display()))?;
+        // A file system that cannot lock files: the run goes on without.
+        if let Err(std::fs::TryLockError::WouldBlock) = lock.try_lock() {
+            super::super::write_stderr_line(
+                "contextstream: waiting for another `run --tests-here` in this checkout to end",
+            );
+            let _ = lock.lock();
+        }
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().ends_with(PART) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        Ok(Self { dir, _lock: lock })
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
-    /// The executables here, newest first and at most [`HAVE_MAX`], each with its sha256.
+    /// The executables here, newest first and at most [`HAVE_MAX`], each with its sha256. A
+    /// sha256 kept for a file whose size and modification time are unchanged is not read again:
+    /// a file of a gigabyte is read once.
     pub fn have(&self) -> BTreeMap<String, String> {
-        BTreeMap::new()
+        let kept = read_kept(&self.dir);
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let Some(name) = entry
+                .file_name()
+                .to_str()
+                .filter(|name| plain_name(name))
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            // Of the entry itself: a link is not one of the files.
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let (size, mtime) = stamp(&meta);
+            let sha256 = match kept.get(&name) {
+                Some((was, then, sha256))
+                    if (*was, *then) == (size, mtime) && is_sha256(sha256) =>
+                {
+                    sha256.clone()
+                }
+                _ => match hash_file(&entry.path()) {
+                    Ok(sha256) => sha256,
+                    Err(_) => continue,
+                },
+            };
+            found.push((name, (size, mtime, sha256)));
+        }
+        found.sort_by(|(one, (_, first, _)), (other, (_, second, _))| {
+            second.cmp(first).then_with(|| one.cmp(other))
+        });
+        found.truncate(HAVE_MAX);
+        let kept: Kept = found.into_iter().collect();
+        write_kept(&self.dir, &kept);
+        kept.into_iter()
+            .map(|(name, (_, _, sha256))| (name, sha256))
+            .collect()
     }
 
     /// Keep only the files a call named: one checkout keeps its newest set.
     pub fn keep_only(&self, names: &BTreeSet<&str>) {
-        let _ = names;
+        for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if plain_name(name)
+                && !names.contains(name)
+                && entry.metadata().is_ok_and(|meta| meta.is_file())
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        let mut kept = read_kept(&self.dir);
+        kept.retain(|name, _| names.contains(name.as_str()));
+        write_kept(&self.dir, &kept);
     }
 }
 
 /// Keep the sha256 of a file just put in place, by its size and modification time.
 pub(super) fn remember(dir: &Path, name: &str, sha256: &str) {
-    let _ = (dir, name, sha256);
+    let Ok(meta) = std::fs::metadata(dir.join(name)) else {
+        return;
+    };
+    let (size, mtime) = stamp(&meta);
+    let mut kept = read_kept(dir);
+    kept.insert(name.to_string(), (size, mtime, sha256.to_string()));
+    write_kept(dir, &kept);
 }
 
-/// Whether `name` is a file name an executable may have here.
+/// Whether `name` is a file name an executable may have here: letters, digits and `._+-`, not
+/// first a dot or a dash, at most 255 bytes, and not a file on its way in.
 pub(super) fn plain_name(name: &str) -> bool {
-    let _ = name;
-    false
+    name.len() <= 255
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|first| first.is_ascii_alphanumeric() || first == b'_')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-'))
+        && !name.ends_with(PART)
 }
 
-/// A file on its way in.
+/// Whether `text` is a sha256 in the form the service compares: 64 hex digits, lower case.
+pub(super) fn is_sha256(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A file's size and its modification time in nanoseconds.
+fn stamp(meta: &std::fs::Metadata) -> (u64, i64) {
+    let mtime = meta
+        .mtime()
+        .saturating_mul(1_000_000_000)
+        .saturating_add(meta.mtime_nsec());
+    (meta.len(), mtime)
+}
+
+/// The kept sha256s; none when the file is missing or not one.
+fn read_kept(dir: &Path) -> Kept {
+    std::fs::read(dir.join(HASHES))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Replace the kept sha256s. One that could not be written is read again next time.
+fn write_kept(dir: &Path, kept: &Kept) {
+    let Ok(bytes) = serde_json::to_vec(kept) else {
+        return;
+    };
+    let part = dir.join(format!("{HASHES}{PART}"));
+    if std::fs::write(&part, bytes).is_err() || std::fs::rename(&part, dir.join(HASHES)).is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+}
+
+fn hash_file(path: &Path) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; CHUNK];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => return Ok(hex::encode(hasher.finalize())),
+            Ok(read) => hasher.update(&buffer[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// A file on its way in. A thread of its own decodes the zstd stream into `<name>.part` and hashes
+/// what it writes, so the file is never held in memory; the pieces wait for it in a short queue,
+/// and the stream waits for them when it is full.
 pub(super) struct Incoming {
     name: String,
+    part: PathBuf,
+    bytes: u64,
+    sha256: String,
+    pieces: Option<SyncSender<Vec<u8>>>,
+    writer: Option<JoinHandle<Result<Written, Failure>>>,
+}
+
+/// What a writer made of its stream.
+struct Written {
+    bytes: u64,
+    sha256: String,
 }
 
 impl Incoming {
     /// Begin `<name>.part` in `dir`, for a file of `bytes` bytes with this `sha256`.
     pub fn begin(dir: &Path, name: &str, bytes: u64, sha256: &str) -> Result<Self, Failure> {
-        let _ = (dir, bytes, sha256);
-        Err(Failure::Disk(format!("{name} is not received yet")))
+        let part = dir.join(format!("{name}{PART}"));
+        let file = File::create(&part).map_err(|error| {
+            Failure::Disk(format!("{} could not be written ({error})", part.display()))
+        })?;
+        let (pieces, waiting) = sync_channel(WAITING);
+        let named = name.to_string();
+        let writer = std::thread::Builder::new()
+            .name("contextstream-take-back".to_string())
+            .spawn(move || write_decoded(&named, file, waiting));
+        let writer = match writer {
+            Ok(writer) => writer,
+            Err(error) => {
+                let _ = std::fs::remove_file(&part);
+                return Err(Failure::Disk(format!(
+                    "{name} could not be written: no thread to write it ({error})"
+                )));
+            }
+        };
+        Ok(Self {
+            name: name.to_string(),
+            part,
+            bytes,
+            sha256: sha256.to_string(),
+            pieces: Some(pieces),
+            writer: Some(writer),
+        })
     }
 
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// One piece of the zstd stream.
+    /// One piece of the zstd stream. It waits while the writer is behind; once the writer has
+    /// stopped the rest is let go, and [`Incoming::finish`] says why.
     pub fn push(&mut self, piece: Vec<u8>) {
-        let _ = piece;
+        if let Some(pieces) = &self.pieces {
+            if pieces.send(piece).is_err() {
+                self.pieces = None;
+            }
+        }
     }
 
-    /// The stream is over: the file is put in place when it is the one the service named.
-    pub fn finish(self) -> Result<PathBuf, Failure> {
-        Err(Failure::Disk(format!("{} is not received yet", self.name)))
+    /// The stream is over: the file is put in place, `<name>` with mode 0755, when it is the one
+    /// the service named; else it is removed.
+    pub fn finish(mut self) -> Result<PathBuf, Failure> {
+        let done = self
+            .close()
+            .and_then(|written| self.check(&written))
+            .and_then(|()| self.put_in_place());
+        if done.is_err() {
+            let _ = std::fs::remove_file(&self.part);
+        }
+        done
+    }
+
+    /// End the stream and wait for the writer.
+    fn close(&mut self) -> Result<Written, Failure> {
+        self.pieces = None;
+        match self.writer.take().map(JoinHandle::join) {
+            Some(Ok(written)) => written,
+            _ => Err(Failure::Stream(format!(
+                "the writer of {} stopped on what came",
+                self.name
+            ))),
+        }
+    }
+
+    fn check(&self, written: &Written) -> Result<(), Failure> {
+        if written.bytes == self.bytes && written.sha256 == self.sha256 {
+            return Ok(());
+        }
+        Err(Failure::Stream(format!(
+            "{} came as {} bytes with sha256 {}, not the {} bytes with sha256 {} the service named",
+            self.name, written.bytes, written.sha256, self.bytes, self.sha256
+        )))
+    }
+
+    fn put_in_place(&self) -> Result<PathBuf, Failure> {
+        let path = self.part.with_file_name(&self.name);
+        std::fs::set_permissions(&self.part, Permissions::from_mode(0o755))
+            .and_then(|()| std::fs::rename(&self.part, &path))
+            .map_err(|error| {
+                Failure::Disk(format!(
+                    "{} could not be put in place ({error})",
+                    path.display()
+                ))
+            })?;
+        Ok(path)
+    }
+}
+
+impl Drop for Incoming {
+    /// Let go of before its end (the stream ended, or what came is not used): nothing of it is left.
+    fn drop(&mut self) {
+        if self.writer.is_some() {
+            let _ = self.close();
+            let _ = std::fs::remove_file(&self.part);
+        }
+    }
+}
+
+/// The writer's side: decode the stream that comes in `waiting` into `file`, hashing what is
+/// written. One zstd stream may hold several frames, and frames to skip.
+fn write_decoded(name: &str, file: File, waiting: Receiver<Vec<u8>>) -> Result<Written, Failure> {
+    let mut stream = Pieces {
+        waiting,
+        piece: Vec::new(),
+        at: 0,
+    };
+    let mut out = Hashing {
+        file: BufWriter::with_capacity(CHUNK, file),
+        hasher: Sha256::new(),
+        bytes: 0,
+    };
+    let mut buffer = vec![0; CHUNK];
+    while stream.more() {
+        if let Some(skip) = decode_frame(name, &mut stream, &mut out, &mut buffer)? {
+            stream.skip(name, skip)?;
+        }
+    }
+    out.finish(name)
+}
+
+/// Decode the frame that begins here into `out`; for a frame to skip, how long it is.
+fn decode_frame(
+    name: &str,
+    stream: &mut Pieces,
+    out: &mut Hashing,
+    buffer: &mut [u8],
+) -> Result<Option<u32>, Failure> {
+    let mut frame = match StreamingDecoder::new(&mut *stream) {
+        Ok(frame) => frame,
+        Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
+            length,
+            ..
+        })) => return Ok(Some(length)),
+        Err(error) => {
+            return Err(Failure::Stream(format!(
+                "{name} came in no zstd stream this client reads ({error})"
+            )));
+        }
+    };
+    loop {
+        let read = frame.read(buffer).map_err(|error| {
+            Failure::Stream(format!("the zstd stream of {name} broke off ({error})"))
+        })?;
+        if read == 0 {
+            return Ok(None);
+        }
+        out.write(name, &buffer[..read])?;
+    }
+}
+
+/// The stream as it comes, a piece at a time.
+struct Pieces {
+    waiting: Receiver<Vec<u8>>,
+    piece: Vec<u8>,
+    at: usize,
+}
+
+impl Pieces {
+    /// Whether more of the stream is to come: it waits for the next piece when it must.
+    fn more(&mut self) -> bool {
+        while self.at == self.piece.len() {
+            match self.waiting.recv() {
+                Ok(piece) => {
+                    self.piece = piece;
+                    self.at = 0;
+                }
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    fn skip(&mut self, name: &str, length: u32) -> Result<(), Failure> {
+        let mut left = usize::try_from(length).unwrap_or(usize::MAX);
+        while left > 0 {
+            if !self.more() {
+                return Err(Failure::Stream(format!(
+                    "the zstd stream of {name} ended inside a frame to skip"
+                )));
+            }
+            let step = left.min(self.piece.len() - self.at);
+            self.at += step;
+            left -= step;
+        }
+        Ok(())
+    }
+}
+
+impl Read for Pieces {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if buffer.is_empty() || !self.more() {
+            return Ok(0);
+        }
+        let count = buffer.len().min(self.piece.len() - self.at);
+        buffer[..count].copy_from_slice(&self.piece[self.at..self.at + count]);
+        self.at += count;
+        Ok(count)
+    }
+}
+
+/// The file being written, and the sha256 and size of what was written to it.
+struct Hashing {
+    file: BufWriter<File>,
+    hasher: Sha256,
+    bytes: u64,
+}
+
+impl Hashing {
+    fn write(&mut self, name: &str, data: &[u8]) -> Result<(), Failure> {
+        self.file
+            .write_all(data)
+            .map_err(|error| Failure::Disk(format!("{name} could not be written ({error})")))?;
+        self.hasher.update(data);
+        self.bytes += data.len() as u64;
+        Ok(())
+    }
+
+    fn finish(mut self, name: &str) -> Result<Written, Failure> {
+        self.file
+            .flush()
+            .map_err(|error| Failure::Disk(format!("{name} could not be written ({error})")))?;
+        Ok(Written {
+            bytes: self.bytes,
+            sha256: hex::encode(self.hasher.finalize()),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha2::{Digest, Sha256};
-    use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, SystemTime};
 
     fn packed(bytes: &[u8]) -> Vec<u8> {
@@ -107,7 +486,9 @@ mod tests {
 
     /// A file of a mebibyte and more, which no one piece holds.
     fn big_file() -> Vec<u8> {
-        (0..300_000u32).flat_map(|i| (i % 251).to_le_bytes()).collect()
+        (0..300_000u32)
+            .flat_map(|i| (i % 251).to_le_bytes())
+            .collect()
     }
 
     #[test]
@@ -117,7 +498,6 @@ mod tests {
         let stream = packed(&file);
         let size = file.len() as u64;
         let mut incoming = Incoming::begin(dir.path(), "api-1", size, &sha(&file)).unwrap();
-        assert_eq!(incoming.name(), "api-1");
         for piece in stream.chunks(7_001) {
             incoming.push(piece.to_vec());
         }
@@ -138,7 +518,10 @@ mod tests {
         assert!(!dir.path().join("api-2.part").exists());
 
         // A stream cut short, or no zstd at all.
-        for broken in [stream[..stream.len() / 2].to_vec(), b"no zstd at all".to_vec()] {
+        for broken in [
+            stream[..stream.len() / 2].to_vec(),
+            b"no zstd at all".to_vec(),
+        ] {
             let mut incoming = Incoming::begin(dir.path(), "api-3", size, &sha(&file)).unwrap();
             incoming.push(broken);
             assert!(matches!(incoming.finish(), Err(Failure::Stream(_))));

@@ -40,8 +40,8 @@ use mcp_types::tool::ContentItem;
 use serde_json::Value;
 
 mod take_back;
-pub use take_back::{bound_exec_if_asked, run_tests_here};
 use take_back::TakeBack;
+pub use take_back::{bound_exec_if_asked, run_tests_here};
 
 /// How long a command will wait to discover the caller's hosted tools.
 const HINTS_BUDGET: Duration = Duration::from_millis(1500);
@@ -715,7 +715,7 @@ async fn try_remote_inner(
     );
     REMOTE_IN_FLIGHT.store(false, Ordering::SeqCst);
     *wrote_output = wrote;
-    if let Some(take) = take.as_deref_mut() {
+    if let Some(take) = take {
         take.ended(&result, wrote);
     }
     let result = match result {

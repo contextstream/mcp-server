@@ -17,12 +17,177 @@ pub(super) struct TestLine {
     pub no_fail_fast: bool,
 }
 
+/// Why a line is not taken, when it is not one simple command whose words the shell takes as they
+/// are written.
+const NOT_PLAIN: &str = "take-back takes a line that is one plain `cargo test`: no pipe, \
+                         redirection, substitution, variable, glob or second command";
+/// Why a line is not taken, when its command is not `cargo test`.
+const NOT_CARGO_TEST: &str = "take-back takes a line that is one `cargo test`";
+
 impl TestLine {
     /// Read `line`, or say in a few words why take-back does not take it.
     pub fn read(line: &str) -> Result<Self, String> {
-        let _ = line;
-        Err("not read yet".to_string())
+        // The service refuses these anywhere in a line it takes back from, quoted or not.
+        if line.contains('`') || line.contains("$(") || line.contains('\n') {
+            return Err(NOT_PLAIN.to_string());
+        }
+        let words = words(line).ok_or(NOT_PLAIN)?;
+        // Nor does it take a word that is only operators, even quoted (`--test '|'`).
+        if words.iter().any(|word| only_operators(&word.text)) {
+            return Err(NOT_PLAIN.to_string());
+        }
+        let first = words
+            .iter()
+            .take_while(|word| word.assignment().is_some())
+            .count();
+        let assignments = words[..first].iter().filter_map(Word::assignment).collect();
+        let mut rest = words[first..].iter();
+        if rest.next().is_none_or(|word| word.text != "cargo") {
+            return Err(NOT_CARGO_TEST.to_string());
+        }
+        let mut next = rest.next();
+        // `cargo +toolchain test`.
+        if next.is_some_and(|word| word.text.len() > 1 && word.text.starts_with('+')) {
+            next = rest.next();
+        }
+        if next.is_none_or(|word| word.text != "test") {
+            return Err(NOT_CARGO_TEST.to_string());
+        }
+        let rest: Vec<&Word> = rest.collect();
+        // Quoted or not, `--` is the same word to cargo.
+        let split = rest.iter().position(|word| word.text == "--");
+        let (cargo, tests) = match split {
+            Some(at) => (&rest[..at], &rest[at + 1..]),
+            None => (&rest[..], &rest[rest.len()..]),
+        };
+        if let Some(flag) = cargo.iter().find_map(|word| added_already(&word.text)) {
+            return Err(format!(
+                "the line already has {flag}, which take-back adds itself"
+            ));
+        }
+        if cargo.iter().any(|word| word.text == "--doc") {
+            return Err("take-back does not take doctests back (--doc)".to_string());
+        }
+        let end = split.map_or(line.len(), |at| rest[at].start);
+        Ok(Self {
+            remote: format!("{} {ADDED}", line[..end].trim()),
+            assignments,
+            test_args: tests.iter().map(|word| word.text.clone()).collect(),
+            no_fail_fast: cargo.iter().any(|word| word.text == "--no-fail-fast"),
+        })
     }
+}
+
+/// Whether `word` is made of the shell's operators alone (`;`, `&`, `|`, `<`, `>`, `(`, `)`).
+fn only_operators(word: &str) -> bool {
+    !word.is_empty() && word.chars().all(|ch| ";&|<>()".contains(ch))
+}
+
+/// The flag of [`ADDED`] that `word` is, if it is one.
+fn added_already(word: &str) -> Option<&'static str> {
+    if word == "--no-run" {
+        Some("--no-run")
+    } else if word == "--message-format" || word.starts_with("--message-format=") {
+        Some("--message-format")
+    } else {
+        None
+    }
+}
+
+/// A word of the line: its text as the program gets it, where it starts in the line, and how many
+/// of its first bytes were written bare, before any quote or escape (a `NAME=` is an assignment
+/// only when it is bare).
+struct Word {
+    text: String,
+    start: usize,
+    bare: usize,
+    quoted: bool,
+}
+
+impl Word {
+    fn at(start: usize) -> Self {
+        Self {
+            text: String::new(),
+            start,
+            bare: 0,
+            quoted: false,
+        }
+    }
+
+    fn push(&mut self, ch: char) {
+        self.text.push(ch);
+        if !self.quoted {
+            self.bare = self.text.len();
+        }
+    }
+
+    fn push_quoted(&mut self, ch: char) {
+        self.quoted = true;
+        self.text.push(ch);
+    }
+
+    /// `NAME=value`, its name and `=` written bare: the shell sets it for the command.
+    fn assignment(&self) -> Option<(String, String)> {
+        let (name, value) = self.text.split_once('=')?;
+        let plain = name.len() < self.bare
+            && name
+                .bytes()
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+        plain.then(|| (name.to_string(), value.to_string()))
+    }
+}
+
+/// What the shell reads as more than a letter of a word when it is not quoted: operators,
+/// redirections, substitutions, variables, globs, braces, a home folder, a comment.
+const SPECIAL: &[char] = &[
+    '|', '&', ';', '<', '>', '(', ')', '$', '`', '*', '?', '[', ']', '{', '}', '~', '#', '!', '\r',
+];
+
+/// The words of `line` when it is one simple command whose words the shell takes as they are
+/// written, quotes and escapes aside. `None` for anything else, an unclosed quote included.
+fn words(line: &str) -> Option<Vec<Word>> {
+    let mut words = Vec::new();
+    let mut word: Option<Word> = None;
+    let mut chars = line.char_indices();
+    while let Some((at, ch)) = chars.next() {
+        match ch {
+            ' ' | '\t' => words.extend(word.take()),
+            '\'' => {
+                let word = word.get_or_insert_with(|| Word::at(at));
+                word.quoted = true;
+                loop {
+                    match chars.next()?.1 {
+                        '\'' => break,
+                        inner => word.push_quoted(inner),
+                    }
+                }
+            }
+            '"' => {
+                let word = word.get_or_insert_with(|| Word::at(at));
+                word.quoted = true;
+                loop {
+                    match chars.next()?.1 {
+                        '"' => break,
+                        '$' | '`' | '\\' | '!' => return None,
+                        inner => word.push_quoted(inner),
+                    }
+                }
+            }
+            '\\' => {
+                let (_, escaped) = chars.next()?;
+                word.get_or_insert_with(|| Word::at(at))
+                    .push_quoted(escaped);
+            }
+            _ if SPECIAL.contains(&ch) => return None,
+            _ => word.get_or_insert_with(|| Word::at(at)).push(ch),
+        }
+    }
+    words.extend(word);
+    Some(words)
 }
 
 #[cfg(test)]
@@ -57,7 +222,9 @@ mod tests {
         );
         assert_eq!(
             line.remote,
-            format!(r#"RUST_LOG=debug A="x y" cargo +nightly test -p api --features 'a -- b' {ADDED}"#)
+            format!(
+                r#"RUST_LOG=debug A="x y" cargo +nightly test -p api --features 'a -- b' {ADDED}"#
+            )
         );
         assert_eq!(
             line.assignments,
@@ -82,6 +249,16 @@ mod tests {
         assert!(line.test_args.is_empty());
         // An escaped space, and a quoted `--` that is a split all the same.
         assert_eq!(taken(r"cargo test -- a\ b").test_args, ["a b"]);
+        // Globs and operators inside a quoted value are cargo's to read, as the service takes them.
+        let globs = taken(
+            r#"RUSTFLAGS="-D warnings" cargo test --locked -p 'api*' --test '*_contract' --test 'a|b'"#,
+        );
+        assert_eq!(
+            globs.remote,
+            format!(
+                r#"RUSTFLAGS="-D warnings" cargo test --locked -p 'api*' --test '*_contract' --test 'a|b' {ADDED}"#
+            )
+        );
         let quoted = taken("cargo test -p api '--' one");
         assert_eq!(quoted.remote, format!("cargo test -p api {ADDED}"));
         assert_eq!(quoted.test_args, ["one"]);
@@ -120,6 +297,14 @@ mod tests {
             "cargo test -- 'a$(b)'",
             "cargo test -- 'a`b'",
             "cargo test -- 'one\ntwo'",
+            "cargo test -p x --test '|'",
+            "cargo test -p x --test '()'",
+            "cargo test -p x -- ';'",
+            // A folder before it (the call's folder says where), a tail after it.
+            "cd crates/x && cargo test",
+            "cargo test 2>&1 | tail -40",
+            "cargo nextest run",
+            "cargo check && cargo test",
         ] {
             assert!(TestLine::read(line).is_err(), "{line:?} was taken");
         }
@@ -130,7 +315,10 @@ mod tests {
         for (line, flag) in [
             ("cargo test --no-run", "--no-run"),
             ("cargo test --message-format=json", "--message-format"),
-            ("cargo test --message-format json -p api", "--message-format"),
+            (
+                "cargo test --message-format json -p api",
+                "--message-format",
+            ),
             ("cargo test --doc", "--doc"),
         ] {
             let why = TestLine::read(line).unwrap_err();

@@ -904,9 +904,11 @@ mod tests_here {
     fn same(name: &str, file: &[u8]) -> Vec<Act> {
         let path = format!("target/debug/deps/{name}");
         vec![
-            json_frame(json!({"type": "artifact", "take": true, "path": path, "name": name,
+            json_frame(
+                json!({"type": "artifact", "take": true, "path": path, "name": name,
                 "package": "crates/api", "target": "api", "kind": "lib", "bytes": file.len(),
-                "sha256": sha256(file), "same": true})),
+                "sha256": sha256(file), "same": true}),
+            ),
             json_frame(json!({"type": "artifact_end", "path": path, "compressed": 0})),
         ]
     }
@@ -914,10 +916,12 @@ mod tests_here {
     /// The result of a build whose executables are `files`, built at `tree_at`.
     fn built(tree_at: &Path, files: &[&[u8]]) -> Act {
         let bytes: usize = files.iter().map(|file| file.len()).sum();
-        json_frame(json!({"type": "result", "ran": true, "exit": 0, "seconds": 2.5,
+        json_frame(
+            json!({"type": "result", "ran": true, "exit": 0, "seconds": 2.5,
             "take": {"tree_at": tree_at,
                 "host": {"triple": "x86_64-unknown-linux-gnu", "glibc": "2.39"},
-                "executables": files.len(), "bytes": bytes, "sent": bytes, "seconds": 0.1}}))
+                "executables": files.len(), "bytes": bytes, "sent": bytes, "seconds": 0.1}}),
+        )
     }
 
     /// An API whose `check` takes `cargo test` lines and answers each call with a stream at
@@ -1025,7 +1029,10 @@ mod tests_here {
             format!("api manifest={}", folder.display()),
             format!("api through={MARKER}"),
         ] {
-            assert!(stdout.lines().any(|seen| seen == line), "{line} in {stdout}");
+            assert!(
+                stdout.lines().any(|seen| seen == line),
+                "{line} in {stdout}"
+            );
         }
         assert!(checkout.cargo_calls().is_empty(), "{output:?}");
         let lines = stderr_lines(&output);
@@ -1090,7 +1097,10 @@ mod tests_here {
             let output = checkout.run(LINE, &[]).output().await.unwrap();
             assert_eq!(output.status.code(), Some(0), "{output:?}");
             let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(stdout.contains(&format!("api through={MARKER}")), "{stdout}");
+            assert!(
+                stdout.contains(&format!("api through={MARKER}")),
+                "{stdout}"
+            );
         }
         let opened = opened.lock().unwrap().clone();
         assert_eq!(opened.len(), 2);
@@ -1185,15 +1195,39 @@ mod tests_here {
     }
 
     #[tokio::test]
+    async fn tests_here_asks_once_more_when_the_call_passes_its_deadline_during_the_transfer() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let file = script("api", &tree_at, 3);
+        let pieces = frames_of(EXE, &file, &sha256(&file), 16);
+        let late = json_frame(json!({"type": "result", "ran": false, "exit": 75,
+            "refused": "the call passed its deadline"}));
+        let (worker_url, _) = scripted_worker(vec![
+            [pieces[..2].to_vec(), vec![late]].concat(),
+            [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat(),
+        ])
+        .await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        assert!(checkout.cargo_calls().is_empty(), "{output:?}");
+        assert_eq!(checkout.kept(), [EXE]);
+    }
+
+    #[tokio::test]
     async fn tests_here_runs_the_line_here_when_the_service_will_not_send_the_executables() {
         let mut checkout = Checkout::new();
         let tree_at = checkout.root();
         let refused = "the executables are 5 GiB, over the 4 GiB one call may send";
         let (worker_url, _) = scripted_worker(vec![vec![
             output("   Compiling api v0.1.0\n"),
-            json_frame(json!({"type": "result", "ran": true, "exit": 0, "seconds": 2.5,
+            json_frame(
+                json!({"type": "result", "ran": true, "exit": 0, "seconds": 2.5,
                 "take": {"refused": refused, "tree_at": tree_at,
-                    "host": {"triple": "x86_64-unknown-linux-gnu", "glibc": "2.39"}}})),
+                    "host": {"triple": "x86_64-unknown-linux-gnu", "glibc": "2.39"}}}),
+            ),
         ]])
         .await;
         let (api, _) = take_api(worker_url, true).await;
@@ -1201,7 +1235,9 @@ mod tests_here {
         let output = checkout.run(LINE, &[]).output().await.unwrap();
         assert_ran_as_typed(&checkout, &output);
         assert!(
-            stderr_lines(&output).iter().any(|line| line.contains(refused)),
+            stderr_lines(&output)
+                .iter()
+                .any(|line| line.contains(refused)),
             "{output:?}"
         );
     }
@@ -1286,7 +1322,10 @@ mod tests_here {
             let output = checkout.run(line, &[]).output().await.unwrap();
             assert_eq!(output.status.code(), Some(1), "{line}: {output:?}");
             let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(stdout.contains("first args=--exact one"), "{line}: {stdout}");
+            assert!(
+                stdout.contains("first args=--exact one"),
+                "{line}: {stdout}"
+            );
             assert_eq!(
                 stdout.contains("second args=--exact one"),
                 second_runs,
@@ -1301,8 +1340,10 @@ mod tests_here {
         let tree_at = checkout.elsewhere();
         let file = script("api", &tree_at, 3);
         let (worker_url, _) =
-            scripted_worker(vec![[sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat()])
-                .await;
+            scripted_worker(vec![
+                [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat()
+            ])
+            .await;
         let (api, _) = take_api(worker_url, true).await;
         checkout.cli.url = api;
         let output = checkout

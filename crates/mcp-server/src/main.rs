@@ -1057,7 +1057,11 @@ fn main() -> Result<()> {
                 .build()?;
             let command = command.join(" ");
             let status = if tests_here {
-                runtime.block_on(mcp_server::hosted_run::run_tests_here(tool, command, cli.verbose))
+                runtime.block_on(mcp_server::hosted_run::run_tests_here(
+                    tool,
+                    command,
+                    cli.verbose,
+                ))
             } else {
                 runtime.block_on(mcp_server::hosted_run::run_with_verbosity(
                     tool,

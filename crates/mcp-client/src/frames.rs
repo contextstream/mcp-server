@@ -7,7 +7,8 @@
 //!
 //! A frame is one type byte, a four-byte big-endian length and the payload:
 //! `J` is JSON, `D` binary data (a git pack, or a zlib-compressed listing),
-//! `O` output text. Frames travel as binary messages of at most 1 MiB each.
+//! `O` output text, `A` a piece of a file the service sends back. Frames
+//! travel as binary messages of at most 1 MiB each.
 //!
 //! A run a person waits on has a key ([`Run`]): a random word in its hello.
 //! A service that knows of keys keeps such a run going for a short time when
@@ -415,6 +416,11 @@ pub fn hello(
             .map(|lang| Value::String(lang.to_string()))
             .collect();
         hello.insert("languages".into(), Value::Array(strings));
+    }
+    // What a call asks to take back with its result (`contextstream-mcp run
+    // --tests-here`), put in the request by the client itself.
+    if let Some(take) = request.get("take").filter(|value| value.is_object()) {
+        hello.insert("take".into(), take.clone());
     }
     for (key, value) in fields {
         hello.insert(key, value);
@@ -1047,6 +1053,9 @@ where
                                 stage_progress_from_info(&message).unwrap_or(Event::Heartbeat);
                             let _ = events.send(event);
                         }
+                        Some("artifact" | "artifact_end") => {
+                            let _ = events.send(Event::Artifact(message.clone()));
+                        }
                         Some("result") => {
                             // Closing is a courtesy; the call is done either way.
                             let _ = tokio::time::timeout(CLOSE_WAIT, async {
@@ -1058,7 +1067,11 @@ where
                         _ => {}
                     }
                 }
-                // Artifacts and frame types from a newer service are not needed here.
+                // A piece of a file the service sends back: the caller asked for it.
+                b'A' => {
+                    let _ = events.send(Event::ArtifactData(payload));
+                }
+                // Frame types from a newer service are not needed here.
                 _ => {}
             }
         }

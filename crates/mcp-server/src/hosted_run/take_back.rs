@@ -79,27 +79,93 @@ pub(super) trait TakeBack: Send {
 /// Put the hello's `take` into the request of an API answer, so the hello made from it
 /// (`mcp_client::frames::hello`) carries it. A call that comes back for its run gets it too.
 pub(super) fn ask_in(answer: &mut Value, take: &Value) {
-    let _ = (answer, take);
+    if let Some(request) = answer
+        .pointer_mut("/stream/request")
+        .and_then(Value::as_object_mut)
+    {
+        request.insert("take".into(), take.clone());
+    }
 }
 
-/// Pass a signal that ends this process on to the test executable running now, if one is: it
-/// stops as it would under cargo, where Ctrl-C reaches it and a caller's timeout ends it too.
+/// The process of the test executable running now; 0 while none is.
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+static RUNNING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Pass a signal that ends this process on to the test executable running now, if one is. Under
+/// cargo, Ctrl-C reaches a test as it reaches cargo; here the signal a caller's timeout sends to
+/// this process reaches it too, where cargo would leave it running.
 pub(super) fn pass_on(signal: i32) {
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        let running = RUNNING.load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(pid) = libc::pid_t::try_from(running).ok().filter(|pid| *pid > 0) {
+            // SAFETY: kill takes a process id and a signal number, and no pointer.
+            unsafe { libc::kill(pid, signal) };
+        }
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
     let _ = signal;
 }
 
 /// Run a `cargo test` line with its tests compiled remotely and run here, and return the
 /// process's exit status.
 pub async fn run_tests_here(tool: Option<String>, command: String, verbose: bool) -> i32 {
-    let _ = (tool, verbose);
-    let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-    here_as_typed(&command, &cwd, "take-back is not built yet".to_string(), false)
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        run::tests_here(tool, command, verbose).await
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        let _ = (tool, verbose);
+        let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+        here_as_typed(
+            &command,
+            &cwd,
+            "take-back runs the tests on Linux on x86_64 or aarch64 with glibc only".to_string(),
+            false,
+        )
+    }
 }
 
 /// When this process was started as the helper that runs one test executable at its bound path
 /// (`__bound-exec`), run it and return its exit status. `main` calls this before anything else.
 pub fn bound_exec_if_asked() -> Option<i32> {
-    None
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        bound::main_if_asked()
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        None
+    }
 }
 
 /// Run the command here as typed, as `run` runs a command the service declined: a line that says
@@ -125,7 +191,8 @@ mod tests {
 
     #[test]
     fn the_take_goes_into_the_request_the_hello_is_made_from() {
-        let take = json!({"kind": "cargo-test-executables"});
+        let take = json!({"kind": "cargo-test-executables",
+            "host": {"triple": "x86_64-unknown-linux-gnu", "glibc": "2.39"}});
         let mut answer = json!({"stream": {"url": "wss://x", "request": {"id": "c"}}});
         ask_in(&mut answer, &take);
         assert_eq!(answer["stream"]["request"]["take"], take);

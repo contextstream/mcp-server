@@ -90,7 +90,10 @@ pub(crate) fn publish(answer: Answer) {
 }
 
 /// Print the hook's own answer and make its records, unless the deadline
-/// printed first. Whether `answer` was the one printed.
+/// printed first. Whether `answer` was the one printed. The editor's pipes
+/// are let go of once the answer is out: the records, and a helper thread
+/// still inside the kernel, would otherwise keep the editor waiting for the
+/// process to end.
 pub(crate) fn give(answer: Answer) -> bool {
     {
         let mut ready = ready();
@@ -99,7 +102,9 @@ pub(crate) fn give(answer: Answer) -> bool {
         }
         *ready = None;
     }
-    if print(answer.line.as_deref()).is_ok() {
+    let printed = print(answer.line.as_deref()).is_ok();
+    let_go_of_output();
+    if printed {
         for record in &answer.records {
             record();
         }

@@ -986,3 +986,59 @@ fn an_edit_safety_card_the_hook_did_not_print_is_shown_with_a_later_edit() {
         ran.stdout
     );
 }
+
+/// In a checkout with no index recorded, a shell code search is told once
+/// per cooldown that search has nothing yet. The cooldown was started
+/// before the answer was printed: an answer never printed held the nudge
+/// back unseen for ten minutes.
+#[test]
+fn a_shell_search_nudge_the_hook_did_not_print_is_shown_with_the_next_search() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = work_folder(home.path());
+    let api_url = quick_api();
+    let call = claude_call(
+        &cwd,
+        "shell-session",
+        "Bash",
+        json!({ "command": "grep -rn ready ." }),
+    );
+    cut_before_print(home.path(), &cwd, &api_url, &call);
+    let ran = answered(home.path(), &cwd, &api_url, &call);
+    assert!(
+        ran.stdout.contains("no index recorded for this checkout"),
+        "the nudge the first hook never printed is held back: {:?}",
+        ran.stdout
+    );
+    let ran = answered(home.path(), &cwd, &api_url, &call);
+    assert_eq!(ran.answer(), json!({}), "nudged twice in its cooldown");
+}
+
+/// In a checkout with no index recorded, the first local discovery call of
+/// the index's warm-up window is stopped and pointed at search; later ones
+/// go on with a word. The window was started before the answer was printed:
+/// an answer never printed spent the stop unseen.
+#[test]
+fn an_index_warm_up_stop_the_hook_did_not_print_is_the_next_calls_answer() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = work_folder(home.path());
+    let api_url = quick_api();
+    let call = claude_call(
+        &cwd,
+        "warm-up-session",
+        "Glob",
+        json!({ "pattern": "**/*.rs" }),
+    );
+    let decision = |ran: &Ran| ran.answer()["hookSpecificOutput"]["permissionDecision"].clone();
+    cut_before_print(home.path(), &cwd, &api_url, &call);
+    let ran = answered(home.path(), &cwd, &api_url, &call);
+    assert_eq!(
+        decision(&ran),
+        json!("deny"),
+        "the stop the first hook never printed is spent: {:?}",
+        ran.stdout
+    );
+    assert!(ran.stdout.contains("Project index is warming up"));
+    let ran = answered(home.path(), &cwd, &api_url, &call);
+    assert_ne!(decision(&ran), json!("deny"), "stopped twice in one window");
+    assert!(ran.stdout.contains("still warming up"), "{:?}", ran.stdout);
+}

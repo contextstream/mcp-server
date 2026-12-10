@@ -118,7 +118,11 @@ fn write_holds(dir: &Path, file: &CreditHoldFile) -> std::io::Result<()> {
             .write(true)
             .open(&temporary)?;
         handle.write_all(&bytes)?;
-        handle.sync_all()?;
+        // Not synced to the disk: the prompt hook waits for this file's
+        // lock, and syncing under it waits for the filesystem's journal,
+        // seconds on a busy disk. A power cut costs a notice told again, or
+        // an upload sent before its recheck time and refused once more.
+        drop(handle);
         std::fs::rename(&temporary, &path)
     })();
     if result.is_err() {
@@ -127,14 +131,10 @@ fn write_holds(dir: &Path, file: &CreditHoldFile) -> std::io::Result<()> {
     result
 }
 
-/// Run `operation` on the holds file under an exclusive lock, writing back what
-/// it changed. Best effort: when the state directory cannot be locked or
-/// written, ingest behaves as before (it is not held).
-fn with_holds<T>(
-    dir: &Path,
-    now: DateTime<Utc>,
-    operation: impl FnOnce(&mut CreditHoldFile) -> T,
-) -> Option<T> {
+/// The holds file's lock, taken: waiting at most `wait` for another process
+/// that holds it (`None`: as long as it takes). `None` when it cannot be
+/// opened or was not let go in time.
+fn lock_holds(dir: &Path, wait: Option<Duration>) -> Option<std::fs::File> {
     use fs2::FileExt as _;
 
     std::fs::create_dir_all(dir).ok()?;
@@ -145,18 +145,67 @@ fn with_holds<T>(
         .truncate(false)
         .open(dir.join(format!(".{CREDIT_HOLDS_FILE}.lock")))
         .ok()?;
-    lock.lock_exclusive().ok()?;
+    match wait {
+        None => lock.lock_exclusive().ok()?,
+        Some(wait) => {
+            let deadline = std::time::Instant::now() + wait;
+            while lock.try_lock_exclusive().is_err() {
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    Some(lock)
+}
+
+/// Run `operation` on the holds file, under its lock (taken already), and
+/// write back what it changed.
+fn update_holds<T>(
+    dir: &Path,
+    now: DateTime<Utc>,
+    operation: impl FnOnce(&mut CreditHoldFile) -> T,
+) -> T {
     let mut file = read_holds(dir);
     let before = serde_json::to_vec(&file).ok();
-    let max_age =
-        chrono::Duration::from_std(HOLD_MAX_AGE).unwrap_or_else(|_| chrono::Duration::days(1));
-    file.holds
-        .retain(|hold| now.signed_duration_since(hold.last_refused_at) < max_age);
+    file.holds.retain(|hold| is_current(hold, now));
     let result = operation(&mut file);
     file.version = 1;
     if serde_json::to_vec(&file).ok() != before {
         let _ = write_holds(dir, &file);
     }
+    result
+}
+
+/// Whether `hold` had a refusal in the last [`HOLD_MAX_AGE`].
+fn is_current(hold: &CreditHold, now: DateTime<Utc>) -> bool {
+    let max_age =
+        chrono::Duration::from_std(HOLD_MAX_AGE).unwrap_or_else(|_| chrono::Duration::days(1));
+    now.signed_duration_since(hold.last_refused_at) < max_age
+}
+
+/// Run `operation` on the holds file under an exclusive lock, writing back what
+/// it changed. Best effort: when the state directory cannot be locked or
+/// written, ingest behaves as before (it is not held).
+fn with_holds<T>(
+    dir: &Path,
+    now: DateTime<Utc>,
+    operation: impl FnOnce(&mut CreditHoldFile) -> T,
+) -> Option<T> {
+    with_holds_within(dir, None, now, operation)
+}
+
+/// [`with_holds`] for a hook with a time limit: `None`, and nothing changed,
+/// when another process holds the lock past `wait`.
+fn with_holds_within<T>(
+    dir: &Path,
+    wait: Option<Duration>,
+    now: DateTime<Utc>,
+    operation: impl FnOnce(&mut CreditHoldFile) -> T,
+) -> Option<T> {
+    let lock = lock_holds(dir, wait)?;
+    let result = update_holds(dir, now, operation);
     let _ = fs2::FileExt::unlock(&lock);
     Some(result)
 }
@@ -302,23 +351,87 @@ pub fn take_unshown_notice_at(
     project_id: Option<Uuid>,
     now: DateTime<Utc>,
 ) -> Option<CreditHold> {
-    let project_id = project_id?;
-    if !file_path(dir).exists() {
-        return None;
-    }
-    with_holds(dir, now, |file| {
-        let hold = file
-            .holds
-            .iter_mut()
-            .find(|hold| hold.project_id == project_id && hold.notified_at.is_none())?;
-        hold.notified_at = Some(now);
-        Some(hold.clone())
-    })
-    .flatten()
+    take_unshown_notice_within(dir, project_id, now, None)
+}
+
+/// [`take_unshown_notice_at`] for a hook with a time limit: none when another
+/// process holds the holds file's lock past `wait` (the notice waits for a
+/// later prompt).
+pub fn take_unshown_notice_within(
+    dir: &Path,
+    project_id: Option<Uuid>,
+    now: DateTime<Utc>,
+    wait: Option<Duration>,
+) -> Option<CreditHold> {
+    let notice = unshown_notice_within(dir, project_id, now, wait)?;
+    let hold = notice.hold().clone();
+    notice.mark_told(now);
+    Some(hold)
 }
 
 pub fn take_unshown_notice(project_id: Option<Uuid>) -> Option<CreditHold> {
     take_unshown_notice_at(&default_dir()?, project_id, Utc::now())
+}
+
+/// A hold nobody was told about, read under the holds file's lock. The lock
+/// is kept until the hold is marked told ([`UnshownNotice::mark_told`]) or
+/// the notice is dropped: no other prompt or session tells it meanwhile, and
+/// a notice dropped untold (never printed) is told by a later prompt.
+pub struct UnshownNotice {
+    dir: PathBuf,
+    lock: std::fs::File,
+    hold: CreditHold,
+}
+
+impl UnshownNotice {
+    pub fn hold(&self) -> &CreditHold {
+        &self.hold
+    }
+
+    /// The person has been shown the notice: mark the hold told, then let
+    /// the lock go.
+    pub fn mark_told(self, now: DateTime<Utc>) {
+        let project_id = self.hold.project_id;
+        update_holds(&self.dir, now, |file| {
+            if let Some(hold) = file
+                .holds
+                .iter_mut()
+                .find(|hold| hold.project_id == project_id && hold.notified_at.is_none())
+            {
+                hold.notified_at = Some(now);
+            }
+        });
+        let _ = fs2::FileExt::unlock(&self.lock);
+    }
+}
+
+/// The project's hold that nobody was told about, without marking it told:
+/// see [`UnshownNotice`]. Waits at most `wait` for the holds file's lock
+/// (`None`: as long as it takes).
+pub fn unshown_notice_within(
+    dir: &Path,
+    project_id: Option<Uuid>,
+    now: DateTime<Utc>,
+    wait: Option<Duration>,
+) -> Option<UnshownNotice> {
+    let project_id = project_id?;
+    if !file_path(dir).exists() {
+        return None;
+    }
+    let lock = lock_holds(dir, wait)?;
+    let hold = read_holds(dir).holds.into_iter().find(|hold| {
+        hold.project_id == project_id && hold.notified_at.is_none() && is_current(hold, now)
+    })?;
+    Some(UnshownNotice {
+        dir: dir.to_path_buf(),
+        lock,
+        hold,
+    })
+}
+
+/// [`unshown_notice_within`] in the machine's state folder.
+pub fn unshown_notice(project_id: Option<Uuid>, wait: Duration) -> Option<UnshownNotice> {
+    unshown_notice_within(&default_dir()?, project_id, Utc::now(), Some(wait))
 }
 
 /// What the person is told, in plain words.
@@ -471,6 +584,60 @@ mod tests {
         assert!(clear_at(dir.path(), project));
         record_refusal_at(dir.path(), project, None, Some(20), Some(0), now).unwrap();
         assert!(take_unshown_notice_at(dir.path(), Some(project), now).is_some());
+    }
+
+    /// The prompt hook reads the notice, prints it, and only then marks it
+    /// told. A notice read and not printed (the hook was cut first) is told
+    /// by a later prompt; while one prompt holds it, no other tells it too.
+    #[test]
+    fn a_notice_read_and_not_marked_is_told_later_and_by_one_prompt_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Uuid::new_v4();
+        let now = Utc::now();
+        record_refusal_at(dir.path(), project, None, Some(20), Some(3), now).unwrap();
+        let wait = Some(Duration::from_millis(50));
+
+        let read = unshown_notice_within(dir.path(), Some(project), now, wait).expect("the notice");
+        assert_eq!(read.hold().available, Some(3));
+        assert!(
+            unshown_notice_within(dir.path(), Some(project), now, wait).is_none(),
+            "another prompt told it while the first held it"
+        );
+        drop(read);
+
+        let again = unshown_notice_within(dir.path(), Some(project), now, wait)
+            .expect("a notice nobody printed is told later");
+        again.mark_told(now);
+        assert!(unshown_notice_within(dir.path(), Some(project), now, wait).is_none());
+        assert!(take_unshown_notice_at(dir.path(), Some(project), now).is_none());
+    }
+
+    /// A process holding the holds file's lock does not hold a hook past
+    /// its wait.
+    #[test]
+    fn a_held_lock_costs_a_hook_its_wait_and_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Uuid::new_v4();
+        let now = Utc::now();
+        record_refusal_at(dir.path(), project, None, None, None, now).unwrap();
+        let held = lock_holds(dir.path(), None).expect("the lock");
+        let started = std::time::Instant::now();
+        assert!(take_unshown_notice_within(
+            dir.path(),
+            Some(project),
+            now,
+            Some(Duration::from_millis(100))
+        )
+        .is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(held);
+        assert!(take_unshown_notice_within(
+            dir.path(),
+            Some(project),
+            now,
+            Some(Duration::from_millis(100))
+        )
+        .is_some());
     }
 
     #[test]

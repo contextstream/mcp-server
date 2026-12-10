@@ -353,11 +353,14 @@ fn enqueue_message(
 
 /// Append a verbatim user prompt from `UserPromptSubmit` to the session
 /// transcript. Creates the transcript on the first prompt if none exists yet,
-/// retries transient failures, and records any persistent failure.
+/// retries transient failures, and records any persistent failure. Sending
+/// stops after `budget` ([`PROMPT_CAPTURE_BUDGET`] at most, less when the
+/// prompt hook's own deadline is nearer); what is not sent stays queued.
 pub(crate) async fn append_user_prompt(
     config: &TranscriptHookConfig,
     input: &Value,
     client_name: Option<&str>,
+    budget: Duration,
 ) {
     let Some(raw_prompt) = extract_verbatim_user_prompt(input) else {
         return;
@@ -372,7 +375,7 @@ pub(crate) async fn append_user_prompt(
         prepared,
         client_name.map(str::to_string),
         None,
-        PROMPT_CAPTURE_BUDGET,
+        budget,
     )
     .await;
 }
@@ -533,6 +536,12 @@ async fn record_and_drain(
         tool_calls,
     );
 
+    // Too little time for one request (the prompt hook's deadline is near):
+    // the message waits in the queue for the next hook, rather than counting
+    // a try that was never made toward the tries after which it is dropped.
+    if budget < MIN_REQUEST_TIMEOUT {
+        return;
+    }
     let deadline = Instant::now() + budget;
     let lock_wait = budget.min(DRAIN_LOCK_WAIT_CAP);
     let lock_path = drain_lock_path(&path);

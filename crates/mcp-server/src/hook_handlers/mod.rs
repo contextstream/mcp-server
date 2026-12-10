@@ -3,6 +3,7 @@
 //! Each handler reads JSON from stdin, processes it, and writes JSON to stdout.
 //! These replace the previous bash/curl scripts with fast, native Rust handlers.
 
+pub(crate) mod answer;
 pub mod antigravity;
 mod capsule_intent;
 pub(crate) mod check_timing;
@@ -580,23 +581,26 @@ fn render_hook_output(output: &HookOutput, codex_event: Option<&str>) -> Result<
 
 /// Write hook output to stdout.
 pub fn write_stdout_json(output: &HookOutput) -> Result<()> {
+    if let Some(line) = stdout_json_line(output)? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// The line [`write_stdout_json`] prints for `output`, or `None` when it
+/// prints nothing. For a client the hook's name names this is that client's
+/// one answer of the process: render it only to print it.
+pub(crate) fn stdout_json_line(output: &HookOutput) -> Result<Option<String>> {
     // A client the hook's name names gets one answer a process, in its own
     // shape.
-    match host::render(output) {
-        Some(Some(answer)) => {
-            println!("{answer}");
-            return Ok(());
-        }
-        Some(None) => return Ok(()),
-        None => {}
+    if let Some(answer) = host::render(output) {
+        return Ok(answer);
     }
     let codex_event = CODEX_EVENT
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .clone();
-    let json = render_hook_output(output, codex_event.as_deref())?;
-    println!("{}", json);
-    Ok(())
+    Ok(Some(render_hook_output(output, codex_event.as_deref())?))
 }
 
 /// Whether the hook input came from Cursor.

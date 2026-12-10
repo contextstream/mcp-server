@@ -5,14 +5,53 @@
 //! transcripts are enabled, appends the final assistant reply to the session's
 //! transcript so saved sessions hold both prompts and replies.
 
+use std::time::{Duration, Instant};
+
 use anyhow::Result;
 use serde_json::Value;
 
+use super::answer::{self, Answer};
 use super::common::{
     extract_cwd, host_session_key, load_transcript_hook_config, post_memory_event, ApiConfig,
 };
 use super::transcript_capture::{append_assistant_reply, prepare_transcript_message};
 use super::{read_stdin_json, write_stdout_json, HookOutput};
+
+/// How long the Stop hook takes at most in Claude Code, which stops it at
+/// 15 s (the limit setup writes) and shows the person an error, and in
+/// Cursor, which stops it at 10 s. The hook prints nothing for the person;
+/// at its deadline it answers `{}` and ends, and what it had not sent waits
+/// for the next hook (the transcript's queue) or is not sent (the checkpoint).
+/// `CONTEXTSTREAM_STOP_HOOK_BUDGET_MS` changes it, within 1000 to the
+/// client's own.
+const STOP_HOOK_BUDGET: Duration = Duration::from_millis(12_000);
+const CURSOR_STOP_HOOK_BUDGET: Duration = Duration::from_millis(7_000);
+const STOP_HOOK_BUDGET_ENV: &str = "CONTEXTSTREAM_STOP_HOOK_BUDGET_MS";
+const MIN_STOP_HOOK_BUDGET_MS: u64 = 1_000;
+/// The process ends this long after the deadline at the latest.
+const STOP_END_AFTER_DEADLINE: Duration = Duration::from_millis(500);
+/// How long the Stop hook waits for the coaching state's lock.
+const COACHING_LOCK_WAIT: Duration = Duration::from_secs(1);
+
+/// The Stop hook's budget for this client, `None` for one that stops it at
+/// no limit setup knows of: Codex runs no Stop hook of ours (its turns
+/// reach `codex-notify`), and other clients are given none.
+fn stop_hook_budget(input: &Value, raw: Option<&str>) -> Option<Duration> {
+    let most = if super::input_is_codex(input) {
+        return None;
+    } else if super::input_is_cursor(input) {
+        CURSOR_STOP_HOOK_BUDGET
+    } else if input.get("hook_event_name").and_then(Value::as_str) == Some("Stop") {
+        STOP_HOOK_BUDGET
+    } else {
+        return None;
+    };
+    Some(
+        raw.and_then(|raw| raw.trim().parse::<u64>().ok())
+            .map(|ms| Duration::from_millis(ms.max(MIN_STOP_HOOK_BUDGET_MS)).min(most))
+            .unwrap_or(most),
+    )
+}
 
 /// Handle the Stop hook.
 pub async fn handle() -> Result<()> {
@@ -24,7 +63,15 @@ pub async fn handle() -> Result<()> {
         return Ok(());
     }
 
+    let started = Instant::now();
     let input = read_stdin_json()?;
+    if let Some(budget) =
+        stop_hook_budget(&input, std::env::var(STOP_HOOK_BUDGET_ENV).ok().as_deref())
+    {
+        let deadline = started + budget;
+        answer::publish(empty_answer());
+        answer::answer_by(deadline, deadline + STOP_END_AFTER_DEADLINE);
+    }
     let cwd = extract_cwd(&input);
     let host_session = host_session_key(&input);
     let mut transcript_config =
@@ -50,6 +97,19 @@ pub async fn handle() -> Result<()> {
     };
     // The turn is over: this session's runs wait on a person.
     super::run_progress::turn_ended(&input, &cwd);
+    // Keep the reply for the coaching loop; the next prompt hook sends it
+    // with the person's answer (see `coaching_turn`). Kept before anything
+    // goes over the network, so that a slow API does not cost it.
+    if super::coaching_turn::enabled() && config.is_configured() {
+        let reply = input
+            .get("last_assistant_message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let (Some(session), Some(reply)) = (host_session.as_deref(), reply) {
+            super::coaching_turn::remember_reply_within(session, reply, COACHING_LOCK_WAIT);
+        }
+    }
     // And its last edits reach the index now, not at the next prompt,
     // with what the turn's shell commands changed that no earlier look
     // queued (ticket 0176c376).
@@ -109,19 +169,16 @@ pub async fn handle() -> Result<()> {
         };
 
         tokio::join!(checkpoint_fut, transcript_fut);
-
-        // Keep the reply for the coaching loop; the next prompt hook sends it
-        // with the person's answer (see `coaching_turn`).
-        if super::coaching_turn::enabled() {
-            if let (Some(session), Some(reply)) = (host_session, last_assistant_message) {
-                super::coaching_turn::remember_reply(&session, reply);
-            }
-        }
     }
 
     // Stop hooks are side-effect only.
-    write_stdout_json(&HookOutput::empty())?;
+    answer::give(empty_answer());
     Ok(())
+}
+
+/// The Stop hook's one answer: nothing for the person.
+fn empty_answer() -> Answer {
+    Answer::new(super::stdout_json_line(&HookOutput::empty()).ok().flatten())
 }
 
 /// Scrub secrets and cap an assistant reply before appending it to a transcript.
@@ -137,6 +194,41 @@ fn cap_assistant_message(text: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stop_hooks_deadline_stays_inside_each_clients_limit() {
+        let claude = serde_json::json!({"session_id": "s", "hook_event_name": "Stop"});
+        let cursor = serde_json::json!({"conversation_id": "c", "hook_event_name": "stop"});
+        let codex = serde_json::json!({
+            "session_id": "s", "turn_id": "t", "model": "gpt-6.1-sol", "hook_event_name": "Stop"
+        });
+        assert_eq!(
+            stop_hook_budget(&claude, None),
+            Some(Duration::from_secs(12))
+        );
+        assert_eq!(
+            stop_hook_budget(&cursor, None),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(stop_hook_budget(&codex, None), None);
+        assert_eq!(stop_hook_budget(&serde_json::json!({}), None), None);
+        assert_eq!(
+            stop_hook_budget(&claude, Some(" 1500 ")),
+            Some(Duration::from_millis(1500))
+        );
+        assert_eq!(
+            stop_hook_budget(&claude, Some("0")),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            stop_hook_budget(&cursor, Some("60000")),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(
+            stop_hook_budget(&claude, Some("soon")),
+            Some(Duration::from_secs(12))
+        );
+    }
 
     const MULTI_BYTE_CHARS: [&str; 3] = ["\u{1F600}", "\u{4E16}", "\u{E9}"];
 

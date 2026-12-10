@@ -943,6 +943,47 @@ pub async fn suggest(
     trigger: Trigger,
     tool: &str,
 ) -> Option<String> {
+    let suggested = suggest_unrecorded(scope, moments, prompt, repo, trigger, tool).await?;
+    suggested.record.make();
+    Some(suggested.text)
+}
+
+/// A hint, and the record that it was made: once made, the same agents are not suggested
+/// again for this task. A hook makes it only after the hint was printed, so a hint its
+/// deadline cut is suggested again rather than never.
+pub struct Suggested {
+    pub text: String,
+    pub record: SuggestedRecord,
+}
+
+/// What [`Suggested::record`] records: the agents suggested, for whom and where.
+#[derive(Clone)]
+pub struct SuggestedRecord {
+    ledger: Arc<Ledger>,
+    caller: String,
+    workspace_id: Uuid,
+    project_id: Option<Uuid>,
+    agents: Vec<String>,
+}
+
+impl SuggestedRecord {
+    /// Record the suggestion in the ledger.
+    pub fn make(&self) {
+        let agents: Vec<&str> = self.agents.iter().map(String::as_str).collect();
+        self.ledger
+            .mark_suggested(&self.caller, self.workspace_id, self.project_id, &agents);
+    }
+}
+
+/// [`suggest`] without its record: see [`Suggested`].
+pub async fn suggest_unrecorded(
+    scope: &SuggestScope<'_>,
+    moments: &[&Moment],
+    prompt: Option<&str>,
+    repo: impl FnOnce() -> RepoFacts,
+    trigger: Trigger,
+    tool: &str,
+) -> Option<Suggested> {
     if moments.is_empty() {
         return None;
     }
@@ -975,9 +1016,16 @@ pub async fn suggest(
     if fresh.is_empty() {
         return None;
     }
-    let ids: Vec<&str> = fresh.iter().map(|s| s.agent.id.as_str()).collect();
-    ledger.mark_suggested(scope.caller, scope.workspace_id, scope.project_id, &ids);
-    Some(render_hint(&fresh, trigger, tool))
+    Some(Suggested {
+        text: render_hint(&fresh, trigger, tool),
+        record: SuggestedRecord {
+            ledger,
+            caller: scope.caller.to_string(),
+            workspace_id: scope.workspace_id,
+            project_id: scope.project_id,
+            agents: fresh.iter().map(|s| s.agent.id.clone()).collect(),
+        },
+    })
 }
 
 /// One line about a finished automatic run, from its task view.

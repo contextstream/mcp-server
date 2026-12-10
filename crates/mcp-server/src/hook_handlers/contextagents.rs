@@ -37,6 +37,20 @@ pub(crate) async fn hint(
     trigger: Trigger,
     tool: &str,
 ) -> Option<String> {
+    let suggested = hint_unrecorded(scope, moments, prompt, trigger, tool).await?;
+    suggested.record.make();
+    Some(suggested.text)
+}
+
+/// [`hint`] without the record that it was made: the caller makes it once
+/// the hint has been printed ([`auto::Suggested`]).
+pub(crate) async fn hint_unrecorded(
+    scope: &HookScope<'_>,
+    moments: &[&Moment],
+    prompt: Option<&str>,
+    trigger: Trigger,
+    tool: &str,
+) -> Option<auto::Suggested> {
     if moments.is_empty() || scope.api_key.trim().is_empty() {
         return None;
     }
@@ -63,7 +77,7 @@ pub(crate) async fn hint(
         budget: HOOK_BUDGET,
     };
     let folder = scope.folder;
-    auto::suggest(
+    auto::suggest_unrecorded(
         &suggest_scope,
         moments,
         prompt,

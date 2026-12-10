@@ -29,7 +29,7 @@
 //!
 //! The same state file also holds what the prompt hook needs to show its
 //! standing text once per window instead of with every prompt (see
-//! [`throttle_prompt_standing_text`]), and a coordination notice in full once
+//! [`plan_prompt_standing_text`]), and a coordination notice in full once
 //! and then as a count. That part does not depend on the switch above: its own
 //! switches are `CONTEXTSTREAM_HOOK_STANDING_REPEAT_SECS` (`0` repeats
 //! everything with every prompt) and `CONTEXTSTREAM_HOOK_NOTICE_REPEAT_SECS`
@@ -1085,7 +1085,17 @@ fn tagged_blocks(raw: &str) -> Vec<String> {
 /// a prompt hook already showed, so a mid-run poll never shows them again.
 /// The prompt does not wait on it: when the session's state stays held past
 /// [`hook_state_wait`], nothing is recorded and a later poll may show them.
-pub(crate) fn record_prompt_delivery(input: &Value, cwd: &str, context_text: &str) {
+///
+/// The prompt hook makes this record only once its answer has been printed,
+/// with the text it printed, waiting at most `wait` for the session's state
+/// (`None`: as long as it takes): a notice the person was not shown must not
+/// count as delivered.
+pub(crate) fn record_prompt_delivery(
+    input: &Value,
+    cwd: &str,
+    context_text: &str,
+    wait: Option<Duration>,
+) {
     if !mid_run_notices_enabled() {
         return;
     }
@@ -1093,7 +1103,7 @@ pub(crate) fn record_prompt_delivery(input: &Value, cwd: &str, context_text: &st
     let now_ms = now_unix_ms();
     let agent = derive_agent_name(input, cwd);
     let cwd = cwd.to_string();
-    let _ = update_session_entry_within(&key, hook_state_wait(input), |entry| {
+    let _ = update_session_entry_within(&key, wait, |entry| {
         entry.last_poll_unix_ms = now_ms;
         entry.checked_in_summary = true;
         entry.cwd = Some(cwd);
@@ -1561,54 +1571,129 @@ pub(crate) fn filter_standing_text(
 }
 
 /// The standing text of a prompt hook's answer, with what this session was
-/// already shown in the current window left out (see [`filter_standing_text`]).
+/// already shown in the current window left out (see [`filter_standing_text`]),
+/// and the record of what it shows ([`StandingRecord`]). Nothing is written
+/// here: the hook makes the record once the answer is printed, so a text the
+/// person never got does not count as shown.
 ///
-/// The text comes back unchanged when the throttle is off
+/// The text comes back unchanged, with no record, when the throttle is off
 /// (`CONTEXTSTREAM_HOOK_STANDING_REPEAT_SECS=0`, which also repeats every
-/// notice; `CONTEXTSTREAM_HOOK_NOTICE_REPEAT_SECS=0` repeats only the notices),
-/// when the payload names no
-/// session (the state would be keyed by folder, which several sessions share),
-/// and whenever the state cannot be locked, read or written: a failure never
-/// costs the session its guidance. `CONTEXTSTREAM_MID_RUN_NOTICES=0` does not
-/// turn this off.
-pub(crate) fn throttle_prompt_standing_text(input: &Value, cwd: &str, text: String) -> String {
+/// notice; `CONTEXTSTREAM_HOOK_NOTICE_REPEAT_SECS=0` repeats only the notices)
+/// and when the payload names no session (the state would be keyed by folder,
+/// which several sessions share). The state is read without its lock (it is
+/// replaced whole); one that cannot be read is no state, and the text is
+/// shown in full. `CONTEXTSTREAM_MID_RUN_NOTICES=0` does not turn this off.
+pub(crate) fn plan_prompt_standing_text(
+    input: &Value,
+    cwd: &str,
+    text: String,
+) -> (String, Option<StandingRecord>) {
     let repeat = StandingRepeat::from_env();
     if repeat.standing_ms == 0 || common::host_session_key(input).is_none() {
-        return text;
+        return (text, None);
     }
-    let key = session_state_key(input, cwd);
-    let Some(path) = session_path(&key) else {
-        return text;
+    let Some(path) = session_path(&session_state_key(input, cwd)) else {
+        return (text, None);
     };
-    // The clock is read under the lock: a prompt that waited for another
-    // one's lock must not see that prompt's window as starting in its future.
     // A session start that could not take the lock left word: what was shown
     // before it is not in the model's view, so nothing counts as delivered.
     let marker = standing_reset_marker(&path);
-    let filtered = with_locked_json_within(
-        &path,
-        hook_state_wait(input).unwrap_or(STANDING_LOCK_WAIT),
-        |entry: &mut MidRunSessionState| {
-            if marker.exists() {
-                forget_standing_window(entry);
-                let _ = std::fs::remove_file(&marker);
-            }
-            let started = entry.standing_window_started_unix_ms;
-            let shown = filter_standing_text(entry, &text, now_unix_ms(), repeat);
-            entry.updated_at = Utc::now().to_rfc3339();
-            (shown, entry.standing_window_started_unix_ms != started)
-        },
-    );
-    match filtered {
-        Some((shown, new_window)) => {
-            // Old sessions' files are otherwise removed only by the mid-run
-            // poll, which `CONTEXTSTREAM_MID_RUN_NOTICES=0` turns off.
-            if new_window {
-                prune_stale_sessions();
-            }
-            shown
+    let reset = marker.exists();
+    let entry = read_session_entry(&path).unwrap_or_default();
+    let before = StandingState::of(&entry);
+    let mut planned = entry;
+    if reset {
+        forget_standing_window(&mut planned);
+    }
+    let started = planned.standing_window_started_unix_ms;
+    let shown = filter_standing_text(&mut planned, &text, now_unix_ms(), repeat);
+    let record = StandingRecord {
+        new_window: planned.standing_window_started_unix_ms != started,
+        after: StandingState::of(&planned),
+        before,
+        reset,
+        marker,
+        path,
+    };
+    (shown, Some(record))
+}
+
+/// What the prompt hook's standing window keeps: when it opened and what it
+/// showed in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StandingState {
+    window_started_unix_ms: u64,
+    line_hashes: Vec<String>,
+    notice_copies: Vec<NoticeCopy>,
+    seeded_at_session_start: bool,
+}
+
+impl StandingState {
+    fn of(entry: &MidRunSessionState) -> Self {
+        Self {
+            window_started_unix_ms: entry.standing_window_started_unix_ms,
+            line_hashes: entry.standing_line_hashes.clone(),
+            notice_copies: entry.standing_notice_copies.clone(),
+            seeded_at_session_start: entry.standing_seeded_at_session_start,
         }
-        None => text,
+    }
+
+    fn apply(&self, entry: &mut MidRunSessionState) {
+        entry.standing_window_started_unix_ms = self.window_started_unix_ms;
+        entry.standing_line_hashes = self.line_hashes.clone();
+        entry.standing_notice_copies = self.notice_copies.clone();
+        entry.standing_seeded_at_session_start = self.seeded_at_session_start;
+    }
+}
+
+/// How old a leftover copy of a session's state must be before the session
+/// removes it ([`durable_capture::remove_leftover_copies`]).
+const LEFTOVER_COPY_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// What [`plan_prompt_standing_text`] showed, to record once it is printed.
+#[derive(Debug, Clone)]
+pub(crate) struct StandingRecord {
+    path: PathBuf,
+    marker: PathBuf,
+    /// The session start's word ([`standing_reset_marker`]) was there.
+    reset: bool,
+    /// The window as the plan read it, and as it is with this text shown.
+    before: StandingState,
+    after: StandingState,
+    new_window: bool,
+}
+
+impl StandingRecord {
+    /// Record the text as shown, waiting at most `wait` for the session's
+    /// state (`None`: as long as it takes). Not when the window changed since the plan read it (a session
+    /// start began a new one, another prompt recorded first): what the plan
+    /// left out was judged against a window that is gone, so nothing is
+    /// recorded and the next prompt is judged afresh. Whether it was made.
+    pub(crate) fn make(&self, wait: Option<Duration>) -> bool {
+        let update = |entry: &mut MidRunSessionState| {
+            if self.marker.exists() != self.reset || StandingState::of(entry) != self.before {
+                return false;
+            }
+            self.after.apply(entry);
+            entry.updated_at = Utc::now().to_rfc3339();
+            if self.reset {
+                let _ = std::fs::remove_file(&self.marker);
+            }
+            if self.new_window {
+                // Under the session's lock no writer of its state is between
+                // its copy and its rename: a copy an hour old was left.
+                super::durable_capture::remove_leftover_copies(&self.path, LEFTOVER_COPY_AGE);
+            }
+            true
+        };
+        let made = super::durable_capture::with_locked_json_then(&self.path, wait, update, |_| {})
+            .unwrap_or(false);
+        // Old sessions' files are otherwise removed only by the mid-run
+        // poll, which `CONTEXTSTREAM_MID_RUN_NOTICES=0` turns off.
+        if made && self.new_window {
+            prune_stale_sessions();
+        }
+        made
     }
 }
 
@@ -2549,18 +2634,28 @@ fn prune_stale_sessions() {
     let now = SystemTime::now();
     for entry in entries.flatten() {
         let path = entry.path();
+        let age = || {
+            entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+        };
+        // A copy of a state file a writer left behind (it was ended between
+        // the copy and its rename). No hook runs for a day: one that old is
+        // no live writer's.
+        if path.extension().is_some_and(|ext| ext == "tmp") {
+            if age().is_some_and(|age| age > MAX_SESSION_AGE) {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
         // Every hook call rewrites the session's JSON, so its age is the
         // session's; a lock file's own age says nothing.
         if path.extension().is_none_or(|ext| ext != "json") {
             continue;
         }
-        let stale = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age > MAX_SESSION_AGE);
-        if stale {
+        if age().is_some_and(|age| age > MAX_SESSION_AGE) {
             let _ = std::fs::remove_file(&path);
             let _ = std::fs::remove_file(path.with_extension("lock"));
             let _ = std::fs::remove_file(standing_reset_marker(&path));
@@ -4115,6 +4210,41 @@ mod tests {
             Some(value) => std::env::set_var("HOME", value),
             None => std::env::remove_var("HOME"),
         }
+    }
+
+    /// The prompt hook plans its standing text, prints it, and only then
+    /// records it: a plan whose answer was never printed leaves the next
+    /// prompt with the whole text, and a record over a window a session
+    /// start replaced in the meantime is not made.
+    #[test]
+    fn standing_text_counts_as_shown_only_once_its_record_is_made() {
+        with_temp_home(|| {
+            let input = serde_json::json!({"session_id": "planned-session"});
+            let text = "[CONTEXTSTREAM] Standing line one\n[PREFERENCE] Use tabs".to_string();
+            let wait = Duration::from_millis(200);
+
+            let (first, record) = plan_prompt_standing_text(&input, "/repo", text.clone());
+            assert_eq!(first, text);
+            let record = record.expect("a session's text has a record");
+            // Never printed: nothing recorded, the next prompt gets it all.
+            let (again, _) = plan_prompt_standing_text(&input, "/repo", text.clone());
+            assert_eq!(again, text, "a plan alone counted the text as shown");
+
+            assert!(record.make(Some(wait)));
+            let (after, _) = plan_prompt_standing_text(&input, "/repo", text.clone());
+            assert!(
+                after.contains("Standing guidance (2 lines) was shown"),
+                "{after}"
+            );
+
+            // A session start replaces the window between a plan and its
+            // record: the record is not made over it.
+            let (_, late) = plan_prompt_standing_text(&input, "/repo", text.clone());
+            assert!(restart_prompt_standing_window(&input, "/repo", ""));
+            assert!(!late.expect("a record").make(Some(wait)));
+            let (fresh, _) = plan_prompt_standing_text(&input, "/repo", text.clone());
+            assert_eq!(fresh, text);
+        });
     }
 
     #[test]

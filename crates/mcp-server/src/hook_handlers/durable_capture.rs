@@ -270,6 +270,40 @@ fn write_state_atomically<S: Serialize>(path: &Path, state: &S) -> std::io::Resu
     result
 }
 
+/// Remove the copies of the state file at `path` that a writer left behind
+/// (`<name>.<uuid>.tmp`, written beside it and never renamed over it: the
+/// writer was ended between the two) once they are older than `older_than`.
+/// Call it while holding the file's lock: every writer of the file holds it
+/// from the copy to the rename, so no copy is a live writer's.
+pub(crate) fn remove_leftover_copies(path: &Path, older_than: Duration) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let prefix = format!("{name}.");
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        if !file_name.starts_with(&prefix) || !file_name.ends_with(".tmp") {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > older_than);
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Read-modify-write a JSON state file under an advisory lock on a stable
 /// sibling, so parallel hooks never lose each other's entries.
 pub(crate) fn with_locked_json<S, T>(path: &Path, update: impl FnOnce(&mut S) -> T) -> Option<T>

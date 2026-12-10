@@ -1561,8 +1561,9 @@ fn shell_steps(line: &str) -> Option<Vec<Vec<ShellWord>>> {
 }
 
 /// The programs one step runs by name or by path: its first word after its
-/// assignments, and the command an `env`, a `timeout` or a local queue
-/// wrapper among `wrappers` in front of it runs, the wrapper too.
+/// assignments, and the command an `env` or a `timeout` in front of it runs, or
+/// the local queue wrapper among `wrappers` that is its first word, the
+/// wrapper too.
 /// None for a builtin (`cd`, `echo`, `export`, ...). `None` for a step beyond
 /// this reading: a reserved word (`if`, `for`, `{`, ...), a program word the
 /// shell would expand, a wrapper's option this does not know.
@@ -1595,7 +1596,11 @@ fn step_programs(words: &[ShellWord], wrappers: &[String]) -> Option<Vec<String>
         rest = match text.rsplit('/').next().unwrap_or(text) {
             "env" => after_env(after)?,
             "timeout" => after_timeout(after)?,
-            name if wrappers.iter().any(|wrapper| wrapper == name) => after_queue_wrapper(after)?,
+            // A wrapper stands in front of the step's command, as the hook and `run` read one: a
+            // listed name after it (`queue-slot cargo clippy`, `cargo` listed) is that command.
+            name if programs.len() == 1 && wrappers.iter().any(|wrapper| wrapper == name) => {
+                after_queue_wrapper(after)?
+            }
             _ => return Some(programs),
         };
     }

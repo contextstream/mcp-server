@@ -952,8 +952,13 @@ pub async fn handle() -> Result<()> {
     };
     // ContextAgents: when the request fits one and the workspace's automatic runs are on,
     // the call that starts it. Nothing is read unless the request fits a moment. The
-    // suggestion is recorded once it has been printed.
+    // suggestion is recorded once it has been printed, in a ledger the person's other
+    // clients on this machine share: an answer that carries no text (Cursor, Windsurf)
+    // neither shows nor records one.
     let contextagents_fut = async {
+        if !answer_carries_text(editor) {
+            return None;
+        }
         let prompt = input
             .get("prompt")
             .and_then(Value::as_str)

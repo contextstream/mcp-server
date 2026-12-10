@@ -34,10 +34,19 @@ pub(super) fn print_step(step: usize, title: &str, detail: &str) {
     println!("{}{}", ui::GUTTER, ui.stepper(&STEPS, step));
     println!();
     println!("{}{}", ui::GUTTER, ui.heading(title));
-    if !detail.is_empty() {
-        println!("{}{}", ui::GUTTER, ui.muted(detail));
+    for row in detail_rows(detail, ui.card_width()) {
+        println!("{}{}", ui::GUTTER, ui.muted(&row));
     }
     println!();
+}
+
+/// A step's sentence as the rows printed under its title, for a card `card_width` columns wide.
+fn detail_rows(detail: &str, _card_width: usize) -> Vec<String> {
+    if detail.is_empty() {
+        Vec::new()
+    } else {
+        vec![detail.to_owned()]
+    }
 }
 
 /// Shorten paths under HOME to `~/…` for display.
@@ -1366,6 +1375,25 @@ async fn run_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_steps_sentence_wraps_between_words_behind_the_gutter() {
+        // 99 characters: on an 80-column terminal (a card of 79) it used to be cut in the middle of a word.
+        let sentence = "Your agent's builds, tests and type checks run on a machine kept for your account, not on this one.";
+        let rows = detail_rows(sentence, 79);
+        assert_eq!(
+            rows,
+            [
+                "Your agent's builds, tests and type checks run on a machine kept for your",
+                "account, not on this one."
+            ]
+        );
+        for row in &rows {
+            assert!(ui::GUTTER.len() + row.chars().count() <= 79, "{row}");
+        }
+        assert_eq!(detail_rows("Short.", 79), ["Short."]);
+        assert!(detail_rows("", 79).is_empty());
+    }
 
     fn existing(name: &str) -> ProjectPlan {
         ProjectPlan::Existing {

@@ -56,6 +56,11 @@ fn pitch(state: &RemoteChecks) -> Vec<(String, Tone)> {
     lines
 }
 
+/// `text` as the rows the step prints behind the gutter, for a card `card_width` columns wide.
+fn gutter_rows(text: &str, card_width: usize) -> Vec<String> {
+    ui::wrap(text, card_width)
+}
+
 /// The answers, in the order the question lists them.
 const CHOICES: [Choice; 3] = [Choice::Standard, Choice::More, Choice::Off];
 
@@ -188,7 +193,7 @@ impl Step {
     pub(super) fn prompt(&mut self) -> Result<()> {
         let ui = ui::ui();
         for (line, tone) in pitch(&self.state) {
-            for row in ui::wrap(&line, ui.card_width()) {
+            for row in gutter_rows(&line, ui.card_width()) {
                 let row = match tone {
                     Tone::Plain => row,
                     Tone::Muted => ui.muted(&row),
@@ -217,7 +222,7 @@ impl Step {
             rows.push("No detected language runs remotely.".into());
         }
         println!("{}", ui.card(&rows));
-        for row in ui::wrap(CHANGE_LATER, ui.card_width()) {
+        for row in gutter_rows(CHANGE_LATER, ui.card_width()) {
             println!("{}{}", ui::GUTTER, ui.muted(&row));
         }
         let selected = default_answer(self.choice);
@@ -422,6 +427,35 @@ mod tests {
             CHANGE_LATER,
             "Change it any time: contextstream-mcp remote-checks off, or Settings → Profile in the app."
         );
+    }
+
+    #[test]
+    fn every_row_before_the_question_fits_the_terminal_behind_its_gutter() {
+        // The card is one column narrower than the terminal, gutter included (`Ui::card_width`): 79 on an
+        // 80-column terminal. A row printed behind the gutter has to end where the card ends, or the terminal
+        // breaks it in the middle of a word.
+        let said = pitch(&charged())
+            .into_iter()
+            .map(|(line, _)| line)
+            .chain([CHANGE_LATER.to_owned()]);
+        for line in said {
+            for card_width in [59, 79, 92] {
+                for row in gutter_rows(&line, card_width) {
+                    assert!(
+                        ui::GUTTER.len() + row.chars().count() <= card_width,
+                        "{card_width}: {row}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_step_names_the_page_where_it_can_be_watched() {
+        // The recording's address is a JSON file. The page a person can read and watch is named too.
+        assert!(pitch(&charged()).iter().any(|(line, tone)| {
+            *tone == Tone::Muted && line.ends_with(": https://contextstream.io/machinestream")
+        }));
     }
 
     #[test]

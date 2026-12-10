@@ -523,6 +523,246 @@ mod tests {
         assert_eq!(branch_at(""), None);
     }
 
+    /// A checkout with `HEAD` reading `head` in its `.git` folder.
+    fn repo_with_head(head: &[u8]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("a folder");
+        std::fs::create_dir_all(root.path().join(".git")).unwrap();
+        std::fs::write(root.path().join(".git/HEAD"), head).unwrap();
+        root
+    }
+
+    fn branch_in(root: &std::path::Path) -> Option<String> {
+        branch_at(root.to_str().unwrap())
+    }
+
+    /// Cold look at 2457ccfb: `branch_at` runs on every prompt (and in the
+    /// background poll of every tool call). A `HEAD` that is a FIFO kept
+    /// `read_to_string` waiting for a writer for ever: Codex's and the named
+    /// clients' prompt hooks have no deadline of their own, and the poll
+    /// process never ended. A `HEAD` that is no regular file is not read.
+    #[cfg(unix)]
+    #[test]
+    fn a_head_that_is_no_regular_file_is_not_read() {
+        let root = tempfile::tempdir().expect("a folder");
+        std::fs::create_dir_all(root.path().join(".git")).unwrap();
+        let fifo = root.path().join(".git/HEAD");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        let cwd = root.path().to_str().unwrap().to_string();
+        let (sent, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sent.send(branch_at(&cwd));
+        });
+        match answer.recv_timeout(Duration::from_secs(2)) {
+            Ok(branch) => assert_eq!(branch, None),
+            Err(_) => {
+                // Let the reader go: a writer opens the FIFO and closes it.
+                drop(std::fs::OpenOptions::new().write(true).open(&fifo));
+                panic!("branch_at waited on a HEAD that is a FIFO");
+            }
+        }
+    }
+
+    /// Git writes a `HEAD` or a worktree's `.git` pointer in under a hundred
+    /// bytes. One of megabytes is no git's: it is not read, let alone whole
+    /// (`read_to_string` had no bound, and a symlink to `/dev/zero` never
+    /// ends).
+    #[test]
+    fn a_head_or_a_pointer_larger_than_git_writes_is_not_read() {
+        let mut big = b"ref: refs/heads/main".to_vec();
+        big.resize(8 << 20, b' ');
+        let root = repo_with_head(&big);
+        assert_eq!(branch_in(root.path()), None, "an 8 MiB HEAD");
+
+        let root = tempfile::tempdir().expect("a folder");
+        let git_dir = root.path().join("main/.git/worktrees/tree");
+        let tree = root.path().join("tree");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/tree\n").unwrap();
+        let mut pointer = format!("gitdir: {}", git_dir.display()).into_bytes();
+        pointer.resize(8 << 20, b'\n');
+        std::fs::write(tree.join(".git"), pointer).unwrap();
+        assert_eq!(branch_in(&tree), None, "an 8 MiB .git pointer");
+    }
+
+    /// What leaves the machine is a branch's name: one line, no control
+    /// characters, no white space (git's own rules for a ref name), at most
+    /// 200 bytes. A `HEAD` with anything else in it names no branch.
+    #[test]
+    fn a_branch_is_named_only_by_a_clean_name() {
+        for head in [
+            "ref: refs/heads/fix\nwhat else the file holds\n",
+            "ref: refs/heads/fix\r\nref: refs/heads/other\n",
+            "ref: refs/heads/a\u{1b}[31mred\n",
+            "ref: refs/heads/a\u{7}b\n",
+            "ref: refs/heads/two words\n",
+            "ref: refs/heads/tab\there\n",
+        ] {
+            let root = repo_with_head(head.as_bytes());
+            assert_eq!(branch_in(root.path()), None, "{head:?}");
+        }
+        let longest = "a".repeat(200);
+        let root = repo_with_head(format!("ref: refs/heads/{longest}\n").as_bytes());
+        assert_eq!(branch_in(root.path()).as_deref(), Some(longest.as_str()));
+        let root = repo_with_head(format!("ref: refs/heads/{longest}b\n").as_bytes());
+        assert_eq!(branch_in(root.path()), None, "201 bytes");
+        let root = repo_with_head(b"ref: refs/heads/\xff\xfe\n");
+        assert_eq!(branch_in(root.path()), None, "not UTF-8");
+        let root = repo_with_head(b"ref: refs/heads/\n");
+        assert_eq!(branch_in(root.path()), None, "an empty name");
+        let root = repo_with_head("ref: refs/heads/caf\u{e9}/\u{1f680}\r\n".as_bytes());
+        assert_eq!(
+            branch_in(root.path()).as_deref(),
+            Some("caf\u{e9}/\u{1f680}"),
+            "a CRLF line end is no part of the name"
+        );
+        let root = repo_with_head(b"ref: refs/remotes/origin/main\n");
+        assert_eq!(
+            branch_in(root.path()).as_deref(),
+            Some("refs/remotes/origin/main"),
+            "a ref outside refs/heads is named in full"
+        );
+    }
+
+    /// The pointers git itself writes and the places a hook can run from.
+    #[test]
+    fn the_branch_is_found_the_way_git_finds_it() {
+        let root = tempfile::tempdir().expect("a folder");
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git/worktrees/side")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        // A worktree whose pointer is relative, with CRLF and trailing blanks.
+        std::fs::write(
+            repo.join(".git/worktrees/side/HEAD"),
+            "ref: refs/heads/side\n",
+        )
+        .unwrap();
+        let side = root.path().join("side");
+        std::fs::create_dir_all(side.join("src")).unwrap();
+        std::fs::write(
+            side.join(".git"),
+            "gitdir: ../repo/.git/worktrees/side  \r\n",
+        )
+        .unwrap();
+        assert_eq!(branch_in(&side.join("src")).as_deref(), Some("side"));
+
+        // A pointer to a folder that is not there names nothing, and does not
+        // fall back to a repository further up.
+        let gone = repo.join("gone");
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::write(gone.join(".git"), "gitdir: /no/such/folder/.git\n").unwrap();
+        assert_eq!(branch_in(&gone), None);
+        // A `.git` file that is no pointer names nothing either.
+        std::fs::write(gone.join(".git"), "not a pointer\n").unwrap();
+        assert_eq!(branch_in(&gone), None);
+
+        // A submodule: its `.git` file points into the parent's modules, and
+        // the submodule's own HEAD decides (detached, as git leaves it after
+        // an update, or on a branch).
+        let modules = repo.join(".git/modules/sub");
+        std::fs::create_dir_all(&modules).unwrap();
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::write(repo.join("sub/.git"), "gitdir: ../.git/modules/sub\n").unwrap();
+        std::fs::write(
+            modules.join("HEAD"),
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904\n",
+        )
+        .unwrap();
+        assert_eq!(branch_in(&repo.join("sub")), None);
+        std::fs::write(modules.join("HEAD"), "ref: refs/heads/sub-work\n").unwrap();
+        assert_eq!(branch_in(&repo.join("sub")).as_deref(), Some("sub-work"));
+
+        // A working folder that does not exist (any more) inside a checkout.
+        assert_eq!(
+            branch_in(&repo.join("deleted/deeper")).as_deref(),
+            Some("main")
+        );
+
+        // A symlinked `.git` folder is followed.
+        #[cfg(unix)]
+        {
+            let linked = root.path().join("linked");
+            std::fs::create_dir_all(&linked).unwrap();
+            std::os::unix::fs::symlink(repo.join(".git"), linked.join(".git")).unwrap();
+            assert_eq!(branch_in(&linked).as_deref(), Some("main"));
+        }
+
+        // A `.git` that is a FIFO is no repository: the walk goes on past it.
+        #[cfg(unix)]
+        {
+            let odd = repo.join("odd");
+            std::fs::create_dir_all(&odd).unwrap();
+            let made = std::process::Command::new("mkfifo")
+                .arg(odd.join(".git"))
+                .status()
+                .expect("mkfifo");
+            assert!(made.success());
+            assert_eq!(branch_in(&odd).as_deref(), Some("main"));
+        }
+
+        // A bare repository has no `.git` inside it: no branch is named.
+        let bare = root.path().join("bare.git");
+        std::fs::create_dir_all(bare.join("refs/heads")).unwrap();
+        std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(branch_in(&bare), None);
+
+        assert_eq!(branch_at("/"), None);
+        assert_eq!(branch_at("   "), None);
+    }
+
+    /// Cost: the prompt hook calls `branch_at` on every prompt, on its own
+    /// thread inside its 3 s deadline (the tool-call poll calls it in its
+    /// detached process, off the hook's path). It stats at most two paths a
+    /// folder and reads one or two small files: no git process, no state
+    /// file, no write, no fsync.
+    #[test]
+    fn finding_the_branch_costs_well_under_a_millisecond() {
+        let root = repo_with_head(b"ref: refs/heads/main\n");
+        let mut deep = root.path().to_path_buf();
+        for level in 0..60 {
+            deep.push(format!("d{level}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let deep = deep.to_str().unwrap().to_string();
+
+        let cold = std::time::Instant::now();
+        assert_eq!(branch_at(&deep).as_deref(), Some("main"));
+        let cold = cold.elapsed();
+        let runs = 200;
+        let warm = std::time::Instant::now();
+        for _ in 0..runs {
+            assert_eq!(branch_at(&deep).as_deref(), Some("main"));
+        }
+        let warm = warm.elapsed() / runs;
+
+        // Outside any repository: the walk goes to the root.
+        let outside = tempfile::tempdir().expect("a folder");
+        let mut nowhere = outside.path().to_path_buf();
+        for level in 0..60 {
+            nowhere.push(format!("d{level}"));
+        }
+        std::fs::create_dir_all(&nowhere).unwrap();
+        let nowhere = nowhere.to_str().unwrap().to_string();
+        let started = std::time::Instant::now();
+        for _ in 0..runs {
+            assert_eq!(branch_at(&nowhere), None);
+        }
+        let outside = started.elapsed() / runs;
+        eprintln!(
+            "branch_at, 60 folders below the checkout: first call {cold:?}, then {warm:?} a call; \
+             outside any repository, {} folders deep: {outside:?} a call",
+            nowhere.matches('/').count()
+        );
+        assert!(cold < Duration::from_millis(100), "first call {cold:?}");
+        assert!(warm < Duration::from_millis(5), "{warm:?} a call");
+        assert!(outside < Duration::from_millis(5), "{outside:?} a call");
+    }
+
     #[test]
     fn parse_commit_log_extracts_all_fields() {
         let raw = "abc123\u{1f}2026-06-19T10:00:00+00:00\u{1f}Add analytical engine\n";

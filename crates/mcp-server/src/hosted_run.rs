@@ -164,7 +164,14 @@ pub async fn run_with_verbosity(tool: Option<String>, command: String, verbose: 
     let started = Instant::now();
     let (remote, hosted_output_shown) =
         try_remote(tool.as_deref(), &command, &wrappers, &cwd, verbose, None).await;
-    conclude(remote, hosted_output_shown, command, cwd, &wrappers, started)
+    conclude(
+        remote,
+        hosted_output_shown,
+        command,
+        cwd,
+        &wrappers,
+        started,
+    )
 }
 
 /// End `run` as its try on the service came out: the command's own status, its receipt and its

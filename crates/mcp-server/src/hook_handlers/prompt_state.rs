@@ -797,6 +797,14 @@ pub fn claim_shell_search_nudge(cwd: &str, cooldown_seconds: u64) -> bool {
 }
 
 pub fn cleanup_stale(max_age_minutes: u64) {
+    // The copies a writer ended between its copy and its rename left
+    // ([`write_state`]); no writer takes an hour between the two.
+    if let Some(path) = state_path() {
+        super::durable_capture::remove_leftover_copies(
+            &path,
+            super::durable_capture::LEFTOVER_COPY_AGE,
+        );
+    }
     let mut state = read_state();
     let now = chrono::Utc::now();
     let original_count = state.workspaces.len();

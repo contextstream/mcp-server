@@ -32,6 +32,7 @@
 //! host answered from its cache). An entry older than a week is not evidence.
 //! The file holds command lines and durations, and never leaves the machine.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -81,6 +82,56 @@ const FORMATTERS: &[&[&str]] = &[
     &["biome", "format"],
     &["dotnet", "format"],
 ];
+
+/// Names the local queue wrappers of this machine: program names, separated
+/// by commas (`CONTEXTSTREAM_QUEUE_WRAPPERS=queue-slot`). On a machine
+/// several agents share, a heavy job may be typed behind one (`queue-slot
+/// cargo test -p api`): it waits for one of the machine's few slots, then runs
+/// the command that follows it, as it is. It takes no options. The check is
+/// that command: it is matched, routed and sent to the hosted runner without
+/// the wrapper, which has no queue to wait in there and which the service
+/// would not take; where the line runs here, it runs as typed, so it waits for
+/// its slot. Only a named wrapper that is a program on `PATH` is read past
+/// ([`without_queue_wrapper_in`]): any other word is the person's shell's, as
+/// it always was. Unset or empty, no wrapper is known.
+pub const QUEUE_WRAPPERS_ENV: &str = "CONTEXTSTREAM_QUEUE_WRAPPERS";
+
+/// Never a queue wrapper, whatever the list says: programs this client reads
+/// itself (`env`, `timeout`), shells (they read their first word as a
+/// script), programs that run as another user, and `xargs` (it adds its input
+/// to the command). Read past, any of them would leave the hosted runner a
+/// line that means something else than the line typed.
+const NOT_QUEUE_WRAPPERS: &[&str] = &[
+    "env", "timeout", "sh", "bash", "dash", "zsh", "ksh", "fish", "sudo", "doas", "su", "runuser",
+    "pkexec", "xargs",
+];
+
+/// The local queue wrappers a value of [`QUEUE_WRAPPERS_ENV`] names: its
+/// entries, without the blanks around them, that are plain program names
+/// (ASCII letters, digits, `.`, `_`, `-`). Any other entry is ignored: a path,
+/// a name with a blank or a quote in it is no program name to compare a word
+/// by. So is an entry that names a program that is never a queue wrapper
+/// ([`NOT_QUEUE_WRAPPERS`]).
+pub fn queue_wrappers(value: Option<&str>) -> Vec<String> {
+    value
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        })
+        .filter(|name| !NOT_QUEUE_WRAPPERS.contains(name))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The local queue wrappers this process's environment names.
+pub fn queue_wrappers_in_env() -> Vec<String> {
+    queue_wrappers(std::env::var(QUEUE_WRAPPERS_ENV).ok().as_deref())
+}
 
 /// Whether the switch asks for every supported check to go to the hosted runner.
 pub fn forced_value(value: Option<&str>) -> bool {
@@ -144,6 +195,113 @@ pub fn check_of(line: &str) -> (Option<&str>, &str) {
     (folder, check)
 }
 
+/// Whether a word is a `NAME=value` assignment.
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            && !name.as_bytes()[0].is_ascii_digit()
+    })
+}
+
+/// What makes the shell read a blank as part of a word, or a word as
+/// something else: a quote, an escape, a substitution, a subshell.
+const NOT_PLAIN: &[char] = &['\'', '"', '\\', '`', '$', '(', ')'];
+
+/// The local queue wrapper in front of a line's check: a word, after the
+/// check's assignments, whose program name is one of `wrappers` (see
+/// [`QUEUE_WRAPPERS_ENV`]), when what follows it is a command: it runs its
+/// first word as a program, so an option or an assignment there is not.
+/// The words up to it and the wrapper itself are plain: a quote, an escape or
+/// a substitution among them can make it part of another word
+/// (`FOO="a queue-slot b" cargo test` sets FOO to `a queue-slot b`).
+fn queue_wrapper<'a>(line: &'a str, wrappers: &[String]) -> Option<&'a str> {
+    let check = check_of(line).1;
+    let mut words = check
+        .split_whitespace()
+        .skip_while(|word| is_assignment(word));
+    let wrapper = words.next().filter(|word| {
+        wrappers
+            .iter()
+            .any(|name| name.as_str() == program_name(word))
+    })?;
+    // The wrapper is a slice of the check: what stands before it, and it.
+    let through = wrapper.as_ptr() as usize + wrapper.len() - check.as_ptr() as usize;
+    if check[..through].contains(NOT_PLAIN) {
+        return None;
+    }
+    words
+        .next()
+        .is_none_or(|next| !next.starts_with('-') && !is_assignment(next))
+        .then_some(wrapper)
+}
+
+/// Whether the local queue wrapper in front of a line's check is a program
+/// found from `cwd` (after the line's own `cd`) with `path_var`, as
+/// [`installed_in`] finds one. One that is not may be a person's own shell
+/// function or alias of that name, or nothing at all: what it does cannot be
+/// told here.
+pub fn queue_wrapper_found(
+    line: &str,
+    wrappers: &[String],
+    cwd: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> bool {
+    let folder = check_of(line).0.map(|folder| cwd.join(folder));
+    let run_in = folder.as_deref().unwrap_or(cwd);
+    queue_wrapper(line, wrappers).is_some_and(|wrapper| installed_in(wrapper, run_in, path_var))
+}
+
+/// [`without_queue_wrapper`] where the wrapper is found
+/// ([`queue_wrapper_found`]); where it is not, the line as typed, read as it
+/// was before wrappers were read past: it is the person's shell's to run.
+pub fn without_queue_wrapper_in<'a>(
+    line: &'a str,
+    wrappers: &[String],
+    cwd: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Cow<'a, str> {
+    if queue_wrapper_found(line, wrappers, cwd, path_var) {
+        without_queue_wrapper(line, wrappers)
+    } else {
+        Cow::Borrowed(line)
+    }
+}
+
+/// The line as the hosted runner is to be sent it, and as its hints are
+/// matched: without the local queue wrapper in front of its check
+/// (`cd api && queue-slot cargo test` is `cd api && cargo test`). Any other
+/// line is returned as it is. Where the line comes from a shell, see
+/// [`without_queue_wrapper_in`].
+pub fn without_queue_wrapper<'a>(line: &'a str, wrappers: &[String]) -> Cow<'a, str> {
+    let Some(wrapper) = queue_wrapper(line, wrappers) else {
+        return Cow::Borrowed(line);
+    };
+    // The wrapper is a slice of the line: what stands before it, then what follows its blanks.
+    let at = wrapper.as_ptr() as usize - line.as_ptr() as usize;
+    let command = line[at + wrapper.len()..].trim_start_matches([' ', '\t']);
+    // A newline after it ends the wrapper's own command: it runs nothing that follows.
+    if command.is_empty() || command.starts_with(char::is_whitespace) {
+        return Cow::Borrowed(line);
+    }
+    Cow::Owned(format!("{}{command}", &line[..at]))
+}
+
+/// What the local queue wrapper in front of a line's check runs: the rest of
+/// the line after it, which the check's program, family and kind are read
+/// from. A line with no wrapper is returned whole.
+fn behind_queue_wrapper<'a>(line: &'a str, wrappers: &[String]) -> &'a str {
+    match queue_wrapper(line, wrappers) {
+        // The wrapper is a slice of the line.
+        Some(wrapper) => {
+            &line[wrapper.as_ptr() as usize + wrapper.len() - line.as_ptr() as usize..]
+        }
+        None => line,
+    }
+}
+
 /// The words of a line's check after its leading `NAME=value` assignments,
 /// and after a `timeout <duration>` put in front of it: the check is what
 /// `timeout` runs.
@@ -151,15 +309,7 @@ fn words(command: &str) -> Vec<&str> {
     let mut words: Vec<&str> = check_of(command)
         .1
         .split_whitespace()
-        .skip_while(|word| {
-            word.split_once('=').is_some_and(|(name, _)| {
-                !name.is_empty()
-                    && name
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                    && !name.as_bytes()[0].is_ascii_digit()
-            })
-        })
+        .skip_while(|word| is_assignment(word))
         .collect();
     if words.first().map(|word| program_name(word)) == Some("timeout") {
         let mut at = 1;
@@ -325,7 +475,8 @@ pub fn warm_cache(
 pub struct Evidence {
     /// The person asked for every supported check to go to the hosted runner.
     pub forced: bool,
-    /// The command's program can be run here.
+    /// The command's program can be run here, and so can the local queue
+    /// wrapper in front of it, if it has one.
     pub installed: bool,
     pub formatter: bool,
     /// The host refused this command, for a reason about the command itself, lately.
@@ -547,9 +698,17 @@ impl Store {
     }
 
     /// What the store knows of `command` in `checkout`: its own times, its
-    /// family's, and whether the host refused it lately. The rest of
-    /// [`Evidence`] is left as it was.
-    pub fn fill(&self, evidence: &mut Evidence, checkout: &str, command: &str, now: SystemTime) {
+    /// family's, and whether the host refused it lately. A command behind one
+    /// of the local queue `wrappers` is of the family of what the wrapper
+    /// runs. The rest of [`Evidence`] is left as it was.
+    pub fn fill(
+        &self,
+        evidence: &mut Evidence,
+        checkout: &str,
+        command: &str,
+        wrappers: &[String],
+        now: SystemTime,
+    ) {
         let now = unix_secs(now);
         let Some(commands) = self.checkouts.get(checkout) else {
             return;
@@ -566,12 +725,13 @@ impl Store {
                 .map(Duration::from_millis);
             evidence.refused_lately = fresh(timing.refused_at, REFUSAL_MAX_AGE, now);
         }
-        let Some(own_family) = family(command) else {
+        let Some(own_family) = family(behind_queue_wrapper(command, wrappers)) else {
             return;
         };
         let (mut slowest_here, mut slowest_there) = (None, None);
         for (other, timing) in commands {
-            if family(other).as_deref() != Some(own_family.as_str()) {
+            if family(behind_queue_wrapper(other, wrappers)).as_deref() != Some(own_family.as_str())
+            {
                 continue;
             }
             if recent(timing.here_at) {
@@ -618,14 +778,16 @@ pub fn remember_at(path: &Path, cwd: &Path, command: &str, outcome: Outcome, now
     let _ = store.write(path);
 }
 
-/// Where `command`, run in `cwd`, goes, from everything this machine knows.
-pub fn route(command: &str, cwd: &Path) -> Route {
+/// Where `command`, run in `cwd`, goes, from everything this machine knows;
+/// a check behind one of the local queue `wrappers` is read as what it runs.
+pub fn route(command: &str, wrappers: &[String], cwd: &Path) -> Route {
     let store = store_path()
         .map(|path| Store::read(&path))
         .unwrap_or_default();
     decide(&evidence_with(
         &store,
         command,
+        wrappers,
         cwd,
         std::env::var_os("PATH").as_deref(),
         dirs::home_dir().as_deref(),
@@ -640,6 +802,7 @@ pub fn route(command: &str, cwd: &Path) -> Route {
 pub fn evidence_with(
     store: &Store,
     command: &str,
+    wrappers: &[String],
     cwd: &Path,
     path_var: Option<&std::ffi::OsStr>,
     home: Option<&Path>,
@@ -650,14 +813,19 @@ pub fn evidence_with(
     // A line that changes folder first runs its check there.
     let folder = check_of(command).0.map(|folder| cwd.join(folder));
     let run_in = folder.as_deref().unwrap_or(cwd);
+    let here = |program: &str| installed_in(program, run_in, path_var);
+    // The check is what a local queue wrapper in front of it runs.
+    let check = behind_queue_wrapper(command, wrappers);
     let mut evidence = Evidence {
         forced: forced || forced_in_command(command),
-        installed: program(command).is_some_and(|program| installed_in(program, run_in, path_var)),
-        formatter: is_formatter(command),
-        warm_cache: warm_cache(command, run_in, home, env, now),
+        // The line as typed runs its queue wrapper first.
+        installed: program(check).is_some_and(here)
+            && queue_wrapper(command, wrappers).is_none_or(here),
+        formatter: is_formatter(check),
+        warm_cache: warm_cache(check, run_in, home, env, now),
         ..Evidence::default()
     };
-    store.fill(&mut evidence, &checkout_key(cwd), command, now);
+    store.fill(&mut evidence, &checkout_key(cwd), command, wrappers, now);
     evidence
 }
 
@@ -933,6 +1101,355 @@ mod tests {
         }
     }
 
+    /// A program's name is no reason to read past it. Unless
+    /// `CONTEXTSTREAM_QUEUE_WRAPPERS` names it, `pool-heavy` (a real wrapper's
+    /// name, used here on purpose) is a program like any other, and a line
+    /// behind it is read as typed, as it was before wrappers were read past.
+    #[test]
+    fn with_no_queue_wrapper_named_a_line_behind_one_is_read_as_typed() {
+        let line = "pool-heavy cargo test -p api";
+        assert_eq!(program(line), Some("pool-heavy"));
+        assert_eq!(family(line).as_deref(), Some("pool-heavy cargo"));
+        assert!(!is_formatter("pool-heavy cargo fmt --all -- --check"));
+        assert_eq!(program("pool-heavy"), Some("pool-heavy"));
+    }
+
+    /// The list `CONTEXTSTREAM_QUEUE_WRAPPERS=queue-slot` names.
+    fn slots() -> Vec<String> {
+        queue_wrappers(Some("queue-slot"))
+    }
+
+    /// The wrappers are the person's to name: none unless named, any number,
+    /// and only plain program names. A word on the line is compared by its
+    /// program name, so a wrapper typed with its path is the named one.
+    #[test]
+    fn the_queue_wrappers_are_the_plain_program_names_the_person_lists() {
+        for value in [None, Some(""), Some(" , ,")] {
+            assert!(queue_wrappers(value).is_empty(), "{value:?}");
+        }
+        assert_eq!(
+            queue_wrappers(Some(
+                " queue-slot , big_slot.v2,/opt/bin/x,two words,q'x,$(x),*,ok-3"
+            )),
+            ["queue-slot", "big_slot.v2", "ok-3"]
+        );
+        let two = queue_wrappers(Some("queue-slot,gpu-slot"));
+        for (line, sent) in [
+            ("queue-slot cargo test -p api", "cargo test -p api"),
+            ("gpu-slot cargo test -p api", "cargo test -p api"),
+            ("/opt/bin/gpu-slot cargo test -p api", "cargo test -p api"),
+            (
+                "other-slot cargo test -p api",
+                "other-slot cargo test -p api",
+            ),
+        ] {
+            assert_eq!(without_queue_wrapper(line, &two), sent, "{line}");
+        }
+        // An entry that is a path names nothing.
+        assert_eq!(
+            without_queue_wrapper(
+                "/opt/bin/gpu-slot cargo test",
+                &queue_wrappers(Some("/opt/bin/gpu-slot"))
+            ),
+            "/opt/bin/gpu-slot cargo test"
+        );
+        assert_eq!(
+            without_queue_wrapper("queue-slot cargo test -p api", &[]),
+            "queue-slot cargo test -p api"
+        );
+    }
+
+    /// Some programs are never queue wrappers, whatever the list says: read
+    /// past, `env` and `timeout` are no longer read as this client reads
+    /// them, a shell would have read its first word as a script, `sudo` and
+    /// its like would have run the check as another user, and `xargs` would
+    /// have added its input to it. An entry that names one is ignored, as a
+    /// malformed entry is, alone or beside a wrapper; a longer name that only
+    /// starts with one is a name like any other.
+    #[test]
+    fn a_program_that_is_no_queue_wrapper_is_never_named_as_one() {
+        for name in [
+            "env", "timeout", "sh", "bash", "dash", "zsh", "ksh", "fish", "sudo", "doas", "su",
+            "runuser", "pkexec", "xargs",
+        ] {
+            assert!(queue_wrappers(Some(name)).is_empty(), "{name}");
+            assert_eq!(
+                queue_wrappers(Some(&format!(" {name} ,queue-slot,{name}"))),
+                ["queue-slot"],
+                "{name}"
+            );
+            let beside = queue_wrappers(Some(&format!("{name},queue-slot")));
+            for line in [
+                format!("{name} cargo test -p api"),
+                format!("RUSTFLAGS=-Dwarnings {name} cargo test -p api"),
+                format!("cd crates/api && /usr/bin/{name} cargo test -p api 2>&1 | tail -5"),
+            ] {
+                assert!(
+                    matches!(without_queue_wrapper(&line, &beside), Cow::Borrowed(same) if same == line),
+                    "{line:?} was sent as {:?}",
+                    without_queue_wrapper(&line, &beside)
+                );
+                assert_eq!(behind_queue_wrapper(&line, &beside), line, "{line:?}");
+            }
+            // The wrapper named beside it is read past as before.
+            assert_eq!(
+                without_queue_wrapper("queue-slot cargo test -p api", &beside),
+                "cargo test -p api",
+                "{name}"
+            );
+        }
+        assert_eq!(
+            queue_wrappers(Some("sudo,bash,env,timeout,xargs,queue-slot")),
+            ["queue-slot"]
+        );
+        assert_eq!(
+            queue_wrappers(Some("sudo-slot,bash.v2,env_queue")),
+            ["sudo-slot", "bash.v2", "env_queue"]
+        );
+    }
+
+    /// On a shared machine a heavy check waits for a local slot (`queue-slot
+    /// cargo test`): the check is the command the wrapper runs, as it is the
+    /// command `timeout` runs. The wrapper stands after the assignments and
+    /// may run a `timeout`; it takes no options and runs its first word, so a
+    /// line with an option or an assignment after it, or with it after a
+    /// `timeout`, is read as it always was.
+    #[test]
+    fn a_check_behind_a_local_queue_wrapper_is_read_as_the_check_it_runs() {
+        let slots = slots();
+        let read = |line: &'static str| behind_queue_wrapper(line, &slots);
+        assert_eq!(
+            program(read("queue-slot cargo test --locked -p api")),
+            Some("cargo")
+        );
+        assert_eq!(
+            family(read("queue-slot cargo test --locked -p api")).as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(
+            program(read("/usr/local/bin/queue-slot cargo clippy --workspace")),
+            Some("cargo")
+        );
+        assert_eq!(
+            family(read(
+                "cd crates/api && RUSTFLAGS=-Dwarnings queue-slot cargo test -p api 2>&1 | tail -5"
+            ))
+            .as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(
+            family(read("queue-slot timeout 560 go test ./tests/integration")).as_deref(),
+            Some("go test")
+        );
+        assert!(is_formatter(read("queue-slot cargo fmt --all -- --check")));
+        assert!(!is_formatter(read("queue-slot cargo test")));
+        assert_eq!(program(read("queue-slot")), None);
+        for line in [
+            "timeout 560 queue-slot go test ./tests/integration",
+            "queue-slot FOO=1 cargo test",
+            "queue-slot -n 2 cargo test",
+        ] {
+            assert_eq!(program(read(line)), Some("queue-slot"), "{line}");
+        }
+        assert_eq!(program(read("queue-slots cargo test")), Some("queue-slots"));
+        assert_eq!(program(read("echo queue-slot cargo test")), Some("echo"));
+    }
+
+    /// The hosted runner is sent the line without the wrapper and its blanks,
+    /// the rest as typed; a line this does not read past is sent as it is.
+    #[test]
+    fn the_hosted_runner_is_sent_the_check_without_its_queue_wrapper() {
+        let slots = slots();
+        for (line, sent) in [
+            (
+                "queue-slot cargo test --locked -p api",
+                "cargo test --locked -p api",
+            ),
+            (
+                "cd crates/api && FOO=1 /usr/local/bin/queue-slot \ttimeout 560 cargo test -p api 2>&1 | tail -5",
+                "cd crates/api && FOO=1 timeout 560 cargo test -p api 2>&1 | tail -5",
+            ),
+        ] {
+            assert_eq!(without_queue_wrapper(line, &slots), sent, "{line}");
+        }
+        for line in [
+            "cargo test --locked -p api",
+            "timeout 560 queue-slot go test ./tests/integration",
+            "queue-slot FOO=1 cargo test",
+            "queue-slot -n 2 cargo test",
+            "queue-slot",
+            "queue-slot\ncargo test",
+            "echo queue-slot cargo test",
+        ] {
+            assert!(
+                matches!(without_queue_wrapper(line, &slots), Cow::Borrowed(same) if same == line),
+                "{line:?}"
+            );
+        }
+    }
+
+    /// The wrapper is the word the shell runs, and the line is cut at it: a
+    /// `queue-slot` the shell reads as part of another word (in a quoted or
+    /// escaped value, in a substitution, glued to an escape) is no wrapper.
+    /// Cut there, the line sent would set another value, or run something
+    /// else, than the line typed: it is sent, and read, as typed.
+    #[test]
+    fn a_wrapper_word_the_shell_reads_inside_another_word_is_no_wrapper() {
+        let slots = slots();
+        for line in [
+            // FOO is `a queue-slot b`.
+            r#"FOO="a queue-slot b" cargo test -p api"#,
+            // A is `'`, B is ` queue-slot x`.
+            r#"A="'" B=' queue-slot x' cargo test -p api"#,
+            // FOO is `a queue-slot`, and the command is `cargo test`.
+            "FOO=a\\ queue-slot cargo test -p api",
+            "FOO=$( queue-slot cargo build) cargo test -p api",
+            "FOO=` queue-slot cargo build` cargo test -p api",
+            // The program is `xqueue-slot`.
+            "x\\queue-slot cargo test -p api",
+        ] {
+            assert!(
+                matches!(without_queue_wrapper(line, &slots), Cow::Borrowed(same) if same == line),
+                "{line:?} was sent as {:?}",
+                without_queue_wrapper(line, &slots)
+            );
+            // Read as it was before wrappers were read past.
+            assert_eq!(behind_queue_wrapper(line, &slots), line, "{line:?}");
+        }
+    }
+
+    /// A line comes from a shell, which runs the wrapper by name or by path.
+    /// Only a wrapper that is a program found there is read past; any other
+    /// (a person's own function or alias of that name, or none) leaves the
+    /// line as typed, as it was before wrappers were read past.
+    #[test]
+    fn only_a_wrapper_found_on_path_is_read_past() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(repo.join("tools")).unwrap();
+        let path_var = std::env::join_paths([&bin]).unwrap();
+        let slots = slots();
+        let read = |line: &str| {
+            without_queue_wrapper_in(line, &slots, &repo, Some(&path_var)).into_owned()
+        };
+        let absolute = format!("{}/queue-slot cargo test", bin.display());
+        let lines = [
+            "queue-slot cargo test",
+            "cd tools && ./queue-slot cargo test",
+            absolute.as_str(),
+        ];
+
+        // Nowhere: each is as typed.
+        for line in lines {
+            assert_eq!(read(line), line);
+            assert!(
+                !queue_wrapper_found(line, &slots, &repo, Some(&path_var)),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            without_queue_wrapper_in("queue-slot cargo test", &slots, &repo, None),
+            "queue-slot cargo test"
+        );
+
+        // On PATH, by its path, and in the folder the line changes to.
+        std::fs::write(bin.join("queue-slot"), "").unwrap();
+        std::fs::write(repo.join("tools/queue-slot"), "").unwrap();
+        assert_eq!(read(lines[0]), "cargo test");
+        assert_eq!(read(lines[1]), "cd tools && cargo test");
+        assert_eq!(read(lines[2]), "cargo test");
+        // A line with no wrapper, found or not, is as typed.
+        assert_eq!(read("cargo test -p api"), "cargo test -p api");
+        assert_eq!(
+            read(r#"FOO="a queue-slot b" cargo test"#),
+            r#"FOO="a queue-slot b" cargo test"#
+        );
+        // Found, but not named: as typed.
+        assert_eq!(
+            without_queue_wrapper_in(lines[0], &[], &repo, Some(&path_var)),
+            lines[0]
+        );
+    }
+
+    /// A queued check needs its wrapper and its program here, and its build
+    /// cache is its program's. Its timings are kept under the line as typed,
+    /// as a `timeout` line's are, and count for its family: a queued run here
+    /// that waited for a slot says checks of its family are slow here. With
+    /// no wrapper named, the line is read as typed.
+    #[test]
+    fn a_check_behind_a_local_queue_wrapper_is_routed_as_the_check_it_runs() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let repo = temp.path().join("repo");
+        let bin = temp.path().join("bin");
+        for folder in [
+            home.clone(),
+            repo.join(".git"),
+            repo.join("target/debug"),
+            bin.clone(),
+        ] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(bin.join("queue-slot"), "").unwrap();
+        let path_var = std::env::join_paths([&bin]).unwrap();
+        let now = SystemTime::now();
+        let slots = slots();
+        let evidence_named = |store: &Store, command: &str, wrappers: &[String]| {
+            evidence_with(
+                store,
+                command,
+                wrappers,
+                &repo,
+                Some(&path_var),
+                Some(&home),
+                |_| None,
+                false,
+                now,
+            )
+        };
+        let evidence = |store: &Store, command: &str| evidence_named(store, command, &slots);
+        let queued = "queue-slot cargo test --locked -p api";
+
+        // The wrapper is here and cargo is not: the check cannot run here.
+        assert!(!evidence(&Store::default(), queued).installed);
+        // Unless no wrapper is named: then the line runs `queue-slot`, which is here.
+        assert!(evidence_named(&Store::default(), queued, &[]).installed);
+        std::fs::write(bin.join("cargo"), "").unwrap();
+        let both = evidence(&Store::default(), queued);
+        assert!(both.installed && both.warm_cache == Some(true), "{both:?}");
+        assert_eq!(
+            evidence_named(&Store::default(), queued, &[]).warm_cache,
+            None
+        );
+        // Cargo is here and the wrapper is not: the line as typed cannot start here.
+        std::fs::remove_file(bin.join("queue-slot")).unwrap();
+        assert_eq!(
+            decide(&evidence(&Store::default(), queued)),
+            Route::Hosted(Why::NotInstalledHere)
+        );
+        std::fs::write(bin.join("queue-slot"), "").unwrap();
+
+        let mut store = Store::default();
+        store.record(
+            &checkout_key(&repo),
+            queued,
+            Outcome::RanHere(Duration::from_secs(400)),
+            now,
+        );
+        assert_eq!(
+            decide(&evidence(&store, queued)),
+            Route::Hosted(Why::SlowHere)
+        );
+        let bare = evidence(&store, "cargo test --locked -p api");
+        assert_eq!(bare.here, None, "the bare line is timed on its own");
+        assert_eq!(decide(&bare), Route::Hosted(Why::FamilySlowHere));
+        // With none named, the queued line is of another family.
+        let unnamed = evidence_named(&store, "cargo test --locked -p api", &[]);
+        assert_eq!(unnamed.family_here, None);
+    }
+
     #[test]
     fn a_program_is_installed_when_the_path_or_the_folder_holds_it() {
         let temp = tempfile::tempdir().unwrap();
@@ -1018,6 +1535,7 @@ mod tests {
         let evidence = evidence_with(
             &Store::default(),
             "cd crates/api && cargo test -p api 2>&1 | tail -5",
+            &[],
             &repo,
             Some(&path_var),
             Some(&home),
@@ -1078,7 +1596,7 @@ mod tests {
         let store = Store::read(&path);
 
         let mut evidence = Evidence::default();
-        store.fill(&mut evidence, &checkout_key(&repo), unit, now);
+        store.fill(&mut evidence, &checkout_key(&repo), unit, &[], now);
         assert_eq!(evidence.here, Some(Duration::from_millis(2300)));
         assert_eq!(evidence.there, Some(Duration::from_millis(3700)));
         assert!(!evidence.refused_lately);
@@ -1090,16 +1608,17 @@ mod tests {
             &mut new,
             &checkout_key(&repo),
             "go test ./services/pull/",
+            &[],
             now,
         );
         assert_eq!((new.here, new.there), (None, None));
         assert_eq!(new.family_here, Some(Duration::from_millis(2300)));
         // Another family, and another checkout, know nothing of it.
         let mut build = Evidence::default();
-        store.fill(&mut build, &checkout_key(&repo), "go build ./...", now);
+        store.fill(&mut build, &checkout_key(&repo), "go build ./...", &[], now);
         assert_eq!(build, Evidence::default());
         let mut elsewhere = Evidence::default();
-        store.fill(&mut elsewhere, &checkout_key(&other), unit, now);
+        store.fill(&mut elsewhere, &checkout_key(&other), unit, &[], now);
         assert_eq!(elsewhere, Evidence::default());
 
         // The refusal lasts a day; the timings a week.
@@ -1108,6 +1627,7 @@ mod tests {
             &mut refused,
             &checkout_key(&repo),
             "go test ./tests/integration",
+            &[],
             now,
         );
         assert!(refused.refused_lately);
@@ -1116,6 +1636,7 @@ mod tests {
             &mut next_day,
             &checkout_key(&repo),
             "go test ./tests/integration",
+            &[],
             now + Duration::from_secs(25 * 3600),
         );
         assert!(!next_day.refused_lately);
@@ -1124,6 +1645,7 @@ mod tests {
             &mut next_month,
             &checkout_key(&repo),
             unit,
+            &[],
             now + Duration::from_secs(30 * 24 * 3600),
         );
         assert_eq!(next_month, Evidence::default());
@@ -1141,6 +1663,7 @@ mod tests {
             &mut cleared,
             &checkout_key(&repo),
             "go test ./tests/integration",
+            &[],
             now,
         );
         assert!(!cleared.refused_lately);
@@ -1199,6 +1722,7 @@ mod tests {
             decide(&evidence_with(
                 store,
                 command,
+                &[],
                 &repo,
                 Some(&path_var),
                 Some(&home),
@@ -1224,6 +1748,7 @@ mod tests {
             let evidence = evidence_with(
                 &store,
                 command,
+                &[],
                 &repo,
                 Some(&empty),
                 Some(&home),

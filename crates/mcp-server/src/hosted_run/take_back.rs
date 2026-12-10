@@ -180,6 +180,7 @@ fn here_as_typed(command: &str, cwd: &Path, reason: String, shown: bool) -> i32 
         shown,
         command.to_string(),
         cwd.to_path_buf(),
+        &mcp_client::check_routing::queue_wrappers_in_env(),
         Instant::now(),
     )
 }

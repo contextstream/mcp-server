@@ -44,12 +44,15 @@ pub(super) async fn tests_here(tool: Option<String>, command: String, verbose: b
         Ok(store) => store,
         Err(why) => return here(why, false),
     };
+    // The local queue wrappers the person named; a `cargo test` line has none in front.
+    let wrappers = mcp_client::check_routing::queue_wrappers_in_env();
     let mut asked_again = false;
     loop {
         let mut taking = Taking::new(host.clone(), store.have(), store.dir().to_path_buf());
         let (remote, shown) = try_remote(
             tool.as_deref(),
             &line.remote,
+            &wrappers,
             &cwd,
             verbose,
             Some(&mut taking),
@@ -79,7 +82,14 @@ pub(super) async fn tests_here(tool: Option<String>, command: String, verbose: b
             }
             Verdict::AsRun(remote, shown) => {
                 drop(store);
-                return conclude(remote, shown, command.clone(), cwd.clone(), Instant::now());
+                return conclude(
+                    remote,
+                    shown,
+                    command.clone(),
+                    cwd.clone(),
+                    &wrappers,
+                    Instant::now(),
+                );
             }
         }
     }

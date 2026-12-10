@@ -10,6 +10,14 @@
 //! check that is fast here are left as typed), and only the command: the hook
 //! answers with the call's own input, its `command` replaced by
 //! `'<this binary>' run --tool <name> -- '<the command as typed>'`.
+//! A check behind a local queue wrapper named in
+//! `CONTEXTSTREAM_QUEUE_WRAPPERS` (`queue-slot cargo test`) that is a program
+//! on `PATH` is matched as the check it runs and handed over as typed: `run`
+//! sends the check without the wrapper, and where it runs here it waits for
+//! its slot. Any other word (a name not listed, a person's own function or
+//! alias) is left to the person's shell, as it always was. A line a tool
+//! takes as typed is never read past: a listed name that is the check's own
+//! program (`cargo`) is the check's.
 //! The hook makes no network call and gives no permission decision, so what
 //! the editor would have asked about the original command it asks about the
 //! changed one, which it shows.
@@ -55,9 +63,24 @@ pub fn routed_bash(tool_input: &Value, cwd: &str) -> Rewrite {
     let Some((cache, binary)) = read() else {
         return Rewrite::default();
     };
-    rewrite_routed(tool_input, &binary.to_string_lossy(), &cache, &|check| {
-        check_routing::route(check, Path::new(cwd)).is_hosted()
-    })
+    let path_var = std::env::var_os("PATH");
+    // The local queue wrappers the person named: none unless named.
+    let wrappers = check_routing::queue_wrappers_in_env();
+    rewrite_routed(
+        tool_input,
+        &binary.to_string_lossy(),
+        &cache,
+        &|check| check_routing::route(check, &wrappers, Path::new(cwd)).is_hosted(),
+        &|line| {
+            check_routing::without_queue_wrapper_in(
+                line,
+                &wrappers,
+                Path::new(cwd),
+                path_var.as_deref(),
+            )
+            .into_owned()
+        },
+    )
 }
 
 /// Every check a tool takes goes to it: what the hook did before it asked
@@ -68,17 +91,22 @@ fn rewrite_with_cache(
     binary: &str,
     cache: &command_hints::Cache,
 ) -> Option<Value> {
-    rewrite_routed(tool_input, binary, cache, &|_| true).output
+    rewrite_routed(tool_input, binary, cache, &|_| true, &str::to_string).output
 }
 
 /// Hand the checks of the line to `run` that a tool takes and `hosted` says
 /// belong on the hosted runner; the others stay as typed and are named in
-/// [`Rewrite::kept_here`].
+/// [`Rewrite::kept_here`]. `matched` gives the line a tool's hints are
+/// matched against: without a named local queue wrapper the shell finds here
+/// in front of its check (`check_routing::without_queue_wrapper_in`), else as
+/// typed. A line a tool takes as typed is that tool's, and `matched` is not
+/// asked about it.
 fn rewrite_routed(
     tool_input: &Value,
     binary: &str,
     cache: &command_hints::Cache,
     hosted: &dyn Fn(&str) -> bool,
+    matched: &dyn Fn(&str) -> String,
 ) -> Rewrite {
     let mut rewrite = Rewrite::default();
     let Some(command) = tool_input.get("command").and_then(Value::as_str) else {
@@ -93,7 +121,12 @@ fn rewrite_routed(
     if command_hints::off_in_command(command) {
         return rewrite;
     }
-    if let Some(tool) = cache.tool_for(command) {
+    // The hints are of the check: one behind a local queue wrapper is matched without it.
+    // A line a tool takes as typed is the check already, whatever its first word is named.
+    if let Some(tool) = cache
+        .tool_for(command)
+        .or_else(|| cache.tool_for(&matched(command)))
+    {
         if hosted(command) {
             rewrite.output = wrap(tool_input, binary, &tool.name, command);
         } else {
@@ -101,9 +134,14 @@ fn rewrite_routed(
         }
         return rewrite;
     }
-    if let Some(rewritten) =
-        rewrite_wrapped_command(command, &prefix, cache, hosted, &mut rewrite.kept_here)
-    {
+    if let Some(rewritten) = rewrite_wrapped_command(
+        command,
+        &prefix,
+        cache,
+        hosted,
+        matched,
+        &mut rewrite.kept_here,
+    ) {
         rewrite.output = Some(build_rewrite_output(tool_input, rewritten));
     }
     rewrite
@@ -611,6 +649,7 @@ fn rewrite_wrapped_command(
     prefix: &str,
     cache: &command_hints::Cache,
     hosted: &dyn Fn(&str) -> bool,
+    matched: &dyn Fn(&str) -> String,
     kept_here: &mut Vec<String>,
 ) -> Option<String> {
     let tokens = tokenize_shell(command)?;
@@ -703,7 +742,11 @@ fn rewrite_wrapped_command(
         if candidate.is_empty() {
             continue;
         }
-        if let Some(tool) = cache.tool_for(candidate) {
+        // As typed first, as for the whole line.
+        if let Some(tool) = cache
+            .tool_for(candidate)
+            .or_else(|| cache.tool_for(&matched(candidate)))
+        {
             if !hosted(candidate) {
                 kept_here.push(candidate.to_string());
                 continue;
@@ -824,6 +867,21 @@ mod tests {
         assert!(routed_bash(&Value::Null, "/tmp").output.is_none());
     }
 
+    /// What the hints are matched against with no queue wrapper named: the line as typed.
+    fn as_typed(line: &str) -> String {
+        line.to_string()
+    }
+
+    /// What the hints are matched against with `CONTEXTSTREAM_QUEUE_WRAPPERS=queue-slot`, the
+    /// wrapper being a program on `PATH`.
+    fn slot_found(line: &str) -> String {
+        check_routing::without_queue_wrapper(
+            line,
+            &check_routing::queue_wrappers(Some("queue-slot")),
+        )
+        .into_owned()
+    }
+
     fn test_cache() -> command_hints::Cache {
         command_hints::Cache::new(
             "id",
@@ -836,7 +894,7 @@ mod tests {
                     argument: "command".to_string(),
                     cwd_argument: Some("cwd".to_string()),
                     patterns: vec![
-                        r#"^(cd [A-Za-z0-9._/-]+ && )?([A-Z][A-Z0-9_]*=(?:[A-Za-z0-9._:@+,=/-]+|"[A-Za-z0-9._:@+,=/ -]+") )*(cargo (check|clippy|test)( [A-Za-z0-9=:,._/+-]+)*)( 2>&1)?( ?\| ?tail( -n ?[0-9]+| -[0-9]+)?)?$"#.to_string(),
+                        r#"^(cd [A-Za-z0-9._/-]+ && )?([A-Z][A-Z0-9_]*=(?:[A-Za-z0-9._:@+,=/-]+|"[A-Za-z0-9._:@+,=/ -]+") )*(timeout [0-9]{1,5}[smh]? )?(cargo (check|clippy|test)( [A-Za-z0-9=:,._/+-]+)*)( 2>&1)?( ?\| ?tail( -n ?[0-9]+| -[0-9]+)?)?$"#.to_string(),
                     ],
                 },
             }],
@@ -854,14 +912,20 @@ mod tests {
         let hosted = |check: &str| check.contains("cargo test");
 
         // A line whose only check stays here is not changed at all.
-        let kept = rewrite_routed(&input("cargo clippy --workspace"), bin, &cache, &hosted);
+        let kept = rewrite_routed(
+            &input("cargo clippy --workspace"),
+            bin,
+            &cache,
+            &hosted,
+            &as_typed,
+        );
         assert_eq!(kept.output, None);
         assert_eq!(kept.kept_here, vec!["cargo clippy --workspace".to_string()]);
 
         // A line with both: only the check that goes there is wrapped, and
         // chaining with `&&` or `;` is no obstacle.
         let line = "sed -i s/a/b/ src/lib.rs && cargo clippy --workspace; cargo test -p api 2>&1 | tail -5";
-        let mixed = rewrite_routed(&input(line), bin, &cache, &hosted);
+        let mixed = rewrite_routed(&input(line), bin, &cache, &hosted, &as_typed);
         assert_eq!(
             mixed.output.as_ref().unwrap()["hookSpecificOutput"]["updatedInput"]["command"],
             format!(
@@ -874,7 +938,13 @@ mod tests {
         );
 
         // Nothing a tool takes: nothing sent, nothing kept.
-        let none = rewrite_routed(&input("ls -la && git status"), bin, &cache, &hosted);
+        let none = rewrite_routed(
+            &input("ls -la && git status"),
+            bin,
+            &cache,
+            &hosted,
+            &as_typed,
+        );
         assert_eq!(none, Rewrite::default());
 
         // The switch on the line still keeps everything as typed, and is not timed as a check.
@@ -883,8 +953,327 @@ mod tests {
             bin,
             &cache,
             &|_| true,
+            &as_typed,
         );
         assert_eq!(off, Rewrite::default());
+    }
+
+    /// On a shared machine a heavy check waits for a local slot: `queue-slot
+    /// cargo test`. The hints know nothing of the wrapper, so the check behind
+    /// it is matched as it would be bare, and routed from the line as typed
+    /// (`check_routing` reads past the wrapper). The line is handed to `run`
+    /// as typed, wrapper and all: `run` sends the check without it, and where
+    /// the line runs here it waits for its slot.
+    #[test]
+    fn a_check_behind_a_local_queue_wrapper_is_handed_to_run_as_typed() {
+        let cache = test_cache();
+        let bin = "/usr/local/bin/contextstream-mcp";
+        let run = |command: &str| format!("'{bin}' run --tool 'check' -- '{command}'");
+        let asked = std::cell::RefCell::new(Vec::new());
+        // This machine runs clippy fast; the rest goes to the hosted runner.
+        let hosted = |check: &str| {
+            asked.borrow_mut().push(check.to_string());
+            !check.contains("clippy")
+        };
+        let routed = |command: &str| {
+            rewrite_routed(
+                &json!({"command": command}),
+                bin,
+                &cache,
+                &hosted,
+                &slot_found,
+            )
+        };
+
+        for (line, expected) in [
+            (
+                "queue-slot cargo test --locked -p api",
+                run("queue-slot cargo test --locked -p api"),
+            ),
+            (
+                "/usr/local/bin/queue-slot cargo test -p api 2>&1 | tail -5",
+                run("/usr/local/bin/queue-slot cargo test -p api 2>&1 | tail -5"),
+            ),
+            (
+                "RUSTFLAGS=-Dwarnings queue-slot cargo check --workspace",
+                run("RUSTFLAGS=-Dwarnings queue-slot cargo check --workspace"),
+            ),
+            (
+                "queue-slot timeout 560 cargo test -p api",
+                run("queue-slot timeout 560 cargo test -p api"),
+            ),
+            (
+                "cd crates/api && queue-slot cargo test -p api 2>&1 | grep -E 'error|warning'",
+                format!(
+                    "cd crates/api && {} 2>&1 | grep -E 'error|warning'",
+                    run("queue-slot cargo test -p api")
+                ),
+            ),
+        ] {
+            let rewrite = routed(line);
+            assert_eq!(
+                rewrite
+                    .output
+                    .as_ref()
+                    .map(|out| out["hookSpecificOutput"]["updatedInput"]["command"].clone()),
+                Some(Value::String(expected)),
+                "{line}"
+            );
+            assert!(rewrite.kept_here.is_empty(), "{line}");
+        }
+        assert!(
+            !asked.borrow().is_empty()
+                && asked
+                    .borrow()
+                    .iter()
+                    .all(|check| check.contains("queue-slot ")),
+            "routing is asked about the line as typed: {:?}",
+            asked.borrow()
+        );
+
+        // A check kept here is kept as typed, and timed as typed.
+        let kept = routed("queue-slot cargo clippy --workspace");
+        assert_eq!(kept.output, None);
+        assert_eq!(
+            kept.kept_here,
+            vec!["queue-slot cargo clippy --workspace".to_string()]
+        );
+
+        // Read as typed, and so left as typed: the wrapper after a `timeout`,
+        // an option or an assignment after the wrapper, no command after it,
+        // another name, and a line that switches remote checks off.
+        for line in [
+            "timeout 560 queue-slot cargo test -p api",
+            "queue-slot FOO=1 cargo test -p api",
+            "queue-slot -n 2 cargo test -p api",
+            "queue-slot",
+            "queue-slots cargo test -p api",
+            "CONTEXTSTREAM_HOSTED_TOOLS=off queue-slot cargo test -p api",
+        ] {
+            assert_eq!(
+                rewrite_routed(
+                    &json!({"command": line}),
+                    bin,
+                    &cache,
+                    &|_| true,
+                    &slot_found
+                ),
+                Rewrite::default(),
+                "{line}"
+            );
+        }
+    }
+
+    /// Only a check is handed over from behind the wrapper, and only the
+    /// check: what follows it that no tool takes (a removal, a shell, a run, a
+    /// publish, the wrapper again) is left as typed, and a second line stays
+    /// outside `run`, as it does after a bare check.
+    #[test]
+    fn only_a_check_behind_the_wrapper_is_handed_over() {
+        let cache = test_cache();
+        let bin = "/usr/local/bin/contextstream-mcp";
+        let handed = |line: &str| {
+            rewrite_routed(
+                &json!({"command": line}),
+                bin,
+                &cache,
+                &|_| true,
+                &slot_found,
+            )
+            .output
+            .map(|out| out["hookSpecificOutput"]["updatedInput"]["command"].clone())
+        };
+        for line in [
+            "queue-slot rm -rf target",
+            "queue-slot bash -c 'cargo test -p api'",
+            "queue-slot cargo run -p api",
+            "queue-slot cargo publish",
+            "queue-slot queue-slot cargo test -p api",
+            "echo \"queue-slot cargo test -p api\"",
+        ] {
+            assert_eq!(handed(line), None, "{line}");
+        }
+        let run = |command: &str| format!("'{bin}' run --tool 'check' -- '{command}'");
+        assert_eq!(
+            handed("queue-slot cargo test -p api\nrm -rf target"),
+            Some(Value::String(format!(
+                "{}\nrm -rf target",
+                run("queue-slot cargo test -p api")
+            )))
+        );
+        // The wrapper alone on its line runs nothing; the check on the next is a bare one.
+        assert_eq!(
+            handed("queue-slot\ncargo test -p api"),
+            Some(Value::String(format!(
+                "queue-slot\n{}",
+                run("cargo test -p api")
+            )))
+        );
+    }
+
+    /// A line a tool's hints take as typed is never read past, whatever the
+    /// list names. With a check's own program named (`cargo`), `cargo test -p
+    /// api` without its first word is `test -p api`, which no tool takes: the
+    /// line is matched, handed over and kept here as typed, alone or inside a
+    /// longer line, as it is with nothing named.
+    #[test]
+    fn a_check_a_tool_takes_as_typed_is_never_read_past() {
+        let cache = test_cache();
+        let bin = "/usr/local/bin/contextstream-mcp";
+        let run = |command: &str| format!("'{bin}' run --tool 'check' -- '{command}'");
+        // What the hints are matched against with `CONTEXTSTREAM_QUEUE_WRAPPERS=cargo,queue-slot`.
+        let cargo_named = |line: &str| {
+            check_routing::without_queue_wrapper(
+                line,
+                &check_routing::queue_wrappers(Some("cargo,queue-slot")),
+            )
+            .into_owned()
+        };
+        assert_eq!(cargo_named("cargo test -p api"), "test -p api");
+        let routed = |command: &str, hosted: bool| {
+            rewrite_routed(
+                &json!({"command": command}),
+                bin,
+                &cache,
+                &|_| hosted,
+                &cargo_named,
+            )
+        };
+
+        for (line, expected) in [
+            ("cargo test -p api", run("cargo test -p api")),
+            (
+                "RUSTFLAGS=-Dwarnings cargo check --workspace 2>&1 | tail -5",
+                run("RUSTFLAGS=-Dwarnings cargo check --workspace 2>&1 | tail -5"),
+            ),
+            (
+                "cd crates/api && cargo test -p api 2>&1 | grep -E 'error|warning'",
+                format!(
+                    "cd crates/api && {} 2>&1 | grep -E 'error|warning'",
+                    run("cargo test -p api")
+                ),
+            ),
+            (
+                "git status && cargo clippy --workspace",
+                format!("git status && {}", run("cargo clippy --workspace")),
+            ),
+            // The wrapper named beside it is read past as before.
+            (
+                "queue-slot cargo test -p api",
+                run("queue-slot cargo test -p api"),
+            ),
+        ] {
+            let rewrite = routed(line, true);
+            assert_eq!(
+                rewrite
+                    .output
+                    .as_ref()
+                    .map(|out| out["hookSpecificOutput"]["updatedInput"]["command"].clone()),
+                Some(Value::String(expected)),
+                "{line}"
+            );
+            assert!(rewrite.kept_here.is_empty(), "{line}");
+        }
+
+        // A check kept here is kept, and timed, as typed.
+        for (line, kept) in [
+            ("cargo clippy --workspace", "cargo clippy --workspace"),
+            (
+                "git status && cargo clippy --workspace",
+                "cargo clippy --workspace",
+            ),
+        ] {
+            let rewrite = routed(line, false);
+            assert_eq!(rewrite.output, None, "{line}");
+            assert_eq!(rewrite.kept_here, vec![kept.to_string()], "{line}");
+        }
+    }
+
+    /// A program that is never a queue wrapper (`sudo`, a shell, `env`) is
+    /// not read past when the list names it: the line behind it is matched as
+    /// typed, so it is neither handed over nor kept here and timed, as with
+    /// nothing named. A wrapper named beside it is read past as before.
+    #[test]
+    fn a_line_behind_a_program_that_is_no_queue_wrapper_is_left_as_typed() {
+        let cache = test_cache();
+        let bin = "/usr/local/bin/contextstream-mcp";
+        let wrappers = check_routing::queue_wrappers(Some("sudo,bash,env,xargs,queue-slot"));
+        let matched =
+            |line: &str| check_routing::without_queue_wrapper(line, &wrappers).into_owned();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let hosted = |check: &str| {
+            asked.borrow_mut().push(check.to_string());
+            true
+        };
+        let routed =
+            |line: &str| rewrite_routed(&json!({"command": line}), bin, &cache, &hosted, &matched);
+        for line in [
+            "sudo cargo test -p api",
+            "RUSTFLAGS=-Dwarnings sudo cargo test -p api",
+            "bash cargo test -p api",
+            "env cargo test -p api",
+            "xargs cargo test -p api",
+            "cd crates/api && sudo cargo test -p api 2>&1 | tail -5",
+            "git status && sudo cargo clippy --workspace",
+        ] {
+            assert_eq!(routed(line), Rewrite::default(), "{line}");
+        }
+        assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+        assert_eq!(
+            routed("queue-slot cargo test -p api")
+                .output
+                .map(|out| out["hookSpecificOutput"]["updatedInput"]["command"].clone()),
+            Some(Value::String(format!(
+                "'{bin}' run --tool 'check' -- 'queue-slot cargo test -p api'"
+            )))
+        );
+    }
+
+    /// A wrapper that is not named in `CONTEXTSTREAM_QUEUE_WRAPPERS`, or is no
+    /// program found here (a person's own shell function or alias of that
+    /// name, or none at all), is left to the person's shell: the line is
+    /// matched as typed, as it was before wrappers were read past, so it is
+    /// neither handed over nor kept here and timed.
+    #[test]
+    fn a_line_whose_wrapper_is_not_found_here_is_left_as_typed() {
+        let cache = test_cache();
+        let bin = "/usr/local/bin/contextstream-mcp";
+        let asked = std::cell::RefCell::new(Vec::new());
+        let hosted = |check: &str| {
+            asked.borrow_mut().push(check.to_string());
+            true
+        };
+        for line in [
+            "queue-slot cargo test --locked -p api",
+            "RUSTFLAGS=-Dwarnings queue-slot cargo check --workspace",
+            "cd crates/api && queue-slot cargo test -p api 2>&1 | tail -5",
+            "git status && queue-slot cargo clippy --workspace",
+        ] {
+            assert_eq!(
+                rewrite_routed(&json!({"command": line}), bin, &cache, &hosted, &as_typed),
+                Rewrite::default(),
+                "{line}"
+            );
+        }
+        assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+        // A word of that name inside a quoted value is no wrapper: the line is the bare check's.
+        let quoted = r#"FOO="a queue-slot b" cargo test -p api"#;
+        let rewrite = rewrite_routed(
+            &json!({"command": quoted}),
+            bin,
+            &cache,
+            &|_| true,
+            &slot_found,
+        );
+        assert_eq!(
+            rewrite
+                .output
+                .as_ref()
+                .map(|out| out["hookSpecificOutput"]["updatedInput"]["command"].clone()),
+            Some(Value::String(format!(
+                "'{bin}' run --tool 'check' -- '{quoted}'"
+            )))
+        );
     }
 
     #[test]

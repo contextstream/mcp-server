@@ -332,6 +332,30 @@ pub fn claim_session_context_tip(_cwd: &str, input: &Value) -> bool {
         .unwrap_or(true)
 }
 
+/// Whether the PreToolUse "Tip: call context(...)" nudge is still to be
+/// shown in this editor session, read without claiming it: the hook claims
+/// it ([`claim_session_context_tip`]) once the answer that carries it is
+/// printed. As [`claim_session_context_tip`] does, a session the state
+/// cannot be read for is shown the tip.
+pub fn session_context_tip_unshown(input: &Value) -> bool {
+    let Some(key) = session_init_key(input) else {
+        return true;
+    };
+    let Some(path) = session_init_state_path() else {
+        return true;
+    };
+    std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<SessionInitStateFile>(&bytes).ok())
+        .and_then(|state| {
+            state
+                .sessions
+                .get(&key)
+                .map(|entry| entry.context_tip_shown)
+        })
+        != Some(true)
+}
+
 /// One local caller and checkout. Only the latest edit can claim or finish a tree.
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct SpeculativeEdit {

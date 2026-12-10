@@ -809,6 +809,15 @@ fn a_context_tip_the_hook_did_not_print_is_still_owed() {
         "the tip the first hook never printed is not told: {:?}",
         ran.stdout
     );
+    let state = read_json(&home.path().join(".contextstream/prompt-state.json"));
+    assert_eq!(
+        state["workspaces"][cwd.to_str().unwrap()]["require_context"],
+        json!(false),
+        "the call that told the tip left the requirement up"
+    );
+    // The next prompt asks for context(...) again: the tip, told once this
+    // session, is not told again.
+    prompt_state(home.path(), &cwd, json!({ "require_context": true }));
     let ran = answered(home.path(), &cwd, &api_url, &call);
     assert_eq!(ran.answer(), json!({}), "the tip was told twice");
 }
@@ -838,4 +847,38 @@ fn the_context_requirement_is_cleared_once_the_context_call_is_let_through() {
     );
     answered(home.path(), &cwd, &api_url, &call);
     assert_eq!(required(), json!(false));
+}
+
+/// The disk stalls after the hook let the `context(...)` call through (here
+/// the working sets, read for the call's scope, are a FIFO no one writes):
+/// the deadline's allow clears the requirement as the hook's own would.
+#[test]
+fn the_deadlines_allow_of_the_context_call_clears_the_requirement() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = bound_checkout(home.path());
+    prompt_state(home.path(), &repo, json!({ "require_context": true }));
+    stalled_file(&home.path().join(".contextstream/working-sets.json"));
+    let api_url = quick_api();
+    let call = claude_call(
+        &repo,
+        "stalled-context-session",
+        "mcp__contextstream__context",
+        json!({
+            "user_message": "Explain this module.",
+            "session_id": "s-1",
+            "project_id": PROJECT_ID,
+        }),
+    );
+    let ran = answered(home.path(), &repo, &api_url, &call);
+    assert_eq!(ran.answer(), json!({}));
+    assert!(
+        ran.took >= Duration::from_millis(800),
+        "the hook did not stall: {:?}",
+        ran.took
+    );
+    let state = read_json(&home.path().join(".contextstream/prompt-state.json"));
+    assert_eq!(
+        state["workspaces"][repo.to_str().unwrap()]["require_context"],
+        json!(false)
+    );
 }

@@ -391,3 +391,442 @@ fn a_prompt_hook_stuck_on_the_disk_still_answers_and_ends() {
         assert!(took < Duration::from_millis(1_800), "took {took:?}");
     }
 }
+
+// ----------------------------------------------------------------------------
+// Second round (2026-12-10): what the deadline prints is what the hook had,
+// and nothing it did not print counts as shown.
+// ----------------------------------------------------------------------------
+
+/// A coordination notice as the API writes it into the hook's context.
+const NOTICE_ID: &str = "66666666-6666-4666-8666-666666666666";
+const CONTEXT_WITH_NOTICE: &str = "[DEADLINE_PROBE] context from the API\n[COORDINATION] (high) from cc-qa: item=77777777-7777-4777-8777-777777777777 notice_id=\"66666666-6666-4666-8666-666666666666\" Rebase onto main before you push.";
+
+/// An API that answers every request with `context` after `delay`.
+fn delayed_api(context: &'static str, delay: Duration) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                std::thread::sleep(delay);
+                let body = json!({ "data": { "context": context } }).to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    url
+}
+
+/// Run `contextstream-mcp hook <name>` with `input` in the folder `cwd`, as
+/// [`prompt_in`] does: what it printed and how long its process ran.
+fn hook_in(
+    home: &Path,
+    cwd: &Path,
+    api_url: &str,
+    env: &[(&str, &str)],
+    name: &str,
+    input: &Value,
+) -> (Output, Duration) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"));
+    command
+        .args(["hook", name, "--contextstream-managed-hook=v1"])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+        .env("CONTEXTSTREAM_WATCH", "0")
+        .env("CONTEXTSTREAM_API_URL", api_url)
+        .env("CONTEXTSTREAM_API_KEY", "loopback-test-key")
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().unwrap();
+    let started = Instant::now();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    (output, started.elapsed())
+}
+
+/// The prompt Claude Code sends from `cwd` in the session `session`.
+fn claude_prompt(cwd: &Path, session: &str) -> Value {
+    json!({
+        "session_id": session,
+        "cwd": cwd,
+        "hook_event_name": "UserPromptSubmit",
+        "permission_mode": "default",
+        "prompt": "Explain this module.",
+    })
+}
+
+/// The session state file the mid-run notices keep for the host session
+/// `session` under `home`.
+fn mid_run_state(home: &Path, session: &str) -> std::path::PathBuf {
+    use sha2::Digest;
+    let key = hex::encode(sha2::Sha256::digest(
+        format!("session:{session}").as_bytes(),
+    ));
+    home.join(".contextstream")
+        .join("mid-run-notices")
+        .join(format!("{key}.json"))
+}
+
+/// The disk stops answering after the hook has its context (here the
+/// credit holds file is a FIFO no one writes, so the read of it blocks in a
+/// call no timeout can cut). The deadline must print the context the hook
+/// had, not `{}`, and a notice counts as delivered (so the mid-run poll does
+/// not show it) only if the person was shown it.
+#[test]
+fn what_the_hook_had_when_the_disk_stalled_is_printed_and_only_that_counts_as_delivered() {
+    let home = tempfile::tempdir().unwrap();
+    let root = bound_checkout(&home.path().join("repo"));
+    let state = home.path().join(".contextstream");
+    std::fs::create_dir_all(&state).unwrap();
+    let fifo = std::ffi::CString::new(
+        state
+            .join("ingest-credit-holds.json")
+            .to_string_lossy()
+            .into_owned(),
+    )
+    .unwrap();
+    // SAFETY: a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let api_url = quick_api(CONTEXT_WITH_NOTICE);
+    let (first, took) = prompt_in(
+        home.path(),
+        &root,
+        &api_url,
+        &[("CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS", "1500")],
+    );
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(
+        took >= Duration::from_millis(1_400),
+        "the hook did not stall on the credit holds file ({took:?}): the setup no longer reaches it"
+    );
+    assert!(took < Duration::from_millis(2_500), "took {took:?}");
+    let shown = context_of(&first).unwrap_or_default();
+    let state_file = mid_run_state(home.path(), "deadline-session");
+    let recorded = std::fs::read_to_string(&state_file).unwrap_or_default();
+    assert!(
+        shown.contains(NOTICE_ID) || !recorded.contains(NOTICE_ID),
+        "the notice counts as delivered but the hook printed {}",
+        printed(&first)
+    );
+    assert!(
+        shown.contains("[DEADLINE_PROBE]"),
+        "the hook had its context when the disk stalled and the deadline printed {}",
+        printed(&first)
+    );
+}
+
+/// The opt-in hook init (`CONTEXTSTREAM_HOOK_INIT=on`) asks the session's
+/// server, which takes the request and never answers. Its own wait (2.5 s)
+/// is longer than the deadline: it must end before the answer is due, or
+/// the deadline prints `{}` for a hook that had its context.
+#[test]
+fn a_hook_init_that_does_not_answer_does_not_cost_the_prompt_its_context() {
+    use sha2::Digest;
+    let home = tempfile::tempdir().unwrap();
+    let root = bound_checkout(&home.path().join("repo"));
+    let api_url = quick_api("[DEADLINE_PROBE] context from the API");
+    let on = [
+        ("CONTEXTSTREAM_HOOK_INIT", "on"),
+        ("CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS", "1500"),
+    ];
+    let start = json!({
+        "session_id": "deadline-session",
+        "cwd": root,
+        "hook_event_name": "SessionStart",
+        "source": "startup",
+    });
+    let (started, _) = hook_in(home.path(), &root, &api_url, &on, "session-start", &start);
+    assert!(started.status.success());
+    let digest = hex::encode(sha2::Sha256::digest(b"deadline-session"));
+    let socket = home
+        .path()
+        .join(".contextstream")
+        .join("run")
+        .join(format!("hook-init-{}.sock", &digest[..16]));
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    // Listens, so a connection is taken, and never reads or answers.
+    let _server = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+    let input = claude_prompt(&root, "deadline-session");
+    let (output, took) = hook_in(
+        home.path(),
+        &root,
+        &api_url,
+        &on,
+        "user-prompt-submit",
+        &input,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let context = context_of(&output).unwrap_or_else(|| {
+        panic!(
+            "the hook had its context and answered empty after {took:?}: {}",
+            printed(&output)
+        )
+    });
+    assert!(context.contains("[DEADLINE_PROBE]"), "{context}");
+}
+
+/// Setup writes Cline, Roo and Kilo no time limit for the prompt hook, and
+/// Windsurf none: a deadline there only costs a slow prompt its context.
+/// Claude Code and Cursor stop the hook at 5 s, and keep the deadline.
+#[test]
+fn only_the_clients_that_stop_the_hook_get_its_deadline() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = home.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let api_url = delayed_api(
+        "[DEADLINE_PROBE] context from the API",
+        Duration::from_millis(1_000),
+    );
+    let budget = [("CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS", "600")];
+
+    let cline = json!({
+        "hookName": "UserPromptSubmit",
+        "workspaceRoots": [cwd],
+        "sessionId": "cline-session",
+        "prompt": "Explain this module.",
+    });
+    let (output, took) = hook_in(
+        home.path(),
+        &cwd,
+        &api_url,
+        &budget,
+        "user-prompt-submit",
+        &cline,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let answer = printed(&output);
+    assert!(
+        answer["contextModification"]
+            .as_str()
+            .is_some_and(|text| text.contains("[DEADLINE_PROBE]")),
+        "Cline lost its context to a deadline it has no use for ({took:?}): {answer}"
+    );
+
+    let cursor = json!({
+        "hook_event_name": "beforeSubmitPrompt",
+        "conversation_id": "cursor-session",
+        "workspace_roots": [cwd],
+        "prompt": "Explain this module.",
+    });
+    let (output, took) = hook_in(
+        home.path(),
+        &cwd,
+        &api_url,
+        &budget,
+        "user-prompt-submit",
+        &cursor,
+    );
+    assert!(output.status.success());
+    assert_eq!(printed(&output), json!({ "continue": true }));
+    assert!(
+        took < Duration::from_millis(1_000),
+        "Cursor's prompt hook ran past its deadline: {took:?}"
+    );
+}
+
+/// Opt-in coaching (`CONTEXTSTREAM_COACHING_TURNS=1`): the reply the Stop
+/// hook kept is sent with the next prompt. When that send is cut (the API
+/// does not answer before the deadline), the reply must stay for the next
+/// prompt, not be taken and lost.
+#[test]
+fn a_coaching_reply_whose_send_was_cut_is_kept() {
+    let home = tempfile::tempdir().unwrap();
+    let state = home.path().join(".contextstream");
+    std::fs::create_dir_all(&state).unwrap();
+    let kept = state.join("coaching-turns.json");
+    std::fs::write(
+        &kept,
+        serde_json::to_vec(&json!({
+            "sessions": {
+                "deadline-session": {
+                    "pending_reply": "I moved the retry policy to config/retry.toml.",
+                    "turns": 3,
+                    "updated_at": chrono::Utc::now().to_rfc3339(),
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let api_url = api_silent_on("[DEADLINE_PROBE] context from the API", |path| {
+        path.starts_with("/api/v1/context/coaching")
+    });
+    let (output, _) = prompt(
+        home.path(),
+        &api_url,
+        &[
+            ("CONTEXTSTREAM_COACHING_TURNS", "1"),
+            ("CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS", "1500"),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let after = std::fs::read_to_string(&kept).unwrap_or_default();
+    assert!(
+        after.contains("config/retry.toml"),
+        "the reply was taken and its send never finished: {after}"
+    );
+}
+
+/// Codex has no deadline. The credit notice's lock, held by another
+/// process, must not hold its prompt hook for as long as that process
+/// likes (here 8 s): the wait has a limit of its own.
+#[test]
+fn a_held_credit_notice_lock_does_not_hold_a_prompt_without_a_deadline() {
+    let home = tempfile::tempdir().unwrap();
+    let root = bound_checkout(&home.path().join("repo"));
+    let state = home.path().join(".contextstream");
+    std::fs::create_dir_all(&state).unwrap();
+    let now = chrono::Utc::now();
+    std::fs::write(
+        state.join("ingest-credit-holds.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "holds": [{
+                "project_id": PROJECT_ID,
+                "workspace_id": WORKSPACE_ID,
+                "since": now.to_rfc3339(),
+                "last_refused_at": now.to_rfc3339(),
+                "retry_after": (now + chrono::Duration::minutes(5)).to_rfc3339(),
+                "streak": 1,
+            }],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state.join(".ingest-credit-holds.json.lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(8));
+        drop(lock);
+    });
+    let api_url = quick_api("[DEADLINE_PROBE] context from the API");
+    let codex = json!({
+        "session_id": "codex-session",
+        "turn_id": "codex-turn-1",
+        "model": "gpt-6.1-sol",
+        "cwd": root,
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "Explain this module.",
+    });
+    let (output, took) = hook_in(
+        home.path(),
+        &root,
+        &api_url,
+        &[],
+        "user-prompt-submit",
+        &codex,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("[DEADLINE_PROBE]"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        took < Duration::from_secs(4),
+        "the prompt hook waited {took:?} for the credit notice's lock"
+    );
+    release.join().unwrap();
+}
+
+/// A hook that ends between writing a state file's temporary copy and
+/// renaming it (the deadline's exit, a client's kill) leaves
+/// `<state>.<uuid>.tmp` behind for good. The session's own leftovers older
+/// than an hour go when the session next writes its state under its lock;
+/// a leftover a day old is no live writer's and goes too. A fresh one, or
+/// another session's from the last day, stays: its writer may be at work.
+#[test]
+fn a_sessions_own_old_leftovers_are_removed_and_no_one_elses() {
+    let home = tempfile::tempdir().unwrap();
+    let state = mid_run_state(home.path(), "deadline-session");
+    let other = mid_run_state(home.path(), "another-session");
+    let dir = state.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+    let leftover = |state: &Path, age: Duration| {
+        let name = format!(
+            "{}.{}.tmp",
+            state.file_name().unwrap().to_string_lossy(),
+            uuid::Uuid::new_v4()
+        );
+        let path = dir.join(name);
+        std::fs::write(&path, b"{\"standing_window_st").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+        path
+    };
+    let own_old = leftover(&state, Duration::from_secs(2 * 60 * 60));
+    let own_fresh = leftover(&state, Duration::ZERO);
+    let others_recent = leftover(&other, Duration::from_secs(2 * 60 * 60));
+    let others_ancient = leftover(&other, Duration::from_secs(2 * 24 * 60 * 60));
+
+    let api_url = quick_api("[DEADLINE_PROBE] context from the API");
+    let (output, _) = prompt(home.path(), &api_url, &[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(state.exists(), "the prompt wrote no session state");
+    assert!(!own_old.exists(), "the session's own old leftover stayed");
+    assert!(own_fresh.exists(), "a fresh leftover was removed");
+    assert!(
+        others_recent.exists(),
+        "another session's recent leftover was removed"
+    );
+    assert!(
+        !others_ancient.exists(),
+        "a leftover no writer has touched for two days stayed"
+    );
+}

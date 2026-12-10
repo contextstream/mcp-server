@@ -57,19 +57,6 @@ fn stops_the_prompt_hook(editor: EditorFormat) -> bool {
     matches!(editor, EditorFormat::Claude | EditorFormat::Cursor)
 }
 
-/// How long after its deadline the process may still make the records of the
-/// answer it printed. The process ends then, and inside the editor's 5 s
-/// however late the deadline was set ([`PROCESS_END_LIMIT`]).
-const RECORD_TIME: Duration = Duration::from_millis(500);
-const PROCESS_END_LIMIT: Duration = Duration::from_millis(4_750);
-
-/// When the prompt hook's process ends at the latest.
-fn process_end(started: Instant, deadline: Instant) -> Instant {
-    (deadline + RECORD_TIME)
-        .min(started + PROCESS_END_LIMIT)
-        .max(deadline)
-}
-
 /// How long before its deadline the prompt hook stops waiting for anything:
 /// the context, the transcript's request, the run's lock, ContextAgents, the
 /// file sync, the opt-in hook init and coaching. It then has the time to put
@@ -707,7 +694,7 @@ pub async fn handle() -> Result<()> {
     if let Some(deadline) = deadline {
         let _ = MARGIN.set(answer_margin(budget));
         answer::publish(empty_answer(editor));
-        answer::answer_by(deadline, process_end(started, deadline));
+        answer::answer_by(deadline, answer::process_end(started, deadline));
     }
     // What the deadline prints if it comes first. Only a hook with a
     // deadline builds it: a named client's answer is rendered once, to be

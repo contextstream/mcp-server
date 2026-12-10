@@ -431,6 +431,48 @@ pub(crate) fn claim_once_per_session(input: &Value, cwd: &str, token: &str) -> b
     update_session_entry_for_hook(input, &key, |entry| claim_once(entry, token)).unwrap_or(false)
 }
 
+/// [`claim_once_per_session`] for a hook that prints its answer later: the
+/// claim of `token`, to make once the answer that shows the reminder is
+/// printed. `None`, and the reminder not shown, when this session had it
+/// shown already, or when its state cannot be written (without a record the
+/// reminder would come back with every call). Read without the lock: two
+/// calls at the same moment can both show it, and one not printed is shown
+/// with a later call.
+pub(crate) fn once_per_session_claim(input: &Value, cwd: &str, token: &str) -> Option<Record> {
+    let key = session_state_key(input, cwd);
+    if read_session_entry_fast(&key)
+        .is_some_and(|entry| entry.shown_once.iter().any(|t| t == token))
+    {
+        return None;
+    }
+    if !session_state_can_be_written(&key) {
+        return None;
+    }
+    let token = token.to_string();
+    Some(std::sync::Arc::new(move || {
+        let _ = update_session_entry_within(&key, Some(RECORD_LOCK_WAIT), |entry| {
+            claim_once(entry, &token)
+        });
+    }))
+}
+
+/// Whether the session's state can be written: its folder and its lock file
+/// can be made (as an update of the state makes them).
+fn session_state_can_be_written(key: &str) -> bool {
+    let Some(path) = session_path(key) else {
+        return false;
+    };
+    path.parent()
+        .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+        && std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))
+            .is_ok()
+}
+
 fn claim_once(entry: &mut MidRunSessionState, token: &str) -> bool {
     if entry.shown_once.iter().any(|shown| shown == token) {
         return false;
@@ -4438,6 +4480,27 @@ mod tests {
             // Another session has its own record.
             let other = serde_json::json!({"session_id": "once-session-b"});
             assert!(claim_once_per_session(&other, "/repo", token));
+        });
+    }
+
+    /// A hook that prints later gets the claim to make once it has printed
+    /// the reminder; until it is made the reminder is still unclaimed. A
+    /// session whose state cannot be written is not shown the reminder (it
+    /// would come back with every call), as the released claim did.
+    #[test]
+    fn a_once_per_session_claim_is_made_only_by_its_record() {
+        with_temp_home(|| {
+            let input = serde_json::json!({"session_id": "once-later"});
+            let token = "pre-tool-nudge:skill:share";
+            let claim = once_per_session_claim(&input, "/repo", token).expect("unclaimed");
+            assert!(once_per_session_claim(&input, "/repo", token).is_some());
+            claim();
+            assert!(once_per_session_claim(&input, "/repo", token).is_none());
+
+            let state = dirs::home_dir().unwrap().join(".contextstream");
+            std::fs::remove_dir_all(&state).unwrap();
+            std::fs::write(&state, "not a folder").unwrap();
+            assert!(once_per_session_claim(&input, "/repo", token).is_none());
         });
     }
 

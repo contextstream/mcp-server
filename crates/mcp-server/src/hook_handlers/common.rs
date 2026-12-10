@@ -36,6 +36,17 @@ pub fn extract_age_suffix(json: &Value, key: &str) -> String {
         .unwrap_or_default()
 }
 
+/// `value` trimmed, when it is one name: not empty, at most `max_bytes`
+/// long, with no white space and no control character in it (a branch or a
+/// tool name, never a sentence, a command line or a second line).
+pub(crate) fn one_name(value: &str, max_bytes: usize) -> Option<&str> {
+    let name = value.trim();
+    (!name.is_empty()
+        && name.len() <= max_bytes
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control()))
+    .then_some(name)
+}
+
 /// The longest prefix of `value` that is at most `max_bytes` long and ends on a
 /// character boundary. Slicing `&value[..max_bytes]` panics when a multi-byte
 /// character (emoji, CJK, accented letter) straddles the cut; this steps back

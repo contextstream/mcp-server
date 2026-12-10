@@ -83,11 +83,21 @@ pub async fn current_branch(root: &str) -> Option<String> {
         .filter(|b| b != "HEAD")
 }
 
+/// The most of a `HEAD` file or a worktree's `.git` pointer that is read.
+/// Git writes either in well under a hundred bytes; a larger one is no
+/// git's, and is not read at all.
+const GIT_POINTER_MAX_BYTES: u64 = 4096;
+
+/// The longest branch name a hook sends.
+const BRANCH_NAME_MAX_BYTES: usize = 200;
+
 /// The branch checked out at `cwd` or the nearest folder above it, read from
 /// its `HEAD` file without running git: the hooks that send it run on every
 /// turn and before tool calls. A worktree's `.git` file is followed. `None`
-/// outside a repository and for a detached HEAD. Only the branch's name is
-/// read, never a file of the work.
+/// outside a repository, for a detached HEAD, and for a name that is not one
+/// clean name of at most 200 bytes. Only a `HEAD` and a `.git` pointer are
+/// read, each only when it is a regular file of at most 4 KiB (never a FIFO,
+/// a device or a large file), never a file of the work.
 pub fn branch_at(cwd: &str) -> Option<String> {
     if cwd.trim().is_empty() {
         return None;
@@ -99,7 +109,7 @@ pub fn branch_at(cwd: &str) -> Option<String> {
         let head = if dot_git.is_dir() {
             dot_git.join("HEAD")
         } else if dot_git.is_file() {
-            let pointer = std::fs::read_to_string(&dot_git).ok()?;
+            let pointer = read_git_pointer(&dot_git)?;
             let git_dir = std::path::Path::new(pointer.trim().strip_prefix("gitdir:")?.trim());
             if git_dir.is_absolute() {
                 git_dir.join("HEAD")
@@ -110,12 +120,53 @@ pub fn branch_at(cwd: &str) -> Option<String> {
             dir = here.parent();
             continue;
         };
-        let head = std::fs::read_to_string(head).ok()?;
+        let head = read_git_pointer(&head)?;
         let name = head.trim().strip_prefix("ref:")?.trim();
         let name = name.strip_prefix("refs/heads/").unwrap_or(name);
-        return (!name.is_empty() && name.len() <= 200).then(|| name.to_string());
+        return super::common::one_name(name, BRANCH_NAME_MAX_BYTES).map(str::to_string);
     }
     None
+}
+
+/// The branch a hook names for the Agent Hub: [`branch_at`], unless Git
+/// capture is off for `cwd` (`CONTEXTSTREAM_GIT_CAPTURE=off`,
+/// `git_capture.enabled: false` in the nearest `.contextstream/config.json`,
+/// or `CONTEXTSTREAM_GIT_CAPTURE_DEFAULT=false`), the switch for branch names
+/// leaving the machine.
+pub fn branch_to_send(cwd: &str) -> Option<String> {
+    let branch = branch_at(cwd)?;
+    (!capture_disabled(cwd)).then_some(branch)
+}
+
+/// A `HEAD` or `.git` pointer's text, when it is a regular file of at most
+/// [`GIT_POINTER_MAX_BYTES`] in UTF-8. A FIFO, a device or a larger file is
+/// never read; on Unix it is opened without waiting, and checked again once
+/// open, so one swapped in meanwhile is not read either.
+fn read_git_pointer(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let bounded = |meta: &std::fs::Metadata| meta.is_file() && meta.len() <= GIT_POINTER_MAX_BYTES;
+    if !bounded(&std::fs::metadata(path).ok()?) {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    if !bounded(&file.metadata().ok()?) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(GIT_POINTER_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > GIT_POINTER_MAX_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
 }
 
 /// Resolve git hook positional arguments forwarded by the managed hook script.

@@ -2279,16 +2279,16 @@ fn poll_request_body(
         }
     }
     // What the Agent Hub shows of the session: the tool it is about to use
-    // (its name only, never its input) and the branch it works on.
+    // (its name only, never its input) and the branch it works on (not where
+    // Git capture is off).
     if let Some(tool) = input
         .get("tool_name")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|tool| !tool.is_empty() && tool.len() <= 120)
+        .and_then(|tool| common::one_name(tool, 120))
     {
         body.insert("tool_name".into(), Value::String(tool.to_string()));
     }
-    if let Some(branch) = super::git_common::branch_at(cwd) {
+    if let Some(branch) = super::git_common::branch_to_send(cwd) {
         body.insert("git_branch".into(), Value::String(branch));
     }
     body.insert("consume_notices".into(), Value::Bool(true));
@@ -2753,6 +2753,9 @@ mod tests {
     /// tool's name and the checkout's branch, never the tool's input.
     #[test]
     fn the_poll_names_the_tool_and_the_branch_and_nothing_of_the_tools_input() {
+        let _guard = crate::env_test_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let root = tempfile::tempdir().expect("a folder");
         std::fs::create_dir_all(root.path().join(".git")).unwrap();
         std::fs::write(root.path().join(".git/HEAD"), "ref: refs/heads/fix/hub\n").unwrap();

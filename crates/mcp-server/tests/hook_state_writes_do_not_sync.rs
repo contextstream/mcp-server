@@ -50,3 +50,37 @@ fn hook_state_files_are_replaced_without_an_fsync() {
         }
     }
 }
+
+/// Review (2026-12-10), finding F: two writers on the prompt hook's path
+/// still synced. Opt-in coaching rewrites `coaching-turns.json` with every
+/// prompt and every Stop, and the credit holds are rewritten under the lock
+/// the prompt hook waits on for the out-of-credits notice: an fsync there
+/// holds every hook that waits for that lock.
+#[test]
+fn the_coaching_turns_and_the_credit_holds_are_replaced_without_an_fsync() {
+    let writers = [
+        (
+            "hook_handlers/coaching_turn.rs",
+            include_str!("../src/hook_handlers/coaching_turn.rs"),
+            "fn write_atomically",
+        ),
+        (
+            "mcp-client/src/credit_hold.rs",
+            include_str!("../../mcp-client/src/credit_hold.rs"),
+            "fn write_holds",
+        ),
+    ];
+    for (file, source, signature) in writers {
+        let body = body(source, signature);
+        assert!(
+            body.contains("std::fs::rename("),
+            "{file}: {signature} no longer replaces the file whole"
+        );
+        for sync in ["sync_all", "sync_data", "fsync"] {
+            assert!(
+                !body.contains(sync),
+                "{file}: {signature} syncs the hook's state file ({sync})"
+            );
+        }
+    }
+}

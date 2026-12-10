@@ -271,9 +271,12 @@ pub async fn handle() -> Result<()> {
         output_text.push('\n');
     }
 
-    // Indexing paused because the account is out of credits: told once.
-    let credit_notice = super::credit_notice::take(&cwd);
-    if let Some(hold) = credit_notice.as_ref() {
+    // Indexing paused because the account is out of credits: told once, and
+    // marked told once the text that carries it is printed. The holds file's
+    // lock is kept until then, so no prompt tells it meanwhile.
+    let credit_notice = super::credit_notice::peek(&cwd, super::credit_notice::LOCK_WAIT);
+    let credit_hold = credit_notice.as_ref().map(|notice| notice.hold().clone());
+    if let Some(hold) = credit_hold.as_ref() {
         output_text.push_str("\n\n");
         output_text.push_str(&super::credit_notice::assistant_context(hold));
         output_text.push('\n');
@@ -385,10 +388,11 @@ pub async fn handle() -> Result<()> {
     super::write_context_and_notice_for_input(
         &input,
         output_text,
-        credit_notice
-            .as_ref()
-            .map(super::credit_notice::user_message),
+        credit_hold.as_ref().map(super::credit_notice::user_message),
     )?;
+    if let Some(notice) = credit_notice {
+        notice.mark_told(chrono::Utc::now());
+    }
     // Only after the text is written, and never waiting long on the record:
     // the session's standing window starts over, with what was printed above
     // as delivered. A record that cannot be made leaves the next prompt

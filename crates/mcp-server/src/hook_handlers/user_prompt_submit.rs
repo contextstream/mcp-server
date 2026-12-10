@@ -14,10 +14,96 @@ use anyhow::Result;
 use mcp_types::{build_harness_teaching, HarnessId, HarnessTeachingDelivery};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use super::answer::{self, Answer, Record, RECORD_LOCK_WAIT};
 use super::prompt_state;
 use super::save_intent;
-use super::{write_stdout_json, HookOutput};
+use super::HookOutput;
+
+/// How long the prompt hook takes at most before it answers, in a client
+/// that stops it at a limit of its own ([`stops_the_prompt_hook`]): Claude
+/// Code and Cursor stop a prompt hook at 5 s, and Claude Code shows the
+/// person an error with that prompt. The hook waits for the API, for other
+/// hooks' locks and for the disk, and on a busy machine those waits add up
+/// past it. At this deadline the hook prints what it had by then (the
+/// version of its answer it published last, see `super::answer`), or the
+/// editor's empty answer when it had nothing, and ends; what it did not print
+/// is not recorded as shown. `CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS` changes it,
+/// within 500 to 4500.
+const PROMPT_HOOK_BUDGET: Duration = Duration::from_millis(3_000);
+const PROMPT_HOOK_BUDGET_ENV: &str = "CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS";
+const MIN_PROMPT_HOOK_BUDGET_MS: u64 = 500;
+const MAX_PROMPT_HOOK_BUDGET_MS: u64 = 4_500;
+
+fn prompt_hook_budget() -> Duration {
+    prompt_hook_budget_from(std::env::var(PROMPT_HOOK_BUDGET_ENV).ok().as_deref())
+}
+
+fn prompt_hook_budget_from(raw: Option<&str>) -> Duration {
+    raw.and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(|ms| {
+            Duration::from_millis(ms.clamp(MIN_PROMPT_HOOK_BUDGET_MS, MAX_PROMPT_HOOK_BUDGET_MS))
+        })
+        .unwrap_or(PROMPT_HOOK_BUDGET)
+}
+
+/// Whether the editor stops the prompt hook at a time limit of its own:
+/// setup gives Claude Code's and Cursor's prompt hooks 5 s. Cline, Roo, Kilo
+/// and Windsurf are given none, and a deadline there would only cost a slow
+/// prompt its context.
+fn stops_the_prompt_hook(editor: EditorFormat) -> bool {
+    matches!(editor, EditorFormat::Claude | EditorFormat::Cursor)
+}
+
+/// How long after its deadline the process may still make the records of the
+/// answer it printed. The process ends then, and inside the editor's 5 s
+/// however late the deadline was set ([`PROCESS_END_LIMIT`]).
+const RECORD_TIME: Duration = Duration::from_millis(500);
+const PROCESS_END_LIMIT: Duration = Duration::from_millis(4_750);
+
+/// When the prompt hook's process ends at the latest.
+fn process_end(started: Instant, deadline: Instant) -> Instant {
+    (deadline + RECORD_TIME)
+        .min(started + PROCESS_END_LIMIT)
+        .max(deadline)
+}
+
+/// How long before its deadline the prompt hook stops waiting for anything:
+/// the context, the transcript's request, the run's lock, ContextAgents, the
+/// file sync, the opt-in hook init and coaching. It then has the time to put
+/// its answer together and print it itself. (A prompt the transcript did not
+/// send waits in its queue for the next hook; a prompt the run's lock kept
+/// out is left beside it as a marker; a coaching reply not sent stays.)
+const ANSWER_MARGIN: Duration = Duration::from_millis(500);
+
+/// How long the hook may still wait, at most `wait`: `wait` itself without a
+/// deadline.
+fn wait_before_answer(deadline: Option<Instant>, wait: Duration) -> Duration {
+    deadline.map_or(wait, |deadline| {
+        wait.min(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .saturating_sub(ANSWER_MARGIN),
+        )
+    })
+}
+
+/// `future`, given up [`ANSWER_MARGIN`] before the deadline: `None` when it
+/// did not end by then. Without a deadline, as long as it takes (each such
+/// wait has a limit of its own).
+async fn until_answer<F: std::future::Future>(
+    deadline: Option<Instant>,
+    future: F,
+) -> Option<F::Output> {
+    match deadline {
+        Some(_) => tokio::time::timeout(wait_before_answer(deadline, Duration::MAX), future)
+            .await
+            .ok(),
+        None => Some(future.await),
+    }
+}
 
 /// Static fallback reminder base, sent when the hook API is unreachable.
 const FALLBACK_REMINDER_BASE: &str = r#"[CONTEXTSTREAM EXTENDED GUIDANCE]
@@ -187,20 +273,25 @@ fn extract_session_id(input: &Value) -> Option<String> {
         .map(String::from)
 }
 
-fn write_editor_output(
+/// The line the editor reads for this answer, or `None` for an editor that
+/// reads the exit code alone. For a client with hook names of its own this
+/// is its one answer of the process: render it only to print it.
+fn editor_line(
     editor: EditorFormat,
     context: Option<String>,
     user_message: Option<String>,
-) -> Result<()> {
-    match editor {
+) -> Result<Option<String>> {
+    Ok(match editor {
         EditorFormat::Claude => {
-            if let Some(text) = context {
-                let mut output = HookOutput::context(text);
-                output.system_message = user_message;
-                write_stdout_json(&output)?;
-            } else {
-                write_stdout_json(&HookOutput::empty())?;
-            }
+            let output = match context {
+                Some(text) => {
+                    let mut output = HookOutput::context(text);
+                    output.system_message = user_message;
+                    output
+                }
+                None => HookOutput::empty(),
+            };
+            super::stdout_json_line(&output)?
         }
         EditorFormat::ClineLike => {
             let output = if let Some(text) = context {
@@ -211,7 +302,7 @@ fn write_editor_output(
             } else {
                 serde_json::json!({ "cancel": false })
             };
-            println!("{}", serde_json::to_string(&output)?);
+            Some(serde_json::to_string(&output)?)
         }
         EditorFormat::Cursor => {
             // Cursor's `beforeSubmitPrompt` cannot inject context into the agent
@@ -223,19 +314,30 @@ fn write_editor_output(
             // `deny` + `agent_message`. Per-message guidance is delivered by the
             // always-on `.cursor/rules/*.mdc` and the `sessionStart` primer.
             let _ = context;
-            println!(
-                "{}",
-                serde_json::to_string(&serde_json::json!({ "continue": true }))?
-            );
+            Some(serde_json::to_string(
+                &serde_json::json!({ "continue": true }),
+            )?)
         }
         EditorFormat::Windsurf => {
             // Windsurf pre_user_prompt hooks are exit-code based and do not
             // support the Cursor/Claude JSON response formats.
             let _ = context;
+            None
         }
-    }
+    })
+}
 
-    Ok(())
+/// Whether the editor's answer carries the hook's text to the agent or the
+/// person. Cursor's answer only lets the prompt go on, and Windsurf's is its
+/// exit code ([`editor_line`]): what is told once must not be told there,
+/// it would count as told and nobody would have read it.
+fn answer_carries_text(editor: EditorFormat) -> bool {
+    matches!(editor, EditorFormat::Claude | EditorFormat::ClineLike)
+}
+
+/// The editor's empty answer: nothing added.
+fn empty_answer(editor: EditorFormat) -> Answer {
+    Answer::new(editor_line(editor, None, None).ok().flatten())
 }
 
 /// The whole prompt context, nothing left out.
@@ -465,11 +567,110 @@ struct ApiConfig {
     agent_name: Option<String>,
 }
 
+/// The hook context as the prompt hook has it.
+enum HookContext {
+    /// The API's: its notices count as delivered once it is printed.
+    Fetched(String),
+    /// The static reminder: no credentials, or the API failed or answered an
+    /// error within its own time.
+    Fallback,
+}
+
+/// What the prompt's answer is put together from, the same for each version
+/// of it the hook publishes.
+struct Composer<'a> {
+    editor: EditorFormat,
+    codex: bool,
+    input: &'a Value,
+    workflow: &'a str,
+    rules_loaded: bool,
+    /// Claude Code's answer may add nothing (see `handle`).
+    may_be_empty: bool,
+}
+
+impl Composer<'_> {
+    /// The workflow, `context` and the lifecycle note (the standing text,
+    /// through `standing_filter`), then the guidance chosen from the prompt.
+    fn message(&self, context: &str, standing_filter: impl FnOnce(String) -> String) -> String {
+        build_context_message_from(
+            self.editor,
+            self.workflow.to_string(),
+            context.to_string(),
+            self.input,
+            self.rules_loaded,
+            standing_filter,
+        )
+    }
+
+    /// The answer's text: `message` after the credit notice, the
+    /// ContextAgents hint and the hook init's note.
+    fn text(
+        &self,
+        message: String,
+        credit: Option<&mcp_client::credit_hold::CreditHold>,
+        hint: Option<&str>,
+        note: Option<&str>,
+    ) -> Option<String> {
+        let mut combined = message;
+        // Indexing paused because the account is out of credits: told once.
+        if let Some(hold) = credit {
+            combined = format!(
+                "{}\n\n{combined}",
+                super::credit_notice::assistant_context(hold)
+            );
+        }
+        // The ContextAgents call goes first: it is the one thing to do before the work starts.
+        if let Some(hint) = hint {
+            combined = format!("{hint}\n\n{combined}");
+        }
+        // What the hook's `init` resolved opens the text: the model reads it
+        // before anything that would make it call init itself, and the API's
+        // opening line no longer tells it to call init or context first.
+        if let Some(note) = note {
+            combined = format!(
+                "{note}\n\n{}",
+                super::hook_init::with_note_opening(&combined)
+            );
+        }
+        if self.codex {
+            combined = super::session_start::without_claude_tool_prefix(&combined);
+        }
+        // Everything this prompt would have carried is in the session already
+        // (the session-start hook printed it a moment ago): nothing is added.
+        Some(combined).filter(|text| !self.may_be_empty || !text.trim().is_empty())
+    }
+
+    /// The answer that prints `text`, with the credit notice for the person.
+    fn answer(
+        &self,
+        text: Option<String>,
+        credit: Option<&mcp_client::credit_hold::CreditHold>,
+    ) -> Result<Answer> {
+        Ok(Answer::new(editor_line(
+            self.editor,
+            text,
+            credit.map(super::credit_notice::user_message),
+        )?))
+    }
+}
+
+/// The context's part of the answer, and what printing it records.
+struct ContextPart {
+    message: String,
+    records: Vec<Record>,
+}
+
 /// Handle the UserPromptSubmit hook.
 ///
 /// Fast path: call /api/v1/context/hook (Redis-cached, ~20-50ms).
 /// Fallback: output static reminder if API unavailable.
+///
+/// What the answer records (standing lines shown in this window, notices
+/// delivered, agents suggested, the credit notice told, the init gate down)
+/// is recorded once the answer has been printed, by whichever prints it,
+/// the hook or its deadline (`super::answer`).
 pub async fn handle() -> Result<()> {
+    let started = Instant::now();
     let input: Value =
         serde_json::from_reader(std::io::stdin().lock()).unwrap_or_else(|_| serde_json::json!({}));
     // A client with hook names of its own (`super::host`) sends its own
@@ -485,21 +686,43 @@ pub async fn handle() -> Result<()> {
     } else {
         detect_editor(&input)
     };
+    // Codex and the clients with hook names of their own wait as released
+    // (`mid_run_notices::hook_state_wait`), and so do the editors that give
+    // the hook no time limit; Claude Code's and Cursor's prompt hooks answer
+    // by their deadline.
+    let deadline = (!codex && named.is_none() && stops_the_prompt_hook(editor))
+        .then(|| started + prompt_hook_budget());
+    if let Some(deadline) = deadline {
+        answer::publish(empty_answer(editor));
+        answer::answer_by(deadline, process_end(started, deadline));
+    }
+    // What the deadline prints if it comes first. Only a hook with a
+    // deadline builds it: a named client's answer is rendered once, to be
+    // printed (`super::host::render` claims it).
+    let publish = |answer: &dyn Fn() -> Result<Answer>| {
+        if deadline.is_some() {
+            if let Ok(answer) = answer() {
+                answer::publish(answer);
+            }
+        }
+    };
     // The person spoke: this session's waiting runs are at work again. The
     // record waits for the run's state within the hook's budget (Codex,
     // Droid, Qwen Code, Gemini CLI, Copilot CLI and Kimi Code: as long as it
-    // takes, as before).
+    // takes, as before), and ends before the deadline, so that a prompt
+    // the lock kept out is left beside it as a marker.
     super::run_progress::prompt_submitted_within(
         &input,
         &extract_cwd(&input),
-        super::mid_run_notices::hook_state_wait(&input),
+        super::mid_run_notices::hook_state_wait(&input)
+            .map(|wait| wait_before_answer(deadline, wait)),
     );
 
     if std::env::var("CONTEXTSTREAM_REMINDER_ENABLED")
         .map(|v| v == "false")
         .unwrap_or(false)
     {
-        write_editor_output(editor, None, None)?;
+        answer::give(empty_answer(editor));
         return Ok(());
     }
 
@@ -542,25 +765,132 @@ pub async fn handle() -> Result<()> {
         config.agent_name = resolved_scope.agent_name;
     }
 
+    // Standing text goes to a session once per window, not with every prompt.
+    // Only for the Claude Code and Codex format: both run the session-start
+    // hook that makes the next prompt full again after a compaction. Editors
+    // without that hook keep getting everything with every prompt.
+    // The workflow is in Claude Code's or Codex's session already when its
+    // global rules file holds the block (see `session_start`).
+    let rules_loaded = matches!(editor, EditorFormat::Claude)
+        && if let Some(client) = named {
+            client.rules_are_loaded()
+        } else if codex {
+            crate::setup::codex_rules_are_loaded()
+        } else {
+            crate::setup::claude_code_rules_are_loaded()
+        };
+    let workflow = match named {
+        Some(client) => client.workflow_reminder(),
+        None => {
+            let harness_id = if codex {
+                HarnessId::Codex
+            } else {
+                editor.harness_id()
+            };
+            build_harness_teaching(Some(harness_id), HarnessTeachingDelivery::HookReminder)
+                .rendered_guidance
+        }
+    };
+    // How long a record made after the answer waits for the session's state:
+    // as long as it takes for the clients that wait as released (Codex, the
+    // named clients), `RECORD_LOCK_WAIT` for every other.
+    let record_wait = super::mid_run_notices::hook_state_wait(&input).map(|_| RECORD_LOCK_WAIT);
+    let composer = Composer {
+        editor,
+        codex,
+        input: &input,
+        workflow: &workflow,
+        rules_loaded,
+        // Only for Claude Code, whose session-start hook records what it
+        // printed; Codex, the clients with hook names of their own and the
+        // other editors are written their text as before.
+        may_be_empty: matches!(editor, EditorFormat::Claude) && !codex && named.is_none(),
+    };
+
     // Try fast API call if we have credentials. Reconcile unflushed local
     // edits (P6 content freshness) concurrently with the context fetch, with a
     // tight deadline so the per-prompt fast path stays fast. The drain's own
-    // cooldown makes the vast majority of prompts a cheap no-op.
+    // cooldown makes the vast majority of prompts a cheap no-op. With a
+    // deadline every wait below ends before the answer is due.
     let context_fut = async {
-        if !config.api_key.is_empty() {
-            match fetch_hook_context(&config, editor, &effective_folder, &cwd).await {
-                Some(ctx) => {
-                    super::mid_run_notices::record_prompt_delivery(&input, &cwd, &ctx);
-                    ctx
-                }
-                None => fallback_reminder(),
-            }
+        let context = if config.api_key.is_empty() {
+            HookContext::Fallback
         } else {
-            fallback_reminder()
+            match until_answer(
+                deadline,
+                fetch_hook_context(&config, editor, &effective_folder, &cwd),
+            )
+            .await?
+            {
+                Some(context) => HookContext::Fetched(context),
+                None => HookContext::Fallback,
+            }
+        };
+        let (context, fetched) = match context {
+            HookContext::Fetched(context) => (context, true),
+            HookContext::Fallback => (fallback_reminder(), false),
+        };
+        // The API's notices, lessons and preferences the person was shown
+        // count as delivered (a mid-run poll does not show them again).
+        let delivered = |printed: String| -> Option<Record> {
+            let input = input.clone();
+            let cwd = cwd.clone();
+            fetched.then(|| -> Record {
+                Arc::new(move || {
+                    super::mid_run_notices::record_prompt_delivery(
+                        &input,
+                        &cwd,
+                        &printed,
+                        record_wait,
+                    )
+                })
+            })
+        };
+        // What is ready now goes out if the deadline comes: the whole text,
+        // then (once the session's window is read) the text it still needs.
+        if deadline.is_some() {
+            let mut printed = String::new();
+            let message = composer.message(&context, |standing| {
+                printed.clone_from(&standing);
+                standing
+            });
+            publish(&|| {
+                composer
+                    .answer(composer.text(message.clone(), None, None, None), None)
+                    .map(|answer| answer.recording_all(delivered(printed.clone())))
+            });
         }
+        let mut printed = String::new();
+        let mut standing_record = None;
+        let message = composer.message(&context, |standing| {
+            let shown = if matches!(editor, EditorFormat::Claude) {
+                let (shown, record) =
+                    super::mid_run_notices::plan_prompt_standing_text(&input, &cwd, standing);
+                standing_record = record;
+                shown
+            } else {
+                standing
+            };
+            printed.clone_from(&shown);
+            shown
+        });
+        let mut records: Vec<Record> = delivered(printed).into_iter().collect();
+        if let Some(record) = standing_record {
+            records.push(Arc::new(move || {
+                record.make(record_wait);
+            }));
+        }
+        publish(&|| {
+            composer
+                .answer(composer.text(message.clone(), None, None, None), None)
+                .map(|answer| answer.recording_all(records.clone()))
+        });
+        Some(ContextPart { message, records })
     };
     // Coaching loop: the reply the Stop hook kept is answered by this prompt.
     // Sent alongside the context fetch so the prompt path does not wait on it.
+    // The reply is cleared once the server has it: a send that was cut leaves
+    // it for the next prompt.
     let coaching_fut = async {
         if !super::coaching_turn::enabled() || config.api_key.is_empty() {
             return;
@@ -576,27 +906,40 @@ pub async fn handle() -> Result<()> {
         else {
             return;
         };
-        let Some((reply, turn_number)) = super::coaching_turn::take_reply(&session) else {
+        let Some((reply, turn_number)) = super::coaching_turn::peek_reply(&session) else {
             return;
         };
-        super::coaching_turn::send(
-            &super::coaching_turn::Destination {
-                api_url: &config.api_url,
-                api_key: &config.api_key,
-                workspace_id: config.workspace_id.as_deref(),
-                project_id: config.project_id.as_deref(),
-            },
-            &super::coaching_turn::Turn {
-                session_id: &session,
-                turn_number,
-                user_message: prompt,
-                assistant_message: &reply,
-            },
+        let sent = until_answer(
+            deadline,
+            super::coaching_turn::send(
+                &super::coaching_turn::Destination {
+                    api_url: &config.api_url,
+                    api_key: &config.api_key,
+                    workspace_id: config.workspace_id.as_deref(),
+                    project_id: config.project_id.as_deref(),
+                },
+                &super::coaching_turn::Turn {
+                    session_id: &session,
+                    turn_number,
+                    user_message: prompt,
+                    assistant_message: &reply,
+                },
+            ),
         )
         .await;
+        // The lock wait holds the runtime's one thread: it ends before the
+        // answer, and a reply not cleared is sent again with the next prompt.
+        if sent == Some(true) {
+            super::coaching_turn::settle_reply(
+                &session,
+                &reply,
+                wait_before_answer(deadline, RECORD_LOCK_WAIT),
+            );
+        }
     };
     // ContextAgents: when the request fits one and the workspace's automatic runs are on,
-    // the call that starts it. Nothing is read unless the request fits a moment.
+    // the call that starts it. Nothing is read unless the request fits a moment. The
+    // suggestion is recorded once it has been printed.
     let contextagents_fut = async {
         let prompt = input
             .get("prompt")
@@ -607,20 +950,24 @@ pub async fn handle() -> Result<()> {
             EditorFormat::Claude => super::contextagents::CLAUDE_AGENTS_TOOL,
             _ => "agents",
         };
-        super::contextagents::hint(
-            &super::contextagents::HookScope {
-                api_url: &config.api_url,
-                api_key: &config.api_key,
-                workspace_id: config.workspace_id.as_deref(),
-                project_id: config.project_id.as_deref(),
-                folder: &effective_folder,
-            },
-            &fitting,
-            Some(prompt),
-            mcp_tools::domains::slipstream::auto::Trigger::Request,
-            tool,
+        until_answer(
+            deadline,
+            super::contextagents::hint_unrecorded(
+                &super::contextagents::HookScope {
+                    api_url: &config.api_url,
+                    api_key: &config.api_key,
+                    workspace_id: config.workspace_id.as_deref(),
+                    project_id: config.project_id.as_deref(),
+                    folder: &effective_folder,
+                },
+                &fitting,
+                Some(prompt),
+                mcp_tools::domains::slipstream::auto::Trigger::Request,
+                tool,
+            ),
         )
         .await
+        .flatten()
     };
     let mut transcript_config = super::common::load_transcript_hook_config(
         &cwd,
@@ -656,15 +1003,22 @@ pub async fn handle() -> Result<()> {
             .or_else(|| input.get("save_transcript").and_then(Value::as_bool))
             .unwrap_or(transcript_config.save_transcript_default);
 
+    // On a thread of its own: the capture waits for its queue's lock and for
+    // the session's drain lock (another hook of the session may be sending),
+    // and a wait on the hook's one runtime thread would keep the context's
+    // request from being made until its time had run out.
     let transcript_fut = async {
         if !save_transcript || transcript_config.api_key.is_empty() {
             return;
         }
-        super::transcript_capture::append_user_prompt(
-            &transcript_config,
-            &input,
-            Some(editor.as_api_str()),
-        )
+        let budget = wait_before_answer(deadline, super::transcript_capture::PROMPT_CAPTURE_BUDGET);
+        let config = transcript_config.clone();
+        let input = input.clone();
+        let client = editor.as_api_str();
+        super::dirty_drain::off_runtime(budget, move || async move {
+            super::transcript_capture::append_user_prompt(&config, &input, Some(client), budget)
+                .await;
+        })
         .await;
     };
 
@@ -693,101 +1047,92 @@ pub async fn handle() -> Result<()> {
             workspace_id: config.workspace_id.clone(),
             project_id: config.project_id.clone(),
         };
-        super::hook_init::run(&host_session, &scope, &effective_folder, prompt).await
+        until_answer(
+            deadline,
+            super::hook_init::run(&host_session, &scope, &effective_folder, prompt),
+        )
+        .await
+        .flatten()
     };
 
     let (context, _, (), contextagents, (), hook_init_note) = tokio::join!(
         context_fut,
-        super::dirty_drain::drain_best_effort(std::time::Duration::from_secs(2)),
+        super::dirty_drain::drain_best_effort(wait_before_answer(
+            deadline,
+            std::time::Duration::from_secs(2)
+        )),
         coaching_fut,
         contextagents_fut,
         transcript_fut,
         hook_init_fut,
     );
-    if hook_init_note.is_some() {
-        // The session is initialized: no gate holds the model's tools back.
-        prompt_state::clear_session_init_required(&cwd, &input);
-        prompt_state::clear_context_required(&cwd);
-    }
-
-    // Standing text goes to a session once per window, not with every prompt.
-    // Only for the Claude Code and Codex format: both run the session-start
-    // hook that makes the next prompt full again after a compaction. Editors
-    // without that hook keep getting everything with every prompt.
-    // The workflow is in Claude Code's or Codex's session already when its
-    // global rules file holds the block (see `session_start`).
-    let rules_loaded = matches!(editor, EditorFormat::Claude)
-        && if let Some(client) = named {
-            client.rules_are_loaded()
-        } else if codex {
-            crate::setup::codex_rules_are_loaded()
-        } else {
-            crate::setup::claude_code_rules_are_loaded()
-        };
-    let workflow = match named {
-        Some(client) => client.workflow_reminder(),
-        None => {
-            let harness_id = if codex {
-                HarnessId::Codex
-            } else {
-                editor.harness_id()
-            };
-            build_harness_teaching(Some(harness_id), HarnessTeachingDelivery::HookReminder)
-                .rendered_guidance
-        }
+    // The API did not answer in the time the deadline left: nothing is
+    // added, as the deadline itself would answer, and nothing is recorded.
+    let Some(ContextPart {
+        message,
+        mut records,
+    }) = context
+    else {
+        answer::give(empty_answer(editor));
+        return Ok(());
     };
-    let mut combined = build_context_message_from(
-        editor,
-        workflow,
-        context,
-        &input,
-        rules_loaded,
-        |standing| {
-            if matches!(editor, EditorFormat::Claude) {
-                super::mid_run_notices::throttle_prompt_standing_text(&input, &cwd, standing)
-            } else {
-                standing
-            }
-        },
-    );
-    // Indexing paused because the account is out of credits: told once.
-    let credit_notice = super::credit_notice::take(&cwd);
-    if let Some(hold) = credit_notice.as_ref() {
-        combined = format!(
-            "{}\n\n{combined}",
-            super::credit_notice::assistant_context(hold)
-        );
+    let hint = contextagents
+        .as_ref()
+        .map(|suggested| suggested.text.as_str());
+    if let Some(suggested) = contextagents.as_ref() {
+        let record = suggested.record.clone();
+        records.push(Arc::new(move || record.make()));
     }
-    // The ContextAgents call goes first: it is the one thing to do before the work starts.
-    if let Some(hint) = contextagents {
-        combined = format!("{hint}\n\n{combined}");
+    if hook_init_note.is_some() {
+        // The session is initialized and the model has the note: no gate
+        // holds its tools back.
+        let input = input.clone();
+        let cwd = cwd.clone();
+        records.push(Arc::new(move || {
+            prompt_state::clear_session_init_required_waiting(&cwd, &input, Some(RECORD_LOCK_WAIT));
+            prompt_state::clear_context_required(&cwd);
+        }));
     }
-    // What the hook's `init` resolved opens the text: the model reads it
-    // before anything that would make it call init itself, and the API's
-    // opening line no longer tells it to call init or context first.
-    if let Some(note) = hook_init_note {
-        combined = format!(
-            "{note}\n\n{}",
-            super::hook_init::with_note_opening(&combined)
-        );
-    }
-    if codex {
-        combined = super::session_start::without_claude_tool_prefix(&combined);
-    }
-    // Everything this prompt would have carried is in the session already
-    // (the session-start hook printed it a moment ago): nothing is added.
-    // Only for Claude Code, whose session-start hook records what it printed;
-    // Codex, the clients with hook names of their own and the other editors
-    // are written their text as before.
-    let may_be_empty = matches!(editor, EditorFormat::Claude) && !codex && named.is_none();
-    let combined = Some(combined).filter(|text| !may_be_empty || !text.trim().is_empty());
-    write_editor_output(
-        editor,
-        combined,
-        credit_notice
+    let note = hook_init_note.as_deref();
+    publish(&|| {
+        composer
+            .answer(composer.text(message.clone(), None, hint, note), None)
+            .map(|answer| answer.recording_all(records.clone()))
+    });
+
+    // Indexing paused because the account is out of credits: told once, and
+    // marked told once printed. The holds file's lock is kept from the read
+    // to the mark, so no other prompt tells it meanwhile. With a deadline the
+    // wait for the lock may run to it: the answer without the notice is
+    // published, and the deadline prints that. An answer that carries no
+    // text (Cursor, Windsurf) leaves it for one that does.
+    let credit_wait = deadline.map_or(super::credit_notice::LOCK_WAIT, |deadline| {
+        deadline.saturating_duration_since(Instant::now())
+    });
+    let credit = answer_carries_text(editor)
+        .then(|| super::credit_notice::peek(&cwd, credit_wait))
+        .flatten()
+        .map(|notice| Arc::new(Mutex::new(Some(notice))));
+    let hold = credit.as_ref().and_then(|notice| {
+        notice
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
-            .map(super::credit_notice::user_message),
-    )?;
+            .map(|notice| notice.hold().clone())
+    });
+    if let Some(notice) = credit.clone() {
+        records.push(Arc::new(move || {
+            let taken = notice
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(notice) = taken {
+                notice.mark_told(chrono::Utc::now());
+            }
+        }));
+    }
+    let text = composer.text(message, hold.as_ref(), hint, note);
+    answer::give(composer.answer(text, hold.as_ref())?.recording_all(records));
     Ok(())
 }
 
@@ -1011,6 +1356,27 @@ fn home_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_prompt_hooks_deadline_stays_inside_claude_codes_five_seconds() {
+        assert_eq!(prompt_hook_budget_from(None), Duration::from_secs(3));
+        assert_eq!(
+            prompt_hook_budget_from(Some("soon")),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            prompt_hook_budget_from(Some(" 1200 ")),
+            Duration::from_millis(1200)
+        );
+        assert_eq!(
+            prompt_hook_budget_from(Some("60000")),
+            Duration::from_millis(4500)
+        );
+        assert_eq!(
+            prompt_hook_budget_from(Some("0")),
+            Duration::from_millis(500)
+        );
+    }
 
     #[test]
     fn prompt_summary_is_one_capped_line() {

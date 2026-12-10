@@ -688,11 +688,14 @@ pub async fn handle() -> Result<()> {
         answer::publish(empty_answer(editor));
         answer::answer_by(deadline, process_end(started, deadline));
     }
-    // What the deadline prints if it comes first; only a hook with a
-    // deadline publishes (a named client's answer is rendered once).
-    let publish = |answer: Result<Answer>| {
-        if let (Some(_), Ok(answer)) = (deadline, answer) {
-            answer::publish(answer);
+    // What the deadline prints if it comes first. Only a hook with a
+    // deadline builds it: a named client's answer is rendered once, to be
+    // printed (`super::host::render` claims it).
+    let publish = |answer: &dyn Fn() -> Result<Answer>| {
+        if deadline.is_some() {
+            if let Ok(answer) = answer() {
+                answer::publish(answer);
+            }
         }
     };
     // The person spoke: this session's waiting runs are at work again. The
@@ -780,6 +783,10 @@ pub async fn handle() -> Result<()> {
                 .rendered_guidance
         }
     };
+    // How long a record made after the answer waits for the session's state:
+    // as long as it takes for the clients that wait as released (Codex, the
+    // named clients), `RECORD_LOCK_WAIT` for every other.
+    let record_wait = super::mid_run_notices::hook_state_wait(&input).map(|_| RECORD_LOCK_WAIT);
     let composer = Composer {
         editor,
         codex,
@@ -826,7 +833,7 @@ pub async fn handle() -> Result<()> {
                         &input,
                         &cwd,
                         &printed,
-                        RECORD_LOCK_WAIT,
+                        record_wait,
                     )
                 })
             })
@@ -839,11 +846,11 @@ pub async fn handle() -> Result<()> {
                 printed.clone_from(&standing);
                 standing
             });
-            publish(
+            publish(&|| {
                 composer
-                    .answer(composer.text(message, None, None, None), None)
-                    .map(|answer| answer.recording_all(delivered(printed))),
-            );
+                    .answer(composer.text(message.clone(), None, None, None), None)
+                    .map(|answer| answer.recording_all(delivered(printed.clone())))
+            });
         }
         let mut printed = String::new();
         let mut standing_record = None;
@@ -862,14 +869,14 @@ pub async fn handle() -> Result<()> {
         let mut records: Vec<Record> = delivered(printed).into_iter().collect();
         if let Some(record) = standing_record {
             records.push(Arc::new(move || {
-                record.make(RECORD_LOCK_WAIT);
+                record.make(record_wait);
             }));
         }
-        publish(
+        publish(&|| {
             composer
                 .answer(composer.text(message.clone(), None, None, None), None)
-                .map(|answer| answer.recording_all(records.clone())),
-        );
+                .map(|answer| answer.recording_all(records.clone()))
+        });
         Some(ContextPart { message, records })
     };
     // Coaching loop: the reply the Stop hook kept is answered by this prompt.
@@ -1067,11 +1074,11 @@ pub async fn handle() -> Result<()> {
         }));
     }
     let note = hook_init_note.as_deref();
-    publish(
+    publish(&|| {
         composer
             .answer(composer.text(message.clone(), None, hint, note), None)
-            .map(|answer| answer.recording_all(records.clone())),
-    );
+            .map(|answer| answer.recording_all(records.clone()))
+    });
 
     // Indexing paused because the account is out of credits: told once, and
     // marked told once printed. The holds file's lock is kept from the read

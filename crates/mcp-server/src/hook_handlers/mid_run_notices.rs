@@ -1087,9 +1087,15 @@ fn tagged_blocks(raw: &str) -> Vec<String> {
 /// [`hook_state_wait`], nothing is recorded and a later poll may show them.
 ///
 /// The prompt hook makes this record only once its answer has been printed,
-/// with the text it printed, waiting at most `wait` for the session's state:
-/// a notice the person was not shown must not count as delivered.
-pub(crate) fn record_prompt_delivery(input: &Value, cwd: &str, context_text: &str, wait: Duration) {
+/// with the text it printed, waiting at most `wait` for the session's state
+/// (`None`: as long as it takes): a notice the person was not shown must not
+/// count as delivered.
+pub(crate) fn record_prompt_delivery(
+    input: &Value,
+    cwd: &str,
+    context_text: &str,
+    wait: Option<Duration>,
+) {
     if !mid_run_notices_enabled() {
         return;
     }
@@ -1097,7 +1103,7 @@ pub(crate) fn record_prompt_delivery(input: &Value, cwd: &str, context_text: &st
     let now_ms = now_unix_ms();
     let agent = derive_agent_name(input, cwd);
     let cwd = cwd.to_string();
-    let _ = update_session_entry_within(&key, Some(wait), |entry| {
+    let _ = update_session_entry_within(&key, wait, |entry| {
         entry.last_poll_unix_ms = now_ms;
         entry.checked_in_summary = true;
         entry.cwd = Some(cwd);
@@ -1659,12 +1665,12 @@ pub(crate) struct StandingRecord {
 
 impl StandingRecord {
     /// Record the text as shown, waiting at most `wait` for the session's
-    /// state. Not when the window changed since the plan read it (a session
+    /// state (`None`: as long as it takes). Not when the window changed since the plan read it (a session
     /// start began a new one, another prompt recorded first): what the plan
     /// left out was judged against a window that is gone, so nothing is
     /// recorded and the next prompt is judged afresh. Whether it was made.
-    pub(crate) fn make(&self, wait: Duration) -> bool {
-        let made = with_locked_json_within(&self.path, wait, |entry: &mut MidRunSessionState| {
+    pub(crate) fn make(&self, wait: Option<Duration>) -> bool {
+        let update = |entry: &mut MidRunSessionState| {
             if self.marker.exists() != self.reset || StandingState::of(entry) != self.before {
                 return false;
             }
@@ -1679,8 +1685,9 @@ impl StandingRecord {
                 super::durable_capture::remove_leftover_copies(&self.path, LEFTOVER_COPY_AGE);
             }
             true
-        })
-        .unwrap_or(false);
+        };
+        let made = super::durable_capture::with_locked_json_then(&self.path, wait, update, |_| {})
+            .unwrap_or(false);
         // Old sessions' files are otherwise removed only by the mid-run
         // poll, which `CONTEXTSTREAM_MID_RUN_NOTICES=0` turns off.
         if made && self.new_window {
@@ -4052,7 +4059,7 @@ mod tests {
             let (again, _) = plan_prompt_standing_text(&input, "/repo", text.clone());
             assert_eq!(again, text, "a plan alone counted the text as shown");
 
-            assert!(record.make(wait));
+            assert!(record.make(Some(wait)));
             let (after, _) = plan_prompt_standing_text(&input, "/repo", text.clone());
             assert!(
                 after.contains("Standing guidance (2 lines) was shown"),
@@ -4063,7 +4070,7 @@ mod tests {
             // record: the record is not made over it.
             let (_, late) = plan_prompt_standing_text(&input, "/repo", text.clone());
             assert!(restart_prompt_standing_window(&input, "/repo", ""));
-            assert!(!late.expect("a record").make(wait));
+            assert!(!late.expect("a record").make(Some(wait)));
             let (fresh, _) = plan_prompt_standing_text(&input, "/repo", text.clone());
             assert_eq!(fresh, text);
         });

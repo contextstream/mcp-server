@@ -17,8 +17,9 @@
 //! a FIFO no one writes (a read that never returns), with a 0.8 s budget.
 //! They fail on the reviewed head (the hook is still waiting when the test
 //! kills it at 8 s), on the base before it (`0fbc4651`: the deadline answers
-//! the allow), and on 1.0.164 (no deadline). Ignored until the orchestrator
-//! decides between the cost and this bounded wait.
+//! the allow at 0.8 s for the MCP call, the write and the Glob, and the
+//! shell line waits as here), and on 1.0.164 (no deadline). Ignored until
+//! the orchestrator decides between the cost and this bounded wait.
 #![cfg(unix)]
 
 use serde_json::{json, Value};

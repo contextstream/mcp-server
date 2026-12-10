@@ -1654,6 +1654,8 @@ fn the_credit_notice_is_marked_before_the_records_that_wait_for_other_hooks() {
 /// How the API answers one coaching send.
 #[derive(Clone, Copy, Debug)]
 enum CoachingAnswer {
+    /// Taken, never answered.
+    Never,
     /// A proxy's error page: 502, HTML.
     BadGateway,
     /// The server has the turn.
@@ -1713,6 +1715,10 @@ fn coaching_api(
                         answers[(seen.len() - 1).min(answers.len() - 1)]
                     };
                     match answer {
+                        CoachingAnswer::Never => {
+                            std::thread::sleep(Duration::from_secs(120));
+                            return;
+                        }
                         CoachingAnswer::BadGateway => (
                             "502 Bad Gateway",
                             "text/html",
@@ -1811,5 +1817,74 @@ fn a_coaching_send_answered_with_an_error_page_is_kept() {
     assert!(
         !after.contains("config/retry.toml"),
         "the server has the reply and it is still kept: {after}"
+    );
+}
+
+/// Review 2's nit: a coaching send the API took but answered only after
+/// the deadline left the reply kept, and the next prompt sent it again
+/// under the same turn number with its own message: one turn, two
+/// different pairs. A send that did not settle goes again as it was first
+/// sent, with the message it was paired with.
+#[test]
+fn a_coaching_send_the_deadline_cut_goes_again_as_it_was_first_sent() {
+    let home = tempfile::tempdir().unwrap();
+    let reply = "I moved the retry policy to config/retry.toml.";
+    let kept = kept_coaching_reply(home.path(), reply);
+    let (api_url, sends) = coaching_api(
+        "[DEADLINE_PROBE] context from the API",
+        &[CoachingAnswer::Never, CoachingAnswer::Taken],
+    );
+    let env = [
+        ("CONTEXTSTREAM_COACHING_TURNS", "1"),
+        ("CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS", "1500"),
+    ];
+    let mut first = claude_prompt(home.path(), "deadline-session");
+    first["prompt"] = "Why is the retry policy in the code?".into();
+    let (output, _) = hook_in(
+        home.path(),
+        home.path(),
+        &api_url,
+        &env,
+        "user-prompt-submit",
+        &first,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(sends.lock().unwrap().len(), 1, "the reply was not sent");
+    assert!(std::fs::read_to_string(&kept)
+        .unwrap_or_default()
+        .contains("config/retry.toml"));
+
+    // No Stop came between: the next prompt sends the same turn again.
+    let mut second = claude_prompt(home.path(), "deadline-session");
+    second["prompt"] = "Now add a test for it.".into();
+    let (output, _) = hook_in(
+        home.path(),
+        home.path(),
+        &api_url,
+        &env,
+        "user-prompt-submit",
+        &second,
+    );
+    assert!(output.status.success());
+    let sends = sends.lock().unwrap().clone();
+    assert_eq!(sends.len(), 2, "the kept reply was not sent again");
+    assert_eq!(
+        sends[1], sends[0],
+        "the turn went again paired with another message"
+    );
+    assert_eq!(
+        sends[0]["user_message"],
+        "Why is the retry policy in the code?"
+    );
+    assert_eq!(sends[0]["turn_number"], 3);
+    assert!(
+        !std::fs::read_to_string(&kept)
+            .unwrap_or_default()
+            .contains("config/retry.toml"),
+        "the server has the reply and it is still kept"
     );
 }

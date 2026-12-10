@@ -238,6 +238,12 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+/// Replace a hook's state file whole: written beside it, then renamed over
+/// it, so no reader ever sees part of it. It is not synced to the disk. An
+/// fsync waits for the filesystem's journal to commit everything pending,
+/// which on a busy disk is seconds inside a hook its client stops at 5 s;
+/// what these files hold (notices shown, a run's beats, a transcript's
+/// queue that the API deduplicates) is worth less than that.
 fn write_state_atomically<S: Serialize>(path: &Path, state: &S) -> std::io::Result<()> {
     let json = serde_json::to_vec(state).map_err(std::io::Error::other)?;
     let file_name = path
@@ -255,7 +261,7 @@ fn write_state_atomically<S: Serialize>(path: &Path, state: &S) -> std::io::Resu
         }
         let mut file = options.open(&temporary)?;
         file.write_all(&json)?;
-        file.sync_all()?;
+        drop(file);
         std::fs::rename(&temporary, path)
     })();
     if result.is_err() {
@@ -288,8 +294,7 @@ where
 
 /// Read-modify-write a JSON state file under its sibling lock (waiting at most
 /// `wait`, or indefinitely when `None`), then run `after_write` only after the
-/// new state has been synced and renamed into place, while the lock is still
-/// held.
+/// new state has been renamed into place, while the lock is still held.
 pub(crate) fn with_locked_json_then<S, T>(
     path: &Path,
     wait: Option<Duration>,

@@ -3,13 +3,15 @@
 > NOT to be landed. The copy at the repository root (`result.md`) is
 > committed only so the work's state travels with the branch; drop that commit before landing.
 
-Status: Job 1 and Job 2 done; final checks: see "Checks run" (kept current).
+Status: done. Job 1 and Job 2 are complete, and every final check passed on MachineStream (see "Checks run").
+Some commands ran on this machine against the brief; see "Commands that ran on this machine".
 
 - Branch: `fix/hook-deadline-3`, rebased onto `origin/main` 83f17050 (chore(release): prepare MCP 1.0.164).
   `origin/main`'s tree is byte-identical to the brief's base `release/1.0.164-work` ff05af69 (main took that
   work squashed as 2b9de58b), so only this branch's own 47 commits were replayed. None of them were ever on origin.
   The tree after the replay is the tree the checks ran on (3e79a57b, before the status commit).
-- Head of the code: d8d6e043 (the status-file commit follows it).
+- Head of the code: d8d6e043. The two status-file commits (d00c9db0 and the one that adds this line) sit on
+  top of it and change only `result.md`.
 
 ## Job 1: PreToolUse answers and ends by a deadline of its own
 
@@ -43,7 +45,9 @@ whoever prints the answer, the hook or its deadline:
 | 099efe75 / e278d6aa | Cursor: its allow is `{"permission":"allow"}` alone, so none of the above is made or recorded for it (no safety-card fetch either) | `a_cursor_answer_that_carries_no_text_records_none_of_it_as_told` |
 | 32b61e88 / 88dbefa7, e193a84f / d8d6e043 | the grounding state the count rewrites after the print is replaced whole, and sweeps its old copies | `a_tool_hook_ended_while_writing_the_grounding_state_leaves_it_whole`, `the_grounding_state_sweeps_its_own_old_leftover_copies` |
 
-Each guard was taken out one at a time on MachineStream, and its test failed each time. The guard was then restored.
+Each guard was taken out one at a time, and its test failed each time. The guard was then restored. The
+Cursor pair's four guards were first checked by a command that ran on this machine. They were checked again on
+MachineStream (see "Checks run").
 
 **(c) One print.** All 28 exit points, the gate's block and the command rewrite's line go through `reply()` and
 `answer::give`, the same path the deadline uses (03a7bc84). A Windsurf block exits 2 after its print.
@@ -152,18 +156,99 @@ The same comparison at 00c2cba (before Job 2) was identical for all five.
 
 ## Checks run
 
-All on MachineStream, from the checkout.
+All ran on MachineStream, from the checkout, on the final tree: code head d8d6e043, on `origin/main` 83f17050.
+`origin/main` had not moved at the last fetch (2026-12-10, 13:1x UTC).
 
-- `cargo fmt --all -- --check`: (pending, final tree)
-- `cargo clippy --workspace --all-targets -- -D warnings`: (pending, final tree)
-- `cargo test --workspace --all-targets --no-fail-fast`: (pending, final tree)
-- Timing tests, 10 runs each: (pending)
+- `cargo fmt --all -- --check`: exit 0, no diff. The last call was an exact-tree cache hit of the remote run.
+- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0, no warnings (also an exact-tree cache hit).
+- `cargo test --workspace --all-targets --no-fail-fast`: exit 0, `[ran remotely: 430.1 s]`.
+  - 90 test binaries: 6462 passed, 0 failed, 24 ignored.
+  - All 24 `#[ignore]`s predate this branch. It adds none, and it un-ignores the review's two S1 tests.
+- **Timing suites, ten runs in a row**: `cargo test -p mcp-server --test prompt_hook_deadline --test
+  tool_hook_deadline --test stop_hook_deadline --test hooks_keep_their_budget -- --skip nothing_<i>`, for i = 1..10.
+  - The `--skip` only varies the command, so the runner does not answer from its cache.
+  - 10/10 passed, 53 tests each time (26 + 21 + 3 + 3), about 23 s per run after the first build.
+- **Headroom**: the same command with `--nocapture`, ten more runs. The tree had an `eprintln!` of the measured
+  time before each timing assert. That was not committed: the files were restored, and `git status` was clean
+  after. 10/10 passed. Times are in ms over the ten runs. Rows with 20 or 30 samples are asserts inside a
+  loop over clients or calls.
+
+| suite / test | limit | n | measured | margin |
+|---|---|---|---|---|
+| `hooks_keep_their_budget` `a_pre_search_drain_keeps_the_hooks_budget_while_the_index_registry_is_held` | < 4500 | 10 | 1507–1512 | 2988 |
+| `hooks_keep_their_budget` `a_pre_search_hook_ends_within_its_budget_while_an_upload_is_on_its_way` | < 4800 | 10 | 2992–2999 | 1801 |
+| `hooks_keep_their_budget` `a_pre_tool_hook_ends_within_its_budget_while_the_sessions_notice_state_is_held` | < 3000 | 10 | 1012–1013 | 1987 |
+| `prompt_hook_deadline` `a_prompt_hook_that_cannot_finish_answers_empty_by_its_deadline` | < 1600 | 10 | 444–446 | 1154 |
+| `prompt_hook_deadline` `a_prompt_hook_in_time_prints_its_context_once` | < 3000 | 10 | 22–29 | 2971 |
+| `prompt_hook_deadline` `a_slow_transcript_does_not_cost_the_prompt_the_context_it_fetched` | < 3500 | 10 | 2494–2496 | 1004 |
+| `prompt_hook_deadline` `a_transcript_drain_another_hook_holds_does_not_cost_the_prompt_its_context` | < 3500 | 9 | 2493–2496 | 1004 |
+| `prompt_hook_deadline` `what_the_deadline_answered_empty_is_not_counted_as_shown` | >= 1400 | 10 | 1493–1501 | 93 |
+| `prompt_hook_deadline` `what_the_deadline_answered_empty_is_not_counted_as_shown` | < 2500 | 10 | 1493–1501 | 999 |
+| `prompt_hook_deadline` `a_prompt_hook_stuck_on_the_disk_still_answers_and_ends` | < 1800 | 30 | 793–800 | 1000 |
+| `prompt_hook_deadline` `what_the_hook_had_when_the_disk_stalled_is_printed_and_only_that_counts_as_delivered` | >= 1400 | 10 | 1493–1501 | 93 |
+| `prompt_hook_deadline` `what_the_hook_had_when_the_disk_stalled_is_printed_and_only_that_counts_as_delivered` | < 2500 | 10 | 1493–1501 | 999 |
+| `prompt_hook_deadline` `only_the_clients_that_stop_the_hook_get_its_deadline` | < 1000 | 10 | 441–451 | 549 |
+| `prompt_hook_deadline` `a_held_credit_notice_lock_does_not_hold_a_prompt_without_a_deadline` | < 4000 | 10 | 1023–1027 | 2973 |
+| `prompt_hook_deadline` `the_prompt_hooks_deadline_counts_from_its_process_start` | < 2500 | 10 | 1514–1516 | 984 |
+| `stop_hook_deadline` `a_stop_hook_stuck_on_the_disk_answers_and_ends_by_its_deadline` | < 3000 | 10 | 1505–1506 | 1494 |
+| `stop_hook_deadline` `the_stop_hooks_deadline_counts_from_its_process_start` | < 2500 | 10 | 1992–1994 | 506 |
+| `tool_hook_deadline` `a_tool_hook_stuck_on_the_disk_answers_and_ends_by_its_deadline` | < 1800 | 20 | 794–805 | 995 |
+| `tool_hook_deadline` `a_tool_hook_without_its_variable_keeps_a_deadline_of_three_seconds` | < 4500 | 10 | 2997–3000 | 1500 |
+| `tool_hook_deadline` `a_tool_hook_without_its_variable_keeps_a_deadline_of_three_seconds` | >= 2950 | 10 | 2997–3000 | 47 |
+| `tool_hook_deadline` `a_gate_that_cannot_decide_lets_the_call_through_at_its_own_limit` | < 4000 | 20 | 2517–2537 | 1463 |
+| `tool_hook_deadline` `a_gate_that_cannot_decide_lets_the_call_through_at_its_own_limit` | >= 2400 | 20 | 2517–2537 | 117 |
+| `tool_hook_deadline` `the_deadlines_allow_of_the_context_call_clears_the_requirement` | >= 700 | 10 | 794–805 | 94 |
+| `tool_hook_deadline` `the_tool_hooks_deadline_counts_from_its_process_start` | < 2500 | 10 | 1989–1996 | 504 |
+
+  Every upper limit has at least 504 ms to spare. The lower bounds (`>=`) check that a hook waited for its
+  deadline, or that the gate waited for its own limit. Neither can answer earlier, so a loaded machine only
+  moves those times further from the floor. Their small margin is the process start's 10 ms clock tick plus
+  slack, not headroom against load. In one run, one sample of `a_transcript_drain_...` was lost to interleaved
+  output. That test passed in all ten runs.
+- **Guards checked again on MachineStream** (13:07–13:10 UTC). Each guard was taken out alone, its test was run
+  with one plain `cargo test` call, and the file was restored. Every test failed as it should:
+  - **Process age** (3ef9df51 / 98e31e50, `answer::tests::a_process_age_is_read_from_its_start_after_boot`):
+    - the command name is read up to the *last* `)`;
+    - the 60 s cap;
+    - a tick rate of 0 or less gives no age.
+  - **Gemini held text** (63b66063 / 8751e8d5):
+    - the text is given up only after the print (`the_session_start_text_reaches_gemini_cli_with_the_next_message`
+      fails: the text is shown again);
+    - the text is kept until then (`a_held_session_start_text_the_prompt_hook_could_not_print_is_kept` fails).
+      That is the code before the fix, so this also reproduces the red commit.
+  - **Cursor** (099efe75 / e278d6aa, `a_cursor_answer_that_carries_no_text_records_none_of_it_as_told`): the
+    grounding count, the shell nudge, the edit safety card and the surface nudge.
+- The byte comparison for (e) ran on MachineStream: `[ran remotely: 67.2 s / 152.6 s / 76.1 s]`.
+
+## Commands that ran on this machine (against the brief)
+
+- **What ran here.** Between 11:06 and 11:27 UTC, some of my `cargo` commands ran here, not on MachineStream.
+  These were the commands inside a `for` loop over a shell variable
+  (`for t in ...; do cargo test -p mcp-server --test $t ...; done`) and inside shell functions used for guard
+  checks (`run() { cargo test ...; }`). The routing hook could not read them, and they carry no
+  `[ran remotely]` line.
+- **What they did.** They compiled `mcp-server` and its dependencies into the checkout's `target/` (3.4 GB) and
+  filled `~/.cargo/registry` (329 MB). No compiler was KILLED.
+- **Evidence.**
+  - Both directories were first created at 11:06, and cargo's own usage file was last written at 11:27.
+  - Nothing was compiled here before 11:06. The earlier commands whose output was filtered through `grep` ran
+    remotely: they left nothing here.
+  - Two test homes from those local runs (11:10 and 11:28) were left in my tmp.
+- **What I did.** I found it at 12:53 and deleted all of it: `target/`, `~/.cargo/registry`, `~/.cargo/.global-cache`,
+  `.package-cache*` and the two test homes. All of it was mine. From then on, I typed each cargo command plainly,
+  one per call.
+- **Whether results depend on it.** Every result in "Checks run" comes from MachineStream:
+  - the full workspace test (12:44) is marked `[ran remotely: 430.1 s]`;
+  - fmt, clippy and the timing runs ran after the cleanup;
+  - every guard check whose first run was here was run again remotely, as listed above.
 
 ## Runbook (credentialed steps, not done here)
 
 1. `git push origin fix/hook-deadline-3`
 2. `gh pr create --base main --head fix/hook-deadline-3 --title "fix(hooks): the tool-call hook answers by a deadline of its own; review 2's findings and nits"`,
    with this file's Job 1 / Job 2 sections as the body.
-3. Before merging, drop the commits that add or change `result.md`:
-   `git rebase -i origin/main`, or `git revert` it on the branch.
-4. Merge, then add the CHANGELOG lines to the next release's section.
+3. Before merging, drop the status commits that add or change `result.md`. They are the branch's top commits,
+   so the code head is d8d6e043: `git push --force-with-lease origin d8d6e043:refs/heads/fix/hook-deadline-3`
+   (or, locally, `git reset --hard d8d6e043` and push). Check that `git diff d8d6e043 HEAD --stat` shows only `result.md`.
+4. Merge, then add the CHANGELOG lines above to the next release's section (after 1.0.164).
+5. Optional: the local branch `backup/pre-rebase-1` (the branch before its rebase onto `origin/main`) can be deleted.

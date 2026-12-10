@@ -268,7 +268,6 @@ fn a_line_no_tool_takes_still_answers_by_the_deadline() {
 /// the call goes on. (Past the client's own 5 s the released hook was cut
 /// too, and the call went on as well.)
 #[test]
-#[ignore = "review 3 must-fix M2: a policy block decided past the tool hook's deadline is answered with an allow"]
 fn review3_an_init_gate_block_decided_past_the_deadline_is_the_answer() {
     use sha2::Digest;
     let home = tempfile::tempdir().unwrap();

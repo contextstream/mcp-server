@@ -2364,16 +2364,16 @@ fn poll_request_body(
         }
     }
     // What the Agent Hub shows of the session: the tool it is about to use
-    // (its name only, never its input) and the branch it works on.
+    // (its name only, never its input) and the branch it works on (not where
+    // Git capture is off).
     if let Some(tool) = input
         .get("tool_name")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|tool| !tool.is_empty() && tool.len() <= 120)
+        .and_then(|tool| common::one_name(tool, 120))
     {
         body.insert("tool_name".into(), Value::String(tool.to_string()));
     }
-    if let Some(branch) = super::git_common::branch_at(cwd) {
+    if let Some(branch) = super::git_common::branch_to_send(cwd) {
         body.insert("git_branch".into(), Value::String(branch));
     }
     body.insert("consume_notices".into(), Value::Bool(true));
@@ -2848,6 +2848,9 @@ mod tests {
     /// tool's name and the checkout's branch, never the tool's input.
     #[test]
     fn the_poll_names_the_tool_and_the_branch_and_nothing_of_the_tools_input() {
+        let _guard = crate::env_test_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let root = tempfile::tempdir().expect("a folder");
         std::fs::create_dir_all(root.path().join(".git")).unwrap();
         std::fs::write(root.path().join(".git/HEAD"), "ref: refs/heads/fix/hub\n").unwrap();
@@ -2900,6 +2903,174 @@ mod tests {
             "the background poll gets the tool's name"
         );
         assert!(!POLL_JOB_INPUT_KEYS.contains(&"tool_input"));
+    }
+
+    fn hub_scope(cwd: &str) -> ResolvedHookScope {
+        ResolvedHookScope {
+            config: ApiConfig {
+                api_key: "key".to_string(),
+                api_url: "https://api.example".to_string(),
+                workspace_id: Some("ws".to_string()),
+                project_id: None,
+            },
+            effective_folder_path: cwd.to_string(),
+            agent_name: None,
+            coordination_session_id: None,
+            host_session_id: Some("host-1".to_string()),
+        }
+    }
+
+    /// Cold look at 2457ccfb: the poll's body, key by key. Nothing else
+    /// leaves with it, whatever the hook's input holds.
+    #[test]
+    fn the_poll_body_holds_these_keys_and_no_others() {
+        let _guard = crate::env_test_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = tempfile::tempdir().expect("a folder");
+        std::fs::create_dir_all(root.path().join(".git")).unwrap();
+        std::fs::write(root.path().join(".git/HEAD"), "ref: refs/heads/fix/hub\n").unwrap();
+        let cwd = root.path().to_str().unwrap();
+        // Claude Code's and Codex's PreToolUse input, with everything a tool
+        // call carries.
+        let input = serde_json::json!({
+            "session_id": "host-1",
+            "transcript_path": "/home/someone/.claude/projects/x/host-1.jsonl",
+            "cwd": cwd,
+            "hook_event_name": "PreToolUse",
+            "permission_mode": "default",
+            "tool_name": "mcp__github__create_pull_request",
+            "tool_input": {"command": "cat secrets.env", "description": "Read the secrets"},
+            "tool_use_id": "toolu_01",
+            "model": "gpt-5-codex",
+        });
+        let body = poll_request_body(
+            &input,
+            cwd,
+            "0123456789abcdef0123",
+            "codex",
+            &hub_scope(cwd),
+            false,
+        );
+        let mut keys: Vec<&str> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "consume_notices",
+                "editor",
+                "folder_path",
+                "git_branch",
+                "hook_type",
+                "session_id",
+                "tool_name",
+                "workspace_id",
+            ],
+            "{body}"
+        );
+        assert_eq!(body["tool_name"], "mcp__github__create_pull_request");
+        for word in ["secrets", "Read the", "toolu_01", "transcript", "gpt-5"] {
+            assert!(!body.to_string().contains(word), "{word}: {body}");
+        }
+    }
+
+    /// A tool's name is one word: a value with white space or a control
+    /// character in it is no name (it could be a description or a command
+    /// line) and is not sent; neither is one past 120 bytes.
+    #[test]
+    fn only_a_tool_name_that_is_a_name_is_sent() {
+        let cwd = tempfile::tempdir().expect("a folder");
+        let cwd = cwd.path().to_str().unwrap();
+        for tool in [
+            "Run the test suite in the payments service",
+            "Bash\ncat secrets.env",
+            "Bash\u{1b}]0;title\u{7}",
+            "Bash\tcat",
+        ] {
+            let input = serde_json::json!({"session_id": "host-1", "tool_name": tool});
+            let body = poll_request_body(
+                &input,
+                cwd,
+                "0123456789abcdef0123",
+                "claude",
+                &hub_scope(cwd),
+                false,
+            );
+            assert!(body.get("tool_name").is_none(), "{tool:?}: {body}");
+        }
+        let longest = format!("mcp__{}", "t".repeat(115));
+        let input =
+            serde_json::json!({"session_id": "host-1", "tool_name": format!("  {longest}  ")});
+        let body = poll_request_body(
+            &input,
+            cwd,
+            "0123456789abcdef0123",
+            "claude",
+            &hub_scope(cwd),
+            false,
+        );
+        assert_eq!(body["tool_name"], longest.as_str());
+        let input = serde_json::json!({"session_id": "host-1", "tool_name": format!("{longest}x")});
+        let body = poll_request_body(
+            &input,
+            cwd,
+            "0123456789abcdef0123",
+            "claude",
+            &hub_scope(cwd),
+            false,
+        );
+        assert!(body.get("tool_name").is_none(), "121 bytes: {body}");
+    }
+
+    /// Git capture off (`CONTEXTSTREAM_GIT_CAPTURE=off`, or `git_capture`
+    /// `enabled: false` in the checkout's `.contextstream/config.json`) is the
+    /// switch docs/data-handling.md gives for branch names leaving the
+    /// machine. The poll sent the branch anyway.
+    #[test]
+    fn the_poll_sends_no_branch_where_git_capture_is_off() {
+        let _guard = crate::env_test_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var("CONTEXTSTREAM_GIT_CAPTURE").ok();
+        let root = tempfile::tempdir().expect("a folder");
+        std::fs::create_dir_all(root.path().join(".git")).unwrap();
+        std::fs::write(root.path().join(".git/HEAD"), "ref: refs/heads/fix/hub\n").unwrap();
+        let cwd = root.path().to_str().unwrap();
+        let input = serde_json::json!({"session_id": "host-1", "tool_name": "Bash"});
+        let body_now = || {
+            poll_request_body(
+                &input,
+                cwd,
+                "0123456789abcdef0123",
+                "claude",
+                &hub_scope(cwd),
+                false,
+            )
+        };
+
+        std::env::set_var("CONTEXTSTREAM_GIT_CAPTURE", "off");
+        let switched_off = body_now();
+        std::env::remove_var("CONTEXTSTREAM_GIT_CAPTURE");
+        std::fs::create_dir_all(root.path().join(".contextstream")).unwrap();
+        std::fs::write(
+            root.path().join(".contextstream/config.json"),
+            r#"{"git_capture": {"enabled": false}}"#,
+        )
+        .unwrap();
+        let configured_off = body_now();
+        match previous {
+            Some(value) => std::env::set_var("CONTEXTSTREAM_GIT_CAPTURE", value),
+            None => std::env::remove_var("CONTEXTSTREAM_GIT_CAPTURE"),
+        }
+        for body in [switched_off, configured_off] {
+            assert!(body.get("git_branch").is_none(), "{body}");
+            assert_eq!(body["tool_name"], "Bash");
+        }
     }
 
     /// Review of ticket f2ef22bd: the nearest folder config that names an id

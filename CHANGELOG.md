@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.163
+
+- **Hooks no longer force their state files to disk, so a busy disk no longer makes Claude Code report that a hook timed out.** Every prompt and tool call made a hook write several small state files under `~/.contextstream`, each with an fsync. On a disk busy with other work one such write could take seconds, and Claude Code showed `UserPromptSubmit hook ... timed out after 5s`. The files are still replaced whole (a copy is written and renamed over the old one), without the fsync, and reading the init gate no longer rewrites the shared state file on every tool call.
+  - What this gives up: after a power cut or a crash of the machine, a session's live-run note or a transcript that was not sent yet can be lost. A state file such a crash left empty or cut short is treated as no state and written over.
+- **The prompt hook and the tool-call poll now send the checkout's branch name, and the poll the tool's name, for the Agent Hub.** The branch is the one checked out in the session's working folder, read from `.git/HEAD` (no git process; nothing is sent for a detached HEAD). The poll also sends the name of the tool the session is about to use: its name only, never its input. Workspace members who can read the project see both in the Agent Hub.
+  - To keep the branch name on your machine: `CONTEXTSTREAM_GIT_CAPTURE=off`, or `"git_capture": {"enabled": false}` in `.contextstream/config.json`. `CONTEXTSTREAM_MID_RUN_NOTICES=0` stops the poll, and with it the tool name.
+  - A `HEAD` or `.git` file that is not a small regular file is never read, and a name with whitespace or control characters, or longer than 200 bytes for a branch and 120 for a tool, is not sent.
+
 ## 1.0.162
 
 - **The setup wizard's Remote checks step says what you get, one recorded number, the price and where to change it.** The step now reads "Your agent's builds, tests and type checks run on a machine kept for your account, not on this one." Under it are one recorded run with its date ("Recorded December 5, 2026: four agents each ran cargo check on Ruff (49 crates) at the same time, with an edit of their own. The last finished in 13.78 s."), `Watch it run: https://contextstream.io/machinestream`, the price as the service gives it, your credits, and "Change it any time: contextstream-mcp remote-checks off, or Settings → Profile in the app." It no longer promises "a fraction of the time".

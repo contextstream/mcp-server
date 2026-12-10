@@ -3414,19 +3414,28 @@ pub async fn handle() -> Result<()> {
     // ContextStream search; blocking CS tools would create a circular block.
     if is_contextstream_call {
         let action = contextstream_action_name.clone();
+        // A reminder shown once per session is claimed once the answer that
+        // shows it is printed.
+        let mut told: Vec<Record> = Vec::new();
         let nudge = contextstream_surface_nudge(
             &editor,
             &normalized_contextstream_tool,
             &action,
             &tool_input,
         )
-        .filter(|_| {
-            surface_nudge_once_token(&normalized_contextstream_tool, &action).is_none_or(|token| {
-                super::mid_run_notices::claim_once_per_session(&input, &cwd, token)
-            })
+        .and_then(|msg| {
+            match surface_nudge_once_token(&normalized_contextstream_tool, &action) {
+                None => Some(msg),
+                Some(token) => {
+                    told.push(super::mid_run_notices::once_per_session_claim(
+                        &input, &cwd, token,
+                    )?);
+                    Some(msg)
+                }
+            }
         });
         if let Some(msg) = nudge {
-            emit(HookDecision::AllowWithContext(msg))?;
+            emit_telling(HookDecision::AllowWithContext(msg), told)?;
         } else {
             emit(HookDecision::Allow)?;
         }
@@ -3499,6 +3508,8 @@ pub async fn handle() -> Result<()> {
         .map(|a| a.agent_type.eq_ignore_ascii_case("explore"))
         .unwrap_or(false);
 
+    // What the answer tells that it records once printed.
+    let mut told: Vec<Record> = Vec::new();
     let decision = match tool_lower.as_str() {
         // Claude Code tools
         "glob" => {
@@ -3760,7 +3771,13 @@ pub async fn handle() -> Result<()> {
             )
             .await
             {
-                Some(card) => HookDecision::AllowWithContext(card),
+                Some(turn) => {
+                    told.push(turn.claim);
+                    match turn.card {
+                        Some(card) => HookDecision::AllowWithContext(card),
+                        None => HookDecision::Allow,
+                    }
+                }
                 None => HookDecision::Allow,
             }
         }
@@ -3863,7 +3880,7 @@ pub async fn handle() -> Result<()> {
         }
     }
 
-    emit(decision)?;
+    emit_telling(decision, told)?;
     Ok(())
 }
 

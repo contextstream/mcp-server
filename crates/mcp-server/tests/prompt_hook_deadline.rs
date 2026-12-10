@@ -2097,3 +2097,82 @@ fn the_prompts_state_files_sweep_their_own_old_leftover_copies() {
         "fresh copies were removed: {removed:#?}"
     );
 }
+
+/// Run the hook `name` the way a client whose machine was slow to start it
+/// does: the process begins, and only 1.5 s later is the hook's program
+/// running (here a shell that sleeps, then becomes the hook; on a busy
+/// machine, exec and the binary's page-in). The time until stdout closes
+/// (the answer is out), and what was printed.
+#[cfg(target_os = "linux")]
+fn late_hook(
+    home: &Path,
+    cwd: &Path,
+    api_url: &str,
+    env: &[(&str, &str)],
+    name: &str,
+    input: &Value,
+) -> (String, Duration) {
+    let mut command = Command::new("sh");
+    command
+        .args([
+            "-c",
+            "sleep 1.5; exec \"$0\" \"$@\"",
+            env!("CARGO_BIN_EXE_contextstream-mcp"),
+            "hook",
+            name,
+            "--contextstream-managed-hook=v1",
+        ])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+        .env("CONTEXTSTREAM_WATCH", "0")
+        .env("CONTEXTSTREAM_API_URL", api_url)
+        .env("CONTEXTSTREAM_API_KEY", "loopback-test-key")
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().unwrap();
+    let started = Instant::now();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    let mut text = String::new();
+    let _ = child.stdout.take().unwrap().read_to_string(&mut text);
+    let took = started.elapsed();
+    let _ = child.kill();
+    let _ = child.wait();
+    (text, took)
+}
+
+/// Review 2's nit: the deadline counted from `handle()`, after exec, the
+/// binary's page-in, the command line and the runtime. On a stalled disk
+/// those take seconds, and none of it was counted: the answer came that
+/// much past the deadline, and the client's 5 s. The deadline counts from
+/// the process's start.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_prompt_hooks_deadline_counts_from_its_process_start() {
+    let home = tempfile::tempdir().unwrap();
+    let api_url = silent_api();
+    let (printed, took) = late_hook(
+        home.path(),
+        home.path(),
+        &api_url,
+        &[("CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS", "2000")],
+        "user-prompt-submit",
+        &claude_prompt(home.path(), "late-session"),
+    );
+    assert_eq!(printed.trim(), "{}", "the hook printed {printed:?}");
+    assert!(
+        took < Duration::from_millis(2_500),
+        "the answer came {took:?} after the process began, past its 2 s deadline"
+    );
+}

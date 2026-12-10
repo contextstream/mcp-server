@@ -270,6 +270,32 @@ fn end_now() -> ! {
 const RECORD_TIME: Duration = Duration::from_millis(500);
 const PROCESS_END_LIMIT: Duration = Duration::from_millis(4_750);
 
+/// Whether this system reads when a hook's process began
+/// ([`process_started`]): Linux. On macOS and Windows (and any other
+/// system) the clock starts at `main`, and what came before it (exec, the
+/// binary's page-in, a first run's malware scan: seconds on a busy machine)
+/// is not counted.
+pub(crate) const START_IS_READ: bool = cfg!(target_os = "linux");
+
+/// How much shorter a hook's default budget is where its process's start
+/// is not read ([`START_IS_READ`]). With the tool and prompt hooks' 3 s, the
+/// answer is printed by the client's 5 s after up to 2 s before `main` where
+/// the start is read, and after up to 3 s (the process ends after up to
+/// 2.5 s) where it is not and the budget is 2 s.
+pub(crate) const UNSEEN_START_MARGIN: Duration = Duration::from_millis(1_000);
+
+/// A hook's default `budget` on a system that reads its process's start
+/// (`start_is_read`, [`START_IS_READ`]), or that much less
+/// [`UNSEEN_START_MARGIN`] where its deadline counts from `main`. A budget
+/// the person sets is theirs, and is not shortened.
+pub(crate) const fn default_budget(budget: Duration, start_is_read: bool) -> Duration {
+    if start_is_read {
+        budget
+    } else {
+        budget.saturating_sub(UNSEEN_START_MARGIN)
+    }
+}
+
 /// When this process began, for the hooks' deadlines: a client's time limit
 /// runs from when it started the hook, and exec, the binary's page-in, the
 /// command line and the runtime come before any handler runs (seconds, on a
@@ -389,6 +415,28 @@ mod tests {
             None
         );
         assert_eq!(age_from_stat("4242 (hook) S 1", 100, Duration::ZERO), None);
+    }
+
+    #[test]
+    fn a_default_budget_is_shorter_where_the_process_start_is_not_read() {
+        assert_eq!(
+            default_budget(Duration::from_secs(3), true),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            default_budget(Duration::from_secs(3), false),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            default_budget(Duration::from_secs(12), false),
+            Duration::from_secs(11)
+        );
+        assert_eq!(
+            default_budget(Duration::from_millis(400), false),
+            Duration::ZERO
+        );
+        // The start is read on Linux alone ([`process_age`]).
+        assert_eq!(START_IS_READ, cfg!(target_os = "linux"));
     }
 
     // The end of a process whose answer the deadline took. Each case runs

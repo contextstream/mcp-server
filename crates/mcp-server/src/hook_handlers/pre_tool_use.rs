@@ -2628,23 +2628,28 @@ impl ToolDeadline<'_> {
 /// lets a line the routing hands away run as typed. Those decisions wait as
 /// the released hook did, past the deadline if the disk is that slow.
 /// `CONTEXTSTREAM_PRE_TOOL_HOOK_BUDGET_MS` changes it, within 500 to 4500.
+/// Where the process's start is not read (macOS, Windows) the default is
+/// 2 s ([`answer::default_budget`]).
 const PRE_TOOL_HOOK_BUDGET: Duration = Duration::from_millis(3_000);
 const PRE_TOOL_HOOK_BUDGET_ENV: &str = "CONTEXTSTREAM_PRE_TOOL_HOOK_BUDGET_MS";
 const MIN_PRE_TOOL_HOOK_BUDGET_MS: u64 = 500;
 const MAX_PRE_TOOL_HOOK_BUDGET_MS: u64 = 4_500;
 
 fn pre_tool_hook_budget() -> Duration {
-    pre_tool_hook_budget_from(std::env::var(PRE_TOOL_HOOK_BUDGET_ENV).ok().as_deref())
+    pre_tool_hook_budget_from(
+        std::env::var(PRE_TOOL_HOOK_BUDGET_ENV).ok().as_deref(),
+        answer::START_IS_READ,
+    )
 }
 
-fn pre_tool_hook_budget_from(raw: Option<&str>) -> Duration {
+fn pre_tool_hook_budget_from(raw: Option<&str>, start_is_read: bool) -> Duration {
     raw.and_then(|raw| raw.trim().parse::<u64>().ok())
         .map(|ms| {
             Duration::from_millis(
                 ms.clamp(MIN_PRE_TOOL_HOOK_BUDGET_MS, MAX_PRE_TOOL_HOOK_BUDGET_MS),
             )
         })
-        .unwrap_or(PRE_TOOL_HOOK_BUDGET)
+        .unwrap_or(answer::default_budget(PRE_TOOL_HOOK_BUDGET, start_is_read))
 }
 
 /// Whether the client stops the tool-call hook at a time limit of its own:
@@ -4321,21 +4326,42 @@ mod tests {
 
     #[test]
     fn the_tool_hook_budget_is_three_seconds_unless_set_within_its_bounds() {
-        assert_eq!(pre_tool_hook_budget_from(None), Duration::from_secs(3));
         assert_eq!(
-            pre_tool_hook_budget_from(Some("not a number")),
+            pre_tool_hook_budget_from(None, true),
             Duration::from_secs(3)
         );
         assert_eq!(
-            pre_tool_hook_budget_from(Some(" 1200 ")),
+            pre_tool_hook_budget_from(Some("not a number"), true),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            pre_tool_hook_budget_from(Some(" 1200 "), true),
             Duration::from_millis(1_200)
         );
         assert_eq!(
-            pre_tool_hook_budget_from(Some("10")),
+            pre_tool_hook_budget_from(Some("10"), true),
             Duration::from_millis(500)
         );
         assert_eq!(
-            pre_tool_hook_budget_from(Some("60000")),
+            pre_tool_hook_budget_from(Some("60000"), true),
+            Duration::from_millis(4_500)
+        );
+        // Where the process's start is not read, the default is a second
+        // shorter; a budget that is set is kept.
+        assert_eq!(
+            pre_tool_hook_budget_from(None, false),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            pre_tool_hook_budget_from(Some("not a number"), false),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            pre_tool_hook_budget_from(Some(" 1200 "), false),
+            Duration::from_millis(1_200)
+        );
+        assert_eq!(
+            pre_tool_hook_budget_from(Some("60000"), false),
             Duration::from_millis(4_500)
         );
     }

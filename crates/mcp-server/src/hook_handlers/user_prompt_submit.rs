@@ -31,22 +31,26 @@ use super::HookOutput;
 /// version of its answer it published last, see `super::answer`), or the
 /// editor's empty answer when it had nothing, and ends; what it did not print
 /// is not recorded as shown. `CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS` changes it,
-/// within 500 to 4500.
+/// within 500 to 4500. Where the process's start is not read (macOS,
+/// Windows) the default is 2 s ([`answer::default_budget`]).
 const PROMPT_HOOK_BUDGET: Duration = Duration::from_millis(3_000);
 const PROMPT_HOOK_BUDGET_ENV: &str = "CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS";
 const MIN_PROMPT_HOOK_BUDGET_MS: u64 = 500;
 const MAX_PROMPT_HOOK_BUDGET_MS: u64 = 4_500;
 
 fn prompt_hook_budget() -> Duration {
-    prompt_hook_budget_from(std::env::var(PROMPT_HOOK_BUDGET_ENV).ok().as_deref())
+    prompt_hook_budget_from(
+        std::env::var(PROMPT_HOOK_BUDGET_ENV).ok().as_deref(),
+        answer::START_IS_READ,
+    )
 }
 
-fn prompt_hook_budget_from(raw: Option<&str>) -> Duration {
+fn prompt_hook_budget_from(raw: Option<&str>, start_is_read: bool) -> Duration {
     raw.and_then(|raw| raw.trim().parse::<u64>().ok())
         .map(|ms| {
             Duration::from_millis(ms.clamp(MIN_PROMPT_HOOK_BUDGET_MS, MAX_PROMPT_HOOK_BUDGET_MS))
         })
-        .unwrap_or(PROMPT_HOOK_BUDGET)
+        .unwrap_or(answer::default_budget(PROMPT_HOOK_BUDGET, start_is_read))
 }
 
 /// Whether the editor stops the prompt hook at a time limit of its own:
@@ -1432,22 +1436,33 @@ mod tests {
 
     #[test]
     fn the_prompt_hooks_deadline_stays_inside_claude_codes_five_seconds() {
-        assert_eq!(prompt_hook_budget_from(None), Duration::from_secs(3));
+        assert_eq!(prompt_hook_budget_from(None, true), Duration::from_secs(3));
         assert_eq!(
-            prompt_hook_budget_from(Some("soon")),
+            prompt_hook_budget_from(Some("soon"), true),
             Duration::from_secs(3)
         );
         assert_eq!(
-            prompt_hook_budget_from(Some(" 1200 ")),
+            prompt_hook_budget_from(Some(" 1200 "), true),
             Duration::from_millis(1200)
         );
         assert_eq!(
-            prompt_hook_budget_from(Some("60000")),
+            prompt_hook_budget_from(Some("60000"), true),
             Duration::from_millis(4500)
         );
         assert_eq!(
-            prompt_hook_budget_from(Some("0")),
+            prompt_hook_budget_from(Some("0"), true),
             Duration::from_millis(500)
+        );
+        // Where the process's start is not read, the default is a second
+        // shorter; a budget that is set is kept.
+        assert_eq!(prompt_hook_budget_from(None, false), Duration::from_secs(2));
+        assert_eq!(
+            prompt_hook_budget_from(Some("soon"), false),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            prompt_hook_budget_from(Some(" 1200 "), false),
+            Duration::from_millis(1200)
         );
         // Every budget leaves the waits most of it.
         assert_eq!(answer_margin(Duration::from_secs(3)), ANSWER_MARGIN);

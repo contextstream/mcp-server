@@ -718,6 +718,22 @@ pub fn editor_hooks_disabled() -> bool {
         })
 }
 
+/// Note when this process began, for the hooks' deadlines
+/// ([`answer::process_started`]): `main` calls it first thing, so where the
+/// system's own record of the start cannot be read, the clock starts there
+/// and not when a handler runs.
+pub fn note_process_start() {
+    let _ = answer::process_started();
+}
+
+/// The hook's own thread is done and the process is about to end (`main`,
+/// with the hook's result). A deadline that took the hook's answer ends the
+/// process itself once that answer is printed and recorded, and this waits
+/// for it; one that has not taken it by now never does ([`answer::hook_done`]).
+pub fn hook_done() {
+    answer::hook_done();
+}
+
 /// Dispatch a hook by name.
 pub async fn dispatch_hook(name: &str) -> Result<()> {
     // Not an editor hook: Claude Code runs it when it connects to the hosted

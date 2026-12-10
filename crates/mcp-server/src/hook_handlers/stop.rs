@@ -5,7 +5,7 @@
 //! transcripts are enabled, appends the final assistant reply to the session's
 //! transcript so saved sessions hold both prompts and replies.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::Value;
@@ -23,7 +23,8 @@ use super::{read_stdin_json, write_stdout_json, HookOutput};
 /// at its deadline it answers `{}` and ends, and what it had not sent waits
 /// for the next hook (the transcript's queue) or is not sent (the checkpoint).
 /// `CONTEXTSTREAM_STOP_HOOK_BUDGET_MS` changes it, within 1000 to the
-/// client's own.
+/// client's own. Where the process's start is not read (macOS, Windows) the
+/// defaults are a second shorter ([`answer::default_budget`]).
 const STOP_HOOK_BUDGET: Duration = Duration::from_millis(12_000);
 const CURSOR_STOP_HOOK_BUDGET: Duration = Duration::from_millis(7_000);
 const STOP_HOOK_BUDGET_ENV: &str = "CONTEXTSTREAM_STOP_HOOK_BUDGET_MS";
@@ -36,7 +37,7 @@ const COACHING_LOCK_WAIT: Duration = Duration::from_secs(1);
 /// The Stop hook's budget for this client, `None` for one that stops it at
 /// no limit setup knows of: Codex runs no Stop hook of ours (its turns
 /// reach `codex-notify`), and other clients are given none.
-fn stop_hook_budget(input: &Value, raw: Option<&str>) -> Option<Duration> {
+fn stop_hook_budget(input: &Value, raw: Option<&str>, start_is_read: bool) -> Option<Duration> {
     let most = if super::input_is_codex(input) {
         return None;
     } else if super::input_is_cursor(input) {
@@ -49,7 +50,7 @@ fn stop_hook_budget(input: &Value, raw: Option<&str>) -> Option<Duration> {
     Some(
         raw.and_then(|raw| raw.trim().parse::<u64>().ok())
             .map(|ms| Duration::from_millis(ms.max(MIN_STOP_HOOK_BUDGET_MS)).min(most))
-            .unwrap_or(most),
+            .unwrap_or(answer::default_budget(most, start_is_read)),
     )
 }
 
@@ -63,11 +64,13 @@ pub async fn handle() -> Result<()> {
         return Ok(());
     }
 
-    let started = Instant::now();
+    let started = answer::process_started();
     let input = read_stdin_json()?;
-    if let Some(budget) =
-        stop_hook_budget(&input, std::env::var(STOP_HOOK_BUDGET_ENV).ok().as_deref())
-    {
+    if let Some(budget) = stop_hook_budget(
+        &input,
+        std::env::var(STOP_HOOK_BUDGET_ENV).ok().as_deref(),
+        answer::START_IS_READ,
+    ) {
         let deadline = started + budget;
         answer::publish(empty_answer());
         answer::answer_by(deadline, deadline + STOP_END_AFTER_DEADLINE);
@@ -203,31 +206,46 @@ mod tests {
             "session_id": "s", "turn_id": "t", "model": "gpt-6.1-sol", "hook_event_name": "Stop"
         });
         assert_eq!(
-            stop_hook_budget(&claude, None),
+            stop_hook_budget(&claude, None, true),
             Some(Duration::from_secs(12))
         );
         assert_eq!(
-            stop_hook_budget(&cursor, None),
+            stop_hook_budget(&cursor, None, true),
             Some(Duration::from_secs(7))
         );
-        assert_eq!(stop_hook_budget(&codex, None), None);
-        assert_eq!(stop_hook_budget(&serde_json::json!({}), None), None);
+        assert_eq!(stop_hook_budget(&codex, None, true), None);
+        assert_eq!(stop_hook_budget(&serde_json::json!({}), None, true), None);
         assert_eq!(
-            stop_hook_budget(&claude, Some(" 1500 ")),
+            stop_hook_budget(&claude, Some(" 1500 "), true),
             Some(Duration::from_millis(1500))
         );
         assert_eq!(
-            stop_hook_budget(&claude, Some("0")),
+            stop_hook_budget(&claude, Some("0"), true),
             Some(Duration::from_secs(1))
         );
         assert_eq!(
-            stop_hook_budget(&cursor, Some("60000")),
+            stop_hook_budget(&cursor, Some("60000"), true),
             Some(Duration::from_secs(7))
         );
         assert_eq!(
-            stop_hook_budget(&claude, Some("soon")),
+            stop_hook_budget(&claude, Some("soon"), true),
             Some(Duration::from_secs(12))
         );
+        // Where the process's start is not read, each default is a second
+        // shorter; a budget that is set is kept.
+        assert_eq!(
+            stop_hook_budget(&claude, None, false),
+            Some(Duration::from_secs(11))
+        );
+        assert_eq!(
+            stop_hook_budget(&cursor, None, false),
+            Some(Duration::from_secs(6))
+        );
+        assert_eq!(
+            stop_hook_budget(&cursor, Some("60000"), false),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(stop_hook_budget(&codex, None, false), None);
     }
 
     const MULTI_BYTE_CHARS: [&str; 3] = ["\u{1F600}", "\u{4E16}", "\u{E9}"];

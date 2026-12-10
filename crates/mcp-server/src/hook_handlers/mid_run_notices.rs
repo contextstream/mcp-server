@@ -44,6 +44,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+use super::answer::{Record, RECORD_LOCK_WAIT};
 use super::common::{self, ApiConfig};
 use super::durable_capture::{
     plain_session_id, session_api_session_id, session_primary_scope, sha256_hex, state_dir,
@@ -114,6 +115,11 @@ pub(crate) struct MidRunSessionState {
     /// Rendered notices fetched by a background poll, waiting for a hook.
     #[serde(default)]
     pub pending: Vec<String>,
+    /// Notices a hook took to show and has not printed yet
+    /// ([`notice_to_show`]). Each goes back to `pending` once that hook's
+    /// process has ended without printing it, or after [`NOTICE_LEND_LIMIT`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lent: Vec<LentNotice>,
     /// When the prompt hook last delivered its standing text in full. Zero:
     /// the next prompt is delivered in full (a new session, or one whose
     /// context was just compacted).
@@ -171,6 +177,66 @@ pub(crate) struct MidRunSessionState {
     pub self_authored_titles: Vec<String>,
     #[serde(default)]
     pub updated_at: String,
+}
+
+/// A notice a hook took to show and has not printed yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LentNotice {
+    pub notice: String,
+    /// The process of the hook that took it.
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub at_unix_ms: u64,
+}
+
+/// How long a notice stays lent to a hook that is still running: past the
+/// 5 s any client gives a hook ahead of a tool call, with room to spare.
+const NOTICE_LEND_LIMIT: Duration = Duration::from_secs(30);
+
+/// Whether a lent notice goes back to `pending`: its hook's process has
+/// ended without printing it, or it was lent too long ago.
+fn lent_notice_is_back(lent: &LentNotice, now_ms: u64) -> bool {
+    now_ms.saturating_sub(lent.at_unix_ms) >= NOTICE_LEND_LIMIT.as_millis() as u64
+        || !process_is_running(lent.pid)
+}
+
+#[cfg(unix)]
+fn process_is_running(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 sends nothing; it only asks whether `pid` exists.
+    let asked = unsafe { libc::kill(pid, 0) };
+    asked == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn process_is_running(_pid: u32) -> bool {
+    true
+}
+
+/// Put the notices whose hook ended without printing them back in front of
+/// `pending`, ahead of the ones fetched since.
+fn take_back_unprinted(entry: &mut MidRunSessionState, now_ms: u64) {
+    if !entry
+        .lent
+        .iter()
+        .any(|lent| lent_notice_is_back(lent, now_ms))
+    {
+        return;
+    }
+    let (back, still_lent): (Vec<_>, Vec<_>) = std::mem::take(&mut entry.lent)
+        .into_iter()
+        .partition(|lent| lent_notice_is_back(lent, now_ms));
+    entry.lent = still_lent;
+    let mut pending: Vec<String> = back.into_iter().map(|lent| lent.notice).collect();
+    pending.retain(|notice| !entry.pending.contains(notice));
+    pending.append(&mut entry.pending);
+    entry.pending = pending;
 }
 
 /// A run the session reported with `progress`.
@@ -363,6 +429,48 @@ pub(crate) fn claim_once_per_session(input: &Value, cwd: &str, token: &str) -> b
         return false;
     }
     update_session_entry_for_hook(input, &key, |entry| claim_once(entry, token)).unwrap_or(false)
+}
+
+/// [`claim_once_per_session`] for a hook that prints its answer later: the
+/// claim of `token`, to make once the answer that shows the reminder is
+/// printed. `None`, and the reminder not shown, when this session had it
+/// shown already, or when its state cannot be written (without a record the
+/// reminder would come back with every call). Read without the lock: two
+/// calls at the same moment can both show it, and one not printed is shown
+/// with a later call.
+pub(crate) fn once_per_session_claim(input: &Value, cwd: &str, token: &str) -> Option<Record> {
+    let key = session_state_key(input, cwd);
+    if read_session_entry_fast(&key)
+        .is_some_and(|entry| entry.shown_once.iter().any(|t| t == token))
+    {
+        return None;
+    }
+    if !session_state_can_be_written(&key) {
+        return None;
+    }
+    let token = token.to_string();
+    Some(std::sync::Arc::new(move || {
+        let _ = update_session_entry_within(&key, Some(RECORD_LOCK_WAIT), |entry| {
+            claim_once(entry, &token)
+        });
+    }))
+}
+
+/// Whether the session's state can be written: its folder and its lock file
+/// can be made (as an update of the state makes them).
+fn session_state_can_be_written(key: &str) -> bool {
+    let Some(path) = session_path(key) else {
+        return false;
+    };
+    path.parent()
+        .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+        && std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))
+            .is_ok()
 }
 
 fn claim_once(entry: &mut MidRunSessionState, token: &str) -> bool {
@@ -1646,10 +1754,6 @@ impl StandingState {
     }
 }
 
-/// How old a leftover copy of a session's state must be before the session
-/// removes it ([`durable_capture::remove_leftover_copies`]).
-const LEFTOVER_COPY_AGE: Duration = Duration::from_secs(60 * 60);
-
 /// What [`plan_prompt_standing_text`] showed, to record once it is printed.
 #[derive(Debug, Clone)]
 pub(crate) struct StandingRecord {
@@ -1682,7 +1786,10 @@ impl StandingRecord {
             if self.new_window {
                 // Under the session's lock no writer of its state is between
                 // its copy and its rename: a copy an hour old was left.
-                super::durable_capture::remove_leftover_copies(&self.path, LEFTOVER_COPY_AGE);
+                super::durable_capture::remove_leftover_copies(
+                    &self.path,
+                    super::durable_capture::LEFTOVER_COPY_AGE,
+                );
             }
             true
         };
@@ -2280,6 +2387,7 @@ fn claim_for_hook(
     interval_ms: u64,
     cwd: &str,
 ) -> (Vec<String>, bool, bool) {
+    take_back_unprinted(entry, now_ms);
     let notices = std::mem::take(&mut entry.pending);
     let start_poll = poll_is_due(entry, now_ms, interval_ms);
     let first_poll = start_poll && !entry.checked_in_summary;
@@ -2305,10 +2413,8 @@ pub(crate) fn notice_for_hook(input: &Value, cwd: &str, editor: &str) -> Option<
     let key = session_state_key(input, cwd);
     let now_ms = now_unix_ms();
     let interval_ms = poll_interval_ms();
-    if let Some(entry) = read_session_entry_fast(&key) {
-        if entry.pending.is_empty() && !poll_is_due(&entry, now_ms, interval_ms) {
-            return None;
-        }
+    if nothing_for_hook(&key, now_ms, interval_ms) {
+        return None;
     }
     // A state another process holds past the hook's wait shows nothing now:
     // what waits stays for the next hook.
@@ -2319,6 +2425,72 @@ pub(crate) fn notice_for_hook(input: &Value, cwd: &str, editor: &str) -> Option<
         start_background_poll(input, cwd, &key, editor, first_poll);
     }
     (!notices.is_empty()).then(|| notices.join("\n\n"))
+}
+
+/// Whether a read of the session's state, without its lock, finds nothing
+/// for a hook to show or start: no notice waits, none comes back from a hook
+/// that ended without printing it, and no poll is due.
+fn nothing_for_hook(key: &str, now_ms: u64, interval_ms: u64) -> bool {
+    read_session_entry_fast(key).is_some_and(|entry| {
+        entry.pending.is_empty()
+            && !entry
+                .lent
+                .iter()
+                .any(|lent| lent_notice_is_back(lent, now_ms))
+            && !poll_is_due(&entry, now_ms, interval_ms)
+    })
+}
+
+/// A notice a hook took to show, lent to it until its answer is printed.
+pub(crate) struct NoticeToShow {
+    pub text: String,
+    /// Made once the answer that carries the notice is printed: the notice
+    /// is no longer lent, it was shown. A hook that ends without printing
+    /// it leaves it lent, and a later hook shows it.
+    pub printed: Record,
+}
+
+/// [`notice_for_hook`] for a hook that prints its answer later (the
+/// tool-call hook): the notices it takes stay in the session's state, lent
+/// to this process, until the answer that carries them is printed
+/// ([`NoticeToShow::printed`]). Another hook in the meantime does not show
+/// them; once this process has ended without printing them, a later one
+/// does.
+pub(crate) fn notice_to_show(input: &Value, cwd: &str, editor: &str) -> Option<NoticeToShow> {
+    if !mid_run_notices_enabled() {
+        return None;
+    }
+    let key = session_state_key(input, cwd);
+    let now_ms = now_unix_ms();
+    let interval_ms = poll_interval_ms();
+    if nothing_for_hook(&key, now_ms, interval_ms) {
+        return None;
+    }
+    let pid = std::process::id();
+    let (notices, start_poll, first_poll) = update_session_entry_for_hook(input, &key, |entry| {
+        let claimed = claim_for_hook(entry, now_ms, interval_ms, cwd);
+        entry.lent.extend(claimed.0.iter().map(|notice| LentNotice {
+            notice: notice.clone(),
+            pid,
+            at_unix_ms: now_ms,
+        }));
+        claimed
+    })?;
+    if start_poll {
+        start_background_poll(input, cwd, &key, editor, first_poll);
+    }
+    if notices.is_empty() {
+        return None;
+    }
+    let text = notices.join("\n\n");
+    let printed: Record = std::sync::Arc::new(move || {
+        let _ = update_session_entry_within(&key, Some(RECORD_LOCK_WAIT), |entry| {
+            entry.lent.retain(|lent| {
+                !(lent.pid == pid && lent.at_unix_ms == now_ms && notices.contains(&lent.notice))
+            });
+        });
+    });
+    Some(NoticeToShow { text, printed })
 }
 
 fn poll_request_body(
@@ -3295,6 +3467,51 @@ mod tests {
         assert!(start && !first);
     }
 
+    /// A notice lent to a hook that is still running is not shown by
+    /// another hook (parallel tool calls each run the hook); once that
+    /// hook's process has ended without printing it, or it was lent past
+    /// the limit, the next hook takes it, ahead of notices fetched since.
+    #[cfg(unix)]
+    #[test]
+    fn a_lent_notice_comes_back_only_from_a_hook_that_ended_without_printing_it() {
+        let running = std::process::id();
+        let ended = {
+            let mut child = std::process::Command::new("true").spawn().unwrap();
+            let pid = child.id();
+            child.wait().unwrap();
+            pid
+        };
+        let lent = |notice: &str, pid: u32, at_unix_ms: u64| LentNotice {
+            notice: notice.to_string(),
+            pid,
+            at_unix_ms,
+        };
+        let now = now_unix_ms();
+        let mut entry = MidRunSessionState {
+            last_poll_unix_ms: now,
+            pending: vec!["newer".into()],
+            lent: vec![lent("in a running hook", running, now)],
+            ..Default::default()
+        };
+        let (notices, _, _) = claim_for_hook(&mut entry, now, 35_000, "/w");
+        assert_eq!(notices, vec!["newer".to_string()]);
+        assert_eq!(entry.lent, vec![lent("in a running hook", running, now)]);
+
+        entry.lent.push(lent("from an ended hook", ended, now));
+        entry.pending.push("newest".into());
+        let (notices, _, _) = claim_for_hook(&mut entry, now, 35_000, "/w");
+        assert_eq!(
+            notices,
+            vec!["from an ended hook".to_string(), "newest".to_string()]
+        );
+        assert_eq!(entry.lent, vec![lent("in a running hook", running, now)]);
+
+        let later = now + NOTICE_LEND_LIMIT.as_millis() as u64;
+        let (notices, _, _) = claim_for_hook(&mut entry, later, 35_000, "/w");
+        assert_eq!(notices, vec!["in a running hook".to_string()]);
+        assert!(entry.lent.is_empty());
+    }
+
     #[test]
     fn notices_a_tool_result_showed_are_found_anywhere_in_it() {
         let response = serde_json::json!([{
@@ -4262,6 +4479,27 @@ mod tests {
             // Another session has its own record.
             let other = serde_json::json!({"session_id": "once-session-b"});
             assert!(claim_once_per_session(&other, "/repo", token));
+        });
+    }
+
+    /// A hook that prints later gets the claim to make once it has printed
+    /// the reminder; until it is made the reminder is still unclaimed. A
+    /// session whose state cannot be written is not shown the reminder (it
+    /// would come back with every call), as the released claim did.
+    #[test]
+    fn a_once_per_session_claim_is_made_only_by_its_record() {
+        with_temp_home(|| {
+            let input = serde_json::json!({"session_id": "once-later"});
+            let token = "pre-tool-nudge:skill:share";
+            let claim = once_per_session_claim(&input, "/repo", token).expect("unclaimed");
+            assert!(once_per_session_claim(&input, "/repo", token).is_some());
+            claim();
+            assert!(once_per_session_claim(&input, "/repo", token).is_none());
+
+            let state = dirs::home_dir().unwrap().join(".contextstream");
+            std::fs::remove_dir_all(&state).unwrap();
+            std::fs::write(&state, "not a folder").unwrap();
+            assert!(once_per_session_claim(&input, "/repo", token).is_none());
         });
     }
 

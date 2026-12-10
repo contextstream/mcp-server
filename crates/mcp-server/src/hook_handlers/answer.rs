@@ -14,7 +14,7 @@
 
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// What an answer records once it has been printed. Run at most once, by
@@ -27,6 +27,9 @@ pub(crate) struct Answer {
     /// The line printed, without its newline; `None` prints nothing (an
     /// editor that reads the exit code alone).
     line: Option<String>,
+    /// A line printed on stderr after it (Windsurf reads a hook's text
+    /// there).
+    error_line: Option<String>,
     records: Vec<Record>,
 }
 
@@ -34,8 +37,15 @@ impl Answer {
     pub(crate) fn new(line: Option<String>) -> Self {
         Self {
             line,
+            error_line: None,
             records: Vec::new(),
         }
+    }
+
+    /// This answer, with `line` printed on stderr after its own.
+    pub(crate) fn with_error_line(mut self, line: Option<String>) -> Self {
+        self.error_line = line;
+        self
     }
 
     /// This answer, making each of `records` once it is printed.
@@ -45,13 +55,41 @@ impl Answer {
     }
 }
 
+/// What the process still waits for once its answer is printed and its
+/// records made, whoever printed it: work the answer does not carry that the
+/// end of the process must not cut (a prompt being queued for the
+/// transcript). Each wait has a limit of its own, and the deadline's
+/// `end_by` ends them all.
+static BEFORE_END: Mutex<Vec<Record>> = Mutex::new(Vec::new());
+
+/// Make the process wait for `wait` before it ends (see [`BEFORE_END`]).
+pub(crate) fn wait_before_ending(wait: Record) {
+    BEFORE_END
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(wait);
+}
+
+fn waits_before_end() -> Vec<Record> {
+    std::mem::take(
+        &mut *BEFORE_END
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
+}
+
 /// Taken by whichever prints first, the hook or its deadline: the editor
 /// reads one answer.
 static ANSWERED: AtomicBool = AtomicBool::new(false);
 /// The version the deadline prints if it comes first.
 static READY: Mutex<Option<Answer>> = Mutex::new(None);
+/// Set when the deadline takes the answer (with `ANSWERED`, under
+/// [`READY`]'s lock): when it ends the process at the latest. From then on
+/// the process is the deadline's to end: its print, and the records after
+/// it, are cut by any other end.
+static DEADLINE_ENDS_BY: OnceLock<Instant> = OnceLock::new();
 
-fn ready() -> std::sync::MutexGuard<'static, Option<Answer>> {
+fn ready() -> MutexGuard<'static, Option<Answer>> {
     READY
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -67,42 +105,86 @@ pub(crate) fn publish(answer: Answer) {
 }
 
 /// Print the hook's own answer and make its records, unless the deadline
-/// printed first. Whether `answer` was the one printed.
+/// printed first. Whether `answer` was the one printed. The editor's pipes
+/// are let go of once the answer is out: the records, and a helper thread
+/// still inside the kernel, would otherwise keep the editor waiting for the
+/// process to end. When the deadline took the answer, this never returns:
+/// the deadline ends the process once its answer is printed and recorded.
 pub(crate) fn give(answer: Answer) -> bool {
     {
         let mut ready = ready();
         if ANSWERED.swap(true, Ordering::SeqCst) {
+            leave_the_end_to_the_deadline(ready);
             return false;
         }
         *ready = None;
     }
-    if print(answer.line.as_deref()).is_ok() {
+    let printed = print(&answer).is_ok();
+    let_go_of_output();
+    if printed {
         for record in &answer.records {
             record();
         }
     }
+    for wait in waits_before_end() {
+        wait();
+    }
     true
 }
 
-/// Write `line` and its newline, and flush. A write that fails (the editor
-/// has gone) is an answer nobody read: its records are not made.
-fn print(line: Option<&str>) -> std::io::Result<()> {
-    let Some(line) = line else {
-        return Ok(());
-    };
-    let mut out = std::io::stdout().lock();
-    out.write_all(line.as_bytes())?;
-    out.write_all(b"\n")?;
-    out.flush()
+/// The hook's own thread is done, and is about to end the process. A
+/// deadline that has not taken the answer by now does not take it: the
+/// process would end in the middle of its print. One that took it ends the
+/// process itself, once its answer is printed and recorded: this waits for
+/// that, and never returns.
+pub(crate) fn hook_done() {
+    let ready = ready();
+    if ANSWERED.swap(true, Ordering::SeqCst) {
+        leave_the_end_to_the_deadline(ready);
+    }
+}
+
+/// If the deadline took the answer, wait for it to end the process (by its
+/// `end_by`), and never return. `ready` is [`READY`]'s lock, under which
+/// `ANSWERED` was found taken; it is let go of before the wait.
+fn leave_the_end_to_the_deadline(ready: MutexGuard<'static, Option<Answer>>) {
+    let ends_by = DEADLINE_ENDS_BY.get().copied();
+    drop(ready);
+    if let Some(end_by) = ends_by {
+        std::thread::sleep(end_by.saturating_duration_since(Instant::now()));
+        end_now();
+    }
+}
+
+/// Write the answer's line and its newline, then its stderr line, and
+/// flush. A write that fails (the editor has gone) is an answer nobody read:
+/// its records are not made.
+fn print(answer: &Answer) -> std::io::Result<()> {
+    if let Some(line) = answer.line.as_deref() {
+        let mut out = std::io::stdout().lock();
+        out.write_all(line.as_bytes())?;
+        out.write_all(b"\n")?;
+        out.flush()?;
+        super::host::answer_printed();
+    }
+    if let Some(line) = answer.error_line.as_deref() {
+        let mut err = std::io::stderr().lock();
+        err.write_all(line.as_bytes())?;
+        err.write_all(b"\n")?;
+        err.flush()?;
+    }
+    Ok(())
 }
 
 /// At `deadline`, unless the hook has answered by then, print the version it
 /// published last and end the process with success: the hook's own thread
 /// may be inside a call (a lock, the disk) that no timeout of its runtime can
 /// cut, so the deadline keeps a thread of its own. The printed version's
-/// records are made after the print, until `end_by` at most. A hook that
-/// answered itself is ended at `end_by` too, whatever it is still recording:
-/// the editor's own limit is near.
+/// records are made after the print, until `end_by` at most, and the hook's
+/// own thread waits for them ([`give`], [`hook_done`]): only this thread ends
+/// a process whose answer it took. A hook that answered itself is ended at
+/// `end_by` too, whatever it is still recording: the editor's own limit is
+/// near.
 pub(crate) fn answer_by(deadline: Instant, end_by: Instant) {
     let _ = std::thread::Builder::new()
         .name("contextstream-hook-deadline".to_string())
@@ -110,14 +192,19 @@ pub(crate) fn answer_by(deadline: Instant, end_by: Instant) {
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
             let taken = {
                 let mut ready = ready();
-                (!ANSWERED.swap(true, Ordering::SeqCst)).then(|| ready.take().unwrap_or_default())
+                (!ANSWERED.swap(true, Ordering::SeqCst)).then(|| {
+                    let _ = DEADLINE_ENDS_BY.set(end_by);
+                    ready.take().unwrap_or_default()
+                })
             };
             match taken {
                 Some(answer) => {
-                    let printed = print(answer.line.as_deref()).is_ok();
+                    let printed = print(&answer).is_ok();
                     let_go_of_output();
-                    if printed && !answer.records.is_empty() {
-                        record_until(answer.records, end_by);
+                    let mut work = if printed { answer.records } else { Vec::new() };
+                    work.extend(waits_before_end());
+                    if !work.is_empty() {
+                        record_until(work, end_by);
                     }
                 }
                 None => std::thread::sleep(end_by.saturating_duration_since(Instant::now())),
@@ -126,9 +213,9 @@ pub(crate) fn answer_by(deadline: Instant, end_by: Instant) {
         });
 }
 
-/// Make `records` on a thread of their own, and wait for them until
-/// `end_by`: one stuck on the disk is left behind (the process is about to
-/// end), and what it did not record is shown again.
+/// Make `records` (and the waits before the end) on a thread of their own,
+/// and wait for them until `end_by`: one stuck on the disk is left behind
+/// (the process is about to end), and what it did not record is shown again.
 fn record_until(records: Vec<Record>, end_by: Instant) {
     let (done, finished) = std::sync::mpsc::channel::<()>();
     let started = std::thread::Builder::new()
@@ -176,6 +263,315 @@ fn end_now() -> ! {
     std::process::exit(0)
 }
 
+/// How long after its deadline a hook's process may still make the records
+/// of the answer it printed. The process ends then, and inside the 5 s Claude
+/// Code and Cursor give a prompt or tool-call hook however late the deadline
+/// was set ([`PROCESS_END_LIMIT`]).
+const RECORD_TIME: Duration = Duration::from_millis(500);
+const PROCESS_END_LIMIT: Duration = Duration::from_millis(4_750);
+
+/// Whether this system reads when a hook's process began
+/// ([`process_started`]): Linux. On macOS and Windows (and any other
+/// system) the clock starts at `main`, and what came before it (exec, the
+/// binary's page-in, a first run's malware scan: seconds on a busy machine)
+/// is not counted.
+pub(crate) const START_IS_READ: bool = cfg!(target_os = "linux");
+
+/// How much shorter a hook's default budget is where its process's start
+/// is not read ([`START_IS_READ`]). With the tool and prompt hooks' 3 s, the
+/// answer is printed by the client's 5 s after up to 2 s before `main` where
+/// the start is read, and after up to 3 s (the process ends after up to
+/// 2.5 s) where it is not and the budget is 2 s.
+pub(crate) const UNSEEN_START_MARGIN: Duration = Duration::from_millis(1_000);
+
+/// A hook's default `budget` on a system that reads its process's start
+/// (`start_is_read`, [`START_IS_READ`]), or that much less
+/// [`UNSEEN_START_MARGIN`] where its deadline counts from `main`. A budget
+/// the person sets is theirs, and is not shortened.
+pub(crate) const fn default_budget(budget: Duration, start_is_read: bool) -> Duration {
+    if start_is_read {
+        budget
+    } else {
+        budget.saturating_sub(UNSEEN_START_MARGIN)
+    }
+}
+
+/// When this process began, for the hooks' deadlines: a client's time limit
+/// runs from when it started the hook, and exec, the binary's page-in, the
+/// command line and the runtime come before any handler runs (seconds, on a
+/// stalled disk). On Linux it is the start time in `/proc/self/stat`;
+/// elsewhere, or when that cannot be read or makes no sense, the first time
+/// it was asked: `main` asks first thing ([`super::note_process_start`]).
+pub(crate) fn process_started() -> Instant {
+    static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(|| {
+        let now = Instant::now();
+        process_age()
+            .and_then(|age| now.checked_sub(age))
+            .unwrap_or(now)
+    })
+}
+
+/// A process this old when it first asks ([`process_started`]) is not
+/// counted from its start: its clock reading is off, or what ran in it
+/// before the hook (a wrapper that ends in `exec`) is not the hook's.
+const MAX_PROCESS_AGE: Duration = Duration::from_secs(60);
+
+/// How long ago this process began ([`age_from_stat`]).
+#[cfg(target_os = "linux")]
+fn process_age() -> Option<Duration> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // SAFETY: sysconf reads a constant of the system.
+    let per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid timespec for the call to fill.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) } != 0 {
+        return None;
+    }
+    let since_boot = Duration::new(
+        u64::try_from(now.tv_sec).ok()?,
+        u32::try_from(now.tv_nsec).ok()?,
+    );
+    age_from_stat(&stat, per_second, since_boot)
+}
+
+/// How long ago a process began, from its `/proc/<pid>/stat` line (field
+/// 22: its start, in clock ticks after boot, `per_second` of them a second)
+/// and the time since boot now. `None` when the line cannot be read, the
+/// start is after now, or the age is past [`MAX_PROCESS_AGE`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn age_from_stat(
+    stat: &str,
+    per_second: std::ffi::c_long,
+    since_boot: Duration,
+) -> Option<Duration> {
+    // The command name (field 2) may hold spaces and parentheses: the
+    // fields after it start at the last ')'. Field 22 is the 20th of those.
+    let after_name = &stat[stat.rfind(')')? + 1..];
+    let ticks: u64 = after_name.split_whitespace().nth(19)?.parse().ok()?;
+    if per_second <= 0 {
+        return None;
+    }
+    let began = Duration::from_secs_f64(ticks as f64 / per_second as f64);
+    since_boot
+        .checked_sub(began)
+        .filter(|age| *age <= MAX_PROCESS_AGE)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_age() -> Option<Duration> {
+    None
+}
+
+/// When the process of a hook that `started` with `deadline` ends at the
+/// latest.
+pub(crate) fn process_end(started: Instant, deadline: Instant) -> Instant {
+    (deadline + RECORD_TIME)
+        .min(started + PROCESS_END_LIMIT)
+        .max(deadline)
+}
+
 /// How long a record made after the answer waits for a state file's lock.
 /// The answer is out; a record not made shows a line again.
 pub(crate) const RECORD_LOCK_WAIT: Duration = Duration::from_millis(500);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `/proc/<pid>/stat` line whose command name holds spaces and
+    /// parentheses, started `ticks` clock ticks after boot.
+    fn stat(ticks: u64) -> String {
+        format!(
+            "4242 (hook (a) b) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 0 0 0 20 0 1 0 {ticks} 1000 10 18446744073709551615"
+        )
+    }
+
+    #[test]
+    fn a_process_age_is_read_from_its_start_after_boot() {
+        assert_eq!(
+            age_from_stat(&stat(10_000), 100, Duration::from_millis(101_500)),
+            Some(Duration::from_millis(1_500))
+        );
+        // Started later than now, or so long ago that the hook is not what
+        // ran in it: not counted from its start.
+        assert_eq!(
+            age_from_stat(&stat(10_000), 100, Duration::from_secs(99)),
+            None
+        );
+        assert_eq!(
+            age_from_stat(&stat(10_000), 100, Duration::from_secs(161)),
+            None
+        );
+        assert_eq!(
+            age_from_stat(&stat(10_000), 100, Duration::from_secs(160)),
+            Some(MAX_PROCESS_AGE)
+        );
+        assert_eq!(
+            age_from_stat(&stat(10_000), 0, Duration::from_secs(101)),
+            None
+        );
+        assert_eq!(age_from_stat("4242 (hook) S 1", 100, Duration::ZERO), None);
+    }
+
+    #[test]
+    fn a_default_budget_is_shorter_where_the_process_start_is_not_read() {
+        assert_eq!(
+            default_budget(Duration::from_secs(3), true),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            default_budget(Duration::from_secs(3), false),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            default_budget(Duration::from_secs(12), false),
+            Duration::from_secs(11)
+        );
+        assert_eq!(
+            default_budget(Duration::from_millis(400), false),
+            Duration::ZERO
+        );
+        // The start is read on Linux alone ([`process_age`]).
+        assert_eq!(START_IS_READ, cfg!(target_os = "linux"));
+    }
+
+    // The end of a process whose answer the deadline took. Each case runs
+    // in a child process of this test binary (the answer is process-wide
+    // and the case ends its process): `CHILD` names the case to run,
+    // `RECORD` the file its deadline's record writes.
+
+    #[cfg(unix)]
+    const CHILD: &str = "CONTEXTSTREAM_ANSWER_TEST_CHILD";
+    #[cfg(unix)]
+    const RECORD: &str = "CONTEXTSTREAM_ANSWER_TEST_RECORD";
+    #[cfg(unix)]
+    const DEADLINE_ANSWER: &str = "<<the deadline's answer>>";
+    #[cfg(unix)]
+    const HOOK_ANSWER: &str = "<<the hook's answer>>";
+
+    /// How the child running `case` ended: its exit code (`None` when it
+    /// was still running after 10 s), what it printed, and whether its
+    /// deadline's record was made.
+    #[cfg(unix)]
+    fn run_child(case: &str) -> (Option<i32>, String, bool) {
+        use std::io::Read as _;
+        let folder = tempfile::tempdir().unwrap();
+        let record = folder.path().join("recorded");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                format!("hook_handlers::answer::tests::{case}").as_str(),
+                "--exact",
+                "--test-threads=1",
+                "--quiet",
+            ])
+            .env(CHILD, case)
+            .env(RECORD, &record)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let exit = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status.code();
+            }
+            if started.elapsed() > Duration::from_secs(10) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut printed = String::new();
+        let _ = child.stdout.take().unwrap().read_to_string(&mut printed);
+        (exit, printed, record.exists())
+    }
+
+    /// In the child: a deadline 30 ms away, ending the process by 1.5 s,
+    /// whose published answer's record takes 300 ms and then writes
+    /// `RECORD`.
+    #[cfg(unix)]
+    fn deadline_in_30_ms() {
+        let now = Instant::now();
+        let record = std::path::PathBuf::from(std::env::var_os(RECORD).unwrap());
+        publish(
+            Answer::new(Some(DEADLINE_ANSWER.to_string())).recording_all([Arc::new(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = std::fs::write(&record, "recorded");
+            })
+                as Record]),
+        );
+        answer_by(
+            now + Duration::from_millis(30),
+            now + Duration::from_millis(1_500),
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    /// The hook's own answer comes after the deadline took it, while the
+    /// deadline is still recording: `give` does not return, and the process
+    /// ends once the deadline's record is made (review 3's S1).
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_that_gives_after_the_deadline_waits_for_the_deadlines_record() {
+        if std::env::var_os(CHILD).is_some() {
+            deadline_in_30_ms();
+            give(Answer::new(Some(HOOK_ANSWER.to_string())));
+            std::process::exit(3);
+        }
+        let (exit, printed, recorded) =
+            run_child("a_hook_that_gives_after_the_deadline_waits_for_the_deadlines_record");
+        assert_eq!(exit, Some(0), "give returned (3), or the process hung");
+        assert_eq!(printed.matches(DEADLINE_ANSWER).count(), 1, "{printed:?}");
+        assert!(!printed.contains(HOOK_ANSWER), "{printed:?}");
+        assert!(recorded, "the process ended before the deadline's record");
+    }
+
+    /// The hook's thread is done (`main`, about to end the process) after
+    /// the deadline took the answer: it waits for the deadline's record,
+    /// and the deadline ends the process.
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_done_after_the_deadline_waits_for_the_deadlines_record() {
+        if std::env::var_os(CHILD).is_some() {
+            deadline_in_30_ms();
+            hook_done();
+            std::process::exit(4);
+        }
+        let (exit, printed, recorded) =
+            run_child("a_hook_done_after_the_deadline_waits_for_the_deadlines_record");
+        assert_eq!(exit, Some(0), "hook_done returned (4), or the process hung");
+        assert_eq!(printed.matches(DEADLINE_ANSWER).count(), 1, "{printed:?}");
+        assert!(recorded, "the process ended before the deadline's record");
+    }
+
+    /// The hook's thread is done before its deadline: the deadline does not
+    /// print later (the process is ending), and the hook's thread goes on to
+    /// end the process its own way.
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_done_before_its_deadline_keeps_the_deadline_from_printing() {
+        if std::env::var_os(CHILD).is_some() {
+            let now = Instant::now();
+            publish(Answer::new(Some(DEADLINE_ANSWER.to_string())));
+            answer_by(
+                now + Duration::from_millis(100),
+                now + Duration::from_millis(1_500),
+            );
+            hook_done();
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = std::fs::write(std::env::var_os(RECORD).unwrap(), "went on");
+            std::process::exit(5);
+        }
+        let (exit, printed, went_on) =
+            run_child("a_hook_done_before_its_deadline_keeps_the_deadline_from_printing");
+        assert_eq!(exit, Some(5), "{printed:?}");
+        assert!(went_on);
+        assert!(!printed.contains(DEADLINE_ANSWER), "{printed:?}");
+    }
+}

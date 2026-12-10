@@ -624,20 +624,19 @@ pub(crate) async fn check_gate_with_client(
     }
 }
 
-/// Check verification gates for a PreToolUse invocation before `routed_bash`.
-/// Returns `Some(block_message)` when the call must be blocked, or `None` to allow.
-pub(crate) async fn check_pre_tool_use(
+/// The gates a PreToolUse invocation names, read from the call alone (no
+/// disk, no network): none when the gates are switched off.
+fn pre_tool_use_targets(
     input: &Value,
     tool_lower: &str,
     tool_input: &Value,
     cwd: &str,
     is_contextstream_call: bool,
     normalized_contextstream_tool: &str,
-) -> Option<String> {
+) -> Vec<(GateKind, PathBuf)> {
     if command_hints::switched_off(std::env::var(command_hints::ENV_SWITCH).ok().as_deref()) {
-        return None;
+        return Vec::new();
     }
-
     let mut targets: Vec<(GateKind, PathBuf)> = Vec::new();
     if let Some(command) = extract_shell_command(input, tool_lower, tool_input) {
         targets.extend(detect_shell_gates(command, Path::new(cwd)));
@@ -649,6 +648,50 @@ pub(crate) async fn check_pre_tool_use(
     ) {
         targets.push((mcp_gate, PathBuf::from(cwd)));
     }
+    targets
+}
+
+/// Whether [`check_pre_tool_use`] may block this call: it names a gate. A
+/// hook with a deadline of its own waits for that check before it lets the
+/// deadline answer, so that the deadline never answers a call the gate
+/// would have blocked.
+pub(crate) fn names_a_gate(
+    input: &Value,
+    tool_lower: &str,
+    tool_input: &Value,
+    cwd: &str,
+    is_contextstream_call: bool,
+    normalized_contextstream_tool: &str,
+) -> bool {
+    !pre_tool_use_targets(
+        input,
+        tool_lower,
+        tool_input,
+        cwd,
+        is_contextstream_call,
+        normalized_contextstream_tool,
+    )
+    .is_empty()
+}
+
+/// Check verification gates for a PreToolUse invocation before `routed_bash`.
+/// Returns `Some(block_message)` when the call must be blocked, or `None` to allow.
+pub(crate) async fn check_pre_tool_use(
+    input: &Value,
+    tool_lower: &str,
+    tool_input: &Value,
+    cwd: &str,
+    is_contextstream_call: bool,
+    normalized_contextstream_tool: &str,
+) -> Option<String> {
+    let targets = pre_tool_use_targets(
+        input,
+        tool_lower,
+        tool_input,
+        cwd,
+        is_contextstream_call,
+        normalized_contextstream_tool,
+    );
     if targets.is_empty() {
         return None;
     }

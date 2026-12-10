@@ -146,6 +146,7 @@ fn pre_tool_hook(
             std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(path)).unwrap(),
         );
     }
+    let started = Instant::now();
     let mut child = command
         .args(["hook", "pre-tool-use"])
         .current_dir(root)
@@ -168,7 +169,6 @@ fn pre_tool_hook(
         "tool_name": tool_name,
         "tool_input": tool_input,
     });
-    let started = Instant::now();
     child
         .stdin
         .take()

@@ -71,6 +71,21 @@ pub fn run_hook(home: &Home, name: &str, input: &Value, env: &[(&str, &str)]) ->
     answer_of(name, &output)
 }
 
+/// [`run_hook`] for a client that has gone before the hook answers: the
+/// hook's output is closed before its input is written, so its answer is
+/// never printed. How the hook ended.
+pub fn run_hook_without_output(
+    home: &Home,
+    name: &str,
+    input: &Value,
+    env: &[(&str, &str)],
+) -> Output {
+    let mut child = spawn_hook(home, name, env);
+    drop(child.stdout.take());
+    write_input(&mut child, input);
+    child.wait_with_output().expect("hook output")
+}
+
 /// [`run_hook`] with an input that never ends: `input` is written and the
 /// hook's standard input stays open, as a client may leave it, so a hook
 /// that waits for the rest of its input waits for ever. Fails when the hook

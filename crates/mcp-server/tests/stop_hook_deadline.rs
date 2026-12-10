@@ -67,8 +67,8 @@ fn stop(
     for (key, value) in env {
         command.env(key, value);
     }
-    let mut child = command.spawn().unwrap();
     let started = Instant::now();
+    let mut child = command.spawn().unwrap();
     child
         .stdin
         .take()
@@ -166,5 +166,97 @@ fn a_stop_hook_in_time_answers_once() {
             .unwrap_or_default()
             .contains("config/retry.toml"),
         "the reply was not kept for the next prompt"
+    );
+}
+
+/// Run the hook `name` the way a client whose machine was slow to start it
+/// does: the process begins, and only 1.5 s later is the hook's program
+/// running (here a shell that sleeps, then becomes the hook; on a busy
+/// machine, exec and the binary's page-in). The time until stdout closes
+/// (the answer is out), and what was printed.
+#[cfg(target_os = "linux")]
+fn late_hook(
+    home: &Path,
+    cwd: &Path,
+    api_url: &str,
+    env: &[(&str, &str)],
+    name: &str,
+    input: &Value,
+) -> (String, Duration) {
+    let mut command = Command::new("sh");
+    command
+        .args([
+            "-c",
+            "sleep 1.5; exec \"$0\" \"$@\"",
+            env!("CARGO_BIN_EXE_contextstream-mcp"),
+            "hook",
+            name,
+            "--contextstream-managed-hook=v1",
+        ])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+        .env("CONTEXTSTREAM_WATCH", "0")
+        .env("CONTEXTSTREAM_API_URL", api_url)
+        .env("CONTEXTSTREAM_API_KEY", "loopback-test-key")
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let started = Instant::now();
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    let mut text = String::new();
+    let _ = child.stdout.take().unwrap().read_to_string(&mut text);
+    let took = started.elapsed();
+    let _ = child.kill();
+    let _ = child.wait();
+    (text, took)
+}
+
+/// Review 2's nit, for the Stop hook: its deadline counts from the
+/// process's start, not from `handle()` (after exec, the binary's page-in,
+/// the command line and the runtime, seconds on a stalled disk). Here the
+/// disk does not answer either (coaching's state is a FIFO no one writes).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_stop_hooks_deadline_counts_from_its_process_start() {
+    let home = tempfile::tempdir().unwrap();
+    let state = home.path().join(".contextstream");
+    std::fs::create_dir_all(&state).unwrap();
+    let fifo = std::ffi::CString::new(
+        state
+            .join("coaching-turns.json")
+            .to_string_lossy()
+            .into_owned(),
+    )
+    .unwrap();
+    // SAFETY: a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let api_url = quick_api();
+    let (printed, took) = late_hook(
+        home.path(),
+        home.path(),
+        &api_url,
+        &[
+            ("CONTEXTSTREAM_COACHING_TURNS", "1"),
+            ("CONTEXTSTREAM_STOP_HOOK_BUDGET_MS", "2000"),
+        ],
+        "stop",
+        &claude_stop(home.path()),
+    );
+    assert_eq!(printed.trim(), "{}", "the hook printed {printed:?}");
+    assert!(
+        took < Duration::from_millis(2_500),
+        "the answer came {took:?} after the process began, past its 2 s deadline"
     );
 }

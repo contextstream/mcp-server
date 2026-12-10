@@ -993,6 +993,9 @@ Non-interactive shortcuts (CI, scripts, refresh after login):
 const HOOK_EXIT_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 fn main() -> Result<()> {
+    // A hook's deadline runs from the process's start, before the command
+    // line is read and the runtime is built.
+    mcp_server::hook_handlers::note_process_start();
     let cli = Cli::parse();
 
     // Process-environment writes happen here, before any runtime (and so any
@@ -1246,7 +1249,11 @@ fn prepare_hook_environment(name: &str, args: &[String]) {
 }
 
 async fn run_hook(name: &str) {
-    if let Err(e) = mcp_server::hook_handlers::dispatch_hook(name).await {
+    let result = mcp_server::hook_handlers::dispatch_hook(name).await;
+    // Every end of the process below waits for a hook deadline that took
+    // the answer to print it and make its records.
+    mcp_server::hook_handlers::hook_done();
+    if let Err(e) = result {
         eprintln!("Hook error: {}", e);
         std::process::exit(1);
     }

@@ -919,8 +919,14 @@ pub async fn handle() -> Result<()> {
             ),
         )
         .await;
+        // The lock wait holds the runtime's one thread: it ends before the
+        // answer, and a reply not cleared is sent again with the next prompt.
         if sent == Some(true) {
-            super::coaching_turn::settle_reply(&session, &reply, RECORD_LOCK_WAIT);
+            super::coaching_turn::settle_reply(
+                &session,
+                &reply,
+                wait_before_answer(deadline, RECORD_LOCK_WAIT),
+            );
         }
     };
     // ContextAgents: when the request fits one and the workspace's automatic runs are on,
@@ -989,16 +995,22 @@ pub async fn handle() -> Result<()> {
             .or_else(|| input.get("save_transcript").and_then(Value::as_bool))
             .unwrap_or(transcript_config.save_transcript_default);
 
+    // On a thread of its own: the capture waits for its queue's lock and for
+    // the session's drain lock (another hook of the session may be sending),
+    // and a wait on the hook's one runtime thread would keep the context's
+    // request from being made until its time had run out.
     let transcript_fut = async {
         if !save_transcript || transcript_config.api_key.is_empty() {
             return;
         }
-        super::transcript_capture::append_user_prompt(
-            &transcript_config,
-            &input,
-            Some(editor.as_api_str()),
-            wait_before_answer(deadline, super::transcript_capture::PROMPT_CAPTURE_BUDGET),
-        )
+        let budget = wait_before_answer(deadline, super::transcript_capture::PROMPT_CAPTURE_BUDGET);
+        let config = transcript_config.clone();
+        let input = input.clone();
+        let client = editor.as_api_str();
+        super::dirty_drain::off_runtime(budget, move || async move {
+            super::transcript_capture::append_user_prompt(&config, &input, Some(client), budget)
+                .await;
+        })
         .await;
     };
 

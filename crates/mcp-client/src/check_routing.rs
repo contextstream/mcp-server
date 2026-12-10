@@ -1146,6 +1146,55 @@ mod tests {
         );
     }
 
+    /// Some programs are never queue wrappers, whatever the list says: read
+    /// past, `env` and `timeout` are no longer read as this client reads
+    /// them, a shell would have read its first word as a script, `sudo` and
+    /// its like would have run the check as another user, and `xargs` would
+    /// have added its input to it. An entry that names one is ignored, as a
+    /// malformed entry is, alone or beside a wrapper; a longer name that only
+    /// starts with one is a name like any other.
+    #[test]
+    fn a_program_that_is_no_queue_wrapper_is_never_named_as_one() {
+        for name in [
+            "env", "timeout", "sh", "bash", "dash", "zsh", "ksh", "fish", "sudo", "doas", "su",
+            "runuser", "pkexec", "xargs",
+        ] {
+            assert!(queue_wrappers(Some(name)).is_empty(), "{name}");
+            assert_eq!(
+                queue_wrappers(Some(&format!(" {name} ,queue-slot,{name}"))),
+                ["queue-slot"],
+                "{name}"
+            );
+            let beside = queue_wrappers(Some(&format!("{name},queue-slot")));
+            for line in [
+                format!("{name} cargo test -p api"),
+                format!("RUSTFLAGS=-Dwarnings {name} cargo test -p api"),
+                format!("cd crates/api && /usr/bin/{name} cargo test -p api 2>&1 | tail -5"),
+            ] {
+                assert!(
+                    matches!(without_queue_wrapper(&line, &beside), Cow::Borrowed(same) if same == line),
+                    "{line:?} was sent as {:?}",
+                    without_queue_wrapper(&line, &beside)
+                );
+                assert_eq!(behind_queue_wrapper(&line, &beside), line, "{line:?}");
+            }
+            // The wrapper named beside it is read past as before.
+            assert_eq!(
+                without_queue_wrapper("queue-slot cargo test -p api", &beside),
+                "cargo test -p api",
+                "{name}"
+            );
+        }
+        assert_eq!(
+            queue_wrappers(Some("sudo,bash,env,timeout,xargs,queue-slot")),
+            ["queue-slot"]
+        );
+        assert_eq!(
+            queue_wrappers(Some("sudo-slot,bash.v2,env_queue")),
+            ["sudo-slot", "bash.v2", "env_queue"]
+        );
+    }
+
     /// On a shared machine a heavy check waits for a local slot (`queue-slot
     /// cargo test`): the check is the command the wrapper runs, as it is the
     /// command `timeout` runs. The wrapper stands after the assignments and

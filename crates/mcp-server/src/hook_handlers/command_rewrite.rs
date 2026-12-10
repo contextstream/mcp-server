@@ -1100,6 +1100,124 @@ mod tests {
         );
     }
 
+    /// A line a tool's hints take as typed is never read past, whatever the
+    /// list names. With a check's own program named (`cargo`), `cargo test -p
+    /// api` without its first word is `test -p api`, which no tool takes: the
+    /// line is matched, handed over and kept here as typed, alone or inside a
+    /// longer line, as it is with nothing named.
+    #[test]
+    fn a_check_a_tool_takes_as_typed_is_never_read_past() {
+        let cache = test_cache();
+        let bin = "/usr/local/bin/contextstream-mcp";
+        let run = |command: &str| format!("'{bin}' run --tool 'check' -- '{command}'");
+        // What the hints are matched against with `CONTEXTSTREAM_QUEUE_WRAPPERS=cargo,queue-slot`.
+        let cargo_named = |line: &str| {
+            check_routing::without_queue_wrapper(
+                line,
+                &check_routing::queue_wrappers(Some("cargo,queue-slot")),
+            )
+            .into_owned()
+        };
+        assert_eq!(cargo_named("cargo test -p api"), "test -p api");
+        let routed = |command: &str, hosted: bool| {
+            rewrite_routed(
+                &json!({"command": command}),
+                bin,
+                &cache,
+                &|_| hosted,
+                &cargo_named,
+            )
+        };
+
+        for (line, expected) in [
+            ("cargo test -p api", run("cargo test -p api")),
+            (
+                "RUSTFLAGS=-Dwarnings cargo check --workspace 2>&1 | tail -5",
+                run("RUSTFLAGS=-Dwarnings cargo check --workspace 2>&1 | tail -5"),
+            ),
+            (
+                "cd crates/api && cargo test -p api 2>&1 | grep -E 'error|warning'",
+                format!(
+                    "cd crates/api && {} 2>&1 | grep -E 'error|warning'",
+                    run("cargo test -p api")
+                ),
+            ),
+            (
+                "git status && cargo clippy --workspace",
+                format!("git status && {}", run("cargo clippy --workspace")),
+            ),
+            // The wrapper named beside it is read past as before.
+            (
+                "queue-slot cargo test -p api",
+                run("queue-slot cargo test -p api"),
+            ),
+        ] {
+            let rewrite = routed(line, true);
+            assert_eq!(
+                rewrite
+                    .output
+                    .as_ref()
+                    .map(|out| out["hookSpecificOutput"]["updatedInput"]["command"].clone()),
+                Some(Value::String(expected)),
+                "{line}"
+            );
+            assert!(rewrite.kept_here.is_empty(), "{line}");
+        }
+
+        // A check kept here is kept, and timed, as typed.
+        for (line, kept) in [
+            ("cargo clippy --workspace", "cargo clippy --workspace"),
+            (
+                "git status && cargo clippy --workspace",
+                "cargo clippy --workspace",
+            ),
+        ] {
+            let rewrite = routed(line, false);
+            assert_eq!(rewrite.output, None, "{line}");
+            assert_eq!(rewrite.kept_here, vec![kept.to_string()], "{line}");
+        }
+    }
+
+    /// A program that is never a queue wrapper (`sudo`, a shell, `env`) is
+    /// not read past when the list names it: the line behind it is matched as
+    /// typed, so it is neither handed over nor kept here and timed, as with
+    /// nothing named. A wrapper named beside it is read past as before.
+    #[test]
+    fn a_line_behind_a_program_that_is_no_queue_wrapper_is_left_as_typed() {
+        let cache = test_cache();
+        let bin = "/usr/local/bin/contextstream-mcp";
+        let wrappers = check_routing::queue_wrappers(Some("sudo,bash,env,xargs,queue-slot"));
+        let matched =
+            |line: &str| check_routing::without_queue_wrapper(line, &wrappers).into_owned();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let hosted = |check: &str| {
+            asked.borrow_mut().push(check.to_string());
+            true
+        };
+        let routed =
+            |line: &str| rewrite_routed(&json!({"command": line}), bin, &cache, &hosted, &matched);
+        for line in [
+            "sudo cargo test -p api",
+            "RUSTFLAGS=-Dwarnings sudo cargo test -p api",
+            "bash cargo test -p api",
+            "env cargo test -p api",
+            "xargs cargo test -p api",
+            "cd crates/api && sudo cargo test -p api 2>&1 | tail -5",
+            "git status && sudo cargo clippy --workspace",
+        ] {
+            assert_eq!(routed(line), Rewrite::default(), "{line}");
+        }
+        assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+        assert_eq!(
+            routed("queue-slot cargo test -p api")
+                .output
+                .map(|out| out["hookSpecificOutput"]["updatedInput"]["command"].clone()),
+            Some(Value::String(format!(
+                "'{bin}' run --tool 'check' -- 'queue-slot cargo test -p api'"
+            )))
+        );
+    }
+
     /// A wrapper that is not named in `CONTEXTSTREAM_QUEUE_WRAPPERS`, or is no
     /// program found here (a person's own shell function or alias of that
     /// name, or none at all), is left to the person's shell: the line is

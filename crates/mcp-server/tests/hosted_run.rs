@@ -386,17 +386,25 @@ fn wrapper_named(cli: &Cli, name: &str) -> (std::ffi::OsString, std::path::PathB
 /// An API whose `check` takes [`CHECK`] and answers each call with a stream at `worker_url`: the
 /// commands it was sent.
 async fn queue_api(worker_url: String) -> (String, Arc<Mutex<Vec<String>>>) {
+    queue_api_taking(worker_url, CHECK).await
+}
+
+/// [`queue_api`], with the one command its `check` takes given.
+async fn queue_api_taking(
+    worker_url: String,
+    check: &'static str,
+) -> (String, Arc<Mutex<Vec<String>>>) {
     let sent = Arc::new(Mutex::new(Vec::new()));
     let log = sent.clone();
     let url = serve(
         Router::new()
             .route(
                 CATALOG,
-                get(|| async {
+                get(move || async move {
                     Json(json!({"success": true, "data": {"tools": [{
                         "name": "check", "description": "Remote checks", "input_schema": {"type": "object"},
                         "transport": {"kind": "stream"}, "attachments": ["checkout_snapshot"],
-                        "command_hints": {"argument": "command", "patterns": [format!("^{CHECK}$")]}
+                        "command_hints": {"argument": "command", "patterns": [format!("^{check}$")]}
                     }]}}))
                 }),
             )
@@ -745,6 +753,131 @@ async fn a_wrapper_the_hook_names_and_runs_shell_does_not_is_sent_and_run_as_typ
     assert_local(&output);
     assert_eq!(*sent.lock().unwrap(), [QUEUED]);
     assert_eq!(slots_taken(&notes), 1);
+}
+
+/// A line a tool takes as typed is never read past, whatever the list names. With a check's own
+/// program named (`cargo`), `cargo test -p api` without its first word is `test -p api`, which is
+/// no check: the hook hands the line over as typed, and `run` sends it as typed, with its tool
+/// named and routed by itself.
+#[tokio::test]
+async fn a_check_a_tool_takes_as_typed_is_sent_as_typed_with_its_program_named_a_wrapper() {
+    const PLAIN: &str = "cargo test -p api";
+    let ran = || {
+        vec![
+            output("remote-output"),
+            json_frame(json!({"type": "result", "ran": true, "exit": 23, "seconds": 1.5})),
+        ]
+    };
+    let (worker_url, _) = scripted_worker(vec![ran(), ran()]).await;
+    let (api, sent) = queue_api_taking(worker_url, PLAIN).await;
+    let cli = Cli::new(api);
+    // A `cargo` the shell finds here, as a named wrapper must be to be read past.
+    let (path, notes) = wrapper_named(&cli, "cargo");
+    // The hints the hook reads, as `run` keeps them.
+    let fetched = cli
+        .run_command(&["--tool", "none"], "true")
+        .output()
+        .await
+        .unwrap();
+    assert!(fetched.status.success(), "{fetched:?}");
+    for options in [&["--tool", "check"][..], &[][..]] {
+        let output = cli
+            .run_command(options, PLAIN)
+            .env("PATH", &path)
+            .env(check_routing::QUEUE_WRAPPERS_ENV, "cargo")
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(23), "{options:?}: {output:?}");
+        assert_eq!(output.stdout, b"remote-output", "{options:?}");
+        assert_eq!(sent.lock().unwrap().last().unwrap(), PLAIN, "{options:?}");
+    }
+    assert_eq!(*sent.lock().unwrap(), [PLAIN, PLAIN]);
+    assert!(!notes.exists(), "the check ran here");
+
+    let run = format!(
+        "{} run --tool {} -- {}",
+        command_hints::shell_quote(env!("CARGO_BIN_EXE_contextstream-mcp")),
+        command_hints::shell_quote("check"),
+        command_hints::shell_quote(PLAIN)
+    );
+    assert_eq!(
+        handed_over(&cli, &path, Some("cargo"), PLAIN).await,
+        Some(run)
+    );
+}
+
+/// A program that is never a queue wrapper (`sudo`, `doas`, `xargs`) is not read past when the
+/// list names it: an entry that names one is ignored, so a line behind it is handled as with
+/// nothing named. The hook leaves it alone; `run` runs it here as typed, and sends a tool named by
+/// hand the line as typed. The wrapper named beside it is read past as before.
+#[tokio::test]
+async fn a_program_that_is_no_queue_wrapper_is_not_read_past_when_the_list_names_it() {
+    for name in ["sudo", "doas", "xargs"] {
+        let line = format!("{name} {CHECK}");
+        let named = format!("{name}, queue-slot");
+        let ran = || {
+            vec![
+                output("remote-output"),
+                json_frame(json!({"type": "result", "ran": true, "exit": 23, "seconds": 1.5})),
+            ]
+        };
+        let (worker_url, _) = scripted_worker(vec![ran(), ran()]).await;
+        let (api, sent) = queue_api(worker_url).await;
+        let cli = Cli::new(api);
+        // A program of that name on `PATH`, which notes what it is given and runs it.
+        let (_, notes) = wrapper_named(&cli, name);
+        let (path, slot_notes) = queue_wrapper(&cli);
+        // The hints the hook reads, as `run` keeps them.
+        let fetched = cli
+            .run_command(&["--tool", "none"], "true")
+            .output()
+            .await
+            .unwrap();
+        assert!(fetched.status.success(), "{fetched:?}");
+        let run = |options: &[&str], line: &str| {
+            let mut command = cli.run_command(options, line);
+            command
+                .env("PATH", &path)
+                .env(check_routing::QUEUE_WRAPPERS_ENV, &named);
+            command
+        };
+
+        // The hook: the line is no check, and the one behind the wrapper still is.
+        assert_eq!(
+            handed_over(&cli, &path, Some(&named), &line).await,
+            None,
+            "{name}"
+        );
+        assert_eq!(
+            handed_over(&cli, &path, Some(&named), QUEUED).await,
+            Some(format!(
+                "{} run --tool {} -- {}",
+                command_hints::shell_quote(env!("CARGO_BIN_EXE_contextstream-mcp")),
+                command_hints::shell_quote("check"),
+                command_hints::shell_quote(QUEUED)
+            )),
+            "{name}"
+        );
+
+        // `run`, routing it itself: no tool takes the line, so it runs here, as typed.
+        assert_local(&run(&[], &line).output().await.unwrap());
+        assert_eq!(slots_taken(&notes), 1, "{name}");
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "{name}: {:?}",
+            sent.lock().unwrap()
+        );
+
+        // A tool named by hand is sent the line as typed, and the queued check without its wrapper.
+        let by_hand = run(&["--tool", "check"], &line).output().await.unwrap();
+        assert_eq!(by_hand.status.code(), Some(23), "{name}: {by_hand:?}");
+        let queued = run(&["--tool", "check"], QUEUED).output().await.unwrap();
+        assert_eq!(queued.status.code(), Some(23), "{name}: {queued:?}");
+        assert_eq!(*sent.lock().unwrap(), [line.as_str(), CHECK], "{name}");
+        assert_eq!(slots_taken(&notes), 1, "{name}");
+        assert_eq!(slots_taken(&slot_notes), 0, "{name}");
+    }
 }
 
 /// Every way a hosted run falls back to this machine runs the line as typed, so it waits for its

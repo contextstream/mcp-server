@@ -3223,6 +3223,15 @@ pub async fn handle() -> Result<()> {
                      Proceeding without it; reuse the same session_id for follow-up turns.",
                     required,
                 );
+                if show_tip {
+                    emit_telling(HookDecision::AllowWithContext(msg), told)?;
+                } else {
+                    emit_telling(HookDecision::Allow, told)?;
+                }
+                // Reported once the hook's own answer is printed: whether it
+                // showed the tip is then known. (A deadline that answered
+                // first ends the process inside `give`, and this is not
+                // reached.)
                 emit_compliance(ComplianceEvent {
                     rule_key: compliance::RULE_CONTEXT_REQUIRED,
                     rule_class: RuleClass::Soft,
@@ -3236,11 +3245,6 @@ pub async fn handle() -> Result<()> {
                     })),
                     ..Default::default()
                 });
-                if show_tip {
-                    emit_telling(HookDecision::AllowWithContext(msg), told)?;
-                } else {
-                    emit_telling(HookDecision::Allow, told)?;
-                }
                 return Ok(());
             }
         }

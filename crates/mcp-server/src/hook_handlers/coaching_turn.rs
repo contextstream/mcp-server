@@ -215,6 +215,9 @@ fn with_state_within<T>(
     prune(&mut state, now);
     let result = update(&mut state);
     write_atomically(path, &state)?;
+    // Under the lock no writer is between its copy and its rename: a copy
+    // an hour old was left by one that was ended.
+    super::durable_capture::remove_leftover_copies(path, super::durable_capture::LEFTOVER_COPY_AGE);
     Ok(result)
 }
 

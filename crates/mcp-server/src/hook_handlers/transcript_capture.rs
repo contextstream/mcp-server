@@ -312,6 +312,12 @@ fn enqueue_message(
         STATE_LOCK_WAIT,
         |state: &mut SessionTranscriptState| {
             prune_session_state(state, now);
+            // Under the queue's lock no writer is between its copy and its
+            // rename: a copy an hour old was left by one that was ended.
+            super::durable_capture::remove_leftover_copies(
+                state_path,
+                super::durable_capture::LEFTOVER_COPY_AGE,
+            );
             if state
                 .delivered_keys
                 .iter()

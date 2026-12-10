@@ -1754,10 +1754,6 @@ impl StandingState {
     }
 }
 
-/// How old a leftover copy of a session's state must be before the session
-/// removes it ([`durable_capture::remove_leftover_copies`]).
-const LEFTOVER_COPY_AGE: Duration = Duration::from_secs(60 * 60);
-
 /// What [`plan_prompt_standing_text`] showed, to record once it is printed.
 #[derive(Debug, Clone)]
 pub(crate) struct StandingRecord {
@@ -1790,7 +1786,10 @@ impl StandingRecord {
             if self.new_window {
                 // Under the session's lock no writer of its state is between
                 // its copy and its rename: a copy an hour old was left.
-                super::durable_capture::remove_leftover_copies(&self.path, LEFTOVER_COPY_AGE);
+                super::durable_capture::remove_leftover_copies(
+                    &self.path,
+                    super::durable_capture::LEFTOVER_COPY_AGE,
+                );
             }
             true
         };

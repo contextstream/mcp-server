@@ -90,8 +90,8 @@ fn tool_hook(
     for (key, value) in env {
         command.env(key, value);
     }
-    let mut child = command.spawn().unwrap();
     let started = Instant::now();
+    let mut child = command.spawn().unwrap();
     child
         .stdin
         .take()
@@ -651,8 +651,8 @@ fn cut_before_print(home: &Path, cwd: &Path, api_url: &str, input: &Value) {
         .stdin(Stdio::piped())
         .stdout(Stdio::from(write_end))
         .stderr(Stdio::null());
-    let mut child = command.spawn().unwrap();
     let started = Instant::now();
+    let mut child = command.spawn().unwrap();
     child
         .stdin
         .take()
@@ -1389,8 +1389,8 @@ fn late_hook(
     for (key, value) in env {
         command.env(key, value);
     }
-    let mut child = command.spawn().unwrap();
     let started = Instant::now();
+    let mut child = command.spawn().unwrap();
     child
         .stdin
         .take()

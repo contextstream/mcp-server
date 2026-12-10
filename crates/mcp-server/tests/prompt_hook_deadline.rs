@@ -118,6 +118,7 @@ fn prompt_in(home: &Path, cwd: &Path, api_url: &str, env: &[(&str, &str)]) -> (O
     for (key, value) in env {
         command.env(key, value);
     }
+    let started = Instant::now();
     let mut child = command.spawn().unwrap();
     let input = json!({
         "session_id": "deadline-session",
@@ -127,7 +128,6 @@ fn prompt_in(home: &Path, cwd: &Path, api_url: &str, env: &[(&str, &str)]) -> (O
         "permission_mode": "default",
         "prompt": "Explain this module.",
     });
-    let started = Instant::now();
     child
         .stdin
         .take()
@@ -495,8 +495,8 @@ fn hook_in(
     for (key, value) in env {
         command.env(key, value);
     }
-    let mut child = command.spawn().unwrap();
     let started = Instant::now();
+    let mut child = command.spawn().unwrap();
     child
         .stdin
         .take()
@@ -1325,6 +1325,7 @@ fn a_hook_that_answers_by_itself_lets_go_of_its_output_before_it_ends() {
         .unwrap();
     fs2::FileExt::lock_exclusive(&lock).unwrap();
 
+    let started = Instant::now();
     let mut child = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"))
         .args([
             "hook",
@@ -1344,7 +1345,6 @@ fn a_hook_that_answers_by_itself_lets_go_of_its_output_before_it_ends() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let started = Instant::now();
     child
         .stdin
         .take()
@@ -2136,8 +2136,8 @@ fn late_hook(
     for (key, value) in env {
         command.env(key, value);
     }
-    let mut child = command.spawn().unwrap();
     let started = Instant::now();
+    let mut child = command.spawn().unwrap();
     child
         .stdin
         .take()

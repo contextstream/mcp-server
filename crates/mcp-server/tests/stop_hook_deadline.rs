@@ -67,8 +67,8 @@ fn stop(
     for (key, value) in env {
         command.env(key, value);
     }
-    let mut child = command.spawn().unwrap();
     let started = Instant::now();
+    let mut child = command.spawn().unwrap();
     child
         .stdin
         .take()
@@ -207,8 +207,8 @@ fn late_hook(
     for (key, value) in env {
         command.env(key, value);
     }
-    let mut child = command.spawn().unwrap();
     let started = Instant::now();
+    let mut child = command.spawn().unwrap();
     child
         .stdin
         .take()

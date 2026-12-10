@@ -78,8 +78,8 @@ fn tool_hook(home: &Path, cwd: &Path, api_url: &str, input: &Value) -> Ran {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().unwrap();
     let started = Instant::now();
+    let mut child = command.spawn().unwrap();
     child
         .stdin
         .take()

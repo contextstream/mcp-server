@@ -1301,3 +1301,84 @@ fn a_prompt_answer_that_carries_no_text_does_not_use_up_a_contextagents_suggesti
     );
     assert_eq!(agents_suggested(home.path()).len(), 1);
 }
+
+/// Review 2's should-fix S3: a hook that answers by itself may still have
+/// work after its answer (records waiting for another hook's lock, a helper
+/// thread inside a disk wait). The client waits for the hook's output to
+/// close, so the hook must let go of it as soon as its answer is printed,
+/// as the deadline already did. Here another hook holds the session's
+/// state, so the answer's records wait for it after the print: the pipes
+/// must close well before the process ends.
+#[test]
+fn a_hook_that_answers_by_itself_lets_go_of_its_output_before_it_ends() {
+    let home = tempfile::tempdir().unwrap();
+    let root = bound_checkout(&home.path().join("repo"));
+    let api_url = quick_api(CONTEXT_WITH_NOTICE);
+    let state = mid_run_state(home.path(), "pipes-session");
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state.with_extension("lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"))
+        .args([
+            "hook",
+            "user-prompt-submit",
+            "--contextstream-managed-hook=v1",
+        ])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path())
+        .env("CLAUDE_CONFIG_DIR", home.path().join(".claude"))
+        .env("CONTEXTSTREAM_WATCH", "0")
+        .env("CONTEXTSTREAM_API_URL", &api_url)
+        .env("CONTEXTSTREAM_API_KEY", "loopback-test-key")
+        .current_dir(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(claude_prompt(&root, "pipes-session").to_string().as_bytes())
+        .unwrap();
+    let until_closed = |mut pipe: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            (bytes, started.elapsed())
+        })
+    };
+    let stdout = until_closed(Box::new(child.stdout.take().unwrap()));
+    let stderr = until_closed(Box::new(child.stderr.take().unwrap()));
+    let status = child.wait().unwrap();
+    let ended = started.elapsed();
+    let (printed_bytes, stdout_closed) = stdout.join().unwrap();
+    let (_, stderr_closed) = stderr.join().unwrap();
+    drop(lock);
+
+    assert!(status.success());
+    let answer: Value = serde_json::from_slice(&printed_bytes).unwrap();
+    assert!(
+        answer["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .is_some_and(|context| context.contains("[DEADLINE_PROBE]")),
+        "{answer}"
+    );
+    for (pipe, closed) in [("stdout", stdout_closed), ("stderr", stderr_closed)] {
+        assert!(
+            closed + Duration::from_millis(300) <= ended,
+            "{pipe} closed after {closed:?}, the process ended after {ended:?}: \
+             the client waited for the records the hook made after its answer"
+        );
+    }
+}

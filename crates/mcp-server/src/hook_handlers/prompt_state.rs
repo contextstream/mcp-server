@@ -33,6 +33,9 @@ struct SessionInitStateEntry {
 
 const SESSION_INIT_RETENTION_DAYS: i64 = 7;
 const MAX_SESSION_INIT_ENTRIES: usize = 8192;
+/// How old a session's entry may get before a read of its gate rewrites it,
+/// far inside the retention.
+const SESSION_INIT_TOUCH_INTERVAL: chrono::Duration = chrono::Duration::hours(1);
 
 fn session_init_state_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".contextstream").join("session-init-state.json"))
@@ -70,6 +73,9 @@ fn prune_session_init_state(state: &mut SessionInitStateFile) {
     }
 }
 
+/// Replace the init gate's state whole. Not synced to the disk: an fsync
+/// waits for the filesystem's journal, seconds on a busy disk, inside hooks
+/// their client stops at 5 s; a power cut costs at most a gate shown again.
 fn write_session_init_state(path: &Path, state: &SessionInitStateFile) -> std::io::Result<()> {
     let json = serde_json::to_vec(state).map_err(std::io::Error::other)?;
     let filename = path
@@ -87,7 +93,7 @@ fn write_session_init_state(path: &Path, state: &SessionInitStateFile) -> std::i
         }
         let mut temporary = options.open(&temporary_path)?;
         temporary.write_all(&json)?;
-        temporary.sync_all()?;
+        drop(temporary);
         // The temporary file shares the destination directory, so replacement
         // is atomic and readers never observe a partially written JSON file.
         std::fs::rename(&temporary_path, path)
@@ -221,7 +227,26 @@ fn claim_session_context_tip_at(path: &Path, key: &str) -> std::io::Result<bool>
     })
 }
 
+/// Whether the session's init gate is up. Every tool call of every session
+/// asks, and the state is one file for all of a home's sessions, so the
+/// answer is read without the lock (writers replace the file whole) and the
+/// file is left as it is. Only an entry older than
+/// [`SESSION_INIT_TOUCH_INTERVAL`] is rewritten, under the lock, so that
+/// retention keeps a session that is still at work.
 fn is_session_init_required_at(path: &Path, key: &str) -> std::io::Result<bool> {
+    let state: SessionInitStateFile = match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let Some(entry) = state.sessions.get(key) else {
+        return Ok(false);
+    };
+    let touched_lately = parse_rfc3339_utc(&entry.updated_at)
+        .is_some_and(|updated_at| chrono::Utc::now() - updated_at < SESSION_INIT_TOUCH_INTERVAL);
+    if touched_lately {
+        return Ok(entry.require_init);
+    }
     with_session_init_state(path, |state| {
         state.sessions.get_mut(key).is_some_and(|entry| {
             entry.updated_at = chrono::Utc::now().to_rfc3339();
@@ -840,6 +865,51 @@ mod tests {
                 .count(),
             2,
             "atomic replacement should leave only state and the stable lock"
+        );
+    }
+
+    /// Every tool call of every session reads the init gate. The state is one
+    /// file for all of a home's sessions: a read that rewrote it took the
+    /// file's lock and waited for the disk on each call, and on a busy disk
+    /// the sessions' tool-call hooks queued behind each other for seconds.
+    /// A read leaves the file as it is, unless the session's entry is old
+    /// enough that retention would soon forget a session still at work.
+    #[test]
+    fn reading_the_init_gate_leaves_the_shared_state_alone() {
+        let directory = tempfile::tempdir().expect("create isolated hook state");
+        let path = directory.path().join("session-init-state.json");
+        let key = session_init_key(&serde_json::json!({ "session_id": "reader" }))
+            .expect("host identity");
+        mark_session_init_required_at(&path, &key).expect("start");
+        let written = std::fs::read(&path).expect("state written");
+        for _ in 0..3 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            assert!(is_session_init_required_at(&path, &key).expect("read the gate"));
+        }
+        let unknown = session_init_key(&serde_json::json!({ "session_id": "stranger" }))
+            .expect("other identity");
+        assert!(!is_session_init_required_at(&path, &unknown).expect("unknown session"));
+        assert_eq!(
+            String::from_utf8(std::fs::read(&path).expect("state still there")).unwrap(),
+            String::from_utf8(written).unwrap(),
+            "a read of the gate rewrote the shared state file"
+        );
+
+        // An entry retention would forget within days is kept alive by a read.
+        let mut state: SessionInitStateFile =
+            serde_json::from_slice(&std::fs::read(&path).expect("read state"))
+                .expect("valid state");
+        let old = (chrono::Utc::now() - chrono::Duration::days(2)).to_rfc3339();
+        state.sessions.get_mut(&key).expect("entry").updated_at = old.clone();
+        write_session_init_state(&path, &state).expect("age the entry");
+        assert!(is_session_init_required_at(&path, &key).expect("read the aged gate"));
+        let saved: SessionInitStateFile =
+            serde_json::from_slice(&std::fs::read(&path).expect("read refreshed state"))
+                .expect("valid refreshed state");
+        assert!(saved.sessions[&key].require_init);
+        assert!(
+            saved.sessions[&key].updated_at > old,
+            "the read kept the session"
         );
     }
 

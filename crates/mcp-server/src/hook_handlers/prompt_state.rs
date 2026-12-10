@@ -310,6 +310,13 @@ pub fn clear_session_init_required_waiting(
     }
 }
 
+/// Whether the init gate of `input`'s session is kept by folder, in the
+/// prompt state that [`cleanup_stale`] sweeps (a client that sends no host
+/// session id), rather than by session.
+pub fn init_gate_kept_by_folder(input: &Value) -> bool {
+    session_init_key(input).is_none()
+}
+
 pub fn is_session_init_required(cwd: &str, input: &Value) -> bool {
     let Some(key) = session_init_key(input) else {
         return is_init_required(cwd);

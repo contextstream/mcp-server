@@ -13,9 +13,10 @@
 
 use anyhow::Result;
 use serde_json::Value;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::answer::{self, Answer, Record};
 use super::compliance::{self, CheckResult, CheckType, ComplianceEvent, RuleClass};
@@ -2268,6 +2269,30 @@ fn first_non_empty_str<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+/// The init gate's block: the session's first call must be `init` or
+/// `context`.
+fn init_gate_block_message(editor: &EditorFormat) -> String {
+    let required = format!("{}(...)", init_tool_name(editor));
+    let quick = format!(
+        "{}(user_message=\"...\", session_id=\"session-...\")",
+        context_tool_name(editor)
+    );
+    format!(
+        "First call required for this session: {} or {} for quick-start. \
+         Call one of them before other MCP tools. If you use {}, call {} later when you need explicit session/index setup.",
+        required, quick, quick, required,
+    )
+}
+
+/// The index warm-up stop: the first local discovery call of the window,
+/// `remaining` seconds of it left, is pointed at search.
+fn index_warm_up_stop_message(editor: &EditorFormat, remaining: u64) -> String {
+    let search = search_call(editor, SearchMode::Hybrid, "");
+    format!(
+        "Project index is warming up (~{remaining}s). Use {search} — it returns committed results now and fills in as indexing completes. Use local discovery only if search itself returns nothing."
+    )
+}
+
 fn clears_init_gate(is_contextstream_call: bool, normalized_tool: &str) -> bool {
     is_contextstream_call && matches!(normalized_tool, "init" | "context")
 }
@@ -2403,19 +2428,190 @@ fn reply(editor: &EditorFormat, decision: HookDecision) -> Result<(Answer, Optio
 
 /// Print the hook's one answer, `decision`, and make `records` once it is
 /// printed; end with the exit code the editor reads it by. Every answer of
-/// the hook goes through here. The answer is first made the one the deadline
-/// prints, so that a block decided as the deadline comes is the block
-/// printed, never the allow the deadline had before it.
+/// the hook goes through here. A block was made the answer the deadline
+/// prints when its rule decided it ([`ToolDeadline::rule`]), so a block
+/// decided as the deadline comes is the block printed, never the allow the
+/// deadline had before it.
 fn give(editor: &EditorFormat, decision: HookDecision, records: Vec<Record>) -> Result<()> {
     let (answer, exit_code) = reply(editor, decision)?;
-    let answer = answer.recording_all(records);
-    answer::publish(answer.clone());
-    if answer::give(answer) {
+    if answer::give(answer.recording_all(records)) {
         if let Some(code) = exit_code {
             std::process::exit(code);
         }
     }
     Ok(())
+}
+
+/// `decision` carrying `notice` (a coordination notice the hook took to
+/// show, a ContextAgents suggestion) after its own text: every answer of
+/// the hook carries it, the deadline's too.
+fn with_notice(decision: HookDecision, notice: Option<&str>) -> HookDecision {
+    match (notice, decision) {
+        (Some(notice), HookDecision::Allow) => HookDecision::AllowWithContext(notice.to_string()),
+        (Some(notice), HookDecision::AllowWithContext(msg)) => {
+            HookDecision::AllowWithContext(format!("{msg}\n\n{notice}"))
+        }
+        (Some(notice), HookDecision::BlockWithMessage(msg)) => {
+            HookDecision::BlockWithMessage(format!("{msg}\n\n{notice}"))
+        }
+        (None, decision) => decision,
+    }
+}
+
+/// A rule of the tool hook's own that can answer a call with something
+/// other than the editor's allow: a block, or the remote-check routing's
+/// rewrite of a shell line. In the order the hook applies them: the first
+/// one that blocks a call is its answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rule {
+    /// A push, PR or completion the verification gate may block.
+    Gate,
+    /// A Claude Code shell line the routing may hand to `contextstream-mcp run`.
+    Routing,
+    /// A team memory action the team memory guard may block.
+    TeamGuard,
+    /// An MCP call before the session's first `init` or `context`.
+    InitGate,
+    /// A plan saved as a generic event, or captured without its steps.
+    PlanChecks,
+    /// A write to a conventional handoff file or to Claude's auto memory.
+    WriteGuards,
+    /// The first local discovery call while the checkout's index warms up.
+    IndexWarmUp,
+}
+
+impl Rule {
+    /// Every rule, in the order the hook applies them (each at its index).
+    const ALL: [Rule; 7] = [
+        Rule::Gate,
+        Rule::Routing,
+        Rule::TeamGuard,
+        Rule::InitGate,
+        Rule::PlanChecks,
+        Rule::WriteGuards,
+        Rule::IndexWarmUp,
+    ];
+}
+
+/// What a rule has decided about a call, so far.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Ruling {
+    /// It may still block the call (or rewrite it): it has not decided.
+    Open,
+    /// It lets the call through, or does not apply to it.
+    Lets,
+    /// It blocks the call, with this message.
+    Blocks(String),
+}
+
+/// Every rule's ruling on one call.
+#[derive(Debug)]
+struct Rulings([Ruling; Rule::ALL.len()]);
+
+impl Rulings {
+    /// A rule `open` names starts open; every other one lets the call
+    /// through.
+    fn new(open: impl Fn(Rule) -> bool) -> Self {
+        Self(Rule::ALL.map(|rule| {
+            if open(rule) {
+                Ruling::Open
+            } else {
+                Ruling::Lets
+            }
+        }))
+    }
+
+    fn set(&mut self, rule: Rule, ruling: Ruling) {
+        self.0[rule as usize] = ruling;
+    }
+
+    /// The answer the rules have settled on: the block of the first rule
+    /// that blocks the call, or the allow (`Some(None)`) once every rule
+    /// lets it through. `None` while a rule ahead of every block is still
+    /// open: the deadline must not answer for the call then.
+    fn settled(&self) -> Option<Option<&str>> {
+        for ruling in &self.0 {
+            match ruling {
+                Ruling::Open => return None,
+                Ruling::Lets => {}
+                Ruling::Blocks(message) => return Some(Some(message)),
+            }
+        }
+        Some(None)
+    }
+}
+
+/// The tool hook's deadline for one call, and the answer it prints there:
+/// the block a rule decided, or the editor's allow; either with the notice
+/// the hook took to show. It starts only once the rules have settled
+/// ([`Rulings::settled`]): a call a rule may still block waits for that
+/// rule, as the released hook did, and the deadline never answers allow
+/// for a call the hook would block.
+struct ToolDeadline<'a> {
+    editor: &'a EditorFormat,
+    cwd: &'a str,
+    /// When the deadline answers; `None` when the client gives the hook no
+    /// time limit ([`stops_the_tool_hook`]).
+    at: Option<Instant>,
+    started: Instant,
+    /// The call changes state: an allow, once printed, records that.
+    record_state_change: bool,
+    rulings: RefCell<Rulings>,
+    /// What the block a rule decided ahead of the hook's own print
+    /// records once printed (the index warm-up window it starts).
+    block_records: RefCell<Vec<Record>>,
+    /// The notice (with a ContextAgents suggestion) every answer carries.
+    notice: RefCell<Option<String>>,
+    /// What every answer records once printed: that the notice was shown,
+    /// that the context call was let through.
+    kept: RefCell<Vec<Record>>,
+    running: Cell<bool>,
+}
+
+impl ToolDeadline<'_> {
+    /// `rule` has decided `ruling` about the call.
+    fn rule(&self, rule: Rule, ruling: Ruling) {
+        self.rulings.borrow_mut().set(rule, ruling);
+        self.settle();
+    }
+
+    /// Once the rules have settled, make their answer, with the notice and
+    /// its records, the one the deadline prints, and start the deadline.
+    /// Called again whenever the answer changes (a notice taken).
+    fn settle(&self) {
+        let Some(at) = self.at else {
+            return;
+        };
+        let rulings = self.rulings.borrow();
+        let Some(block) = rulings.settled() else {
+            return;
+        };
+        let mut records = self.kept.borrow().clone();
+        let decision = match block {
+            Some(message) => {
+                records.extend(self.block_records.borrow().iter().cloned());
+                HookDecision::BlockWithMessage(message.to_string())
+            }
+            None => {
+                if self.record_state_change {
+                    let cwd = self.cwd.to_string();
+                    records.push(Arc::new(move || prompt_state::mark_state_changed(&cwd)));
+                }
+                HookDecision::Allow
+            }
+        };
+        let decision = with_notice(decision, self.notice.borrow().as_deref());
+        if let Ok((answer, _)) = reply(self.editor, decision) {
+            answer::publish(answer.recording_all(records));
+        }
+        if !self.running.replace(true) {
+            // Settled past the deadline (a rule that decided late): the
+            // deadline answers at once, and its records, or the hook's own
+            // print, still get their time.
+            let end_by = answer::process_end(self.started, at.max(Instant::now()));
+            answer::answer_by(at, end_by);
+        }
+    }
 }
 
 /// How long the tool-call hook takes at most before it answers, in a client
@@ -2424,13 +2620,13 @@ fn give(editor: &EditorFormat, decision: HookDecision, records: Vec<Record>) -> 
 /// the person an error with that call. The hook waits for other hooks'
 /// locks, for the disk and for the API, and on a busy machine those waits
 /// add up past it. At this deadline the hook prints what it had by then (the
-/// editor's plain allow, with a notice it had taken to show), and ends; what
-/// it did not print is not recorded as shown. A call that names a
-/// verification gate or a team memory action gets its deadline only once
-/// that check has let it through: the deadline never answers for a call
-/// those checks would block. A Claude Code shell line gets it only once the
-/// remote-check routing has decided whether to hand it to `run`: the
-/// deadline never lets a line the routing hands away run as typed.
+/// editor's plain allow, or the block a rule decided, with a notice it had
+/// taken to show), and ends; what it did not print is not recorded as
+/// shown. A call one of the hook's own rules may still block or rewrite
+/// ([`Rule`]) gets its deadline only once that rule has decided: the
+/// deadline never answers allow for a call the hook would block, and never
+/// lets a line the routing hands away run as typed. Those decisions wait as
+/// the released hook did, past the deadline if the disk is that slow.
 /// `CONTEXTSTREAM_PRE_TOOL_HOOK_BUDGET_MS` changes it, within 500 to 4500.
 const PRE_TOOL_HOOK_BUDGET: Duration = Duration::from_millis(3_000);
 const PRE_TOOL_HOOK_BUDGET_ENV: &str = "CONTEXTSTREAM_PRE_TOOL_HOOK_BUDGET_MS";
@@ -2586,43 +2782,20 @@ pub async fn handle() -> Result<()> {
         &normalized_contextstream_tool,
     );
 
+    let is_mcp_tool = is_mcp_tool_call(&input, &mcp_server_name, &tool);
+
     // The deadline (Claude Code and Cursor, see `stops_the_tool_hook`)
-    // prints the editor's plain allow, with the notice the hook took to show
-    // once it has one. The call then goes on, so a call that changes state is
-    // recorded as such once that answer is printed, as the hook's own allow
-    // records it.
-    let deadline = stops_the_tool_hook(&editor, &input).then(|| started + pre_tool_hook_budget());
-    let deadline_answer = |notice: Option<&str>, shown: &[Record]| {
-        if deadline.is_none() {
-            return;
-        }
-        let decision = notice.map_or(HookDecision::Allow, |notice| {
-            HookDecision::AllowWithContext(notice.to_string())
-        });
-        if let Ok((answer, _)) = reply(&editor, decision) {
-            let mut records: Vec<Record> = shown.to_vec();
-            if record_state_change {
-                let cwd = cwd.clone();
-                records.push(Arc::new(move || prompt_state::mark_state_changed(&cwd)));
-            }
-            answer::publish(answer.recording_all(records));
-        }
-    };
-    let deadline_running = std::cell::Cell::new(false);
-    let start_deadline = || {
-        if let Some(deadline) = deadline {
-            if !deadline_running.replace(true) {
-                answer::answer_by(deadline, answer::process_end(started, deadline));
-            }
-        }
-    };
-    deadline_answer(None, &[]);
-    // A call a verification gate or the team memory guard may block gets its
-    // deadline once that check has let it through (below): the deadline
-    // must never answer for a call they would block. A shell line the
-    // remote-check routing may hand to `run` gets it once the routing has
-    // decided: the deadline's plain allow would run the line as typed, on
-    // this machine.
+    // prints the answer the hook's own rules have settled on: the editor's
+    // plain allow, or a block one of them decided; with the notice the hook
+    // took to show once it has one. A call that goes on and changes state is
+    // recorded as such once that allow is printed, as the hook's own allow
+    // records it. A call a rule may still block (or rewrite) gets its
+    // deadline only once that rule has decided: the deadline never answers
+    // allow for a call the hook would block, and never runs a line the
+    // routing hands to `run` as typed, on this machine.
+    let deadline_at =
+        stops_the_tool_hook(&editor, &input).then(|| started + pre_tool_hook_budget());
+    let has_deadline = deadline_at.is_some();
     let waits_for_gate = super::verification_gate::names_a_gate(
         &input,
         &tool_lower,
@@ -2638,9 +2811,128 @@ pub async fn handle() -> Result<()> {
     );
     let may_be_routed = may_be_routed(&editor, &input, &tool_lower);
     let waits_for_routing = may_be_routed && !mcp_client::command_hints::off_in_env();
-    if !waits_for_gate && !waits_for_team_guard && !waits_for_routing {
-        start_deadline();
+    // The prompt state's sweep of folders left for hours, once: the init
+    // gate kept by folder and the index warm-up window are read after it.
+    let swept = Cell::new(false);
+    let sweep_stale = || {
+        if !swept.replace(true) {
+            prompt_state::cleanup_stale(180);
+        }
+    };
+    // With a deadline, the init gate and the index warm-up stop, which many
+    // calls meet (every MCP call; Glob and the other discovery tools), are
+    // decided first, from the state each reads: the deadline then covers
+    // the rest of such a call (notices, ContextAgents, the pre-search drain,
+    // state writes), and a block either decided is the deadline's answer
+    // too. Nothing between here and where they applied changes that state,
+    // and nothing there answers such a call before them but the gate and
+    // the team memory guard, which the deadline still waits for.
+    let init_gate_applies = supports_hard_first_call_enforcement(&editor)
+        && (is_mcp_tool || is_contextstream_call)
+        && !clears_init_gate(is_contextstream_call, &normalized_contextstream_tool)
+        && !is_automatic_agents_run(
+            is_contextstream_call,
+            &normalized_contextstream_tool,
+            &tool_input,
+        );
+    let init_required_early = (has_deadline && init_gate_applies).then(|| {
+        if prompt_state::init_gate_kept_by_folder(&input) {
+            sweep_stale();
+        }
+        prompt_state::is_session_init_required(&cwd, &input)
+    });
+    let is_local_discovery_tool =
+        is_local_discovery_tool_during_index_wait(&tool_lower, &tool_input);
+    let warm_up_early =
+        (has_deadline && is_local_discovery_tool && !is_mcp_tool && !is_contextstream_call).then(
+            || {
+                let status = get_index_status(&cwd);
+                let window = should_wait_for_initial_index(status).then(|| {
+                    sweep_stale();
+                    let wait_seconds = configured_index_wait_seconds();
+                    (
+                        wait_seconds,
+                        prompt_state::index_wait_plan(&cwd, wait_seconds),
+                    )
+                });
+                (status, window)
+            },
+        );
+    // The plan checks read nothing; the write guards read the transcript,
+    // Claude's settings and the memory preference where they apply.
+    let contextstream_action_name = contextstream_action(&tool_input);
+    let plan_checks_may_block = is_contextstream_call
+        && (misrouted_plan_event_message(
+            &editor,
+            &normalized_contextstream_tool,
+            &contextstream_action_name,
+            &tool_input,
+        )
+        .is_some()
+            || capture_plan_quality_block_message(
+                &editor,
+                &normalized_contextstream_tool,
+                &contextstream_action_name,
+                &tool_input,
+            )
+            .is_some());
+    let write_guards_may_block = has_deadline
+        && super::durable_paths::is_write_tool(&tool_lower)
+        && super::durable_paths::write_target_paths(&tool_lower, &tool_input)
+            .iter()
+            .any(|path| {
+                is_conventional_handoff_file_path(path)
+                    || matches!(
+                        super::durable_paths::classify(
+                            path,
+                            written_content_for(&tool_lower, &tool_input, path).as_deref(),
+                        ),
+                        Some(DurableWrite::ClaudeAutoMemory { .. })
+                    )
+            });
+    let mut rulings = Rulings::new(|rule| match rule {
+        Rule::Gate => waits_for_gate,
+        Rule::Routing => waits_for_routing,
+        Rule::TeamGuard => waits_for_team_guard,
+        Rule::InitGate => false,
+        Rule::PlanChecks => plan_checks_may_block,
+        Rule::WriteGuards => write_guards_may_block,
+        // Decided above when it has a deadline; a ContextStream call is
+        // answered before the warm-up applies.
+        Rule::IndexWarmUp => {
+            warm_up_early.is_none() && is_local_discovery_tool && !is_contextstream_call
+        }
+    });
+    if init_required_early == Some(true) {
+        rulings.set(
+            Rule::InitGate,
+            Ruling::Blocks(init_gate_block_message(&editor)),
+        );
     }
+    let mut block_records: Vec<Record> = Vec::new();
+    if let Some((_, Some((wait_seconds, (false, Some(remaining)))))) = warm_up_early {
+        let cwd = cwd.clone();
+        block_records.push(Arc::new(move || {
+            prompt_state::start_index_wait_window(&cwd, wait_seconds)
+        }));
+        rulings.set(
+            Rule::IndexWarmUp,
+            Ruling::Blocks(index_warm_up_stop_message(&editor, remaining)),
+        );
+    }
+    let deadline = ToolDeadline {
+        editor: &editor,
+        cwd: &cwd,
+        at: deadline_at,
+        started,
+        record_state_change,
+        rulings: RefCell::new(rulings),
+        block_records: RefCell::new(block_records),
+        notice: RefCell::new(None),
+        kept: RefCell::new(Vec::new()),
+        running: Cell::new(false),
+    };
+    deadline.settle();
 
     // A run this session has open hears that a tool call starts (no network).
     super::run_progress::tool_started(&input, &cwd, &tool);
@@ -2656,11 +2948,10 @@ pub async fn handle() -> Result<()> {
     )
     .await
     {
+        deadline.rule(Rule::Gate, Ruling::Blocks(msg.clone()));
         return give(&editor, HookDecision::BlockWithMessage(msg), Vec::new());
     }
-    if !waits_for_team_guard && !waits_for_routing {
-        start_deadline();
-    }
+    deadline.rule(Rule::Gate, Ruling::Lets);
     // A shell command that a tool the account has says it takes is handed to
     // `contextstream-mcp run`, which sends it there or runs it here. Nothing
     // else about the call changes, and a command no tool takes is left alone.
@@ -2676,10 +2967,7 @@ pub async fn handle() -> Result<()> {
             return Ok(());
         }
     }
-    if !waits_for_team_guard {
-        start_deadline();
-    }
-    let is_mcp_tool = is_mcp_tool_call(&input, &mcp_server_name, &tool);
+    deadline.rule(Rule::Routing, Ruling::Lets);
 
     // Keep the index hot for the turn's searches: when the agent is about to
     // call ContextStream search/context, synchronously flush this folder's
@@ -2738,16 +3026,17 @@ pub async fn handle() -> Result<()> {
         }
         _ => None,
     };
-    // What every answer from here on records once it is printed: that the
-    // notice it carries was shown, that the context call was let through.
-    let kept: std::cell::RefCell<Vec<Record>> = std::cell::RefCell::new(Vec::new());
+    // What every answer from here on records once it is printed
+    // (`deadline.kept`): that the notice it carries was shown, that the
+    // context call was let through.
     let mid_run_notice = mid_run_notice.map(|notice| {
-        kept.borrow_mut().push(notice.printed);
+        deadline.kept.borrow_mut().push(notice.printed);
         notice.text
     });
     // Taken to show: the deadline prints it too.
     if mid_run_notice.is_some() {
-        deadline_answer(mid_run_notice.as_deref(), &kept.borrow());
+        deadline.notice.replace(mid_run_notice.clone());
+        deadline.settle();
     }
 
     // ContextAgents: a step that fits one (a dependency, audit, release or CI command; an
@@ -2765,7 +3054,10 @@ pub async fn handle() -> Result<()> {
         .await
         .map(|suggested| {
             let record = suggested.record;
-            kept.borrow_mut().push(Arc::new(move || record.make()));
+            deadline
+                .kept
+                .borrow_mut()
+                .push(Arc::new(move || record.make()));
             suggested.text
         })
     } else {
@@ -2777,7 +3069,8 @@ pub async fn handle() -> Result<()> {
     };
     // The deadline prints the suggestion too.
     if mid_run_notice.is_some() {
-        deadline_answer(mid_run_notice.as_deref(), &kept.borrow());
+        deadline.notice.replace(mid_run_notice.clone());
+        deadline.settle();
     }
 
     // The hook's answer, `decision`, making `told` (what it tells) once it is
@@ -2786,17 +3079,8 @@ pub async fn handle() -> Result<()> {
         if !matches!(decision, HookDecision::BlockWithMessage(_)) && record_state_change {
             prompt_state::mark_state_changed(&cwd);
         }
-        let decision = match (&mid_run_notice, decision) {
-            (Some(notice), HookDecision::Allow) => HookDecision::AllowWithContext(notice.clone()),
-            (Some(notice), HookDecision::AllowWithContext(msg)) => {
-                HookDecision::AllowWithContext(format!("{msg}\n\n{notice}"))
-            }
-            (Some(notice), HookDecision::BlockWithMessage(msg)) => {
-                HookDecision::BlockWithMessage(format!("{msg}\n\n{notice}"))
-            }
-            (None, decision) => decision,
-        };
-        let mut records = kept.borrow().clone();
+        let decision = with_notice(decision, mid_run_notice.as_deref());
+        let mut records = deadline.kept.borrow().clone();
         records.extend(told);
         give(&editor, decision, records)
     };
@@ -2810,16 +3094,20 @@ pub async fn handle() -> Result<()> {
         )
         .await
         {
+            deadline.rule(Rule::TeamGuard, Ruling::Blocks(msg.clone()));
             return emit(HookDecision::BlockWithMessage(msg));
         }
     }
-    start_deadline();
+    deadline.rule(Rule::TeamGuard, Ruling::Lets);
 
     // Session-start requirement: enforce init(...) before other MCP calls.
     // Prompt requirement: enforce context(...) before other MCP calls.
     if supports_hard_first_call_enforcement(&editor) {
-        prompt_state::cleanup_stale(180);
-        if prompt_state::is_session_init_required(&cwd, &input) {
+        sweep_stale();
+        // Read first for a call the gate applies to, when it has a deadline.
+        let init_required = init_required_early
+            .unwrap_or_else(|| prompt_state::is_session_init_required(&cwd, &input));
+        if init_required {
             if clears_init_gate(is_contextstream_call, &normalized_contextstream_tool) {
                 // Allow the initializing call, but record completion only in
                 // PostToolUse after its result confirms success.
@@ -2842,16 +3130,8 @@ pub async fn handle() -> Result<()> {
             ) {
                 // Allowed; the init requirement stays for the next call.
             } else if is_mcp_tool || is_contextstream_call {
-                let required = format!("{}(...)", init_tool_name(&editor));
-                let quick = format!(
-                    "{}(user_message=\"...\", session_id=\"session-...\")",
-                    context_tool_name(&editor)
-                );
-                let msg = format!(
-                    "First call required for this session: {} or {} for quick-start. \
-                     Call one of them before other MCP tools. If you use {}, call {} later when you need explicit session/index setup.",
-                    required, quick, quick, required,
-                );
+                let msg = init_gate_block_message(&editor);
+                deadline.rule(Rule::InitGate, Ruling::Blocks(msg.clone()));
                 emit_compliance(ComplianceEvent {
                     rule_key: compliance::RULE_INIT_REQUIRED,
                     rule_class: RuleClass::Hard,
@@ -2874,9 +3154,11 @@ pub async fn handle() -> Result<()> {
                 // Cleared once an answer that lets the call go on is
                 // printed, the deadline's too.
                 let cwd = cwd.clone();
-                kept.borrow_mut()
+                deadline
+                    .kept
+                    .borrow_mut()
                     .push(Arc::new(move || prompt_state::clear_context_required(&cwd)));
-                deadline_answer(mid_run_notice.as_deref(), &kept.borrow());
+                deadline.settle();
                 emit_compliance(ComplianceEvent {
                     rule_key: compliance::RULE_CONTEXT_REQUIRED,
                     rule_class: RuleClass::Procedural,
@@ -3072,6 +3354,7 @@ pub async fn handle() -> Result<()> {
             &action,
             &tool_input,
         ) {
+            deadline.rule(Rule::PlanChecks, Ruling::Blocks(msg.clone()));
             emit_compliance(ComplianceEvent {
                 rule_key: compliance::RULE_PLAN_PERSISTENCE,
                 rule_class: RuleClass::Hard,
@@ -3095,6 +3378,7 @@ pub async fn handle() -> Result<()> {
             &action,
             &tool_input,
         ) {
+            deadline.rule(Rule::PlanChecks, Ruling::Blocks(msg.clone()));
             emit_compliance(ComplianceEvent {
                 rule_key: compliance::RULE_PLAN_PERSISTENCE,
                 rule_class: RuleClass::Hard,
@@ -3112,6 +3396,7 @@ pub async fn handle() -> Result<()> {
             return Ok(());
         }
     }
+    deadline.rule(Rule::PlanChecks, Ruling::Lets);
 
     // Planning tools: let them execute, then nudge saving to ContextStream.
     // Each editor has its own planning tools:
@@ -3218,7 +3503,6 @@ pub async fn handle() -> Result<()> {
     // (Compliance: doc_persistence rule — emitted inline below for coverage.)
 
     // Long-running persistence actions: require user-visible progress updates.
-    let contextstream_action_name = contextstream_action(&tool_input);
     if is_contextstream_call
         && is_visibility_sensitive_contextstream_call(
             &normalized_contextstream_tool,
@@ -3273,7 +3557,8 @@ pub async fn handle() -> Result<()> {
             let raw_file_path = raw_file_path.as_str();
             if let Some(decision) = handoff_file_write_decision(&editor, &input, raw_file_path) {
                 match decision {
-                    HookDecision::BlockWithMessage(_) => {
+                    HookDecision::BlockWithMessage(ref msg) => {
+                        deadline.rule(Rule::WriteGuards, Ruling::Blocks(msg.clone()));
                         emit_compliance(ComplianceEvent {
                             rule_key: compliance::RULE_HANDOFF_PERSISTENCE,
                             rule_class: RuleClass::Hard,
@@ -3321,6 +3606,9 @@ pub async fn handle() -> Result<()> {
                     if local_memory_writes_allowed() {
                         continue;
                     }
+                    let msg =
+                        auto_memory_redirect_message(&editor, memory_type.as_deref(), is_index);
+                    deadline.rule(Rule::WriteGuards, Ruling::Blocks(msg.clone()));
                     emit_compliance(ComplianceEvent {
                         rule_key: compliance::RULE_DOC_PERSISTENCE,
                         rule_class: RuleClass::Hard,
@@ -3334,9 +3622,7 @@ pub async fn handle() -> Result<()> {
                         })),
                         ..Default::default()
                     });
-                    emit(HookDecision::BlockWithMessage(
-                        auto_memory_redirect_message(&editor, memory_type.as_deref(), is_index),
-                    ))?;
+                    emit(HookDecision::BlockWithMessage(msg))?;
                     return Ok(());
                 }
                 // Plan mode must write this file; the approved plan is saved
@@ -3378,6 +3664,7 @@ pub async fn handle() -> Result<()> {
                 }
             }
         }
+        deadline.rule(Rule::WriteGuards, Ruling::Lets);
 
         if let Some(note) = context_note {
             emit(HookDecision::AllowWithContext(note))?;
@@ -3483,17 +3770,20 @@ pub async fn handle() -> Result<()> {
 
     // Check index status. Indexed-but-stale coverage remains usable for
     // existing code, so only missing coverage gets the initial wait window.
-    let status = get_index_status(&cwd);
+    // Read first for a discovery call that has a deadline (above).
+    let (status, window_early) = match warm_up_early {
+        Some((status, window)) => (status, window.map(|(_, plan)| plan)),
+        None => (get_index_status(&cwd), None),
+    };
     if !should_wait_for_initial_index(status) {
         prompt_state::clear_index_wait_window(&cwd);
     } else {
         let wait_seconds = configured_index_wait_seconds();
-        let is_local_discovery_tool =
-            is_local_discovery_tool_during_index_wait(&tool_lower, &tool_input);
         if is_local_discovery_tool {
             // The window is started (or kept) once the answer is printed: an
             // answer never printed leaves the first call's stop for the next.
-            let (was_already_active, remaining) = prompt_state::index_wait_plan(&cwd, wait_seconds);
+            let (was_already_active, remaining) =
+                window_early.unwrap_or_else(|| prompt_state::index_wait_plan(&cwd, wait_seconds));
             let start_window: Vec<Record> = {
                 let cwd = cwd.clone();
                 vec![Arc::new(move || {
@@ -3505,13 +3795,13 @@ pub async fn handle() -> Result<()> {
                 // pivots to ContextStream. Subsequent calls within the same
                 // window allow-with-context (silent steer) so the user doesn't
                 // see a wall of "blocking error" noise from repeated retries.
-                let search = search_call(&editor, SearchMode::Hybrid, "");
                 if !was_already_active {
-                    let msg = format!(
-                        "Project index is warming up (~{remaining}s). Use {search} — it returns committed results now and fills in as indexing completes. Use local discovery only if search itself returns nothing."
-                    );
+                    let msg = index_warm_up_stop_message(&editor, remaining);
+                    deadline.block_records.replace(start_window.clone());
+                    deadline.rule(Rule::IndexWarmUp, Ruling::Blocks(msg.clone()));
                     emit_telling(HookDecision::BlockWithMessage(msg), start_window)?;
                 } else {
+                    let search = search_call(&editor, SearchMode::Hybrid, "");
                     emit_telling(HookDecision::AllowWithContext(format!(
                         "Project index is still warming up (~{remaining}s). Run {search} first — it returns committed results now and fills in as indexing completes. Use local discovery only if search itself returns nothing."
                     )), start_window)?;
@@ -3552,6 +3842,7 @@ pub async fn handle() -> Result<()> {
     }
 
     // === Project has usable indexed coverage - redirect broad discovery to ContextStream ===
+    deadline.rule(Rule::IndexWarmUp, Ruling::Lets);
 
     // Clean up stale subagent entries (safety valve for crashed agents)
     super::subagent_state::cleanup_stale_subagents(30);
@@ -3946,6 +4237,87 @@ pub async fn handle() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_rule_is_at_its_own_index() {
+        for (index, rule) in Rule::ALL.iter().enumerate() {
+            assert_eq!(*rule as usize, index, "{rule:?}");
+        }
+    }
+
+    /// The deadline answers only once no rule ahead of every block is still
+    /// open, and then with the first rule's block, or the allow.
+    #[test]
+    fn the_rules_settle_on_the_first_block_once_every_rule_ahead_of_it_has_decided() {
+        let mut rulings = Rulings::new(|rule| matches!(rule, Rule::Gate | Rule::PlanChecks));
+        assert_eq!(rulings.settled(), None);
+        rulings.set(Rule::Gate, Ruling::Lets);
+        assert_eq!(rulings.settled(), None, "the plan checks may still block");
+        rulings.set(Rule::InitGate, Ruling::Blocks("init first".into()));
+        assert_eq!(
+            rulings.settled(),
+            Some(Some("init first")),
+            "a block ahead of an open rule is the answer"
+        );
+        rulings.set(Rule::PlanChecks, Ruling::Blocks("steps".into()));
+        assert_eq!(rulings.settled(), Some(Some("init first")));
+
+        let mut rulings = Rulings::new(|rule| rule == Rule::Gate);
+        rulings.set(Rule::IndexWarmUp, Ruling::Blocks("warming up".into()));
+        assert_eq!(
+            rulings.settled(),
+            None,
+            "the gate comes first, and may block"
+        );
+        rulings.set(Rule::Gate, Ruling::Blocks("verify first".into()));
+        assert_eq!(rulings.settled(), Some(Some("verify first")));
+
+        let mut rulings = Rulings::new(|rule| rule == Rule::WriteGuards);
+        assert_eq!(rulings.settled(), None);
+        rulings.set(Rule::WriteGuards, Ruling::Lets);
+        assert_eq!(
+            rulings.settled(),
+            Some(None),
+            "every rule lets the call through"
+        );
+        assert_eq!(Rulings::new(|_| false).settled(), Some(None));
+    }
+
+    /// Every answer carries the notice the hook took to show after its own
+    /// text, a block too.
+    #[test]
+    fn every_answer_carries_the_notice_after_its_own_text() {
+        let text = |decision: HookDecision| match decision {
+            HookDecision::Allow => ("allow", String::new()),
+            HookDecision::AllowWithContext(text) => ("allow", text),
+            HookDecision::BlockWithMessage(text) => ("block", text),
+        };
+        assert_eq!(
+            text(with_notice(HookDecision::Allow, Some("N"))),
+            ("allow", "N".to_string())
+        );
+        assert_eq!(
+            text(with_notice(
+                HookDecision::AllowWithContext("tip".into()),
+                Some("N")
+            )),
+            ("allow", "tip\n\nN".to_string())
+        );
+        assert_eq!(
+            text(with_notice(
+                HookDecision::BlockWithMessage("no".into()),
+                Some("N")
+            )),
+            ("block", "no\n\nN".to_string())
+        );
+        assert_eq!(
+            text(with_notice(
+                HookDecision::BlockWithMessage("no".into()),
+                None
+            )),
+            ("block", "no".to_string())
+        );
+    }
 
     #[test]
     fn the_tool_hook_budget_is_three_seconds_unless_set_within_its_bounds() {

@@ -255,18 +255,19 @@ fn a_line_no_tool_takes_still_answers_by_the_deadline() {
 }
 
 // ----------------------------------------------------------------------------
-// Review 3, must-fix M2 (left to the author): the hook's own policy blocks
-// (the init gate, the plan checks, the handoff and memory write guards, the
-// index warm-up stop) are decided after the deadline has started. One
-// decided between the deadline (3 s) and the client's limit (5 s) was the
-// answer in the released hook; now the deadline's allow is.
+// Review 3, must-fix M2: the hook's own policy blocks (the init gate, the
+// plan checks, the handoff and memory write guards, the index warm-up stop)
+// were decided after the deadline had started. One decided between the
+// deadline (3 s) and the client's limit (5 s) was the answer in the released
+// hook, and must stay so. Every kind, in both clients:
+// `tool_hook_block_deadline.rs`.
 // ----------------------------------------------------------------------------
 
 /// The init gate: the session started and has not called `init`, so the
 /// released hook denies another MCP tool. The gate's state answers from a
-/// slow disk past the deadline: the hook answers the deadline's allow, and
-/// the call goes on. (Past the client's own 5 s the released hook was cut
-/// too, and the call went on as well.)
+/// slow disk past the deadline: the hook still answers the block, not the
+/// deadline's allow. (Past the client's own 5 s the released hook was cut,
+/// and the call went on.)
 #[test]
 fn review3_an_init_gate_block_decided_past_the_deadline_is_the_answer() {
     use sha2::Digest;

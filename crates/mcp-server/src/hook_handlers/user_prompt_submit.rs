@@ -76,7 +76,18 @@ fn process_end(started: Instant, deadline: Instant) -> Instant {
 /// its answer together and print it itself. (A prompt the transcript did not
 /// send waits in its queue for the next hook; a prompt the run's lock kept
 /// out is left beside it as a marker; a coaching reply not sent stays.)
+/// A quarter of a smaller budget ([`answer_margin`]).
 const ANSWER_MARGIN: Duration = Duration::from_millis(500);
+
+/// The margin a hook with `budget` keeps: [`ANSWER_MARGIN`], or a quarter of
+/// a budget under 2 s, so that the least budget the variable takes still
+/// leaves three quarters of it to wait for the API.
+fn answer_margin(budget: Duration) -> Duration {
+    ANSWER_MARGIN.min(budget / 4)
+}
+
+/// The margin of this hook's budget, set with its deadline.
+static MARGIN: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
 
 /// How long the hook may still wait, at most `wait`: `wait` itself without a
 /// deadline.
@@ -85,7 +96,7 @@ fn wait_before_answer(deadline: Option<Instant>, wait: Duration) -> Duration {
         wait.min(
             deadline
                 .saturating_duration_since(Instant::now())
-                .saturating_sub(ANSWER_MARGIN),
+                .saturating_sub(*MARGIN.get().unwrap_or(&ANSWER_MARGIN)),
         )
     })
 }
@@ -690,9 +701,11 @@ pub async fn handle() -> Result<()> {
     // (`mid_run_notices::hook_state_wait`), and so do the editors that give
     // the hook no time limit; Claude Code's and Cursor's prompt hooks answer
     // by their deadline.
-    let deadline = (!codex && named.is_none() && stops_the_prompt_hook(editor))
-        .then(|| started + prompt_hook_budget());
+    let budget = prompt_hook_budget();
+    let deadline =
+        (!codex && named.is_none() && stops_the_prompt_hook(editor)).then(|| started + budget);
     if let Some(deadline) = deadline {
+        let _ = MARGIN.set(answer_margin(budget));
         answer::publish(empty_answer(editor));
         answer::answer_by(deadline, process_end(started, deadline));
     }
@@ -1015,9 +1028,29 @@ pub async fn handle() -> Result<()> {
         let config = transcript_config.clone();
         let input = input.clone();
         let client = editor.as_api_str();
+        // The prompt is queued within the queue's own lock wait, whatever
+        // the deadline leaves for sending it, and the process does not end
+        // before it is: a hook that answers at once (or its deadline) would
+        // otherwise end the capture's thread before the prompt is anywhere.
+        let (queued, is_queued) = std::sync::mpsc::channel::<()>();
+        let is_queued = Mutex::new(is_queued);
+        answer::wait_before_ending(Arc::new(move || {
+            let _ = is_queued
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .recv_timeout(super::transcript_capture::PROMPT_QUEUE_WAIT);
+        }));
         super::dirty_drain::off_runtime(budget, move || async move {
-            super::transcript_capture::append_user_prompt(&config, &input, Some(client), budget)
-                .await;
+            super::transcript_capture::append_user_prompt(
+                &config,
+                &input,
+                Some(client),
+                budget,
+                move || {
+                    let _ = queued.send(());
+                },
+            )
+            .await;
         })
         .await;
     };
@@ -1375,6 +1408,12 @@ mod tests {
         assert_eq!(
             prompt_hook_budget_from(Some("0")),
             Duration::from_millis(500)
+        );
+        // Every budget leaves the waits most of it.
+        assert_eq!(answer_margin(Duration::from_secs(3)), ANSWER_MARGIN);
+        assert_eq!(
+            answer_margin(Duration::from_millis(500)),
+            Duration::from_millis(125)
         );
     }
 

@@ -45,6 +45,29 @@ impl Answer {
     }
 }
 
+/// What the process still waits for once its answer is printed and its
+/// records made, whoever printed it: work the answer does not carry that the
+/// end of the process must not cut (a prompt being queued for the
+/// transcript). Each wait has a limit of its own, and the deadline's
+/// `end_by` ends them all.
+static BEFORE_END: Mutex<Vec<Record>> = Mutex::new(Vec::new());
+
+/// Make the process wait for `wait` before it ends (see [`BEFORE_END`]).
+pub(crate) fn wait_before_ending(wait: Record) {
+    BEFORE_END
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(wait);
+}
+
+fn waits_before_end() -> Vec<Record> {
+    std::mem::take(
+        &mut *BEFORE_END
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
+}
+
 /// Taken by whichever prints first, the hook or its deadline: the editor
 /// reads one answer.
 static ANSWERED: AtomicBool = AtomicBool::new(false);
@@ -81,6 +104,9 @@ pub(crate) fn give(answer: Answer) -> bool {
             record();
         }
     }
+    for wait in waits_before_end() {
+        wait();
+    }
     true
 }
 
@@ -116,8 +142,10 @@ pub(crate) fn answer_by(deadline: Instant, end_by: Instant) {
                 Some(answer) => {
                     let printed = print(answer.line.as_deref()).is_ok();
                     let_go_of_output();
-                    if printed && !answer.records.is_empty() {
-                        record_until(answer.records, end_by);
+                    let mut work = if printed { answer.records } else { Vec::new() };
+                    work.extend(waits_before_end());
+                    if !work.is_empty() {
+                        record_until(work, end_by);
                     }
                 }
                 None => std::thread::sleep(end_by.saturating_duration_since(Instant::now())),
@@ -126,9 +154,9 @@ pub(crate) fn answer_by(deadline: Instant, end_by: Instant) {
         });
 }
 
-/// Make `records` on a thread of their own, and wait for them until
-/// `end_by`: one stuck on the disk is left behind (the process is about to
-/// end), and what it did not record is shown again.
+/// Make `records` (and the waits before the end) on a thread of their own,
+/// and wait for them until `end_by`: one stuck on the disk is left behind
+/// (the process is about to end), and what it did not record is shown again.
 fn record_until(records: Vec<Record>, end_by: Instant) {
     let (done, finished) = std::sync::mpsc::channel::<()>();
     let started = std::thread::Builder::new()

@@ -48,6 +48,9 @@ const MAX_ATTEMPTS_PER_HOOK: u32 = 3;
 const MAX_PERSISTENT_ATTEMPTS: u32 = 12;
 const INITIAL_RETRY_BACKOFF: Duration = Duration::from_millis(120);
 const STATE_LOCK_WAIT: Duration = Duration::from_millis(1_000);
+/// How long the prompt hook's process waits, once it has answered, for its
+/// prompt to be queued: the queue's lock wait and the write.
+pub(crate) const PROMPT_QUEUE_WAIT: Duration = Duration::from_millis(1_500);
 const DRAIN_LOCK_WAIT_CAP: Duration = Duration::from_millis(3_200);
 
 const MAX_PENDING_PER_SESSION: usize = 64;
@@ -356,17 +359,21 @@ fn enqueue_message(
 /// retries transient failures, and records any persistent failure. Sending
 /// stops after `budget` ([`PROMPT_CAPTURE_BUDGET`] at most, less when the
 /// prompt hook's own deadline is nearer); what is not sent stays queued.
+/// `queued` is called once the prompt is in the session's queue (or will not
+/// be: nothing to queue, or its lock was held past its wait), before anything
+/// is sent: the hook's process must not end before then.
 pub(crate) async fn append_user_prompt(
     config: &TranscriptHookConfig,
     input: &Value,
     client_name: Option<&str>,
     budget: Duration,
+    queued: impl FnOnce(),
 ) {
     let Some(raw_prompt) = extract_verbatim_user_prompt(input) else {
-        return;
+        return queued();
     };
     let Some(prepared) = prepare_transcript_message(&raw_prompt, input) else {
-        return;
+        return queued();
     };
     record_and_drain(
         config,
@@ -376,6 +383,7 @@ pub(crate) async fn append_user_prompt(
         client_name.map(str::to_string),
         None,
         budget,
+        queued,
     )
     .await;
 }
@@ -395,6 +403,7 @@ pub(crate) async fn append_assistant_reply(
         None,
         turn_file_edits(input),
         STOP_CAPTURE_BUDGET,
+        || {},
     )
     .await;
 }
@@ -496,20 +505,23 @@ async fn record_and_drain(
     client_name: Option<String>,
     tool_calls: Option<Value>,
     budget: Duration,
+    queued: impl FnOnce(),
 ) {
     let candidates = candidate_session_ids(input);
     let Some(host_session) = host_session_key(input) else {
-        return;
+        return queued();
     };
     if candidates.is_empty() || config.api_key.is_empty() {
-        return;
+        return queued();
     }
 
     let idempotency_key = message_idempotency_key(input, role, &content);
     let timestamp = Utc::now().to_rfc3339();
 
     let Some(path) = session_state_path(&host_session) else {
-        // Fallback when HOME is unavailable: direct best-effort attempt with retry.
+        // Fallback when HOME is unavailable: direct best-effort attempt with
+        // retry. There is no queue to wait for.
+        queued();
         let deadline = Instant::now() + budget;
         let _ = direct_send_without_state(
             config,
@@ -535,6 +547,7 @@ async fn record_and_drain(
         client_name,
         tool_calls,
     );
+    queued();
 
     // Too little time for one request (the prompt hook's deadline is near):
     // the message waits in the queue for the next hook, rather than counting

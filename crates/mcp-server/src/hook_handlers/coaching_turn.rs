@@ -356,9 +356,20 @@ fn says_learning_off(response: &Value) -> bool {
         && data.get("reason").and_then(Value::as_str) == Some("learning_off")
 }
 
+/// Whether an answer with `status` came from a server that has the turn or
+/// refused it for good. A gateway's or an overloaded server's answer (5xx,
+/// 408, 429; often a proxy's HTML page) says the server may never have had
+/// it.
+fn server_answered(status: reqwest::StatusCode) -> bool {
+    !(status.is_server_error()
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+}
+
 /// Send one turn. Best effort: network and API errors are ignored. Whether
 /// the server answered (it has the turn, or refused it for good): `false`
-/// when nothing was sent or no answer came.
+/// when nothing was sent, no answer came, or the answer was a gateway's or
+/// an overloaded server's ([`server_answered`]).
 pub async fn send(destination: &Destination<'_>, turn: &Turn<'_>) -> bool {
     if destination.api_key.is_empty()
         || turn.user_message.trim().is_empty()
@@ -380,6 +391,9 @@ pub async fn send(destination: &Destination<'_>, turn: &Turn<'_>) -> bool {
     let Ok(response) = response else {
         return false;
     };
+    if !server_answered(response.status()) {
+        return false;
+    }
     let Ok(body) = response.json::<Value>().await else {
         return true;
     };
@@ -517,6 +531,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("coaching-turns.json");
         (dir, path)
+    }
+
+    #[test]
+    fn only_a_server_that_has_the_turn_or_refused_it_for_good_answered() {
+        use reqwest::StatusCode;
+        for status in [
+            StatusCode::OK,
+            StatusCode::ACCEPTED,
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::NOT_FOUND,
+        ] {
+            assert!(server_answered(status), "{status}");
+        }
+        for status in [
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::GATEWAY_TIMEOUT,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            assert!(!server_answered(status), "{status}");
+        }
     }
 
     #[test]

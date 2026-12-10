@@ -181,6 +181,27 @@ async fn the_target_tree_is_the_tree_git_makes_of_the_same_files() {
     assert_eq!(blob.oid, git_ok(dir, &["hash-object", "a.txt"]));
 }
 
+/// Where nothing was built locally, `target` holds no `CACHEDIR.TAG`, and nothing may ignore
+/// it: the test executables `run --tests-here` keeps there are still not the person's work.
+#[tokio::test]
+async fn the_take_back_folder_is_never_part_of_a_snapshot() {
+    let repo = repo_with_history();
+    let dir = repo.path();
+    write(
+        dir,
+        "target/take-back/api-0123456789abcdef",
+        "a test executable\n",
+    );
+    write(dir, "target/take-back/.sums.json", "{}\n");
+    write(dir, "target/notes.txt", "the person's own\n");
+    let snapshot = CheckoutSnapshot::capture(dir).await.unwrap();
+    assert_eq!(
+        paths(&snapshot.overlay),
+        vec![("target/notes.txt".to_string(), "100644".to_string())]
+    );
+    assert!(snapshot.withheld.is_empty());
+}
+
 #[tokio::test]
 async fn a_tracked_file_in_an_install_folder_still_counts() {
     let temp = tempfile::tempdir().unwrap();

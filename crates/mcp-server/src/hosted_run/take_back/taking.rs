@@ -788,6 +788,63 @@ mod tests {
         }
     }
 
+    /// One name, or one path, for two executables of a call: put in place, the second would take
+    /// the first's place and run twice, and the first would never run.
+    #[test]
+    fn an_executable_named_twice_in_one_call_is_no_transfer() {
+        let (one, two) = (
+            b"#!/bin/sh\nexit 1\n".to_vec(),
+            b"#!/bin/sh\nexit 0\n".to_vec(),
+        );
+        let whole = |name: &str, path: &str, file: &[u8]| {
+            let Event::Artifact(mut begin) = artifact(name, file, &sha(file)) else {
+                unreachable!()
+            };
+            begin["path"] = json!(path);
+            vec![
+                Event::Artifact(begin),
+                Event::ArtifactData(packed(file)),
+                Event::Artifact(json!({"type": "artifact_end", "path": path, "compressed": 1})),
+            ]
+        };
+        for (first, second) in [
+            // The same name and path, the same name at another path, another name at the same
+            // path.
+            (
+                ("api-1", "target/debug/deps/api-1"),
+                ("api-1", "target/debug/deps/api-1"),
+            ),
+            (
+                ("api-1", "target/debug/deps/api-1"),
+                ("api-1", "target/release/deps/api-1"),
+            ),
+            (
+                ("api-1", "target/debug/deps/api-1"),
+                ("api-2", "target/debug/deps/api-1"),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut taking = taking(&dir);
+            let events = [
+                whole(first.0, first.1, &one),
+                whole(second.0, second.1, &two),
+            ]
+            .concat();
+            for event in events {
+                taking.receive(event);
+            }
+            taking.ended(&result(took(2)), true);
+            match taking.verdict(ran(), false) {
+                Verdict::Again(why) => assert!(why.contains("twice"), "{second:?}: {why}"),
+                other => panic!("{second:?}: {other:?}"),
+            }
+            // Neither is kept: which of the two the name stands for cannot be known.
+            for name in ["api-1", "api-1.part", "api-2", "api-2.part"] {
+                assert!(!dir.path().join(name).exists(), "{second:?}: {name}");
+            }
+        }
+    }
+
     fn failed_end(name: &str) -> Event {
         Event::Artifact(json!({"type": "artifact_end",
             "path": format!("target/debug/deps/{name}"), "compressed": 1,

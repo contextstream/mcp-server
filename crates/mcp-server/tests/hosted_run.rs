@@ -769,6 +769,7 @@ mod tests_here {
     const MARKER: &str = "read through the path the tests were built at";
     const EXE: &str = "api-0123456789abcdef";
     const REFUSE: &str = "CONTEXTSTREAM_TEST_REFUSE_NAMESPACES";
+    const DECODER_ABORTS: &str = "CONTEXTSTREAM_TEST_DECODER_ABORTS";
     const BIN: &str = env!("CARGO_BIN_EXE_contextstream-mcp");
 
     /// A checkout set up for take-back: a package folder, a file its tests read, `target`
@@ -1361,6 +1362,136 @@ mod tests_here {
             tree_at.display()
         );
         assert!(said.contains(&link), "{said}");
+    }
+
+    /// A stream the decoder cannot survive (a panic in it ends its process in a release build,
+    /// which aborts on a panic) ends as any stream that did not come whole: a line that says
+    /// why, the call once more, then the line here as typed, and nothing of it kept or run.
+    #[tokio::test]
+    async fn tests_here_runs_the_line_here_when_the_decoder_of_an_executable_dies() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let file = script("api", &tree_at, 3);
+        let once = [
+            vec![output("   Compiling api v0.1.0\n")],
+            sent(EXE, &file),
+            vec![built(&tree_at, &[&file])],
+        ]
+        .concat();
+        let (worker_url, _) = scripted_worker(vec![once.clone(), once]).await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout
+            .run(LINE, &[])
+            .env(DECODER_ABORTS, "1")
+            .output()
+            .await
+            .unwrap();
+        assert_ran_as_typed(&checkout, &output);
+        let lines = stderr_lines(&output);
+        assert!(
+            lines.iter().any(|line| line.contains(EXE)
+                && line.contains("decoder")
+                && line.ends_with("; asking the service once more")),
+            "{lines:?}"
+        );
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        assert!(checkout.kept().is_empty(), "{:?}", checkout.kept());
+    }
+
+    /// One name for two executables: the second would take the first's place and run twice, a
+    /// green run in which the first one's tests never ran. Nothing of it is kept or run.
+    #[tokio::test]
+    async fn tests_here_runs_nothing_when_the_service_names_one_executable_twice() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let (first, second) = (script("first", &tree_at, 1), script("second", &tree_at, 0));
+        let once = [
+            sent(EXE, &first),
+            sent(EXE, &second),
+            vec![built(&tree_at, &[&first, &second])],
+        ]
+        .concat();
+        let (worker_url, _) = scripted_worker(vec![once.clone(), once]).await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_ran_as_typed(&checkout, &output);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.contains("first args=") && !stdout.contains("second args="),
+            "{stdout}"
+        );
+        let lines = stderr_lines(&output);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(EXE) && line.contains("twice")),
+            "{lines:?}"
+        );
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        assert!(checkout.kept().is_empty(), "{:?}", checkout.kept());
+    }
+
+    /// `target` is a link into the folder the tmpfs would go on: bound there, no executable
+    /// would be found. That is known before any of them runs.
+    #[tokio::test]
+    async fn tests_here_runs_the_line_here_when_binding_would_cover_the_take_back_folder() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.elsewhere();
+        let builds = std::fs::canonicalize(checkout.elsewhere.path())
+            .unwrap()
+            .join("builds");
+        std::fs::create_dir(&builds).unwrap();
+        std::os::unix::fs::symlink(&builds, checkout.cli.repo.path().join("target")).unwrap();
+        let file = script("api", &tree_at, 3);
+        let (worker_url, _) =
+            scripted_worker(vec![
+                [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat()
+            ])
+            .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_ran_as_typed(&checkout, &output);
+        let said = String::from_utf8_lossy(&output.stderr);
+        let folder = builds.join("take-back");
+        assert!(
+            said.contains(&format!(
+                "the take-back folder {} lies under",
+                folder.display()
+            )),
+            "{said}"
+        );
+    }
+
+    /// Where nothing ignores `target`, what take-back keeps there is still nothing git lists:
+    /// not for `git add -A`, and not for the snapshot of the next call.
+    #[tokio::test]
+    async fn tests_here_leaves_nothing_for_git_to_list_where_target_is_not_ignored() {
+        let mut checkout = Checkout::new();
+        std::fs::remove_file(checkout.cli.repo.path().join(".gitignore")).unwrap();
+        let tree_at = checkout.root();
+        let file = script("api", &tree_at, 3);
+        let (worker_url, _) =
+            scripted_worker(vec![
+                [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat()
+            ])
+            .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert_eq!(checkout.kept(), [EXE]);
+        let listed = std::process::Command::new("git")
+            .args(["status", "--porcelain", "--untracked-files=all", "--"])
+            .arg("target")
+            .current_dir(checkout.cli.repo.path())
+            .env("HOME", checkout.cli.home.path())
+            .output()
+            .unwrap();
+        assert!(listed.status.success(), "{listed:?}");
+        assert_eq!(String::from_utf8_lossy(&listed.stdout), "");
     }
 
     /// The helper itself, run for real: inside, the checkout is seen at the bound path, the

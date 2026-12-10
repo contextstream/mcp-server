@@ -28,6 +28,9 @@ pub(super) const HAVE_MAX: usize = 64;
 const WAITING: usize = 8;
 /// How much is read or written at once.
 const CHUNK: usize = 1 << 20;
+/// A test hook: set, the decoder of a stream ends as a panic in it ends in a release build, which
+/// is built with `panic = "abort"`: the process it runs in is aborted.
+pub(super) const ABORT_FOR_TESTS: &str = "CONTEXTSTREAM_TEST_DECODER_ABORTS";
 
 /// What [`HASHES`] keeps of each file: its size, its modification time in nanoseconds, its sha256.
 type Kept = BTreeMap<String, (u64, i64, String)>;
@@ -350,6 +353,9 @@ fn write_decoded(
     waiting: Receiver<Vec<u8>>,
     most: u64,
 ) -> Result<Written, Failure> {
+    if std::env::var_os(ABORT_FOR_TESTS).is_some_and(|value| !value.is_empty()) {
+        std::process::abort();
+    }
     let mut stream = Pieces {
         waiting,
         piece: Vec::new(),
@@ -613,6 +619,138 @@ mod tests {
         drop(store);
         let fresh = tempfile::tempdir().unwrap();
         assert!(Store::open(fresh.path()).unwrap().dir().is_dir());
+    }
+
+    /// The folder is its user's alone from the start: no other user can put a file in it.
+    #[test]
+    fn the_folder_is_made_for_its_user_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let mode = std::fs::metadata(store.dir()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{:o}", mode & 0o777);
+    }
+
+    /// A `take-back` that is a link leads to a folder that is not take-back's: it is not used,
+    /// and no file where it leads is removed.
+    #[test]
+    fn a_folder_that_is_a_link_is_refused_and_nothing_it_leads_to_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("notes"), b"not take-back's").unwrap();
+        std::fs::write(other.path().join("draft.part"), b"nor this").unwrap();
+        std::fs::create_dir_all(root.path().join("target")).unwrap();
+        std::os::unix::fs::symlink(other.path(), root.path().join(FOLDER)).unwrap();
+        let opened = Store::open(root.path());
+        if let Ok(store) = &opened {
+            // What a run does once the executables it named are here.
+            store.keep_only(&BTreeSet::new());
+        }
+        for name in ["notes", "draft.part"] {
+            assert!(
+                other.path().join(name).exists(),
+                "{name}, a file where the link leads, was removed"
+            );
+        }
+        let why = opened.err().expect("a folder that is a link is not used");
+        assert!(why.contains("is a link"), "{why}");
+    }
+
+    /// A folder another user can write to may hold a file that user put there after its sha256
+    /// was checked: it is not used. Nor is a folder that is another user's.
+    #[test]
+    fn a_folder_others_can_write_or_another_users_is_refused() {
+        let with_mode = |mode: u32| {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join(FOLDER);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, Permissions::from_mode(mode)).unwrap();
+            (root, dir)
+        };
+        for mode in [0o770, 0o720, 0o707, 0o702, 0o777] {
+            let (root, _) = with_mode(mode);
+            let why = Store::open(root.path())
+                .err()
+                .unwrap_or_else(|| panic!("a folder of mode {mode:o} is used"));
+            assert!(why.contains("can be written by"), "{mode:o}: {why}");
+        }
+        // Who may read it is no concern.
+        for mode in [0o700, 0o750, 0o755] {
+            let (root, _) = with_mode(mode);
+            assert!(Store::open(root.path()).is_ok(), "{mode:o}");
+        }
+        // Another user's folder: only root can make one, so only root tries this.
+        let (root, dir) = with_mode(0o700);
+        if std::os::unix::fs::chown(&dir, Some(65_534), None).is_ok() {
+            let why = Store::open(root.path())
+                .err()
+                .expect("another user's folder is not used");
+            assert!(why.contains("another user"), "{why}");
+        }
+    }
+
+    /// A `target` that is a link (to a larger disk, say) is followed, as cargo follows it: the
+    /// folder is made where it leads.
+    #[test]
+    fn a_target_that_is_a_link_is_followed_to_a_folder_of_the_users_own() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), root.path().join("target")).unwrap();
+        let store = Store::open(root.path()).unwrap();
+        assert_eq!(store.dir(), root.path().join(FOLDER));
+        assert!(elsewhere.path().join("take-back").is_dir());
+        std::fs::write(store.dir().join("api-1"), b"one").unwrap();
+        assert_eq!(
+            store.have(),
+            BTreeMap::from([("api-1".to_string(), sha(b"one"))])
+        );
+    }
+
+    /// A link in the folder is never written through, and is not one of the files here.
+    #[test]
+    fn a_link_in_the_folder_is_never_written_through_or_taken_for_a_file() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let mine = outside.path().join("mine");
+        std::fs::write(&mine, b"mine").unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let dir = store.dir().to_path_buf();
+        // Where a file on its way in goes.
+        std::os::unix::fs::symlink(&mine, dir.join("api-1.part")).unwrap();
+        let file = big_file();
+        let mut incoming = Incoming::begin(&dir, "api-1", file.len() as u64, &sha(&file)).unwrap();
+        incoming.push(packed(&file));
+        let path = incoming.finish().unwrap();
+        let untouched = || std::fs::read(&mine).unwrap() == b"mine";
+        assert!(untouched(), "the file the link leads to was written");
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        assert!(std::fs::read(&path).unwrap() == file);
+        // Under an executable's name.
+        std::os::unix::fs::symlink(&mine, dir.join("api-2")).unwrap();
+        assert!(!store.have().contains_key("api-2"));
+        store.keep_only(&BTreeSet::from(["api-1"]));
+        assert!(untouched(), "the file the link leads to was removed");
+        assert!(dir.join("api-1").exists());
+    }
+
+    /// Where nothing ignores `target` (and nothing was built here, so it holds no
+    /// `CACHEDIR.TAG`), git lists what is in it: the folder ignores itself.
+    #[test]
+    fn git_lists_nothing_of_the_folder_where_target_is_not_ignored() {
+        let root = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        git(&["init", "-q"]);
+        let store = Store::open(root.path()).unwrap();
+        std::fs::write(store.dir().join("api-1"), b"one").unwrap();
+        store.have();
+        assert_eq!(git(&["status", "--porcelain", "--untracked-files=all"]), "");
     }
 
     #[test]

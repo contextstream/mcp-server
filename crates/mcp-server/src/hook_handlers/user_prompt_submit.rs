@@ -668,7 +668,7 @@ struct ContextPart {
 /// is recorded once the answer has been printed, by whichever prints it,
 /// the hook or its deadline (`super::answer`).
 pub async fn handle() -> Result<()> {
-    let started = Instant::now();
+    let started = answer::process_started();
     let input: Value =
         serde_json::from_reader(std::io::stdin().lock()).unwrap_or_else(|_| serde_json::json!({}));
     // A client with hook names of its own (`super::host`) sends its own

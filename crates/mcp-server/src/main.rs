@@ -993,6 +993,9 @@ Non-interactive shortcuts (CI, scripts, refresh after login):
 const HOOK_EXIT_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 fn main() -> Result<()> {
+    // A hook's deadline runs from the process's start, before the command
+    // line is read and the runtime is built.
+    mcp_server::hook_handlers::note_process_start();
     let cli = Cli::parse();
 
     // Process-environment writes happen here, before any runtime (and so any

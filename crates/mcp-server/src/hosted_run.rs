@@ -2330,6 +2330,42 @@ mod tests {
         assert_eq!(missing_program_in("absent", None), None);
     }
 
+    /// A check queued for a local slot (`pool-heavy cargo test`) needs the
+    /// wrapper and the program it runs, as one behind `env` or `timeout` does.
+    #[test]
+    fn a_queued_check_needs_its_wrapper_and_its_program_here() {
+        let folder = tempfile::tempdir().unwrap();
+        let bin = folder.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for name in ["pool-heavy", "present", "timeout"] {
+            std::fs::write(bin.join(name), "").unwrap();
+        }
+        let path_var = std::env::join_paths([&bin]).unwrap();
+        let missing = |line: &str| missing_program_in(line, Some(path_var.as_os_str()));
+        for line in [
+            "pool-heavy absent test --locked -p vecpg",
+            "FOO=1 pool-heavy absent test",
+            "pool-heavy timeout 560 absent test",
+            "cd crates/x && pool-heavy absent test 2>&1 | tail -5",
+        ] {
+            assert_eq!(missing(line), Some("absent".to_string()), "{line:?}");
+        }
+        assert_eq!(missing("pool-heavy present test"), None);
+        // The wrapper runs its first word: an option or an assignment there is beyond this reading.
+        for line in [
+            "pool-heavy -n 2 absent test",
+            "pool-heavy FOO=1 absent test",
+        ] {
+            assert_eq!(missing(line), None, "{line:?}");
+        }
+        // Without the wrapper here, the line as typed cannot start here.
+        std::fs::remove_file(bin.join("pool-heavy")).unwrap();
+        assert_eq!(
+            missing("pool-heavy present test"),
+            Some("pool-heavy".to_string())
+        );
+    }
+
     #[test]
     fn the_ran_line_names_no_host() {
         let line =

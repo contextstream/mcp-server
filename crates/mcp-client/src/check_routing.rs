@@ -933,6 +933,115 @@ mod tests {
         }
     }
 
+    /// On a shared machine a heavy check waits for a local slot (`pool-heavy
+    /// cargo test`): the check is the command the wrapper runs, as it is the
+    /// command `timeout` runs. The wrapper stands after the assignments and
+    /// may run a `timeout`; it takes no options and runs its first word, so a
+    /// line with an option or an assignment after it, or with it after a
+    /// `timeout`, is read as it always was.
+    #[test]
+    fn a_check_behind_a_local_queue_wrapper_is_read_as_the_check_it_runs() {
+        assert_eq!(
+            program("pool-heavy cargo test --locked -p vecpg"),
+            Some("cargo")
+        );
+        assert_eq!(
+            family("pool-heavy cargo test --locked -p vecpg").as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(
+            program("/usr/local/bin/pool-heavy cargo clippy --workspace"),
+            Some("cargo")
+        );
+        assert_eq!(
+            family(
+                "cd crates/api && RUSTFLAGS=-Dwarnings pool-heavy cargo test -p api 2>&1 | tail -5"
+            )
+            .as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(
+            family("pool-heavy timeout 560 go test ./tests/integration").as_deref(),
+            Some("go test")
+        );
+        assert!(is_formatter("pool-heavy cargo fmt --all -- --check"));
+        assert!(!is_formatter("pool-heavy cargo test"));
+        assert_eq!(program("pool-heavy"), None);
+        for line in [
+            "timeout 560 pool-heavy go test ./tests/integration",
+            "pool-heavy FOO=1 cargo test",
+            "pool-heavy -n 2 cargo test",
+        ] {
+            assert_eq!(program(line), Some("pool-heavy"), "{line}");
+        }
+        assert_eq!(program("pool-heavier cargo test"), Some("pool-heavier"));
+        assert_eq!(program("echo pool-heavy cargo test"), Some("echo"));
+    }
+
+    /// A queued check needs its wrapper and its program here, and its build
+    /// cache is its program's. Its timings are kept under the line as typed,
+    /// as a `timeout` line's are, and count for its family: a queued run here
+    /// that waited for a slot says checks of its family are slow here.
+    #[test]
+    fn a_check_behind_a_local_queue_wrapper_is_routed_as_the_check_it_runs() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let repo = temp.path().join("repo");
+        let bin = temp.path().join("bin");
+        for folder in [
+            home.clone(),
+            repo.join(".git"),
+            repo.join("target/debug"),
+            bin.clone(),
+        ] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(bin.join("pool-heavy"), "").unwrap();
+        let path_var = std::env::join_paths([&bin]).unwrap();
+        let now = SystemTime::now();
+        let evidence = |store: &Store, command: &str| {
+            evidence_with(
+                store,
+                command,
+                &repo,
+                Some(&path_var),
+                Some(&home),
+                |_| None,
+                false,
+                now,
+            )
+        };
+        let queued = "pool-heavy cargo test --locked -p vecpg";
+
+        // The wrapper is here and cargo is not: the check cannot run here.
+        assert!(!evidence(&Store::default(), queued).installed);
+        std::fs::write(bin.join("cargo"), "").unwrap();
+        let both = evidence(&Store::default(), queued);
+        assert!(both.installed && both.warm_cache == Some(true), "{both:?}");
+        // Cargo is here and the wrapper is not: the line as typed cannot start here.
+        std::fs::remove_file(bin.join("pool-heavy")).unwrap();
+        assert_eq!(
+            decide(&evidence(&Store::default(), queued)),
+            Route::Hosted(Why::NotInstalledHere)
+        );
+        std::fs::write(bin.join("pool-heavy"), "").unwrap();
+
+        let mut store = Store::default();
+        store.record(
+            &checkout_key(&repo),
+            queued,
+            Outcome::RanHere(Duration::from_secs(400)),
+            now,
+        );
+        assert_eq!(
+            decide(&evidence(&store, queued)),
+            Route::Hosted(Why::SlowHere)
+        );
+        let bare = evidence(&store, "cargo test --locked -p vecpg");
+        assert_eq!(bare.here, None, "the bare line is timed on its own");
+        assert_eq!(decide(&bare), Route::Hosted(Why::FamilySlowHere));
+    }
+
     #[test]
     fn a_program_is_installed_when_the_path_or_the_folder_holds_it() {
         let temp = tempfile::tempdir().unwrap();

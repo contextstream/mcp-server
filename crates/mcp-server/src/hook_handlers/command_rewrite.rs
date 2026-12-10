@@ -836,7 +836,7 @@ mod tests {
                     argument: "command".to_string(),
                     cwd_argument: Some("cwd".to_string()),
                     patterns: vec![
-                        r#"^(cd [A-Za-z0-9._/-]+ && )?([A-Z][A-Z0-9_]*=(?:[A-Za-z0-9._:@+,=/-]+|"[A-Za-z0-9._:@+,=/ -]+") )*(cargo (check|clippy|test)( [A-Za-z0-9=:,._/+-]+)*)( 2>&1)?( ?\| ?tail( -n ?[0-9]+| -[0-9]+)?)?$"#.to_string(),
+                        r#"^(cd [A-Za-z0-9._/-]+ && )?([A-Z][A-Z0-9_]*=(?:[A-Za-z0-9._:@+,=/-]+|"[A-Za-z0-9._:@+,=/ -]+") )*(timeout [0-9]{1,5}[smh]? )?(cargo (check|clippy|test)( [A-Za-z0-9=:,._/+-]+)*)( 2>&1)?( ?\| ?tail( -n ?[0-9]+| -[0-9]+)?)?$"#.to_string(),
                     ],
                 },
             }],
@@ -885,6 +885,99 @@ mod tests {
             &|_| true,
         );
         assert_eq!(off, Rewrite::default());
+    }
+
+    /// On a shared machine a heavy check waits for a local slot: `pool-heavy
+    /// cargo test`. The hints know nothing of the wrapper, so the check behind
+    /// it is matched as it would be bare, and routed from the line as typed
+    /// (`check_routing` reads past the wrapper). The line is handed to `run`
+    /// as typed, wrapper and all: `run` sends the check without it, and where
+    /// the line runs here it waits for its slot.
+    #[test]
+    fn a_check_behind_a_local_queue_wrapper_is_handed_to_run_as_typed() {
+        let cache = test_cache();
+        let bin = "/usr/local/bin/contextstream-mcp";
+        let run = |command: &str| format!("'{bin}' run --tool 'check' -- '{command}'");
+        let asked = std::cell::RefCell::new(Vec::new());
+        // This machine runs clippy fast; the rest goes to the hosted runner.
+        let hosted = |check: &str| {
+            asked.borrow_mut().push(check.to_string());
+            !check.contains("clippy")
+        };
+        let routed =
+            |command: &str| rewrite_routed(&json!({"command": command}), bin, &cache, &hosted);
+
+        for (line, expected) in [
+            (
+                "pool-heavy cargo test --locked -p vecpg",
+                run("pool-heavy cargo test --locked -p vecpg"),
+            ),
+            (
+                "/usr/local/bin/pool-heavy cargo test -p api 2>&1 | tail -5",
+                run("/usr/local/bin/pool-heavy cargo test -p api 2>&1 | tail -5"),
+            ),
+            (
+                "RUSTFLAGS=-Dwarnings pool-heavy cargo check --workspace",
+                run("RUSTFLAGS=-Dwarnings pool-heavy cargo check --workspace"),
+            ),
+            (
+                "pool-heavy timeout 560 cargo test -p api",
+                run("pool-heavy timeout 560 cargo test -p api"),
+            ),
+            (
+                "cd crates/api && pool-heavy cargo test -p api 2>&1 | grep -E 'error|warning'",
+                format!(
+                    "cd crates/api && {} 2>&1 | grep -E 'error|warning'",
+                    run("pool-heavy cargo test -p api")
+                ),
+            ),
+        ] {
+            let rewrite = routed(line);
+            assert_eq!(
+                rewrite
+                    .output
+                    .as_ref()
+                    .map(|out| out["hookSpecificOutput"]["updatedInput"]["command"].clone()),
+                Some(Value::String(expected)),
+                "{line}"
+            );
+            assert!(rewrite.kept_here.is_empty(), "{line}");
+        }
+        assert!(
+            !asked.borrow().is_empty()
+                && asked
+                    .borrow()
+                    .iter()
+                    .all(|check| check.contains("pool-heavy ")),
+            "routing is asked about the line as typed: {:?}",
+            asked.borrow()
+        );
+
+        // A check kept here is kept as typed, and timed as typed.
+        let kept = routed("pool-heavy cargo clippy --workspace");
+        assert_eq!(kept.output, None);
+        assert_eq!(
+            kept.kept_here,
+            vec!["pool-heavy cargo clippy --workspace".to_string()]
+        );
+
+        // Read as typed, and so left as typed: the wrapper after a `timeout`,
+        // an option or an assignment after the wrapper, no command after it,
+        // another name, and a line that switches remote checks off.
+        for line in [
+            "timeout 560 pool-heavy cargo test -p api",
+            "pool-heavy FOO=1 cargo test -p api",
+            "pool-heavy -n 2 cargo test -p api",
+            "pool-heavy",
+            "pool-heavier cargo test -p api",
+            "CONTEXTSTREAM_HOSTED_TOOLS=off pool-heavy cargo test -p api",
+        ] {
+            assert_eq!(
+                rewrite_routed(&json!({"command": line}), bin, &cache, &|_| true),
+                Rewrite::default(),
+                "{line}"
+            );
+        }
     }
 
     #[test]

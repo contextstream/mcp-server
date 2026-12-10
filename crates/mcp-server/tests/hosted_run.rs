@@ -345,6 +345,148 @@ fn assert_local(output: &Output) {
     assert_eq!(output.stdout, b"local-output");
 }
 
+// ---- A check queued for a local slot --------------------------------------------------------
+
+/// The check, as the service takes it.
+const CHECK: &str = "sh -c 'printf local-output; exit 7'";
+/// The same check as typed on a shared machine, where heavy jobs wait for a local slot.
+const QUEUED: &str = "pool-heavy sh -c 'printf local-output; exit 7'";
+
+/// A `pool-heavy` on `PATH` that notes each command it is given, then runs it: the `PATH` to run
+/// with, and the file of its notes.
+fn queue_wrapper(cli: &Cli) -> (std::ffi::OsString, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = cli.home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let notes = cli.home.path().join("pool-heavy.log");
+    let wrapper = bin.join("pool-heavy");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec \"$@\"\n",
+            notes.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    (path, notes)
+}
+
+/// An API whose `check` takes [`CHECK`] and answers each call with a stream at `worker_url`: the
+/// commands it was sent.
+async fn queue_api(worker_url: String) -> (String, Arc<Mutex<Vec<String>>>) {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let log = sent.clone();
+    let url = serve(
+        Router::new()
+            .route(
+                CATALOG,
+                get(|| async {
+                    Json(json!({"success": true, "data": {"tools": [{
+                        "name": "check", "description": "Remote checks", "input_schema": {"type": "object"},
+                        "transport": {"kind": "stream"}, "attachments": ["checkout_snapshot"],
+                        "command_hints": {"argument": "command", "patterns": [format!("^{CHECK}$")]}
+                    }]}}))
+                }),
+            )
+            .route(
+                CALL,
+                post(move |Json(body): Json<Value>| async move {
+                    let command = body["arguments"]["command"].clone();
+                    log.lock()
+                        .unwrap()
+                        .push(command.as_str().unwrap_or_default().to_string());
+                    Json(json!({
+                        "call": {"id": CALL_ID},
+                        "stream": {
+                            "url": worker_url, "token": "one-call", "protocol": "frames/1",
+                            "request": {"id": CALL_ID, "repo_key": "test-repo",
+                                "command": command, "timeout_s": 60, "wait_s": 5}
+                        }
+                    }))
+                }),
+            ),
+    )
+    .await;
+    (url, sent)
+}
+
+#[tokio::test]
+async fn a_queued_check_is_sent_without_its_wrapper_and_takes_no_slot_here_when_it_runs_there() {
+    // Handed over by the hook, its tool named; and typed by hand, routed by `run`.
+    for options in [&["--tool", "check"][..], &[]] {
+        let (worker_url, _) = scripted_worker(vec![vec![
+            output("remote-output"),
+            json_frame(json!({"type": "result", "ran": true, "exit": 23, "seconds": 1.5})),
+        ]])
+        .await;
+        let (api, sent) = queue_api(worker_url).await;
+        let cli = Cli::new(api);
+        let (path, notes) = queue_wrapper(&cli);
+        let output = cli
+            .run_command(options, QUEUED)
+            .env("PATH", &path)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(23), "{options:?}: {output:?}");
+        assert_eq!(output.stdout, b"remote-output", "{options:?}");
+        assert_eq!(*sent.lock().unwrap(), [CHECK], "{options:?}");
+        assert!(!notes.exists(), "{options:?}: the wrapper ran here");
+    }
+}
+
+#[tokio::test]
+async fn a_queued_check_that_runs_here_runs_as_typed_and_waits_for_its_slot() {
+    let declined = json_frame(json!({"type": "result", "ran": false, "exit": 75,
+        "refused": "every slot is taken, so it runs in the session"}));
+    let (worker_url, _) = scripted_worker(vec![vec![declined]]).await;
+    let (api, sent) = queue_api(worker_url).await;
+    let cli = Cli::new(api);
+    let (path, notes) = queue_wrapper(&cli);
+    let run = |options: &[&str]| {
+        let mut command = cli.run_command(options, QUEUED);
+        command.env("PATH", &path);
+        command
+    };
+    let slots_taken = || {
+        std::fs::read_to_string(&notes)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| *line == "sh -c printf local-output; exit 7")
+            .count()
+    };
+
+    // The service, sent the check alone, declines it: the line as typed runs here, in the queue.
+    let declined = run(&["--tool", "check"]).output().await.unwrap();
+    assert_local(&declined);
+    assert_eq!(*sent.lock().unwrap(), [CHECK]);
+    assert_eq!(slots_taken(), 1);
+    // The receipt the hook after the call reads is the command's as it was handed over.
+    let receipt: Value =
+        serde_json::from_slice(&std::fs::read(cli.cache_file("remote-run-receipt-")).unwrap())
+            .unwrap();
+    assert_eq!(receipt["command"], QUEUED);
+
+    // It ran here in a moment, so routing keeps it here: as typed, with no call.
+    assert_local(&run(&[]).output().await.unwrap());
+    // The switch off, and a tool that is not there: as typed too.
+    assert_local(
+        &run(&["--tool", "check"])
+            .env(command_hints::ENV_SWITCH, "off")
+            .output()
+            .await
+            .unwrap(),
+    );
+    assert_local(&run(&["--tool", "none"]).output().await.unwrap());
+    assert_eq!(slots_taken(), 4);
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
 // ---- A run whose stream breaks is joined again; a run that is stopped is closed ---------------
 
 /// What a scripted worker does with a socket once it has the hello and the pack.

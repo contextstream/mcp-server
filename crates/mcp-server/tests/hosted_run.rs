@@ -807,6 +807,107 @@ async fn a_check_a_tool_takes_as_typed_is_sent_as_typed_with_its_program_named_a
     );
 }
 
+/// The check of [`a_check_whose_program_is_named_a_wrapper_is_kept_here_as_with_nothing_named`]
+/// and [`a_declined_check_whose_program_is_named_a_wrapper_runs_here_as_typed`].
+const CLIPPY: &str = "cargo clippy --workspace";
+
+/// A CLI whose API's `check` takes [`CLIPPY`] and declines it each time, with its hints fetched,
+/// and a `cargo` here that notes what it is given and ends as the check does here: the CLI, the
+/// commands sent, the `PATH` to run with, and the file of the notes.
+async fn clippy_declined_and_cargo_here() -> (
+    Cli,
+    Arc<Mutex<Vec<String>>>,
+    std::ffi::OsString,
+    std::path::PathBuf,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let declined = || {
+        vec![json_frame(
+            json!({"type": "result", "ran": false, "exit": 75,
+            "refused": "every slot is taken, so it runs in the session"}),
+        )]
+    };
+    let (worker_url, _) = scripted_worker(vec![declined(), declined()]).await;
+    let (api, sent) = queue_api_taking(worker_url, CLIPPY).await;
+    let cli = Cli::new(api);
+    let (path, notes) = wrapper_named(&cli, "cargo");
+    let cargo = cli.home.path().join("bin").join("cargo");
+    std::fs::write(
+        &cargo,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf local-output\nexit 7\n",
+            notes.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        std::env::split_paths(&path).all(|folder| !folder.join("clippy").exists()),
+        "a `clippy` program on PATH would hide what this tests"
+    );
+    // The hints the hook reads, as `run` keeps them.
+    let fetched = cli
+        .run_command(&["--tool", "none"], "true")
+        .output()
+        .await
+        .unwrap();
+    assert!(fetched.status.success(), "{fetched:?}");
+    (cli, sent, path, notes)
+}
+
+/// How many times the `cargo` of [`clippy_declined_and_cargo_here`] ran [`CLIPPY`] here.
+fn clippy_ran_here(notes: &std::path::Path) -> usize {
+    std::fs::read_to_string(notes)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| *line == "clippy --workspace")
+        .count()
+}
+
+/// A line a tool takes as typed is never read past where it is routed either. With a check's own
+/// program named (`cargo`), `cargo clippy --workspace` is not a `clippy` program behind a wrapper,
+/// which is not installed here and so goes to the hosted runner whatever is known: one that ran
+/// here in a moment is kept here, as with nothing named.
+#[tokio::test]
+async fn a_check_whose_program_is_named_a_wrapper_is_kept_here_as_with_nothing_named() {
+    let (cli, _, path, notes) = clippy_declined_and_cargo_here().await;
+    // With nothing named it runs here (declined there, or kept here), in a moment, and is timed.
+    let first = cli
+        .run_command(&[], CLIPPY)
+        .env("PATH", &path)
+        .output()
+        .await
+        .unwrap();
+    assert_local(&first);
+    assert_eq!(clippy_ran_here(&notes), 1);
+    // So the hook keeps it here, with nothing named and with its program named.
+    assert_eq!(handed_over(&cli, &path, None, CLIPPY).await, None);
+    assert_eq!(
+        handed_over(&cli, &path, Some("cargo"), CLIPPY).await,
+        None,
+        "routed as a `clippy` program that is not installed here"
+    );
+}
+
+/// A line a tool takes as typed is never read past where it falls back here either. With a
+/// check's own program named (`cargo`), `cargo clippy --workspace` handed to its tool (as the hook
+/// hands it over) and declined runs here as typed, instead of ending unrun because no `clippy`
+/// program is installed here.
+#[tokio::test]
+async fn a_declined_check_whose_program_is_named_a_wrapper_runs_here_as_typed() {
+    let (cli, sent, path, notes) = clippy_declined_and_cargo_here().await;
+    let declined = cli
+        .run_command(&["--tool", "check"], CLIPPY)
+        .env("PATH", &path)
+        .env(check_routing::QUEUE_WRAPPERS_ENV, "cargo")
+        .output()
+        .await
+        .unwrap();
+    assert_local(&declined);
+    assert_eq!(clippy_ran_here(&notes), 1);
+    assert_eq!(*sent.lock().unwrap(), [CLIPPY]);
+}
+
 /// A program that is never a queue wrapper (`sudo`, `doas`, `xargs`) is not read past when the
 /// list names it: an entry that names one is ignored, so a line behind it is handled as with
 /// nothing named. The hook leaves it alone; `run` runs it here as typed, and sends a tool named by

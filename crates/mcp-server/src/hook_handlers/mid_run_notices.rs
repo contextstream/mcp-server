@@ -2278,6 +2278,19 @@ fn poll_request_body(
             body.insert("task_summary".into(), Value::String(summary));
         }
     }
+    // What the Agent Hub shows of the session: the tool it is about to use
+    // (its name only, never its input) and the branch it works on.
+    if let Some(tool) = input
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|tool| !tool.is_empty() && tool.len() <= 120)
+    {
+        body.insert("tool_name".into(), Value::String(tool.to_string()));
+    }
+    if let Some(branch) = super::git_common::branch_at(cwd) {
+        body.insert("git_branch".into(), Value::String(branch));
+    }
     body.insert("consume_notices".into(), Value::Bool(true));
     Value::Object(body)
 }
@@ -2295,6 +2308,7 @@ const POLL_JOB_INPUT_KEYS: &[&str] = &[
     "agentName",
     "cwd",
     "workspacePaths",
+    "tool_name",
 ];
 const POLL_JOB_MAX_FIELD_CHARS: usize = 8_000;
 
@@ -2733,6 +2747,65 @@ pub async fn attach_to_tool_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Agent Hub (2026-12-09) shows each agent session with the branch it
+    /// works on and what it last did: the poll before a tool call sends the
+    /// tool's name and the checkout's branch, never the tool's input.
+    #[test]
+    fn the_poll_names_the_tool_and_the_branch_and_nothing_of_the_tools_input() {
+        let root = tempfile::tempdir().expect("a folder");
+        std::fs::create_dir_all(root.path().join(".git")).unwrap();
+        std::fs::write(root.path().join(".git/HEAD"), "ref: refs/heads/fix/hub\n").unwrap();
+        let cwd = root.path().to_str().unwrap();
+        let resolved = ResolvedHookScope {
+            config: ApiConfig {
+                api_key: "key".to_string(),
+                api_url: "https://api.example".to_string(),
+                workspace_id: Some("ws".to_string()),
+                project_id: None,
+            },
+            effective_folder_path: cwd.to_string(),
+            agent_name: None,
+            coordination_session_id: None,
+            host_session_id: Some("host-1".to_string()),
+        };
+        let input = serde_json::json!({
+            "session_id": "host-1",
+            "tool_name": "Bash",
+            "tool_input": {"command": "cat secrets.env"},
+        });
+        let body = poll_request_body(
+            &input,
+            cwd,
+            "0123456789abcdef0123",
+            "claude",
+            &resolved,
+            false,
+        );
+        assert_eq!(body["hook_type"], "mid_run_poll");
+        assert_eq!(body["tool_name"], "Bash");
+        assert_eq!(body["git_branch"], "fix/hub");
+        assert!(!body.to_string().contains("secrets"), "{body}");
+
+        let elsewhere = tempfile::tempdir().expect("a folder");
+        let body = poll_request_body(
+            &serde_json::json!({"session_id": "host-1"}),
+            elsewhere.path().to_str().unwrap(),
+            "0123456789abcdef0123",
+            "claude",
+            &resolved,
+            false,
+        );
+        assert!(
+            body.get("tool_name").is_none() && body.get("git_branch").is_none(),
+            "{body}"
+        );
+        assert!(
+            POLL_JOB_INPUT_KEYS.contains(&"tool_name"),
+            "the background poll gets the tool's name"
+        );
+        assert!(!POLL_JOB_INPUT_KEYS.contains(&"tool_input"));
+    }
 
     /// Review of ticket f2ef22bd: the nearest folder config that names an id
     /// decides the checkout binding. One that names only a workspace (or an

@@ -83,6 +83,41 @@ pub async fn current_branch(root: &str) -> Option<String> {
         .filter(|b| b != "HEAD")
 }
 
+/// The branch checked out at `cwd` or the nearest folder above it, read from
+/// its `HEAD` file without running git: the hooks that send it run on every
+/// turn and before tool calls. A worktree's `.git` file is followed. `None`
+/// outside a repository and for a detached HEAD. Only the branch's name is
+/// read, never a file of the work.
+pub fn branch_at(cwd: &str) -> Option<String> {
+    if cwd.trim().is_empty() {
+        return None;
+    }
+    let mut dir = Some(std::path::Path::new(cwd));
+    for _ in 0..64 {
+        let here = dir?;
+        let dot_git = here.join(".git");
+        let head = if dot_git.is_dir() {
+            dot_git.join("HEAD")
+        } else if dot_git.is_file() {
+            let pointer = std::fs::read_to_string(&dot_git).ok()?;
+            let git_dir = std::path::Path::new(pointer.trim().strip_prefix("gitdir:")?.trim());
+            if git_dir.is_absolute() {
+                git_dir.join("HEAD")
+            } else {
+                here.join(git_dir).join("HEAD")
+            }
+        } else {
+            dir = here.parent();
+            continue;
+        };
+        let head = std::fs::read_to_string(head).ok()?;
+        let name = head.trim().strip_prefix("ref:")?.trim();
+        let name = name.strip_prefix("refs/heads/").unwrap_or(name);
+        return (!name.is_empty() && name.len() <= 200).then(|| name.to_string());
+    }
+    None
+}
+
 /// Resolve git hook positional arguments forwarded by the managed hook script.
 ///
 /// `main.rs` joins the trailing CLI args of `contextstream-mcp hook <name>` into
@@ -443,6 +478,50 @@ pub async fn capture(root: &str, mut params: CaptureVcsLocalEventParams) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_branch_is_read_from_head_in_a_checkout_a_worktree_and_a_subfolder() {
+        let root = tempfile::tempdir().expect("a folder");
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("web/src")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/fix/agent-hub\n").unwrap();
+        assert_eq!(
+            branch_at(repo.to_str().unwrap()).as_deref(),
+            Some("fix/agent-hub")
+        );
+        assert_eq!(
+            branch_at(repo.join("web/src").to_str().unwrap()).as_deref(),
+            Some("fix/agent-hub")
+        );
+
+        let worktree = root.path().join("tree");
+        let git_dir = repo.join(".git/worktrees/tree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/agents/orchestrator/hub\n").unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", git_dir.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            branch_at(worktree.to_str().unwrap()).as_deref(),
+            Some("refs/agents/orchestrator/hub")
+        );
+
+        std::fs::write(
+            repo.join(".git/HEAD"),
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904\n",
+        )
+        .unwrap();
+        assert_eq!(
+            branch_at(repo.to_str().unwrap()),
+            None,
+            "a detached HEAD has no branch"
+        );
+        assert_eq!(branch_at(""), None);
+    }
 
     #[test]
     fn parse_commit_log_extracts_all_fields() {

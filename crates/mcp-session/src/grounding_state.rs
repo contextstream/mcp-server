@@ -74,17 +74,39 @@ fn read_state() -> GroundingStateFile {
         .unwrap_or_default()
 }
 
+/// Replace the state whole: written beside it, then renamed over it. Every
+/// folder's unread grounding is in this one file, and a hook rewrites it
+/// after its answer, where its deadline may end the process: a write cut
+/// there must leave the old state, not a cut one that reads as nothing
+/// unread anywhere. Not synced to the disk, as before.
 fn write_state(state: &GroundingStateFile) -> bool {
+    use std::io::Write as _;
     let Some(path) = state_path() else {
         return false;
     };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    serde_json::to_string_pretty(state)
-        .ok()
-        .and_then(|json| std::fs::write(&path, json).ok())
-        .is_some()
+    let Ok(json) = serde_json::to_string_pretty(state) else {
+        return false;
+    };
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let temporary = path.with_file_name(format!("{name}.{}.tmp", uuid::Uuid::new_v4()));
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(json.as_bytes())?;
+        drop(file);
+        std::fs::rename(&temporary, &path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written.is_ok()
 }
 
 fn workspace_paths_match(tracked_cwd: &str, cwd: &str) -> bool {

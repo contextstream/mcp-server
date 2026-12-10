@@ -1429,13 +1429,11 @@ mod tests_here {
         let (worker_url, _) = scripted_worker(vec![once.clone(), once]).await;
         let (api, bodies) = take_api(worker_url, true).await;
         checkout.cli.url = api;
-        let output = tokio::time::timeout(
-            Duration::from_secs(120),
-            checkout.run(LINE, &[]).output(),
-        )
-        .await
-        .expect("run ends")
-        .unwrap();
+        let output =
+            tokio::time::timeout(Duration::from_secs(120), checkout.run(LINE, &[]).output())
+                .await
+                .expect("run ends")
+                .unwrap();
         assert_ran_as_typed(&checkout, &output);
         let why = format!(
             "contextstream: {EXE} came as more than the {} bytes the service named; asking the \

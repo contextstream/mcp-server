@@ -291,17 +291,30 @@ impl Taking {
     /// Why `announced` is not begun, when the call began an executable of its name or its path
     /// before. Put in place, the second would take the first's place and run twice, and the
     /// first would never run: a run could end well with tests that never ran. Which of the two
-    /// the name stands for cannot be known, so the one that came is removed too.
+    /// the name stands for cannot be known, so the one that came is removed too. Names that
+    /// differ only in case are one name: where the folder's file system folds case they are one
+    /// file, and cargo's names never differ so.
     fn twice(&mut self, announced: &Announced) -> Option<String> {
         let before: Vec<String> = self
             .begun
             .iter()
-            .filter(|(name, path)| *name == announced.name || *path == announced.path)
+            .filter(|(name, path)| {
+                name.eq_ignore_ascii_case(&announced.name) || *path == announced.path
+            })
             .map(|(name, _)| name.clone())
             .collect();
         let first = before.first()?;
+        let same_but_case = before
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(&announced.name));
         let why = if before.contains(&announced.name) {
             format!("the service named {} twice in one call", announced.name)
+        } else if let Some(same) = same_but_case {
+            format!(
+                "the service named {same} and {} in one call: one name twice where case is \
+                 not told apart",
+                announced.name
+            )
         } else {
             format!(
                 "the service named one path twice in one call, for {first} and for {}",

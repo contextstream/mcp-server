@@ -125,7 +125,7 @@ fn run_taken(
     let bound_at = if runs.is_empty() || bound::resolves_to(&taken.tree_at, root) {
         None
     } else {
-        if let Err(why) = can_bind(&taken.tree_at, root, &runs, store.dir()) {
+        if let Err(why) = can_bind(&taken.tree_at, root, &runs, store.dir(), &line.assignments) {
             drop(store);
             let advice = bound::advice(&taken.tree_at, root);
             return here_as_typed(
@@ -182,16 +182,18 @@ fn run_taken(
 }
 
 /// Whether the executables can run with the checkout bound at `at`: the folders they need stay
-/// as they are, and the kernel lets this user enter the namespaces.
+/// as they are, and the kernel lets this user enter the namespaces. The kernel is asked with the
+/// line's own `assignments`, which the helper that runs each executable has too.
 fn can_bind(
     at: &Path,
     root: &Path,
     runs: &[(PathBuf, PathBuf)],
     taken_to: &Path,
+    assignments: &[(String, String)],
 ) -> Result<(), String> {
     stays_in_sight(at, root, runs, taken_to)?;
     let first = runs.first().map_or(root, |(_, folder)| folder.as_path());
-    bound::probe(at, root, first)
+    bound::probe(at, root, first, assignments)
 }
 
 /// Why binding the checkout at `at` would cover a folder the executables need, when it would:

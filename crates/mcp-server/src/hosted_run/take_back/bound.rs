@@ -94,7 +94,7 @@ pub(super) fn advice(at: &Path, checkout: &Path) -> String {
 }
 
 /// A path as a shell word.
-fn quoted(path: &Path) -> String {
+pub(super) fn quoted(path: &Path) -> String {
     let text = path.display().to_string();
     let plain = text.bytes().all(|byte| {
         byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-' | b'+')
@@ -136,10 +136,16 @@ pub(super) fn command(
     command
 }
 
-/// Enter the namespaces as an executable will, and run nothing: why they cannot be entered here,
-/// when they cannot.
-pub(super) fn probe(at: &Path, checkout: &Path, cwd: &Path) -> Result<(), String> {
+/// Enter the namespaces as an executable will, with the line's own `assignments` as the helper
+/// that runs it has them, and run nothing: why they cannot be entered here, when they cannot.
+pub(super) fn probe(
+    at: &Path,
+    checkout: &Path,
+    cwd: &Path,
+    assignments: &[(String, String)],
+) -> Result<(), String> {
     let output = helper(true, at, checkout, cwd)
+        .envs(assignments.iter().map(|(name, value)| (name, value)))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

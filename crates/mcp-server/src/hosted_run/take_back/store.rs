@@ -9,7 +9,9 @@
 //!
 //! Once opened, the folder is held open, and every file in it is reached through that handle and
 //! by its own name: no link is followed to write, replace or remove a file, and nothing done to
-//! the folder's path afterwards leads elsewhere.
+//! the folder's path afterwards leads elsewhere. The executables themselves are run by that path,
+//! which is resolved again when each one starts: the folders it passes through, `target` and
+//! the checkout above it, are not asked who may change them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{DirBuilder, File, OpenOptions, Permissions};
@@ -237,10 +239,13 @@ fn own_folder(dir: &Path) -> Result<File, String> {
     }
     let mode = meta.mode() & 0o7777;
     if mode & 0o022 != 0 {
+        // Taking their write bit away would leave what others put there while they had it.
         return Err(format!(
             "{} can be written by other users (mode {mode:o}), and take-back keeps its files \
-             only where this user alone can write; take that away with chmod go-w",
-            dir.display()
+             only where this user alone can write; remove it (rm -r {}) and the next run makes \
+             it again for this user alone",
+            dir.display(),
+            super::bound::quoted(dir)
         ));
     }
     Ok(folder)
@@ -844,7 +849,9 @@ mod tests {
         let dir = root.path().join(FOLDER);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, Permissions::from_mode(0o775)).unwrap();
-        let why = Store::open(root.path()).err().expect("a folder of mode 775");
+        let why = Store::open(root.path())
+            .err()
+            .expect("a folder of mode 775");
         assert!(why.contains("can be written by"), "{why}");
         assert!(!why.contains("chmod"), "{why}");
         assert!(why.contains(&format!("rm -r {}", dir.display())), "{why}");

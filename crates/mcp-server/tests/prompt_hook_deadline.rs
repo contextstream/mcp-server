@@ -1529,3 +1529,124 @@ fn a_notice_in_a_prompt_answer_that_carries_no_text_is_not_counted_as_delivered(
     );
     assert_eq!(notice_delivered_in(home.path(), NOTICE_ID).len(), 1);
 }
+
+/// Review 2's nit: the prompt hook's records run in order after its print,
+/// and the credit notice's record holds the holds file's lock from the read
+/// to its mark. The sync bridge waits for that lock with no limit, and for
+/// Codex the records before it wait for the session's state with no limit
+/// too. Here another hook holds the session's state: the notice must be
+/// marked told, and the holds file let go, while the hook still waits for it.
+#[test]
+fn the_credit_notice_is_marked_before_the_records_that_wait_for_other_hooks() {
+    use std::io::BufRead;
+    // A scratch folder (under /tmp): Codex's hook does not note the
+    // session's checkout in its state before the answer, so the held state
+    // stops only the records after the print.
+    let home = tempfile::Builder::new()
+        .prefix("credit-order")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = bound_checkout(&home.path().join("repo"));
+    let state = home.path().join(".contextstream");
+    let holds = untold_credit_hold(&state);
+    let session_lock = mid_run_state(home.path(), "codex-session").with_extension("lock");
+    std::fs::create_dir_all(session_lock.parent().unwrap()).unwrap();
+    let session_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(session_lock)
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&session_lock).unwrap();
+
+    let api_url = quick_api(CONTEXT_WITH_NOTICE);
+    let codex = json!({
+        "session_id": "codex-session",
+        "turn_id": "codex-turn-1",
+        "model": "gpt-6.1-sol",
+        "cwd": root,
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "Explain this module.",
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"))
+        .args([
+            "hook",
+            "user-prompt-submit",
+            "--contextstream-managed-hook=v1",
+        ])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path())
+        .env("CLAUDE_CONFIG_DIR", home.path().join(".claude"))
+        .env("CONTEXTSTREAM_WATCH", "0")
+        .env("CONTEXTSTREAM_API_URL", &api_url)
+        .env("CONTEXTSTREAM_API_KEY", "loopback-test-key")
+        .current_dir(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(codex.to_string().as_bytes())
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (line_tx, line_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::BufReader::new(stdout).read_line(&mut line);
+        let _ = line_tx.send(line);
+    });
+    let answer = line_rx.recv_timeout(Duration::from_secs(10));
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the prompt hook printed nothing in 10 s");
+        }
+    };
+    assert!(
+        answer.contains("[CONTEXTSTREAM_NOTICE]") && answer.contains(NOTICE_ID),
+        "the prompt hook did not print the credit notice and the API's notice: {answer}"
+    );
+
+    // The hook printed; now its records run, and the session's state is
+    // held. The holds file must be let go meanwhile, with the notice told.
+    let holds_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state.join(".ingest-credit-holds.json.lock"))
+        .unwrap();
+    let asked = Instant::now();
+    let mut free = false;
+    while asked.elapsed() < Duration::from_secs(2) {
+        if fs2::FileExt::try_lock_exclusive(&holds_lock).is_ok() {
+            free = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let still_waiting = child.try_wait().unwrap().is_none();
+    let told = credit_told(&holds);
+    drop(holds_lock);
+    drop(session_lock);
+    let ended = child.wait().unwrap();
+    assert!(
+        still_waiting,
+        "the hook did not wait for the session's state: the setup no longer reaches its records"
+    );
+    assert!(
+        free,
+        "the hook kept the credit holds file's lock while it waited for another hook"
+    );
+    assert!(told, "the printed credit notice was not marked told first");
+    assert!(ended.success());
+    assert!(credit_told(&holds));
+}

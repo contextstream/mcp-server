@@ -957,3 +957,194 @@ fn a_session_start_that_could_not_print_the_credit_notice_leaves_it_untold() {
     );
     assert!(told(), "{}", std::fs::read_to_string(&holds).unwrap());
 }
+
+// ----------------------------------------------------------------------------
+// Second look (2026-12-10): what each client's answer carries, and what the
+// least budget leaves the hook.
+// ----------------------------------------------------------------------------
+
+/// A credit hold nobody was told about yet, for the project `bound_checkout`
+/// binds, in the holds file under `state`.
+fn untold_credit_hold(state: &Path) -> std::path::PathBuf {
+    std::fs::create_dir_all(state).unwrap();
+    let holds = state.join("ingest-credit-holds.json");
+    let now = chrono::Utc::now();
+    std::fs::write(
+        &holds,
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "holds": [{
+                "project_id": PROJECT_ID,
+                "workspace_id": WORKSPACE_ID,
+                "since": now.to_rfc3339(),
+                "last_refused_at": now.to_rfc3339(),
+                "retry_after": (now + chrono::Duration::minutes(5)).to_rfc3339(),
+                "streak": 1,
+            }],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    holds
+}
+
+/// Whether the hold in `holds` is marked told.
+fn credit_told(holds: &Path) -> bool {
+    let file: Value = serde_json::from_slice(&std::fs::read(holds).unwrap()).unwrap();
+    !file["holds"][0]["notified_at"].is_null()
+}
+
+/// Cursor's prompt hook answers `{"continue": true}` and Windsurf's answers
+/// nothing at all: neither can carry text to the agent or the person
+/// (`editor_line`). The out-of-credits notice is told once and then never
+/// again, so a prompt there must not mark it told: it waits for an answer
+/// that carries it (Cursor's session start, or a Claude Code prompt in the
+/// same project), which then tells it.
+#[test]
+fn review2_a_prompt_answer_that_carries_no_text_does_not_tell_the_credit_notice() {
+    let home = tempfile::tempdir().unwrap();
+    let root = bound_checkout(&home.path().join("repo"));
+    let holds = untold_credit_hold(&home.path().join(".contextstream"));
+    let api_url = quick_api("[DEADLINE_PROBE] context from the API");
+
+    let cursor = json!({
+        "hook_event_name": "beforeSubmitPrompt",
+        "conversation_id": "cursor-session",
+        "workspace_roots": [root],
+        "prompt": "Explain this module.",
+    });
+    let (output, _) = hook_in(
+        home.path(),
+        &root,
+        &api_url,
+        &[],
+        "user-prompt-submit",
+        &cursor,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(printed(&output), json!({ "continue": true }));
+    assert!(
+        !credit_told(&holds),
+        "Cursor's prompt answered {} and the credit notice is marked told",
+        printed(&output)
+    );
+
+    let windsurf = json!({
+        "hook_event_name": "pre_user_prompt",
+        "trajectory_id": "windsurf-session",
+        "cwd": root,
+        "prompt": "Explain this module.",
+    });
+    let (output, _) = hook_in(
+        home.path(),
+        &root,
+        &api_url,
+        &[],
+        "user-prompt-submit",
+        &windsurf,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        !credit_told(&holds),
+        "Windsurf's prompt printed nothing and the credit notice is marked told"
+    );
+
+    // An answer that carries it tells it, once.
+    let (output, _) = hook_in(
+        home.path(),
+        &root,
+        &api_url,
+        &[],
+        "user-prompt-submit",
+        &claude_prompt(&root, "claude-session"),
+    );
+    let context = context_of(&output).unwrap_or_default();
+    assert!(
+        context.contains("out of credits"),
+        "the Claude Code prompt did not tell the notice: {}",
+        printed(&output)
+    );
+    assert!(credit_told(&holds));
+}
+
+/// `CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS` takes 500 to 4500, and the hook
+/// stops every wait 500 ms (`ANSWER_MARGIN`) before its deadline. At the
+/// least budget it takes, every wait ends before it begins: an API that
+/// answers at once is never asked, and every prompt gets the empty answer.
+/// A budget the variable takes must leave the hook time to fetch a quick
+/// answer.
+#[test]
+#[ignore = "review 2 should-fix S1: the least budget the variable takes leaves no time for the context"]
+fn review2_the_least_budget_the_hook_takes_still_fetches_a_quick_context() {
+    let home = tempfile::tempdir().unwrap();
+    let api_url = quick_api("[DEADLINE_PROBE] context from the API");
+    let (output, took) = prompt(
+        home.path(),
+        &api_url,
+        &[("CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS", "500")],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        context_of(&output).is_some_and(|context| context.contains("[DEADLINE_PROBE]")),
+        "the API answers at once and a prompt with the least budget got {} after {took:?}",
+        printed(&output)
+    );
+}
+
+/// The prompt reaches the session's transcript queue whatever the hook's
+/// deadline leaves for sending it: the capture runs on a thread of its own,
+/// and the process ends once the hook has answered. At the least budget the
+/// hook answers at once, and the thread that queues the prompt must not be
+/// cut before it has queued it.
+#[test]
+#[ignore = "review 2 should-fix S1: at the least budget the prompt can miss the transcript queue"]
+fn review2_a_prompt_answered_at_once_still_reaches_the_transcript_queue() {
+    use sha2::{Digest, Sha256};
+    let api_url = silent_api();
+    let mut missed = Vec::new();
+    for attempt in 0..5 {
+        let home = tempfile::tempdir().unwrap();
+        let (output, took) = prompt(
+            home.path(),
+            &api_url,
+            &[("CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS", "500")],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let queue = home
+            .path()
+            .join(".contextstream/transcript-hook-state")
+            .join(format!(
+                "{}.json",
+                hex::encode(Sha256::digest(b"deadline-session"))
+            ));
+        let queued = std::fs::read_to_string(&queue).unwrap_or_default();
+        if !queued.contains("Explain this module.") {
+            missed.push(format!("attempt {attempt}: answered after {took:?}"));
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "the prompt never reached the transcript queue: {missed:?}"
+    );
+}

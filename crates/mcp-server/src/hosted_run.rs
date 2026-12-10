@@ -199,7 +199,7 @@ fn conclude(
             status
         }
         Remote::OutOfCredits => {
-            if let Some(program) = missing_program(&command, &wrappers) {
+            if let Some(program) = missing_program(&command, wrappers) {
                 let reason = format!("{CREDIT_MESSAGE} {ADD_CREDITS}");
                 return not_run_here(&command, &cwd, &reason, &program, false);
             }
@@ -217,7 +217,7 @@ fn conclude(
         Remote::Here(Some(declined)) => {
             // A program it needs that is not installed here would end it with
             // the shell's 127, which reads as a broken build: nothing runs.
-            if let Some(program) = missing_program(&command, &wrappers) {
+            if let Some(program) = missing_program(&command, wrappers) {
                 return not_run_here(
                     &command,
                     &cwd,

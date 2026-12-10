@@ -468,3 +468,212 @@ fn an_index_warm_up_stop_decided_past_the_deadline_is_the_answer() {
     }
     assert_none(failures);
 }
+
+// ----------------------------------------------------------------------------
+// A block decided before the hook stalls is the deadline's answer, and a
+// call no rule blocks still answers by the deadline.
+// ----------------------------------------------------------------------------
+
+/// Make `path` a FIFO no one writes: its read never returns, as on a
+/// stalled disk.
+fn stalled_file(path: &Path) {
+    make_fifo(path);
+}
+
+/// The folder `cwd` recorded as indexed on this machine.
+fn indexed(home: &Path, cwd: &Path) {
+    let path = home.join(".contextstream/indexed-projects.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let projects = json!({ "projects": { cwd.to_str().unwrap(): {
+        "indexed_at": chrono::Utc::now().to_rfc3339(),
+    } } });
+    std::fs::write(path, projects.to_string()).unwrap();
+}
+
+/// Run the hook: what is wrong when it did not answer `expected` within
+/// 1.8 s (its 0.8 s deadline, and the half second its process may take
+/// after it).
+fn not_answered_by_the_deadline(
+    client: Client,
+    home: &Path,
+    cwd: &Path,
+    input: &Value,
+    expected: impl Fn(&Ran) -> bool,
+    what: &str,
+) -> Option<String> {
+    let ran = tool_hook(home, cwd, input);
+    (ran.exit != Some(0) || ran.took >= Duration::from_millis(1_800) || !expected(&ran)).then(
+        || {
+            format!(
+                "{client:?}: {what}; the hook answered {:?} (exit {:?}) after {:?}",
+                ran.stdout.trim(),
+                ran.exit,
+                ran.took
+            )
+        },
+    )
+}
+
+/// The init gate is up (Claude Code keeps it by session), and the disk
+/// stalls after the hook has read it (the prompt state, a FIFO no one
+/// writes). The released hook printed nothing until Claude Code stopped it
+/// at 5 s, and the call ran; the deadline's allow let it run at 0.8 s. The
+/// deadline now prints the block.
+#[test]
+fn an_init_gate_block_decided_before_the_hook_stalls_is_the_deadlines_answer() {
+    use sha2::Digest;
+    let (home, cwd) = home_and_folder();
+    let key = hex::encode(sha2::Sha256::digest(b"stalled-init-session"));
+    let state = json!({ "sessions": { key: {
+        "require_init": true,
+        "context_tip_shown": false,
+        "updated_at": chrono::Utc::now().to_rfc3339(),
+    } } });
+    let path = home.path().join(".contextstream/session-init-state.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, state.to_string()).unwrap();
+    stalled_file(&home.path().join(".contextstream/prompt-state.json"));
+    let client = Client::ClaudeCode;
+    let input = call(
+        client,
+        &cwd,
+        "stalled-init-session",
+        "mcp__github__list_issues",
+        json!({ "repo": "acme/api" }),
+    );
+    assert_none(
+        not_answered_by_the_deadline(
+            client,
+            home.path(),
+            &cwd,
+            &input,
+            |ran| denied(client, ran, "First call required for this session"),
+            "the init gate's block was decided before the disk stalled",
+        )
+        .into_iter()
+        .collect(),
+    );
+}
+
+/// The index warm-up stop is decided (no index recorded), and the disk
+/// stalls after it (the active subagents, a FIFO no one writes): the
+/// deadline prints the stop.
+#[test]
+fn an_index_warm_up_stop_decided_before_the_hook_stalls_is_the_deadlines_answer() {
+    let mut failures = Vec::new();
+    for client in CLIENTS {
+        let (home, cwd) = home_and_folder();
+        stalled_file(&home.path().join(".contextstream/active-subagents.json"));
+        let (tool, tool_input) = match client {
+            Client::ClaudeCode => ("Glob", json!({ "pattern": "**/*.rs" })),
+            Client::Cursor => ("SemanticSearch", json!({ "query": "where is ready" })),
+        };
+        let input = call(client, &cwd, "stalled-warm-up-session", tool, tool_input);
+        failures.extend(not_answered_by_the_deadline(
+            client,
+            home.path(),
+            &cwd,
+            &input,
+            |ran| denied(client, ran, "Project index is warming up"),
+            "the warm-up stop was decided before the disk stalled",
+        ));
+    }
+    assert_none(failures);
+}
+
+/// The editor's allow, as the deadline prints it.
+fn allowed(client: Client, ran: &Ran) -> bool {
+    match client {
+        Client::ClaudeCode => ran.answer() == json!({}),
+        Client::Cursor => ran.answer() == json!({ "permission": "allow" }),
+    }
+}
+
+/// An MCP call the init gate lets through (no session start recorded) gets
+/// the deadline once the gate has read its state, not only where the gate
+/// used to apply: the disk stalls after that read, and the hook answers the
+/// allow by its deadline. Claude Code's stall is in the prompt state, read
+/// before the gate's old place; Cursor keeps its init gate in the prompt
+/// state, so its stall is later (the record of indexed checkouts).
+#[test]
+fn an_mcp_call_the_init_gate_lets_through_still_answers_by_the_deadline() {
+    let mut failures = Vec::new();
+    for client in CLIENTS {
+        let (home, cwd) = home_and_folder();
+        match client {
+            Client::ClaudeCode => {
+                stalled_file(&home.path().join(".contextstream/prompt-state.json"))
+            }
+            Client::Cursor => {
+                stalled_file(&home.path().join(".contextstream/indexed-projects.json"))
+            }
+        }
+        let input = call(
+            client,
+            &cwd,
+            "open-session",
+            "mcp__github__list_issues",
+            json!({ "repo": "acme/api" }),
+        );
+        failures.extend(not_answered_by_the_deadline(
+            client,
+            home.path(),
+            &cwd,
+            &input,
+            |ran| allowed(client, ran),
+            "the init gate let the call through before the disk stalled",
+        ));
+    }
+    assert_none(failures);
+}
+
+/// A discovery call in an indexed checkout (no warm-up stop) and an edit of
+/// a source file (no write guard) get the deadline once that is known: the
+/// prompt state stalls after it, and the hook answers the allow by its
+/// deadline.
+#[test]
+fn calls_the_warm_up_stop_and_the_write_guards_let_through_still_answer_by_the_deadline() {
+    let mut failures = Vec::new();
+    for client in CLIENTS {
+        for (what, tool, tool_input) in [
+            (
+                "discovery",
+                match client {
+                    Client::ClaudeCode => "Glob",
+                    Client::Cursor => "SemanticSearch",
+                },
+                match client {
+                    Client::ClaudeCode => json!({ "pattern": "**/*.rs" }),
+                    Client::Cursor => json!({ "query": "where is ready" }),
+                },
+            ),
+            (
+                "edit",
+                "Edit",
+                json!({
+                    "file_path": "lib.rs",
+                    "old_string": "pub fn ready() {}",
+                    "new_string": "pub fn ready() -> bool { true }",
+                }),
+            ),
+        ] {
+            let (home, cwd) = home_and_folder();
+            indexed(home.path(), &cwd);
+            stalled_file(&home.path().join(".contextstream/prompt-state.json"));
+            let mut tool_input = tool_input;
+            if what == "edit" {
+                tool_input["file_path"] = json!(cwd.join("lib.rs"));
+            }
+            let input = call(client, &cwd, "open-session", tool, tool_input);
+            failures.extend(not_answered_by_the_deadline(
+                client,
+                home.path(),
+                &cwd,
+                &input,
+                |ran| allowed(client, ran),
+                &format!("no rule blocks the {what} call"),
+            ));
+        }
+    }
+    assert_none(failures);
+}

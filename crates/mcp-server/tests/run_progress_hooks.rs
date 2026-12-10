@@ -330,6 +330,21 @@ impl Sandbox {
             Some((program, args)) => {
                 let mut command = Command::new(program);
                 command.args(args).arg(binary);
+                // A limit a wrapper sets (`prlimit --fsize`) ends the process
+                // that passes it only with the signal's default action. A test
+                // runner that ignores SIGXFSZ (as a Python parent does) hands
+                // that on through exec, and the write then fails with EFBIG
+                // and the process lives on: the wrapped hook, and the
+                // keep-alive it starts, get the default back.
+                use std::os::unix::process::CommandExt as _;
+                // SAFETY: `signal` is async-signal-safe, and nothing else runs
+                // between fork and exec.
+                unsafe {
+                    command.pre_exec(|| {
+                        libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+                        Ok(())
+                    });
+                }
                 command
             }
             None => Command::new(binary),

@@ -696,6 +696,39 @@ pub fn index_wait_remaining_seconds(cwd: &str) -> Option<u64> {
     (remaining > 0).then_some(remaining as u64)
 }
 
+/// The index warm-up window as [`start_index_wait_window`] would leave it
+/// for `cwd`, read without writing: whether a window was already running,
+/// and the seconds left in it (a new one of `wait_seconds` when none was).
+/// The window is started once the answer that tells it is printed.
+pub fn index_wait_plan(cwd: &str, wait_seconds: u64) -> (bool, Option<u64>) {
+    let running = index_wait_remaining_seconds(cwd);
+    if running.is_some() || cwd.trim().is_empty() || wait_seconds == 0 {
+        return (running.is_some(), running);
+    }
+    // Counted as the hook counted it when it started the window first: a
+    // window started now, read back an instant later.
+    let until = chrono::Utc::now() + chrono::Duration::seconds(wait_seconds as i64);
+    let remaining = until
+        .signed_duration_since(chrono::Utc::now())
+        .num_seconds();
+    (false, (remaining > 0).then_some(remaining as u64))
+}
+
+/// Whether the shell-search "no index recorded" nudge may be shown for
+/// `cwd` now, read without claiming it: the hook claims it
+/// ([`claim_shell_search_nudge`]) once the answer that shows it is printed.
+pub fn shell_search_nudge_due(cwd: &str, cooldown_seconds: u64) -> bool {
+    if cwd.trim().is_empty() {
+        return false;
+    }
+    let state = read_state();
+    let last = state
+        .workspaces
+        .get(cwd)
+        .and_then(|entry| entry.shell_search_nudged_at.as_deref());
+    nudge_cooldown_elapsed(last, chrono::Utc::now(), cooldown_seconds)
+}
+
 /// Whether a nudge last shown at `last` may be shown again at `now`.
 fn nudge_cooldown_elapsed(
     last: Option<&str>,

@@ -872,3 +872,88 @@ fn a_sessions_own_old_leftovers_are_removed_and_no_one_elses() {
         "a leftover no writer has touched for two days stayed"
     );
 }
+
+/// The session start tells the out-of-credits notice too, once: it marked
+/// the notice told before it printed its text. A text that is never printed
+/// (the editor has gone and the write fails; a kill or crash between the
+/// two) left the notice told and nobody told. It is marked told only once
+/// the text that carries it is out, so the next session start tells it.
+#[test]
+fn a_session_start_that_could_not_print_the_credit_notice_leaves_it_untold() {
+    let home = tempfile::tempdir().unwrap();
+    let root = bound_checkout(&home.path().join("repo"));
+    let state = home.path().join(".contextstream");
+    std::fs::create_dir_all(&state).unwrap();
+    let holds = state.join("ingest-credit-holds.json");
+    let now = chrono::Utc::now();
+    std::fs::write(
+        &holds,
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "holds": [{
+                "project_id": PROJECT_ID,
+                "workspace_id": WORKSPACE_ID,
+                "since": now.to_rfc3339(),
+                "last_refused_at": now.to_rfc3339(),
+                "retry_after": (now + chrono::Duration::minutes(5)).to_rfc3339(),
+                "streak": 1,
+            }],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let told = || {
+        let file: Value = serde_json::from_slice(&std::fs::read(&holds).unwrap()).unwrap();
+        !file["holds"][0]["notified_at"].is_null()
+    };
+    let api_url = quick_api("[DEADLINE_PROBE] context from the API");
+    let input = json!({
+        "session_id": "credit-session",
+        "cwd": root,
+        "hook_event_name": "SessionStart",
+        "source": "startup",
+    });
+
+    // The editor has gone: nobody reads the hook's output.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"))
+        .args(["hook", "session-start", "--contextstream-managed-hook=v1"])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path())
+        .env("CLAUDE_CONFIG_DIR", home.path().join(".claude"))
+        .env("CONTEXTSTREAM_WATCH", "0")
+        .env("CONTEXTSTREAM_API_URL", &api_url)
+        .env("CONTEXTSTREAM_API_KEY", "loopback-test-key")
+        .current_dir(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    let _ = child.wait().unwrap();
+    assert!(
+        !told(),
+        "a session start that printed nothing marked the credit notice told: {}",
+        std::fs::read_to_string(&holds).unwrap()
+    );
+
+    let (second, _) = hook_in(home.path(), &root, &api_url, &[], "session-start", &input);
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let text = String::from_utf8_lossy(&second.stdout);
+    assert!(
+        text.contains("is paused because your account is out of credits"),
+        "the next session start did not tell the notice: {text}"
+    );
+    assert!(told(), "{}", std::fs::read_to_string(&holds).unwrap());
+}

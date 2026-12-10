@@ -51,10 +51,11 @@ Git index or object store. The hosted MCP gateway cannot take a snapshot of
 your machine.
 
 The change pack excludes Git-ignored untracked files and skips untracked
-files in generated directories such as `node_modules` and a cache-tagged
-Cargo `target` directory. Tracked changes in those directories can still
-be sent. The client skips changed files excluded by `.contextstream/ignore`
-or a `.contextignore`.
+files in generated directories such as `node_modules`, a cache-tagged
+Cargo `target` directory and `target/take-back/`, where `run --tests-here`
+keeps the test executables it takes back. Tracked changes in those
+directories can still be sent. The client skips changed files excluded by
+`.contextstream/ignore` or a `.contextignore`.
 For changed regular files, the client also checks credential filenames and
 looks for private keys, service-account keys and AWS access key pairs in the
 first 256 KiB of files up to 1 MiB. Those filters apply to the changed-file
@@ -141,6 +142,16 @@ compiled test executables back on the same stream, and they run on this
 machine. Where their tests expect the checkout at the path it had on the
 runner, they run in a user and mount namespace of their own that shows the
 checkout at that path; nothing is mounted for any other process.
+
+Each executable's SHA-256 digest arrives on the same stream as its bytes.
+The client checks it, and the size the service gave, before it keeps or runs
+the file. That shows the transfer is whole and the file is the one the
+service announced; it says nothing about whether the service itself can be
+trusted. The client decompresses each stream in a separate process that
+reads the stream and writes the file's bytes and touches nothing else. It
+keeps the executables in `target/take-back/`, a folder it creates for your
+user alone (mode 0700) and won't use if it's a symlink, another user's, or
+writable by its group or by others.
 
 For a supported failing check with structured failure details, the client
 can send a follow-up to `/api/v1/mcp/hosted-tools/calls/<call_id>/diagnose`

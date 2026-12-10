@@ -135,23 +135,42 @@ in `target/take-back/` isn't sent again, and the folder keeps only the
 newest set. It is always `target/take-back/` under the checkout's root:
 `CARGO_TARGET_DIR` doesn't move it. Two runs in one checkout take turns.
 
+Each executable's SHA-256 arrives on the same stream as its bytes. The check
+shows that the transfer is whole and that the file is the one the service
+announced. It says nothing about whether the service itself can be trusted:
+running these executables trusts the hosted runner as running any other
+build output from it does.
+
+`run` creates `target/take-back/` for your user alone (mode 0700) and puts a
+`.gitignore` in it, so Git and checkout snapshots leave the executables out
+even where nothing ignores `target`. It won't use the folder if it's a
+symlink, belongs to another user, or can be written by its group or by
+others; it says so and runs the line here. A `target` that is itself a
+symlink is followed, and the folder it leads to must pass the same checks.
+Each stream is decompressed in a separate process, so a stream the decoder
+can't handle ends that process and not `run`.
+
 A test executable carries the path its checkout had where it was compiled.
 When that isn't your checkout's path, `run` starts each executable in a user
 and mount namespace of its own, in which your checkout appears at that path;
 no other process sees it. If the kernel doesn't allow that, or the path would
-hide your checkout, your home folder or the temporary folder, `run` prints
-the two commands an administrator can run once to link that path to your
-checkout, then runs the line here.
+hide your checkout, your home folder, the temporary folder or the place a
+symlinked `target` keeps `take-back/` in, `run` prints the two commands an
+administrator can run once to link that path to your checkout, then runs the
+line here.
 
 `--tests-here` needs Linux on x86_64 or aarch64 with glibc, and an account
 that may take test executables back. Otherwise, or when any step on the way
 fails, `run` prints why and runs the line here as typed. A stream that's cut
-and an executable that doesn't match its SHA-256 are asked for once more
-first. Two cases don't fall back. When cargo fails remotely, its output and
-exit status are the result. When an executable needs a shared library this
-machine doesn't have, nothing runs: `run` lists the missing libraries and
-exits with status 75. Doctests, nextest, and tests that read `OUT_DIR` or a
-`CARGO_BIN_EXE_*` path at run time aren't supported.
+or can't be decompressed, an executable that doesn't match its SHA-256 and
+a call that names one executable twice are asked for once more first, and
+nothing from such a call runs. Two cases don't fall back. When cargo fails
+remotely, its output and exit status are the result. When an executable
+needs a shared library this machine doesn't have, nothing runs: `run` lists
+the missing libraries and exits with status 75. Doctests, nextest, and tests
+that read `OUT_DIR` or a `CARGO_BIN_EXE_*` path at run time aren't supported:
+those paths lead into your local `target/`, where the files are missing or
+left over from an earlier local build.
 
 The managed session-start hooks in Claude Code, Cursor, Codex, Factory Droid,
 Qwen Code, Gemini CLI, Copilot CLI and Kimi Code can send `:prepare` in the

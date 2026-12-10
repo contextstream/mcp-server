@@ -192,6 +192,7 @@ that runs the check.
 | Variable | Default | What it controls |
 |---|---|---|
 | `CONTEXTSTREAM_HOSTED_TOOLS` | Unset, so available hosted tools can be used | `off` disables hosted check execution, command routing, background preparation, speculative checks and local receipt gates. |
+| `CONTEXTSTREAM_QUEUE_WRAPPERS` | Unset, so no command is read as a wrapper | Comma-separated names of local queue wrappers: programs that wait for a free slot on a shared machine, then run the command after them (`queue-slot cargo test`). A check behind a listed wrapper that is a program on `PATH` is routed as the check alone and sent without the wrapper. When it runs locally, it runs as typed and waits for its slot. Names use letters, digits, `.`, `_` and `-`; other entries are ignored. |
 | `CONTEXTSTREAM_CONTRACT_CHECK` | On | `off` skips the consumer check. |
 | `CONTEXTSTREAM_SPECULATIVE_CHECKS` | Follows the account setting, which starts off | `on` opts in locally when `check` is available. `off` overrides the account setting. |
 | `CONTEXTSTREAM_SPECULATIVE_DEBOUNCE_MS` | `3000` | Milliseconds to wait after a supported edit. `0` removes the wait. |

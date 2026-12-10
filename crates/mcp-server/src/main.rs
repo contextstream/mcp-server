@@ -298,7 +298,7 @@ enum Commands {
 
     /// Run a command through the tool your account has for it, or here
     #[command(
-        long_about = "Run a command. When a tool your ContextStream account has says it takes the command, the command goes to that tool (a description of your checkout's changes goes with it; see docs/data-handling.md), its output is printed as it arrives, and this process ends with the command's own exit status. Otherwise, or when that tool does not run it or cannot be reached, the command runs here in the current folder with your shell, exactly as if you had typed it. CONTEXTSTREAM_HOSTED_TOOLS=off always runs it here. The editor hook for Claude Code hands matching shell commands to this command."
+        long_about = "Run a command. When a tool your ContextStream account has says it takes the command, the command goes to that tool (a description of your checkout's changes goes with it; see docs/data-handling.md), its output is printed as it arrives, and this process ends with the command's own exit status. Otherwise, or when that tool does not run it or cannot be reached, the command runs here in the current folder with your shell, exactly as if you had typed it. CONTEXTSTREAM_HOSTED_TOOLS=off always runs it here. A command behind a local queue wrapper named in CONTEXTSTREAM_QUEUE_WRAPPERS (comma-separated program names; none by default) is sent without the wrapper, and runs here as typed. The editor hook for Claude Code hands matching shell commands to this command."
     )]
     Run {
         /// The tool to use, when not the one whose hints match the command

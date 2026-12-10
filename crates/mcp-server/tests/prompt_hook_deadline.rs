@@ -1991,3 +1991,109 @@ fn a_hook_ended_while_writing_the_context_gates_state_leaves_it_whole() {
         );
     }
 }
+
+/// Review 2's nit: only the mid-run notices' state swept the copies a hook
+/// ended between the write and the rename leaves (`<state>.<uuid>.tmp`).
+/// The others a prompt writes kept theirs for good: the credit holds
+/// (`.ingest-credit-holds.json.<pid>.<uuid>.tmp`), coaching's state, the
+/// transcript queue, and now the context gate's state. Each file's own
+/// copies older than an hour go when it is next written; a fresh one stays,
+/// its writer may be at work.
+#[test]
+fn the_prompts_state_files_sweep_their_own_old_leftover_copies() {
+    use sha2::{Digest, Sha256};
+    let home = tempfile::tempdir().unwrap();
+    let root = bound_checkout(&home.path().join("repo"));
+    let state = home.path().join(".contextstream");
+    let holds = untold_credit_hold(&state);
+    let coaching = kept_coaching_reply(
+        home.path(),
+        "I moved the retry policy to config/retry.toml.",
+    );
+    let queue_dir = state.join("transcript-hook-state");
+    std::fs::create_dir_all(&queue_dir).unwrap();
+    let queue = queue_dir.join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(b"deadline-session"))
+    ));
+    let gate = state.join("prompt-state.json");
+    let copy = |path: String, age: Duration| {
+        std::fs::write(&path, b"{\"cut").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+        std::path::PathBuf::from(path)
+    };
+    let hour_and_more = Duration::from_secs(2 * 60 * 60);
+    let mut old = Vec::new();
+    let mut fresh = Vec::new();
+    for age in [hour_and_more, Duration::ZERO] {
+        let copies = [
+            copy(
+                format!(
+                    "{}/.ingest-credit-holds.json.{}.{}.tmp",
+                    state.display(),
+                    std::process::id(),
+                    uuid::Uuid::new_v4()
+                ),
+                age,
+            ),
+            copy(
+                format!("{}.{}.tmp", coaching.display(), uuid::Uuid::new_v4()),
+                age,
+            ),
+            copy(
+                format!("{}.{}.tmp", queue.display(), uuid::Uuid::new_v4()),
+                age,
+            ),
+            copy(
+                format!("{}.{}.tmp", gate.display(), uuid::Uuid::new_v4()),
+                age,
+            ),
+        ];
+        if age.is_zero() {
+            fresh.extend(copies);
+        } else {
+            old.extend(copies);
+        }
+    }
+
+    let (api_url, sends) = coaching_api(
+        "[DEADLINE_PROBE] context from the API",
+        &[CoachingAnswer::Taken],
+    );
+    let (output, _) = prompt_in(
+        home.path(),
+        &root,
+        &api_url,
+        &[("CONTEXTSTREAM_COACHING_TURNS", "1")],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Each state was written.
+    assert!(credit_told(&holds), "the credit notice was not marked told");
+    assert_eq!(sends.lock().unwrap().len(), 1, "the reply was not sent");
+    assert!(
+        !std::fs::read_to_string(&coaching)
+            .unwrap_or_default()
+            .contains("config/retry.toml"),
+        "the coaching reply was not settled"
+    );
+    // (The API took the prompt at once, so the queue is written and empty.)
+    assert!(queue.exists(), "the transcript queue was not written");
+    assert!(gate.exists(), "the context gate's state was not written");
+
+    let stayed: Vec<_> = old.iter().filter(|copy| copy.exists()).collect();
+    assert!(stayed.is_empty(), "old leftover copies stayed: {stayed:#?}");
+    let removed: Vec<_> = fresh.iter().filter(|copy| !copy.exists()).collect();
+    assert!(
+        removed.is_empty(),
+        "fresh copies were removed: {removed:#?}"
+    );
+}

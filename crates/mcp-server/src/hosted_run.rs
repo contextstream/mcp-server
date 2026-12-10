@@ -5,6 +5,9 @@
 //! The tool is found in the hints shared with the editor hook
 //! (`mcp_client::command_hints`), refreshed from the API when stale. The command
 //! must be one a tool says it takes, or the tool can be named with `--tool`.
+//! A local queue wrapper in front of the check (`pool-heavy cargo test`,
+//! `check_routing::LOCAL_QUEUE_WRAPPERS`) is left out of what is matched and
+//! sent; wherever the command runs here, it runs as typed, wrapper included.
 //! The call describes the checkout to the API and sends it on its stream,
 //! just as a tool call does. Output is written as it arrives, with a first
 //! line on stderr, and the process ends with the command's own exit status.
@@ -563,9 +566,11 @@ async fn try_remote_inner(
     else {
         return Remote::Here(None);
     };
+    // The service is sent the check: a local queue wrapper has no queue there, and is no command it takes.
+    let sent = check_routing::without_queue_wrapper(command);
     let cached = match tool {
         Some(name) => cache.tool_named(name),
-        None => cache.tool_for(command),
+        None => cache.tool_for(&sent),
     };
     let Some(cached) = cached else {
         return Remote::Here(None);
@@ -587,7 +592,7 @@ async fn try_remote_inner(
     let mut arguments = serde_json::Map::new();
     arguments.insert(
         cached.hints.argument.clone(),
-        Value::String(command.to_string()),
+        Value::String(sent.into_owned()),
     );
     if let Some(name) = cached
         .hints
@@ -1529,7 +1534,8 @@ fn shell_steps(line: &str) -> Option<Vec<Vec<ShellWord>>> {
 }
 
 /// The programs one step runs by name or by path: its first word after its
-/// assignments, and the command an `env` or a `timeout` in front of it runs.
+/// assignments, and the command an `env`, a `timeout` or a local queue
+/// wrapper (`pool-heavy`) in front of it runs, the wrapper too.
 /// None for a builtin (`cd`, `echo`, `export`, ...). `None` for a step beyond
 /// this reading: a reserved word (`if`, `for`, `{`, ...), a program word the
 /// shell would expand, a wrapper's option this does not know.
@@ -1562,8 +1568,20 @@ fn step_programs(words: &[ShellWord]) -> Option<Vec<String>> {
         rest = match text.rsplit('/').next().unwrap_or(text) {
             "env" => after_env(after)?,
             "timeout" => after_timeout(after)?,
+            name if check_routing::LOCAL_QUEUE_WRAPPERS.contains(&name) => {
+                after_queue_wrapper(after)?
+            }
             _ => return Some(programs),
         };
+    }
+}
+
+/// What a local queue wrapper runs: the words after it, which start with the
+/// command (it takes no options, and runs its first word as a program).
+fn after_queue_wrapper(words: &[ShellWord]) -> Option<&[ShellWord]> {
+    match words.first() {
+        Some(word) if word.text.starts_with('-') || word.is_assignment() => None,
+        _ => Some(words),
     }
 }
 

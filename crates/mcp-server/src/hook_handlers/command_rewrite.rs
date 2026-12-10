@@ -10,6 +10,10 @@
 //! check that is fast here are left as typed), and only the command: the hook
 //! answers with the call's own input, its `command` replaced by
 //! `'<this binary>' run --tool <name> -- '<the command as typed>'`.
+//! A check behind a local queue wrapper (`pool-heavy cargo test`,
+//! `check_routing::LOCAL_QUEUE_WRAPPERS`) is matched as the check it runs and
+//! handed over as typed: `run` sends the check without the wrapper, and where
+//! it runs here it waits for its slot.
 //! The hook makes no network call and gives no permission decision, so what
 //! the editor would have asked about the original command it asks about the
 //! changed one, which it shows.
@@ -93,7 +97,8 @@ fn rewrite_routed(
     if command_hints::off_in_command(command) {
         return rewrite;
     }
-    if let Some(tool) = cache.tool_for(command) {
+    // The hints are of the check: one behind a local queue wrapper is matched without it.
+    if let Some(tool) = cache.tool_for(&check_routing::without_queue_wrapper(command)) {
         if hosted(command) {
             rewrite.output = wrap(tool_input, binary, &tool.name, command);
         } else {
@@ -703,7 +708,7 @@ fn rewrite_wrapped_command(
         if candidate.is_empty() {
             continue;
         }
-        if let Some(tool) = cache.tool_for(candidate) {
+        if let Some(tool) = cache.tool_for(&check_routing::without_queue_wrapper(candidate)) {
             if !hosted(candidate) {
                 kept_here.push(candidate.to_string());
                 continue;

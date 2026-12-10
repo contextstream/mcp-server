@@ -32,6 +32,7 @@
 //! host answered from its cache). An entry older than a week is not evidence.
 //! The file holds command lines and durations, and never leaves the machine.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -81,6 +82,15 @@ const FORMATTERS: &[&[&str]] = &[
     &["biome", "format"],
     &["dotnet", "format"],
 ];
+
+/// Local queue wrappers. On a machine several agents share, a heavy job is
+/// typed behind one (`pool-heavy cargo test -p api`): it waits for one of the
+/// machine's few slots, then runs the command that follows it, as it is. It
+/// takes no options. The check is that command: it is matched, routed and
+/// sent to the hosted runner without the wrapper, which has no queue to wait
+/// in there and which the service would not take; where the line runs here,
+/// it runs as typed, so it waits for its slot.
+pub const LOCAL_QUEUE_WRAPPERS: &[&str] = &["pool-heavy"];
 
 /// Whether the switch asks for every supported check to go to the hosted runner.
 pub fn forced_value(value: Option<&str>) -> bool {
@@ -144,22 +154,62 @@ pub fn check_of(line: &str) -> (Option<&str>, &str) {
     (folder, check)
 }
 
+/// Whether a word is a `NAME=value` assignment.
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            && !name.as_bytes()[0].is_ascii_digit()
+    })
+}
+
+/// The local queue wrapper ([`LOCAL_QUEUE_WRAPPERS`]) in front of a line's
+/// check, after its assignments, when what follows it is a command: it runs
+/// its first word as a program, so an option or an assignment there is not.
+fn queue_wrapper(line: &str) -> Option<&str> {
+    let mut words = check_of(line)
+        .1
+        .split_whitespace()
+        .skip_while(|word| is_assignment(word));
+    let wrapper = words
+        .next()
+        .filter(|word| LOCAL_QUEUE_WRAPPERS.contains(&program_name(word)))?;
+    words
+        .next()
+        .is_none_or(|next| !next.starts_with('-') && !is_assignment(next))
+        .then_some(wrapper)
+}
+
+/// The line as the hosted runner is to be sent it, and as its hints are
+/// matched: without the local queue wrapper in front of its check
+/// (`cd api && pool-heavy cargo test` is `cd api && cargo test`). Any other
+/// line is returned as it is.
+pub fn without_queue_wrapper(line: &str) -> Cow<'_, str> {
+    let Some(wrapper) = queue_wrapper(line) else {
+        return Cow::Borrowed(line);
+    };
+    // The wrapper is a slice of the line: what stands before it, then what follows its blanks.
+    let at = wrapper.as_ptr() as usize - line.as_ptr() as usize;
+    let command = line[at + wrapper.len()..].trim_start_matches([' ', '\t']);
+    // A newline after it ends the wrapper's own command: it runs nothing that follows.
+    if command.is_empty() || command.starts_with(char::is_whitespace) {
+        return Cow::Borrowed(line);
+    }
+    Cow::Owned(format!("{}{command}", &line[..at]))
+}
+
 /// The words of a line's check after its leading `NAME=value` assignments,
-/// and after a `timeout <duration>` put in front of it: the check is what
-/// `timeout` runs.
+/// after a local queue wrapper and after a `timeout <duration>` put in front
+/// of it: the check is what the wrapper and `timeout` run.
 fn words(command: &str) -> Vec<&str> {
+    let wrapped = queue_wrapper(command).is_some();
     let mut words: Vec<&str> = check_of(command)
         .1
         .split_whitespace()
-        .skip_while(|word| {
-            word.split_once('=').is_some_and(|(name, _)| {
-                !name.is_empty()
-                    && name
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                    && !name.as_bytes()[0].is_ascii_digit()
-            })
-        })
+        .skip_while(|word| is_assignment(word))
+        .skip(usize::from(wrapped))
         .collect();
     if words.first().map(|word| program_name(word)) == Some("timeout") {
         let mut at = 1;
@@ -325,7 +375,8 @@ pub fn warm_cache(
 pub struct Evidence {
     /// The person asked for every supported check to go to the hosted runner.
     pub forced: bool,
-    /// The command's program can be run here.
+    /// The command's program can be run here, and so can the local queue
+    /// wrapper in front of it, if it has one.
     pub installed: bool,
     pub formatter: bool,
     /// The host refused this command, for a reason about the command itself, lately.
@@ -650,9 +701,11 @@ pub fn evidence_with(
     // A line that changes folder first runs its check there.
     let folder = check_of(command).0.map(|folder| cwd.join(folder));
     let run_in = folder.as_deref().unwrap_or(cwd);
+    let here = |program: &str| installed_in(program, run_in, path_var);
     let mut evidence = Evidence {
         forced: forced || forced_in_command(command),
-        installed: program(command).is_some_and(|program| installed_in(program, run_in, path_var)),
+        // The line as typed runs its queue wrapper first.
+        installed: program(command).is_some_and(here) && queue_wrapper(command).is_none_or(here),
         formatter: is_formatter(command),
         warm_cache: warm_cache(command, run_in, home, env, now),
         ..Evidence::default()
@@ -976,6 +1029,38 @@ mod tests {
         }
         assert_eq!(program("pool-heavier cargo test"), Some("pool-heavier"));
         assert_eq!(program("echo pool-heavy cargo test"), Some("echo"));
+    }
+
+    /// The hosted runner is sent the line without the wrapper and its blanks,
+    /// the rest as typed; a line this does not read past is sent as it is.
+    #[test]
+    fn the_hosted_runner_is_sent_the_check_without_its_queue_wrapper() {
+        for (line, sent) in [
+            (
+                "pool-heavy cargo test --locked -p vecpg",
+                "cargo test --locked -p vecpg",
+            ),
+            (
+                "cd crates/api && FOO=1 /usr/local/bin/pool-heavy \ttimeout 560 cargo test -p api 2>&1 | tail -5",
+                "cd crates/api && FOO=1 timeout 560 cargo test -p api 2>&1 | tail -5",
+            ),
+        ] {
+            assert_eq!(without_queue_wrapper(line), sent, "{line}");
+        }
+        for line in [
+            "cargo test --locked -p vecpg",
+            "timeout 560 pool-heavy go test ./tests/integration",
+            "pool-heavy FOO=1 cargo test",
+            "pool-heavy -n 2 cargo test",
+            "pool-heavy",
+            "pool-heavy\ncargo test",
+            "echo pool-heavy cargo test",
+        ] {
+            assert!(
+                matches!(without_queue_wrapper(line), Cow::Borrowed(same) if same == line),
+                "{line:?}"
+            );
+        }
     }
 
     /// A queued check needs its wrapper and its program here, and its build

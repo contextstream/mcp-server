@@ -2570,7 +2570,7 @@ pub async fn handle() -> Result<()> {
     // recorded as such once that answer is printed, as the hook's own allow
     // records it.
     let deadline = stops_the_tool_hook(&editor, &input).then(|| started + pre_tool_hook_budget());
-    let deadline_answer = |notice: Option<&str>| {
+    let deadline_answer = |notice: Option<&str>, shown: &[Record]| {
         if deadline.is_none() {
             return;
         }
@@ -2578,7 +2578,7 @@ pub async fn handle() -> Result<()> {
             HookDecision::AllowWithContext(notice.to_string())
         });
         if let Ok((answer, _)) = reply(&editor, decision) {
-            let mut records: Vec<Record> = Vec::new();
+            let mut records: Vec<Record> = shown.to_vec();
             if record_state_change {
                 let cwd = cwd.clone();
                 records.push(Arc::new(move || prompt_state::mark_state_changed(&cwd)));
@@ -2594,7 +2594,7 @@ pub async fn handle() -> Result<()> {
             }
         }
     };
-    deadline_answer(None);
+    deadline_answer(None, &[]);
     // A call a verification gate or the team memory guard may block gets its
     // deadline once that check has let it through (below): the deadline
     // must never answer for a call they would block.
@@ -2709,10 +2709,16 @@ pub async fn handle() -> Result<()> {
             } else {
                 "cline"
             };
-            super::mid_run_notices::notice_for_hook(&input, &cwd, api_editor)
+            super::mid_run_notices::notice_to_show(&input, &cwd, api_editor)
         }
         _ => None,
     };
+    // What the answer that shows the notice records once it is printed.
+    let mut shown: Vec<Record> = Vec::new();
+    let mid_run_notice = mid_run_notice.map(|notice| {
+        shown.push(notice.printed);
+        notice.text
+    });
 
     // ContextAgents: a step that fits one (a dependency, audit, release or CI command; an
     // edit to a lockfile, the docs or the changelog) gets the call that starts it, when the
@@ -2735,7 +2741,7 @@ pub async fn handle() -> Result<()> {
     };
     // Taken to show: the deadline prints it too.
     if mid_run_notice.is_some() {
-        deadline_answer(mid_run_notice.as_deref());
+        deadline_answer(mid_run_notice.as_deref(), &shown);
     }
 
     let emit = |decision: HookDecision| -> Result<()> {
@@ -2752,7 +2758,7 @@ pub async fn handle() -> Result<()> {
             }
             (None, decision) => decision,
         };
-        give(&editor, decision, Vec::new())
+        give(&editor, decision, shown.clone())
     };
 
     if is_contextstream_call {

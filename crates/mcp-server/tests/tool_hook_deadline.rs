@@ -1272,3 +1272,122 @@ fn the_tool_hooks_deadline_counts_from_its_process_start() {
         "the answer came {took:?} after the process began, past its 2 s deadline"
     );
 }
+
+/// Cursor calling `tool` with `tool_input` from `cwd`.
+fn cursor_call(cwd: &Path, session: &str, tool: &str, tool_input: Value) -> Value {
+    json!({
+        "hook_event_name": "preToolUse",
+        "conversation_id": session,
+        "workspace_roots": [cwd],
+        "tool_name": tool,
+        "tool_input": tool_input,
+    })
+}
+
+/// Cursor's answer to a call it lets go on is `{"permission": "allow"}`
+/// alone: it cannot carry text (`cursor_pre_tool_output`). The tool hook
+/// still recorded the text it would have told as told: a grounding
+/// reminder counted toward the three, a shell search nudge's cooldown
+/// started (both kept by folder, so a Claude Code session in the same
+/// folder lost them too), an edit safety card and a once-per-session
+/// reminder claimed for the session. Nobody had read any of it.
+#[test]
+fn a_cursor_answer_that_carries_no_text_records_none_of_it_as_told() {
+    let home = tempfile::tempdir().unwrap();
+    let api_url = impact_api();
+    let allow = json!({ "permission": "allow" });
+
+    // A grounding reminder: Cursor's discovery call is not counted.
+    let grounded = home.path().join("grounded");
+    std::fs::create_dir_all(&grounded).unwrap();
+    std::fs::write(grounded.join("lib.rs"), "pub fn ready() {}\n").unwrap();
+    indexed(home.path(), &grounded);
+    write_json(
+        &home.path().join(".contextstream/grounding-state.json"),
+        &json!({ "workspaces": { grounded.to_str().unwrap(): {
+            "unread_hits": 4,
+            "skip_counter": 2,
+            "summary": { "hit_count": 4, "decision_count": 1 },
+            "updated_at": chrono::Utc::now().to_rfc3339(),
+        } } }),
+    );
+    let ran = answered(
+        home.path(),
+        &grounded,
+        &api_url,
+        &cursor_read(&grounded, "cursor-session"),
+    );
+    assert_eq!(ran.answer(), allow);
+    let ran = answered(
+        home.path(),
+        &grounded,
+        &api_url,
+        &claude_read(&grounded, "claude-session"),
+    );
+    assert!(
+        ran.stdout.contains("[GROUNDING_AVAILABLE]"),
+        "Cursor's call, which showed nothing, used up the reminder: {:?}",
+        ran.stdout
+    );
+
+    // A shell search nudge in a checkout with no index: Cursor's search
+    // does not start its cooldown.
+    let unindexed = work_folder(home.path());
+    let search = json!({ "command": "grep -rn ready ." });
+    let ran = answered(
+        home.path(),
+        &unindexed,
+        &api_url,
+        &cursor_call(&unindexed, "cursor-session", "Bash", search.clone()),
+    );
+    assert_eq!(ran.answer(), allow);
+    let ran = answered(
+        home.path(),
+        &unindexed,
+        &api_url,
+        &claude_call(&unindexed, "claude-session", "Bash", search),
+    );
+    assert!(
+        ran.stdout.contains("no index recorded for this checkout"),
+        "Cursor's search, which showed nothing, started the nudge's cooldown: {:?}",
+        ran.stdout
+    );
+
+    // An edit safety card and a once-per-session reminder: not claimed for
+    // Cursor's session.
+    let repo = bound_checkout(home.path());
+    indexed(home.path(), &repo);
+    let ran = answered(
+        home.path(),
+        &repo,
+        &api_url,
+        &cursor_call(
+            &repo,
+            "cursor-session",
+            "Write",
+            json!({ "file_path": repo.join("lib.rs"), "contents": "pub fn ready() -> bool { true }\n" }),
+        ),
+    );
+    assert_eq!(ran.answer(), allow);
+    let ran = answered(
+        home.path(),
+        &repo,
+        &api_url,
+        &cursor_call(
+            &repo,
+            "cursor-session",
+            "mcp__contextstream__skill",
+            json!({ "action": "share", "skill_id": "deploy-checklist", "scope": "team" }),
+        ),
+    );
+    assert_eq!(ran.answer(), allow);
+    let state = std::fs::read(mid_run_state(home.path(), "cursor-session"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .unwrap_or_default();
+    assert_eq!(
+        state["shown_once"].as_array().cloned().unwrap_or_default(),
+        Vec::<Value>::new(),
+        "claimed as shown in Cursor's session, which was shown nothing"
+    );
+}

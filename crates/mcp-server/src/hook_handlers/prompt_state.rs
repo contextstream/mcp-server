@@ -414,6 +414,11 @@ fn read_state() -> PromptStateFile {
         .unwrap_or_default()
 }
 
+/// Replace the state whole: written beside it, then renamed over it. Every
+/// session's context gate is in this one file, so a hook ended mid-write
+/// (its deadline's exit, a client's kill, a full disk) must leave the old
+/// state, not a cut one that reads as no gate at all. Not synced to the
+/// disk, as before: a power cut costs a gate shown again or not.
 fn write_state(state: &PromptStateFile) -> bool {
     let Some(path) = state_path() else {
         return false;
@@ -421,10 +426,23 @@ fn write_state(state: &PromptStateFile) -> bool {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    serde_json::to_string_pretty(state)
-        .ok()
-        .and_then(|json| std::fs::write(&path, json).ok())
-        .is_some()
+    let Ok(json) = serde_json::to_string_pretty(state) else {
+        return false;
+    };
+    let temporary = path.with_file_name(format!("prompt-state.json.{}.tmp", uuid::Uuid::new_v4()));
+    let written = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(json.as_bytes())?;
+        drop(file);
+        std::fs::rename(&temporary, &path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written.is_ok()
 }
 
 fn workspace_paths_match(tracked_cwd: &str, cwd: &str) -> bool {

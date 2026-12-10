@@ -3814,7 +3814,11 @@ pub async fn handle() -> Result<()> {
     if grounding_target {
         let session = session_tool_name(&editor);
         decision = maybe_nudge_unread_grounding(decision, unread_grounding, session);
-        mcp_session::grounding_state::record_grounding_target_tool(&cwd);
+        // Counted toward the three reminders once the answer is printed.
+        let cwd = cwd.clone();
+        told.push(Arc::new(move || {
+            mcp_session::grounding_state::record_grounding_target_tool(&cwd)
+        }));
     }
 
     if grounding_target && had_unread_grounding {

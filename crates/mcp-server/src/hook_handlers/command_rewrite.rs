@@ -15,7 +15,9 @@
 //! on `PATH` is matched as the check it runs and handed over as typed: `run`
 //! sends the check without the wrapper, and where it runs here it waits for
 //! its slot. Any other word (a name not listed, a person's own function or
-//! alias) is left to the person's shell, as it always was.
+//! alias) is left to the person's shell, as it always was. A line a tool
+//! takes as typed is never read past: a listed name that is the check's own
+//! program (`cargo`) is the check's.
 //! The hook makes no network call and gives no permission decision, so what
 //! the editor would have asked about the original command it asks about the
 //! changed one, which it shows.
@@ -97,7 +99,8 @@ fn rewrite_with_cache(
 /// [`Rewrite::kept_here`]. `matched` gives the line a tool's hints are
 /// matched against: without a named local queue wrapper the shell finds here
 /// in front of its check (`check_routing::without_queue_wrapper_in`), else as
-/// typed.
+/// typed. A line a tool takes as typed is that tool's, and `matched` is not
+/// asked about it.
 fn rewrite_routed(
     tool_input: &Value,
     binary: &str,
@@ -119,7 +122,11 @@ fn rewrite_routed(
         return rewrite;
     }
     // The hints are of the check: one behind a local queue wrapper is matched without it.
-    if let Some(tool) = cache.tool_for(&matched(command)) {
+    // A line a tool takes as typed is the check already, whatever its first word is named.
+    if let Some(tool) = cache
+        .tool_for(command)
+        .or_else(|| cache.tool_for(&matched(command)))
+    {
         if hosted(command) {
             rewrite.output = wrap(tool_input, binary, &tool.name, command);
         } else {
@@ -735,7 +742,11 @@ fn rewrite_wrapped_command(
         if candidate.is_empty() {
             continue;
         }
-        if let Some(tool) = cache.tool_for(&matched(candidate)) {
+        // As typed first, as for the whole line.
+        if let Some(tool) = cache
+            .tool_for(candidate)
+            .or_else(|| cache.tool_for(&matched(candidate)))
+        {
             if !hosted(candidate) {
                 kept_here.push(candidate.to_string());
                 continue;

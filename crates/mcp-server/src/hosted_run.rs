@@ -8,7 +8,7 @@
 //! A local queue wrapper in front of the check (`queue-slot cargo test`, named
 //! in `CONTEXTSTREAM_QUEUE_WRAPPERS`) that is a program on `PATH` is left
 //! out of what is matched and sent; wherever the command runs here, it runs as
-//! typed, wrapper included.
+//! typed, wrapper included. A command a tool takes as typed is sent as typed.
 //! The call describes the checkout to the API and sends it on its stream,
 //! just as a tool call does. Output is written as it arrives, with a first
 //! line on stderr, and the process ends with the command's own exit status.
@@ -25,6 +25,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -574,12 +575,18 @@ async fn try_remote_inner(
     };
     // The service is sent the check: a local queue wrapper has no queue there, and is no command it takes.
     // A wrapper that is no program here is left in: what it does cannot be told, as before.
-    let sent = check_routing::without_queue_wrapper_in(
-        command,
-        wrappers,
-        cwd,
-        std::env::var_os("PATH").as_deref(),
-    );
+    // A line a tool takes as typed is the check already: a listed name that is its own program
+    // (`cargo`) is not read past, or `cargo test` would be sent as `test`.
+    let sent = if cache.tool_for(command).is_some() {
+        Cow::Borrowed(command)
+    } else {
+        check_routing::without_queue_wrapper_in(
+            command,
+            wrappers,
+            cwd,
+            std::env::var_os("PATH").as_deref(),
+        )
+    };
     let cached = match tool {
         Some(name) => cache.tool_named(name),
         None => cache.tool_for(&sent),

@@ -96,10 +96,22 @@ const FORMATTERS: &[&[&str]] = &[
 /// it always was. Unset or empty, no wrapper is known.
 pub const QUEUE_WRAPPERS_ENV: &str = "CONTEXTSTREAM_QUEUE_WRAPPERS";
 
+/// Never a queue wrapper, whatever the list says: programs this client reads
+/// itself (`env`, `timeout`), shells (they read their first word as a
+/// script), programs that run as another user, and `xargs` (it adds its input
+/// to the command). Read past, any of them would leave the hosted runner a
+/// line that means something else than the line typed.
+const NOT_QUEUE_WRAPPERS: &[&str] = &[
+    "env", "timeout", "sh", "bash", "dash", "zsh", "ksh", "fish", "sudo", "doas", "su", "runuser",
+    "pkexec", "xargs",
+];
+
 /// The local queue wrappers a value of [`QUEUE_WRAPPERS_ENV`] names: its
 /// entries, without the blanks around them, that are plain program names
-/// (letters, digits, `.`, `_`, `-`). Any other entry is ignored: a path, a
-/// name with a blank or a quote in it is no program name to compare a word by.
+/// (ASCII letters, digits, `.`, `_`, `-`). Any other entry is ignored: a path,
+/// a name with a blank or a quote in it is no program name to compare a word
+/// by. So is an entry that names a program that is never a queue wrapper
+/// ([`NOT_QUEUE_WRAPPERS`]).
 pub fn queue_wrappers(value: Option<&str>) -> Vec<String> {
     value
         .unwrap_or_default()
@@ -111,6 +123,7 @@ pub fn queue_wrappers(value: Option<&str>) -> Vec<String> {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
         })
+        .filter(|name| !NOT_QUEUE_WRAPPERS.contains(name))
         .map(str::to_string)
         .collect()
 }

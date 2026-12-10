@@ -2274,6 +2274,41 @@ fn review_a_keep_alive_that_dies_after_claiming_a_prompt_does_not_lose_it() {
     assert!(working.at > waits.at);
 }
 
+/// Budget: the prompt hook's deadline (`CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS`,
+/// here its least, 500 ms) is shorter than the one second it waits for the
+/// run's lock. The deadline must not end the hook inside that wait, before
+/// it leaves word: the prompt would be lost from live run progress, which
+/// 1.0.160 rules out.
+#[test]
+fn review_a_prompt_hook_with_its_least_budget_still_leaves_word_when_it_misses_the_lock() {
+    let api = FakeApi::start();
+    let sandbox = Sandbox::new(&api, &[("CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS", "500")]);
+    let session = Session::new("host-session-a", SESSION_A);
+    let key = session.key(TICKET_A);
+    let waits = waiting_session(&sandbox, &session, &key);
+    let state_path = sandbox.state_path_for(&session).unwrap();
+
+    let held = HeldLock::hold(&sandbox, &session);
+    sandbox.hook(&session, "user-prompt-submit", prompt());
+    let took = sandbox.last_hook.lock().unwrap().clone().unwrap().duration;
+    assert!(held.is_held(), "the prompt hook ended with the lock held");
+    let left_word = state_path.with_extension("prompt").exists()
+        || state_path.with_extension("prompt.claim").exists();
+    held.release();
+    assert!(
+        left_word,
+        "the prompt hook ended after {took:?} without recording the prompt or leaving word\n{}",
+        sandbox.diagnose(&session)
+    );
+    let working = sandbox.wait_for_or_diagnose(
+        &session,
+        SOON,
+        |body| is_for(body, &key) && body["status"] == "working" && body.get("ticket_id").is_none(),
+        "the prompt says working once the lock is let go",
+    );
+    assert!(working.at > waits.at);
+}
+
 /// Budget: a prompt hook that misses the lock spends its one-second wait
 /// and little more, with a keep-alive running and with one to start.
 #[test]

@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.165
+
+- **Claude Code and Cursor: the tool-call hook now answers within its own time limit (`CONTEXTSTREAM_PRE_TOOL_HOOK_BUDGET_MS`, default 3000 ms, 500–4500), so the editor no longer reports a timed-out hook.** A push, PR or team-memory block the verification gate decides is always the answer.
+  - Claude Code and Cursor: the tool hook never answers allow for a call its own rules block (the init gate, the plan checks, the handoff-file and auto-memory guards, the index warm-up stop). Its deadline starts only once those rules have decided, so until then a call waits as in 1.0.164, up to the client's own limit: every Claude Code shell line until the remote-check routing has read its settings, every MCP call until the init gate's state is read, every file write until Claude's settings are read, and Glob or Explore until the index status is read.
+  - Claude Code: a shell line the remote-check routing hands to `contextstream-mcp run` is never answered by the tool hook's deadline; the hook waits for the routing's decision, as before.
+  - Hooks: once a hook's deadline has printed its answer, the process ends only after that answer's records are made, so a notice it showed is not shown again.
+- **Hook time limits count from the hook process's start, so a slow start no longer pushes an answer past the editor's limit.**
+  - macOS and Windows: the prompt and tool hooks' default time limit is 2 s (3 s on Linux), and the stop hook's is 1 s shorter, because the time before the hook's program starts is not counted there. A limit you set is kept, and counts from when the program starts there.
+- **A coordination notice, tip, reminder, edit safety card, grounding reminder or ContextAgents suggestion counts as shown only once an answer that carries it has been printed.** Cursor's tool-call answers, which cannot carry text, no longer use them up.
+- **Opt-in coaching: a turn whose send failed (a gateway error, a timeout) is sent again unchanged with the next prompt.**
+- **`prompt-state.json` and `grounding-state.json` are replaced atomically, and leftover temporary copies of hook state files are cleaned up.**
+- **Gemini CLI: the session-start text is no longer lost when the prompt's answer cannot be printed.**
+- **The prompt hook with its least budget (500 ms) still fetches context, and lets go of the editor's output as soon as its answer is printed.**
+- **A check behind a local queue wrapper is routed as the check it runs, for the wrappers you name in `CONTEXTSTREAM_QUEUE_WRAPPERS`.** On a shared machine where heavy jobs wait for a slot (`queue-slot cargo test …`), list the wrapper (comma-separated program names; none by default). Where it is a program on `PATH`, the check goes to the hosted runner as `cargo test …`. Wherever it runs here, it runs as typed and waits for its slot. With the variable unset, every command is handled exactly as in 1.0.164. Set it where both your editor's hooks and your shell see it.
+  - Names use ASCII letters, digits, `.`, `_` and `-`; other entries are ignored. So is an entry that names `env`, `timeout`, a shell, `sudo` or another program that runs as another user, or `xargs`: none of them is a queue wrapper.
+
 ## 1.0.164
 
 - **The prompt hook answers within 3 s in Claude Code and Cursor, with what it had by then.**

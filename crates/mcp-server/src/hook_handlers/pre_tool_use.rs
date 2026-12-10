@@ -2428,8 +2428,10 @@ fn give(editor: &EditorFormat, decision: HookDecision, records: Vec<Record>) -> 
 /// it did not print is not recorded as shown. A call that names a
 /// verification gate or a team memory action gets its deadline only once
 /// that check has let it through: the deadline never answers for a call
-/// those checks would block. `CONTEXTSTREAM_PRE_TOOL_HOOK_BUDGET_MS` changes
-/// it, within 500 to 4500.
+/// those checks would block. A Claude Code shell line gets it only once the
+/// remote-check routing has decided whether to hand it to `run`: the
+/// deadline never lets a line the routing hands away run as typed.
+/// `CONTEXTSTREAM_PRE_TOOL_HOOK_BUDGET_MS` changes it, within 500 to 4500.
 const PRE_TOOL_HOOK_BUDGET: Duration = Duration::from_millis(3_000);
 const PRE_TOOL_HOOK_BUDGET_ENV: &str = "CONTEXTSTREAM_PRE_TOOL_HOOK_BUDGET_MS";
 const MIN_PRE_TOOL_HOOK_BUDGET_MS: u64 = 500;
@@ -2460,6 +2462,15 @@ fn stops_the_tool_hook(editor: &EditorFormat, input: &Value) -> bool {
             EditorFormat::Cursor => true,
             EditorFormat::Cline | EditorFormat::Windsurf => false,
         }
+}
+
+/// Whether the remote-check routing may hand this call's shell line to
+/// `contextstream-mcp run` ([`super::command_rewrite::routed_bash`]): a
+/// Claude Code `Bash` call. Codex takes a changed input only together with
+/// an `allow` decision, which would also skip the approval its own rules ask
+/// for.
+fn may_be_routed(editor: &EditorFormat, input: &Value, tool_lower: &str) -> bool {
+    matches!(editor, EditorFormat::Claude) && !super::input_is_codex(input) && tool_lower == "bash"
 }
 
 /// Whether the call is a team memory action, which
@@ -2608,7 +2619,10 @@ pub async fn handle() -> Result<()> {
     deadline_answer(None, &[]);
     // A call a verification gate or the team memory guard may block gets its
     // deadline once that check has let it through (below): the deadline
-    // must never answer for a call they would block.
+    // must never answer for a call they would block. A shell line the
+    // remote-check routing may hand to `run` gets it once the routing has
+    // decided: the deadline's plain allow would run the line as typed, on
+    // this machine.
     let waits_for_gate = super::verification_gate::names_a_gate(
         &input,
         &tool_lower,
@@ -2622,7 +2636,9 @@ pub async fn handle() -> Result<()> {
         &normalized_contextstream_tool,
         &tool_input,
     );
-    if !waits_for_gate && !waits_for_team_guard {
+    let may_be_routed = may_be_routed(&editor, &input, &tool_lower);
+    let waits_for_routing = may_be_routed && !mcp_client::command_hints::off_in_env();
+    if !waits_for_gate && !waits_for_team_guard && !waits_for_routing {
         start_deadline();
     }
 
@@ -2642,18 +2658,13 @@ pub async fn handle() -> Result<()> {
     {
         return give(&editor, HookDecision::BlockWithMessage(msg), Vec::new());
     }
-    if !waits_for_team_guard {
+    if !waits_for_team_guard && !waits_for_routing {
         start_deadline();
     }
     // A shell command that a tool the account has says it takes is handed to
     // `contextstream-mcp run`, which sends it there or runs it here. Nothing
     // else about the call changes, and a command no tool takes is left alone.
-    // Claude Code only: Codex takes a changed input only together with an
-    // `allow` decision, which would also skip the approval its own rules ask for.
-    if matches!(editor, EditorFormat::Claude)
-        && !super::input_is_codex(&input)
-        && tool_lower == "bash"
-    {
+    if may_be_routed {
         let routed = super::command_rewrite::routed_bash(&tool_input, &cwd);
         // A check the line keeps on this machine is timed, so the next
         // decision about it rests on a measurement.
@@ -2664,6 +2675,9 @@ pub async fn handle() -> Result<()> {
             answer::give(rewritten);
             return Ok(());
         }
+    }
+    if !waits_for_team_guard {
+        start_deadline();
     }
     let is_mcp_tool = is_mcp_tool_call(&input, &mcp_server_name, &tool);
 

@@ -242,6 +242,10 @@ fn a_line_no_tool_takes_still_answers_by_the_deadline() {
     stalled_file(&home.path().join(".contextstream/prompt-state.json"));
     let ran = tool_hook(home.path(), &cwd, &api_url, &claude_bash(&cwd, "ls -la"));
     assert_eq!(ran.exit, Some(0), "not ended after {:?}", ran.took);
-    assert!(ran.took < Duration::from_millis(1_800), "took {:?}", ran.took);
+    assert!(
+        ran.took < Duration::from_millis(1_800),
+        "took {:?}",
+        ran.took
+    );
     assert_eq!(ran.answer(), json!({}));
 }

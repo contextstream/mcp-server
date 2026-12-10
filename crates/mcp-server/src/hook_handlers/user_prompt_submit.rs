@@ -327,6 +327,14 @@ fn editor_line(
     })
 }
 
+/// Whether the editor's answer carries the hook's text to the agent or the
+/// person. Cursor's answer only lets the prompt go on, and Windsurf's is its
+/// exit code ([`editor_line`]): what is told once must not be told there,
+/// it would count as told and nobody would have read it.
+fn answer_carries_text(editor: EditorFormat) -> bool {
+    matches!(editor, EditorFormat::Claude | EditorFormat::ClineLike)
+}
+
 /// The editor's empty answer: nothing added.
 fn empty_answer(editor: EditorFormat) -> Answer {
     Answer::new(editor_line(editor, None, None).ok().flatten())
@@ -1096,11 +1104,14 @@ pub async fn handle() -> Result<()> {
     // marked told once printed. The holds file's lock is kept from the read
     // to the mark, so no other prompt tells it meanwhile. With a deadline the
     // wait for the lock may run to it: the answer without the notice is
-    // published, and the deadline prints that.
+    // published, and the deadline prints that. An answer that carries no
+    // text (Cursor, Windsurf) leaves it for one that does.
     let credit_wait = deadline.map_or(super::credit_notice::LOCK_WAIT, |deadline| {
         deadline.saturating_duration_since(Instant::now())
     });
-    let credit = super::credit_notice::peek(&cwd, credit_wait)
+    let credit = answer_carries_text(editor)
+        .then(|| super::credit_notice::peek(&cwd, credit_wait))
+        .flatten()
         .map(|notice| Arc::new(Mutex::new(Some(notice))));
     let hold = credit.as_ref().and_then(|notice| {
         notice

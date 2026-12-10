@@ -758,6 +758,7 @@ mod tests_here {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicU64;
 
     const KIND: &str = "cargo-test-executables";
     /// A line as a person types it, and what the service is asked to run for it.
@@ -1753,5 +1754,385 @@ mod tests_here {
         );
         assert!(!at.exists());
         assert!(elsewhere.join("covered.txt").exists());
+    }
+
+    // ---- The client acknowledges what it takes, and the service sends one window ahead ---------
+
+    /// How long a worker that paces itself waits for an acknowledgement before it ends the call.
+    const STARVED: Duration = Duration::from_secs(20);
+    const MIB: u64 = 1 << 20;
+
+    /// What a worker that paces itself by the client's acknowledgements saw of one socket.
+    #[derive(Debug, Clone, Default)]
+    struct Paced {
+        hello: Value,
+        /// Each `take_ack` the client sent: the bytes it named, and the payload bytes of the `A`
+        /// frames this worker had sent by then.
+        acks: Vec<(u64, u64)>,
+        /// Each `artifact_end` sent after bytes: the payload bytes of the `A` frames sent by
+        /// then, and whether an acknowledgement came after it.
+        ends: Vec<(u64, bool)>,
+        /// Why the worker ended the call: the acknowledgement it waited for did not come.
+        starved: Option<&'static str>,
+        /// The worker read the end of the socket: what it saw of it is complete.
+        ended: bool,
+    }
+
+    /// Wait until `enough` holds of what the client acknowledged, the largest count it named and
+    /// how many acknowledgements it sent; false when it does not within [`STARVED`], or the
+    /// client is gone.
+    async fn acknowledged(
+        acked: &mut tokio::sync::watch::Receiver<(u64, usize)>,
+        enough: impl Fn((u64, usize)) -> bool,
+    ) -> bool {
+        let waited = async {
+            loop {
+                let state = *acked.borrow();
+                if enough(state) {
+                    return true;
+                }
+                if acked.changed().await.is_err() {
+                    return false;
+                }
+            }
+        };
+        tokio::time::timeout(STARVED, waited).await.unwrap_or(false)
+    }
+
+    /// One socket of a [`pacing_worker`].
+    async fn pace(
+        stream: tokio::net::TcpStream,
+        acts: Vec<Act>,
+        window: Option<u64>,
+        log: Arc<Mutex<Vec<Paced>>>,
+    ) {
+        let Ok(socket) = tokio_tungstenite::accept_async(stream).await else {
+            return;
+        };
+        let (mut sink, mut stream) = socket.split();
+        let mut buffer = FrameBuffer::default();
+        let mut received = Vec::new();
+        while received.len() < 2 {
+            let Some(Ok(Message::Binary(bytes))) = stream.next().await else {
+                return;
+            };
+            buffer.push(&bytes);
+            while let Some(frame) = buffer.next_frame().unwrap() {
+                received.push(frame);
+            }
+        }
+        let hello: Value = serde_json::from_slice(&received[0].1).unwrap();
+        assert_eq!(received[1].0, b'D', "the pack is sent as always");
+        let index = {
+            let mut log = log.lock().unwrap();
+            log.push(Paced {
+                hello,
+                ..Paced::default()
+            });
+            log.len() - 1
+        };
+        let sent = Arc::new(AtomicU64::new(0));
+        let (told, mut acked) = tokio::sync::watch::channel((0_u64, 0_usize));
+        // What the client sends while the frames go out: its acknowledgements are noted as
+        // they come, each with what had been sent by then.
+        let reader = tokio::spawn({
+            let (log, sent) = (log.clone(), sent.clone());
+            async move {
+                while let Some(Ok(message)) = stream.next().await {
+                    let Message::Binary(bytes) = message else {
+                        continue;
+                    };
+                    buffer.push(&bytes);
+                    while let Some((kind, payload)) = buffer.next_frame().unwrap() {
+                        let frame: Value = if kind == b'J' {
+                            serde_json::from_slice(&payload).unwrap_or_default()
+                        } else {
+                            Value::Null
+                        };
+                        if frame["type"] != "take_ack" {
+                            continue;
+                        }
+                        let received = frame["received"].as_u64().expect("a count of bytes");
+                        log.lock().unwrap()[index]
+                            .acks
+                            .push((received, sent.load(Ordering::SeqCst)));
+                        told.send_modify(|(most, count)| {
+                            *most = (*most).max(received);
+                            *count += 1;
+                        });
+                    }
+                }
+                log.lock().unwrap()[index].ended = true;
+            }
+        });
+        let mut starved = None;
+        // The payload bytes of the `A` frames sent since the last `artifact_end`.
+        let mut of_this_file = 0_u64;
+        for act in acts {
+            let Act::Frame(kind, payload) = act else {
+                // A cut: the connection ends with no closing frame.
+                reader.abort();
+                return;
+            };
+            let frame: Value = if kind == b'J' {
+                serde_json::from_slice(&payload).unwrap_or_default()
+            } else {
+                Value::Null
+            };
+            let ends_a_file = frame["type"] == "artifact_end" && of_this_file > 0;
+            let total = sent.load(Ordering::SeqCst);
+            if kind == b'A' {
+                // An `A` frame goes out only while less than one window is unacknowledged.
+                if let Some(window) = window {
+                    let open = |(most, _): (u64, usize)| total.saturating_sub(most) < window;
+                    if !acknowledged(&mut acked, open).await {
+                        starved = Some("the window stayed full");
+                        break;
+                    }
+                }
+                sent.fetch_add(payload.len() as u64, Ordering::SeqCst);
+                of_this_file += payload.len() as u64;
+            }
+            if ends_a_file && !acknowledged(&mut acked, |(most, _)| most >= total).await {
+                starved = Some("the bytes of a file were not all acknowledged");
+                break;
+            }
+            let before = acked.borrow().1;
+            if sink
+                .send(Message::binary(encode_frame(kind, &payload)))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            if ends_a_file {
+                let after = acknowledged(&mut acked, |(_, count)| count > before).await;
+                log.lock().unwrap()[index].ends.push((total, after));
+                if !after {
+                    starved = Some("no acknowledgement came after the end of a file");
+                    break;
+                }
+                of_this_file = 0;
+            }
+        }
+        if let Some(why) = starved {
+            // As the service ends a call whose client stopped acknowledging: no result.
+            log.lock().unwrap()[index].starved = Some(why);
+            let _ = sink.close().await;
+        }
+        // Hold the socket until the client ends it.
+        let _ = reader.await;
+    }
+
+    /// A worker that paces itself as the service does: each socket gets its own acts, in the
+    /// order the sockets are opened, and what the client sends meanwhile is read. Before the
+    /// `artifact_end` of a file whose bytes it sent, it waits until the client has acknowledged
+    /// all of them, and after it for one acknowledgement more. With a `window`, an `A` frame goes
+    /// out only while fewer payload bytes than that are sent and not acknowledged. An
+    /// acknowledgement that does not come within [`STARVED`] ends the call with no result.
+    async fn pacing_worker(
+        scripts: Vec<Vec<Act>>,
+        window: Option<u64>,
+    ) -> (String, Arc<Mutex<Vec<Paced>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let mut scripts = scripts.into_iter();
+            while let Ok((stream, _)) = listener.accept().await {
+                let acts = scripts.next().unwrap_or_default();
+                tokio::spawn(pace(stream, acts, window, log.clone()));
+            }
+        });
+        (url, seen)
+    }
+
+    /// What the worker saw of its sockets, once it read the end of the first `sockets` of them
+    /// (a minute at most: it notes the end on a task of its own).
+    async fn paced(seen: &Mutex<Vec<Paced>>, sockets: usize) -> Vec<Paced> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let now = seen.lock().unwrap().clone();
+            let ended = now.len() >= sockets && now.iter().take(sockets).all(|socket| socket.ended);
+            if ended || Instant::now() >= deadline {
+                return now;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A test executable of `bytes` bytes that pack to nearly as many. The shell reads no further
+    /// than its `exit`; what follows is one comment line of bytes zstd cannot make much smaller.
+    fn large(label: &str, tree_at: &Path, exit: i32, bytes: usize) -> Vec<u8> {
+        let mut file = script(label, tree_at, exit);
+        file.push(b'#');
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        while file.len() < bytes {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            file.extend(state.to_le_bytes().map(|byte| byte | 0x80));
+        }
+        file.truncate(bytes);
+        file
+    }
+
+    /// The payload bytes of the `A` frames among `acts`.
+    fn travelling(acts: &[Act]) -> u64 {
+        acts.iter()
+            .map(|act| match act {
+                Act::Frame(b'A', payload) => payload.len() as u64,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// The acknowledgements of one socket: each names all that was taken so far and no more
+    /// than had been sent by then, one comes for every 4 MiB at least, and the last names `all`.
+    fn assert_acknowledged(socket: &Paced, all: u64) {
+        assert_eq!(socket.starved, None, "{:?}", socket.acks);
+        let mut last = 0;
+        for (received, sent) in &socket.acks {
+            assert!(*received >= last, "the count only grows: {:?}", socket.acks);
+            assert!(
+                received <= sent,
+                "no more is named than was sent: {:?}",
+                socket.acks
+            );
+            assert!(
+                received - last <= 4 * MIB,
+                "one comes for every 4 MiB at least: {:?}",
+                socket.acks
+            );
+            last = *received;
+        }
+        assert_eq!(last, all, "{:?}", socket.acks);
+    }
+
+    /// The hello says that this client acknowledges. While two executables come back, the
+    /// first of several mebibytes, the service is told what was taken as it is taken: the count
+    /// is of the call, so the second executable's goes on from the first's, and one
+    /// acknowledgement follows the end of each.
+    #[tokio::test]
+    async fn tests_here_acknowledges_what_it_takes_of_the_executables_as_they_come() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let first = large("first", &tree_at, 0, 6 << 20);
+        let second = large("second", &tree_at, 3, 3 << 19);
+        let one = sent("api-1111111111111111", &first);
+        let two = sent("api_two-2222222222222222", &second);
+        let (of_one, of_two) = (travelling(&one), travelling(&two));
+        assert!(of_one > 4 * MIB, "{of_one} bytes travel");
+        let (worker_url, seen) = pacing_worker(
+            vec![[one, two, vec![built(&tree_at, &[&first, &second])]].concat()],
+            None,
+        )
+        .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(3), "{:?}", stderr_lines(&output));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("first args=--exact one"), "{stdout}");
+        assert!(stdout.contains("second args=--exact one"), "{stdout}");
+        let seen = paced(&seen, 1).await;
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].hello["take"]["ack"], 1, "{}", seen[0].hello["take"]);
+        assert_acknowledged(&seen[0], of_one + of_two);
+        assert_eq!(seen[0].ends, [(of_one, true), (of_one + of_two, true)]);
+    }
+
+    /// A service that sends no further than one mebibyte ahead of what was acknowledged sends
+    /// a file of several to its end: the client does not wait for the end of a file to say what
+    /// it has taken of it.
+    #[tokio::test]
+    async fn tests_here_acknowledges_before_the_end_of_a_file_so_a_service_that_waits_goes_on() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let file = large("api", &tree_at, 3, 6 << 20);
+        let frames = sent(EXE, &file);
+        let travels = travelling(&frames);
+        assert!(travels > 4 * MIB, "{travels} bytes travel");
+        let (worker_url, seen) = pacing_worker(
+            vec![[frames, vec![built(&tree_at, &[&file])]].concat()],
+            Some(MIB),
+        )
+        .await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(3), "{:?}", stderr_lines(&output));
+        assert_eq!(bodies.lock().unwrap().len(), 1, "one call was enough");
+        assert!(std::fs::read(checkout.folder().join(EXE)).unwrap() == file);
+        let seen = paced(&seen, 1).await;
+        assert_eq!(seen.len(), 1);
+        assert_acknowledged(&seen[0], travels);
+    }
+
+    /// An executable that is here already sends no byte, and nothing is acknowledged for it.
+    #[tokio::test]
+    async fn tests_here_acknowledges_nothing_for_an_executable_that_is_here_already() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let file = script("api", &tree_at, 0);
+        let whole = sent(EXE, &file);
+        let travels = travelling(&whole);
+        let (worker_url, seen) = pacing_worker(
+            vec![
+                [whole, vec![built(&tree_at, &[&file])]].concat(),
+                [same(EXE, &file), vec![built(&tree_at, &[&file])]].concat(),
+            ],
+            None,
+        )
+        .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        for _ in 0..2 {
+            let output = checkout.run(LINE, &[]).output().await.unwrap();
+            assert_eq!(output.status.code(), Some(0), "{:?}", stderr_lines(&output));
+        }
+        let seen = paced(&seen, 2).await;
+        assert_eq!(seen.len(), 2);
+        assert_acknowledged(&seen[0], travels);
+        assert_eq!(seen[1].hello["take"]["ack"], 1, "{}", seen[1].hello["take"]);
+        assert_eq!(seen[1].hello["take"]["have"], json!({EXE: sha256(&file)}));
+        assert!(seen[1].ended, "the second call was read to its end");
+        assert!(
+            seen[1].acks.is_empty(),
+            "nothing came, so nothing is acknowledged: {:?}",
+            seen[1].acks
+        );
+    }
+
+    /// The call made once more counts from nothing: what the first call took is not named to
+    /// the second, which has sent none of it.
+    #[tokio::test]
+    async fn tests_here_counts_from_nothing_when_the_call_is_made_once_more() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let file = large("api", &tree_at, 3, 2 << 20);
+        let wrong = frames_of(EXE, &file, &sha256(b"another file"), 512 << 10);
+        let right = sent(EXE, &file);
+        let travels = travelling(&right);
+        assert!(travels > MIB, "{travels} bytes travel");
+        let (worker_url, seen) = pacing_worker(
+            vec![
+                [wrong, vec![built(&tree_at, &[&file])]].concat(),
+                [right, vec![built(&tree_at, &[&file])]].concat(),
+            ],
+            None,
+        )
+        .await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(3), "{:?}", stderr_lines(&output));
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        let seen = paced(&seen, 2).await;
+        assert_eq!(seen.len(), 2);
+        // Each call's count is its own: the second names no more than the second sent.
+        assert_acknowledged(&seen[0], travels);
+        assert_acknowledged(&seen[1], travels);
     }
 }

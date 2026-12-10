@@ -598,9 +598,12 @@ mod tests {
     #[test]
     fn the_hello_names_the_kind_this_machine_and_what_is_here() {
         let dir = tempfile::tempdir().unwrap();
+        // It says, too, that this client acknowledges what it takes: the service sends the
+        // executables only to a client that does.
         assert_eq!(
             taking(&dir).request(),
-            json!({"kind": KIND, "host": {"triple": "x86_64-unknown-linux-gnu", "glibc": "2.39"}})
+            json!({"kind": KIND, "host": {"triple": "x86_64-unknown-linux-gnu", "glibc": "2.39"},
+                "ack": 1})
         );
         let have = BTreeMap::from([("api-1".to_string(), "ab".repeat(32))]);
         let with = Taking::new(host(), have, dir.path().to_path_buf());

@@ -144,7 +144,9 @@ fn with_session_init_state_within<T>(
         }
     }
     let mut state = match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other)?,
+        // A state a power cut left empty or cut short (it is replaced
+        // without an fsync) is no state: written over, not kept for ever.
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             SessionInitStateFile::default()
         }
@@ -911,6 +913,32 @@ mod tests {
             saved.sessions[&key].updated_at > old,
             "the read kept the session"
         );
+    }
+
+    /// The state is replaced by a rename and no longer synced: a power cut
+    /// can leave it empty or cut short (XFS, the default on RHEL, keeps a
+    /// renamed file at the size that had reached the disk). A read takes that
+    /// as no gate. The next write must start the state over, or no session
+    /// start arms the gate again, no init clears it, and the once-per-session
+    /// tip, which counts as unshown while the file cannot be written, shows
+    /// with every tool call of every session in the home, until the person
+    /// deletes the file.
+    #[test]
+    fn an_init_gate_state_a_crash_left_empty_or_cut_short_is_started_over() {
+        let directory = tempfile::tempdir().expect("create isolated hook state");
+        let path = directory.path().join("session-init-state.json");
+        let key = session_init_key(&serde_json::json!({ "session_id": "after-a-crash" }))
+            .expect("host identity");
+        for torn in [&b""[..], &b"{\"sessions\":{\"4f2a"[..]] {
+            std::fs::write(&path, torn).expect("leave the state as a crash would");
+            assert!(!is_session_init_required_at(&path, &key).unwrap_or(false));
+            mark_session_init_required_at(&path, &key).expect("a session start arms the gate");
+            assert!(is_session_init_required_at(&path, &key).expect("read the armed gate"));
+            clear_session_init_required_at(&path, &key).expect("init clears the gate");
+            assert!(!is_session_init_required_at(&path, &key).expect("read the cleared gate"));
+            assert!(claim_session_context_tip_at(&path, &key).expect("the tip, once"));
+            assert!(!claim_session_context_tip_at(&path, &key).expect("and not again"));
+        }
     }
 
     #[test]

@@ -30,20 +30,8 @@ pub(crate) struct HookScope<'a> {
 
 /// The hint for `moments`, or `None`: nothing fits, no credentials or workspace, the
 /// setting is off, or every fitting agent was suggested for this task already.
-pub(crate) async fn hint(
-    scope: &HookScope<'_>,
-    moments: &[&Moment],
-    prompt: Option<&str>,
-    trigger: Trigger,
-    tool: &str,
-) -> Option<String> {
-    let suggested = hint_unrecorded(scope, moments, prompt, trigger, tool).await?;
-    suggested.record.make();
-    Some(suggested.text)
-}
-
-/// [`hint`] without the record that it was made: the caller makes it once
-/// the hint has been printed ([`auto::Suggested`]).
+/// Without the record that it was made: the caller makes it once the hint has
+/// been printed ([`auto::Suggested`]).
 pub(crate) async fn hint_unrecorded(
     scope: &HookScope<'_>,
     moments: &[&Moment],
@@ -95,11 +83,24 @@ pub(crate) async fn step_hint(
     moments: &[&Moment],
     tool: &str,
 ) -> Option<String> {
+    let suggested = step_hint_unrecorded(input, cwd, moments, tool).await?;
+    suggested.record.make();
+    Some(suggested.text)
+}
+
+/// [`step_hint`] without the record that it was made: the caller makes it
+/// once the hint has been printed ([`auto::Suggested`]).
+pub(crate) async fn step_hint_unrecorded(
+    input: &Value,
+    cwd: &str,
+    moments: &[&Moment],
+    tool: &str,
+) -> Option<auto::Suggested> {
     if moments.is_empty() {
         return None;
     }
     let scope = super::mid_run_notices::resolve_hook_scope(input, cwd);
-    hint(
+    hint_unrecorded(
         &HookScope {
             api_url: &scope.config.api_url,
             api_key: &scope.config.api_key,

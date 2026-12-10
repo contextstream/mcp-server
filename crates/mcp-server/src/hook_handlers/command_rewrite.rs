@@ -10,12 +10,12 @@
 //! check that is fast here are left as typed), and only the command: the hook
 //! answers with the call's own input, its `command` replaced by
 //! `'<this binary>' run --tool <name> -- '<the command as typed>'`.
-//! A check behind a local queue wrapper (`pool-heavy cargo test`,
-//! `check_routing::LOCAL_QUEUE_WRAPPERS`) that is a program on `PATH` is
-//! matched as the check it runs and handed over as typed: `run` sends the
-//! check without the wrapper, and where it runs here it waits for its slot.
-//! Any other word of that name (a person's own function or alias) is left to
-//! the person's shell, as it always was.
+//! A check behind a local queue wrapper named in
+//! `CONTEXTSTREAM_QUEUE_WRAPPERS` (`queue-slot cargo test`) that is a program
+//! on `PATH` is matched as the check it runs and handed over as typed: `run`
+//! sends the check without the wrapper, and where it runs here it waits for
+//! its slot. Any other word (a name not listed, a person's own function or
+//! alias) is left to the person's shell, as it always was.
 //! The hook makes no network call and gives no permission decision, so what
 //! the editor would have asked about the original command it asks about the
 //! changed one, which it shows.
@@ -23,7 +23,6 @@
 use mcp_client::check_routing;
 use mcp_client::command_hints::{self, shell_quote};
 use serde_json::{json, Value};
-use std::borrow::Cow;
 use std::path::Path;
 
 /// What the hook says to the editor about the model of the change.
@@ -63,12 +62,22 @@ pub fn routed_bash(tool_input: &Value, cwd: &str) -> Rewrite {
         return Rewrite::default();
     };
     let path_var = std::env::var_os("PATH");
+    // The local queue wrappers the person named: none unless named.
+    let wrappers = check_routing::queue_wrappers_in_env();
     rewrite_routed(
         tool_input,
         &binary.to_string_lossy(),
         &cache,
-        &|check| check_routing::route(check, Path::new(cwd)).is_hosted(),
-        &|line| check_routing::queue_wrapper_found(line, Path::new(cwd), path_var.as_deref()),
+        &|check| check_routing::route(check, &wrappers, Path::new(cwd)).is_hosted(),
+        &|line| {
+            check_routing::without_queue_wrapper_in(
+                line,
+                &wrappers,
+                Path::new(cwd),
+                path_var.as_deref(),
+            )
+            .into_owned()
+        },
     )
 }
 
@@ -80,19 +89,21 @@ fn rewrite_with_cache(
     binary: &str,
     cache: &command_hints::Cache,
 ) -> Option<Value> {
-    rewrite_routed(tool_input, binary, cache, &|_| true, &|_| true).output
+    rewrite_routed(tool_input, binary, cache, &|_| true, &str::to_string).output
 }
 
 /// Hand the checks of the line to `run` that a tool takes and `hosted` says
 /// belong on the hosted runner; the others stay as typed and are named in
-/// [`Rewrite::kept_here`]. `wrapper_found` says whether the local queue
-/// wrapper in front of a check is a program found here ([`hinted`]).
+/// [`Rewrite::kept_here`]. `matched` gives the line a tool's hints are
+/// matched against: without a named local queue wrapper the shell finds here
+/// in front of its check (`check_routing::without_queue_wrapper_in`), else as
+/// typed.
 fn rewrite_routed(
     tool_input: &Value,
     binary: &str,
     cache: &command_hints::Cache,
     hosted: &dyn Fn(&str) -> bool,
-    wrapper_found: &dyn Fn(&str) -> bool,
+    matched: &dyn Fn(&str) -> String,
 ) -> Rewrite {
     let mut rewrite = Rewrite::default();
     let Some(command) = tool_input.get("command").and_then(Value::as_str) else {
@@ -108,7 +119,7 @@ fn rewrite_routed(
         return rewrite;
     }
     // The hints are of the check: one behind a local queue wrapper is matched without it.
-    if let Some(tool) = cache.tool_for(&hinted(command, wrapper_found)) {
+    if let Some(tool) = cache.tool_for(&matched(command)) {
         if hosted(command) {
             rewrite.output = wrap(tool_input, binary, &tool.name, command);
         } else {
@@ -121,25 +132,12 @@ fn rewrite_routed(
         &prefix,
         cache,
         hosted,
-        wrapper_found,
+        matched,
         &mut rewrite.kept_here,
     ) {
         rewrite.output = Some(build_rewrite_output(tool_input, rewritten));
     }
     rewrite
-}
-
-/// The line a tool's hints are matched against: without the local queue
-/// wrapper in front of its check when that wrapper is a program found here
-/// (`check_routing::queue_wrapper_found`), else as typed. A wrapper that is
-/// not (a person's own shell function or alias of that name, or none) is
-/// left to the person's shell, which the line then runs in as it always did.
-fn hinted<'a>(line: &'a str, wrapper_found: &dyn Fn(&str) -> bool) -> Cow<'a, str> {
-    if wrapper_found(line) {
-        check_routing::without_queue_wrapper(line)
-    } else {
-        Cow::Borrowed(line)
-    }
 }
 
 /// The hook's answer that replaces `command` in `tool_input` with `run` of it.
@@ -644,7 +642,7 @@ fn rewrite_wrapped_command(
     prefix: &str,
     cache: &command_hints::Cache,
     hosted: &dyn Fn(&str) -> bool,
-    wrapper_found: &dyn Fn(&str) -> bool,
+    matched: &dyn Fn(&str) -> String,
     kept_here: &mut Vec<String>,
 ) -> Option<String> {
     let tokens = tokenize_shell(command)?;
@@ -737,7 +735,7 @@ fn rewrite_wrapped_command(
         if candidate.is_empty() {
             continue;
         }
-        if let Some(tool) = cache.tool_for(&hinted(candidate, wrapper_found)) {
+        if let Some(tool) = cache.tool_for(&matched(candidate)) {
             if !hosted(candidate) {
                 kept_here.push(candidate.to_string());
                 continue;
@@ -858,6 +856,21 @@ mod tests {
         assert!(routed_bash(&Value::Null, "/tmp").output.is_none());
     }
 
+    /// What the hints are matched against with no queue wrapper named: the line as typed.
+    fn as_typed(line: &str) -> String {
+        line.to_string()
+    }
+
+    /// What the hints are matched against with `CONTEXTSTREAM_QUEUE_WRAPPERS=queue-slot`, the
+    /// wrapper being a program on `PATH`.
+    fn slot_found(line: &str) -> String {
+        check_routing::without_queue_wrapper(
+            line,
+            &check_routing::queue_wrappers(Some("queue-slot")),
+        )
+        .into_owned()
+    }
+
     fn test_cache() -> command_hints::Cache {
         command_hints::Cache::new(
             "id",
@@ -893,7 +906,7 @@ mod tests {
             bin,
             &cache,
             &hosted,
-            &|_| true,
+            &as_typed,
         );
         assert_eq!(kept.output, None);
         assert_eq!(kept.kept_here, vec!["cargo clippy --workspace".to_string()]);
@@ -901,7 +914,7 @@ mod tests {
         // A line with both: only the check that goes there is wrapped, and
         // chaining with `&&` or `;` is no obstacle.
         let line = "sed -i s/a/b/ src/lib.rs && cargo clippy --workspace; cargo test -p api 2>&1 | tail -5";
-        let mixed = rewrite_routed(&input(line), bin, &cache, &hosted, &|_| true);
+        let mixed = rewrite_routed(&input(line), bin, &cache, &hosted, &as_typed);
         assert_eq!(
             mixed.output.as_ref().unwrap()["hookSpecificOutput"]["updatedInput"]["command"],
             format!(
@@ -919,7 +932,7 @@ mod tests {
             bin,
             &cache,
             &hosted,
-            &|_| true,
+            &as_typed,
         );
         assert_eq!(none, Rewrite::default());
 
@@ -929,12 +942,12 @@ mod tests {
             bin,
             &cache,
             &|_| true,
-            &|_| true,
+            &as_typed,
         );
         assert_eq!(off, Rewrite::default());
     }
 
-    /// On a shared machine a heavy check waits for a local slot: `pool-heavy
+    /// On a shared machine a heavy check waits for a local slot: `queue-slot
     /// cargo test`. The hints know nothing of the wrapper, so the check behind
     /// it is matched as it would be bare, and routed from the line as typed
     /// (`check_routing` reads past the wrapper). The line is handed to `run`
@@ -951,33 +964,38 @@ mod tests {
             asked.borrow_mut().push(check.to_string());
             !check.contains("clippy")
         };
-        let found = |_: &str| true;
         let routed = |command: &str| {
-            rewrite_routed(&json!({"command": command}), bin, &cache, &hosted, &found)
+            rewrite_routed(
+                &json!({"command": command}),
+                bin,
+                &cache,
+                &hosted,
+                &slot_found,
+            )
         };
 
         for (line, expected) in [
             (
-                "pool-heavy cargo test --locked -p api",
-                run("pool-heavy cargo test --locked -p api"),
+                "queue-slot cargo test --locked -p api",
+                run("queue-slot cargo test --locked -p api"),
             ),
             (
-                "/usr/local/bin/pool-heavy cargo test -p api 2>&1 | tail -5",
-                run("/usr/local/bin/pool-heavy cargo test -p api 2>&1 | tail -5"),
+                "/usr/local/bin/queue-slot cargo test -p api 2>&1 | tail -5",
+                run("/usr/local/bin/queue-slot cargo test -p api 2>&1 | tail -5"),
             ),
             (
-                "RUSTFLAGS=-Dwarnings pool-heavy cargo check --workspace",
-                run("RUSTFLAGS=-Dwarnings pool-heavy cargo check --workspace"),
+                "RUSTFLAGS=-Dwarnings queue-slot cargo check --workspace",
+                run("RUSTFLAGS=-Dwarnings queue-slot cargo check --workspace"),
             ),
             (
-                "pool-heavy timeout 560 cargo test -p api",
-                run("pool-heavy timeout 560 cargo test -p api"),
+                "queue-slot timeout 560 cargo test -p api",
+                run("queue-slot timeout 560 cargo test -p api"),
             ),
             (
-                "cd crates/api && pool-heavy cargo test -p api 2>&1 | grep -E 'error|warning'",
+                "cd crates/api && queue-slot cargo test -p api 2>&1 | grep -E 'error|warning'",
                 format!(
                     "cd crates/api && {} 2>&1 | grep -E 'error|warning'",
-                    run("pool-heavy cargo test -p api")
+                    run("queue-slot cargo test -p api")
                 ),
             ),
         ] {
@@ -997,32 +1015,38 @@ mod tests {
                 && asked
                     .borrow()
                     .iter()
-                    .all(|check| check.contains("pool-heavy ")),
+                    .all(|check| check.contains("queue-slot ")),
             "routing is asked about the line as typed: {:?}",
             asked.borrow()
         );
 
         // A check kept here is kept as typed, and timed as typed.
-        let kept = routed("pool-heavy cargo clippy --workspace");
+        let kept = routed("queue-slot cargo clippy --workspace");
         assert_eq!(kept.output, None);
         assert_eq!(
             kept.kept_here,
-            vec!["pool-heavy cargo clippy --workspace".to_string()]
+            vec!["queue-slot cargo clippy --workspace".to_string()]
         );
 
         // Read as typed, and so left as typed: the wrapper after a `timeout`,
         // an option or an assignment after the wrapper, no command after it,
         // another name, and a line that switches remote checks off.
         for line in [
-            "timeout 560 pool-heavy cargo test -p api",
-            "pool-heavy FOO=1 cargo test -p api",
-            "pool-heavy -n 2 cargo test -p api",
-            "pool-heavy",
-            "pool-heavier cargo test -p api",
-            "CONTEXTSTREAM_HOSTED_TOOLS=off pool-heavy cargo test -p api",
+            "timeout 560 queue-slot cargo test -p api",
+            "queue-slot FOO=1 cargo test -p api",
+            "queue-slot -n 2 cargo test -p api",
+            "queue-slot",
+            "queue-slots cargo test -p api",
+            "CONTEXTSTREAM_HOSTED_TOOLS=off queue-slot cargo test -p api",
         ] {
             assert_eq!(
-                rewrite_routed(&json!({"command": line}), bin, &cache, &|_| true, &|_| true),
+                rewrite_routed(
+                    &json!({"command": line}),
+                    bin,
+                    &cache,
+                    &|_| true,
+                    &slot_found
+                ),
                 Rewrite::default(),
                 "{line}"
             );
@@ -1037,44 +1061,50 @@ mod tests {
     fn only_a_check_behind_the_wrapper_is_handed_over() {
         let cache = test_cache();
         let bin = "/usr/local/bin/contextstream-mcp";
-        let found = |_: &str| true;
         let handed = |line: &str| {
-            rewrite_routed(&json!({"command": line}), bin, &cache, &found, &found)
-                .output
-                .map(|out| out["hookSpecificOutput"]["updatedInput"]["command"].clone())
+            rewrite_routed(
+                &json!({"command": line}),
+                bin,
+                &cache,
+                &|_| true,
+                &slot_found,
+            )
+            .output
+            .map(|out| out["hookSpecificOutput"]["updatedInput"]["command"].clone())
         };
         for line in [
-            "pool-heavy rm -rf target",
-            "pool-heavy bash -c 'cargo test -p api'",
-            "pool-heavy cargo run -p api",
-            "pool-heavy cargo publish",
-            "pool-heavy pool-heavy cargo test -p api",
-            "echo \"pool-heavy cargo test -p api\"",
+            "queue-slot rm -rf target",
+            "queue-slot bash -c 'cargo test -p api'",
+            "queue-slot cargo run -p api",
+            "queue-slot cargo publish",
+            "queue-slot queue-slot cargo test -p api",
+            "echo \"queue-slot cargo test -p api\"",
         ] {
             assert_eq!(handed(line), None, "{line}");
         }
         let run = |command: &str| format!("'{bin}' run --tool 'check' -- '{command}'");
         assert_eq!(
-            handed("pool-heavy cargo test -p api\nrm -rf target"),
+            handed("queue-slot cargo test -p api\nrm -rf target"),
             Some(Value::String(format!(
                 "{}\nrm -rf target",
-                run("pool-heavy cargo test -p api")
+                run("queue-slot cargo test -p api")
             )))
         );
         // The wrapper alone on its line runs nothing; the check on the next is a bare one.
         assert_eq!(
-            handed("pool-heavy\ncargo test -p api"),
+            handed("queue-slot\ncargo test -p api"),
             Some(Value::String(format!(
-                "pool-heavy\n{}",
+                "queue-slot\n{}",
                 run("cargo test -p api")
             )))
         );
     }
 
-    /// A wrapper that is no program found here (a person's own shell function
-    /// or alias of that name, or none at all) is left to the person's shell:
-    /// the line is matched as typed, as it was before wrappers were read
-    /// past, so it is neither handed over nor kept here and timed.
+    /// A wrapper that is not named in `CONTEXTSTREAM_QUEUE_WRAPPERS`, or is no
+    /// program found here (a person's own shell function or alias of that
+    /// name, or none at all), is left to the person's shell: the line is
+    /// matched as typed, as it was before wrappers were read past, so it is
+    /// neither handed over nor kept here and timed.
     #[test]
     fn a_line_whose_wrapper_is_not_found_here_is_left_as_typed() {
         let cache = test_cache();
@@ -1085,22 +1115,27 @@ mod tests {
             true
         };
         for line in [
-            "pool-heavy cargo test --locked -p api",
-            "RUSTFLAGS=-Dwarnings pool-heavy cargo check --workspace",
-            "cd crates/api && pool-heavy cargo test -p api 2>&1 | tail -5",
-            "git status && pool-heavy cargo clippy --workspace",
+            "queue-slot cargo test --locked -p api",
+            "RUSTFLAGS=-Dwarnings queue-slot cargo check --workspace",
+            "cd crates/api && queue-slot cargo test -p api 2>&1 | tail -5",
+            "git status && queue-slot cargo clippy --workspace",
         ] {
             assert_eq!(
-                rewrite_routed(&json!({"command": line}), bin, &cache, &hosted, &|_| false),
+                rewrite_routed(&json!({"command": line}), bin, &cache, &hosted, &as_typed),
                 Rewrite::default(),
                 "{line}"
             );
         }
         assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
         // A word of that name inside a quoted value is no wrapper: the line is the bare check's.
-        let quoted = r#"FOO="a pool-heavy b" cargo test -p api"#;
-        let found = |_: &str| true;
-        let rewrite = rewrite_routed(&json!({"command": quoted}), bin, &cache, &found, &found);
+        let quoted = r#"FOO="a queue-slot b" cargo test -p api"#;
+        let rewrite = rewrite_routed(
+            &json!({"command": quoted}),
+            bin,
+            &cache,
+            &|_| true,
+            &slot_found,
+        );
         assert_eq!(
             rewrite
                 .output

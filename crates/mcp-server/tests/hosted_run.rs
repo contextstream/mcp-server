@@ -7,6 +7,7 @@ use axum::{
     Json, Router,
 };
 use futures::{SinkExt, StreamExt};
+use mcp_client::check_routing;
 use mcp_client::command_hints::{self, Cache};
 use mcp_client::frames::{encode_frame, FrameBuffer};
 use serde_json::{json, Value};
@@ -350,12 +351,12 @@ fn assert_local(output: &Output) {
 /// The check, as the service takes it.
 const CHECK: &str = "sh -c 'printf local-output; exit 7'";
 /// The same check as typed on a shared machine, where heavy jobs wait for a local slot.
-const QUEUED: &str = "pool-heavy sh -c 'printf local-output; exit 7'";
+const QUEUED: &str = "queue-slot sh -c 'printf local-output; exit 7'";
 
-/// A `pool-heavy` on `PATH` that notes each command it is given, then runs it: the `PATH` to run
+/// A `queue-slot` on `PATH` that notes each command it is given, then runs it: the `PATH` to run
 /// with, and the file of its notes.
 fn queue_wrapper(cli: &Cli) -> (std::ffi::OsString, std::path::PathBuf) {
-    wrapper_named(cli, "pool-heavy")
+    wrapper_named(cli, "queue-slot")
 }
 
 /// A program called `name` on `PATH` that notes each command it is given, then runs it: the
@@ -423,8 +424,12 @@ async fn queue_api(worker_url: String) -> (String, Arc<Mutex<Vec<String>>>) {
 
 #[tokio::test]
 async fn a_queued_check_is_sent_without_its_wrapper_and_takes_no_slot_here_when_it_runs_there() {
-    // Handed over by the hook, its tool named; and typed by hand, routed by `run`.
-    for options in [&["--tool", "check"][..], &[]] {
+    // Handed over by the hook, its tool named; and typed by hand, routed by `run`, with the
+    // wrapper named among others and beside an entry that names nothing.
+    for (options, wrappers) in [
+        (&["--tool", "check"][..], "queue-slot"),
+        (&[][..], " other-slot,./queue-slot , queue-slot"),
+    ] {
         let (worker_url, _) = scripted_worker(vec![vec![
             output("remote-output"),
             json_frame(json!({"type": "result", "ran": true, "exit": 23, "seconds": 1.5})),
@@ -436,6 +441,7 @@ async fn a_queued_check_is_sent_without_its_wrapper_and_takes_no_slot_here_when_
         let output = cli
             .run_command(options, QUEUED)
             .env("PATH", &path)
+            .env(check_routing::QUEUE_WRAPPERS_ENV, wrappers)
             .output()
             .await
             .unwrap();
@@ -456,7 +462,9 @@ async fn a_queued_check_that_runs_here_runs_as_typed_and_waits_for_its_slot() {
     let (path, notes) = queue_wrapper(&cli);
     let run = |options: &[&str]| {
         let mut command = cli.run_command(options, QUEUED);
-        command.env("PATH", &path);
+        command
+            .env("PATH", &path)
+            .env(check_routing::QUEUE_WRAPPERS_ENV, "queue-slot");
         command
     };
     let slots_taken = || {
@@ -502,12 +510,12 @@ fn slots_taken(notes: &std::path::Path) -> usize {
         .count()
 }
 
-/// This process's `PATH` without the folders that hold a `pool-heavy`: a machine with no such
+/// This process's `PATH` without the folders that hold a `queue-slot`: a machine with no such
 /// program, or with one the shell knows only as a function or an alias.
 fn path_without_a_wrapper() -> std::ffi::OsString {
     std::env::join_paths(
         std::env::split_paths(&std::env::var_os("PATH").unwrap())
-            .filter(|folder| !folder.join("pool-heavy").exists()),
+            .filter(|folder| !folder.join("queue-slot").exists()),
     )
     .unwrap()
 }
@@ -538,7 +546,7 @@ async fn handed_over(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     if let Some(wrappers) = wrappers {
-        hook.env("CONTEXTSTREAM_QUEUE_WRAPPERS", wrappers);
+        hook.env(check_routing::QUEUE_WRAPPERS_ENV, wrappers);
     }
     let mut hook = hook.spawn().unwrap();
     let input = json!({
@@ -565,11 +573,11 @@ async fn handed_over(
         })
 }
 
-/// A `pool-heavy` inside a quoted value is part of the value, not a wrapper: what the service is
+/// A `queue-slot` inside a quoted value is part of the value, not a wrapper: what the service is
 /// sent is the line as typed, as it was before wrappers were read past.
 #[tokio::test]
 async fn a_wrapper_word_inside_a_quoted_value_is_sent_as_typed() {
-    const QUOTED: &str = r#"FOO="a pool-heavy b" sh -c 'printf local-output; exit 7'"#;
+    const QUOTED: &str = r#"FOO="a queue-slot b" sh -c 'printf local-output; exit 7'"#;
     let (worker_url, _) = scripted_worker(vec![vec![
         output("remote-output"),
         json_frame(json!({"type": "result", "ran": true, "exit": 23, "seconds": 1.5})),
@@ -581,6 +589,7 @@ async fn a_wrapper_word_inside_a_quoted_value_is_sent_as_typed() {
     let output = cli
         .run_command(&["--tool", "check"], QUOTED)
         .env("PATH", &path)
+        .env(check_routing::QUEUE_WRAPPERS_ENV, "queue-slot")
         .output()
         .await
         .unwrap();
@@ -589,7 +598,7 @@ async fn a_wrapper_word_inside_a_quoted_value_is_sent_as_typed() {
     assert_eq!(slots_taken(&notes), 0);
 }
 
-/// Where `pool-heavy` is no program the shell finds on `PATH` (a person's own shell function or
+/// Where `queue-slot` is no program the shell finds on `PATH` (a person's own shell function or
 /// alias of that name, or none at all), what it is cannot be told here: the line is read as
 /// typed, as it was before wrappers were read past. The hook leaves it to the person's shell, and
 /// `run` neither sends it nor ends it with "not run": it runs it here, as the shell would.
@@ -619,11 +628,16 @@ async fn a_line_whose_wrapper_is_not_on_path_is_left_to_the_shell_as_before() {
         command_hints::shell_quote(QUEUED)
     );
     assert_eq!(
-        handed_over(&cli, &with_wrapper, None, QUEUED).await,
+        handed_over(&cli, &with_wrapper, Some("queue-slot"), QUEUED).await,
         Some(run)
     );
     assert_eq!(
-        handed_over(&cli, &without_wrapper, None, QUEUED).await,
+        handed_over(&cli, &without_wrapper, Some("queue-slot"), QUEUED).await,
+        None
+    );
+    // On its `PATH` but not named: left alone too.
+    assert_eq!(
+        handed_over(&cli, &with_wrapper, Some("other-slot"), QUEUED).await,
         None
     );
 
@@ -631,6 +645,7 @@ async fn a_line_whose_wrapper_is_not_on_path_is_left_to_the_shell_as_before() {
     let output = cli
         .run_command(&[], QUEUED)
         .env("PATH", &without_wrapper)
+        .env(check_routing::QUEUE_WRAPPERS_ENV, "queue-slot")
         .output()
         .await
         .unwrap();
@@ -641,7 +656,7 @@ async fn a_line_whose_wrapper_is_not_on_path_is_left_to_the_shell_as_before() {
     );
     assert_eq!(output.status.code(), Some(127), "{output:?}");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("pool-heavy"),
+        String::from_utf8_lossy(&output.stderr).contains("queue-slot"),
         "{output:?}"
     );
 }
@@ -722,6 +737,7 @@ async fn a_queued_check_that_falls_back_here_waits_for_its_slot_and_runs_once() 
     let no_credits = cli
         .run_command(&["--tool", "check"], QUEUED)
         .env("PATH", &path)
+        .env(check_routing::QUEUE_WRAPPERS_ENV, "queue-slot")
         .output()
         .await
         .unwrap();
@@ -762,6 +778,7 @@ async fn a_queued_check_that_falls_back_here_waits_for_its_slot_and_runs_once() 
         let ran = cli
             .run_command(&["--tool", "check"], QUEUED)
             .env("PATH", &path)
+            .env(check_routing::QUEUE_WRAPPERS_ENV, "queue-slot")
             .output()
             .await
             .unwrap();

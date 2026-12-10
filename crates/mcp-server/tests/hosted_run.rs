@@ -704,6 +704,49 @@ async fn with_no_queue_wrapper_named_a_line_behind_one_is_handled_as_before() {
     assert_eq!(slots_taken(&notes), 1);
 }
 
+/// The hook and `run` each read `CONTEXTSTREAM_QUEUE_WRAPPERS` from their own environment: the
+/// editor's, and the shell's that runs the hook's command. Where the hook names the wrapper and
+/// that shell does not, the line handed over is sent as typed, wrapper included, as `run` reads it;
+/// declined, it runs here once, as typed, so it still waits for its slot. Nothing runs twice and
+/// no wrapper is dropped here.
+#[tokio::test]
+async fn a_wrapper_the_hook_names_and_runs_shell_does_not_is_sent_and_run_as_typed() {
+    let declined = json_frame(json!({"type": "result", "ran": false, "exit": 75,
+        "refused": "a command this service does not take"}));
+    let (worker_url, _) = scripted_worker(vec![vec![declined]]).await;
+    let (api, sent) = queue_api(worker_url).await;
+    let cli = Cli::new(api);
+    let (path, notes) = queue_wrapper(&cli);
+    // The hints the hook reads, as `run` keeps them.
+    let fetched = cli
+        .run_command(&["--tool", "none"], "true")
+        .output()
+        .await
+        .unwrap();
+    assert!(fetched.status.success(), "{fetched:?}");
+    let run = format!(
+        "{} run --tool {} -- {}",
+        command_hints::shell_quote(env!("CARGO_BIN_EXE_contextstream-mcp")),
+        command_hints::shell_quote("check"),
+        command_hints::shell_quote(QUEUED)
+    );
+    assert_eq!(
+        handed_over(&cli, &path, Some("queue-slot"), QUEUED).await,
+        Some(run)
+    );
+
+    // What the hook's command runs, in a shell without the variable.
+    let output = cli
+        .run_command(&["--tool", "check"], QUEUED)
+        .env("PATH", &path)
+        .output()
+        .await
+        .unwrap();
+    assert_local(&output);
+    assert_eq!(*sent.lock().unwrap(), [QUEUED]);
+    assert_eq!(slots_taken(&notes), 1);
+}
+
 /// Every way a hosted run falls back to this machine runs the line as typed, so it waits for its
 /// slot, and runs it once; a run that broke after its output does not run here at all.
 #[tokio::test]

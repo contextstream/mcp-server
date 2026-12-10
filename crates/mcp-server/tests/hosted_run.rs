@@ -7,6 +7,7 @@ use axum::{
     Json, Router,
 };
 use futures::{SinkExt, StreamExt};
+use mcp_client::check_routing;
 use mcp_client::command_hints::{self, Cache};
 use mcp_client::frames::{encode_frame, FrameBuffer};
 use serde_json::{json, Value};
@@ -343,6 +344,492 @@ async fn hosted_run_explains_api_refusals_before_a_stream_opens() {
 fn assert_local(output: &Output) {
     assert_eq!(output.status.code(), Some(7), "{output:?}");
     assert_eq!(output.stdout, b"local-output");
+}
+
+// ---- A check queued for a local slot --------------------------------------------------------
+
+/// The check, as the service takes it.
+const CHECK: &str = "sh -c 'printf local-output; exit 7'";
+/// The same check as typed on a shared machine, where heavy jobs wait for a local slot.
+const QUEUED: &str = "queue-slot sh -c 'printf local-output; exit 7'";
+
+/// A `queue-slot` on `PATH` that notes each command it is given, then runs it: the `PATH` to run
+/// with, and the file of its notes.
+fn queue_wrapper(cli: &Cli) -> (std::ffi::OsString, std::path::PathBuf) {
+    wrapper_named(cli, "queue-slot")
+}
+
+/// A program called `name` on `PATH` that notes each command it is given, then runs it: the
+/// `PATH` to run with, and the file of its notes.
+fn wrapper_named(cli: &Cli, name: &str) -> (std::ffi::OsString, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = cli.home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let notes = cli.home.path().join(format!("{name}.log"));
+    let wrapper = bin.join(name);
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec \"$@\"\n",
+            notes.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    (path, notes)
+}
+
+/// An API whose `check` takes [`CHECK`] and answers each call with a stream at `worker_url`: the
+/// commands it was sent.
+async fn queue_api(worker_url: String) -> (String, Arc<Mutex<Vec<String>>>) {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let log = sent.clone();
+    let url = serve(
+        Router::new()
+            .route(
+                CATALOG,
+                get(|| async {
+                    Json(json!({"success": true, "data": {"tools": [{
+                        "name": "check", "description": "Remote checks", "input_schema": {"type": "object"},
+                        "transport": {"kind": "stream"}, "attachments": ["checkout_snapshot"],
+                        "command_hints": {"argument": "command", "patterns": [format!("^{CHECK}$")]}
+                    }]}}))
+                }),
+            )
+            .route(
+                CALL,
+                post(move |Json(body): Json<Value>| async move {
+                    let command = body["arguments"]["command"].clone();
+                    log.lock()
+                        .unwrap()
+                        .push(command.as_str().unwrap_or_default().to_string());
+                    Json(json!({
+                        "call": {"id": CALL_ID},
+                        "stream": {
+                            "url": worker_url, "token": "one-call", "protocol": "frames/1",
+                            "request": {"id": CALL_ID, "repo_key": "test-repo",
+                                "command": command, "timeout_s": 60, "wait_s": 5}
+                        }
+                    }))
+                }),
+            ),
+    )
+    .await;
+    (url, sent)
+}
+
+#[tokio::test]
+async fn a_queued_check_is_sent_without_its_wrapper_and_takes_no_slot_here_when_it_runs_there() {
+    // Handed over by the hook, its tool named; and typed by hand, routed by `run`, with the
+    // wrapper named among others and beside an entry that names nothing.
+    for (options, wrappers) in [
+        (&["--tool", "check"][..], "queue-slot"),
+        (&[][..], " other-slot,./queue-slot , queue-slot"),
+    ] {
+        let (worker_url, _) = scripted_worker(vec![vec![
+            output("remote-output"),
+            json_frame(json!({"type": "result", "ran": true, "exit": 23, "seconds": 1.5})),
+        ]])
+        .await;
+        let (api, sent) = queue_api(worker_url).await;
+        let cli = Cli::new(api);
+        let (path, notes) = queue_wrapper(&cli);
+        let output = cli
+            .run_command(options, QUEUED)
+            .env("PATH", &path)
+            .env(check_routing::QUEUE_WRAPPERS_ENV, wrappers)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(23), "{options:?}: {output:?}");
+        assert_eq!(output.stdout, b"remote-output", "{options:?}");
+        assert_eq!(*sent.lock().unwrap(), [CHECK], "{options:?}");
+        assert!(!notes.exists(), "{options:?}: the wrapper ran here");
+    }
+}
+
+#[tokio::test]
+async fn a_queued_check_that_runs_here_runs_as_typed_and_waits_for_its_slot() {
+    let declined = json_frame(json!({"type": "result", "ran": false, "exit": 75,
+        "refused": "every slot is taken, so it runs in the session"}));
+    let (worker_url, _) = scripted_worker(vec![vec![declined]]).await;
+    let (api, sent) = queue_api(worker_url).await;
+    let cli = Cli::new(api);
+    let (path, notes) = queue_wrapper(&cli);
+    let run = |options: &[&str]| {
+        let mut command = cli.run_command(options, QUEUED);
+        command
+            .env("PATH", &path)
+            .env(check_routing::QUEUE_WRAPPERS_ENV, "queue-slot");
+        command
+    };
+    let slots_taken = || {
+        std::fs::read_to_string(&notes)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| *line == "sh -c printf local-output; exit 7")
+            .count()
+    };
+
+    // The service, sent the check alone, declines it: the line as typed runs here, in the queue.
+    let declined = run(&["--tool", "check"]).output().await.unwrap();
+    assert_local(&declined);
+    assert_eq!(*sent.lock().unwrap(), [CHECK]);
+    assert_eq!(slots_taken(), 1);
+    // The receipt the hook after the call reads is the command's as it was handed over.
+    let receipt: Value =
+        serde_json::from_slice(&std::fs::read(cli.cache_file("remote-run-receipt-")).unwrap())
+            .unwrap();
+    assert_eq!(receipt["command"], QUEUED);
+
+    // It ran here in a moment, so routing keeps it here: as typed, with no call.
+    assert_local(&run(&[]).output().await.unwrap());
+    // The switch off, and a tool that is not there: as typed too.
+    assert_local(
+        &run(&["--tool", "check"])
+            .env(command_hints::ENV_SWITCH, "off")
+            .output()
+            .await
+            .unwrap(),
+    );
+    assert_local(&run(&["--tool", "none"]).output().await.unwrap());
+    assert_eq!(slots_taken(), 4);
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+/// How many times the wrapper of [`queue_wrapper`] ran [`CHECK`] here.
+fn slots_taken(notes: &std::path::Path) -> usize {
+    std::fs::read_to_string(notes)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| *line == "sh -c printf local-output; exit 7")
+        .count()
+}
+
+/// This process's `PATH` without the folders that hold a `queue-slot`: a machine with no such
+/// program, or with one the shell knows only as a function or an alias.
+fn path_without_a_wrapper() -> std::ffi::OsString {
+    std::env::join_paths(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .filter(|folder| !folder.join("queue-slot").exists()),
+    )
+    .unwrap()
+}
+
+/// The command the editor hook hands a Claude Code `Bash` call of `line` over as, with `path` as
+/// the hook's `PATH` and `wrappers`, if any, as its `CONTEXTSTREAM_QUEUE_WRAPPERS`; `None` when it
+/// leaves the call as it is.
+async fn handed_over(
+    cli: &Cli,
+    path: &std::ffi::OsStr,
+    wrappers: Option<&str>,
+    line: &str,
+) -> Option<String> {
+    use tokio::io::AsyncWriteExt;
+    let mut hook = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"));
+    hook.args(["hook", "pre-tool-use", "--contextstream-managed-hook=v1"])
+        .current_dir(cli.repo.path())
+        .env_clear()
+        .env("HOME", cli.home.path())
+        .env("PATH", path)
+        .env("CONTEXTSTREAM_API_URL", &cli.url)
+        .env("CONTEXTSTREAM_API_KEY", KEY)
+        .env("CONTEXTSTREAM_WORKSPACE_ID", WORKSPACE)
+        .env("CONTEXTSTREAM_REMINDER_ENABLED", "false")
+        .env("CONTEXTSTREAM_WATCH", "0")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(wrappers) = wrappers {
+        hook.env(check_routing::QUEUE_WRAPPERS_ENV, wrappers);
+    }
+    let mut hook = hook.spawn().unwrap();
+    let input = json!({
+        "hook_event_name": "PreToolUse", "session_id": "queued-check", "tool_use_id": "toolu_queued",
+        "cwd": cli.repo.path(), "tool_name": "Bash", "tool_input": {"command": line},
+    });
+    let mut stdin = hook.stdin.take().unwrap();
+    stdin.write_all(input.to_string().as_bytes()).await.unwrap();
+    drop(stdin);
+    let output = tokio::time::timeout(Duration::from_secs(60), hook.wait_with_output())
+        .await
+        .expect("the hook answered")
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|answer| {
+            answer
+                .pointer("/hookSpecificOutput/updatedInput/command")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+}
+
+/// A `queue-slot` inside a quoted value is part of the value, not a wrapper: what the service is
+/// sent is the line as typed, as it was before wrappers were read past.
+#[tokio::test]
+async fn a_wrapper_word_inside_a_quoted_value_is_sent_as_typed() {
+    const QUOTED: &str = r#"FOO="a queue-slot b" sh -c 'printf local-output; exit 7'"#;
+    let (worker_url, _) = scripted_worker(vec![vec![
+        output("remote-output"),
+        json_frame(json!({"type": "result", "ran": true, "exit": 23, "seconds": 1.5})),
+    ]])
+    .await;
+    let (api, sent) = queue_api(worker_url).await;
+    let cli = Cli::new(api);
+    let (path, notes) = queue_wrapper(&cli);
+    let output = cli
+        .run_command(&["--tool", "check"], QUOTED)
+        .env("PATH", &path)
+        .env(check_routing::QUEUE_WRAPPERS_ENV, "queue-slot")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(23), "{output:?}");
+    assert_eq!(*sent.lock().unwrap(), [QUOTED]);
+    assert_eq!(slots_taken(&notes), 0);
+}
+
+/// Where `queue-slot` is no program the shell finds on `PATH` (a person's own shell function or
+/// alias of that name, or none at all), what it is cannot be told here: the line is read as
+/// typed, as it was before wrappers were read past. The hook leaves it to the person's shell, and
+/// `run` neither sends it nor ends it with "not run": it runs it here, as the shell would.
+#[tokio::test]
+async fn a_line_whose_wrapper_is_not_on_path_is_left_to_the_shell_as_before() {
+    let declined = json_frame(json!({"type": "result", "ran": false, "exit": 75,
+        "refused": "every slot is taken, so it runs in the session"}));
+    let (worker_url, _) = scripted_worker(vec![vec![declined]]).await;
+    let (api, sent) = queue_api(worker_url).await;
+    let cli = Cli::new(api);
+    let (with_wrapper, _) = queue_wrapper(&cli);
+    let without_wrapper = path_without_a_wrapper();
+    // The hints the hook reads, as `run` keeps them.
+    let fetched = cli
+        .run_command(&["--tool", "none"], "true")
+        .output()
+        .await
+        .unwrap();
+    assert!(fetched.status.success(), "{fetched:?}");
+
+    // The hook: with a wrapper on its `PATH` the line is handed to `run` as typed; with none,
+    // left alone.
+    let run = format!(
+        "{} run --tool {} -- {}",
+        command_hints::shell_quote(env!("CARGO_BIN_EXE_contextstream-mcp")),
+        command_hints::shell_quote("check"),
+        command_hints::shell_quote(QUEUED)
+    );
+    assert_eq!(
+        handed_over(&cli, &with_wrapper, Some("queue-slot"), QUEUED).await,
+        Some(run)
+    );
+    assert_eq!(
+        handed_over(&cli, &without_wrapper, Some("queue-slot"), QUEUED).await,
+        None
+    );
+    // On its `PATH` but not named: left alone too.
+    assert_eq!(
+        handed_over(&cli, &with_wrapper, Some("other-slot"), QUEUED).await,
+        None
+    );
+
+    // `run`, routing it itself: the service is not asked, and the shell says the line's word.
+    let output = cli
+        .run_command(&[], QUEUED)
+        .env("PATH", &without_wrapper)
+        .env(check_routing::QUEUE_WRAPPERS_ENV, "queue-slot")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "{:?}",
+        sent.lock().unwrap()
+    );
+    assert_eq!(output.status.code(), Some(127), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("queue-slot"),
+        "{output:?}"
+    );
+}
+
+/// A program's name is no reason to read past it. Unless `CONTEXTSTREAM_QUEUE_WRAPPERS` names it,
+/// `pool-heavy` (a real wrapper's name, used here on purpose), even one on `PATH`, is a program
+/// like any other, and a line behind it is handled exactly as before wrappers were read past: no
+/// tool takes it as typed, so `run` runs it here and the hook leaves it alone; a tool named by
+/// hand is sent it as typed.
+#[tokio::test]
+async fn with_no_queue_wrapper_named_a_line_behind_one_is_handled_as_before() {
+    const POOL: &str = "pool-heavy sh -c 'printf local-output; exit 7'";
+    let (worker_url, _) = scripted_worker(vec![vec![
+        output("remote-output"),
+        json_frame(json!({"type": "result", "ran": true, "exit": 23, "seconds": 1.5})),
+    ]])
+    .await;
+    let (api, sent) = queue_api(worker_url).await;
+    let cli = Cli::new(api);
+    let (path, notes) = wrapper_named(&cli, "pool-heavy");
+
+    let routed = cli
+        .run_command(&[], POOL)
+        .env("PATH", &path)
+        .output()
+        .await
+        .unwrap();
+    assert_local(&routed);
+    assert_eq!(slots_taken(&notes), 1);
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "{:?}",
+        sent.lock().unwrap()
+    );
+    assert_eq!(handed_over(&cli, &path, None, POOL).await, None);
+
+    let named = cli
+        .run_command(&["--tool", "check"], POOL)
+        .env("PATH", &path)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(named.status.code(), Some(23), "{named:?}");
+    assert_eq!(*sent.lock().unwrap(), [POOL]);
+    assert_eq!(slots_taken(&notes), 1);
+}
+
+/// The hook and `run` each read `CONTEXTSTREAM_QUEUE_WRAPPERS` from their own environment: the
+/// editor's, and the shell's that runs the hook's command. Where the hook names the wrapper and
+/// that shell does not, the line handed over is sent as typed, wrapper included, as `run` reads it;
+/// declined, it runs here once, as typed, so it still waits for its slot. Nothing runs twice and
+/// no wrapper is dropped here.
+#[tokio::test]
+async fn a_wrapper_the_hook_names_and_runs_shell_does_not_is_sent_and_run_as_typed() {
+    let declined = json_frame(json!({"type": "result", "ran": false, "exit": 75,
+        "refused": "a command this service does not take"}));
+    let (worker_url, _) = scripted_worker(vec![vec![declined]]).await;
+    let (api, sent) = queue_api(worker_url).await;
+    let cli = Cli::new(api);
+    let (path, notes) = queue_wrapper(&cli);
+    // The hints the hook reads, as `run` keeps them.
+    let fetched = cli
+        .run_command(&["--tool", "none"], "true")
+        .output()
+        .await
+        .unwrap();
+    assert!(fetched.status.success(), "{fetched:?}");
+    let run = format!(
+        "{} run --tool {} -- {}",
+        command_hints::shell_quote(env!("CARGO_BIN_EXE_contextstream-mcp")),
+        command_hints::shell_quote("check"),
+        command_hints::shell_quote(QUEUED)
+    );
+    assert_eq!(
+        handed_over(&cli, &path, Some("queue-slot"), QUEUED).await,
+        Some(run)
+    );
+
+    // What the hook's command runs, in a shell without the variable.
+    let output = cli
+        .run_command(&["--tool", "check"], QUEUED)
+        .env("PATH", &path)
+        .output()
+        .await
+        .unwrap();
+    assert_local(&output);
+    assert_eq!(*sent.lock().unwrap(), [QUEUED]);
+    assert_eq!(slots_taken(&notes), 1);
+}
+
+/// Every way a hosted run falls back to this machine runs the line as typed, so it waits for its
+/// slot, and runs it once; a run that broke after its output does not run here at all.
+#[tokio::test]
+async fn a_queued_check_that_falls_back_here_waits_for_its_slot_and_runs_once() {
+    // Out of credits.
+    let api = serve(
+        Router::new()
+            .route(
+                CATALOG,
+                get(|| async {
+                    Json(json!({"success": true, "data": {"tools": [{
+                        "name": "check", "description": "Remote checks", "input_schema": {"type": "object"},
+                        "transport": {"kind": "stream"}, "attachments": ["checkout_snapshot"],
+                        "command_hints": {"argument": "command", "patterns": [format!("^{CHECK}$")]}
+                    }]}}))
+                }),
+            )
+            .route(
+                CALL,
+                post(|| async {
+                    (
+                        StatusCode::PAYMENT_REQUIRED,
+                        Json(json!({"error": {"code": "INSUFFICIENT_CREDITS"}})),
+                    )
+                }),
+            ),
+    )
+    .await;
+    let cli = Cli::new(api);
+    let (path, notes) = queue_wrapper(&cli);
+    let no_credits = cli
+        .run_command(&["--tool", "check"], QUEUED)
+        .env("PATH", &path)
+        .env(check_routing::QUEUE_WRAPPERS_ENV, "queue-slot")
+        .output()
+        .await
+        .unwrap();
+    assert_local(&no_credits);
+    assert_eq!(slots_taken(&notes), 1, "out of credits");
+
+    // The stream: cut before any output; the host's own failure, after its output; a refusal
+    // after its output; cut after its output, which is not run here.
+    let host_fault = json!({"type": "result", "ran": true, "exit": 1, "environment": {
+        "refused_code": "host_oom", "detail": "the host ran out of memory during the run"}});
+    let refused =
+        json!({"type": "result", "ran": false, "exit": 75, "refused_code": "run_wrote_tree"});
+    for (script, status, stdout, slots) in [
+        (vec![accepted(), Act::Cut], 7, "local-output", 1),
+        (
+            vec![accepted(), output("remote-output"), json_frame(host_fault)],
+            7,
+            "remote-outputlocal-output",
+            1,
+        ),
+        (
+            vec![accepted(), output("remote-output"), json_frame(refused)],
+            7,
+            "remote-outputlocal-output",
+            1,
+        ),
+        (
+            vec![accepted(), output("remote-output"), Act::Cut],
+            1,
+            "remote-output",
+            0,
+        ),
+    ] {
+        let (worker_url, _) = scripted_worker(vec![script]).await;
+        let (api, sent) = queue_api(worker_url).await;
+        let cli = Cli::new(api);
+        let (path, notes) = queue_wrapper(&cli);
+        let ran = cli
+            .run_command(&["--tool", "check"], QUEUED)
+            .env("PATH", &path)
+            .env(check_routing::QUEUE_WRAPPERS_ENV, "queue-slot")
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(ran.status.code(), Some(status), "{ran:?}");
+        assert_eq!(String::from_utf8_lossy(&ran.stdout), stdout, "{ran:?}");
+        assert_eq!(*sent.lock().unwrap(), [CHECK]);
+        assert_eq!(slots_taken(&notes), slots, "{ran:?}");
+    }
 }
 
 // ---- A run whose stream breaks is joined again; a run that is stopped is closed ---------------

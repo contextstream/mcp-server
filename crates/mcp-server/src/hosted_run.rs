@@ -5,6 +5,10 @@
 //! The tool is found in the hints shared with the editor hook
 //! (`mcp_client::command_hints`), refreshed from the API when stale. The command
 //! must be one a tool says it takes, or the tool can be named with `--tool`.
+//! A local queue wrapper in front of the check (`queue-slot cargo test`, named
+//! in `CONTEXTSTREAM_QUEUE_WRAPPERS`) that is a program on `PATH` is left
+//! out of what is matched and sent; wherever the command runs here, it runs as
+//! typed, wrapper included. A command a tool takes as typed is sent as typed.
 //! The call describes the checkout to the API and sends it on its stream,
 //! just as a tool call does. Output is written as it arrives, with a first
 //! line on stderr, and the process ends with the command's own exit status.
@@ -147,11 +151,15 @@ pub async fn run_with_verbosity(tool: Option<String>, command: String, verbose: 
     // or by the person.
     // With the switch off nothing is asked and nothing is kept.
     let off = command_hints::off_in_env() || command_hints::off_in_command(&command);
-    if tool.is_none() && !off && !check_routing::route(&command, &cwd).is_hosted() {
+    // The local queue wrappers the person named: none unless named. Once a
+    // tool's hints are read, those that apply to this line (see `try_remote`).
+    let mut wrappers = check_routing::queue_wrappers_in_env();
+    if tool.is_none() && !off && !check_routing::route(&command, &wrappers, &cwd).is_hosted() {
         return run_here_timed(&command, &cwd);
     }
     let started = Instant::now();
-    let (remote, hosted_output_shown) = try_remote(tool.as_deref(), &command, &cwd, verbose).await;
+    let (remote, hosted_output_shown) =
+        try_remote(tool.as_deref(), &command, &mut wrappers, &cwd, verbose).await;
     match remote {
         Remote::Ran(status, said, receipt) => {
             if let Some(mut receipt) = receipt {
@@ -167,7 +175,7 @@ pub async fn run_with_verbosity(tool: Option<String>, command: String, verbose: 
             status
         }
         Remote::OutOfCredits => {
-            if let Some(program) = missing_program(&command) {
+            if let Some(program) = missing_program(&command, &wrappers) {
                 let reason = format!("{CREDIT_MESSAGE} {ADD_CREDITS}");
                 return not_run_here(&command, &cwd, &reason, &program, false);
             }
@@ -185,7 +193,7 @@ pub async fn run_with_verbosity(tool: Option<String>, command: String, verbose: 
         Remote::Here(Some(declined)) => {
             // A program it needs that is not installed here would end it with
             // the shell's 127, which reads as a broken build: nothing runs.
-            if let Some(program) = missing_program(&command) {
+            if let Some(program) = missing_program(&command, &wrappers) {
                 return not_run_here(
                     &command,
                     &cwd,
@@ -517,14 +525,18 @@ fn out_of_credits_line() -> String {
 
 /// Try the hosted runner. The second value says whether the hosted run's
 /// output was already written when it was not used.
+/// Ask the service to run `command`. `wrappers` is left as the local queue
+/// wrappers that apply to the line: without its own program where a tool's
+/// hints take it as typed.
 async fn try_remote(
     tool: Option<&str>,
     command: &str,
+    wrappers: &mut Vec<String>,
     cwd: &Path,
     verbose: bool,
 ) -> (Remote, bool) {
     let mut wrote = false;
-    let remote = try_remote_inner(tool, command, cwd, verbose, &mut wrote).await;
+    let remote = try_remote_inner(tool, command, wrappers, cwd, verbose, &mut wrote).await;
     let shown = wrote && matches!(remote, Remote::Here(_));
     (remote, shown)
 }
@@ -532,6 +544,7 @@ async fn try_remote(
 async fn try_remote_inner(
     tool: Option<&str>,
     command: &str,
+    wrappers: &mut Vec<String>,
     cwd: &Path,
     verbose: bool,
     wrote_output: &mut bool,
@@ -563,9 +576,23 @@ async fn try_remote_inner(
     else {
         return Remote::Here(None);
     };
+    // The service is sent the check: a local queue wrapper has no queue there, and is no command it takes.
+    // A wrapper that is no program here is left in: what it does cannot be told, as before.
+    // A line a tool takes as typed is the check already: a listed name that is its own program
+    // (`cargo`) is not read past, or `cargo test` would be sent as `test`, and where it falls back
+    // here `cargo clippy` would be taken for a `clippy` program that is not installed.
+    if cache.tool_for(command).is_some() {
+        *wrappers = check_routing::queue_wrappers_of_check(command, wrappers);
+    }
+    let sent = check_routing::without_queue_wrapper_in(
+        command,
+        wrappers,
+        cwd,
+        std::env::var_os("PATH").as_deref(),
+    );
     let cached = match tool {
         Some(name) => cache.tool_named(name),
-        None => cache.tool_for(command),
+        None => cache.tool_for(&sent),
     };
     let Some(cached) = cached else {
         return Remote::Here(None);
@@ -587,7 +614,7 @@ async fn try_remote_inner(
     let mut arguments = serde_json::Map::new();
     arguments.insert(
         cached.hints.argument.clone(),
-        Value::String(command.to_string()),
+        Value::String(sent.into_owned()),
     );
     if let Some(name) = cached
         .hints
@@ -1226,8 +1253,9 @@ pub(crate) fn remote_run_hook_feedback_in(
 /// The first program `command` would run that is not installed here, when
 /// that can be told with confidence. `None` when every program it runs is
 /// here, and when the line is beyond a simple reading of it: then it runs here
-/// as it always did. Not on Windows, where it runs with cmd.
-fn missing_program(command: &str) -> Option<String> {
+/// as it always did. Not on Windows, where it runs with cmd. A local queue
+/// wrapper among `wrappers` is read past to the program it runs.
+fn missing_program(command: &str, wrappers: &[String]) -> Option<String> {
     if cfg!(windows) {
         return None;
     }
@@ -1237,15 +1265,19 @@ fn missing_program(command: &str) -> Option<String> {
     {
         return None;
     }
-    missing_program_in(command, std::env::var_os("PATH").as_deref())
+    missing_program_in(command, wrappers, std::env::var_os("PATH").as_deref())
 }
 
 /// [`missing_program`], with `PATH` given: every step of the line must be
 /// read, or nothing is said.
-fn missing_program_in(command: &str, path_var: Option<&std::ffi::OsStr>) -> Option<String> {
+fn missing_program_in(
+    command: &str,
+    wrappers: &[String],
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<String> {
     let mut programs = Vec::new();
     for step in shell_steps(command)? {
-        programs.extend(step_programs(&step)?);
+        programs.extend(step_programs(&step, wrappers)?);
     }
     programs
         .into_iter()
@@ -1529,11 +1561,13 @@ fn shell_steps(line: &str) -> Option<Vec<Vec<ShellWord>>> {
 }
 
 /// The programs one step runs by name or by path: its first word after its
-/// assignments, and the command an `env` or a `timeout` in front of it runs.
+/// assignments, and the command an `env` or a `timeout` in front of it runs, or
+/// the local queue wrapper among `wrappers` that is its first word, the
+/// wrapper too.
 /// None for a builtin (`cd`, `echo`, `export`, ...). `None` for a step beyond
 /// this reading: a reserved word (`if`, `for`, `{`, ...), a program word the
 /// shell would expand, a wrapper's option this does not know.
-fn step_programs(words: &[ShellWord]) -> Option<Vec<String>> {
+fn step_programs(words: &[ShellWord], wrappers: &[String]) -> Option<Vec<String>> {
     let mut programs = Vec::new();
     let mut rest = words;
     loop {
@@ -1562,8 +1596,22 @@ fn step_programs(words: &[ShellWord]) -> Option<Vec<String>> {
         rest = match text.rsplit('/').next().unwrap_or(text) {
             "env" => after_env(after)?,
             "timeout" => after_timeout(after)?,
+            // A wrapper stands in front of the step's command, as the hook and `run` read one: a
+            // listed name after it (`queue-slot cargo clippy`, `cargo` listed) is that command.
+            name if programs.len() == 1 && wrappers.iter().any(|wrapper| wrapper == name) => {
+                after_queue_wrapper(after)?
+            }
             _ => return Some(programs),
         };
+    }
+}
+
+/// What a local queue wrapper runs: the words after it, which start with the
+/// command (it takes no options, and runs its first word as a program).
+fn after_queue_wrapper(words: &[ShellWord]) -> Option<&[ShellWord]> {
+    match words.first() {
+        Some(word) if word.text.starts_with('-') || word.is_assignment() => None,
+        _ => Some(words),
     }
 }
 
@@ -2125,6 +2173,7 @@ mod tests {
             decide(&evidence_with(
                 &store,
                 command,
+                &[],
                 folder.path(),
                 Some(path_var.as_os_str()),
                 None,
@@ -2237,7 +2286,7 @@ mod tests {
             std::fs::write(bin.join(name), "").unwrap();
         }
         let path_var = std::env::join_paths([&bin]).unwrap();
-        let missing = |line: &str| missing_program_in(line, Some(path_var.as_os_str()));
+        let missing = |line: &str| missing_program_in(line, &[], Some(path_var.as_os_str()));
         let absent = Some("absent".to_string());
 
         for line in [
@@ -2324,10 +2373,83 @@ mod tests {
         let relative =
             std::env::join_paths([Path::new("node_modules/.bin"), bin.as_path()]).unwrap();
         assert_eq!(
-            missing_program_in("absent", Some(relative.as_os_str())),
+            missing_program_in("absent", &[], Some(relative.as_os_str())),
             None
         );
-        assert_eq!(missing_program_in("absent", None), None);
+        assert_eq!(missing_program_in("absent", &[], None), None);
+    }
+
+    /// A check queued for a local slot (`queue-slot cargo test`) needs the
+    /// wrapper and the program it runs, as one behind `env` or `timeout` does,
+    /// when the wrapper is named; with none named, the wrapper is the program.
+    #[test]
+    fn a_queued_check_needs_its_wrapper_and_its_program_here() {
+        let folder = tempfile::tempdir().unwrap();
+        let bin = folder.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for name in ["queue-slot", "present", "timeout", "tail"] {
+            std::fs::write(bin.join(name), "").unwrap();
+        }
+        let path_var = std::env::join_paths([&bin]).unwrap();
+        let slots = check_routing::queue_wrappers(Some("queue-slot"));
+        let missing = |line: &str| missing_program_in(line, &slots, Some(path_var.as_os_str()));
+        for line in [
+            "queue-slot absent test --locked -p api",
+            "FOO=1 queue-slot absent test",
+            "queue-slot timeout 560 absent test",
+            "cd crates/x && queue-slot absent test 2>&1 | tail -5",
+        ] {
+            assert_eq!(missing(line), Some("absent".to_string()), "{line:?}");
+            assert_eq!(
+                missing_program_in(line, &[], Some(path_var.as_os_str())),
+                None,
+                "{line:?}"
+            );
+        }
+        assert_eq!(missing("queue-slot present test"), None);
+        // The wrapper runs its first word: an option or an assignment there is beyond this reading.
+        for line in [
+            "queue-slot -n 2 absent test",
+            "queue-slot FOO=1 absent test",
+        ] {
+            assert_eq!(missing(line), None, "{line:?}");
+        }
+        // Without the wrapper here, the line as typed cannot start here.
+        std::fs::remove_file(bin.join("queue-slot")).unwrap();
+        assert_eq!(
+            missing("queue-slot present test"),
+            Some("queue-slot".to_string())
+        );
+    }
+
+    /// A named wrapper is read past only in front of a step's command, as the hook and `run` read
+    /// one: a name listed beside it that stands after it (a check's own program, `cargo`) is that
+    /// command. Read past too, `queue-slot cargo clippy` would need a `clippy` program here, and
+    /// a declined check would end unrun.
+    #[test]
+    fn only_the_wrapper_in_front_of_a_step_is_read_past() {
+        let folder = tempfile::tempdir().unwrap();
+        let bin = folder.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for name in ["queue-slot", "cargo", "tail"] {
+            std::fs::write(bin.join(name), "").unwrap();
+        }
+        let path_var = std::env::join_paths([&bin]).unwrap();
+        let named = check_routing::queue_wrappers(Some("cargo,queue-slot"));
+        let missing = |line: &str| missing_program_in(line, &named, Some(path_var.as_os_str()));
+        for line in [
+            "queue-slot cargo clippy --workspace",
+            "RUSTFLAGS=-Dwarnings queue-slot cargo clippy --workspace",
+            "cd crates/x && queue-slot cargo check -p api 2>&1 | tail -5",
+            "queue-slot cargo build && queue-slot cargo nextest run",
+        ] {
+            assert_eq!(missing(line), None, "{line:?}");
+        }
+        // The wrapper in front is still read past to the program it runs.
+        assert_eq!(
+            missing("queue-slot absent clippy"),
+            Some("absent".to_string())
+        );
     }
 
     #[test]

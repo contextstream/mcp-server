@@ -416,7 +416,7 @@ async fn a_call_sends_its_hello_and_pack_answers_needs_and_returns_the_result() 
         assert_eq!(kind, b'D');
         assert_eq!(&pack[..4], b"PACK", "the first pack is a git pack");
         worker
-            .send_json(json!({"type": "info", "text": "accepted"}))
+            .send_json(json!({"type": "info", "text": "accepted by host-1", "accepted": true}))
             .await;
         // It asks for the base listing, then for the blob of a file it lacks.
         worker
@@ -881,6 +881,85 @@ async fn stage_progress_info_frames_parse_into_stage_progress_events() {
             Event::Heartbeat,
             Event::Heartbeat,
         ]
+    );
+}
+
+/// An `info` frame that is only its text is the service's word for the person, and is passed
+/// on as one plain line. One that carries anything besides is its word to this client: a
+/// heartbeat or a stage as before, whatever its text.
+#[tokio::test]
+async fn an_info_frame_that_is_only_its_text_is_passed_on_and_no_other() {
+    let repo = changed_repo(0);
+    let snapshot = CheckoutSnapshot::capture(repo.path()).await.unwrap();
+    let hello = hello_for(&snapshot).await;
+    let (client, mut worker) = pair().await;
+    let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let service = tokio::spawn(async move {
+        worker.recv().await.unwrap();
+        worker.recv().await.unwrap();
+        for frame in [
+            // For this client, as the service sends them.
+            json!({"text": "gateway timings", "gateway_timings_ms": {"admission": 3}}),
+            json!({"text": "accepted by host-1", "accepted": true}),
+            json!({"text": "this run is kept for a minute if its stream breaks", "kept": true}),
+            json!({"text": "still working (20 s)", "beat": true}),
+            json!({"text": "joined the run in progress", "joined": true, "have": 0}),
+            json!({"text": "a field of a newer service", "level": "debug"}),
+            json!({"stage": "cargo test", "step": 1, "total": 2, "message": "Step 1/2",
+                "text": "a stage is a stage"}),
+            // For the person.
+            json!({"text": "this machine lacks libpq.so.5, which the tests need"}),
+            json!({"text": " the install failed (exit 1):\n\u{1b}[31mnpm\tERR!\u{202e} \0E404\r\n"}),
+            json!({"text": "é".repeat(INFO_TEXT_MAX + 100)}),
+            // Nothing to say: a text that is not one, and one with nothing to show.
+            json!({"text": 7}),
+            json!({"text": " \u{1b}\n"}),
+            json!({}),
+        ] {
+            let (kind, payload) = info(frame);
+            worker.send(kind, &payload).await;
+        }
+        worker
+            .send_json(json!({"type": "result", "ran": true, "exit": 0}))
+            .await;
+    });
+    exchange(client, &hello, &snapshot, Duration::from_secs(30), events)
+        .await
+        .unwrap();
+    service.await.unwrap();
+    let mut got = Vec::new();
+    while let Ok(event) = seen.try_recv() {
+        got.push(event);
+    }
+    let stage = Event::StageProgress {
+        stage: "cargo test".to_string(),
+        step: 1,
+        total: 2,
+        message: Some("Step 1/2".to_string()),
+    };
+    let beat = || Event::Heartbeat;
+    assert_eq!(
+        got,
+        vec![
+            beat(),
+            beat(),
+            beat(),
+            beat(),
+            beat(),
+            beat(),
+            stage,
+            Event::Info("this machine lacks libpq.so.5, which the tests need".to_string()),
+            Event::Info("the install failed (exit 1): [31mnpm ERR! E404".to_string()),
+            Event::Info("é".repeat(INFO_TEXT_MAX)),
+            beat(),
+            beat(),
+            beat(),
+        ]
+    );
+    // The text every other caller bounds is bounded as it was.
+    assert_eq!(
+        display_text(&"é".repeat(INFO_TEXT_MAX)).map(|text| text.chars().count()),
+        Some(300)
     );
 }
 

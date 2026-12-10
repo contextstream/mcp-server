@@ -110,12 +110,41 @@ pub enum Event {
     /// A line of this client's own for the person, in order with the output:
     /// the stream broke and the run is being joined again.
     Notice(String),
+    /// What the service says for the person, in order with the output and
+    /// no part of it: the text of an `info` frame that is only its text, as
+    /// one plain line of [`INFO_TEXT_MAX`] characters at most. An `info` frame
+    /// that carries anything besides is the service's word to this client,
+    /// and comes as [`Event::Heartbeat`] or [`Event::StageProgress`] as before.
+    Info(String),
     /// A file the service sends back after the run, when the hello asked for
     /// it (`take`): the `artifact` frame that names it, or the `artifact_end`
     /// frame after its bytes, as the service sent it.
     Artifact(Value),
     /// A piece of the file the last [`Event::Artifact`] named: an `A` frame.
     ArtifactData(Vec<u8>),
+}
+
+/// The most characters of an `info` frame's text that are passed on.
+pub const INFO_TEXT_MAX: usize = 500;
+
+/// What an `info` frame says for the person, when it says anything for one:
+/// its text, plain, when the frame is `type` and `text` and nothing else. The
+/// service sends such a frame for what a person or an agent must know and that
+/// is no part of the command's output (a machine that lacks a library the
+/// tests need, a build that waits for another). Every `info` frame it sends
+/// this client instead carries something besides, and its text is a label
+/// for a log: `accepted` (with the machine's name in the text), `beat`,
+/// `kept`, `joined` and `have`, the gateway's `gateway_timings_ms`, a stage's
+/// `stage`, `step` and `total`. A field this client does not know is taken
+/// the same way, so nothing a newer service says to a newer client is shown
+/// by this one.
+fn said_for_the_person(frame: &Value) -> Option<String> {
+    let fields = frame.as_object()?;
+    if fields.keys().any(|key| key != "type" && key != "text") {
+        return None;
+    }
+    let text = fields.get("text").and_then(Value::as_str)?;
+    display_line(text, INFO_TEXT_MAX)
 }
 
 fn stage_progress_from_info(frame: &Value) -> Option<Event> {
@@ -176,6 +205,11 @@ pub fn refused_for_the_command(frame: &Value) -> bool {
 
 /// Bounded, single-line text from the service for a tool result or terminal.
 pub fn display_text(value: &str) -> Option<String> {
+    display_line(value, 300)
+}
+
+/// [`display_text`] of `most` characters at most.
+fn display_line(value: &str, most: usize) -> Option<String> {
     let mut at_space = true;
     let mut text: String = value
         .chars()
@@ -195,7 +229,7 @@ pub fn display_text(value: &str) -> Option<String> {
                 (true, true) => None,
             }
         })
-        .take(300)
+        .take(most)
         .collect();
     text.truncate(text.trim_end().len());
     (!text.is_empty()).then_some(text)
@@ -1144,8 +1178,9 @@ where
                             send_frame(sink, b'D', &data).await.map_err(open)?;
                         }
                         Some("info") => {
-                            let event =
-                                stage_progress_from_info(&message).unwrap_or(Event::Heartbeat);
+                            let event = stage_progress_from_info(&message)
+                                .or_else(|| said_for_the_person(&message).map(Event::Info))
+                                .unwrap_or(Event::Heartbeat);
                             let _ = events.send(event);
                         }
                         Some("artifact" | "artifact_end") => {

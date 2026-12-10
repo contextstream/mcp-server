@@ -1700,7 +1700,10 @@ where
                 continue;
             };
             match event {
-                Event::Heartbeat => {
+                // What the service says for the person (`Event::Info`) keeps the caller's
+                // clock going as a heartbeat does, and is passed on no more than one is: a
+                // tool call's answer is the one the service makes.
+                Event::Heartbeat | Event::Info(_) => {
                     let (progress, total) = match active_stage {
                         Some((step, total)) => (step as f64, Some(total as f64)),
                         None => (started.elapsed().as_secs_f64().clamp(0.1, 0.9), None),

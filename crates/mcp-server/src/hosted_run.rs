@@ -137,6 +137,38 @@ fn write_stderr_line(line: &str) {
     let _ = stderr.flush();
 }
 
+/// The most lines of what the service says for the person that one call shows.
+const SAID_MOST: usize = 20;
+
+/// What the service said for the person in one call ([`Event::Info`]), as `run` shows it: each
+/// text once, [`SAID_MOST`] of them at most, then one line that says the rest is left out.
+#[derive(Debug, Default)]
+struct Said {
+    shown: Vec<String>,
+    left_out: bool,
+}
+
+impl Said {
+    /// The line to write for `text`, when one is written for it.
+    fn line(&mut self, text: String) -> Option<String> {
+        if self.shown.contains(&text) {
+            return None;
+        }
+        if self.shown.len() >= SAID_MOST {
+            let first = !std::mem::replace(&mut self.left_out, true);
+            return first.then(|| {
+                format!(
+                    "contextstream: the service said more than these {SAID_MOST} lines, and \
+                     the rest is left out"
+                )
+            });
+        }
+        let line = format!("contextstream: {text}");
+        self.shown.push(text);
+        Some(line)
+    }
+}
+
 /// Run `command` and return the process's exit status.
 pub async fn run(tool: Option<String>, command: String) -> i32 {
     run_with_verbosity(tool, command, false).await
@@ -672,6 +704,7 @@ async fn try_remote_inner(
     let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
     let writer = async {
         let mut wrote = false;
+        let mut said = Said::default();
         let stdout = std::io::stdout();
         while let Some(event) = inbox.recv().await {
             match event {
@@ -688,6 +721,13 @@ async fn try_remote_inner(
                 }
                 // The stream broke and the run is being joined again: one line, where the output stopped.
                 Event::Notice(text) => write_stderr_line(&format!("contextstream: {text}")),
+                // What the service says for the person and is no part of the output: a line of
+                // `run`'s own, where it came.
+                Event::Info(text) => {
+                    if let Some(line) = said.line(text) {
+                        write_stderr_line(&line);
+                    }
+                }
                 // The files a call takes back, and the rest the receiver has no use for.
                 event => {
                     if let Some(take) = take.as_deref_mut() {
@@ -1791,6 +1831,36 @@ mod tests {
             watched, 1,
             "the stream would open with no stop signal watched"
         );
+    }
+
+    /// Each text once, twenty of them at most in one call, then one line for all the rest.
+    #[test]
+    fn what_the_service_says_is_shown_once_and_no_more_than_twenty_lines_of_it() {
+        let mut said = Said::default();
+        assert_eq!(
+            said.line("this machine lacks libpq.so.5".to_string()),
+            Some("contextstream: this machine lacks libpq.so.5".to_string())
+        );
+        assert_eq!(said.line("this machine lacks libpq.so.5".to_string()), None);
+        for note in 2..=SAID_MOST {
+            assert_eq!(
+                said.line(format!("note {note}")),
+                Some(format!("contextstream: note {note}"))
+            );
+        }
+        assert_eq!(
+            said.line("one more".to_string()),
+            Some(
+                "contextstream: the service said more than these 20 lines, and the rest is left \
+                 out"
+                .to_string()
+            )
+        );
+        assert_eq!(said.line("and another".to_string()), None);
+        // One that was shown is still not said again, nor counted as more.
+        assert_eq!(said.line("note 2".to_string()), None);
+        // Another call starts again.
+        assert!(Said::default().line("one more".to_string()).is_some());
     }
 
     #[test]

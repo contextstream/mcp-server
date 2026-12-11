@@ -639,7 +639,6 @@ const MARKED_FOR_REMOTE_CHECKS: [&str; 4] = [
 /// prints "could not check whether this command goes to one of your remote
 /// checks" for a disk that answers in milliseconds.
 #[test]
-#[ignore = "review 5: a rule's hold that ended while a rule ahead of it asked the API blocks at once; for an author"]
 fn review5_a_marked_push_whose_gate_api_is_slow_is_not_blocked_for_the_routing() {
     let home = tempfile::tempdir().unwrap();
     let repo = bound_checkout(home.path());

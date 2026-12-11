@@ -2601,13 +2601,22 @@ struct ToolDeadline<'a> {
     /// time limit ([`stops_the_tool_hook`]).
     at: Option<Instant>,
     /// How long the deadline holds its answer for a rule that decides from
-    /// what it reads here: as long again as the budget, up to the latest it
-    /// can print ([`answer::hold_limit`]).
+    /// what it reads here and is open from the start: as long again as the
+    /// budget, up to the latest it can print ([`answer::hold_limit`]). A
+    /// rule that becomes the first one open later is held as long again from
+    /// then ([`ToolDeadline::hold_for`]).
     held_for_reads: Option<Instant>,
     /// The same, for a rule that asks the API: the latest it can print. The
     /// rule lets the call through once its API does not answer by then
     /// ([`ToolDeadline::api_limit`]).
     held_for_api: Option<Instant>,
+    /// The budget, and the latest a held answer is printed
+    /// ([`answer::hold_limit`]).
+    budget: Duration,
+    hold_limit: Instant,
+    /// The rule the deadline holds its answer for, and since when it is the
+    /// first rule still open.
+    first_open: Cell<Option<(Rule, Instant)>>,
     started: Instant,
     /// The call changes state: an allow, once printed, records that.
     record_state_change: bool,
@@ -2642,6 +2651,9 @@ impl<'a> ToolDeadline<'a> {
             at,
             held_for_reads: at.map(|at| (at + budget).min(limit).max(at)),
             held_for_api: at.map(|at| limit.max(at)),
+            budget,
+            hold_limit: limit,
+            first_open: Cell::new(None),
             started,
             record_state_change,
             rulings: RefCell::new(rulings),
@@ -2657,6 +2669,28 @@ impl<'a> ToolDeadline<'a> {
     fn rule(&self, rule: Rule, ruling: Ruling) {
         self.rulings.borrow_mut().set(rule, ruling);
         self.settle();
+    }
+
+    /// Until when the deadline holds its answer for `rule`, the first rule
+    /// still open at `now`. A rule that asks the API is held to the latest
+    /// the hook can print. One that reads here is held as long again as the
+    /// budget after the deadline, or after it became the first rule open
+    /// when that was later (a rule ahead of it, such as the gate, decided
+    /// late): its reads start only then. Never past the latest the hook can
+    /// print, unless the deadline itself is later.
+    fn hold_for(&self, rule: Rule, now: Instant) -> Option<Instant> {
+        let since = match self.first_open.get() {
+            Some((open, since)) if open == rule => since,
+            _ => {
+                self.first_open.set(Some((rule, now)));
+                now
+            }
+        };
+        if rule.asks_the_api() {
+            return self.held_for_api;
+        }
+        self.held_for_reads
+            .map(|held| held.max((since + self.budget).min(self.hold_limit)))
     }
 
     /// When a rule that asks the API stops waiting for it and lets the call
@@ -2700,11 +2734,7 @@ impl<'a> ToolDeadline<'a> {
             }
             Settled::Open(rule) => (
                 HookDecision::BlockWithMessage(undecided_block_message(rule)),
-                if rule.asks_the_api() {
-                    self.held_for_api
-                } else {
-                    self.held_for_reads
-                },
+                self.hold_for(rule, Instant::now()),
             ),
         };
         let decision = with_notice(decision, self.notice.borrow().as_deref());
@@ -4619,6 +4649,57 @@ mod tests {
         assert_eq!(
             (deadline.held_for_reads, deadline.api_limit()),
             (None, None)
+        );
+    }
+
+    /// A rule that reads here and becomes the first rule open only once a
+    /// rule ahead of it decided (the routing, after the gate asked its API)
+    /// is held as long again as the budget from then, up to the latest the
+    /// hook can print; one open from the start keeps its hold.
+    #[test]
+    fn a_rule_that_becomes_the_first_one_open_late_is_held_from_then() {
+        let editor = EditorFormat::Claude;
+        let started = Instant::now();
+        let limit = answer::hold_limit(started);
+        let budget = Duration::from_millis(800);
+        let deadline = ToolDeadline::new(
+            &editor,
+            "/work",
+            Some(started + budget),
+            started,
+            budget,
+            false,
+            Rulings::new(|_| false),
+        );
+        assert_eq!(
+            deadline.hold_for(Rule::Routing, started),
+            Some(started + 2 * budget)
+        );
+        assert_eq!(deadline.hold_for(Rule::Gate, started), Some(limit));
+        let late = started + Duration::from_millis(1_500);
+        assert_eq!(
+            deadline.hold_for(Rule::Routing, late),
+            Some((late + budget).min(limit))
+        );
+        // Still the same rule: its hold does not move.
+        assert_eq!(
+            deadline.hold_for(Rule::Routing, late + budget),
+            Some((late + budget).min(limit))
+        );
+        // Never past the latest the hook can print.
+        let deadline = ToolDeadline::new(
+            &editor,
+            "/work",
+            Some(started + PRE_TOOL_HOOK_BUDGET),
+            started,
+            PRE_TOOL_HOOK_BUDGET,
+            false,
+            Rulings::new(|_| false),
+        );
+        assert_eq!(deadline.hold_for(Rule::Gate, started), Some(limit));
+        assert_eq!(
+            deadline.hold_for(Rule::Routing, limit - Duration::from_millis(100)),
+            Some(limit.max(started + PRE_TOOL_HOOK_BUDGET))
         );
     }
 

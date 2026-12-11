@@ -26,6 +26,11 @@ type JsonMap = serde_json::Map<String, Value>;
 /// checks require this marker; a user command merely invoking
 /// `contextstream-mcp hook ...` is not ours to delete.
 pub const MANAGED_HOOK_ARGUMENT: &str = "--contextstream-managed-hook=v1";
+/// The argument that marks Claude Code's tool-call hook for remote checks
+/// (`hook pre-tool-use --remote-checks <marker>`), where they are set up on
+/// this machine: the hook then waits for the remote-check routing of a shell
+/// line from the start, without reading anything to know it may.
+pub const REMOTE_CHECKS_ARGUMENT: &str = crate::hook_handlers::pre_tool_use::REMOTE_CHECKS_ARGUMENT;
 
 // ============================================================================
 // Hook Configuration Types (Claude Code settings.json format)
@@ -2318,20 +2323,52 @@ pub(super) fn claude_hook_handler_for_platform(
     timeout: u64,
     windows: bool,
 ) -> HookCommand {
+    claude_hook_handler_marked(binary, hook_name, timeout, windows, false)
+}
+
+/// [`claude_hook_handler_for_platform`], with [`REMOTE_CHECKS_ARGUMENT`]
+/// before the ownership marker when `remote_checks`.
+fn claude_hook_handler_marked(
+    binary: &str,
+    hook_name: &str,
+    timeout: u64,
+    windows: bool,
+    remote_checks: bool,
+) -> HookCommand {
     if windows {
+        let mut args = managed_hook_args(hook_name);
+        if remote_checks {
+            args.insert(2, REMOTE_CHECKS_ARGUMENT.to_string());
+        }
         return HookCommand {
             command_type: "command".to_string(),
             command: super::codex_hooks::normalize_windows_executable_path(binary),
-            args: Some(managed_hook_args(hook_name)),
+            args: Some(args),
             timeout: Some(timeout),
         };
     }
+    let command = hook_command_for_platform(binary, hook_name, false);
     HookCommand {
         command_type: "command".to_string(),
-        command: hook_command_for_platform(binary, hook_name, false),
+        command: if remote_checks {
+            command.replacen(
+                &format!(" {MANAGED_HOOK_ARGUMENT}"),
+                &format!(" {REMOTE_CHECKS_ARGUMENT} {MANAGED_HOOK_ARGUMENT}"),
+                1,
+            )
+        } else {
+            command
+        },
         args: None,
         timeout: Some(timeout),
     }
+}
+
+/// The arguments after `hook <name>` a managed hook may carry before its
+/// ownership marker: none, or [`REMOTE_CHECKS_ARGUMENT`] (the tool-call
+/// hook, where remote checks are set up).
+fn is_managed_option(argument: &str) -> bool {
+    argument == REMOTE_CHECKS_ARGUMENT
 }
 
 /// The managed hook name of an exec-form handler: a non-empty `command` and
@@ -2344,6 +2381,14 @@ fn exec_form_managed_hook_name(handler: &JsonMap) -> Option<&str> {
     match handler.get("args")?.as_array()?.as_slice() {
         [hook, name, marker]
             if hook.as_str() == Some("hook") && marker.as_str() == Some(MANAGED_HOOK_ARGUMENT) =>
+        {
+            name.as_str()
+                .filter(|name| super::codex_hooks::is_valid_hook_identifier(name))
+        }
+        [hook, name, option, marker]
+            if hook.as_str() == Some("hook")
+                && option.as_str().is_some_and(is_managed_option)
+                && marker.as_str() == Some(MANAGED_HOOK_ARGUMENT) =>
         {
             name.as_str()
                 .filter(|name| super::codex_hooks::is_valid_hook_identifier(name))
@@ -2401,14 +2446,16 @@ fn push_claude_hook(
     spec: ClaudeHookSpec,
     binary: &str,
     windows: bool,
+    remote_checks: bool,
 ) {
     let entry = HookEntry {
         matcher: spec.full_matcher(),
-        hooks: vec![claude_hook_handler_for_platform(
+        hooks: vec![claude_hook_handler_marked(
             binary,
             spec.hook_name,
             spec.timeout,
             windows,
+            remote_checks && spec.event == ClaudeHookEvent::PreToolUse,
         )],
     };
 
@@ -2638,13 +2685,29 @@ fn is_contextstream_windsurf_hook(entry: &Value) -> bool {
 /// native Rust handlers. Format matches Claude Code settings.json schema:
 ///   { "matcher": "pattern", "hooks": [{ "type": "command", "command": "...", "timeout": N }] }
 fn generate_contextstream_hooks(_api_key: Option<&str>) -> ClaudeHooksConfig {
-    generate_contextstream_hooks_for_platform(&find_binary_path(), cfg!(windows))
+    generate_contextstream_hooks_with(&find_binary_path(), cfg!(windows), remote_checks_set_up())
+}
+
+/// Whether the tool-call hook is marked for remote checks
+/// ([`REMOTE_CHECKS_ARGUMENT`]): a tool of some account on this machine
+/// left its command hints here. This module's own tests run unmarked: the
+/// machine's hints are not theirs.
+fn remote_checks_set_up() -> bool {
+    !cfg!(test) && mcp_client::command_hints::set_up_on_this_machine()
 }
 
 fn generate_contextstream_hooks_for_platform(binary: &str, windows: bool) -> ClaudeHooksConfig {
+    generate_contextstream_hooks_with(binary, windows, false)
+}
+
+fn generate_contextstream_hooks_with(
+    binary: &str,
+    windows: bool,
+    remote_checks: bool,
+) -> ClaudeHooksConfig {
     let mut config = ClaudeHooksConfig::default();
     for spec in CLAUDE_HOOK_SPECS {
-        push_claude_hook(&mut config, *spec, binary, windows);
+        push_claude_hook(&mut config, *spec, binary, windows, remote_checks);
     }
     config
 }
@@ -2753,11 +2816,13 @@ fn is_marked_command_with_unquoted_spaced_program(command: &str) -> bool {
     let Some((program, tail)) = command.trim().rsplit_once(" hook ") else {
         return false;
     };
-    let mut args = tail.split_whitespace();
+    let args: Vec<&str> = tail
+        .split_whitespace()
+        .filter(|argument| !is_managed_option(argument))
+        .collect();
     if !matches!(
-        (args.next(), args.next(), args.next()),
-        (Some(name), Some(MANAGED_HOOK_ARGUMENT), None)
-            if super::codex_hooks::is_valid_hook_identifier(name)
+        args.as_slice(),
+        [name, MANAGED_HOOK_ARGUMENT] if super::codex_hooks::is_valid_hook_identifier(name)
     ) {
         return false;
     }
@@ -2853,8 +2918,13 @@ pub(super) fn contains_owned_hook_command(value: &Value) -> bool {
 pub(super) fn current_managed_hook_name(command: &str) -> Option<&str> {
     let (_, rest) = super::codex_hooks::parse_program_and_rest(without_quiet_guard(command))?;
     let mut args = rest.split_whitespace();
-    match (args.next(), args.next(), args.next(), args.next()) {
-        (Some("hook"), Some(hook_name), Some(MANAGED_HOOK_ARGUMENT), None) => Some(hook_name),
+    match (args.next(), args.next(), args.next(), args.next(), args.next()) {
+        (Some("hook"), Some(hook_name), Some(MANAGED_HOOK_ARGUMENT), None, None) => Some(hook_name),
+        (Some("hook"), Some(hook_name), Some(option), Some(MANAGED_HOOK_ARGUMENT), None)
+            if is_managed_option(option) =>
+        {
+            Some(hook_name)
+        }
         _ => None,
     }
 }

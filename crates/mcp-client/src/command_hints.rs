@@ -374,6 +374,35 @@ pub fn read_from(path: &Path, identity: &str, api_url: &str) -> Option<Cache> {
     .then_some(cache)
 }
 
+/// Whether remote checks are set up on this machine: the hints file of some
+/// account (`hosted-command-hints-*.json` under `~/.contextstream`) names at
+/// least one tool. Setup marks the editor hook by it; the hook itself still
+/// routes by its own account's hints.
+pub fn set_up_on_this_machine() -> bool {
+    dirs::home_dir().is_some_and(|home| any_tools_in(&home.join(".contextstream")))
+}
+
+/// Whether a hints file in `dir` names at least one tool
+/// ([`set_up_on_this_machine`]), whatever account, endpoint or age it is of.
+pub fn any_tools_in(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let prefix = format!("{CACHE_FILE}-");
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        name.starts_with(&prefix)
+            && name.ends_with(".json")
+            && std::fs::symlink_metadata(entry.path())
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= 1 << 20)
+            && std::fs::read_to_string(entry.path())
+                .ok()
+                .and_then(|text| serde_json::from_str::<Cache>(&text).ok())
+                .is_some_and(|cache| cache.version == CACHE_VERSION && !cache.tools.is_empty())
+    })
+}
+
 /// [`write_to`] the default path for the cache's account.
 pub fn write(cache: &Cache) -> std::io::Result<bool> {
     if cache.settings_changed

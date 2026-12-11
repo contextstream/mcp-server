@@ -2736,7 +2736,8 @@ fn remote_checks_marked() -> bool {
         .any(|argument| argument == REMOTE_CHECKS_ARGUMENT)
 }
 
-/// `future`'s output, or `None` when `limit` comes first (no limit: `None`).
+/// `future`'s output, or `None` when `limit` comes first; without a limit,
+/// its output whenever it comes.
 async fn within<T>(
     limit: Option<Instant>,
     future: impl std::future::Future<Output = T>,
@@ -3036,8 +3037,11 @@ pub async fn handle() -> Result<()> {
         );
     let is_local_discovery_tool =
         is_local_discovery_tool_during_index_wait(&tool_lower, &tool_input);
-    let warm_up_applies =
-        has_deadline && is_local_discovery_tool && !is_mcp_tool && !is_contextstream_call;
+    // The index warm-up stop applies to a discovery call that is not a
+    // ContextStream call; with a deadline it decides early for one that is
+    // not an MCP call either, and at its own place for an MCP one.
+    let warm_up_may_block = has_deadline && is_local_discovery_tool && !is_contextstream_call;
+    let warm_up_applies = warm_up_may_block && !is_mcp_tool;
     let write_targets = super::durable_paths::write_target_paths(&tool_lower, &tool_input);
     let write_guards_apply = has_deadline
         && super::durable_paths::is_write_tool(&tool_lower)
@@ -3069,7 +3073,7 @@ pub async fn handle() -> Result<()> {
         Rule::InitGate => has_deadline && init_gate_applies,
         Rule::PlanChecks => false,
         Rule::WriteGuards => write_guards_apply,
-        Rule::IndexWarmUp => warm_up_applies,
+        Rule::IndexWarmUp => warm_up_may_block,
     });
     if let Some(msg) = &plan_check_block {
         rulings.set(Rule::PlanChecks, Ruling::Blocks(msg.clone()));

@@ -8,7 +8,7 @@
   - Claude Code: a shell line waits for the remote-check routing only where setup marked the hook for remote checks (`--remote-checks` in the tool hook's command, written where a tool of your account left its command hints on this machine). Without the mark, a line is answered by the limit like any other call, and the routing still hands a line to `contextstream-mcp run` once it has found that a tool takes it. `contextstream-mcp update` (or `update-hooks`) adds the mark to hooks an older setup wrote.
   - The init gate decides from what it reads. Its hourly touch of the session's entry and the sweep of old prompt state are made after the answer is printed. Before, an hour-old entry whose touch could not be written (a full or read-only disk) let the MCP call through.
   - Run progress (opt-in) notes a tool call's start after the routing has decided, so its lock never holds a shell line.
-- **The tool-call hook's compliance events now reach the API.** Before, each was dropped when the hook's process ended, so dashboards had no hook compliance rows. The process now waits up to 300 ms for them after its answer is printed.
+- **The tool-call hook's compliance events now reach the API.** Before, each was dropped when the hook's process ended, so dashboards had no hook compliance rows. Once its answer is printed, a hook that sent events now waits up to 300 ms for them to arrive.
 
 ## 1.0.165
 

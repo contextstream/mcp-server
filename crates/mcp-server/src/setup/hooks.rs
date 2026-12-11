@@ -6000,6 +6000,51 @@ mod windows_hook_shell_tests {
     }
 
     #[test]
+    fn the_tool_hook_marked_for_remote_checks_is_current_and_ours_on_each_platform() {
+        let posix = "/home/jane doe/.contextstream/bin/contextstream-mcp";
+        for (binary, windows) in [(posix, false), (WIN_BINARY, true)] {
+            let value =
+                serde_json::to_value(generate_contextstream_hooks_with(binary, windows, true))
+                    .expect("serialize");
+            let hooks = value.as_object().expect("hooks object");
+            let managed = PathBuf::from(binary);
+            assert_eq!(
+                validate_claude_hook_specs_for_platform(hooks, &managed, windows),
+                Ok(CLAUDE_HOOK_SPECS.len()),
+                "{value:#}"
+            );
+            let mut marked = Vec::new();
+            for handler in handlers_of(hooks) {
+                let name = claude_handler_current_hook_name(&handler, windows)
+                    .expect("a current hook")
+                    .to_string();
+                let carries_the_mark = if windows {
+                    handler["args"]
+                        .as_array()
+                        .expect("exec form")
+                        .iter()
+                        .any(|argument| argument == REMOTE_CHECKS_ARGUMENT)
+                } else {
+                    let command = handler["command"].as_str().unwrap();
+                    assert!(
+                        is_owned_contextstream_hook_command_for_platform(
+                            command, &managed, windows
+                        ),
+                        "{command}"
+                    );
+                    command
+                        .split_whitespace()
+                        .any(|word| word == REMOTE_CHECKS_ARGUMENT)
+                };
+                if carries_the_mark {
+                    marked.push(name);
+                }
+            }
+            assert_eq!(marked, vec!["pre-tool-use".to_string()], "{value:#}");
+        }
+    }
+
+    #[test]
     fn every_legacy_windows_form_is_ours_and_user_commands_are_not() {
         let managed = win_managed();
         for command in legacy_windows_commands("stop") {

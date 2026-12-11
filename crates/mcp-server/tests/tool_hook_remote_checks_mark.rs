@@ -100,6 +100,11 @@ fn update_hooks(home: &Home) {
 }
 
 fn doctor_hooks_status(home: &Home) -> Value {
+    doctor_hooks_check(home)["status"].clone()
+}
+
+/// Doctor's `hooks` check for Claude Code, whole.
+fn doctor_hooks_check(home: &Home) -> Value {
     let output = home.run(
         &[
             "doctor",
@@ -117,7 +122,7 @@ fn doctor_hooks_status(home: &Home) -> Value {
         .expect("checks")
         .iter()
         .find(|check| check["surface"] == "hooks")
-        .expect("hooks check")["status"]
+        .expect("hooks check")
         .clone()
 }
 
@@ -176,5 +181,73 @@ fn setup_marks_the_tool_hook_for_remote_checks_only_where_they_are_set_up() {
     hints(&home.home, 0);
     update_hooks(&home);
     assert_eq!(pre_tool_use(&home), unmarked);
+    assert_eq!(doctor_hooks_status(&home), json!("pass"));
+}
+
+/// A downgrade to 1.0.166 or earlier, then that release's `update-hooks`
+/// (which its `update` runs, and its doctor names as the fix): it does not
+/// know the marked tool hook as its own, keeps it, and adds its own beside
+/// it, so every tool call runs the hook twice (measured with 1.0.166 on
+/// Linux: two `PreToolUse` groups, and its doctor then passes). Back on this
+/// release, doctor says the hooks need a refresh, and the refresh leaves one
+/// tool hook, marked.
+#[test]
+fn review5_the_tool_hook_an_older_refresh_added_beside_the_marked_one_is_found_and_folded() {
+    let home = Home::new();
+    hints(&home.home, 1);
+    update_hooks(&home);
+    let path = home.home.join(".claude").join("settings.json");
+    let mut settings = claude_settings(&home);
+    let marked = settings["hooks"]["PreToolUse"][0]["hooks"][0].clone();
+    let mut older = marked.clone();
+    if let Some(args) = older.get_mut("args").and_then(Value::as_array_mut) {
+        args.retain(|argument| argument != MARK);
+    } else {
+        let command = older["command"]
+            .as_str()
+            .unwrap()
+            .replace(&format!(" {MARK}"), "");
+        older["command"] = json!(command);
+    }
+    settings["hooks"]["PreToolUse"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "hooks": [older] }));
+    std::fs::write(&path, serde_json::to_string_pretty(&settings).unwrap()).unwrap();
+    assert_eq!(
+        managed_arguments(&claude_settings(&home), "PreToolUse").len(),
+        2
+    );
+
+    let mut failures = Vec::new();
+    let written = claude_settings(&home)["hooks"]["PreToolUse"].clone();
+    let check = doctor_hooks_check(&home);
+    if check["status"] == "pass" {
+        failures.push(format!(
+            "doctor passes two tool hooks, which run on every call: {check}"
+        ));
+    }
+    update_hooks(&home);
+    let after = managed_arguments(&claude_settings(&home), "PreToolUse");
+    if after.len() != 1 {
+        failures.push(format!("the refresh left {after:?}"));
+    }
+    assert!(
+        failures.is_empty(),
+        "{}\nPreToolUse as written: {written:#}\nafter the refresh: {:#}",
+        failures.join("\n"),
+        claude_settings(&home)["hooks"]["PreToolUse"]
+    );
+    assert_eq!(
+        managed_arguments(&claude_settings(&home), "PreToolUse"),
+        vec![vec![
+            "hook".to_string(),
+            "pre-tool-use".to_string(),
+            MARK.to_string(),
+            MARKER.to_string()
+        ]],
+        "{:#}",
+        claude_settings(&home)
+    );
     assert_eq!(doctor_hooks_status(&home), json!("pass"));
 }

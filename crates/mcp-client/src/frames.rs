@@ -7,7 +7,8 @@
 //!
 //! A frame is one type byte, a four-byte big-endian length and the payload:
 //! `J` is JSON, `D` binary data (a git pack, or a zlib-compressed listing),
-//! `O` output text. Frames travel as binary messages of at most 1 MiB each.
+//! `O` output text, `A` a piece of a file the service sends back. Frames
+//! travel as binary messages of at most 1 MiB each.
 //!
 //! A run a person waits on has a key ([`Run`]): a random word in its hello.
 //! A service that knows of keys keeps such a run going for a short time when
@@ -16,6 +17,13 @@
 //! the run's frames (`have`) is answered `{"joined": true}` and then gets the
 //! rest, so no output is lost or repeated. A service that knows nothing of
 //! keys ignores both fields and never says `kept`, and nothing changes.
+//!
+//! The frames reach this client through a gateway that relays them without
+//! waiting for it, so a call that takes files back (`take`) paces the transfer
+//! with the service: the caller says how many payload bytes of the call's `A`
+//! frames it has taken ([`Acknowledger`]), this client sends each count as a
+//! `J` frame `{"type": "take_ack", "received": N}`, and the service sends no
+//! further than one window past the last one.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,7 +33,8 @@ use futures::{SinkExt, StreamExt};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc::UnboundedSender, watch, Mutex};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::{watch, Mutex};
 use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -101,6 +110,41 @@ pub enum Event {
     /// A line of this client's own for the person, in order with the output:
     /// the stream broke and the run is being joined again.
     Notice(String),
+    /// What the service says for the person, in order with the output and
+    /// no part of it: the text of an `info` frame that is only its text, as
+    /// one plain line of [`INFO_TEXT_MAX`] characters at most. An `info` frame
+    /// that carries anything besides is the service's word to this client,
+    /// and comes as [`Event::Heartbeat`] or [`Event::StageProgress`] as before.
+    Info(String),
+    /// A file the service sends back after the run, when the hello asked for
+    /// it (`take`): the `artifact` frame that names it, or the `artifact_end`
+    /// frame after its bytes, as the service sent it.
+    Artifact(Value),
+    /// A piece of the file the last [`Event::Artifact`] named: an `A` frame.
+    ArtifactData(Vec<u8>),
+}
+
+/// The most characters of an `info` frame's text that are passed on.
+pub const INFO_TEXT_MAX: usize = 500;
+
+/// What an `info` frame says for the person, when it says anything for one:
+/// its text, plain, when the frame is `type` and `text` and nothing else. The
+/// service sends such a frame for what a person or an agent must know and that
+/// is no part of the command's output (a machine that lacks a library the
+/// tests need, a build that waits for another). Every `info` frame it sends
+/// this client instead carries something besides, and its text is a label
+/// for a log: `accepted` (with the machine's name in the text), `beat`,
+/// `kept`, `joined` and `have`, the gateway's `gateway_timings_ms`, a stage's
+/// `stage`, `step` and `total`. A field this client does not know is taken
+/// the same way, so nothing a newer service says to a newer client is shown
+/// by this one.
+fn said_for_the_person(frame: &Value) -> Option<String> {
+    let fields = frame.as_object()?;
+    if fields.keys().any(|key| key != "type" && key != "text") {
+        return None;
+    }
+    let text = fields.get("text").and_then(Value::as_str)?;
+    display_line(text, INFO_TEXT_MAX)
 }
 
 fn stage_progress_from_info(frame: &Value) -> Option<Event> {
@@ -161,6 +205,11 @@ pub fn refused_for_the_command(frame: &Value) -> bool {
 
 /// Bounded, single-line text from the service for a tool result or terminal.
 pub fn display_text(value: &str) -> Option<String> {
+    display_line(value, 300)
+}
+
+/// [`display_text`] of `most` characters at most.
+fn display_line(value: &str, most: usize) -> Option<String> {
     let mut at_space = true;
     let mut text: String = value
         .chars()
@@ -180,7 +229,7 @@ pub fn display_text(value: &str) -> Option<String> {
                 (true, true) => None,
             }
         })
-        .take(300)
+        .take(most)
         .collect();
     text.truncate(text.trim_end().len());
     (!text.is_empty()).then_some(text)
@@ -410,6 +459,11 @@ pub fn hello(
             .collect();
         hello.insert("languages".into(), Value::Array(strings));
     }
+    // What a call asks to take back with its result (`contextstream-mcp run
+    // --tests-here`), put in the request by the client itself.
+    if let Some(take) = request.get("take").filter(|value| value.is_object()) {
+        hello.insert("take".into(), take.clone());
+    }
     for (key, value) in fields {
         hello.insert(key, value);
     }
@@ -614,6 +668,75 @@ impl Stop {
     }
 }
 
+/// Where whoever takes the files a call sends back (`take`) says how much of
+/// them it has taken: the payload bytes of the call's `A` frames, all files of
+/// the call together, as they travelled. The service is told each count
+/// ([`Run::acknowledge`]) and sends no further than one window past the last.
+/// A count is what has left the caller's hands for good, never what has only
+/// arrived: a caller that is behind then holds the service back.
+#[derive(Debug, Clone)]
+pub struct Acknowledger(UnboundedSender<(u64, bool)>);
+
+/// The other end of an [`Acknowledger`], for the run whose calls tell the
+/// service ([`Run::acknowledge`]).
+#[derive(Debug, Clone)]
+pub struct Acknowledged(Arc<Mutex<Heard>>);
+
+/// What the calls of a run have heard from its [`Acknowledger`].
+#[derive(Debug)]
+struct Heard {
+    said: UnboundedReceiver<(u64, bool)>,
+    /// The largest count any call of the run took from the caller, whether or not the service
+    /// had it: the call that comes back for the run says it again first.
+    last: u64,
+}
+
+/// An [`Acknowledger`] and the [`Acknowledged`] that hears it.
+pub fn acknowledgements() -> (Acknowledger, Acknowledged) {
+    let (sender, receiver) = unbounded_channel();
+    (
+        Acknowledger(sender),
+        Acknowledged(Arc::new(Mutex::new(Heard {
+            said: receiver,
+            last: 0,
+        }))),
+    )
+}
+
+impl Acknowledger {
+    /// `received` bytes have been taken so far.
+    pub fn taken(&self, received: u64) {
+        // A run that is over hears nothing more, and needs nothing more.
+        let _ = self.0.send((received, false));
+    }
+
+    /// The same at the end of a file (its `artifact_end` frame): the service
+    /// is told once more, even when the count is the one it was told last.
+    pub fn taken_at_end(&self, received: u64) {
+        let _ = self.0.send((received, true));
+    }
+}
+
+impl Acknowledged {
+    /// What was said next: the bytes taken so far, and whether that was said
+    /// at the end of a file. `None` once nobody is left to say more.
+    pub async fn next(&self) -> Option<(u64, bool)> {
+        let mut heard = self.0.lock().await;
+        let next = heard.said.recv().await;
+        // Noted as it is taken, before anything waits: a call that ends from here on has
+        // not lost it.
+        if let Some((received, _)) = next {
+            heard.last = heard.last.max(received);
+        }
+        next
+    }
+
+    /// The largest count any call of the run has taken so far (0 before the first).
+    async fn last(&self) -> u64 {
+        self.0.lock().await.last
+    }
+}
+
 /// One run, across the calls that carry it: its key, how many bytes of the
 /// service's frames this client holds, how the last call's stream ended, and
 /// the word that stops it.
@@ -626,6 +749,7 @@ pub struct Run {
     joined: bool,
     end: Option<StreamEnd>,
     stop: Stop,
+    acknowledged: Option<Acknowledged>,
 }
 
 impl Run {
@@ -639,7 +763,14 @@ impl Run {
             joined: false,
             end: None,
             stop,
+            acknowledged: None,
         }
+    }
+
+    /// Have every call of this run tell the service what `acknowledged`
+    /// hears was taken of the files it sends back, as it hears it.
+    pub fn acknowledge(&mut self, acknowledged: Acknowledged) {
+        self.acknowledged = Some(acknowledged);
     }
 
     /// The key every hello of this run carries.
@@ -696,6 +827,42 @@ where
     Ok(())
 }
 
+/// Tell the service what the caller says it has taken of the files the call
+/// sends back, as it says so: a `take_ack` frame for each count larger than
+/// the last, and one for each count said at the end of a file. The sink is
+/// locked for one frame at a time, and never while the caller's next word is
+/// waited for: the frames the reader sends itself wait for one of these at
+/// most.
+///
+/// A call that comes back for the run first says again the last count the
+/// run took from the caller. The call before may have sent it on a socket
+/// that broke under it, or ended before it sent it, and a caller that has
+/// taken all it was sent says nothing new: the service, whose window that
+/// count opens, would wait for it until its own wait ran out. A count it had
+/// already changes nothing there.
+async fn send_acknowledgements<S>(
+    sink: &Mutex<Sink<S>>,
+    acknowledged: &Acknowledged,
+) -> Result<(), ExchangeError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let mut said = acknowledged.last().await;
+    if said > 0 {
+        let frame = json!({"type": "take_ack", "received": said});
+        send_frame(sink, b'J', frame.to_string().as_bytes()).await?;
+    }
+    while let Some((received, at_end)) = acknowledged.next().await {
+        if received <= said && !at_end {
+            continue;
+        }
+        said = said.max(received);
+        let frame = json!({"type": "take_ack", "received": said});
+        send_frame(sink, b'J', frame.to_string().as_bytes()).await?;
+    }
+    Ok(())
+}
+
 /// Aborts its task when dropped, so a call that is given up on stops sending.
 struct AbortOnDrop(tokio::task::JoinHandle<Result<(), ExchangeError>>);
 
@@ -748,7 +915,10 @@ where
 /// frames and how its stream ended. When the run's [`Stop`] is given the
 /// socket is closed with a closing frame, as it is when the call ends here
 /// for any reason but the stream's own end, so the service never keeps a run
-/// nobody will come back for.
+/// nobody will come back for. A run that acknowledges what it takes
+/// ([`Run::acknowledge`]) sends its `take_ack` frames on the same socket from
+/// the task that sent the hello and the pack, so the service's frames are
+/// read meanwhile.
 ///
 /// A call that comes back is answered `{"joined": true}` before anything of
 /// the run. If it is answered anything else the service no longer has the
@@ -862,11 +1032,17 @@ where
         serde_json::to_vec(hello).map_err(|e| ExchangeError::Protocol(e.to_string()))?;
     let (sink, mut stream) = ws.split();
     let sink = Arc::new(Mutex::new(sink));
+    let acknowledged = run.as_ref().and_then(|run| run.acknowledged.clone());
     let _sender = AbortOnDrop(tokio::spawn({
         let sink = sink.clone();
         async move {
             send_frame(&sink, b'J', &hello_bytes).await?;
-            send_frame(&sink, b'D', &first_pack).await
+            send_frame(&sink, b'D', &first_pack).await?;
+            // From here to the call's end: what the caller takes of the files that come back.
+            match acknowledged {
+                Some(acknowledged) => send_acknowledgements(&sink, &acknowledged).await,
+                None => Ok(()),
+            }
         }
     }));
     let mut open = CloseOnDrop(run.is_some().then(|| sink.clone()));
@@ -1037,9 +1213,13 @@ where
                             send_frame(sink, b'D', &data).await.map_err(open)?;
                         }
                         Some("info") => {
-                            let event =
-                                stage_progress_from_info(&message).unwrap_or(Event::Heartbeat);
+                            let event = stage_progress_from_info(&message)
+                                .or_else(|| said_for_the_person(&message).map(Event::Info))
+                                .unwrap_or(Event::Heartbeat);
                             let _ = events.send(event);
+                        }
+                        Some("artifact" | "artifact_end") => {
+                            let _ = events.send(Event::Artifact(message.clone()));
                         }
                         Some("result") => {
                             // Closing is a courtesy; the call is done either way.
@@ -1052,7 +1232,11 @@ where
                         _ => {}
                     }
                 }
-                // Artifacts and frame types from a newer service are not needed here.
+                // A piece of a file the service sends back: the caller asked for it.
+                b'A' => {
+                    let _ = events.send(Event::ArtifactData(payload));
+                }
+                // Frame types from a newer service are not needed here.
                 _ => {}
             }
         }

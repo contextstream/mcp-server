@@ -1089,8 +1089,9 @@ fn output(text: &str) -> Act {
     Act::Frame(b'O', text.as_bytes().to_vec())
 }
 
+/// The worker's first word, as it sends it: for this client, with the machine's name in it.
 fn accepted() -> Act {
-    json_frame(json!({"type": "info", "text": "accepted"}))
+    json_frame(json!({"type": "info", "text": "accepted by host-7", "accepted": true}))
 }
 
 /// The `info` frame a worker that keeps runs sends once it asks its client for nothing more.
@@ -1465,4 +1466,1511 @@ async fn a_signal_while_the_command_runs_here_ends_the_process_at_once_as_before
         asked.elapsed() < Duration::from_secs(30),
         "it did not wait for the command"
     );
+}
+
+// ---- What the service says for the person is shown; what it says to this client is not --------
+
+/// The line before the first byte of a run's output.
+const MARK: &str = "contextstream: running remotely on MachineStream (output as it prints; if the host does not stand by it, it runs here)";
+
+/// An `info` frame that is only its text: the service's word for the person.
+fn info(text: &str) -> Act {
+    json_frame(json!({"type": "info", "text": text}))
+}
+
+/// The `info` frames the service sends this client and no person, as it sends them: the
+/// gateway's timings, the worker's first word, that the run is kept, a beat while the call is
+/// quiet, and a stage of a chain. Each has a text, and each carries something besides.
+fn for_this_client() -> Vec<Act> {
+    vec![
+        json_frame(json!({"type": "info", "text": "gateway timings",
+            "gateway_timings_ms": {"admission": 3, "route": 12}})),
+        accepted(),
+        kept(),
+        json_frame(json!({"type": "info", "beat": true, "text": "still working (20 s)"})),
+        json_frame(
+            json!({"type": "info", "stage": "cargo test", "step": 1, "total": 2,
+            "message": "Step 1/2: cargo test"}),
+        ),
+    ]
+}
+
+fn ran() -> Act {
+    json_frame(json!({"type": "result", "ran": true, "exit": 0, "seconds": 1.5}))
+}
+
+/// What `run` wrote besides the command's output, for a call the worker answers with `acts`.
+async fn said_on_stderr(acts: Vec<Act>) -> String {
+    let (worker_url, _) = scripted_worker(vec![acts]).await;
+    let (api, _) = calls_api(worker_url).await;
+    let cli = Cli::new(api);
+    let output = cli.run(&["--tool", "check"]).output().await.unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "one\n");
+    String::from_utf8(output.stderr).unwrap()
+}
+
+/// A call in which the service says nothing for the person: what `run` writes is byte for
+/// byte what it always wrote, whatever the service said to this client meanwhile.
+#[tokio::test]
+async fn hosted_run_shows_nothing_of_what_the_service_says_to_this_client() {
+    let acts = [
+        for_this_client(),
+        vec![output("one\n")],
+        for_this_client()[3..].to_vec(),
+        vec![ran()],
+    ]
+    .concat();
+    assert_eq!(
+        said_on_stderr(acts).await,
+        format!("{MARK}\n[ran remotely: 1.5 s]\n")
+    );
+}
+
+/// What the service says for the person (a machine that lacks a library the tests need, say,
+/// so that its fault is not taken for the code's) is shown where it came, as one plain line of
+/// `run`'s own, and never twice in one call.
+#[tokio::test]
+async fn hosted_run_shows_what_the_service_says_for_the_person_once_as_one_plain_line() {
+    let lacks = "this machine lacks libpq.so.5, which the test executables need: a failure to \
+                 load it is this machine's, not the code's";
+    let acts = [
+        for_this_client(),
+        vec![
+            info(lacks),
+            output("one\n"),
+            info(lacks),
+            // Several lines, an escape sequence, a character that turns the text around.
+            info("the install failed (exit 1):\n\u{1b}[31mnpm ERR!\u{202e} code\0 E404\r\n  not found"),
+            info(&"x".repeat(2000)),
+            info(lacks),
+        ],
+        for_this_client()[3..].to_vec(),
+        vec![ran()],
+    ]
+    .concat();
+    let expected = [
+        format!("contextstream: {lacks}"),
+        MARK.to_string(),
+        "contextstream: the install failed (exit 1): [31mnpm ERR! code E404 not found".to_string(),
+        format!("contextstream: {}", "x".repeat(500)),
+        "[ran remotely: 1.5 s]".to_string(),
+        String::new(),
+    ];
+    assert_eq!(said_on_stderr(acts).await, expected.join("\n"));
+}
+
+/// A service that says a great deal is shown twenty lines of it in one call, and one line
+/// more that says the rest is left out.
+#[tokio::test]
+async fn hosted_run_shows_twenty_lines_of_what_the_service_says_and_says_that_more_came() {
+    let notes: Vec<String> = (1..=25).map(|note| format!("note {note}")).collect();
+    let acts = [
+        notes.iter().map(|note| info(note)).collect(),
+        vec![output("one\n"), info("note 26"), ran()],
+    ]
+    .concat();
+    let mut expected: Vec<String> = notes[..20]
+        .iter()
+        .map(|note| format!("contextstream: {note}"))
+        .collect();
+    expected.extend([
+        "contextstream: the service said more than these 20 lines, and the rest is left out"
+            .to_string(),
+        MARK.to_string(),
+        "[ran remotely: 1.5 s]".to_string(),
+        String::new(),
+    ]);
+    assert_eq!(said_on_stderr(acts).await, expected.join("\n"));
+}
+
+// ---- run --tests-here: the tests are compiled remotely and their executables run here ---------
+
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod tests_here {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicU64;
+
+    const KIND: &str = "cargo-test-executables";
+    /// A line as a person types it, and what the service is asked to run for it.
+    const LINE: &str = "cargo test -p api -- --exact one";
+    const SENT: &str = "cargo test -p api --no-run --message-format=json-render-diagnostics";
+    /// The words the fake `cargo` is given when the line runs here as typed, and its exit.
+    const AS_TYPED: &str = "test -p api -- --exact one";
+    const CARGO_HERE: i32 = 9;
+    const MARKER: &str = "read through the path the tests were built at";
+    const EXE: &str = "api-0123456789abcdef";
+    const REFUSE: &str = "CONTEXTSTREAM_TEST_REFUSE_NAMESPACES";
+    const DECODER_ABORTS: &str = "CONTEXTSTREAM_TEST_DECODER_ABORTS";
+    const BIN: &str = env!("CARGO_BIN_EXE_contextstream-mcp");
+
+    /// A checkout set up for take-back: a package folder, a file its tests read, `target`
+    /// ignored, a fake `cargo` on PATH that notes each call, and a folder elsewhere for a path
+    /// the tests were built at that is not this checkout.
+    struct Checkout {
+        cli: Cli,
+        bin: tempfile::TempDir,
+        elsewhere: tempfile::TempDir,
+    }
+
+    impl Checkout {
+        /// Its API is set once the fake service, which needs its paths, is up.
+        fn new() -> Self {
+            let cli = Cli::new(String::new());
+            let repo = cli.repo.path();
+            std::fs::create_dir_all(repo.join("crates/api")).unwrap();
+            std::fs::write(repo.join("marker.txt"), MARKER).unwrap();
+            std::fs::write(repo.join(".gitignore"), "/target\n").unwrap();
+            let bin = tempfile::tempdir().unwrap();
+            let cargo = bin.path().join("cargo");
+            let calls = bin.path().join("calls");
+            std::fs::write(
+                &cargo,
+                format!(
+                    "#!/bin/sh\necho \"$*\" >> '{}'\nexit {CARGO_HERE}\n",
+                    calls.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Self {
+                cli,
+                bin,
+                elsewhere: tempfile::tempdir().unwrap(),
+            }
+        }
+
+        /// The checkout's root, as git names it.
+        fn root(&self) -> PathBuf {
+            std::fs::canonicalize(self.cli.repo.path()).unwrap()
+        }
+
+        /// A path the tests were built at that is not this checkout: they run with it bound.
+        fn elsewhere(&self) -> PathBuf {
+            std::fs::canonicalize(self.elsewhere.path())
+                .unwrap()
+                .join("at/family/tree")
+        }
+
+        fn run(&self, line: &str, options: &[&str]) -> Command {
+            let options = [&["--tests-here"][..], options].concat();
+            let mut command = self.cli.run_command(&options, line);
+            let path = std::env::join_paths(
+                std::iter::once(self.bin.path().to_path_buf())
+                    .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+            )
+            .unwrap();
+            command.env("PATH", path);
+            command
+        }
+
+        /// What the fake `cargo` was called with, one line a call.
+        fn cargo_calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.bin.path().join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn folder(&self) -> PathBuf {
+            self.cli.repo.path().join("target/take-back")
+        }
+
+        /// The files in the take-back folder, its own dot-files aside.
+        fn kept(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(self.folder())
+                .map(|entries| {
+                    entries
+                        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                        .filter(|name| !name.starts_with('.'))
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names
+        }
+    }
+
+    fn sha256(bytes: &[u8]) -> String {
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    /// A test executable as the fake service sends it: a script that prints its folder, its
+    /// arguments, `CARGO_MANIFEST_DIR` and the file it reads through `tree_at`, then exits.
+    fn script(label: &str, tree_at: &Path, exit: i32) -> Vec<u8> {
+        format!(
+            "#!/bin/sh\necho \"{label} cwd=$(pwd)\"\necho \"{label} args=$*\"\n\
+             echo \"{label} manifest=$CARGO_MANIFEST_DIR\"\n\
+             echo \"{label} through=$(cat '{}/marker.txt')\"\nexit {exit}\n",
+            tree_at.display()
+        )
+        .into_bytes()
+    }
+
+    /// The frames of one executable: its `artifact` frame naming `sha256`, its zstd stream in
+    /// `A` frames of `piece` bytes, and its `artifact_end`.
+    fn frames_of(name: &str, file: &[u8], sha256: &str, piece: usize) -> Vec<Act> {
+        let packed =
+            ruzstd::encoding::compress_to_vec(file, ruzstd::encoding::CompressionLevel::Fastest);
+        let path = format!("target/debug/deps/{name}");
+        let mut acts = vec![json_frame(json!({"type": "artifact", "take": true,
+            "path": path, "name": name, "package": "crates/api", "target": "api", "kind": "lib",
+            "bytes": file.len(), "sha256": sha256, "encoding": "zstd"}))];
+        acts.extend(
+            packed
+                .chunks(piece)
+                .map(|chunk| Act::Frame(b'A', chunk.to_vec())),
+        );
+        acts.push(json_frame(
+            json!({"type": "artifact_end", "path": path, "compressed": packed.len()}),
+        ));
+        acts
+    }
+
+    /// An executable sent whole, in `A` frames of 512 KiB at most.
+    fn sent(name: &str, file: &[u8]) -> Vec<Act> {
+        frames_of(name, file, &sha256(file), 512 << 10)
+    }
+
+    /// An executable the hello said is here already with the sha256 it has.
+    fn same(name: &str, file: &[u8]) -> Vec<Act> {
+        let path = format!("target/debug/deps/{name}");
+        vec![
+            json_frame(
+                json!({"type": "artifact", "take": true, "path": path, "name": name,
+                "package": "crates/api", "target": "api", "kind": "lib", "bytes": file.len(),
+                "sha256": sha256(file), "same": true}),
+            ),
+            json_frame(json!({"type": "artifact_end", "path": path, "compressed": 0})),
+        ]
+    }
+
+    /// The result of a build whose executables are `files`, built at `tree_at`.
+    fn built(tree_at: &Path, files: &[&[u8]]) -> Act {
+        let bytes: usize = files.iter().map(|file| file.len()).sum();
+        json_frame(
+            json!({"type": "result", "ran": true, "exit": 0, "seconds": 2.5,
+            "take": {"tree_at": tree_at,
+                "host": {"triple": "x86_64-unknown-linux-gnu", "glibc": "2.39"},
+                "executables": files.len(), "bytes": bytes, "sent": bytes, "seconds": 0.1}}),
+        )
+    }
+
+    /// An API whose `check` takes `cargo test` lines and answers each call with a stream at
+    /// `worker_url`; the account may take test executables back when `allowed`. The body of each
+    /// call is kept.
+    async fn take_api(worker_url: String, allowed: bool) -> (String, Arc<Mutex<Vec<Value>>>) {
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let kept = bodies.clone();
+        let catalog = json!({"tools": [{
+            "name": "check", "description": "Remote checks", "input_schema": {"type": "object"},
+            "transport": {"kind": "stream"}, "attachments": ["checkout_snapshot"],
+            "command_hints": {"argument": "command", "patterns": ["^cargo test "]}
+        }]});
+        let url = serve(
+            Router::new()
+                .route(
+                    CATALOG,
+                    get(move || async move { Json(json!({"success": true, "data": catalog})) }),
+                )
+                .route(
+                    CALL,
+                    post(move |Json(body): Json<Value>| async move {
+                        kept.lock().unwrap().push(body.clone());
+                        let mut stream = json!({
+                            "url": worker_url, "token": "one-call", "protocol": "frames/1",
+                            "request": {"id": CALL_ID, "repo_key": "test-repo",
+                                "command": body["arguments"]["command"], "timeout_s": 60,
+                                "wait_s": 5}
+                        });
+                        if allowed {
+                            stream["take"] = json!([KIND]);
+                        }
+                        Json(json!({"call": {"id": CALL_ID}, "stream": stream}))
+                    }),
+                ),
+        )
+        .await;
+        (url, bodies)
+    }
+
+    /// Why this machine does not let a process of this user bind a path in namespaces of its
+    /// own, when it does not: the CLI's helper is asked to try it and run nothing.
+    fn namespaces_refused() -> Option<String> {
+        let at = tempfile::tempdir().unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(BIN)
+            .args(["__bound-exec", "--probe", "--at"])
+            .arg(at.path().join("at/family/tree"))
+            .arg("--tree")
+            .arg(tree.path())
+            .arg("--cwd")
+            .arg(tree.path())
+            .output()
+            .unwrap();
+        (!output.status.success()).then(|| {
+            format!(
+                "{}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )
+        })
+    }
+
+    /// The line ran here as typed after a line that says why, and no executable ran.
+    fn assert_ran_as_typed(checkout: &Checkout, output: &Output) {
+        assert_eq!(output.status.code(), Some(CARGO_HERE), "{output:?}");
+        assert_eq!(checkout.cargo_calls(), [AS_TYPED], "{output:?}");
+        assert!(
+            stderr_lines(output)
+                .iter()
+                .any(|line| line.starts_with("contextstream: running it here instead (")),
+            "{output:?}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("api cwd="),
+            "{output:?}"
+        );
+    }
+
+    /// The line is compiled remotely with the two flags, the executable comes back in small
+    /// pieces, is put in place, and runs here from its package's folder with the tests'
+    /// arguments, reading a file through the path it was built at.
+    async fn compiled_remotely_and_run_here(built_at: impl Fn(&Checkout) -> PathBuf) {
+        let mut checkout = Checkout::new();
+        let tree_at = built_at(&checkout);
+        let file = script("api", &tree_at, 3);
+        let (worker_url, opened) = scripted_worker(vec![[
+            vec![output("   Compiling api v0.1.0\n")],
+            frames_of(EXE, &file, &sha256(&file), 5),
+            vec![built(&tree_at, &[&file])],
+        ]
+        .concat()])
+        .await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        // The tests' own exit, and their own output after cargo's; nothing ran as typed.
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let folder = checkout.root().join("crates/api");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(stdout.starts_with("   Compiling api v0.1.0\n"), "{stdout}");
+        for line in [
+            format!("api cwd={}", folder.display()),
+            "api args=--exact one".to_string(),
+            format!("api manifest={}", folder.display()),
+            format!("api through={MARKER}"),
+        ] {
+            assert!(
+                stdout.lines().any(|seen| seen == line),
+                "{line} in {stdout}"
+            );
+        }
+        assert!(checkout.cargo_calls().is_empty(), "{output:?}");
+        let lines = stderr_lines(&output);
+        let last = lines.last().map(String::as_str).unwrap_or_default();
+        assert!(
+            last.starts_with("[built remotely: 2.5 s; ran here: ") && last.ends_with(" s]"),
+            "{lines:?}"
+        );
+        // In place as it was sent, mode 0755, and nothing left on its way in.
+        assert_eq!(checkout.kept(), [EXE]);
+        let taken = checkout.folder().join(EXE);
+        assert_eq!(std::fs::read(&taken).unwrap(), file);
+        let mode = std::fs::metadata(&taken).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+        // The service was asked for cargo's part and the two flags, and the hello says what may
+        // come back: the kind, this machine, and nothing here yet.
+        let bodies = bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["arguments"]["command"], SENT);
+        let opened = opened.lock().unwrap().clone();
+        assert_eq!(opened.len(), 1);
+        let hello = &opened[0].hello;
+        assert_eq!(hello["command"], SENT);
+        let take = &hello["take"];
+        assert_eq!(take["kind"], KIND);
+        assert_eq!(
+            take["host"]["triple"],
+            format!("{}-unknown-linux-gnu", std::env::consts::ARCH)
+        );
+        let glibc = take["host"]["glibc"].as_str().unwrap_or_default();
+        assert!(glibc.starts_with("2."), "{take}");
+        assert!(take.get("have").is_none(), "{take}");
+    }
+
+    #[tokio::test]
+    async fn tests_here_compiles_remotely_and_runs_the_executables_here() {
+        compiled_remotely_and_run_here(Checkout::root).await;
+    }
+
+    #[tokio::test]
+    async fn tests_here_runs_an_executable_with_the_checkout_bound_where_it_was_built() {
+        if let Some(why) = namespaces_refused() {
+            eprintln!("skipped: user namespaces are refused here ({why})");
+            return;
+        }
+        compiled_remotely_and_run_here(Checkout::elsewhere).await;
+    }
+
+    #[tokio::test]
+    async fn tests_here_says_what_is_here_and_runs_it_when_the_service_has_the_same() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let file = script("api", &tree_at, 0);
+        let (worker_url, opened) = scripted_worker(vec![
+            [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat(),
+            [same(EXE, &file), vec![built(&tree_at, &[&file])]].concat(),
+        ])
+        .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        for _ in 0..2 {
+            let output = checkout.run(LINE, &[]).output().await.unwrap();
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains(&format!("api through={MARKER}")),
+                "{stdout}"
+            );
+        }
+        let opened = opened.lock().unwrap().clone();
+        assert_eq!(opened.len(), 2);
+        assert!(opened[0].hello["take"].get("have").is_none());
+        assert_eq!(opened[1].hello["take"]["have"], json!({EXE: sha256(&file)}));
+        assert_eq!(checkout.kept(), [EXE]);
+    }
+
+    #[tokio::test]
+    async fn tests_here_asks_once_more_for_an_executable_that_does_not_verify() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let file = script("api", &tree_at, 3);
+        let wrong = sha256(b"another file");
+        let (worker_url, opened) = scripted_worker(vec![
+            [
+                frames_of(EXE, &file, &wrong, 512 << 10),
+                vec![built(&tree_at, &[&file])],
+            ]
+            .concat(),
+            [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat(),
+        ])
+        .await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let lines = stderr_lines(&output);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(EXE) && line.ends_with("; asking the service once more")),
+            "{lines:?}"
+        );
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        assert_eq!(opened.lock().unwrap().len(), 2);
+        assert!(checkout.cargo_calls().is_empty());
+        assert_eq!(checkout.kept(), [EXE]);
+    }
+
+    #[tokio::test]
+    async fn tests_here_runs_the_line_here_when_an_executable_does_not_verify_twice() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let file = script("api", &tree_at, 3);
+        let wrong = sha256(b"another file");
+        let once = [
+            frames_of(EXE, &file, &wrong, 512 << 10),
+            vec![built(&tree_at, &[&file])],
+        ]
+        .concat();
+        let (worker_url, _) = scripted_worker(vec![once.clone(), once]).await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_ran_as_typed(&checkout, &output);
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        assert!(checkout.kept().is_empty(), "{:?}", checkout.kept());
+    }
+
+    #[tokio::test]
+    async fn tests_here_asks_once_more_when_the_stream_is_cut_in_the_middle_of_an_executable() {
+        let mut checkout = Checkout::new();
+        // What a stream cut in an earlier run left is removed. The folder is as that run made
+        // it: under a umask that leaves the group its write bit, one made here would be a
+        // folder others can write to, which is not used.
+        std::fs::create_dir_all(checkout.folder()).unwrap();
+        std::fs::set_permissions(checkout.folder(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        std::fs::write(checkout.folder().join("api-old.part"), b"cut").unwrap();
+        let tree_at = checkout.root();
+        let file = script("api", &tree_at, 3);
+        let pieces = frames_of(EXE, &file, &sha256(&file), 16);
+        let (worker_url, _) = scripted_worker(vec![
+            [
+                vec![output("   Compiling api v0.1.0\n")],
+                pieces[..3].to_vec(),
+                vec![Act::Cut],
+            ]
+            .concat(),
+            [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat(),
+        ])
+        .await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        assert!(
+            stderr_lines(&output)
+                .iter()
+                .any(|line| line.ends_with("; asking the service once more")),
+            "{output:?}"
+        );
+        assert_eq!(checkout.kept(), [EXE]);
+    }
+
+    #[tokio::test]
+    async fn tests_here_asks_once_more_when_the_call_passes_its_deadline_during_the_transfer() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let file = script("api", &tree_at, 3);
+        let pieces = frames_of(EXE, &file, &sha256(&file), 16);
+        let late = json_frame(json!({"type": "result", "ran": false, "exit": 75,
+            "refused": "the call passed its deadline"}));
+        let (worker_url, _) = scripted_worker(vec![
+            [pieces[..2].to_vec(), vec![late]].concat(),
+            [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat(),
+        ])
+        .await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        assert!(checkout.cargo_calls().is_empty(), "{output:?}");
+        assert_eq!(checkout.kept(), [EXE]);
+    }
+
+    #[tokio::test]
+    async fn tests_here_runs_the_line_here_when_the_service_will_not_send_the_executables() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let refused = "the executables are 5 GiB, over the 4 GiB one call may send";
+        let (worker_url, _) = scripted_worker(vec![vec![
+            output("   Compiling api v0.1.0\n"),
+            json_frame(
+                json!({"type": "result", "ran": true, "exit": 0, "seconds": 2.5,
+                "take": {"refused": refused, "tree_at": tree_at,
+                    "host": {"triple": "x86_64-unknown-linux-gnu", "glibc": "2.39"}}}),
+            ),
+        ]])
+        .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_ran_as_typed(&checkout, &output);
+        assert!(
+            stderr_lines(&output)
+                .iter()
+                .any(|line| line.contains(refused)),
+            "{output:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tests_here_runs_the_line_here_when_the_machine_builds_for_another_host() {
+        let mut checkout = Checkout::new();
+        let refused = "take-back: this machine builds for x86_64-unknown-linux-gnu glibc 2.41; \
+                       the session is x86_64-unknown-linux-gnu glibc 2.39";
+        let (worker_url, _) = scripted_worker(vec![vec![json_frame(
+            json!({"type": "result", "ran": false, "exit": 75, "refused": refused}),
+        )]])
+        .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_ran_as_typed(&checkout, &output);
+        assert!(
+            stderr_lines(&output)
+                .iter()
+                .any(|line| line.contains("this machine builds for")),
+            "{output:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tests_here_asks_the_service_nothing_when_the_account_may_not_take_back() {
+        let mut checkout = Checkout::new();
+        let (worker_url, opened) = scripted_worker(Vec::new()).await;
+        let (api, bodies) = take_api(worker_url, false).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_ran_as_typed(&checkout, &output);
+        assert!(
+            stderr_lines(&output).iter().any(|line| line
+                == "contextstream: running it here instead (take-back is not on for this account)"),
+            "{output:?}"
+        );
+        assert_eq!(bodies.lock().unwrap().len(), 1);
+        assert!(opened.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn tests_here_ends_with_cargos_exit_when_the_build_fails_remotely() {
+        let mut checkout = Checkout::new();
+        let (worker_url, _) = scripted_worker(vec![vec![
+            output("error[E0308]: mismatched types\n"),
+            json_frame(json!({"type": "result", "ran": true, "exit": 101, "seconds": 3.0})),
+        ]])
+        .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(101), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("error[E0308]"));
+        assert!(checkout.cargo_calls().is_empty(), "{output:?}");
+        assert_eq!(
+            stderr_lines(&output).last().map(String::as_str),
+            Some("[ran remotely: 3.0 s]")
+        );
+        assert!(checkout.kept().is_empty());
+    }
+
+    #[tokio::test]
+    async fn tests_here_stops_at_the_first_executable_that_fails_unless_cargo_is_told_not_to() {
+        for (line, second_runs) in [
+            (LINE, false),
+            ("cargo test -p api --no-fail-fast -- --exact one", true),
+        ] {
+            let mut checkout = Checkout::new();
+            let tree_at = checkout.root();
+            let (first, second) = (script("first", &tree_at, 1), script("second", &tree_at, 0));
+            let (worker_url, _) = scripted_worker(vec![[
+                sent("api-1111111111111111", &first),
+                sent("api_two-2222222222222222", &second),
+                vec![built(&tree_at, &[&first, &second])],
+            ]
+            .concat()])
+            .await;
+            let (api, _) = take_api(worker_url, true).await;
+            checkout.cli.url = api;
+            let output = checkout.run(line, &[]).output().await.unwrap();
+            assert_eq!(output.status.code(), Some(1), "{line}: {output:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains("first args=--exact one"),
+                "{line}: {stdout}"
+            );
+            assert_eq!(
+                stdout.contains("second args=--exact one"),
+                second_runs,
+                "{line}: {stdout}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tests_here_where_namespaces_are_refused_runs_the_line_here_and_says_how_to_link() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.elsewhere();
+        let file = script("api", &tree_at, 3);
+        let (worker_url, _) =
+            scripted_worker(vec![
+                [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat()
+            ])
+            .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout
+            .run(LINE, &[])
+            .env(REFUSE, "1")
+            .output()
+            .await
+            .unwrap();
+        assert_ran_as_typed(&checkout, &output);
+        let said = String::from_utf8_lossy(&output.stderr);
+        let link = format!(
+            "mkdir -p {} && ln -s {} {}",
+            tree_at.parent().unwrap().display(),
+            checkout.root().display(),
+            tree_at.display()
+        );
+        assert!(said.contains(&link), "{said}");
+    }
+
+    /// The test switch that refuses namespaces, given as one of the line's own variables: the
+    /// executables run with those, and so does the helper that binds the path for each. The
+    /// question asked of the kernel before any executable runs is asked as they will run, and the
+    /// line runs here as typed; no executable ends 125.
+    #[tokio::test]
+    async fn tests_here_asks_the_kernel_with_the_lines_own_variables() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.elsewhere();
+        let file = script("api", &tree_at, 3);
+        let (worker_url, _) =
+            scripted_worker(vec![
+                [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat()
+            ])
+            .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        // Named, as no hint takes a line that begins with a variable.
+        let output = checkout
+            .run(&format!("{REFUSE}=1 {LINE}"), &["--tool", "check"])
+            .output()
+            .await
+            .unwrap();
+        assert_ran_as_typed(&checkout, &output);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            said.contains(&format!(
+                "user namespaces are refused here ({REFUSE} is set)"
+            )),
+            "{said}"
+        );
+        let link = format!(
+            "mkdir -p {} && ln -s {} {}",
+            tree_at.parent().unwrap().display(),
+            checkout.root().display(),
+            tree_at.display()
+        );
+        assert!(said.contains(&link), "{said}");
+    }
+
+    /// A stream that decodes to far more than the size the service named, through the decoder's
+    /// own process: what comes out is read no further than that size, the decoder is stopped
+    /// while it still has more to give, and the call ends as any stream that did not come whole.
+    #[tokio::test]
+    async fn tests_here_stops_a_decoder_whose_file_comes_out_larger_than_named() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let file = script("api", &tree_at, 3);
+        // 16 MiB of zeros pack to a few kilobytes: far more than the decoder's pipe holds.
+        let mut bomb = file.clone();
+        bomb.resize(16 << 20, 0);
+        let mut once = frames_of(EXE, &bomb, &sha256(&file), 512 << 10);
+        let Act::Frame(b'J', begin) = &once[0] else {
+            unreachable!()
+        };
+        let mut begin: Value = serde_json::from_slice(begin).unwrap();
+        begin["bytes"] = json!(file.len());
+        once[0] = json_frame(begin);
+        once.push(built(&tree_at, &[&file]));
+        let (worker_url, _) = scripted_worker(vec![once.clone(), once]).await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output =
+            tokio::time::timeout(Duration::from_secs(120), checkout.run(LINE, &[]).output())
+                .await
+                .expect("run ends")
+                .unwrap();
+        assert_ran_as_typed(&checkout, &output);
+        let why = format!(
+            "contextstream: {EXE} came as more than the {} bytes the service named; asking the \
+             service once more",
+            file.len()
+        );
+        assert!(
+            stderr_lines(&output).contains(&why),
+            "{:?}",
+            stderr_lines(&output)
+        );
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        assert!(checkout.kept().is_empty(), "{:?}", checkout.kept());
+    }
+
+    /// A stream the decoder cannot survive (a panic in it ends its process in a release build,
+    /// which aborts on a panic) ends as any stream that did not come whole: a line that says
+    /// why, the call once more, then the line here as typed, and nothing of it kept or run.
+    #[tokio::test]
+    async fn tests_here_runs_the_line_here_when_the_decoder_of_an_executable_dies() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let file = script("api", &tree_at, 3);
+        let once = [
+            vec![output("   Compiling api v0.1.0\n")],
+            sent(EXE, &file),
+            vec![built(&tree_at, &[&file])],
+        ]
+        .concat();
+        let (worker_url, _) = scripted_worker(vec![once.clone(), once]).await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout
+            .run(LINE, &[])
+            .env(DECODER_ABORTS, "1")
+            .output()
+            .await
+            .unwrap();
+        assert_ran_as_typed(&checkout, &output);
+        let lines = stderr_lines(&output);
+        assert!(
+            lines.iter().any(|line| line.contains(EXE)
+                && line.contains("decoder")
+                && line.ends_with("; asking the service once more")),
+            "{lines:?}"
+        );
+        // It was the decoder's process that ended so, and `run` says how.
+        let how = format!(
+            "the zstd stream of {EXE} was not decoded: its decoder ended with signal: 6 (SIGABRT)"
+        );
+        let said = |start: &str, end: &str| {
+            lines.iter().any(|line| {
+                line.strip_prefix(start)
+                    .and_then(|rest| rest.strip_prefix(how.as_str()))
+                    .is_some_and(|rest| rest.ends_with(end))
+            })
+        };
+        assert!(
+            said("contextstream: ", "; asking the service once more"),
+            "{lines:?}"
+        );
+        assert!(
+            said(
+                "contextstream: running it here instead (",
+                ", the second time too)"
+            ),
+            "{lines:?}"
+        );
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        assert!(checkout.kept().is_empty(), "{:?}", checkout.kept());
+    }
+
+    /// An executable of several megabytes, more than the pipes to and from its decoder hold at
+    /// once: its stream goes in while what it decodes to comes out, and the file verifies.
+    #[tokio::test]
+    async fn tests_here_takes_back_an_executable_larger_than_its_decoders_pipes() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        // The shell reads no further than `exit`: what follows only makes the file large, and
+        // packs to about half its size.
+        let mut file = script("api", &tree_at, 3);
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        while file.len() < 6 << 20 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            file.extend_from_slice(format!("# {state:016x}\n").as_bytes());
+        }
+        let frames = sent(EXE, &file);
+        assert!(frames.len() > 4, "{} frames", frames.len());
+        let (worker_url, _) =
+            scripted_worker(vec![[frames, vec![built(&tree_at, &[&file])]].concat()]).await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(3), "{:?}", stderr_lines(&output));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(&format!("api through={MARKER}")),
+            "{stdout}"
+        );
+        assert_eq!(checkout.kept(), [EXE]);
+        assert!(std::fs::read(checkout.folder().join(EXE)).unwrap() == file);
+    }
+
+    /// A stream that is no zstd: its decoder says so and ends, and `run` passes that on.
+    #[tokio::test]
+    async fn tests_here_says_why_the_stream_of_an_executable_was_not_decoded() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let file = script("api", &tree_at, 3);
+        let mut once = sent(EXE, &file);
+        once[1] = Act::Frame(b'A', b"no zstd at all".to_vec());
+        once.push(built(&tree_at, &[&file]));
+        let (worker_url, _) = scripted_worker(vec![once.clone(), once]).await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_ran_as_typed(&checkout, &output);
+        let lines = stderr_lines(&output);
+        let why = format!(
+            "contextstream: the zstd stream of {EXE} was not decoded: it is no zstd stream this \
+             client reads ("
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with(&why)
+                    && line.ends_with("; asking the service once more")),
+            "{lines:?}"
+        );
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        assert!(checkout.kept().is_empty(), "{:?}", checkout.kept());
+    }
+
+    /// The decoder itself, run for real: the stream on its input comes out decoded on its
+    /// output, a stream that is none ends it with a line that says why, and a panic in it (an
+    /// abort, in a release build) ends its own process and no other.
+    #[test]
+    fn the_decoder_helper_decodes_its_input_and_ends_alone_when_it_cannot() {
+        use std::io::Write;
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Stdio;
+        let decoded = |input: &[u8], aborts: bool| {
+            let mut helper = std::process::Command::new(BIN);
+            helper
+                .arg("__zstd-decode")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if aborts {
+                helper.env(DECODER_ABORTS, "1");
+            }
+            let mut helper = helper.spawn().unwrap();
+            // A helper that has ended takes no more of it.
+            let _ = helper.stdin.take().unwrap().write_all(input);
+            helper.wait_with_output().unwrap()
+        };
+        // Small enough to wait in the helper's pipes while its input is written.
+        let file = b"a test executable\n".repeat(2000);
+        let packed = ruzstd::encoding::compress_to_vec(
+            file.as_slice(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        let whole = decoded(&packed, false);
+        assert!(whole.status.success(), "{whole:?}");
+        assert!(whole.stdout == file);
+        assert!(whole.stderr.is_empty(), "{whole:?}");
+        let none = decoded(b"#!/bin/sh\nexit 0\n", false);
+        assert_eq!(none.status.code(), Some(1), "{none:?}");
+        assert!(none.stdout.is_empty(), "{none:?}");
+        let said = String::from_utf8_lossy(&none.stderr);
+        assert!(
+            said.starts_with("contextstream: it is no zstd stream this client reads ("),
+            "{said}"
+        );
+        let aborted = decoded(&packed, true);
+        assert_eq!(aborted.status.signal(), Some(6), "{aborted:?}");
+        assert!(aborted.stdout.is_empty(), "{aborted:?}");
+    }
+
+    /// One name for two executables: the second would take the first's place and run twice, a
+    /// green run in which the first one's tests never ran. Nothing of it is kept or run.
+    #[tokio::test]
+    async fn tests_here_runs_nothing_when_the_service_names_one_executable_twice() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let (first, second) = (script("first", &tree_at, 1), script("second", &tree_at, 0));
+        let once = [
+            sent(EXE, &first),
+            sent(EXE, &second),
+            vec![built(&tree_at, &[&first, &second])],
+        ]
+        .concat();
+        let (worker_url, _) = scripted_worker(vec![once.clone(), once]).await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_ran_as_typed(&checkout, &output);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.contains("first args=") && !stdout.contains("second args="),
+            "{stdout}"
+        );
+        let lines = stderr_lines(&output);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(EXE) && line.contains("twice")),
+            "{lines:?}"
+        );
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        assert!(checkout.kept().is_empty(), "{:?}", checkout.kept());
+    }
+
+    /// `target` is a link into the folder the tmpfs would go on: bound there, no executable
+    /// would be found. That is known before any of them runs.
+    #[tokio::test]
+    async fn tests_here_runs_the_line_here_when_binding_would_cover_the_take_back_folder() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.elsewhere();
+        let builds = std::fs::canonicalize(checkout.elsewhere.path())
+            .unwrap()
+            .join("builds");
+        std::fs::create_dir(&builds).unwrap();
+        std::os::unix::fs::symlink(&builds, checkout.cli.repo.path().join("target")).unwrap();
+        let file = script("api", &tree_at, 3);
+        let (worker_url, _) =
+            scripted_worker(vec![
+                [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat()
+            ])
+            .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_ran_as_typed(&checkout, &output);
+        let said = String::from_utf8_lossy(&output.stderr);
+        let folder = builds.join("take-back");
+        assert!(
+            said.contains(&format!(
+                "the take-back folder {} lies under",
+                folder.display()
+            )),
+            "{said}"
+        );
+    }
+
+    /// Where nothing ignores `target`, what take-back keeps there is still nothing git lists:
+    /// not for `git add -A`, and not for the snapshot of the next call.
+    #[tokio::test]
+    async fn tests_here_leaves_nothing_for_git_to_list_where_target_is_not_ignored() {
+        let mut checkout = Checkout::new();
+        std::fs::remove_file(checkout.cli.repo.path().join(".gitignore")).unwrap();
+        let tree_at = checkout.root();
+        let file = script("api", &tree_at, 3);
+        let (worker_url, _) =
+            scripted_worker(vec![
+                [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat()
+            ])
+            .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert_eq!(checkout.kept(), [EXE]);
+        let listed = std::process::Command::new("git")
+            .args(["status", "--porcelain", "--untracked-files=all", "--"])
+            .arg("target")
+            .current_dir(checkout.cli.repo.path())
+            .env("HOME", checkout.cli.home.path())
+            .output()
+            .unwrap();
+        assert!(listed.status.success(), "{listed:?}");
+        assert_eq!(String::from_utf8_lossy(&listed.stdout), "");
+    }
+
+    /// The helper itself, run for real: inside, the checkout is seen at the bound path, the
+    /// folder the tmpfs covers shows nothing else, and the user is itself; outside nothing
+    /// changed. Skipped where the kernel refuses user namespaces to this user.
+    #[test]
+    fn the_bound_path_helper_binds_the_checkout_for_its_own_process_only() {
+        if let Some(why) = namespaces_refused() {
+            eprintln!("skipped: user namespaces are refused here ({why})");
+            return;
+        }
+        let elsewhere = tempfile::tempdir().unwrap();
+        let elsewhere = std::fs::canonicalize(elsewhere.path()).unwrap();
+        std::fs::write(elsewhere.join("covered.txt"), b"covered").unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        let tree = std::fs::canonicalize(tree.path()).unwrap();
+        std::fs::write(tree.join("marker.txt"), MARKER).unwrap();
+        let at = elsewhere.join("at/family/tree");
+        let output = std::process::Command::new(BIN)
+            .arg("__bound-exec")
+            .arg("--at")
+            .arg(&at)
+            .arg("--tree")
+            .arg(&tree)
+            .arg("--cwd")
+            .arg(&tree)
+            .args(["--", "/bin/sh", "-c"])
+            .arg(format!(
+                "pwd; cat '{}/marker.txt'; echo; ls '{}'; id -u",
+                at.display(),
+                elsewhere.display()
+            ))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let uid = std::process::Command::new("id").arg("-u").output().unwrap();
+        let uid = String::from_utf8(uid.stdout).unwrap();
+        let shown = tree.display().to_string();
+        let seen = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            seen.lines().collect::<Vec<_>>(),
+            [shown.as_str(), MARKER, "at", uid.trim()]
+        );
+        assert!(!at.exists());
+        assert!(elsewhere.join("covered.txt").exists());
+    }
+
+    // ---- The client acknowledges what it takes, and the service sends one window ahead ---------
+
+    /// How long a worker that paces itself waits for an acknowledgement before it ends the call.
+    const STARVED: Duration = Duration::from_secs(20);
+    const MIB: u64 = 1 << 20;
+
+    /// What a worker that paces itself by the client's acknowledgements saw of one socket.
+    #[derive(Debug, Clone, Default)]
+    struct Paced {
+        hello: Value,
+        /// Each `take_ack` the client sent: the bytes it named, and the payload bytes of the `A`
+        /// frames this worker had sent by then.
+        acks: Vec<(u64, u64)>,
+        /// Each `artifact_end` sent after bytes: the payload bytes of the `A` frames sent by
+        /// then, and whether an acknowledgement came after it.
+        ends: Vec<(u64, bool)>,
+        /// Why the worker ended the call: the acknowledgement it waited for did not come.
+        starved: Option<&'static str>,
+        /// The worker read the end of the socket: what it saw of it is complete.
+        ended: bool,
+    }
+
+    /// Wait until `enough` holds of what the client acknowledged, the largest count it named and
+    /// how many acknowledgements it sent; false when it does not within [`STARVED`], or the
+    /// client is gone.
+    async fn acknowledged(
+        acked: &mut tokio::sync::watch::Receiver<(u64, usize)>,
+        enough: impl Fn((u64, usize)) -> bool,
+    ) -> bool {
+        let waited = async {
+            loop {
+                let state = *acked.borrow();
+                if enough(state) {
+                    return true;
+                }
+                if acked.changed().await.is_err() {
+                    return false;
+                }
+            }
+        };
+        tokio::time::timeout(STARVED, waited).await.unwrap_or(false)
+    }
+
+    /// One socket of a [`pacing_worker`].
+    async fn pace(
+        stream: tokio::net::TcpStream,
+        acts: Vec<Act>,
+        window: Option<u64>,
+        log: Arc<Mutex<Vec<Paced>>>,
+    ) {
+        let Ok(socket) = tokio_tungstenite::accept_async(stream).await else {
+            return;
+        };
+        let (mut sink, mut stream) = socket.split();
+        let mut buffer = FrameBuffer::default();
+        let mut received = Vec::new();
+        while received.len() < 2 {
+            let Some(Ok(Message::Binary(bytes))) = stream.next().await else {
+                return;
+            };
+            buffer.push(&bytes);
+            while let Some(frame) = buffer.next_frame().unwrap() {
+                received.push(frame);
+            }
+        }
+        let hello: Value = serde_json::from_slice(&received[0].1).unwrap();
+        assert_eq!(received[1].0, b'D', "the pack is sent as always");
+        let index = {
+            let mut log = log.lock().unwrap();
+            log.push(Paced {
+                hello,
+                ..Paced::default()
+            });
+            log.len() - 1
+        };
+        let sent = Arc::new(AtomicU64::new(0));
+        let (told, mut acked) = tokio::sync::watch::channel((0_u64, 0_usize));
+        // What the client sends while the frames go out: its acknowledgements are noted as
+        // they come, each with what had been sent by then.
+        let reader = tokio::spawn({
+            let (log, sent) = (log.clone(), sent.clone());
+            async move {
+                while let Some(Ok(message)) = stream.next().await {
+                    let Message::Binary(bytes) = message else {
+                        continue;
+                    };
+                    buffer.push(&bytes);
+                    while let Some((kind, payload)) = buffer.next_frame().unwrap() {
+                        let frame: Value = if kind == b'J' {
+                            serde_json::from_slice(&payload).unwrap_or_default()
+                        } else {
+                            Value::Null
+                        };
+                        if frame["type"] != "take_ack" {
+                            continue;
+                        }
+                        let received = frame["received"].as_u64().expect("a count of bytes");
+                        log.lock().unwrap()[index]
+                            .acks
+                            .push((received, sent.load(Ordering::SeqCst)));
+                        told.send_modify(|(most, count)| {
+                            *most = (*most).max(received);
+                            *count += 1;
+                        });
+                    }
+                }
+                log.lock().unwrap()[index].ended = true;
+            }
+        });
+        let mut starved = None;
+        // The payload bytes of the `A` frames sent since the last `artifact_end`.
+        let mut of_this_file = 0_u64;
+        for act in acts {
+            let Act::Frame(kind, payload) = act else {
+                // A cut: the connection ends with no closing frame.
+                reader.abort();
+                return;
+            };
+            let frame: Value = if kind == b'J' {
+                serde_json::from_slice(&payload).unwrap_or_default()
+            } else {
+                Value::Null
+            };
+            let ends_a_file = frame["type"] == "artifact_end" && of_this_file > 0;
+            let total = sent.load(Ordering::SeqCst);
+            if kind == b'A' {
+                // An `A` frame goes out only while less than one window is unacknowledged.
+                if let Some(window) = window {
+                    let open = |(most, _): (u64, usize)| total.saturating_sub(most) < window;
+                    if !acknowledged(&mut acked, open).await {
+                        starved = Some("the window stayed full");
+                        break;
+                    }
+                }
+                sent.fetch_add(payload.len() as u64, Ordering::SeqCst);
+                of_this_file += payload.len() as u64;
+            }
+            if ends_a_file && !acknowledged(&mut acked, |(most, _)| most >= total).await {
+                starved = Some("the bytes of a file were not all acknowledged");
+                break;
+            }
+            let before = acked.borrow().1;
+            if sink
+                .send(Message::binary(encode_frame(kind, &payload)))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            if ends_a_file {
+                let after = acknowledged(&mut acked, |(_, count)| count > before).await;
+                log.lock().unwrap()[index].ends.push((total, after));
+                if !after {
+                    starved = Some("no acknowledgement came after the end of a file");
+                    break;
+                }
+                of_this_file = 0;
+            }
+        }
+        if let Some(why) = starved {
+            // As the service ends a call whose client stopped acknowledging: no result.
+            log.lock().unwrap()[index].starved = Some(why);
+            let _ = sink.close().await;
+        }
+        // Hold the socket until the client ends it.
+        let _ = reader.await;
+    }
+
+    /// A worker that paces itself as the service does: each socket gets its own acts, in the
+    /// order the sockets are opened, and what the client sends meanwhile is read. Before the
+    /// `artifact_end` of a file whose bytes it sent, it waits until the client has acknowledged
+    /// all of them, and after it for one acknowledgement more. With a `window`, an `A` frame goes
+    /// out only while fewer payload bytes than that are sent and not acknowledged. An
+    /// acknowledgement that does not come within [`STARVED`] ends the call with no result.
+    async fn pacing_worker(
+        scripts: Vec<Vec<Act>>,
+        window: Option<u64>,
+    ) -> (String, Arc<Mutex<Vec<Paced>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let mut scripts = scripts.into_iter();
+            while let Ok((stream, _)) = listener.accept().await {
+                let acts = scripts.next().unwrap_or_default();
+                tokio::spawn(pace(stream, acts, window, log.clone()));
+            }
+        });
+        (url, seen)
+    }
+
+    /// What the worker saw of its sockets, once it read the end of the first `sockets` of them
+    /// (a minute at most: it notes the end on a task of its own).
+    async fn paced(seen: &Mutex<Vec<Paced>>, sockets: usize) -> Vec<Paced> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let now = seen.lock().unwrap().clone();
+            let ended = now.len() >= sockets && now.iter().take(sockets).all(|socket| socket.ended);
+            if ended || Instant::now() >= deadline {
+                return now;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A test executable of `bytes` bytes that pack to nearly as many. The shell reads no further
+    /// than its `exit`; what follows is one comment line of bytes zstd cannot make much smaller.
+    fn large(label: &str, tree_at: &Path, exit: i32, bytes: usize) -> Vec<u8> {
+        let mut file = script(label, tree_at, exit);
+        file.push(b'#');
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        while file.len() < bytes {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            file.extend(state.to_le_bytes().map(|byte| byte | 0x80));
+        }
+        file.truncate(bytes);
+        file
+    }
+
+    /// The payload bytes of the `A` frames among `acts`.
+    fn travelling(acts: &[Act]) -> u64 {
+        acts.iter()
+            .map(|act| match act {
+                Act::Frame(b'A', payload) => payload.len() as u64,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// The acknowledgements of one socket: each names all that was taken so far and no more
+    /// than had been sent by then, one comes for every 4 MiB at least, and the last names `all`.
+    fn assert_acknowledged(socket: &Paced, all: u64) {
+        assert_eq!(socket.starved, None, "{:?}", socket.acks);
+        let mut last = 0;
+        for (received, sent) in &socket.acks {
+            assert!(*received >= last, "the count only grows: {:?}", socket.acks);
+            assert!(
+                received <= sent,
+                "no more is named than was sent: {:?}",
+                socket.acks
+            );
+            assert!(
+                received - last <= 4 * MIB,
+                "one comes for every 4 MiB at least: {:?}",
+                socket.acks
+            );
+            last = *received;
+        }
+        assert_eq!(last, all, "{:?}", socket.acks);
+    }
+
+    /// The hello says that this client acknowledges. While two executables come back, the
+    /// first of several mebibytes, the service is told what was taken as it is taken: the count
+    /// is of the call, so the second executable's goes on from the first's, and one
+    /// acknowledgement follows the end of each.
+    #[tokio::test]
+    async fn tests_here_acknowledges_what_it_takes_of_the_executables_as_they_come() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let first = large("first", &tree_at, 0, 6 << 20);
+        let second = large("second", &tree_at, 3, 3 << 19);
+        let one = sent("api-1111111111111111", &first);
+        let two = sent("api_two-2222222222222222", &second);
+        let (of_one, of_two) = (travelling(&one), travelling(&two));
+        assert!(of_one > 4 * MIB, "{of_one} bytes travel");
+        let (worker_url, seen) = pacing_worker(
+            vec![[one, two, vec![built(&tree_at, &[&first, &second])]].concat()],
+            None,
+        )
+        .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(3), "{:?}", stderr_lines(&output));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("first args=--exact one"), "{stdout}");
+        assert!(stdout.contains("second args=--exact one"), "{stdout}");
+        let seen = paced(&seen, 1).await;
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].hello["take"]["ack"], 1, "{}", seen[0].hello["take"]);
+        assert_acknowledged(&seen[0], of_one + of_two);
+        assert_eq!(seen[0].ends, [(of_one, true), (of_one + of_two, true)]);
+    }
+
+    /// A service that sends no further than one mebibyte ahead of what was acknowledged sends
+    /// a file of several to its end: the client does not wait for the end of a file to say what
+    /// it has taken of it.
+    #[tokio::test]
+    async fn tests_here_acknowledges_before_the_end_of_a_file_so_a_service_that_waits_goes_on() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let file = large("api", &tree_at, 3, 6 << 20);
+        let frames = sent(EXE, &file);
+        let travels = travelling(&frames);
+        assert!(travels > 4 * MIB, "{travels} bytes travel");
+        let (worker_url, seen) = pacing_worker(
+            vec![[frames, vec![built(&tree_at, &[&file])]].concat()],
+            Some(MIB),
+        )
+        .await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(3), "{:?}", stderr_lines(&output));
+        assert_eq!(bodies.lock().unwrap().len(), 1, "one call was enough");
+        assert!(std::fs::read(checkout.folder().join(EXE)).unwrap() == file);
+        let seen = paced(&seen, 1).await;
+        assert_eq!(seen.len(), 1);
+        assert_acknowledged(&seen[0], travels);
+    }
+
+    /// An executable that is here already sends no byte, and nothing is acknowledged for it.
+    #[tokio::test]
+    async fn tests_here_acknowledges_nothing_for_an_executable_that_is_here_already() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let file = script("api", &tree_at, 0);
+        let whole = sent(EXE, &file);
+        let travels = travelling(&whole);
+        let (worker_url, seen) = pacing_worker(
+            vec![
+                [whole, vec![built(&tree_at, &[&file])]].concat(),
+                [same(EXE, &file), vec![built(&tree_at, &[&file])]].concat(),
+            ],
+            None,
+        )
+        .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        for _ in 0..2 {
+            let output = checkout.run(LINE, &[]).output().await.unwrap();
+            assert_eq!(output.status.code(), Some(0), "{:?}", stderr_lines(&output));
+        }
+        let seen = paced(&seen, 2).await;
+        assert_eq!(seen.len(), 2);
+        assert_acknowledged(&seen[0], travels);
+        assert_eq!(seen[1].hello["take"]["ack"], 1, "{}", seen[1].hello["take"]);
+        assert_eq!(seen[1].hello["take"]["have"], json!({EXE: sha256(&file)}));
+        assert!(seen[1].ended, "the second call was read to its end");
+        assert!(
+            seen[1].acks.is_empty(),
+            "nothing came, so nothing is acknowledged: {:?}",
+            seen[1].acks
+        );
+    }
+
+    /// The call made once more counts from nothing: what the first call took is not named to
+    /// the second, which has sent none of it.
+    #[tokio::test]
+    async fn tests_here_counts_from_nothing_when_the_call_is_made_once_more() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let file = large("api", &tree_at, 3, 2 << 20);
+        let wrong = frames_of(EXE, &file, &sha256(b"another file"), 512 << 10);
+        let right = sent(EXE, &file);
+        let travels = travelling(&right);
+        assert!(travels > MIB, "{travels} bytes travel");
+        let (worker_url, seen) = pacing_worker(
+            vec![
+                [wrong, vec![built(&tree_at, &[&file])]].concat(),
+                [right, vec![built(&tree_at, &[&file])]].concat(),
+            ],
+            None,
+        )
+        .await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout.run(LINE, &[]).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(3), "{:?}", stderr_lines(&output));
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        let seen = paced(&seen, 2).await;
+        assert_eq!(seen.len(), 2);
+        // Each call's count is its own: the second names no more than the second sent.
+        assert_acknowledged(&seen[0], travels);
+        assert_acknowledged(&seen[1], travels);
+    }
 }

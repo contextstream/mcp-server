@@ -13,7 +13,8 @@
 //! and deleted tracked files. Untracked `node_modules` folders anywhere and a
 //! root `target` folder that is Cargo's (it holds `CACHEDIR.TAG`) are left out
 //! even when nothing ignores them: they are installs and build output, not
-//! the person's work.
+//! the person's work. So is `target/take-back`, where `contextstream-mcp run
+//! --tests-here` keeps the test executables a service sent back.
 //!
 //! What a snapshot never does:
 //! - It does not write to the repository. New blobs and trees go into a
@@ -433,6 +434,9 @@ fn left_to_the_service(repo: &Path) -> Vec<String> {
     if repo.join("target").join("CACHEDIR.TAG").is_file() {
         specs.push(":(exclude,glob)target/**".to_string());
     }
+    // The test executables `run --tests-here` took back, where nothing was built here (no
+    // `CACHEDIR.TAG`) and nothing ignores `target`: they came from the service, and are large.
+    specs.push(":(exclude,glob)target/take-back/**".to_string());
     let mut venvs = BTreeSet::new();
     if let Ok(entries) = std::fs::read_dir(repo) {
         for entry in entries.flatten() {

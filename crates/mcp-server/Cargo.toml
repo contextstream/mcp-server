@@ -82,6 +82,12 @@ tikv-jemallocator = "0.7"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# `run --tests-here` reads the zstd stream of each test executable it takes back. A decoder in
+# Rust alone (no C to build for every target); its frame checksum is not read, as the file's own
+# sha256 is checked.
+[target.'cfg(target_os = "linux")'.dependencies]
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
 

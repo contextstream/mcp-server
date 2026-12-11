@@ -416,7 +416,7 @@ async fn a_call_sends_its_hello_and_pack_answers_needs_and_returns_the_result() 
         assert_eq!(kind, b'D');
         assert_eq!(&pack[..4], b"PACK", "the first pack is a git pack");
         worker
-            .send_json(json!({"type": "info", "text": "accepted"}))
+            .send_json(json!({"type": "info", "text": "accepted by host-1", "accepted": true}))
             .await;
         // It asks for the base listing, then for the blob of a file it lacks.
         worker
@@ -822,7 +822,7 @@ async fn stage_progress_info_frames_parse_into_stage_progress_events() {
         worker.recv().await.unwrap();
         worker.recv().await.unwrap();
         worker
-            .send_json(json!({"type": "info", "text": "accepted by host-1"}))
+            .send_json(json!({"type": "info", "text": "accepted by host-1", "accepted": true}))
             .await;
         worker
             .send_json(json!({
@@ -881,6 +881,85 @@ async fn stage_progress_info_frames_parse_into_stage_progress_events() {
             Event::Heartbeat,
             Event::Heartbeat,
         ]
+    );
+}
+
+/// An `info` frame that is only its text is the service's word for the person, and is passed
+/// on as one plain line. One that carries anything besides is its word to this client: a
+/// heartbeat or a stage as before, whatever its text.
+#[tokio::test]
+async fn an_info_frame_that_is_only_its_text_is_passed_on_and_no_other() {
+    let repo = changed_repo(0);
+    let snapshot = CheckoutSnapshot::capture(repo.path()).await.unwrap();
+    let hello = hello_for(&snapshot).await;
+    let (client, mut worker) = pair().await;
+    let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let service = tokio::spawn(async move {
+        worker.recv().await.unwrap();
+        worker.recv().await.unwrap();
+        for frame in [
+            // For this client, as the service sends them.
+            json!({"text": "gateway timings", "gateway_timings_ms": {"admission": 3}}),
+            json!({"text": "accepted by host-1", "accepted": true}),
+            json!({"text": "this run is kept for a minute if its stream breaks", "kept": true}),
+            json!({"text": "still working (20 s)", "beat": true}),
+            json!({"text": "joined the run in progress", "joined": true, "have": 0}),
+            json!({"text": "a field of a newer service", "level": "debug"}),
+            json!({"stage": "cargo test", "step": 1, "total": 2, "message": "Step 1/2",
+                "text": "a stage is a stage"}),
+            // For the person.
+            json!({"text": "this machine lacks libpq.so.5, which the tests need"}),
+            json!({"text": " the install failed (exit 1):\n\u{1b}[31mnpm\tERR!\u{202e} \0E404\r\n"}),
+            json!({"text": "é".repeat(INFO_TEXT_MAX + 100)}),
+            // Nothing to say: a text that is not one, and one with nothing to show.
+            json!({"text": 7}),
+            json!({"text": " \u{1b}\n"}),
+            json!({}),
+        ] {
+            let (kind, payload) = info(frame);
+            worker.send(kind, &payload).await;
+        }
+        worker
+            .send_json(json!({"type": "result", "ran": true, "exit": 0}))
+            .await;
+    });
+    exchange(client, &hello, &snapshot, Duration::from_secs(30), events)
+        .await
+        .unwrap();
+    service.await.unwrap();
+    let mut got = Vec::new();
+    while let Ok(event) = seen.try_recv() {
+        got.push(event);
+    }
+    let stage = Event::StageProgress {
+        stage: "cargo test".to_string(),
+        step: 1,
+        total: 2,
+        message: Some("Step 1/2".to_string()),
+    };
+    let beat = || Event::Heartbeat;
+    assert_eq!(
+        got,
+        vec![
+            beat(),
+            beat(),
+            beat(),
+            beat(),
+            beat(),
+            beat(),
+            stage,
+            Event::Info("this machine lacks libpq.so.5, which the tests need".to_string()),
+            Event::Info("the install failed (exit 1): [31mnpm ERR! E404".to_string()),
+            Event::Info("é".repeat(INFO_TEXT_MAX)),
+            beat(),
+            beat(),
+            beat(),
+        ]
+    );
+    // The text every other caller bounds is bounded as it was.
+    assert_eq!(
+        display_text(&"é".repeat(INFO_TEXT_MAX)).map(|text| text.chars().count()),
+        Some(300)
     );
 }
 
@@ -1001,7 +1080,7 @@ async fn a_call_without_a_key_sends_none_and_a_run_with_one_counts_what_it_holds
             .send_json(json!({"type": "info", "text": "gateway timings", "gateway_timings_ms": {"admission": 3}}))
             .await;
         let run = [
-            info(json!({"text": "accepted"})),
+            info(json!({"text": "accepted by host-1", "accepted": true})),
             kept_frame(),
             (b'O', b"some output".to_vec()),
             (b'A', b"an artifact".to_vec()),
@@ -1056,9 +1135,262 @@ async fn a_call_without_a_key_sends_none_and_a_run_with_one_counts_what_it_holds
             Event::Heartbeat,
             Event::Heartbeat,
             Event::Heartbeat,
-            Event::Output(b"some output".to_vec())
+            Event::Output(b"some output".to_vec()),
+            Event::ArtifactData(b"an artifact".to_vec())
         ]
     );
+}
+
+/// A run that takes files back (`contextstream-mcp run --tests-here`): the
+/// `artifact` and `artifact_end` frames, and the `A` frames of the file
+/// between them, are passed on as they came, in order with the output.
+#[tokio::test]
+async fn the_files_a_run_sends_back_are_passed_on_in_order() {
+    let repo = changed_repo(0);
+    let snapshot = CheckoutSnapshot::capture(repo.path()).await.unwrap();
+    let hello = hello_for(&snapshot).await;
+    let (client, mut worker) = pair().await;
+    let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let artifact = json!({"type": "artifact", "take": true, "path": "target/debug/deps/api-1",
+        "name": "api-1", "package": "", "target": "api", "kind": "lib", "bytes": 7,
+        "sha256": "00", "encoding": "zstd"});
+    let end = json!({"type": "artifact_end", "path": "target/debug/deps/api-1", "compressed": 7});
+    let service = tokio::spawn({
+        let (artifact, end) = (artifact.clone(), end.clone());
+        async move {
+            worker.recv().await.unwrap();
+            worker.recv().await.unwrap();
+            worker.send(b'O', b"   Compiling api\n").await;
+            worker.send_json(artifact).await;
+            worker.send(b'A', b"abc").await;
+            worker.send(b'A', b"defg").await;
+            worker.send_json(end).await;
+            worker
+                .send_json(json!({"type": "result", "ran": true, "exit": 0}))
+                .await;
+        }
+    });
+    let result = exchange(client, &hello, &snapshot, Duration::from_secs(30), events)
+        .await
+        .unwrap();
+    assert_eq!(result["exit"], 0);
+    service.await.unwrap();
+    let mut got = Vec::new();
+    while let Ok(event) = seen.try_recv() {
+        got.push(event);
+    }
+    assert_eq!(
+        got,
+        vec![
+            Event::Output(b"   Compiling api\n".to_vec()),
+            Event::Artifact(artifact),
+            Event::ArtifactData(b"abc".to_vec()),
+            Event::ArtifactData(b"defg".to_vec()),
+            Event::Artifact(end),
+        ]
+    );
+}
+
+/// The client puts what a call asks to take back into the request it was
+/// given (`take`); the hello carries it as it is, and only as an object.
+#[test]
+fn the_hello_carries_what_the_call_asks_to_take_back() {
+    let take = json!({"kind": "cargo-test-executables",
+        "host": {"triple": "x86_64-unknown-linux-gnu", "glibc": "2.39"},
+        "have": {"api-1": "ab"}});
+    let mut asking = request();
+    asking["take"] = take.clone();
+    let asked = hello(&asking, Map::new(), Map::new(), Delivery::Streamed).unwrap();
+    assert_eq!(asked["take"], take);
+    asking["take"] = json!("cargo-test-executables");
+    let odd = hello(&asking, Map::new(), Map::new(), Delivery::Streamed).unwrap();
+    assert!(odd.get("take").is_none(), "{odd}");
+    let plain = hello(&request(), Map::new(), Map::new(), Delivery::Streamed).unwrap();
+    assert!(plain.get("take").is_none(), "{plain}");
+}
+
+/// A run that takes files back says what it has taken of them, and the service is told as it
+/// is said, on the call's own socket: a `take_ack` frame for each count larger than the last,
+/// and one more for a count said at the end of a file. A call that comes back for the run
+/// goes on telling it.
+#[tokio::test]
+async fn what_a_run_says_it_has_taken_is_sent_to_the_service_as_it_is_said() {
+    let repo = changed_repo(0);
+    let snapshot = CheckoutSnapshot::capture(repo.path()).await.unwrap();
+    let hello = hello_for(&snapshot).await;
+    let (events, _seen) = tokio::sync::mpsc::unbounded_channel();
+    let (acknowledger, acknowledged) = acknowledgements();
+    let mut run = Run::new(Stop::never());
+    run.acknowledge(acknowledged);
+    let ack = |received: u64| json!({"type": "take_ack", "received": received});
+    async fn told(worker: &mut Worker, frames: usize) -> Vec<Value> {
+        let mut got = Vec::new();
+        for _ in 0..frames {
+            let (kind, payload) = worker.recv().await.expect("an acknowledgement");
+            assert_eq!(kind, b'J');
+            got.push(serde_json::from_slice(&payload).unwrap());
+        }
+        got
+    }
+
+    // The first call: after the hello and the pack, each count as it is said. One that is no
+    // larger than the last is not sent again, unless it is said at the end of a file.
+    let (client, mut worker) = pair().await;
+    let service = tokio::spawn({
+        let acknowledger = acknowledger.clone();
+        async move {
+            let (kind, _) = worker.recv().await.unwrap();
+            assert_eq!(kind, b'J');
+            let (kind, _) = worker.recv().await.unwrap();
+            assert_eq!(kind, b'D');
+            worker.send_all(&[kept_frame()]).await;
+            acknowledger.taken(5);
+            acknowledger.taken(5);
+            acknowledger.taken(3);
+            acknowledger.taken_at_end(5);
+            acknowledger.taken(9);
+            let got = told(&mut worker, 3).await;
+            // The stream is cut.
+            drop(worker);
+            got
+        }
+    });
+    let pack = snapshot.initial_pack().await.unwrap();
+    let error = exchange_run(
+        client,
+        &hello,
+        pack.clone(),
+        &snapshot,
+        Duration::from_secs(30),
+        events.clone(),
+        &mut run,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, ExchangeError::Ended), "{error}");
+    assert_eq!(service.await.unwrap(), [ack(5), ack(5), ack(9)]);
+
+    // The call that comes back: the last count the run said is said again first (the service
+    // may never have had it), then what is said from here on, and the socket ends with nothing
+    // else sent.
+    run.join_next();
+    let (client, mut worker) = pair().await;
+    let service = tokio::spawn(async move {
+        let (_, payload) = worker.recv().await.unwrap();
+        let back: Value = serde_json::from_slice(&payload).unwrap();
+        worker.recv().await.unwrap();
+        worker
+            .send_json(json!({"type": "info", "joined": true, "have": back["have"],
+                "text": "joined the run in progress"}))
+            .await;
+        acknowledger.taken(12);
+        acknowledger.taken_at_end(12);
+        let got = told(&mut worker, 3).await;
+        worker
+            .send_json(json!({"type": "result", "ran": true, "exit": 0}))
+            .await;
+        (got, worker.recv().await)
+    });
+    let result = exchange_run(
+        client,
+        &hello,
+        pack,
+        &snapshot,
+        Duration::from_secs(30),
+        events,
+        &mut run,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["exit"], 0);
+    assert_eq!(
+        service.await.unwrap(),
+        (vec![ack(9), ack(12), ack(12)], None)
+    );
+}
+
+/// A count the run's last call took from the caller and sent, but that never reached the
+/// service (the socket broke under it, or the gateway's did), is said again first by the call
+/// that comes back for the run. A caller that has taken all it was sent has nothing new to say,
+/// and a service whose window that count would open would otherwise wait for it until its own
+/// wait ran out, and end the run.
+#[tokio::test]
+async fn a_call_that_comes_back_for_the_run_says_again_the_last_count_before_anything_new() {
+    let repo = changed_repo(0);
+    let snapshot = CheckoutSnapshot::capture(repo.path()).await.unwrap();
+    let hello = hello_for(&snapshot).await;
+    let (events, _seen) = tokio::sync::mpsc::unbounded_channel();
+    let (acknowledger, acknowledged) = acknowledgements();
+    let mut run = Run::new(Stop::never());
+    run.acknowledge(acknowledged);
+
+    // The first call: the caller says 7, the client sends it, and the stream is cut with it.
+    let (client, mut worker) = pair().await;
+    let service = tokio::spawn({
+        let acknowledger = acknowledger.clone();
+        async move {
+            worker.recv().await.unwrap();
+            worker.recv().await.unwrap();
+            worker.send_all(&[kept_frame()]).await;
+            acknowledger.taken(7);
+            let sent = worker.recv().await.expect("the count went");
+            drop(worker);
+            sent
+        }
+    });
+    let pack = snapshot.initial_pack().await.unwrap();
+    let error = exchange_run(
+        client,
+        &hello,
+        pack.clone(),
+        &snapshot,
+        Duration::from_secs(30),
+        events.clone(),
+        &mut run,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, ExchangeError::Ended), "{error}");
+    let (kind, payload) = service.await.unwrap();
+    assert_eq!(kind, b'J');
+    let ack = |received: u64| json!({"type": "take_ack", "received": received});
+    assert_eq!(serde_json::from_slice::<Value>(&payload).unwrap(), ack(7));
+
+    // The call that comes back: the caller says nothing new, and the service is told 7 again.
+    run.join_next();
+    let (client, mut worker) = pair().await;
+    let service = tokio::spawn(async move {
+        let (_, payload) = worker.recv().await.unwrap();
+        let back: Value = serde_json::from_slice(&payload).unwrap();
+        worker.recv().await.unwrap();
+        worker
+            .send_json(json!({"type": "info", "joined": true, "have": back["have"],
+                "text": "joined the run in progress"}))
+            .await;
+        let again = tokio::time::timeout(Duration::from_secs(5), worker.recv()).await;
+        worker
+            .send_json(json!({"type": "result", "ran": true, "exit": 0}))
+            .await;
+        again.ok().flatten()
+    });
+    let result = exchange_run(
+        client,
+        &hello,
+        pack,
+        &snapshot,
+        Duration::from_secs(30),
+        events,
+        &mut run,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["exit"], 0);
+    let again = service
+        .await
+        .unwrap()
+        .map(|(kind, payload)| (kind, serde_json::from_slice::<Value>(&payload).unwrap()));
+    assert_eq!(again, Some((b'J', ack(7))), "the last count, said again");
+    drop(acknowledger);
 }
 
 #[tokio::test]

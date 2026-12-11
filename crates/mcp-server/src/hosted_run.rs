@@ -36,12 +36,16 @@ use mcp_client::frames::{self, Delivery, Event};
 use mcp_client::ContextStreamClient;
 use mcp_session::SessionManager;
 use mcp_tools::domains::hosted_tools::{
-    begin_snapshot, call_api, command_hints_for_run, drive_run, format_diagnostic_report,
-    stream_call, Attachment, CallRefusal, Driven, HostedTool, NoResult, Transport, ADD_CREDITS,
-    CREDIT_MESSAGE,
+    begin_snapshot, call_api, command_hints_for_run, drive_run_acknowledging,
+    format_diagnostic_report, stream_call, Attachment, CallRefusal, Driven, HostedTool, NoResult,
+    Transport, ADD_CREDITS, CREDIT_MESSAGE,
 };
 use mcp_types::tool::ContentItem;
 use serde_json::Value;
+
+mod take_back;
+use take_back::TakeBack;
+pub use take_back::{helper_if_asked, run_tests_here};
 
 /// How long a command will wait to discover the caller's hosted tools.
 const HINTS_BUDGET: Duration = Duration::from_millis(1500);
@@ -137,6 +141,38 @@ fn write_stderr_line(line: &str) {
     let _ = stderr.flush();
 }
 
+/// The most lines of what the service says for the person that one call shows.
+const SAID_MOST: usize = 20;
+
+/// What the service said for the person in one call ([`Event::Info`]), as `run` shows it: each
+/// text once, [`SAID_MOST`] of them at most, then one line that says the rest is left out.
+#[derive(Debug, Default)]
+struct Said {
+    shown: Vec<String>,
+    left_out: bool,
+}
+
+impl Said {
+    /// The line to write for `text`, when one is written for it.
+    fn line(&mut self, text: String) -> Option<String> {
+        if self.shown.contains(&text) {
+            return None;
+        }
+        if self.shown.len() >= SAID_MOST {
+            let first = !std::mem::replace(&mut self.left_out, true);
+            return first.then(|| {
+                format!(
+                    "contextstream: the service said more than these {SAID_MOST} lines, and \
+                     the rest is left out"
+                )
+            });
+        }
+        let line = format!("contextstream: {text}");
+        self.shown.push(text);
+        Some(line)
+    }
+}
+
 /// Run `command` and return the process's exit status.
 pub async fn run(tool: Option<String>, command: String) -> i32 {
     run_with_verbosity(tool, command, false).await
@@ -158,8 +194,36 @@ pub async fn run_with_verbosity(tool: Option<String>, command: String, verbose: 
         return run_here_timed(&command, &cwd);
     }
     let started = Instant::now();
-    let (remote, hosted_output_shown) =
-        try_remote(tool.as_deref(), &command, &mut wrappers, &cwd, verbose).await;
+    let (remote, hosted_output_shown) = try_remote(
+        tool.as_deref(),
+        &command,
+        &mut wrappers,
+        &cwd,
+        verbose,
+        None,
+    )
+    .await;
+    conclude(
+        remote,
+        hosted_output_shown,
+        command,
+        cwd,
+        &wrappers,
+        started,
+    )
+}
+
+/// End `run` as its try on the service came out: the command's own status, its receipt and its
+/// last line. The command runs here when the service did not run it. `wrappers` are the local
+/// queue wrappers that apply to the line, as [`try_remote`] left them.
+fn conclude(
+    remote: Remote,
+    hosted_output_shown: bool,
+    command: String,
+    cwd: PathBuf,
+    wrappers: &[String],
+    started: Instant,
+) -> i32 {
     match remote {
         Remote::Ran(status, said, receipt) => {
             if let Some(mut receipt) = receipt {
@@ -175,7 +239,7 @@ pub async fn run_with_verbosity(tool: Option<String>, command: String, verbose: 
             status
         }
         Remote::OutOfCredits => {
-            if let Some(program) = missing_program(&command, &wrappers) {
+            if let Some(program) = missing_program(&command, wrappers) {
                 let reason = format!("{CREDIT_MESSAGE} {ADD_CREDITS}");
                 return not_run_here(&command, &cwd, &reason, &program, false);
             }
@@ -193,7 +257,7 @@ pub async fn run_with_verbosity(tool: Option<String>, command: String, verbose: 
         Remote::Here(Some(declined)) => {
             // A program it needs that is not installed here would end it with
             // the shell's 127, which reads as a broken build: nothing runs.
-            if let Some(program) = missing_program(&command, &wrappers) {
+            if let Some(program) = missing_program(&command, wrappers) {
                 return not_run_here(
                     &command,
                     &cwd,
@@ -357,6 +421,7 @@ fn stop_on_signal() -> frames::Stop {
             while REMOTE_IN_FLIGHT.load(Ordering::SeqCst) && asked.elapsed() < STOP_GRACE {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
+            take_back::pass_on(signal);
             end_by_signal(signal)
         });
     };
@@ -527,16 +592,18 @@ fn out_of_credits_line() -> String {
 /// output was already written when it was not used.
 /// Ask the service to run `command`. `wrappers` is left as the local queue
 /// wrappers that apply to the line: without its own program where a tool's
-/// hints take it as typed.
+/// hints take it as typed. `take` is given for a call that takes the test
+/// executables back (`run --tests-here`).
 async fn try_remote(
     tool: Option<&str>,
     command: &str,
     wrappers: &mut Vec<String>,
     cwd: &Path,
     verbose: bool,
+    take: Option<&mut dyn TakeBack>,
 ) -> (Remote, bool) {
     let mut wrote = false;
-    let remote = try_remote_inner(tool, command, wrappers, cwd, verbose, &mut wrote).await;
+    let remote = try_remote_inner(tool, command, wrappers, cwd, verbose, take, &mut wrote).await;
     let shown = wrote && matches!(remote, Remote::Here(_));
     (remote, shown)
 }
@@ -547,6 +614,7 @@ async fn try_remote_inner(
     wrappers: &mut Vec<String>,
     cwd: &Path,
     verbose: bool,
+    mut take: Option<&mut dyn TakeBack>,
     wrote_output: &mut bool,
 ) -> Remote {
     if command_hints::off_in_env() || command_hints::off_in_command(command) {
@@ -639,6 +707,17 @@ async fn try_remote_inner(
             )));
         }
     };
+    // A call that takes the test executables back asks for them only where the account may, and
+    // every hello of its run asks the same, a call that comes back for the run too.
+    let mut data = data;
+    if let Some(take) = take.as_deref_mut() {
+        if let Err(reason) = take.prepare(&mut data) {
+            return Remote::Here(Some(Declined::for_now(reason)));
+        }
+    }
+    let take_again = take.as_deref().map(|take| take.request());
+    // What such a call takes of the executables is said to the service as it is taken.
+    let acknowledged = take.as_deref().map(|take| take.acknowledged());
     if verbose {
         if let Some(id) = ["/call/id", "/stream/request/id"]
             .into_iter()
@@ -667,6 +746,7 @@ async fn try_remote_inner(
     let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
     let writer = async {
         let mut wrote = false;
+        let mut said = Said::default();
         let stdout = std::io::stdout();
         while let Some(event) = inbox.recv().await {
             match event {
@@ -683,7 +763,19 @@ async fn try_remote_inner(
                 }
                 // The stream broke and the run is being joined again: one line, where the output stopped.
                 Event::Notice(text) => write_stderr_line(&format!("contextstream: {text}")),
-                _ => {}
+                // What the service says for the person and is no part of the output: a line of
+                // `run`'s own, where it came.
+                Event::Info(text) => {
+                    if let Some(line) = said.line(text) {
+                        write_stderr_line(&line);
+                    }
+                }
+                // The files a call takes back, and the rest the receiver has no use for.
+                event => {
+                    if let Some(take) = take.as_deref_mut() {
+                        take.receive(event);
+                    }
+                }
             }
         }
         wrote
@@ -692,15 +784,32 @@ async fn try_remote_inner(
     let call_again = || async {
         call_api(&client, &session, &tool, &arguments, Some(checkout.clone()))
             .await
+            .map(|mut again| {
+                if let Some(take) = &take_again {
+                    take_back::ask_in(&mut again, take);
+                }
+                again
+            })
             .map_err(|refusal| refusal.reason())
     };
     let stop = stop_on_signal();
     let (result, wrote) = tokio::join!(
-        drive_run(&call, &snapshot, DELIVERY, events, stop, call_again),
+        drive_run_acknowledging(
+            &call,
+            &snapshot,
+            DELIVERY,
+            events,
+            stop,
+            acknowledged,
+            call_again,
+        ),
         writer
     );
     REMOTE_IN_FLIGHT.store(false, Ordering::SeqCst);
     *wrote_output = wrote;
+    if let Some(take) = take {
+        take.ended(&result, wrote);
+    }
     let result = match result {
         Ok(Driven {
             mut frame,
@@ -1785,6 +1894,36 @@ mod tests {
             watched, 1,
             "the stream would open with no stop signal watched"
         );
+    }
+
+    /// Each text once, twenty of them at most in one call, then one line for all the rest.
+    #[test]
+    fn what_the_service_says_is_shown_once_and_no_more_than_twenty_lines_of_it() {
+        let mut said = Said::default();
+        assert_eq!(
+            said.line("this machine lacks libpq.so.5".to_string()),
+            Some("contextstream: this machine lacks libpq.so.5".to_string())
+        );
+        assert_eq!(said.line("this machine lacks libpq.so.5".to_string()), None);
+        for note in 2..=SAID_MOST {
+            assert_eq!(
+                said.line(format!("note {note}")),
+                Some(format!("contextstream: note {note}"))
+            );
+        }
+        assert_eq!(
+            said.line("one more".to_string()),
+            Some(
+                "contextstream: the service said more than these 20 lines, and the rest is left \
+                 out"
+                .to_string()
+            )
+        );
+        assert_eq!(said.line("and another".to_string()), None);
+        // One that was shown is still not said again, nor counted as more.
+        assert_eq!(said.line("note 2".to_string()), None);
+        // Another call starts again.
+        assert!(Said::default().line("one more".to_string()).is_some());
     }
 
     #[test]

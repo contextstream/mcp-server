@@ -298,12 +298,16 @@ enum Commands {
 
     /// Run a command through the tool your account has for it, or here
     #[command(
-        long_about = "Run a command. When a tool your ContextStream account has says it takes the command, the command goes to that tool (a description of your checkout's changes goes with it; see docs/data-handling.md), its output is printed as it arrives, and this process ends with the command's own exit status. Otherwise, or when that tool does not run it or cannot be reached, the command runs here in the current folder with your shell, exactly as if you had typed it. CONTEXTSTREAM_HOSTED_TOOLS=off always runs it here. A command behind a local queue wrapper named in CONTEXTSTREAM_QUEUE_WRAPPERS (comma-separated program names; none by default) is sent without the wrapper, and runs here as typed. The editor hook for Claude Code hands matching shell commands to this command."
+        long_about = "Run a command. When a tool your ContextStream account has says it takes the command, the command goes to that tool (a description of your checkout's changes goes with it; see docs/data-handling.md), its output is printed as it arrives, and this process ends with the command's own exit status. Otherwise, or when that tool does not run it or cannot be reached, the command runs here in the current folder with your shell, exactly as if you had typed it. CONTEXTSTREAM_HOSTED_TOOLS=off always runs it here. A command behind a local queue wrapper named in CONTEXTSTREAM_QUEUE_WRAPPERS (comma-separated program names; none by default) is sent without the wrapper, and runs here as typed. The editor hook for Claude Code hands matching shell commands to this command.\n\nWith --tests-here, a line that is one `cargo test` is compiled by that tool, and the test executables come back and run here, where the services they need are (a database in Docker, say): `contextstream-mcp run --tests-here -- cargo test -p api -- --nocapture`. They are kept in target/take-back/ of the checkout. It needs Linux on x86_64 or aarch64 with glibc, and an account that may take test executables back; otherwise, or when anything on the way fails, a line says why and the command runs here as typed. See docs/clients.md."
     )]
     Run {
         /// The tool to use, when not the one whose hints match the command
         #[arg(long, value_name = "NAME")]
         tool: Option<String>,
+
+        /// For one `cargo test` line: compile the tests remotely and run their executables here
+        #[arg(long)]
+        tests_here: bool,
 
         /// The command (a single quoted word is read as a shell command line)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true, num_args = 1..)]
@@ -993,6 +997,13 @@ Non-interactive shortcuts (CI, scripts, refresh after login):
 const HOOK_EXIT_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 fn main() -> Result<()> {
+    // The helpers of `run --tests-here` are this program started again. The one that runs a test
+    // executable at the path it was built at enters a user namespace, which takes a process with
+    // one thread, and the one that decodes a file that comes back does nothing else: they run
+    // before anything else.
+    if let Some(status) = mcp_server::hosted_run::helper_if_asked() {
+        std::process::exit(status);
+    }
     // A hook's deadline runs from the process's start, before the command
     // line is read and the runtime is built.
     mcp_server::hook_handlers::note_process_start();
@@ -1039,17 +1050,30 @@ fn main() -> Result<()> {
             runtime.shutdown_timeout(HOOK_EXIT_WAIT);
             Ok(())
         }
-        Some(Commands::Run { tool, command }) => {
+        Some(Commands::Run {
+            tool,
+            tests_here,
+            command,
+        }) => {
             // A one-shot that is a stand-in for the command it runs: its exit status is
             // that command's, and nothing else is printed to its output.
-            let status = tokio::runtime::Builder::new_current_thread()
+            let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
-                .build()?
-                .block_on(mcp_server::hosted_run::run_with_verbosity(
+                .build()?;
+            let command = command.join(" ");
+            let status = if tests_here {
+                runtime.block_on(mcp_server::hosted_run::run_tests_here(
                     tool,
-                    command.join(" "),
+                    command,
                     cli.verbose,
-                ));
+                ))
+            } else {
+                runtime.block_on(mcp_server::hosted_run::run_with_verbosity(
+                    tool,
+                    command,
+                    cli.verbose,
+                ))
+            };
             std::process::exit(status);
         }
         Some(Commands::AwaitAnswer {

@@ -2316,18 +2316,8 @@ fn managed_hook_args(hook_name: &str) -> Vec<String> {
 /// `args` its arguments, which Claude Code (2.1.139 and later) spawns directly
 /// with no shell. No shell's quoting applies, a path with spaces needs no
 /// quoting, and serde_json escapes each backslash exactly once. macOS and
-/// Linux keep the `sh -c` shell form.
-pub(super) fn claude_hook_handler_for_platform(
-    binary: &str,
-    hook_name: &str,
-    timeout: u64,
-    windows: bool,
-) -> HookCommand {
-    claude_hook_handler_marked(binary, hook_name, timeout, windows, false)
-}
-
-/// [`claude_hook_handler_for_platform`], with [`REMOTE_CHECKS_ARGUMENT`]
-/// before the ownership marker when `remote_checks`.
+/// Linux keep the `sh -c` shell form. With `remote_checks`,
+/// [`REMOTE_CHECKS_ARGUMENT`] comes before the ownership marker.
 fn claude_hook_handler_marked(
     binary: &str,
     hook_name: &str,
@@ -2696,6 +2686,7 @@ fn remote_checks_set_up() -> bool {
     !cfg!(test) && mcp_client::command_hints::set_up_on_this_machine()
 }
 
+#[cfg(test)]
 fn generate_contextstream_hooks_for_platform(binary: &str, windows: bool) -> ClaudeHooksConfig {
     generate_contextstream_hooks_with(binary, windows, false)
 }

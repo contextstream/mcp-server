@@ -646,6 +646,96 @@ mod tests {
         assert!(recorded, "the process ended before the deadline's record");
     }
 
+    /// A deadline that comes while its answer is held waits: the version the
+    /// hook publishes meanwhile (a rule decided) is the one printed.
+    #[cfg(unix)]
+    #[test]
+    fn a_held_answer_waits_for_the_version_the_hook_publishes() {
+        if std::env::var_os(CHILD).is_some() {
+            let now = Instant::now();
+            publish_held(
+                Answer::new(Some(DEADLINE_ANSWER.to_string())),
+                Some(now + Duration::from_millis(1_500)),
+            );
+            answer_by(
+                now + Duration::from_millis(30),
+                now + Duration::from_millis(500),
+            );
+            std::thread::sleep(Duration::from_millis(200));
+            publish(Answer::new(Some(HOOK_ANSWER.to_string())));
+            std::thread::sleep(Duration::from_secs(5));
+            std::process::exit(7);
+        }
+        let started = Instant::now();
+        let (exit, printed, _) = run_child("a_held_answer_waits_for_the_version_the_hook_publishes");
+        assert_eq!(exit, Some(0), "{printed:?}");
+        assert_eq!(printed.matches(HOOK_ANSWER).count(), 1, "{printed:?}");
+        assert!(!printed.contains(DEADLINE_ANSWER), "{printed:?}");
+        assert!(started.elapsed() < Duration::from_millis(1_400), "held to its end");
+    }
+
+    /// A held answer nothing replaces is printed when its hold ends, not
+    /// before, and the process ends then.
+    #[cfg(unix)]
+    #[test]
+    fn a_held_answer_is_printed_when_its_hold_ends() {
+        if std::env::var_os(CHILD).is_some() {
+            let now = Instant::now();
+            publish_held(
+                Answer::new(Some(DEADLINE_ANSWER.to_string())),
+                Some(now + Duration::from_millis(400)),
+            );
+            answer_by(
+                now + Duration::from_millis(30),
+                now + Duration::from_millis(100),
+            );
+            std::thread::sleep(Duration::from_secs(5));
+            std::process::exit(8);
+        }
+        let started = Instant::now();
+        let (exit, printed, _) = run_child("a_held_answer_is_printed_when_its_hold_ends");
+        let took = started.elapsed();
+        assert_eq!(exit, Some(0), "{printed:?}");
+        assert_eq!(printed.matches(DEADLINE_ANSWER).count(), 1, "{printed:?}");
+        assert!(took >= Duration::from_millis(400), "printed before its hold ended: {took:?}");
+        assert!(took < Duration::from_secs(3), "{took:?}");
+    }
+
+    /// The hook answers itself while the deadline holds, past the end the
+    /// deadline was set with: its answer is printed, and its records get as
+    /// long after it as after an answer at the deadline.
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_that_answers_while_the_deadline_holds_keeps_its_record_time() {
+        if std::env::var_os(CHILD).is_some() {
+            let now = Instant::now();
+            let record = std::path::PathBuf::from(std::env::var_os(RECORD).unwrap());
+            publish_held(
+                Answer::new(Some(DEADLINE_ANSWER.to_string())),
+                Some(now + Duration::from_secs(2)),
+            );
+            answer_by(
+                now + Duration::from_millis(30),
+                now + Duration::from_millis(200),
+            );
+            std::thread::sleep(Duration::from_millis(300));
+            give(
+                Answer::new(Some(HOOK_ANSWER.to_string())).recording_all([Arc::new(move || {
+                    std::thread::sleep(Duration::from_millis(200));
+                    let _ = std::fs::write(&record, "recorded");
+                })
+                    as Record]),
+            );
+            std::process::exit(6);
+        }
+        let (exit, printed, recorded) =
+            run_child("a_hook_that_answers_while_the_deadline_holds_keeps_its_record_time");
+        assert_eq!(exit, Some(6), "the deadline ended the hook mid-record: {printed:?}");
+        assert_eq!(printed.matches(HOOK_ANSWER).count(), 1, "{printed:?}");
+        assert!(!printed.contains(DEADLINE_ANSWER), "{printed:?}");
+        assert!(recorded);
+    }
+
     /// The hook's thread is done before its deadline: the deadline does not
     /// print later (the process is ending), and the hook's thread goes on to
     /// end the process its own way.

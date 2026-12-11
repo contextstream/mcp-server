@@ -989,6 +989,52 @@ mod tests {
         assert!(!is_session_init_required_at(&path, &resumed).expect("read resumed session"));
     }
 
+    /// An entry an hour old is read as it is, and its touch left for later;
+    /// a touch that cannot be written (here its lock is a folder) never
+    /// turns the gate's answer into "no gate".
+    #[test]
+    fn session_init_is_read_without_writing_and_a_failed_touch_keeps_the_answer() {
+        let directory = tempfile::tempdir().expect("create isolated hook state");
+        let path = directory.path().join("session-init-state.json");
+        let key = session_init_key(&serde_json::json!({ "session_id": "old" }))
+            .expect("host identity");
+        let mut state = SessionInitStateFile::default();
+        state.sessions.insert(
+            key.clone(),
+            serde_json::from_value(serde_json::json!({
+                "require_init": true,
+                "context_tip_shown": false,
+                "updated_at": (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339(),
+            }))
+            .expect("entry"),
+        );
+        std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(
+            read_session_init_entry(&path, &key).expect("read"),
+            SessionInitRead {
+                required: true,
+                touch_due: true
+            }
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before, "read wrote");
+        assert!(!path.with_extension("lock").exists(), "read took the lock");
+
+        std::fs::create_dir(path.with_extension("lock")).unwrap();
+        assert!(touch_session_init_at(&path, &key).is_err());
+        assert!(is_session_init_required_at(&path, &key).expect("read stands"));
+        std::fs::remove_dir(path.with_extension("lock")).unwrap();
+
+        assert_eq!(touch_session_init_at(&path, &key).expect("touch"), Some(true));
+        assert_eq!(
+            read_session_init_entry(&path, &key).expect("read touched"),
+            SessionInitRead {
+                required: true,
+                touch_due: false
+            }
+        );
+    }
+
     #[test]
     fn session_init_success_before_start_is_preserved_and_unknown_session_is_open() {
         let directory = tempfile::tempdir().expect("create isolated hook state");

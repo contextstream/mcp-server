@@ -689,6 +689,31 @@ mod tests {
         );
     }
 
+    /// Where the process's start is read (Linux), a held answer is printed
+    /// by 4.5 s after the start (a read that decides by then gets its own
+    /// answer, not "could not check"); elsewhere by 3 s after `main`. With
+    /// the records after it, the process ends by 4.65 s, 350 ms inside the
+    /// client's 5 s, however late the hook answers itself.
+    #[test]
+    fn a_held_answer_is_printed_by_its_limit_and_the_process_ends_well_inside_five_seconds() {
+        let started = Instant::now();
+        let expected = if START_IS_READ { 4_500 } else { 3_000 };
+        assert_eq!(
+            hold_limit(started) - started,
+            Duration::from_millis(expected)
+        );
+        let latest_end = started + Duration::from_millis(4_650);
+        assert!(hold_limit(started) + HELD_RECORD_TIME <= latest_end);
+        for answered_ms in [3_000, 4_000, 4_400, 4_500] {
+            let answered = started + Duration::from_millis(answered_ms);
+            assert!(
+                process_end(started, answered) <= latest_end,
+                "answered at {answered_ms} ms: ends {:?} after the start",
+                process_end(started, answered) - started
+            );
+        }
+    }
+
     /// A held answer nothing replaces is printed when its hold ends, not
     /// before, and the process ends soon after: the records it waits for
     /// are its own, for a moment, and not the waits before the end (state

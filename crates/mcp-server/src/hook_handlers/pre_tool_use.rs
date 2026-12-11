@@ -2503,9 +2503,10 @@ impl Rule {
     /// has not answered (the deadline's "could not check" block), and lets
     /// the call through when its API fails or does not answer within the
     /// gate's own limit, as released; what it reads here is never cut. The
-    /// team memory guard reads nothing here, and lets the call through when
-    /// its API does not answer by then. The other rules decide from what
-    /// they read here, and are held as long again as the budget.
+    /// team memory guard is undecided (the same block) when its API has not
+    /// answered by then, and lets the call through when its API fails, as
+    /// released. The other rules decide from what they read here, and are
+    /// held as long again as the budget.
     fn asks_the_api(self) -> bool {
         matches!(self, Rule::Gate | Rule::TeamGuard)
     }
@@ -2701,8 +2702,8 @@ impl<'a> ToolDeadline<'a> {
 
     /// When a rule that asks the API stops waiting for it: a moment before
     /// the deadline's hold for it ends, so that the hook's own thread prints
-    /// what the rule makes of that (the gate's "could not check" block, the
-    /// team memory guard's allow) before the hold ends. `None` without a
+    /// what the rule makes of that (the "could not check" block of the gate
+    /// or the team memory guard) before the hold ends. `None` without a
     /// deadline: the rule's own limits only.
     fn api_limit(&self) -> Option<Instant> {
         self.held_for_api
@@ -3373,16 +3374,26 @@ pub async fn handle() -> Result<()> {
         return emit(HookDecision::BlockWithMessage(msg));
     }
     if is_contextstream_call {
-        // As the gate, it stops waiting for its API in time to let the call
-        // through before the deadline's hold for it ends.
+        // As the gate, it stops waiting for its API a moment before the
+        // deadline's hold for it ends. What the API answers by then decides
+        // (an API error lets the call through, as released); no answer by
+        // then is not an allow, but the block that says the guard could not
+        // check.
         let guard = team_memory_action_guard(
             &normalized_contextstream_tool,
             &tool_input,
             &compliance_config,
         );
-        if let Some(msg) = within(deadline.api_limit(), guard).await.flatten() {
-            deadline.rule(Rule::TeamGuard, Ruling::Blocks(msg.clone()));
-            return emit(HookDecision::BlockWithMessage(msg));
+        match within(deadline.api_limit(), guard).await {
+            Some(Some(msg)) => {
+                deadline.rule(Rule::TeamGuard, Ruling::Blocks(msg.clone()));
+                return emit(HookDecision::BlockWithMessage(msg));
+            }
+            Some(None) => {}
+            None => {
+                let msg = undecided_block_message(Rule::TeamGuard);
+                return emit(HookDecision::BlockWithMessage(msg));
+            }
         }
     }
     deadline.rule(Rule::TeamGuard, Ruling::Lets);

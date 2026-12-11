@@ -774,3 +774,47 @@ fn a_block_decided_before_its_report_stalls_is_the_deadlines_answer() {
     }
     assert_none(failures);
 }
+
+/// The init gate decides from what it reads: an hour-old entry, whose touch
+/// (kept so retention keeps a session at work) cannot be written (here its
+/// lock is a folder; on a full or read-only disk the write fails as well),
+/// still blocks the MCP call. 1.0.165 made the touch part of the decision,
+/// read the failed write as no gate, and let the call through.
+#[test]
+fn an_init_gate_whose_touch_cannot_be_written_still_blocks() {
+    use sha2::Digest;
+    let (home, cwd) = home_and_folder();
+    let key = hex::encode(sha2::Sha256::digest(b"old-init-session"));
+    let state = home.path().join(".contextstream/session-init-state.json");
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    std::fs::write(
+        &state,
+        json!({ "sessions": { key: {
+            "require_init": true,
+            "context_tip_shown": false,
+            "updated_at": (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339(),
+        } } })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(state.with_extension("lock")).unwrap();
+    let input = call(
+        Client::ClaudeCode,
+        &cwd,
+        "old-init-session",
+        "mcp__github__list_issues",
+        json!({ "repo": "acme/api" }),
+    );
+    let ran = tool_hook(home.path(), &cwd, &input);
+    assert_eq!(ran.exit, Some(0), "{:?}", ran.stderr);
+    assert!(
+        denied(
+            Client::ClaudeCode,
+            &ran,
+            "First call required for this session"
+        ),
+        "the hook answered {:?} after {:?}",
+        ran.stdout.trim(),
+        ran.took
+    );
+}

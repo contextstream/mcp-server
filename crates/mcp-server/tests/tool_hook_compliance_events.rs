@@ -18,6 +18,11 @@ use std::time::{Duration, Instant};
 /// An API that answers every request at once with an empty success, and
 /// keeps each request's first line.
 fn recording_api() -> (String, Arc<Mutex<Vec<String>>>) {
+    recording_api_answering_events_after(Duration::ZERO)
+}
+
+/// The same, answering a compliance event only after `delay`.
+fn recording_api_answering_events_after(delay: Duration) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -36,7 +41,11 @@ fn recording_api() -> (String, Arc<Mutex<Vec<String>>>) {
                     .next()
                     .unwrap_or_default()
                     .to_string();
+                let event = first.contains("/compliance/");
                 kept.lock().unwrap().push(first);
+                if event {
+                    std::thread::sleep(delay);
+                }
                 let body = json!({ "data": {} }).to_string();
                 let _ = write!(
                     stream,
@@ -52,6 +61,20 @@ fn recording_api() -> (String, Arc<Mutex<Vec<String>>>) {
 /// Run `contextstream-mcp hook pre-tool-use` for Claude Code with `input`,
 /// under `home`, against `api`, in a workspace: what it printed.
 fn tool_hook(home: &Path, cwd: &Path, api: &str, input: &Value) -> String {
+    timed_tool_hook(home, cwd, api, input).printed
+}
+
+/// What one run of the hook printed, when its answer's line came, and when
+/// its process ended (both from its start).
+struct Timed {
+    printed: String,
+    answered: Option<Duration>,
+    ended: Duration,
+}
+
+/// [`tool_hook`], timed as the editor sees it.
+fn timed_tool_hook(home: &Path, cwd: &Path, api: &str, input: &Value) -> Timed {
+    let started = Instant::now();
     let mut child = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"))
         .args(["hook", "pre-tool-use"])
         .env_clear()
@@ -79,8 +102,119 @@ fn tool_hook(home: &Path, cwd: &Path, api: &str, input: &Value) -> String {
         .unwrap()
         .write_all(input.to_string().as_bytes())
         .unwrap();
-    let output = child.wait_with_output().unwrap();
-    String::from_utf8_lossy(&output.stdout).into_owned()
+    let mut stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut answered = None;
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) | Err(_) => return (bytes, answered),
+                Ok(n) => {
+                    bytes.extend_from_slice(&chunk[..n]);
+                    if answered.is_none() && bytes.contains(&b'\n') {
+                        answered = Some(started.elapsed());
+                    }
+                }
+            }
+        }
+    });
+    let ended = loop {
+        if child.try_wait().unwrap().is_some() {
+            break started.elapsed();
+        }
+        if started.elapsed() > Duration::from_secs(8) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break started.elapsed();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let (bytes, answered) = reader.join().unwrap();
+    Timed {
+        printed: String::from_utf8_lossy(&bytes).into_owned(),
+        answered,
+        ended,
+    }
+}
+
+/// A session whose init gate is up under `home`: the hook blocks an MCP
+/// call before `init`, and reports the rule's failure.
+fn init_gate_up(home: &Path) {
+    use sha2::Digest;
+    let key = hex::encode(sha2::Sha256::digest(b"compliance-session"));
+    std::fs::create_dir_all(home.join(".contextstream")).unwrap();
+    std::fs::write(
+        home.join(".contextstream/session-init-state.json"),
+        json!({ "sessions": { key: {
+            "require_init": true,
+            "context_tip_shown": false,
+            "updated_at": chrono::Utc::now().to_rfc3339(),
+        } } })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+/// Whether the API saw a compliance event by `within` from now.
+fn event_seen(seen: &Arc<Mutex<Vec<String>>>, within: Duration) -> bool {
+    let until = Instant::now() + within;
+    let reported = || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("/api/v1/analytics/compliance/events"))
+    };
+    while !reported() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    reported()
+}
+
+/// An editor may wait for the hook's process to end, not only for its
+/// answer: Claude Code reads the hook's exit code (2 blocks the call), and
+/// Cursor's hook documentation does not say it reads the output before the
+/// exit. So the hook's process must not stay to deliver its compliance
+/// events. Here the API takes 2 s to answer the event: the process ends at
+/// once after its answer (it lived up to 300 ms after it, waiting for the
+/// API), and the event still reaches the API, sent by a process of its own.
+#[test]
+fn the_hooks_process_ends_at_once_after_its_answer_and_its_event_still_reaches_the_api() {
+    let mut failures = Vec::new();
+    for round in 0..3 {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        init_gate_up(home.path());
+        let (api, seen) = recording_api_answering_events_after(Duration::from_secs(2));
+        let ran = timed_tool_hook(
+            home.path(),
+            &cwd,
+            &api,
+            &json!({
+                "session_id": "compliance-session",
+                "hook_event_name": "PreToolUse",
+                "cwd": cwd,
+                "tool_name": "mcp__github__list_issues",
+                "tool_input": { "repo": "acme/api" },
+            }),
+        );
+        assert!(ran.printed.contains("\"deny\""), "{:?}", ran.printed);
+        let answered = ran.answered.expect("an answer line");
+        if ran.ended > answered + Duration::from_millis(150) {
+            failures.push(format!(
+                "round {round}: answered at {answered:?}, and the process ended at {:?}",
+                ran.ended
+            ));
+        }
+        if !event_seen(&seen, Duration::from_secs(3)) {
+            failures.push(format!(
+                "round {round}: the event never reached the API; it saw {:?}",
+                seen.lock().unwrap()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// The init gate blocks an MCP call before the session's `init`: the hook

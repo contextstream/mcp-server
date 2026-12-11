@@ -573,9 +573,10 @@ fn slow_git_status(dir: &Path, delay: Duration) -> String {
 /// The verification gate decides a push from the checkout's tree, which it
 /// reads with git on this machine, and asks the API about it. Here the API
 /// answers at once (no passing receipt: the gate blocks), and the disk is
-/// slow: `git status` takes 4.2 s, so the gate's block is decided about 4.3 s
-/// after the hook started, inside the client's 5 s. 1.0.165 and 1.0.166 print
-/// that block. The hook must not let the push through: the gate's own block,
+/// slow: `git status` takes 2.1 s, and the gate runs it twice in a row (the
+/// checkout has an untracked file, its `.contextstream/config.json`), so the
+/// gate's block is decided about 4.3 s after the hook started, inside the
+/// client's 5 s. 1.0.166 prints that block. The hook must not let the push through: the gate's own block,
 /// or, if it cannot wait that long, the block that says the gate could not
 /// be checked (as for any rule whose reads on this machine do not answer).
 /// The deadline's limit on the gate's API wait cuts the git read as well, and
@@ -586,7 +587,7 @@ fn review5_a_push_whose_gate_reads_the_checkout_slowly_is_never_let_through() {
     let home = tempfile::tempdir().unwrap();
     let repo = bound_checkout(home.path());
     let api_url = gate_api(Receipts::MissingAfter(Duration::ZERO));
-    let path = slow_git_status(&home.path().join("slow-git"), Duration::from_millis(4_200));
+    let path = slow_git_status(&home.path().join("slow-git"), Duration::from_millis(2_100));
     let mut failures = Vec::new();
     for (client, input) in [
         ("Claude Code", claude_push(&repo)),

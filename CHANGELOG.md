@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.166
+
+- **`contextstream-mcp run --tests-here <cargo test line>`: the tests are compiled remotely and their executables run on this machine.** The remote check service builds the tests and streams the test executables back; they run here, against this machine's own databases, services and files.
+  - The stream is paced: the client says how many bytes it has taken and the service stays at most one window ahead. A call that comes back for a run it kept says again the last count it said, so a count lost with a cut connection is not waited for.
+  - A take-back stream is written no further than the size the service named; a decoder that fails, a name sent twice or a folder that is not the run's own is refused. Each executable's sha256 is checked before it is kept. `docs/data-handling.md` says what is kept and where; `docs/clients.md` describes the option.
+  - What the service says for you is shown once, as one plain line.
+  - A line behind a local queue wrapper named in `CONTEXTSTREAM_QUEUE_WRAPPERS` runs here as typed; the wrappers are read past only to find the program the line needs, as `run` does.
+
 ## 1.0.165
 
 - **Claude Code and Cursor: the tool-call hook now answers within its own time limit (`CONTEXTSTREAM_PRE_TOOL_HOOK_BUDGET_MS`, default 3000 ms, 500–4500), so the editor no longer reports a timed-out hook.** A push, PR or team-memory block the verification gate decides is always the answer.

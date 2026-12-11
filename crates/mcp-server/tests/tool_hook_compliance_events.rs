@@ -1,17 +1,10 @@
-//! Review 4, hunt 4: the tool hook's compliance events never reach the API.
+//! The tool hook's compliance events reach the API.
 //!
 //! `compliance::emit` hands each event's POST to `tokio::spawn` on the hook's
-//! current-thread runtime. `block_on` returns as soon as the handler's own
-//! future is done, without polling what it spawned, and the runtime's
-//! shutdown drops those tasks: an event spawned after the hook's last await
-//! (every one of them in practice) is never sent. Measured with a loopback
-//! API: no `/api/v1/analytics/compliance/events` request from the reviewed
-//! head or from 1.0.164; with the runtime driven 500 ms longer after the
-//! handler (a probe, not a fix), every event arrives.
-//!
-//! Ignored: the loss predates this branch, and its fix (a bounded wait for
-//! the sends once the answer is printed, inside the process's end) is for an
-//! author to make.
+//! current-thread runtime. In 1.0.165 and before, `block_on` returned as soon
+//! as the handler's own future was done, without polling what it spawned,
+//! and the runtime's shutdown dropped those tasks: an event spawned after the
+//! hook's last await (every one of them in practice) was never sent.
 #![cfg(unix)]
 
 use serde_json::{json, Value};
@@ -94,7 +87,6 @@ fn tool_hook(home: &Path, cwd: &Path, api: &str, input: &Value) -> String {
 /// prints the deny and reports the rule's failure. The report reaches the
 /// API.
 #[test]
-#[ignore = "review 4, hunt 4: compliance events are lost on 1.0.164 too; for an author"]
 fn review4_the_init_gates_compliance_event_reaches_the_api() {
     use sha2::Digest;
     let home = tempfile::tempdir().unwrap();

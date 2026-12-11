@@ -1,25 +1,24 @@
-//! Review 4, hunt 1(b): a call one of the tool hook's own rules has not yet
-//! decided by the deadline.
+//! A call one of the tool hook's own rules has not decided by the deadline.
 //!
-//! The hook now starts its deadline only once every rule that may block (or
-//! rewrite) a call has decided. A rule's decision that waits on a read the
-//! disk does not answer leaves the call with no deadline at all: the client's
-//! own 5 s ends the hook, Claude Code shows "hook ... timed out" and runs the
-//! call (the block, or the rewrite, is lost as on 1.0.164). Those reads come
-//! before the deadline for every Claude Code `Bash` line (the routing's
-//! configuration and tools' hints), every MCP call (the init gate's state),
-//! every file write (Claude's settings, for the auto-memory folder) and every
-//! local discovery call (the index registry).
+//! In 1.0.165 the hook started its deadline only once every rule that may
+//! block (or rewrite) a call had decided. A rule's decision that waited on a
+//! read the disk did not answer left the call with no deadline at all: the
+//! client's own 5 s ended the hook, Claude Code showed "hook ... timed out"
+//! and ran the call (the block, or the rewrite, was lost as on 1.0.164).
+//! Those reads came before the deadline for every Claude Code `Bash` line
+//! (the routing's configuration and tools' hints), every MCP call (the init
+//! gate's state), every file write (Claude's settings, for the auto-memory
+//! folder) and every local discovery call (the index registry).
 //!
-//! What these tests ask for is the rule the orchestrator stated: a block
-//! decision that cannot be made in time is a block with a reason, never an
-//! allow, and it is printed by the deadline. Each makes the rule's own read
-//! a FIFO no one writes (a read that never returns), with a 0.8 s budget.
-//! They fail on the reviewed head (the hook is still waiting when the test
-//! kills it at 8 s), on the base before it (`0fbc4651`: the deadline answers
-//! the allow at 0.8 s for the MCP call, the write and the Glob, and the
-//! shell line waits as here), and on 1.0.164 (no deadline). Ignored until
-//! the orchestrator decides between the cost and this bounded wait.
+//! A block decision that cannot be made in time is a block with a reason,
+//! never an allow, and it is printed before the client's limit. Each test
+//! makes the rule's own read a FIFO no one writes (a read that never
+//! returns), with a 0.8 s budget. They fail on 1.0.165 (the hook is still
+//! waiting when the test kills it at 8 s) and on 1.0.164 (no deadline).
+//!
+//! The remote-check routing waits only where setup marked the hook for
+//! remote checks: everywhere else a shell line is answered by the deadline
+//! from the start, whatever the routing still reads.
 #![cfg(unix)]
 
 use serde_json::{json, Value};
@@ -66,14 +65,35 @@ struct Ran {
     took: Duration,
 }
 
+/// The hook's command as setup writes it where remote checks are set up.
+const MARKED_FOR_REMOTE_CHECKS: [&str; 4] = [
+    "hook",
+    "pre-tool-use",
+    "--remote-checks",
+    "--contextstream-managed-hook=v1",
+];
+/// The same, where they are not.
+const UNMARKED: [&str; 3] = ["hook", "pre-tool-use", "--contextstream-managed-hook=v1"];
+
 /// Run `contextstream-mcp hook pre-tool-use` with `input` in `cwd`, under
 /// `home`, with a tool-call budget of 0.8 s. The clock starts before the
 /// process does. A hook still running after 8 s is killed.
 fn tool_hook(home: &Path, cwd: &Path, input: &Value) -> Ran {
+    tool_hook_with(home, cwd, input, &UNMARKED, &[])
+}
+
+/// [`tool_hook`] with the command's arguments `args` and `env` besides.
+fn tool_hook_with(
+    home: &Path,
+    cwd: &Path,
+    input: &Value,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Ran {
     let api_url = quick_api();
     let mut command = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"));
     command
-        .args(["hook", "pre-tool-use"])
+        .args(args)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", home)
@@ -83,6 +103,7 @@ fn tool_hook(home: &Path, cwd: &Path, input: &Value) -> Ran {
         .env("CONTEXTSTREAM_API_URL", &api_url)
         .env("CONTEXTSTREAM_API_KEY", API_KEY)
         .env(BUDGET_ENV, "800")
+        .envs(env.iter().copied())
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -196,14 +217,14 @@ fn not_a_block_by_the_deadline(client: Client, what: &str, ran: &Ran) -> Option<
 }
 
 /// A Claude Code shell line whose routing cannot read the folder's
-/// ContextStream configuration (its first read, for the account's scope):
-/// the line might be one a tool takes (the routing's rewrite), so the
-/// deadline answers a block that says why, not the plain allow (the line
-/// would run as typed on this machine), and not nothing (the client's 5 s,
-/// which runs it too). The same stalled file costs a `Read` nothing: that
-/// call's deadline runs from the start, and it answers the allow by it.
+/// ContextStream configuration (its first read, for the account's scope),
+/// in an install setup marked for remote checks: the line might be one a
+/// tool takes (the routing's rewrite), so the hook answers a block that says
+/// why, not the plain allow (the line would run as typed on this machine),
+/// and not nothing (the client's 5 s, which runs it too). The same stalled
+/// file costs a `Read` nothing: that call's deadline runs from the start,
+/// and it answers the allow by it.
 #[test]
-#[ignore = "review 4, hunt 1(b): the orchestrator decides between waiting and this bounded block"]
 fn review4_a_shell_line_whose_routing_cannot_read_its_configuration_is_blocked_by_the_deadline() {
     let (home, cwd) = home_and_folder();
     stalled_file(&cwd.join(".contextstream/config.json"));
@@ -224,6 +245,33 @@ fn review4_a_shell_line_whose_routing_cannot_read_its_configuration_is_blocked_b
         ran.took
     );
     assert!(ran.took < ANSWERED_BY, "a Read took {:?}", ran.took);
+    let ran = tool_hook_with(
+        home.path(),
+        &cwd,
+        &call(
+            Client::ClaudeCode,
+            &cwd,
+            "Bash",
+            json!({ "command": "ls -la", "description": "List the folder" }),
+        ),
+        &MARKED_FOR_REMOTE_CHECKS,
+        &[],
+    );
+    if let Some(failure) =
+        not_a_block_by_the_deadline(Client::ClaudeCode, "Bash, configuration unread", &ran)
+    {
+        panic!("{failure}");
+    }
+}
+
+/// The same shell line where setup did not mark the hook for remote checks
+/// (none are set up): the routing is no reason to wait, and the line is
+/// answered by the deadline with the plain allow, as a `Read` is, while the
+/// routing is still reading.
+#[test]
+fn a_shell_line_is_answered_by_the_deadline_where_remote_checks_are_not_set_up() {
+    let (home, cwd) = home_and_folder();
+    stalled_file(&cwd.join(".contextstream/config.json"));
     let ran = tool_hook(
         home.path(),
         &cwd,
@@ -234,18 +282,58 @@ fn review4_a_shell_line_whose_routing_cannot_read_its_configuration_is_blocked_b
             json!({ "command": "ls -la", "description": "List the folder" }),
         ),
     );
-    if let Some(failure) =
-        not_a_block_by_the_deadline(Client::ClaudeCode, "Bash, configuration unread", &ran)
-    {
-        panic!("{failure}");
-    }
+    assert_eq!(
+        (ran.exit, ran.stdout.trim()),
+        (Some(0), "{}"),
+        "a shell line with no remote checks set up, after {:?} (stderr {:?})",
+        ran.took,
+        ran.stderr.trim()
+    );
+    assert!(ran.took < ANSWERED_BY, "took {:?}", ran.took);
+}
+
+/// Run progress on (it hears every tool call start), in an install marked
+/// for remote checks, and the session's run-progress record does not answer:
+/// the routing decides first (here, nothing to route), so the record's read
+/// cannot hold the routing open, and the line is answered by the deadline
+/// with the plain allow.
+#[test]
+fn a_shell_line_whose_run_progress_record_stalls_is_answered_by_the_deadline() {
+    use sha2::Digest;
+    let (home, cwd) = home_and_folder();
+    let digest = hex::encode(sha2::Sha256::digest(b"undecided-session"));
+    stalled_file(
+        &home
+            .path()
+            .join(".contextstream/run-progress")
+            .join(format!("{}.json", &digest[..32])),
+    );
+    let ran = tool_hook_with(
+        home.path(),
+        &cwd,
+        &call(
+            Client::ClaudeCode,
+            &cwd,
+            "Bash",
+            json!({ "command": "ls -la", "description": "List the folder" }),
+        ),
+        &MARKED_FOR_REMOTE_CHECKS,
+        &[("CONTEXTSTREAM_RUN_PROGRESS_AUTO", "on")],
+    );
+    assert_eq!(
+        (ran.exit, ran.stdout.trim()),
+        (Some(0), "{}"),
+        "run progress stalled, after {:?} (stderr {:?})",
+        ran.took,
+        ran.stderr.trim()
+    );
+    assert!(ran.took < ANSWERED_BY, "took {:?}", ran.took);
 }
 
 /// An MCP call whose init gate state cannot be read: Claude Code keeps it by
 /// session (`session-init-state.json`), Cursor by folder
 /// (`prompt-state.json`, swept first).
 #[test]
-#[ignore = "review 4, hunt 1(b): the orchestrator decides between waiting and this bounded block"]
 fn review4_an_mcp_call_whose_init_gate_cannot_read_its_state_is_blocked_by_the_deadline() {
     let mut failures = Vec::new();
     for (client, state) in [
@@ -276,7 +364,6 @@ fn review4_an_mcp_call_whose_init_gate_cannot_read_its_state_is_blocked_by_the_d
 /// A file write whose auto-memory guard cannot read Claude's settings (the
 /// folder `autoMemoryDirectory` names may be anywhere).
 #[test]
-#[ignore = "review 4, hunt 1(b): the orchestrator decides between waiting and this bounded block"]
 fn review4_a_write_whose_memory_guard_cannot_read_claudes_settings_is_blocked_by_the_deadline() {
     let (home, cwd) = home_and_folder();
     stalled_file(&home.path().join(".claude/settings.json"));
@@ -303,7 +390,6 @@ fn review4_a_write_whose_memory_guard_cannot_read_claudes_settings_is_blocked_by
 
 /// A local discovery call whose warm-up stop cannot read the index registry.
 #[test]
-#[ignore = "review 4, hunt 1(b): the orchestrator decides between waiting and this bounded block"]
 fn review4_a_discovery_call_whose_warm_up_stop_cannot_read_the_index_is_blocked_by_the_deadline() {
     let (home, cwd) = home_and_folder();
     stalled_file(&home.path().join(".contextstream/indexed-projects.json"));

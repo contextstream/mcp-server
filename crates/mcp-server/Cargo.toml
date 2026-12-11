@@ -38,7 +38,7 @@ tracing-subscriber = { workspace = true }
 # `metrics::counter!` / `metrics::histogram!` macro across the dependency
 # tree becomes scrapeable via /metrics.
 metrics-exporter-prometheus = { workspace = true }
-metrics = "0.24"
+metrics = "0.25"
 uuid = { workspace = true }
 directories = { workspace = true }
 dotenvy = { workspace = true }
@@ -54,7 +54,7 @@ console = "0.16"
 indicatif = "0.18"
 open = "5.0"
 dirs = "7.0"
-walkdir = "2.4"
+walkdir = "3.0"
 notify = { workspace = true }
 ignore = { workspace = true }
 fs2 = { workspace = true }
@@ -77,7 +77,7 @@ remote-acceleration = ["dep:mcp-acceleration-products"]
 chrono = "0.4"
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = "0.7"
+tikv-jemallocator = "0.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -89,7 +89,7 @@ libc = "0.2"
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
 
 [dev-dependencies]
 criterion = { workspace = true }

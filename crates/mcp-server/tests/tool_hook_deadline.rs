@@ -850,6 +850,55 @@ fn a_team_memory_block_decided_past_the_deadline_is_the_answer() {
     );
 }
 
+/// The team memory guard asks the API whether the account has a team, and
+/// the API says it has none only 4.7 s after it was asked: past the latest
+/// the hook can wait for it (4.4 s after its start on Linux), inside the
+/// client's 5 s. 1.0.166 prints the guard's block then (measured with
+/// 1.0.166 on Linux: "Team memory action blocked" after 4.71 s). As for the
+/// verification gate
+/// (`a_push_whose_receipt_check_is_still_open_at_the_hooks_limit_is_not_let_through`),
+/// the hook cannot wait for the answer and must not guess that it would
+/// have let the action through: the guard's block, or "could not check
+/// whether this account may use team memory", before the client's 5 s.
+#[test]
+fn a_team_memory_action_whose_api_is_still_open_at_the_hooks_limit_is_not_let_through() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = bound_checkout(home.path());
+    let api_url = personal_account_api(Duration::from_millis(4_700));
+    let input = json!({
+        "session_id": "team-session",
+        "hook_event_name": "PreToolUse",
+        "cwd": repo,
+        "tool_name": "mcp__contextstream__memory",
+        "tool_input": { "action": "team_decisions" },
+    });
+    let ran = tool_hook(
+        home.path(),
+        &repo,
+        &api_url,
+        &[],
+        &input,
+        Duration::from_secs(8),
+    );
+    let answer: Value = serde_json::from_str(ran.stdout.trim()).unwrap_or(Value::Null);
+    let says_why = answer["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .is_some_and(|reason| {
+            reason.contains("Team memory action blocked")
+                || reason.contains("could not check whether this account may use team memory")
+        });
+    assert!(
+        ran.exit == Some(0)
+            && ran.took < Duration::from_secs(5)
+            && answer["hookSpecificOutput"]["permissionDecision"] == "deny"
+            && says_why,
+        "the guard blocks this action once its API answers, and the hook answered {:?} (exit {:?}) after {:?}",
+        ran.stdout.trim(),
+        ran.exit,
+        ran.took
+    );
+}
+
 // ----------------------------------------------------------------------------
 // Nothing is recorded as shown, told, claimed or consumed before it is
 // printed.

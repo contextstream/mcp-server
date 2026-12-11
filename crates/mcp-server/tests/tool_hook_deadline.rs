@@ -668,9 +668,15 @@ fn a_push_whose_receipt_check_is_still_open_at_the_hooks_limit_is_not_let_throug
         };
         let says_why = message.as_str().is_some_and(|message| {
             message.contains("Verification gate blocked (push)")
-                || message.contains("could not check this call against your workspace's verification gate")
+                || message.contains(
+                    "could not check this call against your workspace's verification gate",
+                )
         });
-        if ran.exit != Some(0) || ran.took >= Duration::from_secs(5) || decision != "deny" || !says_why {
+        if ran.exit != Some(0)
+            || ran.took >= Duration::from_secs(5)
+            || decision != "deny"
+            || !says_why
+        {
             failures.push(format!(
                 "{client}: the gate blocks this push once its API answers, and the hook answered {:?} (exit {:?}) after {:?}",
                 ran.stdout.trim(),
@@ -711,7 +717,11 @@ fn a_push_whose_receipt_check_fails_after_slow_reads_is_let_through() {
         );
         assert_eq!(ran.exit, Some(0), "{client}: {:?}", ran.stderr);
         assert_eq!(ran.answer(), allow, "{client} after {:?}", ran.took);
-        assert!(ran.took < Duration::from_secs(5), "{client}: took {:?}", ran.took);
+        assert!(
+            ran.took < Duration::from_secs(5),
+            "{client}: took {:?}",
+            ran.took
+        );
     }
 }
 

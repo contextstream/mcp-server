@@ -22,6 +22,7 @@ use super::answer::{self, Answer, Record};
 use super::compliance::{self, CheckResult, CheckType, ComplianceEvent, RuleClass};
 use super::durable_paths::DurableWrite;
 use super::prompt_state;
+use super::verification_gate::GateAnswer;
 use super::{read_stdin_json, stdout_json_line, HookOutput};
 
 /// Discovery glob patterns that indicate broad file searching.
@@ -2495,11 +2496,16 @@ impl Rule {
         }
     }
 
-    /// Whether the rule asks the API, and lets the call through when the
-    /// API does not answer in time (as the released hook did): the deadline
-    /// holds its answer for such a rule until the latest it can print it.
-    /// The others decide from what they read here, and are held as long
-    /// again as the budget.
+    /// Whether the rule asks the API: the deadline holds its answer for such
+    /// a rule until the latest it can print it, and the rule bounds its API
+    /// calls by a moment before then ([`ToolDeadline::api_limit`]). The gate
+    /// is undecided when that limit cuts an API call it has not made or that
+    /// has not answered (the deadline's "could not check" block), and lets
+    /// the call through when its API fails or does not answer within the
+    /// gate's own limit, as released; what it reads here is never cut. The
+    /// team memory guard reads nothing here, and lets the call through when
+    /// its API does not answer by then. The other rules decide from what
+    /// they read here, and are held as long again as the budget.
     fn asks_the_api(self) -> bool {
         matches!(self, Rule::Gate | Rule::TeamGuard)
     }
@@ -2607,7 +2613,7 @@ struct ToolDeadline<'a> {
     /// then ([`ToolDeadline::hold_for`]).
     held_for_reads: Option<Instant>,
     /// The same, for a rule that asks the API: the latest it can print. The
-    /// rule lets the call through once its API does not answer by then
+    /// rule's API calls are bounded by a moment before then
     /// ([`ToolDeadline::api_limit`]).
     held_for_api: Option<Instant>,
     /// The budget, and the latest a held answer is printed
@@ -2693,10 +2699,11 @@ impl<'a> ToolDeadline<'a> {
             .map(|held| held.max((since + self.budget).min(self.hold_limit)))
     }
 
-    /// When a rule that asks the API stops waiting for it and lets the call
-    /// through, as it does when its API does not answer: a moment before the
-    /// deadline's hold for it ends, so that the hold ends on its allow, not
-    /// on a block. `None` without a deadline: the rule's own limits only.
+    /// When a rule that asks the API stops waiting for it: a moment before
+    /// the deadline's hold for it ends, so that the hook's own thread prints
+    /// what the rule makes of that (the gate's "could not check" block, the
+    /// team memory guard's allow) before the hold ends. `None` without a
+    /// deadline: the rule's own limits only.
     fn api_limit(&self) -> Option<Instant> {
         self.held_for_api
             .map(|held| held.checked_sub(API_LIMIT_MARGIN).unwrap_or(held))
@@ -3188,9 +3195,14 @@ pub async fn handle() -> Result<()> {
 
     // Verification gates run before command_rewrite::routed_bash so blocked
     // git push / gh pr create / completion calls cannot be rewritten and skipped.
-    // With a deadline, the gate stops waiting for its API in time to let the
-    // call through before the deadline's hold for it ends, as it does when
-    // its API does not answer.
+    // With a deadline, only the gate's API calls are bounded by it: what the
+    // gate reads here (its settings, the checkout's tree with git) runs as
+    // long as it takes, while the deadline holds its answer for the gate and
+    // prints "could not check" if the reads outlast the hold. An API call
+    // the gate cannot make, or that is not answered, by a moment before the
+    // hold ends leaves the gate undecided: the same block, never the allow.
+    // An API that fails, or does not answer within the gate's own limit,
+    // lets the call through, as released.
     let gate = super::verification_gate::check_pre_tool_use(
         &input,
         &tool_lower,
@@ -3198,18 +3210,20 @@ pub async fn handle() -> Result<()> {
         &cwd,
         is_contextstream_call,
         &normalized_contextstream_tool,
-    );
-    if waits_for_gate && deadline.past_api_limit() {
-        // Too late to ask the API at all: not an allow for a call the gate
-        // might block, but the block the deadline prints for it.
-        let msg = undecided_block_message(Rule::Gate);
-        return give(&editor, HookDecision::BlockWithMessage(msg), Vec::new());
+        deadline.api_limit(),
+    )
+    .await;
+    match gate {
+        GateAnswer::Blocks(msg) => {
+            deadline.rule(Rule::Gate, Ruling::Blocks(msg.clone()));
+            return give(&editor, HookDecision::BlockWithMessage(msg), Vec::new());
+        }
+        GateAnswer::Undecided => {
+            let msg = undecided_block_message(Rule::Gate);
+            return give(&editor, HookDecision::BlockWithMessage(msg), Vec::new());
+        }
+        GateAnswer::Lets => deadline.rule(Rule::Gate, Ruling::Lets),
     }
-    if let Some(msg) = within(deadline.api_limit(), gate).await.flatten() {
-        deadline.rule(Rule::Gate, Ruling::Blocks(msg.clone()));
-        return give(&editor, HookDecision::BlockWithMessage(msg), Vec::new());
-    }
-    deadline.rule(Rule::Gate, Ruling::Lets);
     // A shell command that a tool the account has says it takes is handed to
     // `contextstream-mcp run`, which sends it there or runs it here. Nothing
     // else about the call changes, and a command no tool takes is left alone.

@@ -9,12 +9,15 @@
 //! Fail-open on offline/404/timeout/non-git directories and bypassed when
 //! `CONTEXTSTREAM_HOSTED_TOOLS=off`.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mcp_client::checkout_snapshot::{compute_repo_key, compute_target_tree};
 use mcp_client::command_hints;
-use mcp_client::verification_gates::{cached_gate_policy, ReceiptCheckResult};
+use mcp_client::verification_gates::{
+    read_cached, write_cached, GatePolicyResponse, ReceiptCheckResult,
+};
 use mcp_client::ContextStreamClient;
 use serde_json::Value;
 
@@ -22,6 +25,73 @@ use super::common;
 
 /// Time budget for checking gate policy / verification receipts inside a hook.
 pub(crate) const GATE_CHECK_TIMEOUT: Duration = Duration::from_millis(2500);
+
+/// What the gate made of a tool call ([`check_pre_tool_use`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GateAnswer {
+    /// It lets the call through: no gate applies, the tree has its receipt,
+    /// or the API failed or did not answer within the gate's own limit
+    /// ([`GATE_CHECK_TIMEOUT`]), which lets the call through as released.
+    Lets,
+    /// It blocks the call, with this message.
+    Blocks(String),
+    /// The hook's limit passed before the gate could ask its API, or before
+    /// the API answered: the gate has not decided, and the hook must not
+    /// answer allow for the call.
+    Undecided,
+}
+
+/// The hook's limit passed before an API call of the gate was made or
+/// answered ([`ask_by`]).
+pub(crate) struct PastLimit;
+
+/// `call`, one API call of the gate (bounded by the gate's own limit), unless
+/// the hook's `limit` comes first: the call is not made once `limit` has
+/// passed, and is given up when it is not answered by then. Without a limit,
+/// the call as it comes. Only the gate's API calls are bounded so: its reads
+/// on this machine (its settings, the checkout's tree with git) decide from
+/// what is there, however long they take, and the hook's deadline answers
+/// for a gate still reading.
+async fn ask_by<T>(limit: Option<Instant>, call: impl Future<Output = T>) -> Result<T, PastLimit> {
+    let Some(limit) = limit else {
+        return Ok(call.await);
+    };
+    if Instant::now() >= limit {
+        return Err(PastLimit);
+    }
+    tokio::time::timeout_at(tokio::time::Instant::from_std(limit), call)
+        .await
+        .map_err(|_| PastLimit)
+}
+
+/// The gate policy for this caller and scope: the cached one while it is
+/// fresh (45 s), or the API's, cached once it answers. `None` lets the call
+/// through (the API failed or did not answer within the gate's own limit);
+/// [`PastLimit`] when `limit` passed before the API could be asked or
+/// answered.
+async fn gate_policy(
+    client: &ContextStreamClient,
+    identity: &str,
+    workspace_id: Option<&str>,
+    project_id: Option<&str>,
+    limit: Option<Instant>,
+) -> Result<Option<GatePolicyResponse>, PastLimit> {
+    let api_url = client.config().await.api_url;
+    if let Some(cached) = read_cached(identity, &api_url, workspace_id, project_id) {
+        return Ok(Some(cached));
+    }
+    let fetched = ask_by(
+        limit,
+        client.get_gate_policy(workspace_id, project_id, GATE_CHECK_TIMEOUT),
+    )
+    .await?
+    .ok()
+    .flatten();
+    if let Some(fetched) = &fetched {
+        let _ = write_cached(identity, &api_url, workspace_id, project_id, fetched);
+    }
+    Ok(fetched)
+}
 
 /// What verification gate an intercepted action triggers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -577,7 +647,10 @@ pub(crate) fn detect_mcp_gate(
 }
 
 /// Evaluate one `(gate, dir)` against the API (using the 45s policy disk cache).
-/// Returns `Some(block_message)` only when `resp.gate_enabled && !resp.allowed`.
+/// Returns `Some(block_message)` only when `resp.gate_enabled && !resp.allowed`,
+/// and [`PastLimit`] when the hook's `limit` passed before an API call could
+/// be made or answered ([`ask_by`]). The checkout's tree is read with git
+/// however long that takes.
 pub(crate) async fn check_gate_with_client(
     client: &ContextStreamClient,
     identity: &str,
@@ -585,43 +658,43 @@ pub(crate) async fn check_gate_with_client(
     project_id: Option<&str>,
     gate: GateKind,
     dir: &Path,
-) -> Option<String> {
+    limit: Option<Instant>,
+) -> Result<Option<String>, PastLimit> {
     if command_hints::switched_off(std::env::var(command_hints::ENV_SWITCH).ok().as_deref()) {
-        return None;
+        return Ok(None);
     }
     if workspace_id.is_none() && project_id.is_none() {
-        return None;
+        return Ok(None);
     }
-    let policy_resp = cached_gate_policy(
-        client,
-        identity,
-        workspace_id,
-        project_id,
-        GATE_CHECK_TIMEOUT,
-    )
-    .await?;
+    let Some(policy_resp) = gate_policy(client, identity, workspace_id, project_id, limit).await?
+    else {
+        return Ok(None);
+    };
     if !policy_resp.policy.is_gate_enabled(gate.as_str()) {
-        return None;
+        return Ok(None);
     }
-    let target_tree = compute_target_tree(dir).await?;
+    let Some(target_tree) = compute_target_tree(dir).await else {
+        return Ok(None);
+    };
     let repo_key = compute_repo_key(dir).await;
-    let resp = client
-        .check_receipts(
+    let resp = ask_by(
+        limit,
+        client.check_receipts(
             &target_tree,
             gate.as_str(),
             workspace_id,
             project_id,
             repo_key.as_deref(),
             GATE_CHECK_TIMEOUT,
-        )
-        .await
-        .ok()
-        .flatten()?;
-    if resp.gate_enabled && !resp.allowed {
-        Some(format_block_message(gate.as_str(), &resp))
-    } else {
-        None
-    }
+        ),
+    )
+    .await?;
+    Ok(match resp.ok().flatten() {
+        Some(resp) if resp.gate_enabled && !resp.allowed => {
+            Some(format_block_message(gate.as_str(), &resp))
+        }
+        _ => None,
+    })
 }
 
 /// The gates a PreToolUse invocation names, read from the call alone (no
@@ -674,8 +747,12 @@ pub(crate) fn names_a_gate(
     .is_empty()
 }
 
-/// Check verification gates for a PreToolUse invocation before `routed_bash`.
-/// Returns `Some(block_message)` when the call must be blocked, or `None` to allow.
+/// Check verification gates for a PreToolUse invocation before `routed_bash`:
+/// [`GateAnswer::Blocks`] when the call must be blocked, [`GateAnswer::Lets`]
+/// to allow, and [`GateAnswer::Undecided`] when the hook's `limit` (`None`:
+/// none) passed before one of the gate's API calls could be made or
+/// answered. What the gate reads here (its settings, the checkout's tree) is
+/// never cut short.
 pub(crate) async fn check_pre_tool_use(
     input: &Value,
     tool_lower: &str,
@@ -683,7 +760,8 @@ pub(crate) async fn check_pre_tool_use(
     cwd: &str,
     is_contextstream_call: bool,
     normalized_contextstream_tool: &str,
-) -> Option<String> {
+    limit: Option<Instant>,
+) -> GateAnswer {
     let targets = pre_tool_use_targets(
         input,
         tool_lower,
@@ -693,12 +771,12 @@ pub(crate) async fn check_pre_tool_use(
         normalized_contextstream_tool,
     );
     if targets.is_empty() {
-        return None;
+        return GateAnswer::Lets;
     }
 
     let config = common::load_config(cwd);
     if !config.is_configured() {
-        return None;
+        return GateAnswer::Lets;
     }
     let workspace_id = if is_contextstream_call {
         non_empty_str(tool_input, &["workspace_id", "workspaceId"])
@@ -715,7 +793,7 @@ pub(crate) async fn check_pre_tool_use(
         config.project_id
     };
     if workspace_id.is_none() && project_id.is_none() {
-        return None;
+        return GateAnswer::Lets;
     }
 
     let identity = command_hints::local_identity(&config.api_key);
@@ -727,20 +805,23 @@ pub(crate) async fn check_pre_tool_use(
     );
 
     for (gate, dir) in targets {
-        if let Some(msg) = check_gate_with_client(
+        match check_gate_with_client(
             &client,
             &identity,
             workspace_id.as_deref(),
             project_id.as_deref(),
             gate,
             &dir,
+            limit,
         )
         .await
         {
-            return Some(msg);
+            Ok(Some(msg)) => return GateAnswer::Blocks(msg),
+            Ok(None) => {}
+            Err(PastLimit) => return GateAnswer::Undecided,
         }
     }
-    None
+    GateAnswer::Lets
 }
 
 #[cfg(test)]
@@ -1060,16 +1141,19 @@ mod tests {
             "tool_input": {"command": "git push origin main"},
             "cwd": repo.path().to_str().unwrap()
         });
-        let blocked = check_pre_tool_use(
+        let GateAnswer::Blocks(blocked) = check_pre_tool_use(
             &input,
             "bash",
             &input["tool_input"],
             repo.path().to_str().unwrap(),
             false,
             "bash",
+            None,
         )
         .await
-        .expect("should block unverified git push");
+        else {
+            panic!("should block unverified git push");
+        };
         assert!(blocked.contains("push"), "{blocked}");
         assert!(blocked.contains(&tree[..12]), "{blocked}");
         assert!(blocked.contains("cargo test"), "{blocked}");
@@ -1116,17 +1200,211 @@ mod tests {
             "cwd": repo.path().to_str().unwrap()
         });
         // Here srv2 has empty policy `{}` -> policy.is_gate_enabled("complete") is false -> fail-open Allow!
-        assert!(check_pre_tool_use(
-            &offline_input,
-            "mcp__contextstream__progress",
-            &offline_input["tool_input"],
-            repo.path().to_str().unwrap(),
-            true,
-            "progress",
-        )
-        .await
-        .is_none());
+        assert_eq!(
+            check_pre_tool_use(
+                &offline_input,
+                "mcp__contextstream__progress",
+                &offline_input["tool_input"],
+                repo.path().to_str().unwrap(),
+                true,
+                "progress",
+                None,
+            )
+            .await,
+            GateAnswer::Lets
+        );
 
+        match prev_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        match prev_switch {
+            Some(v) => std::env::set_var(command_hints::ENV_SWITCH, v),
+            None => std::env::remove_var(command_hints::ENV_SWITCH),
+        }
+    }
+
+    /// An API that answers the gate's policy at once (push gate on) and its
+    /// receipt check (no passing receipt) after `receipt_delay`, or with a
+    /// server error when `receipt_fails`. Answers every connection.
+    async fn spawn_slow_receipt_server(
+        receipt_delay: Duration,
+        receipt_fails: bool,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let (status, body) = if req.contains("/gate-policy") {
+                        (
+                            "200 OK",
+                            serde_json::json!({"success": true, "data": {
+                                "inherited": false,
+                                "policy": {
+                                    "require_verified_tree_before_push": true,
+                                    "required_command_families": ["cargo test"],
+                                    "receipt_ttl_secs": 3600
+                                }
+                            }}),
+                        )
+                    } else if receipt_fails {
+                        (
+                            "500 Internal Server Error",
+                            serde_json::json!({"success": false}),
+                        )
+                    } else {
+                        tokio::time::sleep(receipt_delay).await;
+                        (
+                            "200 OK",
+                            serde_json::json!({"success": true, "data": {
+                                "allowed": false,
+                                "gate": "push",
+                                "gate_enabled": true,
+                                "target_tree": "0123456789abcdef0123456789abcdef01234567",
+                                "ttl_secs": 3600,
+                                "missing_command_families": ["cargo test"]
+                            }}),
+                        )
+                    };
+                    let body = body.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    /// The hook's limit bounds the gate's API calls only. Past the limit
+    /// before the gate could ask its API, or with the API's answer still
+    /// open at the limit, the gate has not decided ([`GateAnswer::Undecided`]),
+    /// never the allow. An API that fails lets the call through, as
+    /// released, and so does a policy that leaves the gate off, read from the
+    /// cache past the limit: a decision read here is never cut short.
+    #[tokio::test]
+    async fn the_hooks_limit_bounds_the_gates_api_calls_and_never_turns_them_into_an_allow() {
+        let _guard = crate::env_test_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_home = std::env::var_os("HOME");
+        let prev_switch = std::env::var_os(command_hints::ENV_SWITCH);
+        let prev_credentials = ["CONTEXTSTREAM_API_KEY", "CONTEXTSTREAM_API_URL"]
+            .map(|name| (name, std::env::var_os(name)));
+        std::env::remove_var(command_hints::ENV_SWITCH);
+        for (name, _) in &prev_credentials {
+            std::env::remove_var(name);
+        }
+        let repo = tempfile::tempdir().unwrap();
+        init_git_repo(repo.path());
+        let ws = "11111111-1111-1111-1111-111111111111";
+        std::fs::create_dir_all(repo.path().join(".contextstream")).unwrap();
+        std::fs::write(
+            repo.path().join(".contextstream/config.json"),
+            serde_json::json!({"workspace_id": ws}).to_string(),
+        )
+        .unwrap();
+        let input = serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": "git push origin main"},
+            "cwd": repo.path().to_str().unwrap()
+        });
+        let cwd = repo.path().to_str().unwrap().to_string();
+        let point_at = |url: &str| {
+            std::fs::write(
+                repo.path().join(".mcp.json"),
+                serde_json::json!({"mcpServers": {"contextstream": {"env": {
+                    "CONTEXTSTREAM_API_KEY": "limit-test-key",
+                    "CONTEXTSTREAM_API_URL": url
+                }}}})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let check = |limit: Option<Instant>| {
+            let input = input.clone();
+            let cwd = cwd.clone();
+            async move {
+                check_pre_tool_use(
+                    &input,
+                    "bash",
+                    &input["tool_input"],
+                    &cwd,
+                    false,
+                    "bash",
+                    limit,
+                )
+                .await
+            }
+        };
+
+        // Past the limit before the policy could be asked.
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        let (url, _srv) = spawn_slow_receipt_server(Duration::ZERO, false).await;
+        point_at(&url);
+        assert_eq!(check(Some(Instant::now())).await, GateAnswer::Undecided);
+
+        // The receipt check answers after the limit.
+        let (url, _srv) = spawn_slow_receipt_server(Duration::from_millis(1_500), false).await;
+        point_at(&url);
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        let asked = Instant::now();
+        assert_eq!(
+            check(Some(asked + Duration::from_millis(600))).await,
+            GateAnswer::Undecided
+        );
+        assert!(
+            asked.elapsed() < Duration::from_millis(1_400),
+            "{:?}",
+            asked.elapsed()
+        );
+        // The same, without a limit: the gate's block.
+        assert!(matches!(check(None).await, GateAnswer::Blocks(_)));
+
+        // The receipt check fails: the call goes through, as released.
+        let (url, _srv) = spawn_slow_receipt_server(Duration::ZERO, true).await;
+        point_at(&url);
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        assert_eq!(
+            check(Some(Instant::now() + Duration::from_secs(30))).await,
+            GateAnswer::Lets
+        );
+
+        // A cached policy that leaves the push gate off decides past the
+        // limit, with no API call.
+        let (url, _srv) = spawn_mock_gate_server(
+            serde_json::json!({"success": true, "data": {"inherited": false, "policy": {
+                "require_verified_tree_before_push": false,
+                "receipt_ttl_secs": 3600
+            }}}),
+            serde_json::json!({}),
+        )
+        .await;
+        point_at(&url);
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        assert_eq!(check(None).await, GateAnswer::Lets);
+        assert_eq!(check(Some(Instant::now())).await, GateAnswer::Lets);
+
+        for (name, value) in prev_credentials {
+            match value {
+                Some(v) => std::env::set_var(name, v),
+                None => std::env::remove_var(name),
+            }
+        }
         match prev_home {
             Some(v) => std::env::set_var("HOME", v),
             None => std::env::remove_var("HOME"),

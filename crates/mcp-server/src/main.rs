@@ -1277,6 +1277,8 @@ async fn run_hook(name: &str) {
     // Every end of the process below waits for a hook deadline that took
     // the answer to print it and make its records.
     mcp_server::hook_handlers::hook_done();
+    // The answer is printed: the reports the hook sent get their moment.
+    mcp_server::hook_handlers::deliver_sent_reports().await;
     if let Err(e) = result {
         eprintln!("Hook error: {}", e);
         std::process::exit(1);

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.167
 
 - **Claude Code and Cursor: the tool-call hook's time limit now covers every call from the start, so a slow read no longer makes the editor report a timed-out hook.** In 1.0.165 and 1.0.166 the limit started only once the hook's own rules had decided, so a shell line, an MCP call, a file write or a Glob waited without it while the hook read its settings and state.
   - A call one of the hook's rules has not decided by the limit (because a file it reads, a git command it runs or a lock it waits for does not answer) gets as long again, up to 4.5 s after the hook started on Linux (3 s on macOS and Windows). If the rule still has not decided, the call is blocked with a reason: "ContextStream could not check … in time … The call did not run; run it again." The hook does not answer allow while a rule that could block the call has not decided.

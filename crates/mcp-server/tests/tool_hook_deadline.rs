@@ -72,9 +72,30 @@ fn tool_hook(
     input: &Value,
     give_up: Duration,
 ) -> Ran {
+    tool_hook_with_args(
+        &["hook", "pre-tool-use"],
+        home,
+        cwd,
+        api_url,
+        env,
+        input,
+        give_up,
+    )
+}
+
+/// [`tool_hook`] with the command's arguments `args`.
+fn tool_hook_with_args(
+    args: &[&str],
+    home: &Path,
+    cwd: &Path,
+    api_url: &str,
+    env: &[(&str, &str)],
+    input: &Value,
+    give_up: Duration,
+) -> Ran {
     let mut command = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"));
     command
-        .args(["hook", "pre-tool-use"])
+        .args(args)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", home)
@@ -517,6 +538,132 @@ fn a_gate_that_cannot_decide_lets_the_call_through_at_its_own_limit() {
             ran.took
         );
     }
+}
+
+/// Make `git status` take `delay` in the hook's processes: a `git` first on
+/// the `PATH` the hook gets (in `dir`) that waits that long before it runs
+/// the real one, as on a slow disk. Every other git command runs at once.
+/// The `PATH` to give the hook.
+fn slow_git_status(dir: &Path, delay: Duration) -> String {
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8_lossy(&real.stdout).trim().to_string();
+    assert!(!real.is_empty(), "no git on PATH");
+    std::fs::create_dir_all(dir).unwrap();
+    let wrapper = dir.join("git");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in *\" status \"*) sleep {:.3} ;; esac\nexec '{real}' \"$@\"\n",
+            delay.as_secs_f64()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+/// The verification gate decides a push from the checkout's tree, which it
+/// reads with git on this machine, and asks the API about it. Here the API
+/// answers at once (no passing receipt: the gate blocks), and the disk is
+/// slow: `git status` takes 4.2 s, so the gate's block is decided about 4.3 s
+/// after the hook started, inside the client's 5 s. 1.0.165 and 1.0.166 print
+/// that block. The hook must not let the push through: the gate's own block,
+/// or, if it cannot wait that long, the block that says the gate could not
+/// be checked (as for any rule whose reads on this machine do not answer).
+/// The deadline's limit on the gate's API wait cuts the git read as well, and
+/// the hook answers the plain allow.
+#[test]
+#[ignore = "review 5: the gate's API limit also cuts its git reads, and a push the gate blocks is let through; for an author"]
+fn review5_a_push_whose_gate_reads_the_checkout_slowly_is_never_let_through() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = bound_checkout(home.path());
+    let api_url = gate_api(Receipts::MissingAfter(Duration::ZERO));
+    let path = slow_git_status(&home.path().join("slow-git"), Duration::from_millis(4_200));
+    let mut failures = Vec::new();
+    for (client, input) in [
+        ("Claude Code", claude_push(&repo)),
+        ("Cursor", cursor_push(&repo)),
+    ] {
+        let ran = tool_hook(
+            home.path(),
+            &repo,
+            &api_url,
+            &[("PATH", path.as_str())],
+            &input,
+            Duration::from_secs(8),
+        );
+        let answer: Value = serde_json::from_str(ran.stdout.trim()).unwrap_or(Value::Null);
+        let denied = match client {
+            "Cursor" => answer["permission"] == "deny",
+            _ => answer["hookSpecificOutput"]["permissionDecision"] == "deny",
+        };
+        if ran.exit != Some(0) || ran.took >= Duration::from_secs(5) || !denied {
+            failures.push(format!(
+                "{client}: the gate blocks this push, and the hook answered {:?} (exit {:?}) after {:?}",
+                ran.stdout.trim(),
+                ran.exit,
+                ran.took
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The tool hook's command as setup writes it where remote checks are set
+/// up (`--remote-checks` before the ownership marker).
+const MARKED_FOR_REMOTE_CHECKS: [&str; 4] = [
+    "hook",
+    "pre-tool-use",
+    "--remote-checks",
+    "--contextstream-managed-hook=v1",
+];
+
+/// A push from an install marked for remote checks, whose gate's API does
+/// not answer: the gate gives up at its own limit (2.5 s) and lets the push
+/// through, as on an unmarked install
+/// (`a_gate_that_cannot_decide_lets_the_call_through_at_its_own_limit`).
+/// The routing then decides in a moment on a healthy disk (no tool takes the
+/// line), and the hook answers the allow, as 1.0.165 and 1.0.166 do. The
+/// deadline's hold for the routing is counted from the hook's start (twice
+/// the budget: 1.6 s here), not from when the routing starts to read: it is
+/// over when the gate lets the line through, and the deadline at once
+/// prints "could not check whether this command goes to one of your remote
+/// checks" for a disk that answers in milliseconds.
+#[test]
+#[ignore = "review 5: a rule's hold that ended while a rule ahead of it asked the API blocks at once; for an author"]
+fn review5_a_marked_push_whose_gate_api_is_slow_is_not_blocked_for_the_routing() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = bound_checkout(home.path());
+    let api_url = gate_api(Receipts::Silent);
+    let ran = tool_hook_with_args(
+        &MARKED_FOR_REMOTE_CHECKS,
+        home.path(),
+        &repo,
+        &api_url,
+        &[(BUDGET_ENV, "800")],
+        &claude_push(&repo),
+        Duration::from_secs(8),
+    );
+    assert_eq!(ran.exit, Some(0), "{:?}", ran.stderr);
+    assert_eq!(
+        ran.answer(),
+        json!({}),
+        "the routing had no time to read after the gate let the push through ({:?})",
+        ran.took
+    );
+    assert!(
+        ran.took < Duration::from_millis(4_000),
+        "took {:?}",
+        ran.took
+    );
 }
 
 /// An API whose account has no team, said after `delay`.

@@ -316,6 +316,8 @@ enum Receipts {
     MissingAfter(Duration),
     /// Neither the policy nor the receipt check is ever answered.
     Silent,
+    /// The receipt check fails at once (a server error).
+    Failing,
 }
 
 /// An API whose workspace requires a verified tree before a push, and whose
@@ -365,6 +367,15 @@ fn gate_api(receipts: Receipts) -> String {
                             "missing_command_families": ["cargo test"],
                             "required_command_families": ["cargo test"],
                         }})
+                    }
+                    Receipts::Failing if path.contains("/receipts/check") => {
+                        let body = json!({ "success": false }).to_string();
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        return;
                     }
                     _ => json!({ "data": {} }),
                 }
@@ -579,10 +590,9 @@ fn slow_git_status(dir: &Path, delay: Duration) -> String {
 /// client's 5 s. 1.0.166 prints that block. The hook must not let the push
 /// through: the gate's own block, or, if it cannot wait that long, the block
 /// that says the gate could not be checked (as for any rule whose reads on
-/// this machine do not answer). The deadline's limit on the gate's API wait
-/// cuts the git reads as well, and the hook answers the plain allow.
+/// this machine do not answer). 04b2478c's limit on the gate's API wait cut
+/// the git reads as well, and the hook answered the plain allow.
 #[test]
-#[ignore = "review 5: the gate's API limit also cuts its git reads, and a push the gate blocks is let through; for an author"]
 fn review5_a_push_whose_gate_reads_the_checkout_slowly_is_never_let_through() {
     let home = tempfile::tempdir().unwrap();
     let repo = bound_checkout(home.path());
@@ -616,6 +626,93 @@ fn review5_a_push_whose_gate_reads_the_checkout_slowly_is_never_let_through() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The gate's reads of the checkout end in time to ask the API about the
+/// tree (`git status` takes 1.5 s, twice: about 3 s), but the API answers
+/// the receipt check only 1.5 s later, past the latest the hook can wait
+/// (4 s after its start on Linux). 1.0.166 prints the gate's block then, at
+/// about 4.5 s. The hook cannot wait for it, and must not guess that the
+/// answer would have let the push through: it blocks with "could not check
+/// this call against your workspace's verification gate", before the
+/// client's 5 s. An API that does not answer within the gate's own limit
+/// (2.5 s), or fails, still lets the push through, as released
+/// (`a_gate_that_cannot_decide_lets_the_call_through_at_its_own_limit`,
+/// `a_push_whose_receipt_check_fails_after_slow_reads_is_let_through`).
+#[test]
+fn a_push_whose_receipt_check_is_still_open_at_the_hooks_limit_is_not_let_through() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = bound_checkout(home.path());
+    let api_url = gate_api(Receipts::MissingAfter(Duration::from_millis(1_500)));
+    let path = slow_git_status(&home.path().join("slow-git"), Duration::from_millis(1_500));
+    let mut failures = Vec::new();
+    for (client, input) in [
+        ("Claude Code", claude_push(&repo)),
+        ("Cursor", cursor_push(&repo)),
+    ] {
+        let ran = tool_hook(
+            home.path(),
+            &repo,
+            &api_url,
+            &[("PATH", path.as_str())],
+            &input,
+            Duration::from_secs(8),
+        );
+        let answer: Value = serde_json::from_str(ran.stdout.trim()).unwrap_or(Value::Null);
+        let (decision, message) = match client {
+            "Cursor" => (&answer["permission"], &answer["agent_message"]),
+            _ => (
+                &answer["hookSpecificOutput"]["permissionDecision"],
+                &answer["hookSpecificOutput"]["permissionDecisionReason"],
+            ),
+        };
+        let says_why = message.as_str().is_some_and(|message| {
+            message.contains("Verification gate blocked (push)")
+                || message.contains("could not check this call against your workspace's verification gate")
+        });
+        if ran.exit != Some(0) || ran.took >= Duration::from_secs(5) || decision != "deny" || !says_why {
+            failures.push(format!(
+                "{client}: the gate blocks this push once its API answers, and the hook answered {:?} (exit {:?}) after {:?}",
+                ran.stdout.trim(),
+                ran.exit,
+                ran.took
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The gate's reads of the checkout are slow (`git status` takes 1.2 s,
+/// twice), and its API then fails the receipt check (a server error): the
+/// gate lets the push through, as it does whenever its API fails, and as
+/// 1.0.166 does. Only the hook's own limit passing before the API answers
+/// is a block.
+#[test]
+fn a_push_whose_receipt_check_fails_after_slow_reads_is_let_through() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = bound_checkout(home.path());
+    let api_url = gate_api(Receipts::Failing);
+    let path = slow_git_status(&home.path().join("slow-git"), Duration::from_millis(1_200));
+    for (client, input, allow) in [
+        ("Claude Code", claude_push(&repo), json!({})),
+        (
+            "Cursor",
+            cursor_push(&repo),
+            json!({ "permission": "allow" }),
+        ),
+    ] {
+        let ran = tool_hook(
+            home.path(),
+            &repo,
+            &api_url,
+            &[("PATH", path.as_str())],
+            &input,
+            Duration::from_secs(8),
+        );
+        assert_eq!(ran.exit, Some(0), "{client}: {:?}", ran.stderr);
+        assert_eq!(ran.answer(), allow, "{client} after {:?}", ran.took);
+        assert!(ran.took < Duration::from_secs(5), "{client}: took {:?}", ran.took);
+    }
 }
 
 /// The tool hook's command as setup writes it where remote checks are set

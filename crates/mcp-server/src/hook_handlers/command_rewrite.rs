@@ -44,6 +44,14 @@ pub struct Rewrite {
 /// goes to the hosted runner (a tool takes it, and the hosted runner helps
 /// with it), and the checks the line keeps on this machine.
 pub fn routed_bash(tool_input: &Value, cwd: &str) -> Rewrite {
+    routed_bash_noting(tool_input, cwd, &|| {})
+}
+
+/// [`routed_bash`], calling `taken` before it first asks where a check a
+/// tool takes is better run (what this machine knows of it: the check
+/// timings, `PATH`, the build caches): from then on the line may be handed
+/// away, and the hook waits for that decision.
+pub fn routed_bash_noting(tool_input: &Value, cwd: &str, taken: &dyn Fn()) -> Rewrite {
     let read = || {
         if command_hints::off_in_env() {
             return None;
@@ -71,6 +79,7 @@ pub fn routed_bash(tool_input: &Value, cwd: &str) -> Rewrite {
         &binary.to_string_lossy(),
         &cache,
         &|check| {
+            taken();
             // A line a tool takes as typed is the check already: its program is no wrapper here.
             let of_check;
             let wrappers = if cache.tool_for(check).is_some() {

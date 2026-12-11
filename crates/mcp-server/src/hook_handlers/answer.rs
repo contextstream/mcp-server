@@ -14,7 +14,7 @@
 
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// What an answer records once it has been printed. Run at most once, by
@@ -70,6 +70,14 @@ pub(crate) fn wait_before_ending(wait: Record) {
         .push(wait);
 }
 
+/// Make `record` once the hook's answer is printed, whoever prints it: state
+/// the hook keeps in order (a sweep of old entries, the touch that keeps one
+/// from retention) that its answer must not wait for. Run with the waits
+/// before the end ([`wait_before_ending`]), and cut as they are.
+pub(crate) fn after_the_answer(record: Record) {
+    wait_before_ending(record);
+}
+
 fn waits_before_end() -> Vec<Record> {
     std::mem::take(
         &mut *BEFORE_END
@@ -81,15 +89,25 @@ fn waits_before_end() -> Vec<Record> {
 /// Taken by whichever prints first, the hook or its deadline: the editor
 /// reads one answer.
 static ANSWERED: AtomicBool = AtomicBool::new(false);
+
 /// The version the deadline prints if it comes first.
-static READY: Mutex<Option<Answer>> = Mutex::new(None);
+struct Ready {
+    answer: Answer,
+    /// A deadline that comes before this waits for a newer version until
+    /// then ([`publish_held`]).
+    held_until: Option<Instant>,
+}
+
+static READY: Mutex<Option<Ready>> = Mutex::new(None);
+/// Told whenever a version is published or an answer printed: a deadline
+/// that holds its answer waits on it.
+static CHANGED: Condvar = Condvar::new();
 /// Set when the deadline takes the answer (with `ANSWERED`, under
 /// [`READY`]'s lock): when it ends the process at the latest. From then on
 /// the process is the deadline's to end: its print, and the records after
 /// it, are cut by any other end.
 static DEADLINE_ENDS_BY: OnceLock<Instant> = OnceLock::new();
-
-fn ready() -> MutexGuard<'static, Option<Answer>> {
+fn ready() -> MutexGuard<'static, Option<Ready>> {
     READY
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -98,9 +116,21 @@ fn ready() -> MutexGuard<'static, Option<Answer>> {
 /// Make `answer` the one the deadline prints if it comes before the hook's
 /// own. Nothing once an answer was printed.
 pub(crate) fn publish(answer: Answer) {
+    publish_held(answer, None);
+}
+
+/// [`publish`] `answer`, held until `until`: a deadline that comes before
+/// then waits for the hook to publish a newer version (the decision of a
+/// rule it is still reading for) or to answer itself, and prints `answer`
+/// only if neither came by `until`. `None` is not held.
+pub(crate) fn publish_held(answer: Answer, until: Option<Instant>) {
     let mut ready = ready();
     if !ANSWERED.load(Ordering::SeqCst) {
-        *ready = Some(answer);
+        *ready = Some(Ready {
+            answer,
+            held_until: until,
+        });
+        CHANGED.notify_all();
     }
 }
 
@@ -118,6 +148,7 @@ pub(crate) fn give(answer: Answer) -> bool {
             return false;
         }
         *ready = None;
+        CHANGED.notify_all();
     }
     let printed = print(&answer).is_ok();
     let_go_of_output();
@@ -141,13 +172,15 @@ pub(crate) fn hook_done() {
     let ready = ready();
     if ANSWERED.swap(true, Ordering::SeqCst) {
         leave_the_end_to_the_deadline(ready);
+        return;
     }
+    CHANGED.notify_all();
 }
 
 /// If the deadline took the answer, wait for it to end the process (by its
 /// `end_by`), and never return. `ready` is [`READY`]'s lock, under which
 /// `ANSWERED` was found taken; it is let go of before the wait.
-fn leave_the_end_to_the_deadline(ready: MutexGuard<'static, Option<Answer>>) {
+fn leave_the_end_to_the_deadline(ready: MutexGuard<'static, Option<Ready>>) {
     let ends_by = DEADLINE_ENDS_BY.get().copied();
     drop(ready);
     if let Some(end_by) = ends_by {
@@ -179,30 +212,66 @@ fn print(answer: &Answer) -> std::io::Result<()> {
 /// At `deadline`, unless the hook has answered by then, print the version it
 /// published last and end the process with success: the hook's own thread
 /// may be inside a call (a lock, the disk) that no timeout of its runtime can
-/// cut, so the deadline keeps a thread of its own. The printed version's
-/// records are made after the print, until `end_by` at most, and the hook's
-/// own thread waits for them ([`give`], [`hook_done`]): only this thread ends
-/// a process whose answer it took. A hook that answered itself is ended at
-/// `end_by` too, whatever it is still recording: the editor's own limit is
-/// near.
+/// cut, so the deadline keeps a thread of its own. A version published held
+/// ([`publish_held`]) is waited on until it is replaced, the hook answers, or
+/// its hold ends. The printed version's records are made after the print,
+/// until `end_by` at most (moved as late as the print was held), and the
+/// hook's own thread waits for them ([`give`], [`hook_done`]): only this
+/// thread ends a process whose answer it took. A hook that answered itself
+/// is ended at `end_by` too, whatever it is still recording: the editor's
+/// own limit is near.
 pub(crate) fn answer_by(deadline: Instant, end_by: Instant) {
     let _ = std::thread::Builder::new()
         .name("contextstream-hook-deadline".to_string())
         .spawn(move || {
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            let mut end_by = end_by;
+            let mut held = false;
             let taken = {
                 let mut ready = ready();
-                (!ANSWERED.swap(true, Ordering::SeqCst)).then(|| {
-                    let _ = DEADLINE_ENDS_BY.set(end_by);
-                    ready.take().unwrap_or_default()
-                })
+                loop {
+                    if ANSWERED.load(Ordering::SeqCst) {
+                        break None;
+                    }
+                    let now = Instant::now();
+                    match ready.as_ref().and_then(|ready| ready.held_until) {
+                        Some(until) if now < until => {
+                            held = true;
+                            ready = CHANGED
+                                .wait_timeout(ready, until - now)
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .0;
+                        }
+                        _ => {
+                            ANSWERED.store(true, Ordering::SeqCst);
+                            if held {
+                                // Held for a rule that is still reading: the
+                                // machine is stuck on something, and the
+                                // process ends soon after the print.
+                                end_by = end_by.max(now + HELD_RECORD_TIME);
+                            }
+                            let _ = DEADLINE_ENDS_BY.set(end_by);
+                            break Some(ready.take().map(|ready| ready.answer).unwrap_or_default());
+                        }
+                    }
+                }
             };
+            if taken.is_none() && held {
+                // The hook answered while the deadline held for it: its
+                // process ends as long after that answer as after one at
+                // the deadline.
+                end_by = end_by.max(process_end(process_started(), Instant::now()));
+            }
             match taken {
                 Some(answer) => {
                     let printed = print(&answer).is_ok();
                     let_go_of_output();
                     let mut work = if printed { answer.records } else { Vec::new() };
-                    work.extend(waits_before_end());
+                    // After a held print the state the hook keeps in order
+                    // waits for a later hook: it would read what is stuck.
+                    if !held {
+                        work.extend(waits_before_end());
+                    }
                     if !work.is_empty() {
                         record_until(work, end_by);
                     }
@@ -268,6 +337,10 @@ fn end_now() -> ! {
 /// Code and Cursor give a prompt or tool-call hook however late the deadline
 /// was set ([`PROCESS_END_LIMIT`]).
 const RECORD_TIME: Duration = Duration::from_millis(500);
+/// The same, after an answer the deadline held for a rule that never
+/// decided ([`publish_held`]): what made it wait is likely to hold the
+/// records too, and the editor has waited long enough.
+const HELD_RECORD_TIME: Duration = Duration::from_millis(100);
 const PROCESS_END_LIMIT: Duration = Duration::from_millis(4_750);
 
 /// Whether this system reads when a hook's process began
@@ -372,6 +445,19 @@ pub(crate) fn process_end(started: Instant, deadline: Instant) -> Instant {
     (deadline + RECORD_TIME)
         .min(started + PROCESS_END_LIMIT)
         .max(deadline)
+}
+
+/// The latest a hook that holds its answer for one of its own rules (still
+/// reading what it decides from) prints it, counted from its process's
+/// start: with the records after the print the process ends by
+/// [`PROCESS_END_LIMIT`], inside the client's 5 s. Where the start is not
+/// read, [`UNSEEN_START_MARGIN`] earlier ([`default_budget`]).
+const HOLD_LIMIT: Duration = Duration::from_millis(4_000);
+
+/// When a hook that `started` prints at the latest an answer it holds for a
+/// rule ([`publish_held`]).
+pub(crate) fn hold_limit(started: Instant) -> Instant {
+    started + default_budget(HOLD_LIMIT, START_IS_READ)
 }
 
 /// How long a record made after the answer waits for a state file's lock.
@@ -548,6 +634,110 @@ mod tests {
         assert_eq!(exit, Some(0), "hook_done returned (4), or the process hung");
         assert_eq!(printed.matches(DEADLINE_ANSWER).count(), 1, "{printed:?}");
         assert!(recorded, "the process ended before the deadline's record");
+    }
+
+    /// A deadline that comes while its answer is held waits: the version the
+    /// hook publishes meanwhile (a rule decided) is the one printed.
+    #[cfg(unix)]
+    #[test]
+    fn a_held_answer_waits_for_the_version_the_hook_publishes() {
+        if std::env::var_os(CHILD).is_some() {
+            let now = Instant::now();
+            publish_held(
+                Answer::new(Some(DEADLINE_ANSWER.to_string())),
+                Some(now + Duration::from_millis(1_500)),
+            );
+            answer_by(
+                now + Duration::from_millis(30),
+                now + Duration::from_millis(500),
+            );
+            std::thread::sleep(Duration::from_millis(200));
+            publish(Answer::new(Some(HOOK_ANSWER.to_string())));
+            std::thread::sleep(Duration::from_secs(5));
+            std::process::exit(7);
+        }
+        let started = Instant::now();
+        let (exit, printed, _) =
+            run_child("a_held_answer_waits_for_the_version_the_hook_publishes");
+        assert_eq!(exit, Some(0), "{printed:?}");
+        assert_eq!(printed.matches(HOOK_ANSWER).count(), 1, "{printed:?}");
+        assert!(!printed.contains(DEADLINE_ANSWER), "{printed:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(1_400),
+            "held to its end"
+        );
+    }
+
+    /// A held answer nothing replaces is printed when its hold ends, not
+    /// before, and the process ends soon after: the records it waits for
+    /// are its own, for a moment, and not the waits before the end (state
+    /// kept in order, which would read what is stuck).
+    #[cfg(unix)]
+    #[test]
+    fn a_held_answer_is_printed_when_its_hold_ends() {
+        if std::env::var_os(CHILD).is_some() {
+            let now = Instant::now();
+            wait_before_ending(Arc::new(|| std::thread::sleep(Duration::from_secs(5))));
+            publish_held(
+                Answer::new(Some(DEADLINE_ANSWER.to_string())),
+                Some(now + Duration::from_millis(400)),
+            );
+            answer_by(
+                now + Duration::from_millis(30),
+                now + Duration::from_millis(100),
+            );
+            std::thread::sleep(Duration::from_secs(5));
+            std::process::exit(8);
+        }
+        let started = Instant::now();
+        let (exit, printed, _) = run_child("a_held_answer_is_printed_when_its_hold_ends");
+        let took = started.elapsed();
+        assert_eq!(exit, Some(0), "{printed:?}");
+        assert_eq!(printed.matches(DEADLINE_ANSWER).count(), 1, "{printed:?}");
+        assert!(
+            took >= Duration::from_millis(400),
+            "printed before its hold ended: {took:?}"
+        );
+        assert!(took < Duration::from_millis(1_500), "{took:?}");
+    }
+
+    /// The hook answers itself while the deadline holds, past the end the
+    /// deadline was set with: its answer is printed, and its records get as
+    /// long after it as after an answer at the deadline.
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_that_answers_while_the_deadline_holds_keeps_its_record_time() {
+        if std::env::var_os(CHILD).is_some() {
+            let now = Instant::now();
+            let record = std::path::PathBuf::from(std::env::var_os(RECORD).unwrap());
+            publish_held(
+                Answer::new(Some(DEADLINE_ANSWER.to_string())),
+                Some(now + Duration::from_secs(2)),
+            );
+            answer_by(
+                now + Duration::from_millis(30),
+                now + Duration::from_millis(200),
+            );
+            std::thread::sleep(Duration::from_millis(300));
+            give(
+                Answer::new(Some(HOOK_ANSWER.to_string())).recording_all([Arc::new(move || {
+                    std::thread::sleep(Duration::from_millis(200));
+                    let _ = std::fs::write(&record, "recorded");
+                })
+                    as Record]),
+            );
+            std::process::exit(6);
+        }
+        let (exit, printed, recorded) =
+            run_child("a_hook_that_answers_while_the_deadline_holds_keeps_its_record_time");
+        assert_eq!(
+            exit,
+            Some(6),
+            "the deadline ended the hook mid-record: {printed:?}"
+        );
+        assert_eq!(printed.matches(HOOK_ANSWER).count(), 1, "{printed:?}");
+        assert!(!printed.contains(DEADLINE_ANSWER), "{printed:?}");
+        assert!(recorded);
     }
 
     /// The hook's thread is done before its deadline: the deadline does not

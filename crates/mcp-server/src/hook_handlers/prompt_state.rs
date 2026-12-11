@@ -250,30 +250,59 @@ fn claim_session_context_tip_at(path: &Path, key: &str) -> std::io::Result<bool>
 /// [`SESSION_INIT_TOUCH_INTERVAL`] is rewritten, under the lock, so that
 /// retention keeps a session that is still at work.
 fn is_session_init_required_at(path: &Path, key: &str) -> std::io::Result<bool> {
+    let read = read_session_init_entry(path, key)?;
+    if !read.touch_due {
+        return Ok(read.required);
+    }
+    // The touch only keeps the entry from retention: when another process
+    // holds the lock, or the write fails (a full or read-only disk), the
+    // answer read above stands and a later read touches.
+    Ok(touch_session_init_at(path, key)
+        .ok()
+        .flatten()
+        .unwrap_or(read.required))
+}
+
+/// What the init gate's state says about one session, read without the lock
+/// and without writing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionInitRead {
+    /// Whether the session's gate is up.
+    pub required: bool,
+    /// Whether its entry is older than [`SESSION_INIT_TOUCH_INTERVAL`] and
+    /// due the touch that keeps it from retention.
+    pub touch_due: bool,
+}
+
+fn read_session_init_entry(path: &Path, key: &str) -> std::io::Result<SessionInitRead> {
     let state: SessionInitStateFile = match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SessionInitRead::default())
+        }
         Err(error) => return Err(error),
     };
     let Some(entry) = state.sessions.get(key) else {
-        return Ok(false);
+        return Ok(SessionInitRead::default());
     };
     let touched_lately = parse_rfc3339_utc(&entry.updated_at)
         .is_some_and(|updated_at| chrono::Utc::now() - updated_at < SESSION_INIT_TOUCH_INTERVAL);
-    if touched_lately {
-        return Ok(entry.require_init);
-    }
-    // The touch only keeps the entry from retention: when another process
-    // holds the lock, the answer read above stands and a later read touches.
-    match with_session_init_state_within(path, Some(SESSION_INIT_TOUCH_LOCK_WAIT), |state| {
-        state.sessions.get_mut(key).is_some_and(|entry| {
+    Ok(SessionInitRead {
+        required: entry.require_init,
+        touch_due: !touched_lately,
+    })
+}
+
+/// Touch the session's entry under the lock (waiting at most
+/// [`SESSION_INIT_TOUCH_LOCK_WAIT`] for it): whether its gate is up, as the
+/// locked state says, or `None` when it has no entry.
+fn touch_session_init_at(path: &Path, key: &str) -> std::io::Result<Option<bool>> {
+    with_session_init_state_within(path, Some(SESSION_INIT_TOUCH_LOCK_WAIT), |state| {
+        state.sessions.get_mut(key).map(|entry| {
             entry.updated_at = chrono::Utc::now().to_rfc3339();
             entry.require_init
         })
-    }) {
-        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Ok(entry.require_init),
-        other => other,
-    }
+    })
 }
 
 /// Arm the init gate for the host session of `input`. With `wait`, the hook
@@ -310,11 +339,30 @@ pub fn clear_session_init_required_waiting(
     }
 }
 
-/// Whether the init gate of `input`'s session is kept by folder, in the
-/// prompt state that [`cleanup_stale`] sweeps (a client that sends no host
-/// session id), rather than by session.
-pub fn init_gate_kept_by_folder(input: &Value) -> bool {
-    session_init_key(input).is_none()
+/// [`is_session_init_required`] read only: nothing is written, and the
+/// entry's touch, when due, is left to [`touch_session_init`] (the tool hook
+/// makes it once its answer is printed). A failed or slow write can then
+/// neither hold nor change the gate's answer.
+pub fn read_session_init_required(cwd: &str, input: &Value) -> SessionInitRead {
+    let Some(key) = session_init_key(input) else {
+        return SessionInitRead {
+            required: is_init_required(cwd),
+            touch_due: false,
+        };
+    };
+    session_init_state_path()
+        .and_then(|path| read_session_init_entry(&path, &key).ok())
+        .unwrap_or_default()
+}
+
+/// The touch [`read_session_init_required`] found due for `input`'s session.
+pub fn touch_session_init(input: &Value) {
+    let Some(key) = session_init_key(input) else {
+        return;
+    };
+    if let Some(path) = session_init_state_path() {
+        let _ = touch_session_init_at(&path, &key);
+    }
 }
 
 pub fn is_session_init_required(cwd: &str, input: &Value) -> bool {
@@ -411,7 +459,33 @@ fn state_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".contextstream").join("prompt-state.json"))
 }
 
+/// The prompt state as [`cleanup_stale`] would leave it, after
+/// [`read_as_swept`]: every folder's entry older than this many minutes is
+/// left out of what this process reads (0: none is).
+static READ_SWEPT_MINUTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// From now on, this process reads the prompt state as
+/// [`cleanup_stale`]`(max_age_minutes)` would leave it, without writing:
+/// a hook that must answer first sweeps after its answer is printed, and
+/// decides as if it had swept before. What it writes in the meantime leaves
+/// the swept entries out, as the sweep would.
+pub fn read_as_swept(max_age_minutes: u64) {
+    READ_SWEPT_MINUTES.store(max_age_minutes, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn read_state() -> PromptStateFile {
+    let mut state = read_state_as_written();
+    let minutes = READ_SWEPT_MINUTES.load(std::sync::atomic::Ordering::Relaxed);
+    if minutes > 0 {
+        let now = chrono::Utc::now();
+        state
+            .workspaces
+            .retain(|_, entry| is_fresh(entry, now, minutes));
+    }
+    state
+}
+
+fn read_state_as_written() -> PromptStateFile {
     let Some(path) = state_path() else {
         return PromptStateFile::default();
     };
@@ -419,6 +493,17 @@ fn read_state() -> PromptStateFile {
         .ok()
         .and_then(|c| serde_json::from_str(&c).ok())
         .unwrap_or_default()
+}
+
+/// Whether [`cleanup_stale`]`(max_age_minutes)` keeps `entry` at `now`.
+fn is_fresh(
+    entry: &PromptStateEntry,
+    now: chrono::DateTime<chrono::Utc>,
+    max_age_minutes: u64,
+) -> bool {
+    chrono::DateTime::parse_from_rfc3339(&entry.updated_at).is_ok_and(|updated| {
+        now.signed_duration_since(updated).num_minutes() < max_age_minutes as i64
+    })
 }
 
 /// Replace the state whole: written beside it, then renamed over it. Every
@@ -812,18 +897,13 @@ pub fn cleanup_stale(max_age_minutes: u64) {
             super::durable_capture::LEFTOVER_COPY_AGE,
         );
     }
-    let mut state = read_state();
+    let mut state = read_state_as_written();
     let now = chrono::Utc::now();
     let original_count = state.workspaces.len();
 
-    state.workspaces.retain(|_, entry| {
-        if let Ok(updated) = chrono::DateTime::parse_from_rfc3339(&entry.updated_at) {
-            let age = now.signed_duration_since(updated);
-            age.num_minutes() < max_age_minutes as i64
-        } else {
-            false
-        }
-    });
+    state
+        .workspaces
+        .retain(|_, entry| is_fresh(entry, now, max_age_minutes));
 
     if state.workspaces.len() != original_count {
         let _ = write_state(&state);
@@ -907,6 +987,55 @@ mod tests {
         clear_session_init_required_at(&path, &original).expect("initialize");
         mark_session_init_required_at(&path, &resumed).expect("replayed start");
         assert!(!is_session_init_required_at(&path, &resumed).expect("read resumed session"));
+    }
+
+    /// An entry an hour old is read as it is, and its touch left for later;
+    /// a touch that cannot be written (here its lock is a folder) never
+    /// turns the gate's answer into "no gate".
+    #[test]
+    fn session_init_is_read_without_writing_and_a_failed_touch_keeps_the_answer() {
+        let directory = tempfile::tempdir().expect("create isolated hook state");
+        let path = directory.path().join("session-init-state.json");
+        let key =
+            session_init_key(&serde_json::json!({ "session_id": "old" })).expect("host identity");
+        let mut state = SessionInitStateFile::default();
+        state.sessions.insert(
+            key.clone(),
+            serde_json::from_value(serde_json::json!({
+                "require_init": true,
+                "context_tip_shown": false,
+                "updated_at": (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339(),
+            }))
+            .expect("entry"),
+        );
+        std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(
+            read_session_init_entry(&path, &key).expect("read"),
+            SessionInitRead {
+                required: true,
+                touch_due: true
+            }
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before, "read wrote");
+        assert!(!path.with_extension("lock").exists(), "read took the lock");
+
+        std::fs::create_dir(path.with_extension("lock")).unwrap();
+        assert!(touch_session_init_at(&path, &key).is_err());
+        assert!(is_session_init_required_at(&path, &key).expect("read stands"));
+        std::fs::remove_dir(path.with_extension("lock")).unwrap();
+
+        assert_eq!(
+            touch_session_init_at(&path, &key).expect("touch"),
+            Some(true)
+        );
+        assert_eq!(
+            read_session_init_entry(&path, &key).expect("read touched"),
+            SessionInitRead {
+                required: true,
+                touch_due: false
+            }
+        );
     }
 
     #[test]

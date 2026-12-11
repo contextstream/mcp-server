@@ -2670,6 +2670,13 @@ impl<'a> ToolDeadline<'a> {
             .map(|held| held.checked_sub(API_LIMIT_MARGIN).unwrap_or(held))
     }
 
+    /// Whether a rule that asks the API comes too late to ask it at all (a
+    /// read before it stalled up to its limit).
+    fn past_api_limit(&self) -> bool {
+        self.api_limit()
+            .is_some_and(|limit| limit <= Instant::now())
+    }
+
     /// Make the answer the rules stand on, with the notice and its records,
     /// the one the deadline prints, and start the deadline (the first
     /// time). A rule still open holds the deadline's answer for it, and the
@@ -3160,6 +3167,12 @@ pub async fn handle() -> Result<()> {
         is_contextstream_call,
         &normalized_contextstream_tool,
     );
+    if waits_for_gate && deadline.past_api_limit() {
+        // Too late to ask the API at all: not an allow for a call the gate
+        // might block, but the block the deadline prints for it.
+        let msg = undecided_block_message(Rule::Gate);
+        return give(&editor, HookDecision::BlockWithMessage(msg), Vec::new());
+    }
     if let Some(msg) = within(deadline.api_limit(), gate).await.flatten() {
         deadline.rule(Rule::Gate, Ruling::Blocks(msg.clone()));
         return give(&editor, HookDecision::BlockWithMessage(msg), Vec::new());
@@ -3191,7 +3204,6 @@ pub async fn handle() -> Result<()> {
         deadline.rule(Rule::Routing, Ruling::Lets);
         super::check_timing::stamp(&input, &cwd, &routed);
     }
-    deadline.rule(Rule::Routing, Ruling::Lets);
 
     // Keep the index hot for the turn's searches: when the agent is about to
     // call ContextStream search/context, synchronously flush this folder's
@@ -3310,6 +3322,10 @@ pub async fn handle() -> Result<()> {
     };
     let emit = |decision: HookDecision| emit_telling(decision, Vec::new());
 
+    if waits_for_team_guard && deadline.past_api_limit() {
+        let msg = undecided_block_message(Rule::TeamGuard);
+        return emit(HookDecision::BlockWithMessage(msg));
+    }
     if is_contextstream_call {
         // As the gate, it stops waiting for its API in time to let the call
         // through before the deadline's hold for it ends.

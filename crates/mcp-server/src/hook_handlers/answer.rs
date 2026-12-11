@@ -264,7 +264,10 @@ pub(crate) fn answer_by(deadline: Instant, end_by: Instant) {
                         _ => {
                             ANSWERED.store(true, Ordering::SeqCst);
                             if held {
-                                end_by = end_by.max(process_end(process_started(), now));
+                                // Held for a rule that is still reading: the
+                                // machine is stuck on something, and the
+                                // process ends soon after the print.
+                                end_by = end_by.max(now + HELD_RECORD_TIME);
                                 note_end(end_by);
                             }
                             let _ = DEADLINE_ENDS_BY.set(end_by);
@@ -285,7 +288,11 @@ pub(crate) fn answer_by(deadline: Instant, end_by: Instant) {
                     let printed = print(&answer).is_ok();
                     let_go_of_output();
                     let mut work = if printed { answer.records } else { Vec::new() };
-                    work.extend(waits_before_end());
+                    // After a held print the state the hook keeps in order
+                    // waits for a later hook: it would read what is stuck.
+                    if !held {
+                        work.extend(waits_before_end());
+                    }
                     if !work.is_empty() {
                         record_until(work, end_by);
                     }
@@ -351,6 +358,10 @@ fn end_now() -> ! {
 /// Code and Cursor give a prompt or tool-call hook however late the deadline
 /// was set ([`PROCESS_END_LIMIT`]).
 const RECORD_TIME: Duration = Duration::from_millis(500);
+/// The same, after an answer the deadline held for a rule that never
+/// decided ([`publish_held`]): what made it wait is likely to hold the
+/// records too, and the editor has waited long enough.
+const HELD_RECORD_TIME: Duration = Duration::from_millis(100);
 const PROCESS_END_LIMIT: Duration = Duration::from_millis(4_750);
 
 /// Whether this system reads when a hook's process began
@@ -675,12 +686,15 @@ mod tests {
     }
 
     /// A held answer nothing replaces is printed when its hold ends, not
-    /// before, and the process ends then.
+    /// before, and the process ends soon after: the records it waits for
+    /// are its own, for a moment, and not the waits before the end (state
+    /// kept in order, which would read what is stuck).
     #[cfg(unix)]
     #[test]
     fn a_held_answer_is_printed_when_its_hold_ends() {
         if std::env::var_os(CHILD).is_some() {
             let now = Instant::now();
+            wait_before_ending(Arc::new(|| std::thread::sleep(Duration::from_secs(5))));
             publish_held(
                 Answer::new(Some(DEADLINE_ANSWER.to_string())),
                 Some(now + Duration::from_millis(400)),
@@ -698,7 +712,7 @@ mod tests {
         assert_eq!(exit, Some(0), "{printed:?}");
         assert_eq!(printed.matches(DEADLINE_ANSWER).count(), 1, "{printed:?}");
         assert!(took >= Duration::from_millis(400), "printed before its hold ended: {took:?}");
-        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert!(took < Duration::from_millis(1_500), "{took:?}");
     }
 
     /// The hook answers itself while the deadline holds, past the end the

@@ -498,7 +498,9 @@ fn zz_measure_ordinary_calls_on_a_slow_disk() {
     );
     let api = quick_api();
     let open_delays_ms: [u64; 9] = [0, 50, 100, 200, 300, 400, 600, 900, 1_500];
-    let late_ms: [u64; 7] = [2_500, 3_500, 3_900, 4_200, 4_600, 5_500, 9_000];
+    let late_ms: [u64; 10] = [
+        2_500, 3_500, 3_900, 4_200, 4_400, 4_500, 4_600, 4_800, 5_500, 9_000,
+    ];
     let mut threads = Vec::new();
     for call in CALLS {
         let api = api.clone();
@@ -514,7 +516,10 @@ fn zz_measure_ordinary_calls_on_a_slow_disk() {
                         ("SLOW_OPEN_MS", delay.to_string()),
                     ];
                     let outcome = run(&home, &call, &api, &env);
-                    lines.push(report("open", &call, &format!("{delay}ms/open"), &outcome));
+                    lines.push((
+                        outcome.end_ms,
+                        report("open", &call, &format!("{delay}ms/open"), &outcome),
+                    ));
                 }
             }
             if let Some(file) = call.late_file {
@@ -542,16 +547,28 @@ fn zz_measure_ordinary_calls_on_a_slow_disk() {
                     );
                     let outcome = run(&home, &call, &api, &[]);
                     stop.store(true, Ordering::SeqCst);
-                    lines.push(report("late", &call, &format!("{late}ms"), &outcome));
+                    lines.push((
+                        outcome.end_ms,
+                        report("late", &call, &format!("{late}ms"), &outcome),
+                    ));
                 }
             }
             lines
         }));
     }
+    let mut runs = 0;
+    let mut worst: Option<(u128, String)> = None;
     for thread in threads {
-        for line in thread.join().unwrap() {
+        for (end_ms, line) in thread.join().unwrap() {
             println!("{line}");
+            runs += 1;
+            if worst.as_ref().is_none_or(|(worst, _)| end_ms > *worst) {
+                worst = Some((end_ms, line));
+            }
         }
+    }
+    if let Some((end_ms, line)) = worst {
+        println!("SLOW|worst end|{end_ms}ms over {runs} runs|{line}");
     }
 }
 

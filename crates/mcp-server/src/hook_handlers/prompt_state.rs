@@ -996,8 +996,8 @@ mod tests {
     fn session_init_is_read_without_writing_and_a_failed_touch_keeps_the_answer() {
         let directory = tempfile::tempdir().expect("create isolated hook state");
         let path = directory.path().join("session-init-state.json");
-        let key = session_init_key(&serde_json::json!({ "session_id": "old" }))
-            .expect("host identity");
+        let key =
+            session_init_key(&serde_json::json!({ "session_id": "old" })).expect("host identity");
         let mut state = SessionInitStateFile::default();
         state.sessions.insert(
             key.clone(),
@@ -1025,7 +1025,10 @@ mod tests {
         assert!(is_session_init_required_at(&path, &key).expect("read stands"));
         std::fs::remove_dir(path.with_extension("lock")).unwrap();
 
-        assert_eq!(touch_session_init_at(&path, &key).expect("touch"), Some(true));
+        assert_eq!(
+            touch_session_init_at(&path, &key).expect("touch"),
+            Some(true)
+        );
         assert_eq!(
             read_session_init_entry(&path, &key).expect("read touched"),
             SessionInitRead {

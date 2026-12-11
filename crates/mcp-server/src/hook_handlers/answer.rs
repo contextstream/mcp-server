@@ -678,11 +678,15 @@ mod tests {
             std::process::exit(7);
         }
         let started = Instant::now();
-        let (exit, printed, _) = run_child("a_held_answer_waits_for_the_version_the_hook_publishes");
+        let (exit, printed, _) =
+            run_child("a_held_answer_waits_for_the_version_the_hook_publishes");
         assert_eq!(exit, Some(0), "{printed:?}");
         assert_eq!(printed.matches(HOOK_ANSWER).count(), 1, "{printed:?}");
         assert!(!printed.contains(DEADLINE_ANSWER), "{printed:?}");
-        assert!(started.elapsed() < Duration::from_millis(1_400), "held to its end");
+        assert!(
+            started.elapsed() < Duration::from_millis(1_400),
+            "held to its end"
+        );
     }
 
     /// A held answer nothing replaces is printed when its hold ends, not
@@ -711,7 +715,10 @@ mod tests {
         let took = started.elapsed();
         assert_eq!(exit, Some(0), "{printed:?}");
         assert_eq!(printed.matches(DEADLINE_ANSWER).count(), 1, "{printed:?}");
-        assert!(took >= Duration::from_millis(400), "printed before its hold ended: {took:?}");
+        assert!(
+            took >= Duration::from_millis(400),
+            "printed before its hold ended: {took:?}"
+        );
         assert!(took < Duration::from_millis(1_500), "{took:?}");
     }
 
@@ -744,7 +751,11 @@ mod tests {
         }
         let (exit, printed, recorded) =
             run_child("a_hook_that_answers_while_the_deadline_holds_keeps_its_record_time");
-        assert_eq!(exit, Some(6), "the deadline ended the hook mid-record: {printed:?}");
+        assert_eq!(
+            exit,
+            Some(6),
+            "the deadline ended the hook mid-record: {printed:?}"
+        );
         assert_eq!(printed.matches(HOOK_ANSWER).count(), 1, "{printed:?}");
         assert!(!printed.contains(DEADLINE_ANSWER), "{printed:?}");
         assert!(recorded);

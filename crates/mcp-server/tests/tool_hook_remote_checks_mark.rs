@@ -131,7 +131,11 @@ fn setup_marks_the_tool_hook_for_remote_checks_only_where_they_are_set_up() {
     let unmarked = pre_tool_use(&home);
     assert_eq!(
         unmarked,
-        vec![vec!["hook".to_string(), "pre-tool-use".to_string(), MARKER.to_string()]],
+        vec![vec![
+            "hook".to_string(),
+            "pre-tool-use".to_string(),
+            MARKER.to_string()
+        ]],
         "{:#}",
         claude_settings(&home)
     );
@@ -154,7 +158,10 @@ fn setup_marks_the_tool_hook_for_remote_checks_only_where_they_are_set_up() {
     );
     for event in ["PostToolUse", "UserPromptSubmit", "SessionStart", "Stop"] {
         for arguments in managed_arguments(&claude_settings(&home), event) {
-            assert!(!arguments.iter().any(|argument| argument == MARK), "{event}: {arguments:?}");
+            assert!(
+                !arguments.iter().any(|argument| argument == MARK),
+                "{event}: {arguments:?}"
+            );
         }
     }
     // The marked form is current: doctor passes, and a second refresh

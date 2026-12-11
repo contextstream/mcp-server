@@ -2909,7 +2909,13 @@ pub(super) fn contains_owned_hook_command(value: &Value) -> bool {
 pub(super) fn current_managed_hook_name(command: &str) -> Option<&str> {
     let (_, rest) = super::codex_hooks::parse_program_and_rest(without_quiet_guard(command))?;
     let mut args = rest.split_whitespace();
-    match (args.next(), args.next(), args.next(), args.next(), args.next()) {
+    match (
+        args.next(),
+        args.next(),
+        args.next(),
+        args.next(),
+        args.next(),
+    ) {
         (Some("hook"), Some(hook_name), Some(MANAGED_HOOK_ARGUMENT), None, None) => Some(hook_name),
         (Some("hook"), Some(hook_name), Some(option), Some(MANAGED_HOOK_ARGUMENT), None)
             if is_managed_option(option) =>

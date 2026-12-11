@@ -2490,9 +2490,7 @@ impl Rule {
             Rule::TeamGuard => "whether this account may use team memory",
             Rule::InitGate => "whether this session has called init",
             Rule::PlanChecks => "how this plan is saved",
-            Rule::WriteGuards => {
-                "whether this file is a handoff file or Claude's auto memory"
-            }
+            Rule::WriteGuards => "whether this file is a handoff file or Claude's auto memory",
             Rule::IndexWarmUp => "whether this folder's index is ready",
         }
     }
@@ -3329,8 +3327,11 @@ pub async fn handle() -> Result<()> {
     if is_contextstream_call {
         // As the gate, it stops waiting for its API in time to let the call
         // through before the deadline's hold for it ends.
-        let guard =
-            team_memory_action_guard(&normalized_contextstream_tool, &tool_input, &compliance_config);
+        let guard = team_memory_action_guard(
+            &normalized_contextstream_tool,
+            &tool_input,
+            &compliance_config,
+        );
         if let Some(msg) = within(deadline.api_limit(), guard).await.flatten() {
             deadline.rule(Rule::TeamGuard, Ruling::Blocks(msg.clone()));
             return emit(HookDecision::BlockWithMessage(msg));
@@ -4611,7 +4612,10 @@ mod tests {
             false,
             Rulings::new(|_| false),
         );
-        assert_eq!((deadline.held_for_reads, deadline.api_limit()), (None, None));
+        assert_eq!(
+            (deadline.held_for_reads, deadline.api_limit()),
+            (None, None)
+        );
     }
 
     /// Every answer carries the notice the hook took to show after its own

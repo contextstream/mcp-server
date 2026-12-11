@@ -734,20 +734,12 @@ pub fn hook_done() {
     answer::hook_done();
 }
 
-/// How long a hook's process waits, once its answer is printed, for the
-/// reports it sent (its compliance events) to reach the API.
-const SENDS_AFTER_ANSWER: std::time::Duration = std::time::Duration::from_millis(300);
-
-/// Once the hook's answer is printed (`main`, after [`hook_done`]): drive
-/// the reports the hook sent for at most [`SENDS_AFTER_ANSWER`], and never
-/// past the end its deadline sets. Never before the print: no answer waits
-/// for a report.
-pub async fn deliver_sent_reports() {
-    let mut until = std::time::Instant::now() + SENDS_AFTER_ANSWER;
-    if let Some(end) = answer::process_ends_by() {
-        until = until.min(end);
-    }
-    compliance::deliver_sent(tokio::time::Instant::from_std(until)).await;
+/// Once the hook's answer is printed (`main`, after [`hook_done`]): hand
+/// the reports the hook sent (its compliance events) and has not handed off
+/// yet to a detached process that sends them ([`compliance::hand_off_sent`]).
+/// The hook's process does not wait for the API.
+pub fn hand_off_sent_reports() {
+    compliance::hand_off_sent();
 }
 
 /// Dispatch a hook by name.
@@ -773,7 +765,8 @@ pub async fn dispatch_hook(name: &str) -> Result<()> {
             | post_tool_use::LIVE_INDEX_PUSH_HOOK
             | speculative::SPECULATIVE_HOOK
             | run_progress::BEAT_HOOK
-            | run_progress::EVENT_HOOK => return Ok(()),
+            | run_progress::EVENT_HOOK
+            | compliance::SEND_HOOK => return Ok(()),
             // Known JSON-stdout editor lifecycle hooks immediately no-op (`{}`).
             "user-prompt-submit"
             | "pre-tool-use"
@@ -858,6 +851,8 @@ pub async fn dispatch_hook(name: &str) -> Result<()> {
         run_progress::BEAT_HOOK => run_progress::run_beater().await,
         // Detached predictive workspace pre-warming (`:prepare`).
         prewarm::PREPARE_HOOK => prewarm::run_background_prepare().await,
+        // Detached sender of the compliance events a hook emitted.
+        compliance::SEND_HOOK => compliance::run_detached_send().await,
         // Detached sender of the edits a PostToolUse hook recorded.
         post_tool_use::LIVE_INDEX_PUSH_HOOK => post_tool_use::run_live_index_push().await,
         // Detached debounced speculative background checks.

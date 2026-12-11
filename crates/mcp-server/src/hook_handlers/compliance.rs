@@ -331,54 +331,128 @@ fn extract_session_id(payload: Option<&Value>) -> Option<String> {
     None
 }
 
-/// The sends [`emit`] started, driven once the hook's answer is printed
-/// ([`deliver_sent`]): a hook's runtime polls nothing it spawned once the
-/// hook's own work is done, and its end drops them.
-static SENDING: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>> =
-    std::sync::Mutex::new(Vec::new());
+/// The detached process that sends a hook's compliance events
+/// (`contextstream-mcp hook compliance-send`, [`run_detached_send`]).
+pub(crate) const SEND_HOOK: &str = "compliance-send";
 
-/// Drive the sends [`emit`] started until they are done or `until` comes.
-/// Called only once the hook's answer is printed: it never holds the answer.
-pub async fn deliver_sent(until: tokio::time::Instant) {
-    let sends = std::mem::take(
-        &mut *SENDING
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()),
-    );
+/// How long the detached sender waits for the API to take one event.
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// One compliance event the hook emitted: where it goes, with which key.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct PendingSend {
+    api_url: String,
+    api_key: String,
+    payload: serde_json::Map<String, Value>,
+}
+
+/// The events [`emit`] took, handed to a process of their own once the
+/// hook's answer is printed ([`hand_off_sent`]).
+static PENDING: std::sync::Mutex<Vec<PendingSend>> = std::sync::Mutex::new(Vec::new());
+
+fn pending() -> std::sync::MutexGuard<'static, Vec<PendingSend>> {
+    PENDING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Hand the compliance events the hook emitted to a detached process
+/// ([`SEND_HOOK`]) that sends them, and return at once. Called once the
+/// hook's answer is printed (with the waits after it, and by `main` after
+/// the hook): no answer and no end of the hook's process waits for the
+/// API. An editor may wait for the hook's process to end (Claude Code reads
+/// its exit code), so the process does not stay to deliver them.
+pub fn hand_off_sent() {
+    let sends = std::mem::take(&mut *pending());
     if sends.is_empty() {
         return;
     }
-    let _ = tokio::time::timeout_at(until, futures::future::join_all(sends)).await;
+    spawn_sender(&sends);
+}
+
+/// Start `contextstream-mcp hook compliance-send` detached, hand it `sends`
+/// on stdin, and return without waiting. Its own process group keeps it
+/// alive when the client reaps the hook's.
+fn spawn_sender(sends: &[PendingSend]) {
+    if cfg!(test) {
+        return;
+    }
+    use std::process::{Command, Stdio};
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut command = Command::new(exe);
+    command
+        .args(["hook", SEND_HOOK])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    let Ok(mut child) = command.spawn() else {
+        return;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        // A few KB: fits the pipe buffer, so this never waits on the child.
+        let _ = serde_json::to_writer(&mut stdin, sends);
+    }
+}
+
+/// The detached sender ([`SEND_HOOK`]): post each event it was handed on
+/// stdin to the API, each within [`SEND_TIMEOUT`]. Best-effort: errors are
+/// dropped.
+pub async fn run_detached_send() -> anyhow::Result<()> {
+    let sends: Vec<PendingSend> = serde_json::from_value(super::read_stdin_json()?)?;
+    let client = super::api_http_client();
+    let posts = sends.iter().map(|send| {
+        client
+            .post(format!(
+                "{}/api/v1/analytics/compliance/events",
+                send.api_url
+            ))
+            .header("X-API-Key", &send.api_key)
+            .header("Content-Type", "application/json")
+            .json(&send.payload)
+            .timeout(SEND_TIMEOUT)
+            .send()
+    });
+    let _ = futures::future::join_all(posts).await;
+    Ok(())
 }
 
 /// Emit a compliance event to the API. Best-effort: errors are silently dropped.
 ///
-/// This spawns a background task so it never blocks the hook response; the
-/// hook's process drives it for a bounded time once its answer is printed
-/// ([`deliver_sent`]).
+/// Nothing is sent from the hook's process: the event waits until the
+/// hook's answer is printed, and is then handed to a detached process
+/// ([`hand_off_sent`]).
 pub fn emit(config: &ApiConfig, event: ComplianceEvent) {
     let Some(payload) = build_payload(config, &event) else {
         return;
     };
-    let api_url = config.api_url.clone();
-    let api_key = config.api_key.clone();
-
-    // Spawned so the hook answers first; delivered after its answer.
-    let send = tokio::spawn(async move {
-        let client = super::api_http_client();
-        let _ = client
-            .post(format!("{}/api/v1/analytics/compliance/events", api_url))
-            .header("X-API-Key", &api_key)
-            .header("Content-Type", "application/json")
-            .json(&payload)
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await;
-    });
-    SENDING
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push(send);
+    let first = {
+        let mut pending = pending();
+        pending.push(PendingSend {
+            api_url: config.api_url.clone(),
+            api_key: config.api_key.clone(),
+            payload,
+        });
+        pending.len() == 1
+    };
+    if first {
+        // Handed off with the waits after the answer, whoever prints it
+        // (the hook, or its deadline when it did not hold the answer).
+        super::answer::after_the_answer(std::sync::Arc::new(hand_off_sent));
+    }
 }
 
 fn bounded_metadata_token(value: &str) -> Option<String> {

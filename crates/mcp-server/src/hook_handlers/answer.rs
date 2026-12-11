@@ -107,24 +107,6 @@ static CHANGED: Condvar = Condvar::new();
 /// the process is the deadline's to end: its print, and the records after
 /// it, are cut by any other end.
 static DEADLINE_ENDS_BY: OnceLock<Instant> = OnceLock::new();
-/// When the deadline ends the process at the latest, whoever answered, once
-/// a deadline is set ([`answer_by`]).
-static ENDS_BY: Mutex<Option<Instant>> = Mutex::new(None);
-
-fn note_end(end_by: Instant) {
-    *ENDS_BY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(end_by);
-}
-
-/// When this hook's process is ended at the latest by its deadline; `None`
-/// when it has no deadline.
-pub(crate) fn process_ends_by() -> Option<Instant> {
-    *ENDS_BY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 fn ready() -> MutexGuard<'static, Option<Ready>> {
     READY
         .lock()
@@ -239,7 +221,6 @@ fn print(answer: &Answer) -> std::io::Result<()> {
 /// is ended at `end_by` too, whatever it is still recording: the editor's
 /// own limit is near.
 pub(crate) fn answer_by(deadline: Instant, end_by: Instant) {
-    note_end(end_by);
     let _ = std::thread::Builder::new()
         .name("contextstream-hook-deadline".to_string())
         .spawn(move || {
@@ -268,7 +249,6 @@ pub(crate) fn answer_by(deadline: Instant, end_by: Instant) {
                                 // machine is stuck on something, and the
                                 // process ends soon after the print.
                                 end_by = end_by.max(now + HELD_RECORD_TIME);
-                                note_end(end_by);
                             }
                             let _ = DEADLINE_ENDS_BY.set(end_by);
                             break Some(ready.take().map(|ready| ready.answer).unwrap_or_default());
@@ -281,7 +261,6 @@ pub(crate) fn answer_by(deadline: Instant, end_by: Instant) {
                 // process ends as long after that answer as after one at
                 // the deadline.
                 end_by = end_by.max(process_end(process_started(), Instant::now()));
-                note_end(end_by);
             }
             match taken {
                 Some(answer) => {

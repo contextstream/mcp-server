@@ -251,3 +251,45 @@ fn review5_the_tool_hook_an_older_refresh_added_beside_the_marked_one_is_found_a
     );
     assert_eq!(doctor_hooks_status(&home), json!("pass"));
 }
+
+/// After a downgrade to 1.0.166 or earlier and that release's refresh, the
+/// settings hold two tool hooks: the marked one this release wrote, which
+/// the older release does not know as its own and keeps, and the older
+/// release's own beside it. Nothing on this side can make the older refresh
+/// fold them: it knows its hook only by the exact words `hook pre-tool-use
+/// <marker>` after the program, and the mark is a word more. Back on this
+/// release, doctor says in plain words what is wrong and what to run.
+#[test]
+fn doctor_says_plainly_what_to_run_for_the_tool_hook_an_older_refresh_added() {
+    let home = Home::new();
+    hints(&home.home, 1);
+    update_hooks(&home);
+    let path = home.home.join(".claude").join("settings.json");
+    let mut settings = claude_settings(&home);
+    let marked = settings["hooks"]["PreToolUse"][0]["hooks"][0].clone();
+    let mut older = marked.clone();
+    if let Some(args) = older.get_mut("args").and_then(Value::as_array_mut) {
+        args.retain(|argument| argument != MARK);
+    } else {
+        let command = older["command"]
+            .as_str()
+            .unwrap()
+            .replace(&format!(" {MARK}"), "");
+        older["command"] = json!(command);
+    }
+    settings["hooks"]["PreToolUse"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "hooks": [older] }));
+    std::fs::write(&path, serde_json::to_string_pretty(&settings).unwrap()).unwrap();
+
+    let check = doctor_hooks_check(&home);
+    let detail = check["detail"].as_str().unwrap_or_default();
+    assert_ne!(check["status"], "pass", "{check}");
+    assert!(
+        detail.contains("2 ContextStream tool hooks")
+            && detail.contains("runs twice")
+            && detail.contains("contextstream-mcp update-hooks --scope global --editors claude"),
+        "doctor's detail does not say plainly what is wrong and what to run: {check}"
+    );
+}

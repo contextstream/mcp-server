@@ -3100,6 +3100,9 @@ fn validate_claude_hook_specs_for_platform(
                     .count()
             })
             .unwrap_or(0);
+        if matches > 1 {
+            return Err(duplicate_claude_hooks_message(spec, matches));
+        }
         if matches != 1 {
             return Err(format!(
                 "expected exactly one current managed {} entry for event {}",
@@ -3115,6 +3118,32 @@ fn validate_claude_hook_specs_for_platform(
         ));
     }
     Ok(owned)
+}
+
+/// What doctor says when `count` current ContextStream hooks for `spec` are
+/// set up in Claude Code's settings, where one belongs: each runs on every
+/// call. An older release's refresh leaves the tool hook so after a
+/// downgrade: it knows its hook only by the exact words `hook pre-tool-use
+/// <marker>` after the program, keeps the one marked for remote checks
+/// beside it, and adds its own. Says plainly what to run.
+fn duplicate_claude_hooks_message(spec: &ClaudeHookSpec, count: usize) -> String {
+    let times = if count == 2 {
+        "twice".to_string()
+    } else {
+        format!("{count} times")
+    };
+    let fix = "Run `contextstream-mcp update-hooks --scope global --editors claude` to keep one.";
+    if spec.event == ClaudeHookEvent::PreToolUse {
+        format!(
+            "{count} ContextStream tool hooks are set up where one belongs, so the hook runs {times} on every tool call (an older version's refresh, after a downgrade, adds its own beside this version's). {fix}"
+        )
+    } else {
+        format!(
+            "{count} ContextStream {} hooks are set up for {} where one belongs, so the hook runs {times} each time. {fix}",
+            spec.hook_name,
+            claude_hook_event_name(spec.event)
+        )
+    }
 }
 
 /// Re-install `editor`'s hooks when its hook file holds ContextStream entries

@@ -331,9 +331,31 @@ fn extract_session_id(payload: Option<&Value>) -> Option<String> {
     None
 }
 
+/// The sends [`emit`] started, driven once the hook's answer is printed
+/// ([`deliver_sent`]): a hook's runtime polls nothing it spawned once the
+/// hook's own work is done, and its end drops them.
+static SENDING: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Drive the sends [`emit`] started until they are done or `until` comes.
+/// Called only once the hook's answer is printed: it never holds the answer.
+pub async fn deliver_sent(until: tokio::time::Instant) {
+    let sends = std::mem::take(
+        &mut *SENDING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
+    if sends.is_empty() {
+        return;
+    }
+    let _ = tokio::time::timeout_at(until, futures::future::join_all(sends)).await;
+}
+
 /// Emit a compliance event to the API. Best-effort: errors are silently dropped.
 ///
-/// This spawns a background task so it never blocks the hook response.
+/// This spawns a background task so it never blocks the hook response; the
+/// hook's process drives it for a bounded time once its answer is printed
+/// ([`deliver_sent`]).
 pub fn emit(config: &ApiConfig, event: ComplianceEvent) {
     let Some(payload) = build_payload(config, &event) else {
         return;
@@ -341,8 +363,8 @@ pub fn emit(config: &ApiConfig, event: ComplianceEvent) {
     let api_url = config.api_url.clone();
     let api_key = config.api_key.clone();
 
-    // Fire-and-forget: spawn a background task so the hook returns immediately.
-    tokio::spawn(async move {
+    // Spawned so the hook answers first; delivered after its answer.
+    let send = tokio::spawn(async move {
         let client = super::api_http_client();
         let _ = client
             .post(format!("{}/api/v1/analytics/compliance/events", api_url))
@@ -353,6 +375,10 @@ pub fn emit(config: &ApiConfig, event: ComplianceEvent) {
             .send()
             .await;
     });
+    SENDING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(send);
 }
 
 fn bounded_metadata_token(value: &str) -> Option<String> {

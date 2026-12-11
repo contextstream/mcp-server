@@ -734,6 +734,22 @@ pub fn hook_done() {
     answer::hook_done();
 }
 
+/// How long a hook's process waits, once its answer is printed, for the
+/// reports it sent (its compliance events) to reach the API.
+const SENDS_AFTER_ANSWER: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Once the hook's answer is printed (`main`, after [`hook_done`]): drive
+/// the reports the hook sent for at most [`SENDS_AFTER_ANSWER`], and never
+/// past the end its deadline sets. Never before the print: no answer waits
+/// for a report.
+pub async fn deliver_sent_reports() {
+    let mut until = std::time::Instant::now() + SENDS_AFTER_ANSWER;
+    if let Some(end) = answer::process_ends_by() {
+        until = until.min(end);
+    }
+    compliance::deliver_sent(tokio::time::Instant::from_std(until)).await;
+}
+
 /// Dispatch a hook by name.
 pub async fn dispatch_hook(name: &str) -> Result<()> {
     // Not an editor hook: Claude Code runs it when it connects to the hosted

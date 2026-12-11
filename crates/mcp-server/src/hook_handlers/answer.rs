@@ -362,7 +362,10 @@ const RECORD_TIME: Duration = Duration::from_millis(500);
 /// decided ([`publish_held`]): what made it wait is likely to hold the
 /// records too, and the editor has waited long enough.
 const HELD_RECORD_TIME: Duration = Duration::from_millis(100);
-const PROCESS_END_LIMIT: Duration = Duration::from_millis(4_750);
+/// The latest a hook's process ends, counted from its start: 350 ms inside
+/// the client's 5 s, for the shell the client starts the hook in, and for
+/// a busy machine's scheduling.
+const PROCESS_END_LIMIT: Duration = Duration::from_millis(4_650);
 
 /// Whether this system reads when a hook's process began
 /// ([`process_started`]): Linux. On macOS and Windows (and any other
@@ -470,15 +473,32 @@ pub(crate) fn process_end(started: Instant, deadline: Instant) -> Instant {
 
 /// The latest a hook that holds its answer for one of its own rules (still
 /// reading what it decides from) prints it, counted from its process's
-/// start: with the records after the print the process ends by
-/// [`PROCESS_END_LIMIT`], inside the client's 5 s. Where the start is not
-/// read, [`UNSEEN_START_MARGIN`] earlier ([`default_budget`]).
-const HOLD_LIMIT: Duration = Duration::from_millis(4_000);
+/// start where that is read ([`START_IS_READ`]): with the records after the
+/// print ([`HELD_RECORD_TIME`]) the process ends by [`PROCESS_END_LIMIT`],
+/// inside the client's 5 s (measured on Linux over 189 runs on a slow disk,
+/// `tool_hook_slow_disk`: the latest process end was 4.504 s after the
+/// start, against 4.004 s with a hold of 4 s). A rule that decides later than
+/// this gets "could not check", where the released hook still answered
+/// before 5 s: the later the hold, the fewer such calls.
+const HOLD_LIMIT: Duration = Duration::from_millis(4_500);
+/// The same where the start is not read (macOS, Windows): counted from
+/// `main`, which may come seconds after the client started the hook.
+const UNSEEN_START_HOLD_LIMIT: Duration = Duration::from_millis(3_000);
 
 /// When a hook that `started` prints at the latest an answer it holds for a
 /// rule ([`publish_held`]).
 pub(crate) fn hold_limit(started: Instant) -> Instant {
-    started + default_budget(HOLD_LIMIT, START_IS_READ)
+    started + hold_limit_for(START_IS_READ)
+}
+
+/// How long after its start a hook prints at the latest an answer it holds,
+/// on a system that reads its process's start (`start_is_read`) or not.
+const fn hold_limit_for(start_is_read: bool) -> Duration {
+    if start_is_read {
+        HOLD_LIMIT
+    } else {
+        UNSEEN_START_HOLD_LIMIT
+    }
 }
 
 /// How long a record made after the answer waits for a state file's lock.

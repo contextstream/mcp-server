@@ -40,7 +40,7 @@ hex = { workspace = true }
 tiktoken-rs = { workspace = true }
 # Shared acceleration telemetry. Keeping the facade version aligned avoids
 # the host process registering multiple metrics recorders.
-metrics = "0.24"
+metrics = "0.25"
 
 [dev-dependencies]
 # The pausable clock: a test measures a bounded wait on the runtime's clock

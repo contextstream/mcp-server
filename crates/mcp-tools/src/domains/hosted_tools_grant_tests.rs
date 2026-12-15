@@ -329,6 +329,13 @@ impl Scene {
                     repo["name"].as_str().unwrap(),
                     repo["origin_sha256"].as_str().unwrap()
                 ));
+                // A command the API makes a prepare or a speculative run of, whatever the
+                // arguments said.
+                for kind in ["prepare", "speculative"] {
+                    if body["arguments"]["command"] == format!("a {kind} in disguise") {
+                        answer["stream"]["request"][kind] = json!(true);
+                    }
+                }
                 (200, answer.to_string())
             }
             ("POST", GRANT) => {
@@ -1135,4 +1142,33 @@ async fn what_the_api_made_of_a_call_is_used_for_that_call_and_no_other() {
         (scene.asked(CALL), scene.streams().len()),
         (calls + 1, streams)
     );
+}
+
+#[tokio::test]
+async fn a_call_the_api_made_a_prepare_or_a_speculative_run_of_is_not_kept_for_a_session() {
+    let grant = new_grant();
+    let scene = Scene::begin(
+        |url| vec![granted(&grant, 300, url)],
+        made(),
+        vec![OnOpen::Answer(made())],
+    )
+    .await;
+    // The workspace has its grant.
+    scene.call().await;
+    for command in ["a prepare in disguise", "a speculative in disguise"] {
+        for _ in 0..2 {
+            let arguments = json!({ "command": command });
+            run_as(
+                &scene.client,
+                &scene.session,
+                &scene.tool,
+                arguments,
+                None,
+                false,
+            )
+            .await;
+        }
+    }
+    assert!(scene.sessions().is_empty());
+    assert_eq!(scene.asked(CALL), 5);
 }

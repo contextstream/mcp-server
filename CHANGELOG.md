@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **A `check` the MCP server has run before can go on one kept connection to the hosted runner, without asking the API for each call.** Until now every hosted check asked the API for a one-call token, and the runner asked the API again before it ran the call. With a session grant the API answers once for a session.
+  - It applies to the local MCP server's `check` tool, from the second time the same check is asked for in one server process: the same arguments, workspace and checkout. The first time, the API describes the call and gives it a token, as before, and the server keeps that description for 15 minutes. The next time, the server asks the API for the workspace's grant (`POST /api/v1/mcp/hosted-tools/grant`), opens one session with it, and runs that call and the ones after it as streams on that session. A new description is asked for after the 15 minutes.
+  - The server keeps one grant per workspace. With under a minute left it uses the grant it holds and asks for a new one behind the call. It keeps one session per workspace, opens a new one when the runner has closed or retired the old one, and opens the session with the grant, never your API key.
+  - Session grants are off for every account until the API enables them: it answers 403, the check runs as before, and the server does not ask again for 10 minutes. An API that does not know the route is treated the same way.
+  - A check is made as before, with a token and a connection of its own, whenever the session does not carry it: no grant (for any reason; a refusal for credit or for too many calls is then said by the call itself, in the API's words), a session that does not open, a grant the runner refuses (close code 1008), or a session that does anything the server does not expect. After a session that did not open, was refused or did the unexpected, the workspace's checks are made as before for 10 minutes.
+  - When the runner closes a session because its grant is over (close code 4002), the server asks for a new grant, opens a new session and sends the call that had no answer once more. A call that had its answer is never sent again. The runner's refusal for too many calls a minute comes back as the call's own result (not run, exit 75), and the session stays open.
+  - The result is the one the same call returns with a token, with one difference: a failing check that ran on a session comes back as the runner made it, without the failure context the API adds from the call's record.
+  - Speculative checks, `:prepare`, checks that belong to a verification trace, `contextstream-mcp run` and the hosted MCP connection do not use a session.
+  - `CONTEXTSTREAM_SESSION_GRANT=off` in the MCP server's environment turns it off: no grant is asked for, and every check has a token and a connection of its own.
+- **Connections to the hosted runner are opened with one HTTP client per process, not a new one for each call.** `contextstream-mcp run` and the MCP `check` tool both use it. With `CONTEXTSTREAM_SESSION_GRANT=off` each call builds its own, as before.
+
 ## 1.0.168
 
 - **Your message after a break starts waking the checkout's MachineStream machine, so the agent's first remote check no longer waits for it to resume.** The machine pauses after 15 minutes without a call, and the first call after that waited about 4.5 s for it. Until now only the session start (and an edit to a dependency manifest) sent the free background `:prepare` that wakes it, so coming back to a session that was already open paid the wait.

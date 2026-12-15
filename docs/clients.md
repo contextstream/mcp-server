@@ -119,6 +119,35 @@ call, and why the run was not joined again. If no output had been shown yet,
 `run` runs the command locally instead, as it does for any check the
 service did not run. Ctrl-C stops the remote run at once.
 
+The local MCP server can run a `check` it has run before on one kept
+connection. The first time a check is asked for in a server process (the same
+arguments, workspace and checkout), the API describes the call and gives it a
+one-call token. When the same check is asked for again, the server asks the
+API for a session grant for the workspace
+(`POST /api/v1/mcp/hosted-tools/grant`), opens one session to the hosted
+runner with it, and runs that call and the ones after it on that session,
+without asking the API for each. The session is opened with the grant, never
+your API key. The server asks for a new grant behind a call when the one it
+holds has under a minute left, and for a new description of a call after 15
+minutes.
+
+Session grants are off until the API enables them for your account: it
+answers 403, the check runs as before, and the server doesn't ask again for 10
+minutes. A check also runs as before, with a token and a connection of its
+own, when the session can't be opened, when the runner refuses the grant
+(close code 1008), and when the session does anything the server doesn't
+expect; the workspace's checks then run as before for 10 minutes. When the
+runner closes a session because its grant is over (close code 4002), the
+server asks for a new grant and sends the call that had no answer once more.
+A failing check that ran on a session comes back as the runner made it,
+without the failure context the API adds from the call's record; every other
+result is the one the same call returns with a token. Speculative checks,
+`:prepare`, checks that belong to a verification trace,
+`contextstream-mcp run` and the hosted MCP connection don't use a session.
+Set `CONTEXTSTREAM_SESSION_GRANT=off` in the MCP server's environment to turn
+it off: no grant is asked for, and every check has a token and a connection
+of its own.
+
 Tests that need services running on your machine, such as a database in
 Docker, can be compiled remotely and run here:
 `contextstream-mcp run --tests-here -- cargo test -p api -- --nocapture`.

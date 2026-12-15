@@ -33,12 +33,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mcp_client::check_routing::{self, Outcome};
 use mcp_client::command_hints::{self, CachedTool};
 use mcp_client::frames::{self, Delivery, Event};
+use mcp_client::grant_session;
 use mcp_client::ContextStreamClient;
 use mcp_session::SessionManager;
 use mcp_tools::domains::hosted_tools::{
-    begin_snapshot, call_api, command_hints_for_run, drive_run_acknowledging,
-    format_diagnostic_report, stream_call, Attachment, CallRefusal, Driven, HostedTool, NoResult,
-    Transport, ADD_CREDITS, CREDIT_MESSAGE,
+    begin_snapshot, call_api, command_hints_for_run, drive_run_noting, format_diagnostic_report,
+    stream_call, Attachment, CallRefusal, Driven, HostedTool, NoResult, SessionGrant, Transport,
+    ADD_CREDITS, CREDIT_MESSAGE,
 };
 use mcp_types::tool::ContentItem;
 use serde_json::Value;
@@ -694,143 +695,207 @@ async fn try_remote_inner(
     }
     let arguments = Value::Object(arguments);
     let checkout = pending.identity.clone();
-    let data = match call_api(&client, &session, &tool, &arguments, Some(checkout.clone())).await {
-        Ok(data) => data,
-        Err(CallRefusal::OutOfCredits) => return Remote::OutOfCredits,
-        Err(CallRefusal::Other(result)) => {
-            let reason = result.content.iter().find_map(|item| match item {
-                ContentItem::Text { text } => frames::display_text(text),
-                _ => None,
-            });
-            return Remote::Here(Some(Declined::for_now(
-                reason.unwrap_or_else(|| "the call was not taken".into()),
-            )));
-        }
+    // THE SESSION GRANT (`SessionGrant`): a command the API described to a process before this
+    // one, in a workspace whose grant is kept on disk with a minute or more left, goes straight
+    // to the grant's session: one connection, one stream, and no word to the API. Any other is
+    // made as before, and the API is asked for the workspace's grant beside the call, on a task
+    // this process does not wait for. A call that takes test executables back is always made
+    // as before: the API says with each call what it may take.
+    let grant = if take.is_none() && !grant_session::off_in_env() {
+        SessionGrant::of(&client, &session, &tool, &arguments, Some(&checkout), None).await
+    } else {
+        None
     };
-    // A call that takes the test executables back asks for them only where the account may, and
-    // every hello of its run asks the same, a call that comes back for the run too.
-    let mut data = data;
-    if let Some(take) = take.as_deref_mut() {
-        if let Err(reason) = take.prepare(&mut data) {
-            return Remote::Here(Some(Declined::for_now(reason)));
-        }
-    }
-    let take_again = take.as_deref().map(|take| take.request());
-    // What such a call takes of the executables is said to the service as it is taken.
-    let acknowledged = take.as_deref().map(|take| take.acknowledged());
-    if verbose {
-        if let Some(id) = ["/call/id", "/stream/request/id"]
-            .into_iter()
-            .find_map(|path| {
-                data.pointer(path)
-                    .and_then(Value::as_str)
-                    .and_then(frames::display_text)
-            })
-        {
-            write_stderr_line(&format!("contextstream: remote call {id}"));
-        }
-    }
-    let call = match stream_call(&data) {
-        Ok(call) => call,
-        Err(message) => return Remote::Here(Some(Declined::for_now(message))),
-    };
-    let snapshot = match pending.finish(&tool.name).await {
-        Ok(snapshot) => snapshot,
-        Err(_) => {
-            return Remote::Here(Some(Declined::for_now(
-                "this checkout could not be described",
-            )))
-        }
-    };
-
-    let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
-    let writer = async {
-        let mut wrote = false;
-        let mut said = Said::default();
-        let stdout = std::io::stdout();
-        while let Some(event) = inbox.recv().await {
-            match event {
-                Event::Output(bytes) => {
-                    if !wrote {
-                        if let Some(mark) = output_mark(DELIVERY) {
-                            write_stderr_line(mark);
+    let mut pending = Some(pending);
+    let mut taken: Option<mcp_client::checkout_snapshot::CheckoutSnapshot> = None;
+    let mut session_tried = false;
+    let mut stopping: Option<frames::Stop> = None;
+    // Twice at most: a call its session left unmade, with nothing run and nothing shown, is
+    // made once more, as before.
+    loop {
+        let held = match &grant {
+            Some(grant) if !session_tried => grant.held_call(grant_session::REFRESH_UNDER_S).await,
+            _ => None,
+        };
+        let on_session = held.is_some();
+        session_tried |= on_session;
+        let data = match held {
+            Some(data) => data,
+            None => {
+                if let Some(grant) = &grant {
+                    grant.ask_beside(grant_session::REFRESH_UNDER_S);
+                }
+                match call_api(&client, &session, &tool, &arguments, Some(checkout.clone())).await {
+                    Ok(data) => {
+                        if let Some(grant) = &grant {
+                            grant.learn(&data);
                         }
+                        data
                     }
-                    let mut out = stdout.lock();
-                    // A reader that went away is no reason to stop the run.
-                    let _ = out.write_all(&bytes).and_then(|_| out.flush());
-                    wrote = true;
-                }
-                // The stream broke and the run is being joined again: one line, where the output stopped.
-                Event::Notice(text) => write_stderr_line(&format!("contextstream: {text}")),
-                // What the service says for the person and is no part of the output: a line of
-                // `run`'s own, where it came.
-                Event::Info(text) => {
-                    if let Some(line) = said.line(text) {
-                        write_stderr_line(&line);
-                    }
-                }
-                // The files a call takes back, and the rest the receiver has no use for.
-                event => {
-                    if let Some(take) = take.as_deref_mut() {
-                        take.receive(event);
+                    Err(CallRefusal::OutOfCredits) => return Remote::OutOfCredits,
+                    Err(CallRefusal::Other(result)) => {
+                        let reason = result.content.iter().find_map(|item| match item {
+                            ContentItem::Text { text } => frames::display_text(text),
+                            _ => None,
+                        });
+                        return Remote::Here(Some(Declined::for_now(
+                            reason.unwrap_or_else(|| "the call was not taken".into()),
+                        )));
                     }
                 }
             }
+        };
+        // A call that takes the test executables back asks for them only where the account may, and
+        // every hello of its run asks the same, a call that comes back for the run too.
+        let mut data = data;
+        if let Some(take) = take.as_deref_mut() {
+            if let Err(reason) = take.prepare(&mut data) {
+                return Remote::Here(Some(Declined::for_now(reason)));
+            }
         }
-        wrote
-    };
-    // A call that comes back for the run is a new call of the same tool with the same arguments.
-    let call_again = || async {
-        call_api(&client, &session, &tool, &arguments, Some(checkout.clone()))
-            .await
-            .map(|mut again| {
-                if let Some(take) = &take_again {
-                    take_back::ask_in(&mut again, take);
+        let take_again = take.as_deref().map(|take| take.request());
+        // What such a call takes of the executables is said to the service as it is taken.
+        let acknowledged = take.as_deref().map(|take| take.acknowledged());
+        if verbose {
+            if let Some(id) = ["/call/id", "/stream/request/id"]
+                .into_iter()
+                .find_map(|path| {
+                    data.pointer(path)
+                        .and_then(Value::as_str)
+                        .and_then(frames::display_text)
+                })
+            {
+                write_stderr_line(&format!("contextstream: remote call {id}"));
+            }
+        }
+        let call = match stream_call(&data) {
+            Ok(call) => call,
+            Err(message) => return Remote::Here(Some(Declined::for_now(message))),
+        };
+        if let Some(begun) = pending.take() {
+            taken = match begun.finish(&tool.name).await {
+                Ok(snapshot) => Some(snapshot),
+                Err(_) => {
+                    return Remote::Here(Some(Declined::for_now(
+                        "this checkout could not be described",
+                    )))
                 }
-                again
-            })
-            .map_err(|refusal| refusal.reason())
-    };
-    let stop = stop_on_signal();
-    let (result, wrote) = tokio::join!(
-        drive_run_acknowledging(
-            &call,
-            &snapshot,
-            DELIVERY,
-            events,
-            stop,
-            acknowledged,
-            call_again,
-        ),
-        writer
-    );
-    REMOTE_IN_FLIGHT.store(false, Ordering::SeqCst);
-    *wrote_output = wrote;
-    if let Some(take) = take {
-        take.ended(&result, wrote);
-    }
-    let result = match result {
-        Ok(Driven {
-            mut frame,
-            joined_call,
-        }) => {
-            // A run that was joined again is recorded under the call that got its result.
-            let answered = joined_call.as_ref().unwrap_or(&data);
-            mcp_tools::domains::hosted_tools::enrich_frame_diagnostics(
-                &client,
-                mcp_tools::domains::hosted_tools::call_id_of(answered),
-                config.workspace_id.as_deref(),
-                config.project_id.as_deref(),
-                mcp_tools::domains::hosted_tools::repo_key_of(answered),
-                &mut frame,
-            )
-            .await;
-            Ok(frame)
+            };
         }
-        Err(failure) => Err(failure),
-    };
-    outcome(result, wrote)
+        let Some(snapshot) = taken.as_ref() else {
+            return Remote::Here(Some(Declined::for_now(
+                "this checkout could not be described",
+            )));
+        };
+
+        let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let writer = async {
+            let mut wrote = false;
+            let mut said = Said::default();
+            let stdout = std::io::stdout();
+            while let Some(event) = inbox.recv().await {
+                match event {
+                    Event::Output(bytes) => {
+                        if !wrote {
+                            if let Some(mark) = output_mark(DELIVERY) {
+                                write_stderr_line(mark);
+                            }
+                        }
+                        let mut out = stdout.lock();
+                        // A reader that went away is no reason to stop the run.
+                        let _ = out.write_all(&bytes).and_then(|_| out.flush());
+                        wrote = true;
+                    }
+                    // The stream broke and the run is being joined again: one line, where the output stopped.
+                    Event::Notice(text) => write_stderr_line(&format!("contextstream: {text}")),
+                    // What the service says for the person and is no part of the output: a line of
+                    // `run`'s own, where it came.
+                    Event::Info(text) => {
+                        if let Some(line) = said.line(text) {
+                            write_stderr_line(&line);
+                        }
+                    }
+                    // The files a call takes back, and the rest the receiver has no use for.
+                    event => {
+                        if let Some(take) = take.as_deref_mut() {
+                            take.receive(event);
+                        }
+                    }
+                }
+            }
+            wrote
+        };
+        // A call that comes back for the run is a new call of the same tool with the same arguments.
+        let call_again = || async {
+            call_api(&client, &session, &tool, &arguments, Some(checkout.clone()))
+                .await
+                .map(|mut again| {
+                    if let Some(take) = &take_again {
+                        take_back::ask_in(&mut again, take);
+                    }
+                    again
+                })
+                .map_err(|refusal| refusal.reason())
+        };
+        let stop = match &stopping {
+            Some(stop) => {
+                REMOTE_IN_FLIGHT.store(true, Ordering::SeqCst);
+                stop.clone()
+            }
+            None => stopping.insert(stop_on_signal()).clone(),
+        };
+        let mut unmade = None;
+        let (result, wrote) = tokio::join!(
+            drive_run_noting(
+                &call,
+                snapshot,
+                DELIVERY,
+                events,
+                stop,
+                acknowledged,
+                call_again,
+                &mut unmade,
+            ),
+            writer
+        );
+        REMOTE_IN_FLIGHT.store(false, Ordering::SeqCst);
+        // The session did not carry the call: nothing of it ran and nothing was shown.
+        if on_session && unmade.is_some() && !wrote {
+            continue;
+        }
+        if on_session {
+            // This process makes no other call: its session ends with a closing frame.
+            grant_session::Sessions::global().end_all().await;
+        }
+        *wrote_output = wrote;
+        if let Some(take) = take {
+            take.ended(&result, wrote);
+        }
+        let result = match result {
+            Ok(Driven {
+                mut frame,
+                joined_call,
+            }) => {
+                // A run that was joined again is recorded under the call that got its result.
+                let answered = joined_call.as_ref().unwrap_or(&data);
+                // A call that ran on a session has no record at the API to look its failure up by.
+                if joined_call.is_some() || !on_session {
+                    mcp_tools::domains::hosted_tools::enrich_frame_diagnostics(
+                        &client,
+                        mcp_tools::domains::hosted_tools::call_id_of(answered),
+                        config.workspace_id.as_deref(),
+                        config.project_id.as_deref(),
+                        mcp_tools::domains::hosted_tools::repo_key_of(answered),
+                        &mut frame,
+                    )
+                    .await;
+                }
+                Ok(frame)
+            }
+            Err(failure) => Err(failure),
+        };
+        return outcome(result, wrote);
+    }
 }
 
 /// Stream output so a failure is visible while the check runs. If the host later

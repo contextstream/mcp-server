@@ -94,7 +94,7 @@ async fn a_grant_with_under_a_minute_left_is_used_and_replaced_behind_the_call()
     let used = grants.get("workspace", fetch.clone()).await.unwrap();
     assert_eq!(used.token, "mcg1.first");
     for _ in 0..200 {
-        if asked.load(Ordering::SeqCst) == 2 && !grants.held()["workspace"].refreshing {
+        if asked.load(Ordering::SeqCst) == 2 && !grants.held()["workspace"].asking {
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;

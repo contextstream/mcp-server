@@ -34,6 +34,7 @@ use mcp_client::command_hints::{self, CachedTool, CheckMarker, Hints};
 use mcp_client::environment;
 use mcp_client::frames::{self, Delivery, Event, ExchangeError};
 use mcp_client::grant_session::{self, CallEnd, Grant, NoGrant, Unmade};
+use mcp_client::grant_store;
 use mcp_client::hosted_tools::{HostedToolsAnswer, KNOWN_TTL, UNREACHABLE_RETRY};
 use mcp_client::ContextStreamClient;
 use mcp_session::SessionManager;
@@ -1194,14 +1195,16 @@ async fn run_as(
     }
     // What a call that comes back for its run sends again: who the repository is.
     let checkout_again = checkout.clone().filter(|_| streamed);
-    // THE SESSION GRANT: a call the API has described before (`learned`) goes on the session
-    // its workspace's grant opens, with no word to the API. Whatever keeps the session from
-    // carrying it (no grant, a session that does not open or is refused, anything this client
-    // does not expect of one) leaves the call unmade, and it is made below as every call is.
-    let grant_key = if grant_off {
+    // THE SESSION GRANT: a call the API has described before goes on the session its
+    // workspace's grant opens, with no word to the API, when the description and the grant are
+    // both on hand. Whatever keeps the session from carrying it (a session that does not open
+    // or is refused, anything this client does not expect of one) leaves the call unmade, and
+    // it is made below as every call is. The API is asked for a grant beside such a call,
+    // never in front of one.
+    let grant = if grant_off {
         None
     } else {
-        grant_call_key(
+        SessionGrant::of(
             client,
             session,
             tool,
@@ -1212,9 +1215,10 @@ async fn run_as(
         .await
     };
     let mut on_session: Option<Streamed> = None;
-    if let Some(key) = &grant_key {
+    if let Some(grant) = &grant {
+        let mut next = grant.held_call(grant_session::USABLE_OVER_S).await;
         for _ in 0..SESSION_TRIES {
-            let Some(data) = granted_call(client, session, key).await else {
+            let Some(data) = next.take() else {
                 break;
             };
             if let Some(begun) = pending.take() {
@@ -1252,7 +1256,7 @@ async fn run_as(
                     break;
                 }
                 // A new grant, or a new session: the call again.
-                Some(Unmade::Over | Unmade::Gone) => continue,
+                Some(Unmade::Over | Unmade::Gone) => next = grant.again_call().await,
                 Some(_) => break,
             }
         }
@@ -1260,6 +1264,9 @@ async fn run_as(
     let data = match &on_session {
         Some(_) => Value::Null,
         None => {
+            if let Some(grant) = &grant {
+                grant.ask_beside(grant_session::USABLE_OVER_S);
+            }
             let answer = call_api_with_trace(
                 client,
                 session,
@@ -1271,8 +1278,8 @@ async fn run_as(
             .await;
             match answer {
                 Ok(data) => {
-                    if let Some(key) = &grant_key {
-                        learn(key, &data);
+                    if let Some(grant) = &grant {
+                        grant.learn(&data);
                     }
                     data
                 }
@@ -1620,7 +1627,7 @@ where
 /// nothing of it was run there, so that the caller makes it again as a call
 /// with a token of its own.
 #[allow(clippy::too_many_arguments)]
-async fn drive_run_noting<F, Fut>(
+pub async fn drive_run_noting<F, Fut>(
     call: &StreamCall<'_>,
     snapshot: &CheckoutSnapshot,
     delivery: Delivery,
@@ -1895,7 +1902,7 @@ async fn session_call(
             grants.over(call.token);
             Err(ExchangeError::Session(Unmade::Over))
         }
-        CallEnd::Surprise(why) if outcome.is_err() => {
+        CallEnd::Surprise(why) if nothing => {
             grants.failed(call.token);
             Err(ExchangeError::Session(Unmade::Surprise(why)))
         }
@@ -1928,9 +1935,8 @@ const SESSION_END_GRACE: Duration = Duration::from_millis(250);
 /// had gone.
 const SESSION_TRIES: usize = 2;
 /// How long what the API made of a call is used for the same call again.
-const LEARNED_FOR: Duration = Duration::from_secs(15 * 60);
-/// How long the API is given to answer with a grant. Past it the call is
-/// made as before.
+const LEARNED_FOR: Duration = Duration::from_secs(grant_store::REQUEST_FOR_S);
+/// How long the API is given to answer with a grant.
 const GRANT_WAIT: Duration = Duration::from_secs(5);
 
 /// What the API made of the calls it was asked for (the `request` of each
@@ -1943,120 +1949,218 @@ fn learned() -> std::sync::MutexGuard<'static, HashMap<String, (Instant, Value)>
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// The name a call goes by for the session grant, when it is one a session
-/// may carry: a `check` on a stream, by a caller of this machine, that is
-/// neither a speculative run nor a prepare (the API keeps accounts of its
-/// own for each of those) and belongs to no verification trace (the API
-/// records the call in it). The name holds the caller, the API, the
-/// workspace, the arguments and whose checkout it is: what the API's
-/// description of the call is made from.
-async fn grant_call_key(
-    client: &ContextStreamClient,
-    session: &SessionManager,
-    tool: &HostedTool,
-    arguments: &Value,
-    checkout: Option<&Value>,
-    verification_trace_id: Option<uuid::Uuid>,
-) -> Option<String> {
-    if tool.transport != Transport::Stream
-        || tool.name != "check"
-        || verification_trace_id.is_some()
-        || arguments.get("speculative").and_then(Value::as_bool) == Some(true)
-        || arguments.get("prepare").and_then(Value::as_bool) == Some(true)
-    {
-        return None;
-    }
-    let config = client.config().await;
-    if config.is_http_transport {
-        return None;
-    }
-    let identity = crate::domains::slipstream::caller_identity(client).await?;
-    let workspace = workspace_of(client, session).await.unwrap_or_default();
-    Some(format!(
-        "{identity}\0{}\0{workspace}\0{arguments}\0{}",
-        config.api_url,
-        checkout.map(Value::to_string).unwrap_or_default()
-    ))
+/// A call that a session with a grant may carry, and what is known for it:
+/// the grant of its workspace and what the API made of the same call before,
+/// in this process or kept on disk by another ([`grant_store`]).
+///
+/// The API is never asked for a grant in front of a call. A call that finds
+/// both on hand goes on the session with no word to the API
+/// ([`SessionGrant::held_call`]); any other is made as before, and the grant
+/// is asked for beside it on a task nobody waits for
+/// ([`SessionGrant::ask_beside`]), unless the API said less than ten minutes
+/// ago that the caller has none.
+pub struct SessionGrant {
+    client: ContextStreamClient,
+    /// The name the call goes by: the caller, the API, the workspace, the
+    /// arguments and whose checkout it is.
+    key: String,
+    identity: String,
+    api_url: String,
+    workspace_id: Option<String>,
+    /// The repository's key as this client makes it, for a grant asked for
+    /// before the API has named it.
+    repo_key: Option<String>,
 }
 
-/// Keep what the API made of the call `key` names, from its answer `data`.
-fn learn(key: &str, data: &Value) {
-    let Ok(call) = stream_call(data) else {
-        return;
-    };
-    if call.protocol != Some(frames::PROTOCOL) || repo_key_in(call.request).is_empty() {
-        return;
+impl SessionGrant {
+    /// The session grant's side of a call, when it is one a session may
+    /// carry: a `check` on a stream, by a caller of this machine, that is
+    /// neither a speculative run nor a prepare (the API keeps accounts of its
+    /// own for each of those) and belongs to no verification trace (the API
+    /// records the call in it).
+    pub async fn of(
+        client: &ContextStreamClient,
+        session: &SessionManager,
+        tool: &HostedTool,
+        arguments: &Value,
+        checkout: Option<&Value>,
+        verification_trace_id: Option<uuid::Uuid>,
+    ) -> Option<Self> {
+        if tool.transport != Transport::Stream
+            || tool.name != "check"
+            || verification_trace_id.is_some()
+            || arguments.get("speculative").and_then(Value::as_bool) == Some(true)
+            || arguments.get("prepare").and_then(Value::as_bool) == Some(true)
+        {
+            return None;
+        }
+        let config = client.config().await;
+        if config.is_http_transport {
+            return None;
+        }
+        let identity = crate::domains::slipstream::caller_identity(client).await?;
+        let workspace_id = workspace_of(client, session).await;
+        let key = format!(
+            "{identity}\0{}\0{}\0{arguments}\0{}",
+            config.api_url,
+            workspace_id.as_deref().unwrap_or_default(),
+            checkout.map(Value::to_string).unwrap_or_default()
+        );
+        let text = |path: &str| {
+            checkout
+                .and_then(|c| c.pointer(path))
+                .and_then(Value::as_str)
+        };
+        let repo_key = text("/repo/name")
+            .zip(text("/repo/origin_sha256"))
+            .map(|(name, origin)| prepare_repo_key(name, origin));
+        Some(Self {
+            client: client.clone(),
+            key,
+            identity,
+            api_url: config.api_url,
+            workspace_id,
+            repo_key,
+        })
     }
-    let mut all = learned();
-    all.retain(|_, (at, _)| at.elapsed() < LEARNED_FOR);
-    if all.len() >= MAX_ENTRIES {
-        all.clear();
-    }
-    all.insert(key.to_string(), (Instant::now(), call.request.clone()));
-}
 
-/// The call `key` names as one on its workspace's session: the answer the
-/// API would give, with the session's address and the grant in the place of
-/// a stream's address and a call's token, and what the API made of the same
-/// call before as its `request` (under a new id). `None` when the API has
-/// not described this call yet, when the caller is out of credit (the call
-/// as before then says so), or when there is no grant.
-async fn granted_call(
-    client: &ContextStreamClient,
-    session: &SessionManager,
-    key: &str,
-) -> Option<Value> {
-    let mut request = learned()
-        .get(key)
-        .filter(|(at, _)| at.elapsed() < LEARNED_FOR)
-        .map(|(_, request)| request.clone())?;
-    if credit_cooldown(client, false).await {
-        return None;
+    /// What the API made of this call, when that was less than a quarter of
+    /// an hour ago.
+    fn request(&self) -> Option<Value> {
+        let here = learned()
+            .get(&self.key)
+            .filter(|(at, _)| at.elapsed() < LEARNED_FOR)
+            .map(|(_, request)| request.clone());
+        here.or_else(|| grant_store::Store::user()?.request(&self.key))
     }
-    let identity = crate::domains::slipstream::caller_identity(client).await?;
-    let config = client.config().await;
-    let repo_key = repo_key_in(&request).to_string();
-    let mut body = serde_json::json!({ "workspace": repo_key });
-    if let Some(workspace) = workspace_of(client, session).await {
-        body["workspace_id"] = Value::String(workspace);
+
+    /// Keep what the API made of this call, from its answer `data`, here and
+    /// on disk.
+    pub fn learn(&self, data: &Value) {
+        let Ok(call) = stream_call(data) else {
+            return;
+        };
+        if call.protocol != Some(frames::PROTOCOL) || repo_key_in(call.request).is_empty() {
+            return;
+        }
+        if let Some(store) = grant_store::Store::user() {
+            store.keep_request(&self.key, call.request);
+        }
+        let mut all = learned();
+        all.retain(|_, (at, _)| at.elapsed() < LEARNED_FOR);
+        if all.len() >= MAX_ENTRIES {
+            all.clear();
+        }
+        all.insert(self.key.clone(), (Instant::now(), call.request.clone()));
     }
-    let fetch: grant_session::Fetch = {
-        let client = client.clone();
+
+    /// The name the grant of a repository goes by: the caller, the API and
+    /// the repository's key.
+    fn grant_key(&self, repo_key: &str) -> String {
+        format!("{}\0{}\0{repo_key}", self.identity, self.api_url)
+    }
+
+    fn fetch(&self, repo_key: &str) -> grant_session::Fetch {
+        let mut body = serde_json::json!({ "workspace": repo_key });
+        if let Some(workspace) = &self.workspace_id {
+            body["workspace_id"] = Value::String(workspace.clone());
+        }
+        let client = self.client.clone();
         Arc::new(move || {
             let (client, body) = (client.clone(), body.clone());
             Box::pin(async move { fetch_grant(&client, &body).await })
         })
-    };
-    let grant = grant_session::Grants::global()
-        .get(
-            &format!("{identity}\0{}\0{repo_key}", config.api_url),
-            fetch,
-        )
-        .await
-        .ok()?;
-    let id = uuid::Uuid::new_v4().simple().to_string();
-    request["id"] = Value::String(format!("mc-{}", &id[..16]));
-    Some(serde_json::json!({
-        "stream": {
-            "url": grant.url,
-            "token": grant.token,
-            "protocol": frames::PROTOCOL,
-            "request": request,
-        },
-    }))
+    }
+
+    /// The answer the API would give for this call, with the session's
+    /// address and the grant in the place of a stream's address and a call's
+    /// token, and what the API made of the call as its `request`, under a
+    /// new id.
+    fn on_session(grant: &Grant, mut request: Value) -> Value {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        request["id"] = Value::String(format!("mc-{}", &id[..16]));
+        serde_json::json!({
+            "stream": {
+                "url": grant.url,
+                "token": grant.token,
+                "protocol": frames::PROTOCOL,
+                "request": request,
+            },
+        })
+    }
+
+    /// This call as one on its workspace's session, when what the API made
+    /// of it and a grant with more than `least_s` seconds left are both on
+    /// hand. The API is not asked for anything. `None` also when the caller
+    /// is out of credit: the call as before then says so. A grant used with
+    /// under a minute left is asked for again behind the call.
+    pub async fn held_call(&self, least_s: u64) -> Option<Value> {
+        let request = self.request()?;
+        if credit_cooldown(&self.client, false).await {
+            return None;
+        }
+        let repo_key = repo_key_in(&request).to_string();
+        let key = self.grant_key(&repo_key);
+        let grants = grant_session::Grants::global();
+        let grant_session::Holding::Grant(grant) = grants.holding(&key, least_s) else {
+            return None;
+        };
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        if grant.exp <= now + grant_session::REFRESH_UNDER_S {
+            grants.ask_behind(&key, self.fetch(&repo_key));
+        }
+        Some(Self::on_session(&grant, request))
+    }
+
+    /// [`SessionGrant::held_call`] for a call a session just left unmade
+    /// because its grant was over or the kept session had gone: with no grant
+    /// on hand, the API is asked for one now. The caller has grants, or the
+    /// session would not have been tried.
+    async fn again_call(&self) -> Option<Value> {
+        let request = self.request()?;
+        let repo_key = repo_key_in(&request).to_string();
+        let grant = grant_session::Grants::global()
+            .get(&self.grant_key(&repo_key), self.fetch(&repo_key))
+            .await
+            .ok()?;
+        Some(Self::on_session(&grant, request))
+    }
+
+    /// Ask the API for the workspace's grant beside a call that is made as
+    /// before, on a task nobody waits for: only when no grant with more than
+    /// `least_s` seconds left is on hand, and the API has not said in the
+    /// last ten minutes that there is none. The next call finds the answer.
+    pub fn ask_beside(&self, least_s: u64) {
+        let learned = self.request();
+        let repo_key = learned
+            .as_ref()
+            .map(repo_key_in)
+            .filter(|key| !key.is_empty())
+            .or(self.repo_key.as_deref());
+        let Some(repo_key) = repo_key else {
+            return;
+        };
+        let key = self.grant_key(repo_key);
+        let grants = grant_session::Grants::global();
+        if grants.holding(&key, least_s) == grant_session::Holding::Nothing {
+            grants.ask_behind(&key, self.fetch(repo_key));
+        }
+    }
 }
 
 /// Ask the API for a grant. 403 is its word that grants are not enabled for
-/// the caller, and an API that does not know the route (404, 405) or answers
-/// with what is no grant has none either: not asked again for a while. Any
-/// other refusal (no credit, too many calls) or failure is for this call
-/// only, which is then made as before and says so in the API's own words.
+/// the caller; an API that does not know the route (404, 405), does not take
+/// the workspace (400), or answers with what is no grant has none either: not
+/// asked again for ten minutes, by any process. Any other refusal (no credit,
+/// too many calls) or failure is for now only.
 async fn fetch_grant(client: &ContextStreamClient, body: &Value) -> Result<Grant, NoGrant> {
     match client.hosted_tool_grant(body, GRANT_WAIT).await {
         Ok(answer) if answer.is_success() => {
             grant_session::grant_of(&answer.data).ok_or(NoGrant::Off)
         }
-        Ok(answer) if matches!(answer.status, 403..=405) => Err(NoGrant::Off),
+        Ok(answer) if matches!(answer.status, 400 | 403..=405) => Err(NoGrant::Off),
         _ => Err(NoGrant::NotNow),
     }
 }
@@ -2161,15 +2265,18 @@ where
         }) => {
             // A run that was joined again is recorded under the call that got its result.
             let answered = joined_call.as_ref().unwrap_or(data);
-            enrich_frame_diagnostics(
-                client,
-                call_id_of(answered),
-                workspace_id,
-                project_id,
-                repo_key_of(answered),
-                &mut frame,
-            )
-            .await;
+            // A call that ran on a session has no record at the API to look its failure up by.
+            if joined_call.is_some() || !grant_session::is_grant(call.token) {
+                enrich_frame_diagnostics(
+                    client,
+                    call_id_of(answered),
+                    workspace_id,
+                    project_id,
+                    repo_key_of(answered),
+                    &mut frame,
+                )
+                .await;
+            }
             interpret(name, call.command, call.cwd, &frame)
         }
         Err(failure) => Streamed::NotRun(not_run(name, call.command, call.cwd, &failure.words())),

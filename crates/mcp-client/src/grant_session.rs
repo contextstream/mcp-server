@@ -30,6 +30,7 @@
 //!   the call is made as every call was before, with a token of its own.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -46,6 +47,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
 use crate::frames;
+use crate::grant_store::{self, Store};
 
 /// Set to `off` to make every hosted call as before: a token for each call,
 /// a socket for each call, and no grant asked for.
@@ -70,15 +72,17 @@ pub const GRANT_OVER: u16 = 4002;
 /// The close code of a session whose grant was refused.
 pub const GRANT_REFUSED: u16 = 1008;
 
-/// A grant is asked for again, behind the call that uses it, once it has
-/// less than this many seconds left.
-const REFRESH_UNDER_S: u64 = 60;
-/// A grant with less than this many seconds left is not used: its call
-/// would meet its end.
-const USABLE_OVER_S: u64 = 5;
+/// A grant is asked for again once it has less than this many seconds
+/// left: behind the call that uses it where the process stays (the MCP
+/// server), and beside a call made as before where the process ends with
+/// its call (`contextstream-mcp run`), which does not use it then.
+pub const REFRESH_UNDER_S: u64 = 60;
+/// A grant with less than this many seconds left is not used by a process
+/// that stays: its call would meet its end.
+pub const USABLE_OVER_S: u64 = 5;
 /// How long a workspace that was told it has no grant (or whose session did
 /// not work) is not asked for one again.
-const OFF_FOR: Duration = Duration::from_secs(600);
+const OFF_FOR: Duration = Duration::from_secs(grant_store::OFF_FOR_S);
 /// The most workspaces grants and sessions are held for.
 const HELD_MAX: usize = 64;
 
@@ -130,13 +134,21 @@ pub fn grant_of(data: &Value) -> Option<Grant> {
     let token = data.get("grant").and_then(Value::as_str)?;
     let url = data.get("url").and_then(Value::as_str)?;
     let exp = data.get("exp").and_then(Value::as_u64)?;
-    (is_grant(token) && token.len() <= TOKEN_MAX && frames::stream_url_allowed(url)).then(|| {
-        Grant {
-            token: token.to_string(),
-            exp,
-            url: url.to_string(),
-        }
-    })
+    let grant = Grant {
+        token: token.to_string(),
+        exp,
+        url: url.to_string(),
+    };
+    grant.usable().then_some(grant)
+}
+
+impl Grant {
+    /// Whether this is a grant by its form, for an address a call may go to.
+    pub fn usable(&self) -> bool {
+        is_grant(&self.token)
+            && self.token.len() <= TOKEN_MAX
+            && frames::stream_url_allowed(&self.url)
+    }
 }
 
 /// Why there is no grant for a call.
@@ -156,13 +168,30 @@ pub type Fetch = Arc<dyn Fn() -> BoxFuture<'static, Result<Grant, NoGrant>> + Se
 struct Held {
     grant: Option<Grant>,
     off_since: Option<Instant>,
-    refreshing: bool,
+    /// An ask for this workspace's grant is on its way.
+    asking: bool,
 }
 
-/// The grants of this process, one for each workspace.
+/// What is on hand for a workspace, without asking the API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Holding {
+    /// A grant with more left than was asked for.
+    Grant(Grant),
+    /// The API has no grant for the caller, or the last one did not work:
+    /// said less than ten minutes ago.
+    Off,
+    /// Neither.
+    Nothing,
+}
+
+/// The grants of this process, one for each workspace, and behind them the
+/// ones kept on disk ([`Store`]), which every process of the user shares.
 #[derive(Default)]
 pub struct Grants {
     held: Mutex<HashMap<String, Held>>,
+    store: Option<Store>,
+    /// How many asks are on their way.
+    asking: AtomicUsize,
 }
 
 fn unix_now() -> u64 {
@@ -173,94 +202,170 @@ fn unix_now() -> u64 {
 }
 
 impl Grants {
-    /// The grants every call of this process shares.
+    /// The grants every call of this process shares, kept in the user's
+    /// store as well.
     pub fn global() -> Arc<Self> {
         static GRANTS: OnceLock<Arc<Grants>> = OnceLock::new();
-        GRANTS.get_or_init(Default::default).clone()
+        GRANTS
+            .get_or_init(|| Arc::new(Self::kept_in(Store::user())))
+            .clone()
+    }
+
+    /// Grants kept in `store` as well as in this process.
+    pub fn kept_in(store: Option<Store>) -> Self {
+        Self {
+            store,
+            ..Default::default()
+        }
     }
 
     fn held(&self) -> std::sync::MutexGuard<'_, HashMap<String, Held>> {
         self.held.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The grant for `key`. The one held is used while it lasts; with less
-    /// than a minute left it is used and a new one is asked for behind the
-    /// call. With none held, `fetch` is waited for.
-    pub async fn get(self: &Arc<Self>, key: &str, fetch: Fetch) -> Result<Grant, NoGrant> {
+    /// How many asks for a grant are on their way.
+    pub fn asking(&self) -> usize {
+        self.asking.load(Ordering::SeqCst)
+    }
+
+    /// What is on hand for `key`, without asking: a grant with more than
+    /// `least_s` seconds left, or the note that there is none. What this
+    /// process holds is looked at first, then what is kept on disk.
+    pub fn holding(&self, key: &str, least_s: u64) -> Holding {
         let now = unix_now();
-        let usable = {
-            let mut held = self.held();
-            let entry = held.entry(key.to_string()).or_default();
+        if let Some(entry) = self.held().get(key) {
             if entry.off_since.is_some_and(|at| at.elapsed() < OFF_FOR) {
-                return Err(NoGrant::Off);
+                return Holding::Off;
             }
-            match &entry.grant {
-                Some(grant) if grant.exp > now + USABLE_OVER_S => {
-                    let refresh = grant.exp <= now + REFRESH_UNDER_S && !entry.refreshing;
-                    entry.refreshing |= refresh;
-                    Some((grant.clone(), refresh))
-                }
-                _ => None,
+            if let Some(grant) = entry.grant.as_ref().filter(|g| g.exp > now + least_s) {
+                return Holding::Grant(grant.clone());
             }
-        };
-        match usable {
-            Some((grant, refresh)) => {
-                if refresh {
-                    let (grants, key) = (self.clone(), key.to_string());
-                    tokio::spawn(async move {
-                        let fetched = fetch().await;
-                        grants.fetched(&key, &fetched);
-                    });
-                }
-                Ok(grant)
+        }
+        match self.store.as_ref().and_then(|store| store.grant(key)) {
+            Some(grant_store::Kept::Off) => Holding::Off,
+            Some(grant_store::Kept::Grant(grant)) if grant.exp > now + least_s => {
+                // Held here from now on, so that its end is known by its token.
+                self.entry(key, |entry| entry.grant = Some(grant.clone()));
+                Holding::Grant(grant)
             }
-            None => {
-                let fetched = fetch().await;
-                self.fetched(key, &fetched);
-                fetched
-            }
+            _ => Holding::Nothing,
         }
     }
 
-    fn fetched(&self, key: &str, fetched: &Result<Grant, NoGrant>) {
+    fn entry(&self, key: &str, change: impl FnOnce(&mut Held)) {
         let mut held = self.held();
         if held.len() >= HELD_MAX && !held.contains_key(key) {
             held.clear();
         }
-        let entry = held.entry(key.to_string()).or_default();
-        entry.refreshing = false;
-        match fetched {
-            Ok(grant) => {
-                entry.grant = Some(grant.clone());
-                entry.off_since = None;
+        change(held.entry(key.to_string()).or_default());
+    }
+
+    /// The grant for `key`: the one on hand while it lasts, asked for again
+    /// behind the call when it has under a minute left; with none on hand,
+    /// `fetch` is waited for.
+    pub async fn get(self: &Arc<Self>, key: &str, fetch: Fetch) -> Result<Grant, NoGrant> {
+        match self.holding(key, USABLE_OVER_S) {
+            Holding::Off => Err(NoGrant::Off),
+            Holding::Grant(grant) => {
+                if grant.exp <= unix_now() + REFRESH_UNDER_S {
+                    self.ask_behind(key, fetch);
+                }
+                Ok(grant)
             }
-            Err(NoGrant::Off) => {
-                entry.grant = None;
-                entry.off_since = Some(Instant::now());
-            }
-            // The one held, if any, is used until it ends.
-            Err(NoGrant::NotNow) => {}
+            Holding::Nothing => self.ask(key, fetch).await,
         }
     }
 
-    /// `token` is over (the service closed its session with 4002): the next
-    /// call asks for a new grant.
-    pub fn over(&self, token: &str) {
-        for entry in self.held().values_mut() {
+    /// Ask for the grant of `key` and keep the answer, here and on disk.
+    pub async fn ask(&self, key: &str, fetch: Fetch) -> Result<Grant, NoGrant> {
+        self.asking.fetch_add(1, Ordering::SeqCst);
+        let fetched = fetch().await;
+        self.fetched(key, &fetched);
+        self.asking.fetch_sub(1, Ordering::SeqCst);
+        fetched
+    }
+
+    /// [`Grants::ask`] on a task of its own, which nobody waits for. One ask
+    /// for a workspace is on its way at a time.
+    pub fn ask_behind(self: &Arc<Self>, key: &str, fetch: Fetch) {
+        let mut already = false;
+        self.entry(key, |entry| {
+            already = entry.asking;
+            entry.asking = true;
+        });
+        if already {
+            return;
+        }
+        let (grants, key) = (self.clone(), key.to_string());
+        self.asking.fetch_add(1, Ordering::SeqCst);
+        tokio::spawn(async move {
+            let _ = grants.ask(&key, fetch).await;
+            grants.asking.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+
+    fn fetched(&self, key: &str, fetched: &Result<Grant, NoGrant>) {
+        self.entry(key, |entry| {
+            entry.asking = false;
+            match fetched {
+                Ok(grant) => {
+                    entry.grant = Some(grant.clone());
+                    entry.off_since = None;
+                }
+                Err(NoGrant::Off) => {
+                    entry.grant = None;
+                    entry.off_since = Some(Instant::now());
+                }
+                // The one held, if any, is used until it ends.
+                Err(NoGrant::NotNow) => {}
+            }
+        });
+        if let Some(store) = &self.store {
+            match fetched {
+                Ok(grant) => {
+                    store.keep_grant(key, grant);
+                }
+                Err(NoGrant::Off) => {
+                    store.keep_off(key);
+                }
+                Err(NoGrant::NotNow) => {}
+            }
+        }
+    }
+
+    /// The workspaces this process holds `token` for, with the grant taken
+    /// from each.
+    fn dropped(&self, token: &str, off: bool) -> Vec<String> {
+        let mut keys = Vec::new();
+        for (key, entry) in self.held().iter_mut() {
             if entry.grant.as_ref().is_some_and(|held| held.token == token) {
                 entry.grant = None;
+                if off {
+                    entry.off_since = Some(Instant::now());
+                }
+                keys.push(key.clone());
+            }
+        }
+        keys
+    }
+
+    /// `token` is over (the service closed its session with 4002): it is
+    /// dropped here and on disk, and the next call asks for a new grant.
+    pub fn over(&self, token: &str) {
+        for key in self.dropped(token, false) {
+            if let Some(store) = &self.store {
+                store.forget_grant(&key, token);
             }
         }
     }
 
     /// `token` did not work (refused with 1008, a session that did not open
     /// or did what this client does not expect): it is dropped, and its
-    /// workspace's calls are made as before for a while.
+    /// workspace's calls are made as before for a while, in every process.
     pub fn failed(&self, token: &str) {
-        for entry in self.held().values_mut() {
-            if entry.grant.as_ref().is_some_and(|held| held.token == token) {
-                entry.grant = None;
-                entry.off_since = Some(Instant::now());
+        for key in self.dropped(token, true) {
+            if let Some(store) = &self.store {
+                store.keep_off(&key);
             }
         }
     }
@@ -411,6 +516,19 @@ impl Sessions {
             carried,
         };
         Ok((near, stream))
+    }
+
+    /// End every session kept here with a closing frame, for a process that
+    /// makes one call and ends. The service's answer is not waited for.
+    pub async fn end_all(&self) {
+        let kept: Vec<Kept> = self.kept().drain().map(|(_, kept)| kept).collect();
+        for mut kept in kept {
+            let done = CloseFrame {
+                code: CloseCode::Normal,
+                reason: "done".into(),
+            };
+            let _ = tokio::time::timeout(RETIRE_WAIT, kept.ws.close(Some(done))).await;
+        }
     }
 
     /// Keep a session for the next call of `key`, for as long as the service

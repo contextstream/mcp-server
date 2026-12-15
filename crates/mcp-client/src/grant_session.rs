@@ -18,16 +18,26 @@
 //! on ([`crate::frames::exchange_run`]), carried by the session, so a call
 //! reads and writes what it would on a socket opened for it alone.
 //!
-//! What ends a session, and what follows here:
-//! - the service closes one idle for a minute, or retires it (`END` `1`): the
-//!   next call opens a new one;
+//! What ends a session, and what follows here. The service's rule is that an
+//! `OPEN` it was sent is never sent again unless it said itself that it ran
+//! nothing:
+//! - the service closes a session idle for a minute, or retires it (`END`
+//!   `1`): the next call opens a new one;
 //! - close 4002, the grant is over (expired, or its budget spent). The
-//!   service sends it between calls only, so a call that met it with no
-//!   result ran nothing ([`Unmade::Over`]): a new grant, a new session, and
-//!   the call again;
-//! - close 1008, the grant was refused ([`Unmade::Refused`]), and anything
-//!   else this client does not expect on a session ([`Unmade::Surprise`]):
-//!   the call is made as every call was before, with a token of its own.
+//!   service sends it between calls only, so a call that met it with nothing
+//!   back ran nothing ([`Unmade::Over`]);
+//! - close 1008, the grant was refused ([`Unmade::Refused`]); a refusal of
+//!   the call's hello that leaves the session open ([`Unmade::Declined`]); a
+//!   session that did not open ([`Unmade::NotOpened`]) or closed before the
+//!   `OPEN` was sent ([`Unmade::Unsent`]). In each the call ran nothing, and
+//!   is made once as every call was before, with a token of its own;
+//! - any other close, or anything this client does not expect, once the
+//!   `OPEN` was sent: the call may have run. It is not made again, and ends
+//!   as a call on a socket of its own ends when its socket closes that way.
+//!
+//! After a session that was refused, did not open, or ended in any way but
+//! with its stream's own end or 4002, the workspace's calls are made as
+//! before for ten minutes ([`Grants::failed`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -67,6 +77,9 @@ pub fn off_in_env() -> bool {
 pub const TOKEN_PREFIX: &str = "mcg1.";
 /// The most a grant is long.
 const TOKEN_MAX: usize = 4096;
+/// The most seconds a grant has left: the API issues one for five minutes,
+/// and the service takes none that lasts over ten.
+pub const LIFE_MAX_S: u64 = 600;
 /// The close code of a session whose grant is over.
 pub const GRANT_OVER: u16 = 4002;
 /// The close code of a session whose grant was refused.
@@ -104,6 +117,8 @@ const CREDIT_EVERY: usize = 256 << 10;
 const IDLE_MAX: Duration = Duration::from_secs(50);
 /// The service retires a session at fifteen minutes.
 const AGE_MAX: Duration = Duration::from_secs(15 * 60 - 5);
+/// How long a session is given to open. Past it the call is made as before.
+const CONNECT_WAIT: Duration = Duration::from_secs(3);
 /// How long the stream's end is waited for after the call's result.
 const END_WAIT: Duration = Duration::from_secs(4);
 /// How long it is waited for after a call that is given up on.
@@ -117,7 +132,7 @@ pub fn is_grant(token: &str) -> bool {
 }
 
 /// The API's answer for a session.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Grant {
     /// `mcg1.<payload>.<signature>`, read by the service only.
     pub token: String,
@@ -143,11 +158,36 @@ pub fn grant_of(data: &Value) -> Option<Grant> {
 }
 
 impl Grant {
-    /// Whether this is a grant by its form, for an address a call may go to.
+    /// Whether this is a grant by its form, for an address a call may go to,
+    /// that ends no later than a grant the API issues can ([`LIFE_MAX_S`]).
     pub fn usable(&self) -> bool {
         is_grant(&self.token)
             && self.token.len() <= TOKEN_MAX
             && frames::stream_url_allowed(&self.url)
+            && self.exp <= unix_now() + LIFE_MAX_S
+    }
+
+    /// Whether the grant's session is at the service `url` is at: the same
+    /// scheme, host and port. A grant is used only for the service the API
+    /// names for the workspace's calls.
+    pub fn at_the_service_of(&self, url: &str) -> bool {
+        let place = |url: &str| {
+            let url = reqwest::Url::parse(url).ok()?;
+            let host = url.host_str()?.to_ascii_lowercase();
+            Some((url.scheme().to_string(), host, url.port_or_known_default()))
+        };
+        place(&self.url).is_some_and(|session| Some(session) == place(url))
+    }
+}
+
+/// A grant's token opens a session for its account: it is never shown whole.
+impl std::fmt::Debug for Grant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Grant")
+            .field("token", &format_args!("{TOKEN_PREFIX}…"))
+            .field("exp", &self.exp)
+            .field("url", &self.url)
+            .finish()
     }
 }
 
@@ -276,22 +316,6 @@ impl Grants {
         change(held.entry(key.to_string()).or_default());
     }
 
-    /// The grant for `key`: the one on hand while it lasts, asked for again
-    /// behind the call when it has under a minute left; with none on hand,
-    /// `fetch` is waited for.
-    pub async fn get(self: &Arc<Self>, key: &str, fetch: Fetch) -> Result<Grant, NoGrant> {
-        match self.holding(key, USABLE_OVER_S) {
-            Holding::Off => Err(NoGrant::Off),
-            Holding::Grant(grant) => {
-                if grant.exp <= unix_now() + REFRESH_UNDER_S {
-                    self.ask_behind(key, fetch);
-                }
-                Ok(grant)
-            }
-            Holding::Nothing => self.ask(key, fetch).await,
-        }
-    }
-
     /// Ask for the grant of `key` and keep the answer, here and on disk.
     pub async fn ask(&self, key: &str, fetch: Fetch) -> Result<Grant, NoGrant> {
         let fetched = fetch().await;
@@ -387,27 +411,31 @@ impl Grants {
     }
 }
 
-/// Why a session did not carry a call. In every case nothing of the call was
-/// run on it, so the call may be made again.
+/// Why a session did not carry a call. In every case the service ran nothing
+/// of the call, by its own word or because the call's `OPEN` was never sent,
+/// so the call is made once as every call was before. A call whose `OPEN`
+/// was sent and that the service said nothing of is never one of these: it
+/// may have run, and is not sent again.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Unmade {
-    /// The grant is over: a new one, and the call again.
+    /// The grant is over (close 4002): the service sends that between calls
+    /// only.
     #[error("its grant is over")]
     Over,
-    /// The service does not take the grant.
+    /// The service does not take the grant (close 1008).
     #[error("its grant was refused")]
     Refused,
+    /// The service refused the call's hello (a result that ran nothing, with
+    /// exit 2) and left the session open.
+    #[error("the service did not take the call")]
+    Declined,
     /// No session could be opened with the grant.
     #[error("it did not open: {0}")]
     NotOpened(String),
-    /// The session kept for the workspace had gone at the service (closed
-    /// while idle, or retired) and nothing came back for the call's `OPEN`:
-    /// the call again, on a new session.
-    #[error("the session kept for it had gone")]
-    Gone,
-    /// The session did what this client does not expect of one.
-    #[error("{0}")]
-    Surprise(String),
+    /// The session closed, or did what this client does not expect of one,
+    /// before the call's `OPEN` was sent.
+    #[error("it closed before the call was sent")]
+    Unsent,
 }
 
 /// How a call's stream on a session ended.
@@ -448,20 +476,29 @@ pub struct Sessions {
 /// the call is over ([`Stream::end`]), it says how the stream ended. Dropped
 /// without a word, the stream is cancelled.
 pub struct Stream {
-    /// Whether the session was one kept from an earlier call, not opened for
-    /// this one.
-    pub kept: bool,
     done: oneshot::Sender<bool>,
-    carried: tokio::task::JoinHandle<CallEnd>,
+    carried: tokio::task::JoinHandle<Ending>,
+}
+
+/// How a call's stream on a session ended, and whether the call's `OPEN`
+/// had been sent by then: one that was not sent ran nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ending {
+    pub end: CallEnd,
+    pub sent: bool,
 }
 
 impl Stream {
     /// The call is over, with its result (`got_result`) or without: how its
     /// stream ended. A stream whose call has its result is left to end by
     /// itself; any other is cancelled.
-    pub async fn end(self, got_result: bool) -> CallEnd {
+    pub async fn end(self, got_result: bool) -> Ending {
         let _ = self.done.send(got_result);
-        self.carried.await.unwrap_or(CallEnd::Closed)
+        // A task that was lost says nothing of the `OPEN`: it counts as sent.
+        self.carried.await.unwrap_or(Ending {
+            end: CallEnd::Closed,
+            sent: true,
+        })
     }
 }
 
@@ -501,13 +538,17 @@ impl Sessions {
             });
             None
         });
-        let reused = usable.is_some();
         let mut kept = match usable {
             Some(kept) => kept,
             None => {
-                let ws = frames::connect_as(url, &format!("Grant {token}"))
-                    .await
-                    .map_err(|error| error.to_string())?;
+                // A session that is slow to open saves its call nothing: the call is made
+                // as before instead.
+                let authorization = format!("Grant {token}");
+                let opening = frames::connect_as(url, &authorization);
+                let ws = match tokio::time::timeout(CONNECT_WAIT, opening).await {
+                    Ok(opened) => opened.map_err(|error| error.to_string())?,
+                    Err(_) => return Err(format!("no answer in {CONNECT_WAIT:?}")),
+                };
                 Kept {
                     ws,
                     token: token.to_string(),
@@ -526,12 +567,7 @@ impl Sessions {
         let far = WebSocketStream::from_raw_socket(far, Role::Server, Some(config)).await;
         let (done, said) = oneshot::channel();
         let carried = tokio::spawn(carry(self.clone(), key.to_string(), kept, far, said));
-        let stream = Stream {
-            kept: reused,
-            done,
-            carried,
-        };
-        Ok((near, stream))
+        Ok((near, Stream { done, carried }))
     }
 
     /// End every session kept here with a closing frame, for a process that
@@ -644,7 +680,7 @@ async fn carry(
     mut kept: Kept,
     far: WebSocketStream<DuplexStream>,
     mut said: oneshot::Receiver<bool>,
-) -> CallEnd {
+) -> Ending {
     let stream = kept.last;
     let (far_sink, mut far_stream) = far.split();
     let (down, down_rx) = unbounded_channel();
@@ -666,6 +702,23 @@ async fn carry(
                 break;
             };
             let kind = if opened { DATA } else { OPEN };
+            if !opened {
+                // What the service said before the `OPEN` goes out is looked at first: a
+                // session it has closed already is sent nothing, and its call ran nothing.
+                match kept.ws.next().now_or_never() {
+                    None | Some(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
+                    Some(Some(Ok(Message::Close(frame)))) => {
+                        let code = frame.as_ref().map(|frame| u16::from(frame.code));
+                        let _ = down.send(Down::Close(frame));
+                        break 'stream (closed_with(code), false);
+                    }
+                    Some(Some(Ok(_))) => {
+                        let why = "a record before any stream was opened".to_string();
+                        break 'stream (CallEnd::Surprise(why), false);
+                    }
+                    Some(_) => break 'stream (CallEnd::Closed, false),
+                }
+            }
             if send_record(&mut kept.ws, kind, stream, &piece)
                 .await
                 .is_err()
@@ -800,7 +853,7 @@ async fn carry(
         kept.idle_since = Instant::now();
         sessions.keep(key, kept);
     }
-    end
+    Ending { end, sent: opened }
 }
 
 /// What a session's closing code says of its grant.

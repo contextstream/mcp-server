@@ -723,7 +723,7 @@ async fn try_remote_inner(
             Some(data) => data,
             None => {
                 if let Some(grant) = &grant {
-                    grant.ask_beside(grant_session::REFRESH_UNDER_S);
+                    grant.ask_beside(grant_session::REFRESH_UNDER_S).await;
                 }
                 match call_api(&client, &session, &tool, &arguments, Some(checkout.clone())).await {
                     Ok(data) => {

@@ -11,9 +11,17 @@
 //!
 //! The folder is the user's alone (0700) and so is every file in it (0600). A
 //! file is written beside its place and renamed into it, so a reader finds
-//! the old one or the new one whole, however many processes write. A file
-//! that is missing, too large, no JSON this client wrote, or in a folder
-//! others can reach is a miss: the caller goes on as if nothing were kept.
+//! the old one or the new one whole, however many processes write.
+//!
+//! Nothing here is trusted for being here. A folder that is a link, another
+//! user's, or within anybody else's reach is not read; before it is written
+//! to it is closed to the others and emptied, so that nothing put there
+//! meanwhile is ever taken for this client's. A file is read only if it is a
+//! plain file, this user's alone, and small. A grant that has more than ten
+//! minutes left is none the API issued, and one for another address than the
+//! calls' own is not used ([`crate::grant_session::Grant::usable`], and the
+//! caller's check of the address). Whatever fails these is a miss: the
+//! caller goes on as if nothing were kept.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -39,6 +47,13 @@ fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|since| since.as_secs())
         .unwrap_or(0)
+}
+
+/// The user this process acts as.
+#[cfg(unix)]
+fn this_user() -> u32 {
+    // SAFETY: `geteuid` takes nothing, changes nothing and cannot fail.
+    unsafe { libc::geteuid() }
 }
 
 /// What is kept for a workspace's grant.
@@ -93,16 +108,17 @@ impl Store {
         self.folder.join(format!("{kind}-{name}.json"))
     }
 
-    /// Whether the folder is there and the user's alone. One that is a
-    /// link, or that its group or others can reach, is not read.
+    /// Whether the folder is there, this user's and this user's alone
+    /// (0700). One that is a link, another user's, or that anybody else can
+    /// reach is not read.
     fn private(&self) -> bool {
         let Ok(meta) = std::fs::symlink_metadata(&self.folder) else {
             return false;
         };
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            meta.is_dir() && meta.permissions().mode() & 0o077 == 0
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            meta.is_dir() && meta.uid() == this_user() && meta.permissions().mode() & 0o777 == 0o700
         }
         #[cfg(not(unix))]
         {
@@ -110,29 +126,48 @@ impl Store {
         }
     }
 
-    /// Make the folder, the user's alone, when it is not there; one that is
-    /// there with wider permissions is narrowed. Whether it can be used.
+    /// Make the folder, the user's alone, when it is not there. One that is
+    /// there and was within anybody else's reach is first closed to them and
+    /// then emptied: what is in it may be theirs, and nothing of it is kept.
+    /// It is looked at again after that. A link, or another user's folder, is
+    /// not used at all. Whether it can be used.
     fn ready(&self) -> bool {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
             let _ = std::fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
                 .create(&self.folder);
+            if self.private() {
+                return true;
+            }
             let Ok(meta) = std::fs::symlink_metadata(&self.folder) else {
                 return false;
             };
-            if !meta.is_dir() {
+            if !meta.is_dir() || meta.uid() != this_user() {
                 return false;
             }
-            if meta.permissions().mode() & 0o777 != 0o700 {
-                let mine = std::fs::Permissions::from_mode(0o700);
-                if std::fs::set_permissions(&self.folder, mine).is_err() {
+            let mine = std::fs::Permissions::from_mode(0o700);
+            if std::fs::set_permissions(&self.folder, mine).is_err() {
+                return false;
+            }
+            let Ok(entries) = std::fs::read_dir(&self.folder) else {
+                return false;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let folder = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
+                let gone = if folder {
+                    std::fs::remove_dir_all(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                };
+                if gone.is_err() {
                     return false;
                 }
             }
-            true
+            self.private()
         }
         #[cfg(not(unix))]
         {
@@ -140,16 +175,42 @@ impl Store {
         }
     }
 
+    /// Read a file of this store: a plain file (never a link, a folder or a
+    /// pipe in its place), this user's and this user's alone (0600), and no
+    /// larger than one of these is. It is looked at once it is open, so it
+    /// cannot be changed for another between the look and the read.
     fn read<T: DeserializeOwned>(&self, kind: &str, key: &str) -> Option<T> {
+        use std::io::Read;
         if !self.private() {
             return None;
         }
         let path = self.path(kind, key);
-        let meta = std::fs::symlink_metadata(&path).ok()?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(not(unix))]
+        if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            return None;
+        }
+        let file = options.open(&path).ok()?;
+        let meta = file.metadata().ok()?;
         if !meta.is_file() || meta.len() > FILE_MAX {
             return None;
         }
-        serde_json::from_slice(&std::fs::read(&path).ok()?).ok()
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if meta.uid() != this_user() || meta.permissions().mode() & 0o777 != 0o600 {
+                return None;
+            }
+        }
+        let mut raw = Vec::new();
+        file.take(FILE_MAX + 1).read_to_end(&mut raw).ok()?;
+        serde_json::from_slice(&raw).ok()
     }
 
     /// Write a file whole: beside its place (a new file is the user's alone,

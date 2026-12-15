@@ -3123,6 +3123,8 @@ mod session_grant {
         /// Refuse the grant: a result that ran nothing, the stream's and the socket's end, and
         /// close 1008.
         Refuse,
+        /// Output, then a result that says nothing ran (exit 2), and the stream's end.
+        OutputThenDeclined,
     }
 
     /// What the stand-in service saw.
@@ -3249,6 +3251,17 @@ mod session_grant {
                         reason: "".into(),
                     };
                     let _ = socket.close(Some(frame)).await;
+                }
+                OnSession::OutputThenDeclined => {
+                    let refusal = json!({"type": "result", "ran": false, "exit": 2,
+                        "refused": "the hello's timeout is over the grant's limit", "host": "gateway"});
+                    let frames = [
+                        encode_frame(b'O', b"remote-output"),
+                        encode_frame(b'J', refusal.to_string().as_bytes()),
+                    ]
+                    .concat();
+                    let _ = socket.send(record(2, stream, &frames)).await;
+                    let _ = socket.send(record(4, stream, &[])).await;
                 }
                 OnSession::Refuse => {
                     let refusal = json!({"type": "result", "ran": false, "exit": 2,
@@ -3667,6 +3680,63 @@ mod session_grant {
         let on_session = scene.run().await;
         assert_eq!(scene.sessions().len(), 1);
         assert_eq!(shown(&on_session), shown(&first));
+    }
+
+    #[tokio::test]
+    async fn a_run_whose_output_began_on_a_session_is_never_made_again() {
+        // The service prints, then says it ran nothing. What was shown stays shown once: the
+        // command is not sent anywhere a second time.
+        let scene = Scene::begin(one_grant(), vec![OnSession::OutputThenDeclined]).await;
+        scene.primed().await;
+        let (calls, runs) = (scene.calls(), scene.service.lock().unwrap().runs.len());
+        let output = scene.run().await;
+        assert_eq!(output.stdout, b"remote-output", "{output:?}");
+        assert_eq!(scene.calls(), calls);
+        assert_eq!(scene.service.lock().unwrap().runs.len(), runs);
+        assert_eq!(scene.sessions().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_run_whose_session_closes_with_nothing_back_is_not_sent_again_and_ends_as_before() {
+        for code in [1011u16, 4001] {
+            let scene = Scene::begin(one_grant(), vec![OnSession::Close(code)]).await;
+            scene.primed().await;
+            let (calls, runs) = (scene.calls(), scene.service.lock().unwrap().runs.len());
+            // The command may have run there: it is not sent again. With nothing shown, it
+            // runs here, as it does whenever a call's socket closes before a result.
+            let output = scene.run().await;
+            assert_local(&output);
+            assert_eq!(scene.calls(), calls, "{code}");
+            assert_eq!(scene.service.lock().unwrap().runs.len(), runs, "{code}");
+            assert_eq!(scene.sessions().len(), 1, "{code}");
+            // The note that the workspace's grants are off is kept in the grant's place.
+            let kept: Vec<Value> = scene
+                .kept("grant")
+                .iter()
+                .map(|path| serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap())
+                .collect();
+            assert_eq!(kept.len(), 1, "{code}");
+            assert!(
+                kept[0]["off_at"].is_u64() && kept[0]["token"].is_null(),
+                "{kept:?}"
+            );
+            // A run sent to the service after it (this machine has timed the command by now,
+            // and would keep it here) is made as before: no session, and no grant asked for.
+            let asked = scene.grants();
+            for _ in 0..2 {
+                let mut command = scene.cli.run(&[]);
+                command.env("CONTEXTSTREAM_HOSTED_TOOLS", "always");
+                let output = command.output().await.unwrap();
+                assert_eq!(output.status.code(), Some(23), "{output:?}");
+                assert_eq!(output.stdout, b"remote-output");
+            }
+            assert_eq!(
+                (scene.calls(), scene.sessions().len()),
+                (calls + 2, 1),
+                "{code}"
+            );
+            assert_eq!(scene.grants(), asked, "{code}");
+        }
     }
 
     /// Not a test of a rule: how long a repeated `run` takes as before and on the grant's

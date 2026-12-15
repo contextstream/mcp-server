@@ -5,6 +5,8 @@
 
 use super::*;
 use std::collections::VecDeque;
+use tokio_tungstenite::tungstenite::handshake::server::ErrorResponse;
+use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
@@ -25,6 +27,10 @@ enum OnOpen {
     Close(u16),
     /// Send a record of no kind a session has.
     Unknown,
+    /// Close the session with this code as soon as it is opened, before any stream.
+    CloseAtOnce(u16),
+    /// Answer the session's upgrade with an error.
+    NoUpgrade,
 }
 
 /// A stream the stand-in service saw opened: on which of its sockets (in the order they were
@@ -46,6 +52,8 @@ struct ServiceSeen {
     hellos: Vec<Value>,
     /// Whether a stream that was to end late has been ended.
     ended_late: bool,
+    /// How many sessions' upgrades were answered with an error.
+    not_upgraded: usize,
 }
 
 type ServiceSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
@@ -164,7 +172,10 @@ async fn serve_session(
                 log.lock().unwrap().ended_late = true;
                 let _ = ws.send(record(4, stream, &[])).await;
             }
-            OnOpen::Close(code) => return close_with(&mut ws, code).await,
+            OnOpen::Close(code) | OnOpen::CloseAtOnce(code) => {
+                return close_with(&mut ws, code).await
+            }
+            OnOpen::NoUpgrade => return close_with(&mut ws, 1011).await,
             OnOpen::Unknown => {
                 let _ = ws.send(record(9, stream, b"?")).await;
             }
@@ -190,9 +201,18 @@ async fn service(
             tokio::spawn(async move {
                 let head = Arc::new(StdMutex::new(None));
                 let capture = head.clone();
-                let Ok(ws) = tokio_tungstenite::accept_hdr_async(
+                let first = script.lock().unwrap().front().cloned();
+                let (refusing, refused) = (first.clone(), log.clone());
+                let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(
                     stream,
                     move |request: &Request, response: Response| {
+                        let session = request.uri().path() == "/v2/session";
+                        if session && matches!(refusing, Some(OnOpen::NoUpgrade)) {
+                            refused.lock().unwrap().not_upgraded += 1;
+                            let mut error = ErrorResponse::new(None);
+                            *error.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                            return Err(error);
+                        }
                         let authorization = request
                             .headers()
                             .get("authorization")
@@ -214,6 +234,9 @@ async fn service(
                     seen.sockets.len() - 1
                 };
                 if path == "/v2/session" {
+                    if let Some(OnOpen::CloseAtOnce(code)) = first {
+                        return close_with(&mut ws, code).await;
+                    }
                     serve_session(ws, socket, script, log).await;
                 } else {
                     serve_run(ws, run_frames, log).await;
@@ -260,9 +283,9 @@ struct Scene {
     tool: HostedTool,
     api_seen: Arc<StdMutex<Vec<Seen>>>,
     service_seen: Arc<StdMutex<ServiceSeen>>,
-    /// The API was asked for a grant, and has answered one such request.
+    /// The API was asked for a grant, and how many such requests it has answered.
     grant_asked: Arc<std::sync::atomic::AtomicBool>,
-    grant_answered: Arc<std::sync::atomic::AtomicBool>,
+    grants_answered: Arc<std::sync::atomic::AtomicUsize>,
     _repo: tempfile::TempDir,
 }
 
@@ -286,8 +309,8 @@ impl Scene {
     ) -> Self {
         use std::sync::atomic::{AtomicBool, Ordering};
         let grant_asked = Arc::new(AtomicBool::new(false));
-        let grant_answered = Arc::new(AtomicBool::new(false));
-        let (asked, answered) = (grant_asked.clone(), grant_answered.clone());
+        let grants_answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (asked, answered) = (grant_asked.clone(), grants_answered.clone());
         let (run_url, session_url, service_seen) = service(run_frames, script).await;
         let answer = stream_answer(&run_url, "frames/1");
         let grants = StdMutex::new(VecDeque::from(grants(&session_url)));
@@ -311,7 +334,7 @@ impl Scene {
             ("POST", GRANT) => {
                 asked.store(true, Ordering::SeqCst);
                 std::thread::sleep(grant_takes);
-                answered.store(true, Ordering::SeqCst);
+                answered.fetch_add(1, Ordering::SeqCst);
                 let mut grants = grants.lock().unwrap();
                 let (status, body) = if grants.len() > 1 {
                     grants.pop_front().unwrap()
@@ -333,7 +356,7 @@ impl Scene {
             api_seen,
             service_seen,
             grant_asked,
-            grant_answered,
+            grants_answered,
             _repo: repo,
         }
     }
@@ -485,8 +508,7 @@ async fn a_grant_with_under_a_minute_left_is_used_and_a_new_one_is_fetched_behin
 }
 
 #[tokio::test]
-async fn a_session_closed_with_4002_is_opened_again_with_a_new_grant_and_only_the_unanswered_call_is_sent_again(
-) {
+async fn a_call_that_meets_4002_is_made_as_before_and_the_next_goes_on_a_new_grants_session() {
     let (first, second) = (new_grant(), new_grant());
     let scene = Scene::begin(
         |url| vec![granted(&first, 300, url), granted(&second, 300, url)],
@@ -500,16 +522,51 @@ async fn a_session_closed_with_4002_is_opened_again_with_a_new_grant_and_only_th
     .await;
     scene.call().await;
     assert_eq!(text_of(&scene.call().await), ["1 test failed"]);
-    // This call's stream meets the grant's end: a new grant, a new session, and the call again.
+    // This call's stream meets the grant's end, which the service says ran nothing: the call
+    // is made as before, once, and a new grant is asked for beside it.
+    assert_eq!(text_of(&scene.call().await), ["1 test failed"]);
+    assert_eq!(scene.sessions(), [format!("Grant {first}")]);
+    assert_eq!(scene.streams(), [(1, 1), (1, 2)]);
+    assert_eq!((scene.asked(CALL), scene.runs()), (2, 2));
+    assert_eq!(scene.asked(GRANT), 2);
+    // The call after goes on a session opened with the new grant.
     assert_eq!(text_of(&scene.call().await), ["1 test failed"]);
     assert_eq!(
         scene.sessions(),
         [format!("Grant {first}"), format!("Grant {second}")]
     );
-    // The call that had its answer was sent once; the one that had none, once on each session.
-    assert_eq!(scene.streams(), [(1, 1), (1, 2), (2, 1)]);
-    assert_eq!((scene.asked(CALL), scene.asked(GRANT)), (1, 2));
-    assert_eq!(scene.runs(), 1);
+    assert_eq!(scene.streams(), [(1, 1), (1, 2), (3, 1)]);
+    assert_eq!((scene.asked(CALL), scene.asked(GRANT)), (2, 2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_that_meets_4002_does_not_wait_for_a_new_grant() {
+    use std::sync::atomic::Ordering;
+    // The API takes three seconds over a grant: less than this client would wait for one.
+    let (first, second) = (new_grant(), new_grant());
+    let scene = Scene::begin_taking(
+        |url| vec![granted(&first, 300, url), granted(&second, 300, url)],
+        made(),
+        vec![OnOpen::Close(4002), OnOpen::Answer(made())],
+        Duration::from_secs(3),
+    )
+    .await;
+    let today = scene.call().await;
+    assert_eq!(scene.grants_answered.load(Ordering::SeqCst), 1);
+    let arguments = json!({"command": "run the thing"});
+    let again = run_as(
+        &scene.client,
+        &scene.session,
+        &scene.tool,
+        arguments,
+        None,
+        false,
+    )
+    .await;
+    // The call is back, made as before, before the API has answered about the new grant.
+    assert_eq!(scene.grants_answered.load(Ordering::SeqCst), 1);
+    assert_eq!(as_json(&again), as_json(&today));
+    assert_eq!((scene.asked(CALL), scene.sessions().len()), (2, 1));
 }
 
 #[tokio::test]
@@ -539,27 +596,97 @@ async fn a_grant_that_ends_behind_a_calls_result_leaves_the_result_and_sends_not
 }
 
 #[tokio::test]
-async fn a_kept_session_that_had_gone_or_was_retired_is_opened_again_with_the_same_grant() {
+async fn a_session_the_service_retires_behind_an_answer_is_opened_again_with_the_same_grant() {
     let grant = new_grant();
     let scene = Scene::begin(
         |url| vec![granted(&grant, 300, url)],
         made(),
         vec![
-            OnOpen::Answer(made()),
-            // The service had closed the idle session: nothing comes back for the stream.
-            OnOpen::Close(4001),
-            // It retires the next one behind the call's answer.
             OnOpen::AnswerAndRetire(made(), 4001),
             OnOpen::Answer(made()),
         ],
     )
     .await;
-    for _ in 0..4 {
+    for _ in 0..3 {
         assert_eq!(text_of(&scene.call().await), ["1 test failed"]);
     }
-    assert_eq!(scene.streams(), [(1, 1), (1, 2), (2, 1), (3, 1)]);
-    assert_eq!(scene.sessions(), vec![format!("Grant {grant}"); 3]);
+    assert_eq!(scene.streams(), [(1, 1), (2, 1)]);
+    assert_eq!(scene.sessions(), vec![format!("Grant {grant}"); 2]);
     assert_eq!((scene.asked(CALL), scene.asked(GRANT)), (1, 1));
+}
+
+#[tokio::test]
+async fn a_call_whose_open_was_sent_is_never_sent_again_when_its_session_closes_with_nothing_back()
+{
+    // On a new session and on a kept one (the first stream is answered, the second is not),
+    // with every close that says nothing of the grant.
+    for (code, kept) in [
+        (1011u16, false),
+        (1002, false),
+        (4001, false),
+        (1000, false),
+        (4001, true),
+        (1011, true),
+    ] {
+        let grant = new_grant();
+        let script = match kept {
+            true => vec![OnOpen::Answer(made()), OnOpen::Close(code)],
+            false => vec![OnOpen::Close(code)],
+        };
+        let scene = Scene::begin(|url| vec![granted(&grant, 300, url)], made(), script).await;
+        let first = scene.call().await;
+        if kept {
+            assert_eq!(as_json(&scene.call().await), as_json(&first), "{code}");
+        }
+        let streams = scene.streams().len();
+        // The call may have run: it is not made again, here or as before. It ends as a call
+        // on a socket of its own ends when the service closes its socket with that code.
+        let closed = scene.call().await;
+        let words = text_of(&closed).concat();
+        assert!(
+            words.contains(&format!("close code {code}")),
+            "{code}: {words}"
+        );
+        assert_eq!((scene.asked(CALL), scene.runs()), (1, 1), "{code}");
+        assert_eq!(scene.streams().len(), streams + 1, "{code}");
+        // The workspace's calls are made as before from here: no session, no grant asked for.
+        for _ in 0..2 {
+            assert_eq!(as_json(&scene.call().await), as_json(&first), "{code}");
+        }
+        assert_eq!((scene.asked(CALL), scene.runs()), (3, 3), "{code}");
+        assert_eq!(scene.streams().len(), streams + 1, "{code}");
+        assert_eq!(
+            (scene.sessions().len(), scene.asked(GRANT)),
+            (1, 1),
+            "{code}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_closes_before_the_call_was_sent_leaves_the_call_to_be_made_as_before() {
+    for code in [1011u16, 4001, 1000] {
+        let grant = new_grant();
+        let scene = Scene::begin(
+            |url| vec![granted(&grant, 300, url)],
+            made(),
+            vec![OnOpen::CloseAtOnce(code)],
+        )
+        .await;
+        let first = scene.call().await;
+        // Nothing of this call was sent on the session: it is made as before, now.
+        assert_eq!(as_json(&scene.call().await), as_json(&first), "{code}");
+        assert_eq!((scene.asked(CALL), scene.runs()), (2, 2), "{code}");
+        assert!(scene.streams().is_empty(), "{code}");
+        // And so are the calls after it, with no session tried.
+        assert_eq!(as_json(&scene.call().await), as_json(&first), "{code}");
+        assert_eq!(
+            (scene.asked(CALL), scene.sessions().len()),
+            (3, 1),
+            "{code}"
+        );
+        assert_eq!(scene.asked(GRANT), 1, "{code}");
+    }
 }
 
 #[tokio::test]
@@ -612,20 +739,46 @@ async fn a_grant_the_service_refuses_with_1008_leaves_the_call_to_be_made_as_bef
 }
 
 #[tokio::test]
-async fn a_session_that_does_not_open_or_does_the_unexpected_leaves_the_call_to_be_made_as_before()
-{
-    // Nothing listens at the grant's address.
+async fn a_session_that_does_not_open_leaves_the_call_to_be_made_as_before() {
     let grant = new_grant();
     let scene = Scene::begin(
-        |_| vec![granted(&grant, 300, "ws://127.0.0.1:1/v2/session")],
+        |url| vec![granted(&grant, 300, url)],
         made(),
-        vec![OnOpen::Answer(made())],
+        vec![OnOpen::NoUpgrade],
     )
     .await;
     let first = scene.call().await;
     assert_eq!(as_json(&scene.call().await), as_json(&first));
     assert_eq!((scene.asked(CALL), scene.runs()), (2, 2));
+    assert_eq!(scene.service_seen.lock().unwrap().not_upgraded, 1);
+    // The calls after it are made as before, with no session tried.
+    assert_eq!(as_json(&scene.call().await), as_json(&first));
+    assert_eq!(scene.service_seen.lock().unwrap().not_upgraded, 1);
+    assert_eq!((scene.asked(CALL), scene.asked(GRANT)), (3, 1));
+}
 
+#[tokio::test]
+async fn a_grant_for_another_address_than_the_calls_own_is_not_used() {
+    // The API's answer names a session at another service than its calls' streams go to.
+    let (_, elsewhere, other_seen) = service(made(), vec![OnOpen::Answer(made())]).await;
+    let grant = new_grant();
+    let scene = Scene::begin(
+        |_| vec![granted(&grant, 300, &elsewhere)],
+        made(),
+        vec![OnOpen::Answer(made())],
+    )
+    .await;
+    let first = scene.call().await;
+    for _ in 0..2 {
+        assert_eq!(as_json(&scene.call().await), as_json(&first));
+    }
+    assert_eq!((scene.asked(CALL), scene.runs()), (3, 3));
+    assert!(other_seen.lock().unwrap().sockets.is_empty());
+    assert!(scene.sessions().is_empty());
+}
+
+#[tokio::test]
+async fn a_session_that_does_the_unexpected_after_the_call_was_sent_does_not_send_it_again() {
     // The session answers a stream with a record of no kind this client knows.
     let grant = new_grant();
     let scene = Scene::begin(
@@ -635,10 +788,16 @@ async fn a_session_that_does_not_open_or_does_the_unexpected_leaves_the_call_to_
     )
     .await;
     let first = scene.call().await;
-    assert_eq!(as_json(&scene.call().await), as_json(&first));
-    assert_eq!(text_of(&first), ["1 test failed"]);
-    assert_eq!((scene.asked(CALL), scene.runs()), (2, 2));
+    let cut = scene.call().await;
+    assert!(
+        text_of(&cut).concat().contains("no closing exchange"),
+        "{cut:?}"
+    );
+    assert_eq!((scene.asked(CALL), scene.runs()), (1, 1));
     assert_eq!(scene.streams(), [(1, 1)]);
+    // The calls after it are made as before.
+    assert_eq!(as_json(&scene.call().await), as_json(&first));
+    assert_eq!((scene.asked(CALL), scene.streams().len()), (2, 1));
 }
 
 #[tokio::test]
@@ -732,10 +891,20 @@ async fn a_call_that_has_its_result_does_not_wait_for_a_stream_the_service_ends_
     )
     .await;
     scene.call().await;
-    assert_eq!(text_of(&scene.call().await), ["1 test failed"]);
+    let arguments = json!({"command": "run the thing"});
+    let result = run_as(
+        &scene.client,
+        &scene.session,
+        &scene.tool,
+        arguments,
+        None,
+        false,
+    )
+    .await;
     // The call is back before the service has ended its stream: it waited a moment for the
     // end, not for as long as the end took.
     assert!(!scene.service_seen.lock().unwrap().ended_late);
+    assert_eq!(text_of(&result), ["1 test failed"]);
     assert_eq!((scene.asked(CALL), scene.streams()), (1, vec![(1, 1)]));
 }
 
@@ -767,7 +936,7 @@ async fn a_check_does_not_wait_for_the_answer_about_a_grant() {
     )
     .await;
     // The check is back before the API has answered about the grant.
-    assert!(!scene.grant_answered.load(Ordering::SeqCst));
+    assert_eq!(scene.grants_answered.load(Ordering::SeqCst), 0);
     assert_eq!(text_of(&result), ["1 test failed"]);
     // And the API was asked, beside the call.
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -775,4 +944,195 @@ async fn a_check_does_not_wait_for_the_answer_about_a_grant() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(scene.grant_asked.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn a_refusal_of_the_calls_hello_ran_nothing_and_the_call_is_made_as_before() {
+    let grant = new_grant();
+    let scene = Scene::begin(
+        |url| vec![granted(&grant, 300, url)],
+        made(),
+        vec![OnOpen::Answer(vec![refusal(
+            2,
+            "the hello's timeout is over the grant's limit",
+        )])],
+    )
+    .await;
+    let first = scene.call().await;
+    // The service's word is that it ran nothing: the call is made as before, and what the
+    // caller reads is that call's result, not the refusal.
+    let second = scene.call().await;
+    assert_eq!(as_json(&second), as_json(&first));
+    assert_eq!((scene.asked(CALL), scene.runs()), (2, 2));
+    assert_eq!(scene.streams(), [(1, 1)]);
+}
+
+#[tokio::test]
+async fn one_workspaces_grant_or_its_lack_of_one_says_nothing_of_another_workspace() {
+    // The same caller and the same checkout, in two workspaces.
+    let another = |scene: &Scene| {
+        let session = session_for(&scene.client);
+        let folder = scene._repo.path().to_string_lossy().to_string();
+        async move {
+            let other = uuid::Uuid::new_v4();
+            session
+                .initialize(Some(other), None, Some(folder), None)
+                .await;
+            (session, other.to_string())
+        }
+    };
+    let call_in = |scene: &Scene, session: SessionManager| {
+        let (client, tool) = (scene.client.clone(), scene.tool.clone());
+        async move {
+            let arguments = json!({"command": "run the thing"});
+            let result = run_as(&client, &session, &tool, arguments, None, false).await;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while grant_session::Grants::global().asking() > 0 && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            (result, session)
+        }
+    };
+    let workspaces = |scene: &Scene| -> Vec<String> {
+        let asks = scene.asks(GRANT);
+        asks.iter()
+            .map(|body| body["workspace_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // The first workspace has a grant. A call in the second does not go on its session: the
+    // API is asked for the second's own, and the next call goes on that one's.
+    let (first, second) = (new_grant(), new_grant());
+    let scene = Scene::begin(
+        |url| vec![granted(&first, 300, url), granted(&second, 300, url)],
+        made(),
+        vec![OnOpen::Answer(made())],
+    )
+    .await;
+    scene.call().await;
+    let (session, other) = another(&scene).await;
+    let (_, session) = call_in(&scene, session).await;
+    assert!(scene.sessions().is_empty());
+    assert_eq!(workspaces(&scene), [WORKSPACE.to_string(), other.clone()]);
+    call_in(&scene, session).await;
+    assert_eq!(scene.sessions(), [format!("Grant {second}")]);
+
+    // The API has no grant for the first workspace. The second is asked for all the same.
+    let grant = new_grant();
+    let scene = Scene::begin(
+        |url| {
+            let refused = json!({"success": false, "error": {"code": "FORBIDDEN"}});
+            vec![(403, refused), granted(&grant, 300, url)]
+        },
+        made(),
+        vec![OnOpen::Answer(made())],
+    )
+    .await;
+    scene.call().await;
+    scene.call().await;
+    assert_eq!(scene.asked(GRANT), 1);
+    let (session, other) = another(&scene).await;
+    let (_, session) = call_in(&scene, session).await;
+    assert_eq!(workspaces(&scene), [WORKSPACE.to_string(), other]);
+    call_in(&scene, session).await;
+    assert_eq!(scene.sessions(), [format!("Grant {grant}")]);
+}
+
+#[tokio::test]
+async fn a_speculative_run_or_a_prepare_never_goes_on_a_session() {
+    let grant = new_grant();
+    let scene = Scene::begin(
+        |url| vec![granted(&grant, 300, url)],
+        made(),
+        vec![OnOpen::Answer(made())],
+    )
+    .await;
+    // The workspace has its grant.
+    scene.call().await;
+    for kind in ["speculative", "prepare"] {
+        for _ in 0..2 {
+            let arguments = json!({"command": "run the thing", kind: true});
+            run_as(
+                &scene.client,
+                &scene.session,
+                &scene.tool,
+                arguments,
+                None,
+                false,
+            )
+            .await;
+        }
+    }
+    assert!(scene.sessions().is_empty());
+    assert_eq!(scene.asked(CALL), 5);
+}
+
+#[tokio::test]
+async fn what_the_api_made_of_a_call_is_used_for_that_call_and_no_other() {
+    let grant = new_grant();
+    let scene = Scene::begin(
+        |url| vec![granted(&grant, 300, url)],
+        made(),
+        vec![OnOpen::Answer(made())],
+    )
+    .await;
+    let call = |client: ContextStreamClient, session: SessionManager, command: &'static str| {
+        let tool = scene.tool.clone();
+        async move {
+            let arguments = json!({ "command": command });
+            let result = run_as(&client, &session, &tool, arguments, None, false).await;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while grant_session::Grants::global().asking() > 0 && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            (result, session)
+        }
+    };
+    // The API has described "run the thing" for this caller, workspace and checkout, and the
+    // workspace has its grant: that call goes on a session.
+    scene.call().await;
+    scene.call().await;
+    assert_eq!((scene.asked(CALL), scene.sessions().len()), (1, 1));
+
+    // Other arguments: the API describes that call itself.
+    let session = session_for(&scene.client);
+    let folder = scene._repo.path().to_string_lossy().to_string();
+    let here = uuid::Uuid::parse_str(WORKSPACE).unwrap();
+    session
+        .initialize(Some(here), None, Some(folder.clone()), None)
+        .await;
+    let (_, session) = call(scene.client.clone(), session, "run another thing").await;
+    assert_eq!((scene.asked(CALL), scene.streams().len()), (2, 1));
+    drop(session);
+
+    // Another workspace, which has a grant of its own by now (asked for beside a call the
+    // API had not described anywhere): "run the thing" was described in the first only.
+    let session = session_for(&scene.client);
+    session
+        .initialize(Some(uuid::Uuid::new_v4()), None, Some(folder.clone()), None)
+        .await;
+    let (_, session) = call(scene.client.clone(), session, "run a third thing").await;
+    let (calls, streams) = (scene.asked(CALL), scene.streams().len());
+    let (_, session) = call(scene.client.clone(), session, "run the thing").await;
+    assert_eq!(
+        (scene.asked(CALL), scene.streams().len()),
+        (calls + 1, streams)
+    );
+    drop(session);
+
+    // Another caller, in the first workspace, with a grant of its own by now.
+    let mut config = scene.client.config().await;
+    config.api_key = Some(format!("another-key-{}", uuid::Uuid::new_v4().simple()));
+    let other = ContextStreamClient::new(config);
+    let session = session_for(&other);
+    session
+        .initialize(Some(here), None, Some(folder), None)
+        .await;
+    let (_, session) = call(other.clone(), session, "run a fourth thing").await;
+    let (calls, streams) = (scene.asked(CALL), scene.streams().len());
+    call(other, session, "run the thing").await;
+    assert_eq!(
+        (scene.asked(CALL), scene.streams().len()),
+        (calls + 1, streams)
+    );
 }

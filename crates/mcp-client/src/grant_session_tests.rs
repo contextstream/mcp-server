@@ -70,84 +70,129 @@ fn only_a_grant_this_client_can_use_is_taken_from_an_answer() {
     );
 }
 
-#[tokio::test]
-async fn a_grant_is_fetched_once_and_used_while_it_lasts() {
-    let grants = Arc::new(Grants::default());
-    let (fetch, asked) = source(vec![Ok(grant("first", 300))]);
-    let first = grants.get("workspace", fetch.clone()).await.unwrap();
-    let again = grants.get("workspace", fetch.clone()).await.unwrap();
-    assert_eq!(first, again);
-    assert_eq!(asked.load(Ordering::SeqCst), 1);
-    // Another workspace has a grant of its own.
-    grants.get("another", fetch).await.unwrap();
-    assert_eq!(asked.load(Ordering::SeqCst), 2);
+#[test]
+fn a_grant_that_lasts_longer_than_the_api_issues_one_for_is_none() {
+    let answer = |left_s: u64| {
+        serde_json::json!({"grant": "mcg1.payload.signature", "exp": unix_now() + left_s,
+            "url": "wss://service.example/v2/session"})
+    };
+    assert!(grant_of(&answer(300)).is_some());
+    assert!(grant_of(&answer(LIFE_MAX_S - 5)).is_some());
+    assert_eq!(grant_of(&answer(LIFE_MAX_S + 60)), None);
+    assert_eq!(
+        grant_of(&serde_json::json!({"grant": "mcg1.p.s", "exp": u64::MAX,
+            "url": "wss://service.example/v2/session"})),
+        None
+    );
+}
+
+#[test]
+fn a_grant_is_for_the_service_its_calls_go_to_and_no_other() {
+    let at = |url: &str| Grant {
+        url: url.to_string(),
+        ..grant("first", 300)
+    };
+    let session = at("wss://service.example/v2/session");
+    assert!(session.at_the_service_of("wss://service.example/v1/run"));
+    assert!(session.at_the_service_of("wss://SERVICE.example:443/v1/run"));
+    assert!(!session.at_the_service_of("wss://other.example/v1/run"));
+    assert!(!session.at_the_service_of("wss://service.example.other.example/v1/run"));
+    assert!(!session.at_the_service_of("wss://service.example:8443/v1/run"));
+    assert!(!session.at_the_service_of("ws://service.example/v1/run"));
+    assert!(!session.at_the_service_of("not an address"));
+    let local = at("ws://127.0.0.1:4000/v2/session");
+    assert!(local.at_the_service_of("ws://127.0.0.1:4000/v1/run"));
+    assert!(!local.at_the_service_of("ws://127.0.0.1:4001/v1/run"));
+}
+
+#[test]
+fn a_grant_is_never_shown_with_its_token() {
+    let secret = grant("secret-part", 300);
+    for shown in [
+        format!("{secret:?}"),
+        format!("{:?}", Holding::Grant(secret.clone())),
+        format!("{:?}", grant_store::Kept::Grant(secret.clone())),
+        format!("{:?}", Ok::<Grant, NoGrant>(secret.clone())),
+    ] {
+        assert!(!shown.contains("secret-part"), "{shown}");
+        assert!(shown.contains("service.example"), "{shown}");
+    }
 }
 
 #[tokio::test]
-async fn a_grant_with_under_a_minute_left_is_used_and_replaced_behind_the_call() {
+async fn a_grant_asked_for_is_on_hand_while_it_lasts_and_for_its_workspace_only() {
     let grants = Arc::new(Grants::default());
-    let (fetch, asked) = source(vec![Ok(grant("first", 30)), Ok(grant("second", 300))]);
-    let first = grants.get("workspace", fetch.clone()).await.unwrap();
-    assert_eq!(first.token, "mcg1.first");
+    assert_eq!(grants.holding("workspace", 5), Holding::Nothing);
+    let (fetch, asked) = source(vec![Ok(grant("first", 300))]);
+    let first = grants.ask("workspace", fetch).await.unwrap();
+    assert_eq!(
+        grants.holding("workspace", 5),
+        Holding::Grant(first.clone())
+    );
+    assert_eq!(grants.holding("workspace", 60), Holding::Grant(first));
+    // With less left than is asked for, it is not on hand.
+    assert_eq!(grants.holding("workspace", 301), Holding::Nothing);
+    assert_eq!(grants.holding("another", 5), Holding::Nothing);
+    // Looking at what is on hand asks nobody.
     assert_eq!(asked.load(Ordering::SeqCst), 1);
-    // The one held is still good for this call, which does not wait for the new one.
-    let used = grants.get("workspace", fetch.clone()).await.unwrap();
-    assert_eq!(used.token, "mcg1.first");
-    for _ in 0..200 {
-        if asked.load(Ordering::SeqCst) == 2 && !grants.held()["workspace"].asking {
+}
+
+#[tokio::test]
+async fn an_ask_behind_a_call_is_one_at_a_time_and_its_answer_is_kept() {
+    let grants = Arc::new(Grants::default());
+    let (fetch, asked) = source(vec![Ok(grant("first", 300)), Ok(grant("second", 300))]);
+    grants.ask_behind("workspace", fetch.clone());
+    grants.ask_behind("workspace", fetch.clone());
+    assert_eq!(grants.asking(), 1);
+    for _ in 0..400 {
+        if grants.asking() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert!(
+        matches!(grants.holding("workspace", 5), Holding::Grant(held) if held.token == "mcg1.first")
+    );
+    // The one before has its answer: another may be asked for.
+    grants.ask_behind("workspace", fetch);
+    for _ in 0..400 {
+        if grants.asking() == 0 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(asked.load(Ordering::SeqCst), 2);
-    let next = grants.get("workspace", fetch).await.unwrap();
-    assert_eq!(next.token, "mcg1.second");
-    assert_eq!(asked.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
-async fn a_grant_about_to_end_is_not_used() {
+async fn a_caller_told_it_has_no_grant_is_held_off_and_a_refusal_for_now_is_not() {
     let grants = Arc::new(Grants::default());
-    let (fetch, asked) = source(vec![Ok(grant("first", 2)), Ok(grant("second", 300))]);
-    grants.get("workspace", fetch.clone()).await.unwrap();
-    let used = grants.get("workspace", fetch).await.unwrap();
-    assert_eq!(used.token, "mcg1.second");
-    assert_eq!(asked.load(Ordering::SeqCst), 2);
-}
+    let (fetch, _) = source(vec![Err(NoGrant::Off)]);
+    assert_eq!(grants.ask("workspace", fetch).await, Err(NoGrant::Off));
+    assert_eq!(grants.holding("workspace", 5), Holding::Off);
 
-#[tokio::test]
-async fn a_caller_told_it_has_no_grant_is_not_asked_for_again_and_a_refusal_for_now_is() {
-    let grants = Arc::new(Grants::default());
-    let (fetch, asked) = source(vec![Err(NoGrant::Off)]);
+    let (fetch, _) = source(vec![Err(NoGrant::NotNow), Ok(grant("first", 300))]);
     assert_eq!(
-        grants.get("workspace", fetch.clone()).await,
-        Err(NoGrant::Off)
-    );
-    assert_eq!(grants.get("workspace", fetch).await, Err(NoGrant::Off));
-    assert_eq!(asked.load(Ordering::SeqCst), 1);
-
-    let (fetch, asked) = source(vec![Err(NoGrant::NotNow), Ok(grant("first", 300))]);
-    assert_eq!(
-        grants.get("other", fetch.clone()).await,
+        grants.ask("other", fetch.clone()).await,
         Err(NoGrant::NotNow)
     );
+    assert_eq!(grants.holding("other", 5), Holding::Nothing);
     assert_eq!(
-        grants.get("other", fetch).await.unwrap().token,
+        grants.ask("other", fetch).await.unwrap().token,
         "mcg1.first"
     );
-    assert_eq!(asked.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
-async fn a_grant_that_is_over_is_fetched_again_and_one_that_failed_is_left_alone() {
+async fn a_grant_that_is_over_is_dropped_and_one_that_failed_holds_its_workspace_off() {
     let grants = Arc::new(Grants::default());
-    let (fetch, asked) = source(vec![Ok(grant("first", 300)), Ok(grant("second", 300))]);
-    let first = grants.get("workspace", fetch.clone()).await.unwrap();
+    let (fetch, _) = source(vec![Ok(grant("first", 300)), Ok(grant("second", 300))]);
+    let first = grants.ask("workspace", fetch.clone()).await.unwrap();
     grants.over(&first.token);
-    let second = grants.get("workspace", fetch.clone()).await.unwrap();
+    assert_eq!(grants.holding("workspace", 5), Holding::Nothing);
+    let second = grants.ask("workspace", fetch).await.unwrap();
     assert_eq!(second.token, "mcg1.second");
-    assert_eq!(asked.load(Ordering::SeqCst), 2);
     grants.failed(&second.token);
-    assert_eq!(grants.get("workspace", fetch).await, Err(NoGrant::Off));
-    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    assert_eq!(grants.holding("workspace", 5), Holding::Off);
 }

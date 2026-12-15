@@ -183,8 +183,8 @@ back by more than 10 minutes). The prompt hook's answer is never later for it:
 the wake's local reads run on a thread the hook does not wait for, which
 starts with its context request and can run past the answer, and a wake whose
 reads have not finished when the hook ends is skipped for that message. On a
-file system that holds a read in the kernel, such as some FUSE mounts, the
-hook's process, though not its answer, can stay until the read returns. With
+file system that holds a read or write in the kernel, such as some FUSE mounts, the
+hook's process, though not its answer, can stay until it returns. With
 speculative checks on, a managed post-tool hook can also schedule checks after
 it sees a successful supported edit. A save that the hook doesn't observe
 won't schedule a check. Codex's managed hooks give a session its context at

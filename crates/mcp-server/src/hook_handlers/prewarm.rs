@@ -132,9 +132,9 @@ pub(crate) fn on_prompt(cwd: String) {
 /// for that thread: the hook answers when its own work is done, and the
 /// thread ends on its own or with the process. A `gate` still running when
 /// the hook ends stops there and starts no worker. One exception in timing,
-/// not in the answer: a read the kernel holds and will not interrupt (a
+/// not in the answer: a read or write the kernel holds and will not interrupt (a
 /// FUSE daemon that answers late, say) keeps the process from exiting until
-/// the read returns, after the answer has been printed. A thread that
+/// it returns, after the answer has been printed. A thread that
 /// cannot be started runs no `gate`.
 fn beside_the_answer(gate: impl FnOnce() + Send + 'static) {
     // No `catch_unwind` around `gate`: a release build aborts on a panic, so

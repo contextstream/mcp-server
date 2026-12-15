@@ -176,9 +176,9 @@ trigger writes one, it makes the folder readable by you alone). None of it
 leaves the machine. The hook reads them on a thread it does not wait for,
 which starts with its context request and can run past the answer, so its
 answer is never later for the wake; reads that have not finished when the hook
-ends leave that message without a wake. On a file system that holds a read in
+ends leave that message without a wake. On a file system that holds a read or write in
 the kernel, such as some FUSE mounts, the hook's process, though not its
-answer, can stay until the read returns.
+answer, can stay until it returns.
 
 A wake from a message sends the same `:prepare` the other hooks send, so it
 adds occasions for the upload described next: a snapshot of the checkout with

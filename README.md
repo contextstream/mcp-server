@@ -169,8 +169,8 @@ If the worker declines the check, `run` runs the command on your machine for fre
   hook's answer later: its local reads start with the hook's own context
   request and can run past the answer, and when they have not finished by
   the time the hook ends, that message's wake is skipped. On a file system
-  that holds a read in the kernel, such as some FUSE mounts, the hook's
-  process, though not its answer, can stay until the read returns. A wake
+  that holds a read or write in the kernel, such as some FUSE mounts, the hook's
+  process, though not its answer, can stay until it returns. A wake
   from a message sends what `:prepare` sends, for the checkout the message
   was sent in, so a snapshot of it with your current changes can be
   uploaded then, at most once per hosted run (twice for a hosted run from

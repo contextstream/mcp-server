@@ -1160,11 +1160,13 @@ async fn a_call_given_up_on_is_picked_up_by_the_same_call_asked_again() {
     assert_eq!(text_of(&again), ["1 test failed"]);
     assert_eq!(again.structured_content, first.structured_content);
     assert_eq!(sockets.lock().unwrap().len(), 1);
+    // Calls of the tool: a call the API described before also asks it once whether the
+    // workspace has a session grant, which this API does not know of.
     let posts = |seen: &Arc<StdMutex<Vec<Seen>>>| {
         seen.lock()
             .unwrap()
             .iter()
-            .filter(|s| s.method == "POST")
+            .filter(|s| s.method == "POST" && s.path == "/mcp/hosted-tools/check/call")
             .count()
     };
     assert_eq!(posts(&api_seen), 1);
@@ -3940,3 +3942,8 @@ async fn a_check_whose_stream_is_cut_is_joined_and_returns_what_the_run_made() {
         "{sent:?}"
     );
 }
+
+// ---- The session grant: calls on one kept session ----------------------------------------------
+
+#[path = "hosted_tools_grant_tests.rs"]
+mod grant;

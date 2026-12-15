@@ -127,9 +127,9 @@ API for a session grant for the workspace
 (`POST /api/v1/mcp/hosted-tools/grant`), opens one session to the hosted
 runner with it, and runs that call and the ones after it on that session,
 without asking the API for each. The session is opened with the grant, never
-your API key. The server asks for a new grant behind a call when the one it
-holds has under a minute left, and for a new description of a call after 15
-minutes.
+your API key, and is closed after 50 seconds without a check. The server asks
+for a new grant behind a call when the one it holds has under a minute left,
+and for a new description of a call after 15 minutes.
 
 Session grants are off until the API enables them for your account: it
 answers 403, the check runs as before, and the server doesn't ask again for 10

@@ -6,7 +6,8 @@
 //! `~/.contextstream/session-grants/`, named by the SHA-256 of what it is for:
 //! - a workspace's grant, until it ends;
 //! - the note that the API has no grant for a workspace's caller, for ten
-//!   minutes, so that no process asks again meanwhile;
+//!   minutes, or had none for now (no credit, too many calls, a failure),
+//!   for one, so that no process asks again meanwhile;
 //! - what the API made of a call (its `request`), for fifteen minutes.
 //!
 //! The folder is the user's alone (0700) and so is every file in it (0600). A
@@ -35,6 +36,9 @@ use crate::grant_session::Grant;
 
 /// How long the note that there is no grant is kept.
 pub const OFF_FOR_S: u64 = 600;
+/// How long the note that the API had no grant for now is kept: it refused
+/// for credit or for too many calls, or failed.
+pub const LATER_FOR_S: u64 = 60;
 /// How long what the API made of a call is kept.
 pub const REQUEST_FOR_S: u64 = 15 * 60;
 /// The most a file here is read.
@@ -61,7 +65,8 @@ fn this_user() -> u32 {
 pub enum Kept {
     /// A grant, which may have ended: the reader looks at its `exp`.
     Grant(Grant),
-    /// The API has no grant for this caller, said less than ten minutes ago.
+    /// The API has no grant for this caller, said less than ten minutes ago,
+    /// or had none for now, less than a minute ago.
     Off,
 }
 
@@ -76,6 +81,9 @@ struct GrantFile {
     /// When the API said it has no grant, in Unix seconds.
     #[serde(default)]
     off_at: Option<u64>,
+    /// When the API had none for now, in Unix seconds.
+    #[serde(default)]
+    later_at: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -251,10 +259,9 @@ impl Store {
     pub fn grant(&self, key: &str) -> Option<Kept> {
         let file: GrantFile = self.read("grant", key)?;
         let now = unix_now();
-        if file
-            .off_at
-            .is_some_and(|at| at <= now && now - at < OFF_FOR_S)
-        {
+        let noted =
+            |at: Option<u64>, lasts: u64| at.is_some_and(|at| at <= now && now - at < lasts);
+        if noted(file.off_at, OFF_FOR_S) || noted(file.later_at, LATER_FOR_S) {
             return Some(Kept::Off);
         }
         let grant = Grant {
@@ -271,7 +278,7 @@ impl Store {
             token: Some(grant.token.clone()),
             exp: Some(grant.exp),
             url: Some(grant.url.clone()),
-            off_at: None,
+            ..Default::default()
         };
         self.write("grant", key, &file)
     }
@@ -280,6 +287,21 @@ impl Store {
     pub fn keep_off(&self, key: &str) -> bool {
         let file = GrantFile {
             off_at: Some(unix_now()),
+            ..Default::default()
+        };
+        self.write("grant", key, &file)
+    }
+
+    /// Note that the API had no grant for `key` just now, so that no process
+    /// asks again for a minute. A grant that is kept and has not ended stays:
+    /// it is used until it ends.
+    pub fn keep_later(&self, key: &str) -> bool {
+        let now = unix_now();
+        if matches!(self.grant(key), Some(Kept::Grant(kept)) if kept.exp > now) {
+            return false;
+        }
+        let file = GrantFile {
+            later_at: Some(now),
             ..Default::default()
         };
         self.write("grant", key, &file)

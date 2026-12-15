@@ -166,22 +166,28 @@ async fn an_ask_behind_a_call_is_one_at_a_time_and_its_answer_is_kept() {
 }
 
 #[tokio::test]
-async fn a_caller_told_it_has_no_grant_is_held_off_and_a_refusal_for_now_is_not() {
+async fn a_caller_told_it_has_no_grant_is_held_off_and_so_is_one_refused_for_now() {
     let grants = Arc::new(Grants::default());
     let (fetch, _) = source(vec![Err(NoGrant::Off)]);
     assert_eq!(grants.ask("workspace", fetch).await, Err(NoGrant::Off));
     assert_eq!(grants.holding("workspace", 5), Holding::Off);
 
+    // A refusal for now holds the workspace off too, for a minute, and takes no grant away.
     let (fetch, _) = source(vec![Err(NoGrant::NotNow), Ok(grant("first", 300))]);
     assert_eq!(
         grants.ask("other", fetch.clone()).await,
         Err(NoGrant::NotNow)
     );
-    assert_eq!(grants.holding("other", 5), Holding::Nothing);
+    assert_eq!(grants.holding("other", 5), Holding::Off);
+    assert_eq!(grants.holding("third", 5), Holding::Nothing);
     assert_eq!(
         grants.ask("other", fetch).await.unwrap().token,
         "mcg1.first"
     );
+    assert!(matches!(grants.holding("other", 5), Holding::Grant(_)));
+    let (fetch, _) = source(vec![Err(NoGrant::NotNow)]);
+    assert_eq!(grants.ask("other", fetch).await, Err(NoGrant::NotNow));
+    assert!(matches!(grants.holding("other", 5), Holding::Grant(_)));
 }
 
 #[tokio::test]

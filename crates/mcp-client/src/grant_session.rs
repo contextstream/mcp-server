@@ -96,6 +96,9 @@ pub const USABLE_OVER_S: u64 = 5;
 /// How long a workspace that was told it has no grant (or whose session did
 /// not work) is not asked for one again.
 const OFF_FOR: Duration = Duration::from_secs(grant_store::OFF_FOR_S);
+/// How long a workspace for which the API had no grant for now (no credit,
+/// too many calls, a failure) is not asked for one again.
+const LATER_FOR: Duration = Duration::from_secs(grant_store::LATER_FOR_S);
 /// The most workspaces grants and sessions are held for.
 const HELD_MAX: usize = 64;
 
@@ -197,7 +200,8 @@ pub enum NoGrant {
     /// Grants are not enabled for the caller: not asked again for a while.
     Off,
     /// None this time (no credit, too many calls, an API that did not
-    /// answer): the call is made as before, which says so in its own words.
+    /// answer): the call is made as before, which says so in its own words,
+    /// and nobody asks again for a minute.
     NotNow,
 }
 
@@ -208,6 +212,8 @@ pub type Fetch = Arc<dyn Fn() -> BoxFuture<'static, Result<Grant, NoGrant>> + Se
 struct Held {
     grant: Option<Grant>,
     off_since: Option<Instant>,
+    /// When the API had no grant for now.
+    later_since: Option<Instant>,
     /// An ask for this workspace's grant is on its way.
     asking: bool,
 }
@@ -233,8 +239,9 @@ impl Drop for Asking {
 pub enum Holding {
     /// A grant with more left than was asked for.
     Grant(Grant),
-    /// The API has no grant for the caller, or the last one did not work:
-    /// said less than ten minutes ago.
+    /// The API has no grant for the caller, or the last one did not work
+    /// (said less than ten minutes ago), or the API had none for now (less
+    /// than a minute ago): nothing to use, and nothing to ask for.
     Off,
     /// Neither.
     Nothing,
@@ -296,6 +303,9 @@ impl Grants {
             if let Some(grant) = entry.grant.as_ref().filter(|g| g.exp > now + least_s) {
                 return Holding::Grant(grant.clone());
             }
+            if entry.later_since.is_some_and(|at| at.elapsed() < LATER_FOR) {
+                return Holding::Off;
+            }
         }
         match self.store.as_ref().and_then(|store| store.grant(key)) {
             Some(grant_store::Kept::Off) => Holding::Off,
@@ -356,8 +366,8 @@ impl Grants {
                     entry.grant = None;
                     entry.off_since = Some(Instant::now());
                 }
-                // The one held, if any, is used until it ends.
-                Err(NoGrant::NotNow) => {}
+                // The one held, if any, is used until it ends; nobody asks again for a minute.
+                Err(NoGrant::NotNow) => entry.later_since = Some(Instant::now()),
             }
         });
         if let Some(store) = &self.store {
@@ -368,7 +378,9 @@ impl Grants {
                 Err(NoGrant::Off) => {
                     store.keep_off(key);
                 }
-                Err(NoGrant::NotNow) => {}
+                Err(NoGrant::NotNow) => {
+                    store.keep_later(key);
+                }
             }
         }
     }

@@ -3001,7 +3001,7 @@ mod session_grant {
     #[derive(Clone, Default)]
     struct ApiPlan {
         /// Its answers to a request for a grant, in order (the last one again after that):
-        /// a grant with this many seconds left, or 403.
+        /// a grant with this many seconds left (429 for none left), or 403.
         grants: Vec<Option<u64>>,
         /// How long every answer takes.
         latency: Duration,
@@ -3075,6 +3075,11 @@ mod session_grant {
                     tokio::time::sleep(plan.latency + plan.grant_latency).await;
                     seen.grant_answered.store(true, Ordering::SeqCst);
                     match plan.grants.get(asked).or(plan.grants.last()) {
+                        Some(Some(0)) => (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            Json(json!({"success": false, "error": {"code": "RATE_LIMITED",
+                                "message": "Too many checks were started in the last minute; wait a moment."}})),
+                        ),
                         Some(Some(left_s)) => (
                             StatusCode::OK,
                             Json(json!({"success": true, "data": {
@@ -3546,6 +3551,30 @@ mod session_grant {
         assert_eq!(scene.grants(), asked);
         assert_eq!(scene.calls(), runs + 2);
         assert!(scene.sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_apis_refusal_for_now_is_kept_on_disk_and_the_next_runs_do_not_ask() {
+        let plan = ApiPlan {
+            grants: vec![Some(0)],
+            ..Default::default()
+        };
+        let scene = Scene::begin(plan, vec![OnSession::Answer]).await;
+        let mut runs = 0;
+        while scene.kept("grant").is_empty() {
+            assert_eq!(scene.run().await.status.code(), Some(23));
+            runs += 1;
+            assert!(runs < 10, "the API's answer was never kept");
+        }
+        // Too many calls for now: for a minute no run asks again, and each is made as before.
+        let asked = scene.grants();
+        for _ in 0..2 {
+            let output = scene.run().await;
+            assert_eq!(output.status.code(), Some(23), "{output:?}");
+            assert_eq!(output.stdout, b"remote-output");
+        }
+        assert_eq!(scene.grants(), asked);
+        assert_eq!(scene.calls(), runs + 2);
     }
 
     #[tokio::test]

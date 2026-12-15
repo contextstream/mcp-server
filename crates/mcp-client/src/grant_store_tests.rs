@@ -7,10 +7,13 @@ fn store() -> (tempfile::TempDir, Store) {
     (home, store)
 }
 
+/// A grant with five minutes left, counted from one moment for the whole run: two made a
+/// second apart are the same grant.
 fn grant(token: &str) -> Grant {
+    static BEGAN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     Grant {
         token: format!("mcg1.{token}"),
-        exp: unix_now() + 300,
+        exp: *BEGAN.get_or_init(unix_now) + 300,
         url: "wss://service.example/v2/session".to_string(),
     }
 }
@@ -170,12 +173,22 @@ fn grants_kept_on_disk_are_on_hand_for_another_process_and_dropped_there_too() {
             Grants::kept_in(Some(store.clone())).holding("refused", 60),
             Holding::Off
         );
-        // A refusal for now is not kept.
+        // A refusal for now holds every process off as well, for a minute, and leaves a
+        // grant that is kept where it is.
         let _ = first.ask("later", fetch(Err(NoGrant::NotNow))).await;
         assert_eq!(
             Grants::kept_in(Some(store.clone())).holding("later", 60),
-            Holding::Nothing
+            Holding::Off
         );
+        let path = store.file_of("grant", "later");
+        let noted = |at: u64| std::fs::write(&path, json!({"later_at": at}).to_string()).unwrap();
+        noted(unix_now() - (LATER_FOR_S - 20));
+        assert_eq!(store.grant("later"), Some(Kept::Off));
+        noted(unix_now() - LATER_FOR_S);
+        assert_eq!(store.grant("later"), None);
+        let _ = first.ask("kept", fetch(Ok(grant("kept")))).await;
+        let _ = first.ask("kept", fetch(Err(NoGrant::NotNow))).await;
+        assert_eq!(store.grant("kept"), Some(Kept::Grant(grant("kept"))));
     });
 }
 

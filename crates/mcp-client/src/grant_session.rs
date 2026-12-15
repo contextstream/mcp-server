@@ -101,7 +101,7 @@ const IDLE_MAX: Duration = Duration::from_secs(50);
 /// The service retires a session at fifteen minutes.
 const AGE_MAX: Duration = Duration::from_secs(15 * 60 - 5);
 /// How long the stream's end is waited for after the call's result.
-const END_WAIT: Duration = Duration::from_secs(2);
+const END_WAIT: Duration = Duration::from_secs(4);
 /// How long it is waited for after a call that is given up on.
 const CANCEL_WAIT: Duration = Duration::from_secs(2);
 /// How long the closing frame is waited for after an `END` that retires.

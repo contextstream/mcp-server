@@ -258,7 +258,6 @@ struct Scene {
     client: ContextStreamClient,
     session: SessionManager,
     tool: HostedTool,
-    repo_key: String,
     api_seen: Arc<StdMutex<Vec<Seen>>>,
     service_seen: Arc<StdMutex<ServiceSeen>>,
     _repo: tempfile::TempDir,
@@ -271,18 +270,25 @@ impl Scene {
         script: Vec<OnOpen>,
     ) -> Self {
         let (run_url, session_url, service_seen) = service(run_frames, script).await;
-        let repo_key = format!("repo-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-        let mut answer = stream_answer(&run_url, "frames/1");
-        answer["stream"]["request"]["repo_key"] = json!(repo_key);
+        let answer = stream_answer(&run_url, "frames/1");
         let grants = StdMutex::new(VecDeque::from(grants(&session_url)));
         let mut definition = echo_definition("stream");
         definition["name"] = json!("check");
         definition["attachments"] = json!(["checkout_snapshot"]);
-        let (url, api_seen) = stub(Arc::new(move |method, path, _| match (method, path) {
+        let (url, api_seen) = stub(Arc::new(move |method, path, body| match (method, path) {
             ("GET", "/mcp/hosted-tools") => {
                 (200, json!({"tools": [definition.clone()]}).to_string())
             }
-            ("POST", CALL) => (200, answer.to_string()),
+            // The repository's key is the API's to make, from who the repository is.
+            ("POST", CALL) => {
+                let mut answer = answer.clone();
+                let repo = &body["checkout"]["repo"];
+                answer["stream"]["request"]["repo_key"] = json!(prepare_repo_key(
+                    repo["name"].as_str().unwrap(),
+                    repo["origin_sha256"].as_str().unwrap()
+                ));
+                (200, answer.to_string())
+            }
             ("POST", GRANT) => {
                 let mut grants = grants.lock().unwrap();
                 let (status, body) = if grants.len() > 1 {
@@ -302,7 +308,6 @@ impl Scene {
             client,
             session,
             tool,
-            repo_key,
             api_seen,
             service_seen,
             _repo: repo,
@@ -310,9 +315,11 @@ impl Scene {
     }
 
     /// The same call each time, as a tool call makes it; `off` is the session grant's switch.
+    /// A grant asked for beside or behind the call is waited for here, so that the next call
+    /// finds the answer: the call itself never waits for one.
     async fn call_with_switch(&self, off: bool) -> ToolResult {
         let arguments = json!({"command": "run the thing"});
-        run_as(
+        let result = run_as(
             &self.client,
             &self.session,
             &self.tool,
@@ -320,7 +327,12 @@ impl Scene {
             None,
             off,
         )
-        .await
+        .await;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while grant_session::Grants::global().asking() > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        result
     }
 
     async fn call(&self) -> ToolResult {
@@ -380,20 +392,22 @@ async fn a_call_the_api_described_before_goes_on_the_grants_session_and_the_gran
         vec![OnOpen::Answer(made())],
     )
     .await;
-    // The first call is the API's to describe: a token and a socket of its own, and no grant.
+    // The first call is the API's to describe: a token and a socket of its own. The
+    // workspace's grant is asked for beside it, by the key the API gives the repository.
     let first = scene.call().await;
     assert_eq!(text_of(&first), ["1 test failed"]);
-    assert_eq!((scene.asked(CALL), scene.asked(GRANT)), (1, 0));
+    assert_eq!((scene.asked(CALL), scene.asked(GRANT)), (1, 1));
     assert_eq!((scene.runs(), scene.sessions().len()), (1, 0));
+    let repo_key = scene.service_seen.lock().unwrap().hellos[0]["repo_key"].clone();
+    assert_eq!(
+        scene.asks(GRANT)[0],
+        json!({"workspace": repo_key, "workspace_id": WORKSPACE})
+    );
 
-    // The same call again asks for the workspace's grant, and the API for nothing else.
+    // The same call again asks the API for nothing.
     let second = scene.call().await;
     assert_eq!(text_of(&second), ["1 test failed"]);
     assert_eq!((scene.asked(CALL), scene.asked(GRANT)), (1, 1));
-    assert_eq!(
-        scene.asks(GRANT)[0],
-        json!({"workspace": scene.repo_key, "workspace_id": WORKSPACE})
-    );
     // The session is opened with the grant, never the API key.
     assert_eq!(scene.sessions(), [format!("Grant {grant}")]);
     assert_eq!(scene.runs(), 1);
@@ -431,18 +445,13 @@ async fn a_grant_with_under_a_minute_left_is_used_and_a_new_one_is_fetched_behin
     )
     .await;
     scene.call().await;
-    scene.call().await;
     assert_eq!(scene.asked(GRANT), 1);
-    // The grant held has half a minute left: this call uses it, and a new one is asked for.
-    scene.call().await;
+    // The grant held has half a minute left: this call uses it, and a new one is asked for
+    // behind it.
+    assert_eq!(text_of(&scene.call().await), ["1 test failed"]);
     assert_eq!(scene.sessions(), [format!("Grant {first}")]);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while scene.sessions().len() < 2 && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        if scene.asked(GRANT) == 2 {
-            assert_eq!(text_of(&scene.call().await), ["1 test failed"]);
-        }
-    }
+    assert_eq!(scene.asked(GRANT), 2);
+    assert_eq!(text_of(&scene.call().await), ["1 test failed"]);
     // The next call's session is opened with the new grant; the API described one call in all.
     assert_eq!(
         scene.sessions(),
@@ -494,10 +503,15 @@ async fn a_grant_that_ends_behind_a_calls_result_leaves_the_result_and_sends_not
     scene.call().await;
     assert_eq!(text_of(&scene.call().await), ["1 test failed"]);
     assert_eq!(scene.streams(), [(1, 1)]);
-    // The grant is over: the next call asks for a new one.
+    // The grant is over. The next call does not wait for a new one: it is made as before,
+    // and the grant is asked for beside it.
     assert_eq!(text_of(&scene.call().await), ["1 test failed"]);
-    assert_eq!(scene.streams(), [(1, 1), (2, 1)]);
-    assert_eq!((scene.asked(CALL), scene.asked(GRANT)), (1, 2));
+    assert_eq!(scene.streams(), [(1, 1)]);
+    assert_eq!((scene.asked(CALL), scene.asked(GRANT)), (2, 2));
+    // The one after goes on a session again (the service's fourth socket).
+    assert_eq!(text_of(&scene.call().await), ["1 test failed"]);
+    assert_eq!(scene.streams(), [(1, 1), (3, 1)]);
+    assert_eq!((scene.asked(CALL), scene.asked(GRANT)), (2, 2));
 }
 
 #[tokio::test]

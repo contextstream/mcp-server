@@ -2974,3 +2974,749 @@ mod tests_here {
         assert_acknowledged(&seen[1], travels);
     }
 }
+
+/// The session grant: a command the API described to an earlier `run`, in a workspace whose
+/// grant is kept on disk, goes straight to the grant's session, and the API is asked for
+/// nothing. Each `run` is a process of its own, so everything it finds was kept on disk.
+mod session_grant {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+    const GRANT: &str = "/api/v1/mcp/hosted-tools/grant";
+
+    /// What the stand-in API saw.
+    #[derive(Default)]
+    struct ApiSeen {
+        /// Every request, whatever it was for.
+        requests: AtomicUsize,
+        calls: AtomicUsize,
+        grants: AtomicUsize,
+        /// The API has answered a request for a grant.
+        grant_answered: AtomicBool,
+        grant_bodies: Mutex<Vec<Value>>,
+    }
+
+    /// How the stand-in API answers.
+    #[derive(Clone, Default)]
+    struct ApiPlan {
+        /// Its answers to a request for a grant, in order (the last one again after that):
+        /// a grant with this many seconds left, or 403.
+        grants: Vec<Option<u64>>,
+        /// How long every answer takes.
+        latency: Duration,
+        /// How much longer the answer to a request for a grant takes.
+        grant_latency: Duration,
+    }
+
+    fn unix_now() -> u64 {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    fn grant_token(number: usize) -> String {
+        format!("mcg1.grant-{number}.signature")
+    }
+
+    /// An API that describes every call to `check` as one for a token's stream at `run_url`,
+    /// and answers for grants of sessions at `session_url` as `plan` says.
+    async fn grant_api(
+        run_url: String,
+        session_url: String,
+        plan: ApiPlan,
+    ) -> (String, Arc<ApiSeen>) {
+        let seen = Arc::new(ApiSeen::default());
+        let catalog_route = {
+            let (seen, plan) = (seen.clone(), plan.clone());
+            get(move || {
+                let (seen, plan) = (seen.clone(), plan.clone());
+                async move {
+                    seen.requests.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(plan.latency).await;
+                    Json(json!({"success": true, "data": catalog()}))
+                }
+            })
+        };
+        let call_route = {
+            let (seen, plan) = (seen.clone(), plan.clone());
+            post(move |Json(body): Json<Value>| {
+                let (seen, plan, run_url) = (seen.clone(), plan.clone(), run_url.clone());
+                async move {
+                    seen.requests.fetch_add(1, Ordering::SeqCst);
+                    seen.calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(plan.latency).await;
+                    // The repository's key is the API's to make, from who the repository is.
+                    let repo = &body["checkout"]["repo"];
+                    let repo_key = mcp_tools::domains::hosted_tools::prepare_repo_key(
+                        repo["name"].as_str().unwrap(),
+                        repo["origin_sha256"].as_str().unwrap(),
+                    );
+                    Json(json!({
+                        "call": {"id": CALL_ID},
+                        "stream": {
+                            "url": run_url, "token": "one-call", "protocol": "frames/1",
+                            "request": {"id": CALL_ID, "repo_key": repo_key,
+                                "command": body["arguments"]["command"], "timeout_s": 60, "wait_s": 5}
+                        }
+                    }))
+                }
+            })
+        };
+        let grant_route = {
+            let (seen, plan) = (seen.clone(), plan.clone());
+            post(move |Json(body): Json<Value>| {
+                let (seen, plan, session_url) = (seen.clone(), plan.clone(), session_url.clone());
+                async move {
+                    seen.requests.fetch_add(1, Ordering::SeqCst);
+                    let asked = seen.grants.fetch_add(1, Ordering::SeqCst);
+                    seen.grant_bodies.lock().unwrap().push(body);
+                    tokio::time::sleep(plan.latency + plan.grant_latency).await;
+                    seen.grant_answered.store(true, Ordering::SeqCst);
+                    match plan.grants.get(asked).or(plan.grants.last()) {
+                        Some(Some(left_s)) => (
+                            StatusCode::OK,
+                            Json(json!({"success": true, "data": {
+                                "grant": grant_token(asked + 1),
+                                "exp": unix_now() + left_s,
+                                "url": session_url,
+                            }})),
+                        ),
+                        _ => (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({"success": false, "error": {"code": "FORBIDDEN",
+                                "message": "Session grants are not enabled for this account."}})),
+                        ),
+                    }
+                }
+            })
+        };
+        let other = {
+            let seen = seen.clone();
+            move || {
+                let seen = seen.clone();
+                async move {
+                    seen.requests.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::NOT_FOUND
+                }
+            }
+        };
+        let url = serve(
+            Router::new()
+                .route(CATALOG, catalog_route)
+                .route(CALL, call_route)
+                .route(GRANT, grant_route)
+                .fallback(other),
+        )
+        .await;
+        (url, seen)
+    }
+
+    /// What the stand-in service does with a stream opened on a session.
+    #[derive(Clone, Copy)]
+    enum OnSession {
+        /// Run it: the output, the result, and the stream's end.
+        Answer,
+        /// Close the session with this code, and no answer.
+        Close(u16),
+        /// Refuse the grant: a result that ran nothing, the stream's and the socket's end, and
+        /// close 1008.
+        Refuse,
+    }
+
+    /// What the stand-in service saw.
+    #[derive(Default)]
+    struct ServiceSeen {
+        /// Each socket's path and `Authorization`, in the order they were opened.
+        sockets: Vec<(String, Option<String>)>,
+        /// The hello of each stream opened on a session, with its number.
+        streams: Vec<(u32, Value)>,
+        /// The hello of each call with a token.
+        runs: Vec<Value>,
+        /// How the client ended each session: the code of its closing frame, or none.
+        session_ends: Vec<Option<u16>>,
+    }
+
+    impl ServiceSeen {
+        fn sessions(&self) -> Vec<String> {
+            self.sockets
+                .iter()
+                .filter(|(path, _)| path == "/v2/session")
+                .map(|(_, authorization)| authorization.clone().unwrap_or_default())
+                .collect()
+        }
+    }
+
+    type Socket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    fn record(kind: u8, stream: u32, payload: &[u8]) -> Message {
+        let mut record = vec![kind];
+        record.extend_from_slice(&stream.to_be_bytes());
+        record.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        record.extend_from_slice(payload);
+        Message::binary(record)
+    }
+
+    /// The frames of a run that printed and exited with 23.
+    fn ran_frames() -> Vec<u8> {
+        let result = json!({"type": "result", "ran": true, "exit": 23});
+        [
+            encode_frame(b'O', b"remote-output"),
+            encode_frame(b'J', result.to_string().as_bytes()),
+        ]
+        .concat()
+    }
+
+    /// A call with a token, as the service answers one today: after `redeem`, the time it
+    /// takes to ask the API about the token.
+    async fn serve_run(mut socket: Socket, redeem: Duration, seen: Arc<Mutex<ServiceSeen>>) {
+        let mut buffer = FrameBuffer::default();
+        let mut received = Vec::new();
+        while received.len() < 2 {
+            let Some(Ok(Message::Binary(bytes))) = socket.next().await else {
+                return;
+            };
+            buffer.push(&bytes);
+            while let Some(frame) = buffer.next_frame().unwrap() {
+                received.push(frame);
+            }
+        }
+        let hello = serde_json::from_slice(&received[0].1).unwrap();
+        seen.lock().unwrap().runs.push(hello);
+        tokio::time::sleep(redeem).await;
+        let _ = socket.send(Message::binary(ran_frames())).await;
+        while socket.next().await.is_some() {}
+    }
+
+    /// A session: each stream opened on it gets the next of `script` (the last again after
+    /// that), once its hello and pack have come.
+    async fn serve_session(
+        mut socket: Socket,
+        script: Arc<Mutex<Vec<OnSession>>>,
+        seen: Arc<Mutex<ServiceSeen>>,
+    ) {
+        let mut buffer = FrameBuffer::default();
+        let mut received: Vec<(u8, Vec<u8>)> = Vec::new();
+        let mut open = 0u32;
+        let mut ended = None;
+        while let Some(Ok(message)) = socket.next().await {
+            let bytes = match message {
+                Message::Binary(bytes) => bytes,
+                Message::Close(frame) => {
+                    ended = Some(frame.map_or(1005, |frame| u16::from(frame.code)));
+                    continue;
+                }
+                _ => continue,
+            };
+            let stream = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+            match bytes[0] {
+                1 => {
+                    open = stream;
+                    buffer = FrameBuffer::default();
+                    received.clear();
+                    buffer.push(&bytes[9..]);
+                }
+                2 if stream == open => buffer.push(&bytes[9..]),
+                _ => continue,
+            }
+            while let Some(frame) = buffer.next_frame().unwrap() {
+                received.push(frame);
+            }
+            if received.len() < 2 {
+                continue;
+            }
+            let hello = serde_json::from_slice(&received[0].1).unwrap();
+            seen.lock().unwrap().streams.push((stream, hello));
+            open = 0;
+            received.clear();
+            let step = {
+                let mut script = script.lock().unwrap();
+                if script.len() > 1 {
+                    script.remove(0)
+                } else {
+                    script[0]
+                }
+            };
+            match step {
+                OnSession::Answer => {
+                    let _ = socket.send(record(2, stream, &ran_frames())).await;
+                    let _ = socket.send(record(4, stream, &[])).await;
+                }
+                OnSession::Close(code) => {
+                    let frame = tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                        code: code.into(),
+                        reason: "".into(),
+                    };
+                    let _ = socket.close(Some(frame)).await;
+                }
+                OnSession::Refuse => {
+                    let refusal = json!({"type": "result", "ran": false, "exit": 2,
+                        "refused": "the session grant is not one this service takes", "host": "gateway"});
+                    let frame = encode_frame(b'J', refusal.to_string().as_bytes());
+                    let _ = socket.send(record(2, stream, &frame)).await;
+                    let _ = socket.send(record(4, stream, &[1])).await;
+                    let frame = tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                        code: 1008.into(),
+                        reason: "".into(),
+                    };
+                    let _ = socket.close(Some(frame)).await;
+                }
+            }
+        }
+        seen.lock().unwrap().session_ends.push(ended);
+    }
+
+    /// A stand-in service: where it takes a call with a token, where it takes a session, and
+    /// what it saw.
+    #[allow(clippy::result_large_err)]
+    async fn service(
+        script: Vec<OnSession>,
+        redeem: Duration,
+    ) -> (String, String, Arc<Mutex<ServiceSeen>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(ServiceSeen::default()));
+        let script = Arc::new(Mutex::new(script));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (log, script) = (log.clone(), script.clone());
+                tokio::spawn(async move {
+                    let head = Arc::new(Mutex::new(None));
+                    let capture = head.clone();
+                    let Ok(socket) = tokio_tungstenite::accept_hdr_async(
+                        stream,
+                        move |request: &Request, response: Response| {
+                            let authorization = request
+                                .headers()
+                                .get("authorization")
+                                .and_then(|value| value.to_str().ok())
+                                .map(str::to_string);
+                            *capture.lock().unwrap() =
+                                Some((request.uri().path().to_string(), authorization));
+                            Ok(response)
+                        },
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    let (path, authorization) = head.lock().unwrap().take().unwrap();
+                    log.lock()
+                        .unwrap()
+                        .sockets
+                        .push((path.clone(), authorization));
+                    if path == "/v2/session" {
+                        serve_session(socket, script, log).await;
+                    } else {
+                        serve_run(socket, redeem, log).await;
+                    }
+                });
+            }
+        });
+        (
+            format!("ws://{address}/v1/run"),
+            format!("ws://{address}/v2/session"),
+            seen,
+        )
+    }
+
+    /// A checkout, an API and a service for it.
+    struct Scene {
+        cli: Cli,
+        api: Arc<ApiSeen>,
+        service: Arc<Mutex<ServiceSeen>>,
+    }
+
+    /// How long a call with a token takes at the stand-in service, so that the grant asked for
+    /// beside it has come before its process ends, as with a command that takes any time.
+    const RUN_TAKES: Duration = Duration::from_millis(300);
+
+    impl Scene {
+        async fn begin(plan: ApiPlan, script: Vec<OnSession>) -> Self {
+            Self::begin_taking(plan, script, RUN_TAKES).await
+        }
+
+        async fn begin_taking(plan: ApiPlan, script: Vec<OnSession>, redeem: Duration) -> Self {
+            let (run_url, session_url, service) = service(script, redeem).await;
+            let (url, api) = grant_api(run_url, session_url, plan).await;
+            Self {
+                cli: Cli::new(url),
+                api,
+                service,
+            }
+        }
+
+        async fn run(&self) -> Output {
+            self.cli.run(&[]).output().await.unwrap()
+        }
+
+        /// The files kept for grants (`grant`) or for what the API made of calls (`request`).
+        fn kept(&self, kind: &str) -> Vec<std::path::PathBuf> {
+            let folder = self.cli.hints_dir().join("session-grants");
+            let Ok(entries) = std::fs::read_dir(folder) else {
+                return Vec::new();
+            };
+            entries
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    let name = path.file_name().unwrap().to_string_lossy().to_string();
+                    name.starts_with(kind) && name.ends_with(".json")
+                })
+                .collect()
+        }
+
+        /// Whether a grant with `least_s` seconds or more left is kept.
+        fn grant_kept(&self, least_s: u64) -> bool {
+            self.kept("grant").iter().any(|path| {
+                let kept: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                kept["exp"]
+                    .as_u64()
+                    .is_some_and(|exp| exp >= unix_now() + least_s)
+            })
+        }
+
+        /// Run the command, if need be, until what a later run needs is on disk: the grant
+        /// and what the API made of the call. On a host too busy for the grant to come before
+        /// a run's process ends, the next run asks again.
+        async fn primed(&self) {
+            for _ in 0..10 {
+                if self.grant_kept(60) && !self.kept("request").is_empty() {
+                    return;
+                }
+                let output = self.run().await;
+                assert_eq!(output.status.code(), Some(23), "{output:?}");
+            }
+            panic!("no grant came to be kept on disk");
+        }
+
+        fn requests(&self) -> usize {
+            self.api.requests.load(Ordering::SeqCst)
+        }
+
+        fn calls(&self) -> usize {
+            self.api.calls.load(Ordering::SeqCst)
+        }
+
+        fn grants(&self) -> usize {
+            self.api.grants.load(Ordering::SeqCst)
+        }
+
+        fn sessions(&self) -> Vec<String> {
+            self.service.lock().unwrap().sessions()
+        }
+
+        /// Wait, a minute at most, until the service has read the end of `count` sessions.
+        async fn sessions_ended(&self, count: usize) -> Vec<Option<u16>> {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let ends = self.service.lock().unwrap().session_ends.clone();
+                if ends.len() >= count || Instant::now() >= deadline {
+                    return ends;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    /// What a run showed: its exit status, its output, and its own lines.
+    fn shown(output: &Output) -> (Option<i32>, String, Vec<String>) {
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            stderr_lines(output),
+        )
+    }
+
+    fn one_grant() -> ApiPlan {
+        ApiPlan {
+            grants: vec![Some(300)],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_run_goes_straight_to_the_grants_session_and_asks_the_api_for_nothing() {
+        let scene = Scene::begin(one_grant(), vec![OnSession::Answer]).await;
+        // The first run is made as before: the API describes the call, and the workspace's
+        // grant is asked for beside it.
+        let first = scene.run().await;
+        assert_eq!(first.status.code(), Some(23), "{first:?}");
+        assert_eq!(first.stdout, b"remote-output");
+        assert_eq!(scene.calls(), 1);
+        scene.primed().await;
+        assert!(scene.sessions().is_empty());
+        let asked = scene.api.grant_bodies.lock().unwrap()[0].clone();
+        let repo_key = scene.service.lock().unwrap().runs[0]["repo_key"].clone();
+        assert_eq!(
+            asked,
+            json!({"workspace": repo_key, "workspace_id": WORKSPACE})
+        );
+
+        // The same command again: one session with the grant, one stream on it, a closing
+        // frame, and not one request to the API.
+        let (requests, calls) = (scene.requests(), scene.calls());
+        let again = scene.run().await;
+        assert_eq!(shown(&again), shown(&first));
+        assert_eq!(scene.requests(), requests);
+        assert_eq!(scene.calls(), calls);
+        assert_eq!(scene.sessions().len(), 1);
+        assert!(
+            scene.sessions()[0].starts_with("Grant mcg1.grant-"),
+            "{:?}",
+            scene.sessions()
+        );
+        assert_eq!(scene.sessions_ended(1).await, [Some(1000)]);
+        let service = scene.service.lock().unwrap();
+        assert_eq!(service.streams.len(), 1);
+        let (stream, hello) = &service.streams[0];
+        assert_eq!(*stream, 1);
+        // The service is told of the call what it was told of the one with a token, under an
+        // id and a run key of its own.
+        let (mut on_session, mut with_token) = (hello.clone(), service.runs[0].clone());
+        assert!(on_session["id"].as_str().unwrap().starts_with("mc-"));
+        for hello in [&mut on_session, &mut with_token] {
+            let fields = hello.as_object_mut().unwrap();
+            assert!(fields.remove("id").is_some() && fields.remove("run_key").is_some());
+        }
+        assert_eq!(on_session, with_token);
+    }
+
+    #[tokio::test]
+    async fn two_runs_at_once_in_one_workspace_each_have_their_result() {
+        let scene = Scene::begin(one_grant(), vec![OnSession::Answer]).await;
+        // Two at once with nothing kept yet: both are made as before, and both write.
+        let (one, other) = tokio::join!(scene.run(), scene.run());
+        for output in [&one, &other] {
+            assert_eq!(output.status.code(), Some(23), "{output:?}");
+            assert_eq!(output.stdout, b"remote-output");
+        }
+        scene.primed().await;
+        // Two at once with the grant kept: a session each, and nothing asked of the API.
+        let (requests, sessions) = (scene.requests(), scene.sessions().len());
+        let (one, other) = tokio::join!(scene.run(), scene.run());
+        assert_eq!(shown(&one), shown(&other));
+        assert_eq!(one.status.code(), Some(23), "{one:?}");
+        assert_eq!(one.stdout, b"remote-output");
+        assert_eq!(scene.requests(), requests);
+        assert_eq!(scene.sessions().len(), sessions + 2);
+        // What is kept is whole: one file for the grant, one for the call, nothing beside them.
+        assert_eq!(
+            (scene.kept("grant").len(), scene.kept("request").len()),
+            (1, 1)
+        );
+        let folder = scene.cli.hints_dir().join("session-grants");
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_apis_403_is_kept_on_disk_and_no_later_run_asks_for_a_grant() {
+        let plan = ApiPlan {
+            grants: vec![None],
+            ..Default::default()
+        };
+        let scene = Scene::begin(plan, vec![OnSession::Answer]).await;
+        // Run as before until the API's answer has come and is kept.
+        let mut runs = 0;
+        while scene.kept("grant").is_empty() {
+            assert_eq!(scene.run().await.status.code(), Some(23));
+            runs += 1;
+            assert!(runs < 10, "the API's answer was never kept");
+        }
+        let asked = scene.grants();
+        for _ in 0..2 {
+            let output = scene.run().await;
+            assert_eq!(output.status.code(), Some(23), "{output:?}");
+            assert_eq!(output.stdout, b"remote-output");
+        }
+        assert_eq!(scene.grants(), asked);
+        assert_eq!(scene.calls(), runs + 2);
+        assert!(scene.sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_run_does_not_wait_for_the_answer_about_a_grant() {
+        // The API takes ten seconds to say that the caller has no grant.
+        let plan = ApiPlan {
+            grants: vec![None],
+            grant_latency: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let scene = Scene::begin(plan, vec![OnSession::Answer]).await;
+        let output = scene.run().await;
+        assert_eq!(output.status.code(), Some(23), "{output:?}");
+        assert_eq!(output.stdout, b"remote-output");
+        // It was asked, beside the call, and the run was over before it answered.
+        assert_eq!((scene.calls(), scene.grants()), (1, 1));
+        assert!(!scene.api.grant_answered.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_grant_with_under_a_minute_left_is_not_used_and_a_new_one_is_asked_for() {
+        let plan = ApiPlan {
+            grants: vec![Some(30), Some(300)],
+            ..Default::default()
+        };
+        let scene = Scene::begin(plan, vec![OnSession::Answer]).await;
+        let mut runs = 0;
+        while scene.kept("grant").is_empty() {
+            assert_eq!(scene.run().await.status.code(), Some(23));
+            runs += 1;
+            assert!(runs < 10, "no grant was ever kept");
+        }
+        // Half a minute is left of the grant kept: the next run is made as before.
+        assert_eq!(scene.grants(), 1);
+        assert!(!scene.grant_kept(60));
+        let output = scene.run().await;
+        assert_eq!(output.status.code(), Some(23), "{output:?}");
+        assert_eq!(scene.calls(), runs + 1);
+        assert!(scene.sessions().is_empty());
+        // Beside it the API was asked again, and the run after goes on a session.
+        scene.primed().await;
+        let calls = scene.calls();
+        let output = scene.run().await;
+        assert_eq!(output.status.code(), Some(23), "{output:?}");
+        assert_eq!(scene.calls(), calls);
+        assert_eq!(scene.sessions().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_damaged_file_is_a_miss_and_the_run_is_made_as_before() {
+        let scene = Scene::begin(one_grant(), vec![OnSession::Answer]).await;
+        scene.primed().await;
+        let whole = scene.run().await;
+        assert_eq!(scene.sessions().len(), 1);
+        for kind in ["grant", "request"] {
+            scene.primed().await;
+            let path = scene.kept(kind).remove(0);
+            let kept = std::fs::read(&path).unwrap();
+            std::fs::write(&path, &kept[..kept.len() / 2]).unwrap();
+            let (calls, sessions) = (scene.calls(), scene.sessions().len());
+            let output = scene.run().await;
+            assert_eq!(shown(&output), shown(&whole), "{kind}");
+            assert_eq!(scene.calls(), calls + 1, "{kind}");
+            assert_eq!(scene.sessions().len(), sessions, "{kind}");
+        }
+        // What was damaged is written again by the runs made as before.
+        scene.primed().await;
+        let calls = scene.calls();
+        assert_eq!(shown(&scene.run().await), shown(&whole));
+        assert_eq!(scene.calls(), calls);
+    }
+
+    #[tokio::test]
+    async fn a_grant_that_is_over_or_refused_is_dropped_and_the_run_is_made_as_before() {
+        // The session is closed with 4002 at the stream: the grant kept is over.
+        let scene = Scene::begin(one_grant(), vec![OnSession::Close(4002)]).await;
+        scene.primed().await;
+        let (calls, kept) = (
+            scene.calls(),
+            std::fs::read(&scene.kept("grant")[0]).unwrap(),
+        );
+        let output = scene.run().await;
+        assert_eq!(output.status.code(), Some(23), "{output:?}");
+        assert_eq!(output.stdout, b"remote-output");
+        assert_eq!((scene.calls(), scene.sessions().len()), (calls + 1, 1));
+        // The grant that was over is not the one kept now, if one is.
+        assert!(scene
+            .kept("grant")
+            .iter()
+            .all(|path| std::fs::read(path).unwrap() != kept));
+
+        // The service refuses the grant (1008): the run is made as before, and no run after
+        // it tries the session or asks for a grant.
+        let scene = Scene::begin(one_grant(), vec![OnSession::Refuse]).await;
+        scene.primed().await;
+        let calls = scene.calls();
+        let output = scene.run().await;
+        assert_eq!(output.status.code(), Some(23), "{output:?}");
+        assert_eq!(output.stdout, b"remote-output");
+        assert_eq!((scene.calls(), scene.sessions().len()), (calls + 1, 1));
+        let asked = scene.grants();
+        let output = scene.run().await;
+        assert_eq!(output.status.code(), Some(23), "{output:?}");
+        assert_eq!((scene.calls(), scene.sessions().len()), (calls + 2, 1));
+        assert_eq!(scene.grants(), asked);
+    }
+
+    #[tokio::test]
+    async fn switched_off_a_run_asks_for_no_grant_keeps_nothing_and_is_as_before() {
+        let scene = Scene::begin(one_grant(), vec![OnSession::Answer]).await;
+        let off = || async {
+            let mut command = scene.cli.run(&[]);
+            command.env("CONTEXTSTREAM_SESSION_GRANT", "off");
+            command.output().await.unwrap()
+        };
+        let first = off().await;
+        assert_eq!(first.status.code(), Some(23), "{first:?}");
+        assert_eq!(first.stdout, b"remote-output");
+        for _ in 0..2 {
+            assert_eq!(shown(&off().await), shown(&first));
+        }
+        // The catalog once, a call for each run, and nothing else: no grant asked for, nothing
+        // kept for one, and every socket a call's own with its token.
+        assert_eq!((scene.requests(), scene.calls(), scene.grants()), (4, 3, 0));
+        assert!(!scene.cli.hints_dir().join("session-grants").exists());
+        let sockets = scene.service.lock().unwrap().sockets.clone();
+        let own = ("/v1/run".to_string(), Some("Bearer one-call".to_string()));
+        assert_eq!(sockets, vec![own; 3]);
+        // And what it shows is what a run on a session shows.
+        scene.primed().await;
+        let on_session = scene.run().await;
+        assert_eq!(scene.sessions().len(), 1);
+        assert_eq!(shown(&on_session), shown(&first));
+    }
+
+    /// Not a test of a rule: how long a repeated `run` takes as before and on the grant's
+    /// session, against stand-ins whose API takes 300 ms to answer. Run it with
+    /// `cargo test -p mcp-server --test hosted_run -- --ignored --nocapture measure`.
+    #[tokio::test]
+    #[ignore = "a measurement; prints its figures"]
+    async fn measure_a_repeated_run_as_before_and_on_the_grants_session() {
+        let latency = Duration::from_millis(300);
+        let median = |mut times: Vec<Duration>| {
+            times.sort();
+            times[times.len() / 2]
+        };
+        // The service asks the API about a call's token before it runs the call; a grant it
+        // checks by itself. `redeem` is that ask: none, to see this client's part alone, and
+        // one trip to the API.
+        for redeem in [Duration::ZERO, latency] {
+            let plan = ApiPlan {
+                grants: vec![Some(300)],
+                latency,
+                ..Default::default()
+            };
+            let scene = Scene::begin_taking(plan, vec![OnSession::Answer], redeem).await;
+            let mut before = Vec::new();
+            for _ in 0..6 {
+                let began = Instant::now();
+                let mut command = scene.cli.run(&[]);
+                command.env("CONTEXTSTREAM_SESSION_GRANT", "off");
+                assert_eq!(command.output().await.unwrap().status.code(), Some(23));
+                before.push(began.elapsed());
+            }
+            // The first of them read the catalog as well.
+            before.remove(0);
+            scene.primed().await;
+            let mut on_session = Vec::new();
+            let requests = scene.requests();
+            for _ in 0..5 {
+                let began = Instant::now();
+                assert_eq!(scene.run().await.status.code(), Some(23));
+                on_session.push(began.elapsed());
+            }
+            assert_eq!(scene.requests(), requests);
+            println!(
+                "api {} ms, token check at the service {} ms: as before {:?} (median of 5: {:?}); on the session {:?} (median of 5: {:?})",
+                latency.as_millis(),
+                redeem.as_millis(),
+                before,
+                median(before.clone()),
+                on_session,
+                median(on_session.clone()),
+            );
+        }
+    }
+}

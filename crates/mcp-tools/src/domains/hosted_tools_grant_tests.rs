@@ -44,6 +44,8 @@ struct ServiceSeen {
     opened: Vec<Opened>,
     /// The hellos of calls with a token.
     hellos: Vec<Value>,
+    /// Whether a stream that was to end late has been ended.
+    ended_late: bool,
 }
 
 type ServiceSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
@@ -159,6 +161,7 @@ async fn serve_session(
             OnOpen::AnswerAndEndLate(frames, late_ms) => {
                 let _ = ws.send(record(2, stream, &frames_of(&frames))).await;
                 tokio::time::sleep(Duration::from_millis(late_ms)).await;
+                log.lock().unwrap().ended_late = true;
                 let _ = ws.send(record(4, stream, &[])).await;
             }
             OnOpen::Close(code) => return close_with(&mut ws, code).await,
@@ -687,16 +690,13 @@ async fn a_call_that_has_its_result_does_not_wait_for_a_stream_the_service_ends_
     let scene = Scene::begin(
         |url| vec![granted(&grant, 300, url)],
         made(),
-        vec![OnOpen::AnswerAndEndLate(made(), 3000)],
+        vec![OnOpen::AnswerAndEndLate(made(), 3500)],
     )
     .await;
     scene.call().await;
-    let began = Instant::now();
     assert_eq!(text_of(&scene.call().await), ["1 test failed"]);
-    assert!(
-        began.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        began.elapsed()
-    );
+    // The call is back before the service has ended its stream: it waited a moment for the
+    // end, not for as long as the end took.
+    assert!(!scene.service_seen.lock().unwrap().ended_late);
     assert_eq!((scene.asked(CALL), scene.streams()), (1, vec![(1, 1)]));
 }

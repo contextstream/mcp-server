@@ -119,34 +119,43 @@ call, and why the run was not joined again. If no output had been shown yet,
 `run` runs the command locally instead, as it does for any check the
 service did not run. Ctrl-C stops the remote run at once.
 
-The local MCP server can run a `check` it has run before on one kept
-connection. The first time a check is asked for in a server process (the same
-arguments, workspace and checkout), the API describes the call and gives it a
-one-call token. When the same check is asked for again, the server asks the
-API for a session grant for the workspace
-(`POST /api/v1/mcp/hosted-tools/grant`), opens one session to the hosted
-runner with it, and runs that call and the ones after it on that session,
-without asking the API for each. The session is opened with the grant, never
-your API key, and is closed after 50 seconds without a check. The server asks
-for a new grant behind a call when the one it holds has under a minute left,
-and for a new description of a call after 15 minutes.
+A check you have run before can go straight to the hosted runner on a session
+grant, without asking the API. `contextstream-mcp run` and the local MCP
+server's `check` tool both use it. A check goes on a session when two things
+are on hand: the workspace's grant, and what the API made of the same call
+before (the same command and arguments, workspace, folder and checkout).
+Otherwise it runs as before, with a one-call token and a connection of its
+own, and what the API makes of the call is kept for 15 minutes.
 
-Session grants are off until the API enables them for your account: it
-answers 403, the check runs as before, and the server doesn't ask again for 10
-minutes. A check also runs as before, with a token and a connection of its
-own, when the session can't be opened, when the runner refuses the grant
-(close code 1008), and when the session does anything the server doesn't
-expect; the workspace's checks then run as before for 10 minutes. When the
-runner closes a session because its grant is over (close code 4002), the
-server asks for a new grant and sends the call that had no answer once more.
-A failing check that ran on a session comes back as the runner made it,
-without the failure context the API adds from the call's record; every other
-result is the one the same call returns with a token. Speculative checks,
-`:prepare`, checks that belong to a verification trace,
-`contextstream-mcp run` and the hosted MCP connection don't use a session.
-Set `CONTEXTSTREAM_SESSION_GRANT=off` in the MCP server's environment to turn
-it off: no grant is asked for, and every check has a token and a connection
-of its own.
+Both are kept in `~/.contextstream/session-grants/`, readable by you alone,
+so a later `run` finds them. A repeated `run` with both on disk and a minute
+or more left of the grant opens one session with the grant (never your API
+key), sends the command as one stream, ends the session, and makes no request
+to the API. The MCP server keeps its session for the workspace's later checks
+and closes it after 50 seconds without one. Several `run` processes can use
+one workspace at once; a missing or damaged file counts as nothing kept.
+
+The API is never asked for a grant in front of a check. It is asked beside a
+check that runs as before, on a task the check doesn't wait for, and only
+when no usable grant is on hand and the API hasn't said in the last 10
+minutes that there is none. Session grants are off until the API enables them
+for your account: it answers 403, which is kept for 10 minutes, and no
+process asks again meanwhile.
+
+A check also runs as before when the session can't be opened, when the runner
+refuses the grant (close code 1008), and when the session does anything
+unexpected before anything of the run came back; the workspace's checks then
+run as before for 10 minutes. When the runner closes a session because its
+grant is over (close code 4002), the grant is dropped: `run` makes the call
+as before, and the MCP server asks for a new grant and sends the call that
+had no answer once more. A failing check that ran on a session comes back as
+the runner made it, without the failure context the API adds from the call's
+record; everything else a check shows and returns is the same either way.
+`run --tests-here`, speculative checks, `:prepare`, checks that belong to a
+verification trace and the hosted MCP connection don't use a session. Set
+`CONTEXTSTREAM_SESSION_GRANT=off` to turn it off: no grant is asked for,
+nothing is kept in `~/.contextstream/session-grants/`, and every check has a
+token and a connection of its own.
 
 Tests that need services running on your machine, such as a database in
 Docker, can be compiled remotely and run here:

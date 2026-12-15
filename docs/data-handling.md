@@ -180,6 +180,18 @@ ends leave that message without a wake. On a file system that holds a read or wr
 the kernel, such as some FUSE mounts, the hook's process, though not its
 answer, can stay until it returns.
 
+A check that can run on a session grant keeps three kinds of file in
+`~/.contextstream/session-grants/`, a folder readable by you alone (0700,
+its files 0600): the workspace's grant (a signed token the API issued for
+your account and workspace, valid for a few minutes, and the address it is
+for), a note that the API has no grant for you (kept 10 minutes), and what
+the API made of a call (the command, its folder, its limits and the names of
+the variables it forwards, kept 15 minutes). Files are named by a digest and
+cleared an hour after they were last written. The grant goes to the hosted
+runner's address when a session is opened and nowhere else; the other files
+never leave the machine. `CONTEXTSTREAM_SESSION_GRANT=off` keeps none of
+them.
+
 A wake from a message sends the same `:prepare` the other hooks send, so it
 adds occasions for the upload described next: a snapshot of the checkout with
 your current changes can be uploaded with your message after a break, where

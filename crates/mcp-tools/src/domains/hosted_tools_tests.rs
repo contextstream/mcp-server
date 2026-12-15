@@ -3328,6 +3328,51 @@ fn a_prewarm_claim_still_being_written_is_held() {
     assert!(claim_prewarm_inflight(&stamp, inflight));
 }
 
+/// Two workers can look at the stamp a moment apart: the first look finds a
+/// claim another worker has created but not yet written, and by the second
+/// that claim is complete and live. The second look holds it, so only one
+/// worker sends `:prepare`. A stamp may go only once its time has passed.
+#[test]
+fn a_prewarm_claim_finished_between_two_looks_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let stamp = dir.path().join("checkout.stamp");
+    let meta = |path: &std::path::Path| std::fs::symlink_metadata(path).unwrap();
+
+    // Complete and live at the second look, written just now.
+    std::fs::write(&stamp, (now_unix_secs() + 120).to_string()).unwrap();
+    assert!(!prewarm_stamp_may_go(&stamp, &meta(&stamp)));
+
+    // Complete and live, but written long ago: still held.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stamp)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(30))
+        .unwrap();
+    assert!(!prewarm_stamp_may_go(&stamp, &meta(&stamp)));
+
+    // Complete and passed, written a second before its time: it may go.
+    let now = now_unix_secs();
+    std::fs::write(&stamp, now.to_string()).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stamp)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(now - 1))
+        .unwrap();
+    assert!(prewarm_stamp_may_go(&stamp, &meta(&stamp)));
+
+    // Not a regular file: never removed.
+    #[cfg(unix)]
+    {
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, "0").unwrap();
+        let link = dir.path().join("linked.stamp");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        assert!(!prewarm_stamp_may_go(&link, &meta(&link)));
+    }
+}
+
 #[tokio::test]
 async fn speculative_check_forwards_flag_and_429_does_not_poison_explicit_credit_cooldown() {
     let top_level = json!({ "tools": [], "speculative_checks": true });

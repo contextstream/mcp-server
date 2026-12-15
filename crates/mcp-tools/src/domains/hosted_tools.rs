@@ -3080,6 +3080,18 @@ fn prewarm_claim_being_written(stamp_path: &std::path::Path, meta: &std::fs::Met
     !complete
 }
 
+/// Whether the stamp at `stamp_path` (`meta`) may be removed to make room for
+/// a new claim: a regular file that no other process is still writing and
+/// whose time has passed. Its time is read again here, after the look
+/// [`claim_prewarm_inflight`] took first: a claim another process created
+/// just before that look can have been empty then and be complete and live
+/// now, and it is held.
+fn prewarm_stamp_may_go(stamp_path: &std::path::Path, meta: &std::fs::Metadata) -> bool {
+    meta.is_file()
+        && !prewarm_claim_being_written(stamp_path, meta)
+        && !prewarm_dedup_active(stamp_path)
+}
+
 /// Atomically claim an in-flight prewarm stamp so concurrent hook spawns
 /// (`SessionStart` + `PostToolUse`) never stack `:prepare` calls onto the same
 /// remote workspace lock. Returns `false` if another live or recent prewarm
@@ -3098,9 +3110,10 @@ fn claim_prewarm_inflight(stamp_path: &std::path::Path, inflight_ttl: Duration) 
     // Remove an expired regular stamp so `create_new` can race cleanly between
     // two processes starting at the same moment. A claim another process has
     // just created and not finished writing reads as no time, or as part of
-    // one: it is held, not expired.
+    // one, and one it finished since the look above reads as a live time:
+    // either way it is held, not expired.
     if let Ok(meta) = std::fs::symlink_metadata(stamp_path) {
-        if !meta.is_file() || prewarm_claim_being_written(stamp_path, &meta) {
+        if !prewarm_stamp_may_go(stamp_path, &meta) {
             return false;
         }
         let _ = std::fs::remove_file(stamp_path);

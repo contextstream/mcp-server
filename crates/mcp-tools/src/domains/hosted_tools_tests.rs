@@ -821,7 +821,7 @@ async fn a_stream_call_runs_over_frames_and_returns_what_the_service_made() {
         .lock()
         .unwrap()
         .iter()
-        .find(|s| s.method == "POST")
+        .find(|s| s.method == "POST" && s.path == "/mcp/hosted-tools/check/call")
         .cloned()
         .unwrap();
     assert_eq!(call.body["arguments"], json!({"command": "run the thing"}));
@@ -1386,13 +1386,14 @@ async fn a_snapshot_that_cannot_be_finished_ends_the_call_though_it_may_already_
         "{message}"
     );
     assert!(message.contains("yourself"), "{message}");
-    // Nothing was sent over a socket, and the API was asked at most once.
+    // Nothing was sent over a socket, and the API was asked for the call at most once (the
+    // workspace's session grant is asked for beside a call, and is no call).
     assert!(sockets.lock().unwrap().is_empty());
     let posts = api_seen
         .lock()
         .unwrap()
         .iter()
-        .filter(|s| s.method == "POST")
+        .filter(|s| s.method == "POST" && s.path == "/mcp/hosted-tools/check/call")
         .count();
     assert!(posts <= 1, "{posts}");
 }
@@ -3509,11 +3510,13 @@ fn accepted() -> Step {
     Step::Json(json!({"type": "info", "text": "accepted"}))
 }
 
+/// How many times the API was asked for a call of `check`. A request for the workspace's
+/// session grant, made beside a check's first call, is not one.
 fn posts(seen: &Arc<StdMutex<Vec<Seen>>>) -> usize {
     seen.lock()
         .unwrap()
         .iter()
-        .filter(|s| s.method == "POST")
+        .filter(|s| s.method == "POST" && s.path == "/mcp/hosted-tools/check/call")
         .count()
 }
 

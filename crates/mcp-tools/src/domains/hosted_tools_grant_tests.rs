@@ -260,6 +260,9 @@ struct Scene {
     tool: HostedTool,
     api_seen: Arc<StdMutex<Vec<Seen>>>,
     service_seen: Arc<StdMutex<ServiceSeen>>,
+    /// The API was asked for a grant, and has answered one such request.
+    grant_asked: Arc<std::sync::atomic::AtomicBool>,
+    grant_answered: Arc<std::sync::atomic::AtomicBool>,
     _repo: tempfile::TempDir,
 }
 
@@ -269,6 +272,22 @@ impl Scene {
         run_frames: Vec<Value>,
         script: Vec<OnOpen>,
     ) -> Self {
+        Self::begin_taking(grants, run_frames, script, Duration::ZERO).await
+    }
+
+    /// [`Scene::begin`] with an API that takes `grant_takes` to answer a request for a grant.
+    /// The stand-in API answers on the thread that read the request, which it holds for that
+    /// long: a test that uses it runs on more threads than one.
+    async fn begin_taking(
+        grants: impl FnOnce(&str) -> Vec<(u16, Value)>,
+        run_frames: Vec<Value>,
+        script: Vec<OnOpen>,
+        grant_takes: Duration,
+    ) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let grant_asked = Arc::new(AtomicBool::new(false));
+        let grant_answered = Arc::new(AtomicBool::new(false));
+        let (asked, answered) = (grant_asked.clone(), grant_answered.clone());
         let (run_url, session_url, service_seen) = service(run_frames, script).await;
         let answer = stream_answer(&run_url, "frames/1");
         let grants = StdMutex::new(VecDeque::from(grants(&session_url)));
@@ -290,6 +309,9 @@ impl Scene {
                 (200, answer.to_string())
             }
             ("POST", GRANT) => {
+                asked.store(true, Ordering::SeqCst);
+                std::thread::sleep(grant_takes);
+                answered.store(true, Ordering::SeqCst);
                 let mut grants = grants.lock().unwrap();
                 let (status, body) = if grants.len() > 1 {
                     grants.pop_front().unwrap()
@@ -310,6 +332,8 @@ impl Scene {
             tool,
             api_seen,
             service_seen,
+            grant_asked,
+            grant_answered,
             _repo: repo,
         }
     }
@@ -713,4 +737,42 @@ async fn a_call_that_has_its_result_does_not_wait_for_a_stream_the_service_ends_
     // end, not for as long as the end took.
     assert!(!scene.service_seen.lock().unwrap().ended_late);
     assert_eq!((scene.asked(CALL), scene.streams()), (1, vec![(1, 1)]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_does_not_wait_for_the_answer_about_a_grant() {
+    use std::sync::atomic::Ordering;
+    // The API takes three seconds to say that the caller has no grant: less than this client
+    // would wait for the answer if it waited for it.
+    let scene = Scene::begin_taking(
+        |_| {
+            vec![(
+                403,
+                json!({"success": false, "error": {"code": "FORBIDDEN"}}),
+            )]
+        },
+        made(),
+        vec![OnOpen::Answer(made())],
+        Duration::from_secs(3),
+    )
+    .await;
+    let arguments = json!({"command": "run the thing"});
+    let result = run_as(
+        &scene.client,
+        &scene.session,
+        &scene.tool,
+        arguments,
+        None,
+        false,
+    )
+    .await;
+    // The check is back before the API has answered about the grant.
+    assert!(!scene.grant_answered.load(Ordering::SeqCst));
+    assert_eq!(text_of(&result), ["1 test failed"]);
+    // And the API was asked, beside the call.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !scene.grant_asked.load(Ordering::SeqCst) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(scene.grant_asked.load(Ordering::SeqCst));
 }

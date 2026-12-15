@@ -9,6 +9,12 @@
 //!
 //! PERFORMANCE: Fast path via /api/v1/context/hook (~20-50ms, Redis-cached).
 //! Falls back to a static reminder if the API is unreachable.
+//!
+//! For a person's message it also wakes the checkout's MachineStream machine
+//! in the background, at most once per hosted run (`prewarm::on_prompt`). The
+//! answer is never later for it and prints the same: the wake's local reads
+//! run on a thread the hook does not wait for, which starts with the context
+//! request and can run past the answer.
 
 use anyhow::Result;
 use mcp_types::{build_harness_teaching, HarnessId, HarnessTeachingDelivery};
@@ -1125,6 +1131,22 @@ pub async fn handle() -> Result<()> {
         .await
         .flatten()
     };
+
+    // MachineStream: a person back at an open session after a break starts
+    // waking the checkout's machine now, in a process of its own, so the
+    // agent's first remote command does not wait for it to resume. Only for
+    // a person's message (no harness notification, no empty turn), and at
+    // most once per hosted run (`prewarm::on_prompt`). Its reads run on a
+    // thread of their own and print nothing. That thread is started here,
+    // just before the context request, and is never joined or waited for:
+    // the answer goes out when the hook's own work below is done, no later
+    // than without the wake. Reads still running when the hook ends stop
+    // with it, and that message wakes nothing; a read the kernel holds (some
+    // FUSE mounts) can keep the process, though not its answer, until it
+    // returns.
+    if super::transcript_capture::extract_verbatim_user_prompt(&input).is_some() {
+        super::prewarm::on_prompt(cwd.clone());
+    }
 
     let (context, _, (), contextagents, (), hook_init_note) = tokio::join!(
         context_fut,

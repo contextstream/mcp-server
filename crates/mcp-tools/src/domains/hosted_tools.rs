@@ -2905,7 +2905,9 @@ fn result_from(name: &str, data: &Value, output: String) -> ToolResult {
     }
 }
 
-const PREWARM_DEDUP_TTL: Duration = Duration::from_secs(600);
+/// How long a successful `:prepare` keeps its checkout (at its base tree)
+/// from being prepared again.
+pub const PREWARM_DEDUP_TTL: Duration = Duration::from_secs(600);
 const PREWARM_FAILURE_BACKOFF: Duration = Duration::from_secs(60);
 const PREWARM_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const PREWARM_STREAM_TIMEOUT: Duration = Duration::from_secs(300);
@@ -3021,11 +3023,15 @@ fn write_prewarm_stamp(stamp_path: &std::path::Path, ttl: Duration) {
 }
 
 /// Asynchronously pre-warm the remote worker workspace for `folder`, silently ignoring all errors.
+///
+/// Whether a `:prepare` ran on the worker and succeeded: `false` when it was
+/// not sent (switched off, no `check`, deduplicated, in flight elsewhere) or
+/// failed. Only a `true` is followed by the long dedup TTL.
 pub async fn fire_and_forget_prepare(
     client: &ContextStreamClient,
     session: &SessionManager,
     folder: &std::path::Path,
-) {
+) -> bool {
     let dedup_dir = default_prewarm_dir();
     fire_and_forget_prepare_with(
         client,
@@ -3034,10 +3040,45 @@ pub async fn fire_and_forget_prepare(
         dedup_dir.as_deref(),
         PREWARM_DEDUP_TTL,
     )
-    .await;
+    .await
 }
 
 const PREWARM_INFLIGHT_TTL: Duration = Duration::from_secs(120);
+
+/// How long a stamp that holds no complete time counts as a claim another
+/// process is still writing: [`claim_prewarm_inflight`] writes its time just
+/// after creating the file, so a stamp left empty or cut short for longer was
+/// abandoned.
+const PREWARM_CLAIM_WRITE_GRACE: Duration = Duration::from_secs(5);
+
+/// Whether the regular stamp at `stamp_path` (`meta`) is a claim still being
+/// written: changed within [`PREWARM_CLAIM_WRITE_GRACE`] of now, either side,
+/// and holding no complete time. A complete time is one at or after the
+/// stamp's own change, as every time written there is (now plus a TTL); a
+/// time cut short by a write in progress has lost digits and falls decades
+/// before.
+fn prewarm_claim_being_written(stamp_path: &std::path::Path, meta: &std::fs::Metadata) -> bool {
+    let Ok(changed) = meta.modified() else {
+        return false;
+    };
+    let now = SystemTime::now();
+    let recent = match now.duration_since(changed) {
+        Ok(age) => age < PREWARM_CLAIM_WRITE_GRACE,
+        Err(ahead) => ahead.duration() < PREWARM_CLAIM_WRITE_GRACE,
+    };
+    if !recent {
+        return false;
+    }
+    let changed_secs = changed
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let complete = std::fs::read_to_string(stamp_path)
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .is_some_and(|until| until >= changed_secs);
+    !complete
+}
 
 /// Atomically claim an in-flight prewarm stamp so concurrent hook spawns
 /// (`SessionStart` + `PostToolUse`) never stack `:prepare` calls onto the same
@@ -3055,9 +3096,11 @@ fn claim_prewarm_inflight(stamp_path: &std::path::Path, inflight_ttl: Duration) 
         return false;
     }
     // Remove an expired regular stamp so `create_new` can race cleanly between
-    // two processes starting at the same moment.
+    // two processes starting at the same moment. A claim another process has
+    // just created and not finished writing reads as no time, or as part of
+    // one: it is held, not expired.
     if let Ok(meta) = std::fs::symlink_metadata(stamp_path) {
-        if !meta.is_file() {
+        if !meta.is_file() || prewarm_claim_being_written(stamp_path, &meta) {
             return false;
         }
         let _ = std::fs::remove_file(stamp_path);
@@ -3087,22 +3130,22 @@ pub async fn fire_and_forget_prepare_with(
     folder: &std::path::Path,
     dedup_dir: Option<&std::path::Path>,
     ttl: Duration,
-) {
+) -> bool {
     if off_by(std::env::var(ENV_SWITCH).ok().as_deref()) {
-        return;
+        return false;
     }
     let Some(identity) = crate::domains::slipstream::caller_identity(client).await else {
-        return;
+        return false;
     };
     let Some(cache) = command_hints_for_run(client, session, &identity, PREWARM_HINTS_BUDGET).await
     else {
-        return;
+        return false;
     };
     if cache.tool_named("check").is_none() {
-        return;
+        return false;
     }
     let Ok(start) = CheckoutSnapshot::begin(folder).await else {
-        return;
+        return false;
     };
     // Check and claim the dedup stamp BEFORE taking a full checkout snapshot or
     // hitting the API so already-warmed checkouts exit in milliseconds and two
@@ -3113,7 +3156,7 @@ pub async fn fire_and_forget_prepare_with(
     if let Some(path) = stamp_path.as_deref() {
         let inflight_ttl = ttl.min(PREWARM_INFLIGHT_TTL);
         if !claim_prewarm_inflight(path, inflight_ttl) {
-            return;
+            return false;
         }
     }
     let failure_backoff = ttl.min(PREWARM_FAILURE_BACKOFF);
@@ -3122,7 +3165,7 @@ pub async fn fire_and_forget_prepare_with(
         if let Some(path) = stamp_path.as_deref() {
             write_prewarm_stamp(path, failure_backoff);
         }
-        return;
+        return false;
     };
     let languages = mcp_client::remote_checks::local_language_ids(&snapshot.root);
     let mut arguments = serde_json::json!({
@@ -3148,19 +3191,19 @@ pub async fn fire_and_forget_prepare_with(
         if let Some(path) = stamp_path.as_deref() {
             write_prewarm_stamp(path, failure_backoff);
         }
-        return;
+        return false;
     };
     if !answer.is_success() {
         if let Some(path) = stamp_path.as_deref() {
             write_prewarm_stamp(path, failure_backoff);
         }
-        return;
+        return false;
     }
     let Ok(call) = stream_call(&answer.data) else {
         if let Some(path) = stamp_path.as_deref() {
             write_prewarm_stamp(path, failure_backoff);
         }
-        return;
+        return false;
     };
     let (events, _inbox) = tokio::sync::mpsc::unbounded_channel();
     let succeeded = match tokio::time::timeout(
@@ -3178,6 +3221,7 @@ pub async fn fire_and_forget_prepare_with(
     if let Some(path) = stamp_path.as_deref() {
         write_prewarm_stamp(path, if succeeded { ttl } else { failure_backoff });
     }
+    succeeded
 }
 
 const SPECULATIVE_CALL_TIMEOUT: Duration = Duration::from_secs(15);

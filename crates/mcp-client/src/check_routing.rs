@@ -46,7 +46,7 @@ use crate::command_hints::ENV_SWITCH;
 pub const FAST_HERE: Duration = Duration::from_secs(20);
 
 /// How long a timing is evidence.
-const EVIDENCE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+pub const EVIDENCE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 /// How long a command the host refused for a reason about the command itself is not sent again.
 const REFUSAL_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 /// How recently a build cache must have been written to count as warm.
@@ -757,6 +757,24 @@ impl Store {
         }
         evidence.family_here = slowest_here.map(Duration::from_millis);
         evidence.family_there = slowest_there.map(Duration::from_millis);
+    }
+
+    /// When the hosted runner last ran a command of `checkout` (as recorded:
+    /// when the call ended), not after `not_after`, if the store knows of
+    /// one. An answer the host gave from its cache is never recorded, so it
+    /// never counts. A time after `not_after` (a damaged file, a clock set
+    /// far back) is left out and hides no other: the times are compared in
+    /// the seconds the store keeps, so none is ever out of range.
+    pub fn last_hosted_run(&self, checkout: &str, not_after: SystemTime) -> Option<SystemTime> {
+        let limit = unix_secs(not_after);
+        let at = self
+            .checkouts
+            .get(checkout)?
+            .values()
+            .filter_map(|timing| timing.there_at)
+            .filter(|at| *at <= limit)
+            .max()?;
+        UNIX_EPOCH.checked_add(Duration::from_secs(at))
     }
 
     /// Write the store to `path`, through a temporary file beside it.
@@ -1722,6 +1740,93 @@ mod tests {
             now,
         );
         assert!(!cleared.refused_lately);
+    }
+
+    #[test]
+    fn the_last_hosted_run_is_the_checkouts_latest_and_never_a_run_here() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("crates/api")).unwrap();
+        let other = temp.path().join("other");
+        std::fs::create_dir_all(other.join(".git")).unwrap();
+        let path = temp.path().join(STORE_FILE);
+        let at = |secs: u64| UNIX_EPOCH + Duration::from_secs(secs);
+        let now = at(10_000);
+
+        assert_eq!(
+            Store::read(&path).last_hosted_run(&checkout_key(&repo), now),
+            None
+        );
+        let hosted = Outcome::RanHosted(Duration::from_secs(5));
+        remember_at(&path, &repo, "cargo test -p api", hosted, at(1_000));
+        remember_at(
+            &path,
+            &repo.join("crates/api"),
+            "cargo clippy",
+            hosted,
+            at(2_000),
+        );
+        let here = Outcome::RanHere(Duration::from_secs(1));
+        remember_at(&path, &repo, "cargo check", here, at(3_000));
+        remember_at(&path, &repo, "cargo doc", Outcome::HostRefused, at(4_000));
+        remember_at(&path, &other, "go test ./...", hosted, at(5_000));
+
+        let store = Store::read(&path);
+        // Run from a subfolder, read from the root: the same checkout.
+        assert_eq!(
+            store.last_hosted_run(&checkout_key(&repo), now),
+            Some(at(2_000))
+        );
+        assert_eq!(
+            store.last_hosted_run(&checkout_key(&other), now),
+            Some(at(5_000))
+        );
+        assert_eq!(store.last_hosted_run("/nowhere", now), None);
+        // Not after the time asked for.
+        assert_eq!(
+            store.last_hosted_run(&checkout_key(&repo), at(1_500)),
+            Some(at(1_000))
+        );
+    }
+
+    /// A time out of `SystemTime`'s range made the read panic; one far
+    /// ahead hid the good ones.
+    #[test]
+    fn a_damaged_hosted_run_time_is_left_out_and_hides_no_other() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(STORE_FILE);
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        for damaged in [
+            u64::MAX,
+            i64::MAX as u64,
+            1_800_000_000 + 100 * 365 * 86_400,
+        ] {
+            std::fs::write(
+                &path,
+                serde_json::json!({
+                    "version": 1,
+                    "checkouts": {
+                        "/repo": {"cargo test": {"there_ms": 1, "there_at": damaged}},
+                        "/other": {
+                            "cargo test": {"there_ms": 1, "there_at": damaged},
+                            "cargo clippy": {"there_ms": 1, "there_at": 1_799_990_000u64},
+                        },
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let store = Store::read(&path);
+            assert_eq!(store.last_hosted_run("/repo", now), None, "{damaged}");
+            assert_eq!(
+                store.last_hosted_run("/other", now),
+                Some(UNIX_EPOCH + Duration::from_secs(1_799_990_000)),
+                "{damaged}"
+            );
+            // Asked about a time before them all: none.
+            assert!(store.last_hosted_run("/other", UNIX_EPOCH).is_none());
+        }
     }
 
     #[test]

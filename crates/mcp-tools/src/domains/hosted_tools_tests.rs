@@ -3044,14 +3044,17 @@ async fn fire_and_forget_prepare_sends_languages_dedups_by_repo_and_base_tree_an
     let _ = check_tool(&client, &session).await;
 
     // 1) First :prepare triggers POST + WS with prepare=true & detected languages.
-    fire_and_forget_prepare_with(
-        &client,
-        &session,
-        repo.path(),
-        Some(dedup.path()),
-        Duration::from_secs(600),
-    )
-    .await;
+    assert!(
+        fire_and_forget_prepare_with(
+            &client,
+            &session,
+            repo.path(),
+            Some(dedup.path()),
+            Duration::from_secs(600),
+        )
+        .await,
+        "a :prepare that ran and succeeded says so"
+    );
     let calls_after_first: Vec<Seen> = api_seen
         .lock()
         .unwrap()
@@ -3078,14 +3081,17 @@ async fn fire_and_forget_prepare_sends_languages_dedups_by_repo_and_base_tree_an
     }
 
     // 2) Second :prepare on same (repo_key, base_tree) within 10m TTL is deduplicated.
-    fire_and_forget_prepare_with(
-        &client,
-        &session,
-        repo.path(),
-        Some(dedup.path()),
-        Duration::from_secs(600),
-    )
-    .await;
+    assert!(
+        !fire_and_forget_prepare_with(
+            &client,
+            &session,
+            repo.path(),
+            Some(dedup.path()),
+            Duration::from_secs(600),
+        )
+        .await,
+        "a deduplicated :prepare did not run"
+    );
     assert_eq!(
         api_seen
             .lock()
@@ -3113,14 +3119,17 @@ async fn fire_and_forget_prepare_sends_languages_dedups_by_repo_and_base_tree_an
             "second",
         ],
     );
-    fire_and_forget_prepare_with(
-        &client,
-        &session,
-        repo.path(),
-        Some(dedup.path()),
-        Duration::from_secs(600),
-    )
-    .await;
+    assert!(
+        fire_and_forget_prepare_with(
+            &client,
+            &session,
+            repo.path(),
+            Some(dedup.path()),
+            Duration::from_secs(600),
+        )
+        .await,
+        "a new base tree runs :prepare again"
+    );
     assert_eq!(
         api_seen
             .lock()
@@ -3156,14 +3165,17 @@ async fn fire_and_forget_prepare_sends_languages_dedups_by_repo_and_base_tree_an
         let err_client = client_in_workspace(&err_url);
         let (err_repo, err_session) = changed_checkout(&err_client).await;
         let _ = check_tool(&err_client, &err_session).await;
-        fire_and_forget_prepare_with(
-            &err_client,
-            &err_session,
-            err_repo.path(),
-            Some(dedup.path()),
-            Duration::from_secs(600),
-        )
-        .await;
+        assert!(
+            !fire_and_forget_prepare_with(
+                &err_client,
+                &err_session,
+                err_repo.path(),
+                Some(dedup.path()),
+                Duration::from_secs(600),
+            )
+            .await,
+            "a :prepare the API refused ({status}) did not run"
+        );
         assert_eq!(
             err_seen
                 .lock()
@@ -3182,14 +3194,17 @@ async fn fire_and_forget_prepare_sends_languages_dedups_by_repo_and_base_tree_an
     let busy_client = client_in_workspace(&busy_url);
     let (busy_repo, busy_session) = changed_checkout(&busy_client).await;
     let _ = check_tool(&busy_client, &busy_session).await;
-    fire_and_forget_prepare_with(
-        &busy_client,
-        &busy_session,
-        busy_repo.path(),
-        Some(dedup.path()),
-        Duration::from_secs(600),
-    )
-    .await;
+    assert!(
+        !fire_and_forget_prepare_with(
+            &busy_client,
+            &busy_session,
+            busy_repo.path(),
+            Some(dedup.path()),
+            Duration::from_secs(600),
+        )
+        .await,
+        "a :prepare a busy worker did not run is not reported as run"
+    );
     assert_eq!(
         busy_seen
             .lock()
@@ -3243,7 +3258,7 @@ async fn fire_and_forget_prepare_dedups_concurrent_inflight_calls() {
     let dedup = tempfile::tempdir().unwrap();
 
     // Two overlapping spawns (like SessionStart + PostToolUse) must only run ONE `:prepare`.
-    tokio::join!(
+    let (first, second) = tokio::join!(
         fire_and_forget_prepare_with(
             &client,
             &session,
@@ -3264,7 +3279,53 @@ async fn fire_and_forget_prepare_dedups_concurrent_inflight_calls() {
         1,
         "concurrent :prepare calls must deduplicate before hitting the API/workspace lock"
     );
+    assert!(
+        first ^ second,
+        "exactly one of two overlapping :prepare calls ran: {first} {second}"
+    );
     assert_eq!(sockets.lock().unwrap().len(), 1);
+}
+
+/// Two workers for one checkout at the same moment: the first has created
+/// its claim and not yet written its time when the second looks. The second
+/// must count that claim as held, not as an expired stamp to remove, or both
+/// send `:prepare`. A claim left empty or cut short for longer than a write
+/// takes was abandoned, and an expired stamp is not held however recent.
+#[test]
+fn a_prewarm_claim_still_being_written_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let stamp = dir.path().join("checkout.stamp");
+    let inflight = Duration::from_secs(120);
+    let set_changed = |at: SystemTime| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stamp)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    };
+
+    // Created, nothing written yet.
+    std::fs::write(&stamp, "").unwrap();
+    assert!(!claim_prewarm_inflight(&stamp, inflight));
+    assert_eq!(std::fs::read_to_string(&stamp).unwrap(), "");
+
+    // Part of a time written.
+    std::fs::write(&stamp, "17").unwrap();
+    assert!(!claim_prewarm_inflight(&stamp, inflight));
+    assert_eq!(std::fs::read_to_string(&stamp).unwrap(), "17");
+
+    // The same, untouched for longer than a write takes: abandoned.
+    set_changed(SystemTime::now() - Duration::from_secs(30));
+    assert!(claim_prewarm_inflight(&stamp, inflight));
+    let until: u64 = std::fs::read_to_string(&stamp).unwrap().parse().unwrap();
+    assert!(until > now_unix_secs());
+
+    // A complete time that has just passed, written a second before it.
+    let now = now_unix_secs();
+    std::fs::write(&stamp, now.to_string()).unwrap();
+    set_changed(std::time::UNIX_EPOCH + Duration::from_secs(now - 1));
+    assert!(claim_prewarm_inflight(&stamp, inflight));
 }
 
 #[tokio::test]

@@ -785,7 +785,9 @@ async fn carry(
                 Some(size) => untold += size,
                 None => writer_gone = true,
             },
-            message = kept.ws.next() => {
+            // Until the `OPEN` is out, what the service says is looked at in one place only:
+            // just before the `OPEN` is sent, above.
+            message = kept.ws.next(), if opened => {
                 let record = match message {
                     Some(Ok(Message::Binary(record))) => record,
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,

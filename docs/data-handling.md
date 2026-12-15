@@ -163,8 +163,36 @@ metadata already received by the service.
 
 ### Preparation and speculative checks
 
-A supported session-start hook or post-edit hook can start `:prepare` in the
-background when remote checks are available. The HTTP call sends the repository
+A supported session-start hook, post-edit hook or prompt hook can start
+`:prepare` in the background when remote checks are available. The prompt hook
+starts it for a person's message only, and only when the hosted runner ran one
+of the checkout's commands in the last 7 days, nothing has used the checkout's
+remote machine for 10 minutes, and a hosted run came after the last wake a
+message started. It reads that from the hosted-run times in
+`~/.contextstream/check-times.json` and two stamps per checkout under
+`~/.contextstream/prewarm/` (the stamps are empty files readable by you alone,
+named by a digest of the checkout's path and cleared after 7 days; when the
+trigger writes one, it makes the folder readable by you alone). None of it
+leaves the machine. The hook reads them on a thread it does not wait for,
+which starts with its context request and can run past the answer, so its
+answer is never later for the wake; reads that have not finished when the hook
+ends leave that message without a wake. On a file system that holds a read in
+the kernel, such as some FUSE mounts, the hook's process, though not its
+answer, can stay until the read returns.
+
+A wake from a message sends the same `:prepare` the other hooks send, so it
+adds occasions for the upload described next: a snapshot of the checkout with
+your current changes can be uploaded with your message after a break, where
+before it was uploaded at a session's start, after an edit to a dependency
+manifest, or with a check. The worker a message starts is given the message's
+folder when it starts and prepares that checkout only. Messages cause at most
+one such upload per hosted run of the checkout (two for a hosted run from
+before the computer's clock was set back by more than 10 minutes), and none in
+a checkout the hosted runner ran no command for in the last 7 days.
+`CONTEXTSTREAM_HOSTED_TOOLS=off` (or `CONTEXTSTREAM_REMOTE_CHECKS=off`) and
+`CONTEXTSTREAM_SESSION_INIT_ENABLED=false` turn the message's wake off.
+
+The HTTP call sends the repository
 identity, workspace ID when known, the `:prepare` command with the preparation
 flag and a five-second worker wait, and language IDs inferred from local
 marker filenames. If the API issues a stream, the client sends a checkout

@@ -174,18 +174,28 @@ left over from an earlier local build.
 
 The managed session-start hooks in Claude Code, Cursor, Codex, Factory Droid,
 Qwen Code, Gemini CLI, Copilot CLI and Kimi Code can send `:prepare` in the
-background. With speculative checks on, a managed
-post-tool hook can also schedule checks after it sees a successful supported
-edit. A save that the hook doesn't observe won't schedule a check. Codex's
-managed hooks give a session its context at its start and with each message,
-show notices and, when turned on, report live progress; Codex runs each only
-after you approve it (`/hooks`). None of them sends a command to the hosted
-runner: use the local MCP tool or the shell command for explicit checks in
-Codex. The same holds for the two managed hooks of Factory Droid, Qwen Code,
-Gemini CLI, Copilot CLI and Kimi Code, which give a session its context at its
-start and with each message. Gemini CLI runs them only in a folder you have
-trusted, Kimi Code passes their text on from version 2.9.0, and Copilot CLI
-the per-message text from 1.0.65.
+background. The managed prompt hooks can too, with a person's message after a
+break, so a machine that paused meanwhile is waking before the agent's first
+check: only in a checkout the hosted runner ran a command for in the last 7
+days, when nothing has used the machine for 10 minutes, and at most once per
+hosted run (twice for a hosted run from before the computer's clock was set
+back by more than 10 minutes). The prompt hook's answer is never later for it:
+the wake's local reads run on a thread the hook does not wait for, which
+starts with its context request and can run past the answer, and a wake whose
+reads have not finished when the hook ends is skipped for that message. On a
+file system that holds a read in the kernel, such as some FUSE mounts, the
+hook's process, though not its answer, can stay until the read returns. With
+speculative checks on, a managed post-tool hook can also schedule checks after
+it sees a successful supported edit. A save that the hook doesn't observe
+won't schedule a check. Codex's managed hooks give a session its context at
+its start and with each message, show notices and, when turned on, report live
+progress; Codex runs each only after you approve it (`/hooks`). None of them
+sends a command to the hosted runner: use the local MCP tool or the shell
+command for explicit checks in Codex. The same holds for the two managed hooks
+of Factory Droid, Qwen Code, Gemini CLI, Copilot CLI and Kimi Code, which give
+a session its context at its start and with each message. Gemini CLI runs them
+only in a folder you have trusted, Kimi Code passes their text on from version
+2.9.0, and Copilot CLI the per-message text from 1.0.65.
 
 When a verification gate is enabled, the managed pre-tool hooks can check
 `git push`, `gh pr create`, `progress` reports marked `completed`, and

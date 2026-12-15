@@ -158,10 +158,27 @@ If the worker declines the check, `run` runs the command on your machine for fre
   reported as unverified.
 - **Prepare before the first check.** Supported local editor hooks can send a
   free `:prepare` call in the background to set up the worker's checkout and
-  dependencies. A busy worker or failed preparation leaves the next check to
-  start as usual. Remote checks can report up to 32 local tool versions.
-  They use `go version` for Go and try `java --version` followed by
-  `java -version` for Java.
+  dependencies: when a session starts, after an edit to a dependency manifest,
+  and with your message after a break. The machine pauses after 15 idle
+  minutes, so your message starts waking it before the agent's first check.
+  A message does so only when it is yours (not a harness notification), the
+  hosted runner ran one of the checkout's commands in the last 7 days,
+  nothing has used the machine for 10 minutes, and a hosted run came after
+  the last wake a message started: a chat with no remote check in it wakes
+  the machine once, however long it runs. The wake never makes the prompt
+  hook's answer later: its local reads start with the hook's own context
+  request and can run past the answer, and when they have not finished by
+  the time the hook ends, that message's wake is skipped. On a file system
+  that holds a read in the kernel, such as some FUSE mounts, the hook's
+  process, though not its answer, can stay until the read returns. A wake
+  from a message sends what `:prepare` sends, for the checkout the message
+  was sent in, so a snapshot of it with your current changes can be
+  uploaded then, at most once per hosted run (twice for a hosted run from
+  before the computer's clock was set back by more than 10 minutes). A busy
+  worker or failed preparation leaves the next check to start as usual.
+  Remote checks can report up to 32 local tool versions. They use
+  `go version` for Go and try `java --version` followed by `java -version`
+  for Java.
 - **Only when it helps.** A check goes to the hosted runner only when your
   machine cannot run it, has shown it is slow there, or has no warm build
   cache for it; everything else runs locally as typed. Set
@@ -191,7 +208,7 @@ that runs the check.
 
 | Variable | Default | What it controls |
 |---|---|---|
-| `CONTEXTSTREAM_HOSTED_TOOLS` | Unset, so available hosted tools can be used | `off` disables hosted check execution, command routing, background preparation, speculative checks and local receipt gates. |
+| `CONTEXTSTREAM_HOSTED_TOOLS` | Unset, so available hosted tools can be used | `off` disables hosted check execution, command routing, background preparation, speculative checks and local receipt gates. `CONTEXTSTREAM_REMOTE_CHECKS=off` does the same. |
 | `CONTEXTSTREAM_QUEUE_WRAPPERS` | Unset, so no command is read as a wrapper | Comma-separated names of local queue wrappers: programs that take no options or arguments of their own, wait for a free slot on a shared machine, then run the rest of the line as the command (`queue-slot cargo test`). A check that starts with a listed wrapper that is a program on `PATH` is routed as the check alone and sent without the wrapper. When it runs locally, it runs as typed and waits for its slot. Set it where both your editor's hooks and the shell that runs the command see it (for Claude Code, the environment Claude Code starts in). Names use ASCII letters, digits, `.`, `_` and `-`; other entries are ignored. So is an entry that names `env`, `timeout`, a shell, `sudo` or another program that runs as another user, or `xargs`: none of them is a queue wrapper. The MCP `check` tool sends its command as given. |
 | `CONTEXTSTREAM_CONTRACT_CHECK` | On | `off` skips the consumer check. |
 | `CONTEXTSTREAM_SPECULATIVE_CHECKS` | Follows the account setting, which starts off | `on` opts in locally when `check` is available. `off` overrides the account setting. |
@@ -202,7 +219,8 @@ that runs the check.
 | `CONTEXTSTREAM_CHECKOUT_SNAPSHOT_REPOS` | All repositories eligible | Limit snapshots to repositories whose origin URL or checkout folder name starts with a listed prefix. Use commas or spaces between prefixes. |
 | `CONTEXTSTREAM_HOSTED_ENV` | On | `off` omits the streamed environment description and tool-version probes. |
 | `CONTEXTSTREAM_HOOK_ENABLED` | On for installed editor hooks | `off` disables editor hook activity, including automatic preparation, speculative checks and editor-side gates. Git hooks have separate controls. |
-| `CONTEXTSTREAM_SESSION_INIT_ENABLED` | On | `false` disables the session-start hook, including its `:prepare` trigger. |
+| `CONTEXTSTREAM_SESSION_INIT_ENABLED` | On | `false` disables the session-start hook, including its `:prepare` trigger, and the prompt hook's `:prepare` trigger. |
+| `CONTEXTSTREAM_REMINDER_ENABLED` | On | `false` disables the prompt hook: the context it adds to each message and its `:prepare` trigger. |
 | `CONTEXTSTREAM_POSTWRITE_ENABLED` | On | `false` disables the post-write indexing path and its `:prepare` trigger. Speculative scheduling happens before this switch is read. |
 | `CONTEXTSTREAM_GIT_CAPTURE` | Follows the repository setting, then the global default | `off` stops Git event capture and skips managed hook installation. An already installed `pre-push` hook can still check receipts. |
 | `CONTEXTSTREAM_GIT_CAPTURE_DEFAULT` | On | Sets the fallback for Git capture when the repository and `CONTEXTSTREAM_GIT_CAPTURE` leave it unset. |

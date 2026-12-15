@@ -180,21 +180,62 @@ ends leave that message without a wake. On a file system that holds a read or wr
 the kernel, such as some FUSE mounts, the hook's process, though not its
 answer, can stay until it returns.
 
-A check that can run on a session grant keeps three kinds of file in
-`~/.contextstream/session-grants/`: the grant of a workspace (a signed token
-the API issued for your account, workspace and repository, valid for a few
-minutes, and the address it is for), a note that the API has no grant for you
-(kept 10 minutes) or had none for now (1 minute), and what the API made of a
-call (the command, its folder, its limits, the names of the variables it
-forwards, and the address of the call's stream, kept 15 minutes). Files are
-named by a digest and cleared an hour after they were last written. The
-folder is used only if it is yours and yours alone (0700): one that anybody
-else could reach is closed to them and emptied before it is written to, and
-a file is read only if it is a plain file that is yours alone (0600). The
-grant goes to the hosted runner's address when a session is opened, which
-must be the service the API named for the call's own stream, and nowhere
-else; the other files never leave the machine.
-`CONTEXTSTREAM_SESSION_GRANT=off` keeps none of them.
+A check that can run on a session grant keeps files in
+`~/.contextstream/session-grants/` (on Windows, `.contextstream\session-grants`
+in your user profile). They are named by a digest and cleared an hour after
+they were last written. `CONTEXTSTREAM_SESSION_GRANT=off` keeps none of them.
+There are two kinds.
+
+A grant file, one for each caller, workspace and repository, holds one of
+three things:
+
+- A grant: the signed token the API issued for your account, workspace and
+  repository (valid for a few minutes), the time it ends, and the address of
+  the hosted runner's session it is for. The token is sent to that address,
+  in the `Authorization` header, each time a session is opened there, and
+  nowhere else. The address must be at the service the API named for the
+  call's own stream. The end time is read on this machine and not sent.
+- A note that the API has no grant for you, kept 10 minutes: a time and
+  nothing else. It is never sent.
+- A note that the API had none for now (no credit, too many calls, or a
+  failure), kept 1 minute: a time and nothing else. It is never sent.
+
+A request file, one for each call the API has described (by caller,
+workspace, arguments and checkout), holds what the API made of that call,
+the time it did, and the address of the call's stream. It is kept 15
+minutes. Part of it is sent to the hosted runner, and only when the same
+check next goes on a session: the call's hello is then made from this file,
+as the hello of a check with a token is made from the API's answer.
+
+- Sent as kept: the command, its folder inside the repository, the
+  repository's key, the two time limits, the `pipefail` setting and, when
+  the call named any, its languages. They go with a new call id and with
+  what every hosted check sends of the checkout and the environment (see
+  [Tool calls and environment](#tool-calls-and-environment)).
+- Kept, used on this machine and not sent: the names of the variables whose
+  values a check forwards, the names of the variables that keep a check on
+  this machine when they are set, and the names of the tools whose versions
+  are described to the runner. The variables' values are never in the file:
+  they are read from your environment when the check is made, and sent as
+  for any hosted check.
+- Kept and not sent: the call id the API gave, anything else in the API's
+  description, the time, and the stream's address (a grant is used only at
+  that service).
+
+One thing from these files goes to the API: the repository's key, which the
+API made, names the workspace when a grant is asked for. A check that runs
+as before, with a token, sends the runner nothing from them.
+
+On Linux and macOS the folder is used only if it is yours and yours alone
+(mode 0700): one that anybody else could reach is closed to them and emptied
+before it is written to, and one that is a link or another user's is not
+used. A file is read only if it is a plain file that is yours alone (mode
+0600). On Windows none of that is done: the folder and its files have the
+permissions your user profile gives them, the folder is not narrowed or
+emptied, and neither the owner nor the permissions of the folder or of a
+file are checked. On every system a file is read only if it is a plain file
+of at most 64 KiB, a grant with more than 10 minutes left is not used, and a
+grant is used only at the service the API named for the call's stream.
 
 A wake from a message sends the same `:prepare` the other hooks send, so it
 adds occasions for the upload described next: a snapshot of the checkout with

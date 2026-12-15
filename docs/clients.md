@@ -130,9 +130,12 @@ for 15 minutes. A grant is for one caller, one workspace and one repository:
 a check in another workspace never runs on it.
 
 Both are kept in `~/.contextstream/session-grants/`, so a later `run` finds
-them. The folder must be yours alone (0700): one that anybody else could
-reach is closed to them and emptied before it is written to, and a file is
-read only if it is a plain file that is yours alone (0600). A repeated `run`
+them. On Linux and macOS the folder must be yours alone (0700): one that
+anybody else could reach is closed to them and emptied before it is written
+to, and a file is read only if it is a plain file that is yours alone (0600).
+On Windows none of that is checked or set: the folder and its files have the
+permissions your user profile gives them. `docs/data-handling.md` says what
+each file holds and which of it is sent. A repeated `run`
 with both on disk and a minute or more left of the grant opens one session
 with the grant (never your API key), sends the command as one stream, ends
 the session, and makes no request to the API. The MCP server keeps its

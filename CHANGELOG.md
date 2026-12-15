@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.168
 
 - **Your message after a break starts waking the checkout's MachineStream machine, so the agent's first remote check no longer waits for it to resume.** The machine pauses after 15 minutes without a call, and the first call after that waited about 4.5 s for it. Until now only the session start (and an edit to a dependency manifest) sent the free background `:prepare` that wakes it, so coming back to a session that was already open paid the wait.
   - The prompt hook starts the same detached `:prepare` worker when all of these hold:

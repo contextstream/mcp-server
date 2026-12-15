@@ -172,6 +172,22 @@ struct Held {
     asking: bool,
 }
 
+/// An ask behind a call, on its way: counted, and noted for its workspace,
+/// until it has its answer or its task is given up on.
+struct Asking {
+    grants: Arc<Grants>,
+    key: String,
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        self.grants.asking.fetch_sub(1, Ordering::SeqCst);
+        if let Some(entry) = self.grants.held().get_mut(&self.key) {
+            entry.asking = false;
+        }
+    }
+}
+
 /// What is on hand for a workspace, without asking the API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Holding {
@@ -223,7 +239,7 @@ impl Grants {
         self.held.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// How many asks for a grant are on their way.
+    /// How many asks behind a call are on their way.
     pub fn asking(&self) -> usize {
         self.asking.load(Ordering::SeqCst)
     }
@@ -278,10 +294,8 @@ impl Grants {
 
     /// Ask for the grant of `key` and keep the answer, here and on disk.
     pub async fn ask(&self, key: &str, fetch: Fetch) -> Result<Grant, NoGrant> {
-        self.asking.fetch_add(1, Ordering::SeqCst);
         let fetched = fetch().await;
         self.fetched(key, &fetched);
-        self.asking.fetch_sub(1, Ordering::SeqCst);
         fetched
     }
 
@@ -296,11 +310,13 @@ impl Grants {
         if already {
             return;
         }
-        let (grants, key) = (self.clone(), key.to_string());
         self.asking.fetch_add(1, Ordering::SeqCst);
+        let asking = Asking {
+            grants: self.clone(),
+            key: key.to_string(),
+        };
         tokio::spawn(async move {
-            let _ = grants.ask(&key, fetch).await;
-            grants.asking.fetch_sub(1, Ordering::SeqCst);
+            let _ = asking.grants.ask(&asking.key, fetch).await;
         });
     }
 

@@ -91,6 +91,11 @@ pub enum ExchangeError {
     /// A call came back for a run whose stream broke and was not given it.
     #[error("the run could not be joined again ({0})")]
     NotJoined(String),
+    /// A session with a grant could not carry the call, and nothing of the
+    /// call was run on it ([`crate::grant_session`]): the call is made as
+    /// every call was before, with a token of its own.
+    #[error("the session could not carry the call ({0})")]
+    Session(crate::grant_session::Unmade),
 }
 
 /// What a running call tells its caller.
@@ -501,11 +506,45 @@ pub fn deadline_of(request: &Value) -> Duration {
     Duration::from_secs_f64(seconds("timeout_s") + seconds("wait_s").min(3600.0)) + DEADLINE_SLACK
 }
 
+/// The client the sockets of this process are opened with, built once: its
+/// set-up (the trusted certificates, the resolver) is the same for every call.
+/// It keeps no connection for a later request, so every socket still has a
+/// connection of its own, as when each call built a client. With the session
+/// grant switched off ([`crate::grant_session::ENV_SWITCH`]) every call
+/// builds its own, as before.
+fn socket_client() -> Result<reqwest::Client, ExchangeError> {
+    let builder = || {
+        crate::http::client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .http1_only()
+            .connect_timeout(CONNECT_TIMEOUT)
+    };
+    let wire = |e: reqwest::Error| ExchangeError::Wire(e.without_url().to_string());
+    if crate::grant_session::off_in_env() {
+        return builder().build().map_err(wire);
+    }
+    static SHARED: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(shared) = SHARED.get() {
+        return Ok(shared.clone());
+    }
+    let built = builder().pool_max_idle_per_host(0).build().map_err(wire)?;
+    Ok(SHARED.get_or_init(|| built).clone())
+}
+
 /// Open the socket for a call. The call's token goes to `url` only: this
 /// client's own credentials never do, and a redirect is never followed.
 pub async fn connect(
     url: &str,
     token: &str,
+) -> Result<WebSocketStream<reqwest::Upgraded>, ExchangeError> {
+    connect_as(url, &format!("Bearer {token}")).await
+}
+
+/// [`connect`] with the whole `Authorization` value: a call's token is
+/// `Bearer`, a session's grant is `Grant` ([`crate::grant_session`]).
+pub async fn connect_as(
+    url: &str,
+    authorization: &str,
 ) -> Result<WebSocketStream<reqwest::Upgraded>, ExchangeError> {
     if !stream_url_allowed(url) {
         return Err(ExchangeError::Protocol(
@@ -522,16 +561,14 @@ pub async fn connect(
     http_url
         .set_scheme(scheme)
         .map_err(|_| ExchangeError::Protocol("the stream address cannot be used".to_string()))?;
-    let http = crate::http::client_builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .http1_only()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .build()
-        .map_err(|e| ExchangeError::Wire(e.without_url().to_string()))?;
+    let http = socket_client()?;
+    let mut authorization = reqwest::header::HeaderValue::from_str(authorization)
+        .map_err(|_| ExchangeError::Protocol("the call's token cannot be sent".to_string()))?;
+    authorization.set_sensitive(true);
     let key = generate_key();
     let request = http
         .get(http_url)
-        .bearer_auth(token)
+        .header(reqwest::header::AUTHORIZATION, authorization)
         .header("Connection", "Upgrade")
         .header("Upgrade", "websocket")
         .header("Sec-WebSocket-Version", "13")

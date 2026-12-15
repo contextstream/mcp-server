@@ -28,6 +28,7 @@ pub mod deliveries;
 pub mod edge_deadline;
 pub mod environment;
 pub mod frames;
+pub mod grant_session;
 pub mod harness_readiness;
 pub mod harness_remote;
 pub mod hosted_tools;

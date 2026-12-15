@@ -143,6 +143,22 @@ impl ContextStreamClient {
         Ok(HostedToolsAnswer::from_body(raw.status, raw.body))
     }
 
+    /// Ask for a session grant (`POST /api/v1/mcp/hosted-tools/grant`): one
+    /// signed answer for the calls of a session in `workspace` (the
+    /// repository's key at the service), in place of a token for each call.
+    /// `body` is `{"workspace": …}`, with the caller's `workspace_id`.
+    pub async fn hosted_tool_grant(
+        &self,
+        body: &Value,
+        timeout: Duration,
+    ) -> Result<HostedToolsAnswer> {
+        let path = format!("{HOSTED_TOOLS_PATH}/grant");
+        let raw = self
+            .send_raw_json("POST", &path, Some(body), timeout)
+            .await?;
+        Ok(HostedToolsAnswer::from_body(raw.status, raw.body))
+    }
+
     /// Fetch bounded (<100 ms) context-enriched failure diagnostics for a failing hosted tool call.
     pub async fn hosted_tool_diagnose(
         &self,

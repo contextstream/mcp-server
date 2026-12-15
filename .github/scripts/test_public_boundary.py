@@ -58,6 +58,21 @@ class PublicBoundaryTest(unittest.TestCase):
                 with self.assertRaisesRegex(boundary.BoundaryError, "private search/storage"):
                     boundary.verify_paths_and_source(root)
 
+    def test_internal_review_labels_are_rejected(self) -> None:
+        for label in ("Review MUST 2(c)", "Review SHOULD 4", "Review NIT 8", "Review 2, nit 3"):
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root / "public.rs").write_text(f"/// {label}: what the test checks.\n", encoding="utf-8")
+                with self.assertRaisesRegex(boundary.BoundaryError, "internal review label"):
+                    boundary.verify_paths_and_source(root)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "public.md").write_text(
+                "A review should 2 times out of 3 find it; reviewers must 1 by 1 agree.\n", encoding="utf-8"
+            )
+            (root / "public.rs").write_text("// Review the 3 nits before a release.\n", encoding="utf-8")
+            boundary.verify_paths_and_source(root)
+
     def test_repository_satisfies_public_boundary(self) -> None:
         # The release version, from the manifest, so a version bump never has to edit this test.
         expected = json.loads((REPOSITORY_ROOT / "package.json").read_text(encoding="utf-8"))["version"]

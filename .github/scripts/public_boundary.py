@@ -76,6 +76,11 @@ FORBIDDEN_SOURCE_PATTERNS = {
     "internal implementation plan id": re.compile(
         r"\b(?:plan|Plans?)\s+[0-9a-f]{8}\b", re.IGNORECASE
     ),
+    # A finding's number in a code review of ours means nothing to a reader
+    # here: the comment says what the code or the test does instead.
+    "internal review label": re.compile(
+        r"\bReview(?:\s+\d+,)?\s+(?:MUST|SHOULD|NIT|nit)\s+\d"
+    ),
 }
 # Public studio copy describes what the recorder does and what it may spend.
 # Allow only those phrases so the surrounding source still gets checked.

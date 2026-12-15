@@ -3537,10 +3537,11 @@ mod session_grant {
 
     #[tokio::test]
     async fn a_run_does_not_wait_for_the_answer_about_a_grant() {
-        // The API takes ten seconds to say that the caller has no grant.
+        // The API takes three seconds to say that the caller has no grant: less than this
+        // client would wait for the answer if it waited for it.
         let plan = ApiPlan {
             grants: vec![None],
-            grant_latency: Duration::from_secs(10),
+            grant_latency: Duration::from_secs(3),
             ..Default::default()
         };
         let scene = Scene::begin(plan, vec![OnSession::Answer]).await;

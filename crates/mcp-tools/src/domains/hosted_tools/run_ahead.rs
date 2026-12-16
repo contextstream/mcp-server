@@ -336,8 +336,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let history = History(dir.path().join("checks.json"));
         let check = Check {
-            command: "pytest -q".into(),
-            cwd: "src".into(),
+            command: "pytest -q tests/test_validators.py".into(),
+            cwd: "packages/integration-tests/validation_suite".into(),
         };
         let change = |f: fn(&mut State)| {
             let mut state: State =

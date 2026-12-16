@@ -522,8 +522,12 @@ pub fn sensitive_command(text: &str) -> bool {
             r"[a-z_][a-z0-9_]*(?:\[[^\n]*\])?\+?=|",
             r"-{1,2}[\w.-]*(?:token|pass(?:word|wd|phrase)?|secret|key|credentials?|auth(?:orization)?|bearer)(?:$|[^\w]|_))",
             r"|(?:^|[\s=])(?:-H)?(?:authorization|proxy-authorization|x-api-key)\s*:",
-            r"|[?&][\w.-]*(?:token|password|secret|key|auth|signature)=",
+            r"|(?:^|[\s=:])bearer\s+\S",
+            r"|[?&][\w.-]*(?:token|password|secret|key|auth(?:orization)?|signature)=",
             r"|//[^/?#\s]*@",
+            // These shapes are sensitive even inside a path or URL.
+            r"|\b(?:gh[pousr]_|github_pat_|glpat-|sk-|[sr]k_(?:live|test)_|xox[abprs]-)[a-z0-9_-]{8,}",
+            r"|\beyJ[a-z0-9_-]*\.[a-z0-9_-]+\.[a-z0-9_-]+",
         )).unwrap()
     });
     if text.contains(['\\', '$', '\x60']) || text.len() > MAX_COMMAND_LEN {
@@ -531,16 +535,27 @@ pub fn sensitive_command(text: &str) -> bool {
     }
     let plain = text.replace(['\'', '"'], "");
     PRIVATE.is_match(&plain)
-        || plain.split_whitespace().any(|word| {
-            // Punctuation can be part of a token or can introduce one.
-            (!word.contains("://") && high_entropy(word))
-                || word
-                    .split([
-                        '=', ',', ';', ':', '&', '|', '(', ')', '[', ']', '{', '}', '<', '>', '?',
-                        '#', '/',
-                    ])
-                    .any(high_entropy)
-        })
+        || plain
+            .split(|c: char| {
+                !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '+' | '/' | ':')
+            })
+            .any(contains_token)
+}
+
+// Score individual runs, so a flag, its value, a file extension and a test
+// selector cannot contribute entropy to one another.
+fn contains_token(run: &str) -> bool {
+    if run.len() < 24 {
+        return false;
+    }
+    if run.split(['/', ':']).any(high_entropy) {
+        return true;
+    }
+    // A slash can also be standard base64, and a colon can join a credential
+    // pair. Only combine parts when the characters are thoroughly mixed.
+    (run.contains('/') && !run.contains([':', '_', '-'])
+        || run.matches(':').count() == 1 && !run.contains('/'))
+        && high_entropy(run)
 }
 
 // Shannon entropy in bits per byte. Hex has at most four bits per digit.
@@ -560,7 +575,25 @@ fn high_entropy(word: &str) -> bool {
             -p * p.log2()
         })
         .sum();
-    entropy >= 3.5 || (entropy >= 3.0 && word.bytes().all(|b| b.is_ascii_hexdigit()))
+    if word.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return entropy >= 3.0;
+    }
+    if entropy >= 4.5 && !word.contains(['/', ':']) {
+        return true;
+    }
+    // English identifiers can have quite high entropy too. Encoded bytes
+    // tend to switch between upper case, lower case and digits more often.
+    let class = |b: u8| (b.is_ascii_uppercase(), b.is_ascii_digit());
+    let switches = word
+        .as_bytes()
+        .windows(2)
+        .filter(|pair| {
+            pair[0].is_ascii_alphanumeric()
+                && pair[1].is_ascii_alphanumeric()
+                && class(pair[0]) != class(pair[1])
+        })
+        .count();
+    entropy >= 4.0 && switches * 3 >= word.len()
 }
 
 #[cfg(test)]

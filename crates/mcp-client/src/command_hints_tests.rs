@@ -281,6 +281,85 @@ fn cache_preserves_version_1_compatibility_and_speculative_checks_opt_in() {
 }
 
 #[test]
+fn command_history_distinguishes_test_arguments_from_secrets() {
+    let accepted = [
+        "uv run --quiet pytest --benchmark-storage=file://.pytest_cache/benchmarks -q tests/test_main.py tests/test_types.py tests/test_validators.py",
+        "pytest tests/test_validators.py",
+        "pytest tests/test_x.py::TestA::test_b[param-1]",
+        "pytest tests/unit/test_serialization.py::TestValidation::test_round_trip[json-2]",
+        "pytest --benchmark-storage=file://.pytest_cache/benchmarks",
+        "pytest --junitxml=artifacts/results/python-integration.xml",
+        "pytest --cov-report=html:build/coverage/python",
+        "pytest test_configuration_validation.py",
+        "pytest -k \"expr and not slow\"",
+        "pytest -k test_validators_reject_unexpected_keyword_arguments",
+        "pytest -k test_very_long_parameterized_identifier_123",
+        "pytest --confcutdir=./packages/widget+extras/tests",
+        "pytest --base-url=https://example.invalid/integration-tests/validators?mode=fast",
+        "pytest --rootdir=artifacts/Run42/JSON+XML/Version3/Tests",
+        "pytest --rootdir=data/build=debug/fixtures",
+        "pytest --fixtures-per-test tests/test_api.py",
+        "vitest run 'src/**/components/*.{spec,test}.tsx'",
+        "vitest run --config=packages/frontend/vitest.config.ts",
+        "vitest run --project=application-integration-tests",
+        "cargo test -p workspace-configuration-parser --lib",
+        "cargo test --test integration_tests test_deserialization_of_custom_validators",
+        "cargo test parser::tests::test_validation_errors_are_reported",
+        "cargo test --features=serde,async-runtime,experimental-validation",
+        "cargo test --manifest-path=crates/parser/Cargo.toml",
+        "go test ./internal/validation/... -count=1",
+        "go test -run TestParseConfigurationWithDefaultValues ./...",
+        "go test -run TestValidateHTTPResponseWithUTF8Encoding ./...",
+        "go test example.invalid/widgets/internal/validators",
+        "npm test --workspace=@example/widget-validators",
+        "npm test -- --testPathPattern=src/validators/.*test.ts",
+        "npm run test:integration -- --coverageDirectory=build/reports/coverage",
+        "dotnet test tests/Example.Validation.Tests/Example.Validation.Tests.csproj",
+        "dotnet test --filter FullyQualifiedName~Example.Tests.ConfigurationValidation",
+        "./gradlew :app:testDebugUnitTest --tests 'example.validation.ValidatorTest.*'",
+        "gradle test --tests ValidateConfigurationWithDefaultOptions",
+        "packages/integration-tests/validation_suite",
+    ];
+    let rejected = [
+        "EXAMPLE=demo pytest tests/test_validators.py",
+        "cd tests && export EXAMPLE=demo && pytest",
+        "env example='two words' cargo test",
+        "pytest --token demo",
+        "pytest --password=tests/test_validators.py",
+        "vitest run --key=demo",
+        "npm test -- --api-key demo",
+        "go test --access-token=demo",
+        "pytest --url=https://user:demo@example.invalid/tests",
+        "pytest https://user@example.invalid/tests/test_validators.py",
+        "pytest --header 'Authorization: Bearer demo'",
+        "pytest 'Bearer demo'",
+        "pytest --arg=eyJfakeHeader.eyJfakePayload.fakeSignature",
+        "pytest 0123456789abcdef0123456789abcdef",
+        "pytest --arg=AbCdEfGhIjKlMnOpQrStUvWxYz012345",
+        "pytest --arg=abcdefghijklmnopqrstuvwxyz012345",
+        "pytest --arg=AbCdEfGhIjKlMnOpQrStUvWxYzAaBbCc",
+        "pytest --arg=AbCdEfGhIjKlMnOp/QrStUvWxYz+0123==",
+        "pytest AbCdEfGhIjKlMnOp_QrStUvWxYz-0123",
+        "pytest --url=https://example.invalid/path?token=demo",
+        "pytest https://example.invalid/path?mode=test&api_key=demo",
+        "pytest https://example.invalid/path?signature=demo",
+        "pytest https://example.invalid/path?authorization=demo",
+        "pytest dir/ghp_ExampleOnlyExampleOnly",
+        "pytest --input=dir/github_pat_ExampleOnlyExampleOnly.txt",
+        "pytest ./fixtures/sk-test-ExampleOnlyExampleOnly",
+        "pytest ./fixtures/glpat-ExampleOnlyExampleOnly",
+        "pytest https://example.invalid/xoxb-0000000000-example",
+        "pytest tests/0123456789abcdef0123456789abcdef/test_x.py",
+    ];
+    for command in accepted {
+        assert!(!sensitive_command(command), "rejected {command}");
+    }
+    for command in rejected {
+        assert!(sensitive_command(command), "accepted {command}");
+    }
+}
+
+#[test]
 fn command_history_excludes_assignments_and_credential_arguments() {
     for command in [
         "FOO=a cargo test",

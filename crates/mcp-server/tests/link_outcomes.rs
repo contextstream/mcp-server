@@ -257,6 +257,7 @@ fn init_acme_remote_repo(path: &Path) {
 
 fn save_credentials(home: &Path, api_url: &str, key: &str) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"))
+        .current_dir(home)
         .args(["configure", "--api-key-stdin"])
         .env("CONTEXTSTREAM_WATCH", "0")
         .env("HOME", home)
@@ -286,7 +287,7 @@ async fn link_unknown_project_id_fails_nonzero_and_preserves_existing_link() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let linked_repo = temp.path().join("acme-service");
-    let unlinked_dir = temp.path().join("plain-unlinked");
+    let unlinked_dir = home.join("plain-unlinked");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&linked_repo).unwrap();
     std::fs::create_dir_all(&unlinked_dir).unwrap();
@@ -435,12 +436,20 @@ async fn link_project_id_and_fix_report_healthy_post_repair_status_in_text_and_j
 
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
-    let plain_a = temp.path().join("unlinked-plain-a");
-    let plain_b = temp.path().join("unlinked-plain-b");
+    // Outside Git, link searches ancestors up to the subprocess's HOME.
+    // Keep the plain folders inside that boundary even with a custom TMPDIR.
+    let plain_a = home.join("unlinked-plain-a");
+    let plain_b = home.join("unlinked-plain-b");
     let clone2 = temp.path().join("clone2");
     for dir in [&home, &plain_a, &plain_b, &clone2] {
         std::fs::create_dir_all(dir).unwrap();
     }
+    // A surrounding Git checkout would also redirect a plain folder's link.
+    assert!(mcp_session::checkout_repository_layout(&home).is_none());
+    let parent_config = temp.path().join(".contextstream/config.json");
+    let original = json!({"project_id": UNKNOWN_PROJECT_ID}).to_string();
+    std::fs::create_dir(parent_config.parent().unwrap()).unwrap();
+    std::fs::write(&parent_config, &original).unwrap();
     init_acme_remote_repo(&clone2);
 
     let h = home.clone();
@@ -530,6 +539,10 @@ async fn link_project_id_and_fix_report_healthy_post_repair_status_in_text_and_j
         json_b[0]["relinked_to"]["project_id"], PROJECT_ACME_ID,
         "{json_b:#}"
     );
+    for dir in [&plain_a, &plain_b] {
+        assert!(dir.join(".contextstream/config.json").is_file());
+    }
+    assert_eq!(std::fs::read_to_string(parent_config).unwrap(), original);
 
     // Case B: `link --fix` on an unlinked second clone with matching Git remote.
     let c_home = home.clone();

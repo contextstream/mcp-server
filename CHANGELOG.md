@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.169
 
 - **A remote check you have run before can go straight to the hosted runner on a session grant, without asking the API.** Until now every hosted check asked the API for a one-call token, and the runner asked the API again before it ran the call. With a session grant the API answers once for a session, and the runner checks the grant by itself.
   - `contextstream-mcp run` (which Claude Code's managed Bash hook uses for every remote check) and the local MCP server's `check` tool both use it. A check goes on a session when two things are on hand: the grant of the workspace the check is made in, and what the API made of the same call before (the same caller, command and arguments, workspace, folder and checkout). Otherwise it runs as before, with a token and a connection of its own, and what the API makes of the call is kept for 15 minutes.

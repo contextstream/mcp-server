@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.170
+
+- **Find Decision Tables and saved questions by asking for a rubric in a skill. Preview the columns before starting a run.** A search of the tool catalogue for "decision tables", or for using a saved question as a rubric in a skill, now leads to the `questions` tool, whose title and description name Decision Tables first.
+  - `questions(action="tables")` lists the workspace's Decision Tables; `list` lists its saved questions. A table holds the rows and a question defines the fixed answers. Listing a table never starts a run.
+  - The answer of `tables` no longer gives a ready `run` call. It points to `list` for an active question and to `describe` with `source: {kind: "table", table_id}`, which previews how the table's columns map to the question before anything is scored, and it says that a new run spends credits and needs the person's confirmation. `limit` and `archived` apply to `tables` as they do to `list`.
+  - When a workspace has no table, the answer says where to make one and that a skill can also use rows directly with a saved question. When it has no saved question, the answer points to the starter templates and says nothing has been scored.
+  - Nothing changes in who is offered the tool: it is listed for the same workspaces as before, and only after a workspace is chosen.
+
 ## 1.0.169
 
 - **A remote check you have run before can go straight to the hosted runner on a session grant, without asking the API.** Until now every hosted check asked the API for a one-call token, and the runner asked the API again before it ran the call. With a session grant the API answers once for a session, and the runner checks the grant by itself.

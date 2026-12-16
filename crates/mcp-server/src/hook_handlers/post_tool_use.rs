@@ -1160,7 +1160,11 @@ pub async fn handle() -> Result<()> {
 
     let absolute_paths = edited_paths(&cwd, &tool_name, &input, &tool_input);
     if !absolute_paths.is_empty() && tool_call_succeeded(&tool_response) {
-        super::speculative::maybe_spawn(&cwd, &absolute_paths);
+        super::speculative::maybe_spawn(
+            &cwd,
+            &absolute_paths,
+            super::common::host_session_key(&input),
+        );
     }
 
     // Disabling file indexing must not disable initialization receipts while

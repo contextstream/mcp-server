@@ -45,6 +45,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+pub mod run_ahead;
+
 /// How long a listing waits for the caller's definitions.
 pub const LISTING_BUDGET: Duration = Duration::from_millis(2500);
 /// How long the check after a tool call waits for them.
@@ -1226,15 +1228,12 @@ async fn run_as(
                 Err(refusal) => return refusal,
             };
         }
-        let workspace_id = workspace_of(client, session).await;
-        let project_id = project_of(client, session).await;
         let (ran, unmade) = run_stream(
             &tool.name,
             &data,
             snapshot.as_ref(),
             client,
-            workspace_id.as_deref(),
-            project_id.as_deref(),
+            session,
             || async {
                 call_api_with_trace(
                     client,
@@ -1287,41 +1286,6 @@ async fn run_as(
             Err(refusal) => return refusal,
         };
     }
-    if let (Some(snapshot), Some(command)) = (&snapshot, arguments["command"].as_str()) {
-        let config = client.config().await;
-        if tool.name == "check"
-            && !config.is_http_transport
-            && arguments["speculative"] != true
-            && arguments["prepare"] != true
-        {
-            if let Some(key) = config.api_key.as_deref() {
-                let identity = command_hints::local_identity(key);
-                let enabled = speculative_opt_in(&identity, &config.api_url);
-                if enabled {
-                    let repo = prepare_repo_key(&snapshot.repo_name, &snapshot.origin_sha256);
-                    if let Some(path) = command_hints::speculative_path(
-                        "recent",
-                        &[&identity, &config.api_url, &repo],
-                    ) {
-                        let digest = command_hints::command_digest(
-                            arguments["cwd"].as_str().unwrap_or(""),
-                            command,
-                        );
-                        let _ = command_hints::update_speculative_state(
-                            &path,
-                            |recent: &mut Vec<String>| {
-                                recent.retain(|entry| entry != &digest);
-                                recent.insert(0, digest);
-                                recent.truncate(5);
-                            },
-                        );
-                    }
-                }
-            }
-        }
-    }
-    let workspace_id = workspace_of(client, session).await;
-    let project_id = project_of(client, session).await;
     let mut result = match tool.transport {
         Transport::Api => result_from(&tool.name, &data, String::new()),
         Transport::Stream => match match on_session {
@@ -1332,8 +1296,7 @@ async fn run_as(
                     &data,
                     snapshot.as_ref(),
                     client,
-                    workspace_id.as_deref(),
-                    project_id.as_deref(),
+                    session,
                     || async {
                         call_api_with_trace(
                             client,
@@ -1386,6 +1349,19 @@ pub struct StreamCall<'a> {
     pub command: &'a str,
     /// The folder it is run from, inside the repository.
     pub cwd: &'a str,
+    defer_pack: bool,
+}
+
+impl StreamCall<'_> {
+    async fn initial_pack(&self, snapshot: &CheckoutSnapshot) -> Result<Vec<u8>, SnapshotError> {
+        // A data frame is mandatory even when the hook already offered this tree.
+        // Keep the full snapshot alive for any missing blobs the machine requests.
+        if self.defer_pack {
+            Ok(Vec::new())
+        } else {
+            snapshot.initial_pack().await
+        }
+    }
 }
 
 /// Read the stream out of an API answer, or say how the answer is wrong.
@@ -1400,6 +1376,7 @@ pub fn stream_call(data: &Value) -> Result<StreamCall<'_>, String> {
         return Err("the API described no run for this call".to_string());
     };
     Ok(StreamCall {
+        defer_pack: false,
         url,
         token,
         protocol: stream.get("protocol").and_then(Value::as_str),
@@ -1433,14 +1410,14 @@ pub async fn drive_stream(
     let hello = hello_of(call, snapshot, delivery)?;
     let deadline = frames::deadline_of(call.request);
     let outcome = async {
-        let (socket, pack, environment) = tokio::join!(
+        let mut described = None;
+        let (socket, pack, hello) = tokio::join!(
             frames::connect(call.url, call.token),
             snapshot.initial_pack(),
-            environment::describe(call.request, &snapshot.root)
+            describe_hello(call, snapshot, hello, &mut described)
         );
         let socket = socket?;
         let pack = pack.map_err(|e| ExchangeError::Snapshot(e.to_string()))?;
-        let hello = frames::with_environment(hello, environment);
         frames::exchange_with_pack(socket, &hello, pack, snapshot, deadline, events).await
     }
     .await;
@@ -1472,6 +1449,25 @@ fn hello_of(
 ) -> Result<Value, String> {
     let env = frames::forwarded_env(call.request, |variable| std::env::var(variable).ok());
     frames::hello(call.request, snapshot.request_fields(), env, delivery)
+}
+
+/// Finish the same hello for a background check, a call token or a session grant.
+/// Keep the environment (including the CPU count) across reconnects of this run.
+async fn describe_hello(
+    call: &StreamCall<'_>,
+    snapshot: &CheckoutSnapshot,
+    hello: Value,
+    described: &mut Option<Option<Value>>,
+) -> Value {
+    let environment = match described {
+        Some(known) => known.clone(),
+        None => {
+            let current = environment::describe(call.request, &snapshot.root).await;
+            *described = Some(current.clone());
+            current
+        }
+    };
+    frames::with_environment(hello, environment)
 }
 
 /// When a call comes back for a run whose stream broke, counted from the
@@ -1774,22 +1770,13 @@ async fn one_call(
         return session_call(call, hello, snapshot, events, run, described).await;
     }
     let deadline = frames::deadline_of(call.request);
-    let known = described.clone();
-    let describe = async {
-        match known {
-            Some(environment) => environment,
-            None => environment::describe(call.request, &snapshot.root).await,
-        }
-    };
-    let (socket, pack, environment) = tokio::join!(
+    let (socket, pack, hello) = tokio::join!(
         frames::connect(call.url, call.token),
-        snapshot.initial_pack(),
-        describe
+        call.initial_pack(snapshot),
+        describe_hello(call, snapshot, hello, described)
     );
-    *described = Some(environment.clone());
     let socket = socket?;
     let pack = pack.map_err(|e| ExchangeError::Snapshot(e.to_string()))?;
-    let hello = frames::with_environment(hello, environment);
     frames::exchange_run(
         socket,
         &hello,
@@ -1824,22 +1811,14 @@ async fn session_call(
     described: &mut Option<Option<Value>>,
 ) -> Result<Value, ExchangeError> {
     let deadline = frames::deadline_of(call.request);
-    let known = described.clone();
-    let describe = async {
-        match known {
-            Some(environment) => environment,
-            None => environment::describe(call.request, &snapshot.root).await,
-        }
-    };
     let sessions = grant_session::Sessions::global();
     let grants = grant_session::Grants::global();
     let key = format!("{}\0{}", call.url, repo_key_in(call.request));
-    let (opened, pack, environment) = tokio::join!(
+    let (opened, pack, hello) = tokio::join!(
         sessions.open(&key, call.url, call.token),
-        snapshot.initial_pack(),
-        describe
+        call.initial_pack(snapshot),
+        describe_hello(call, snapshot, hello, described)
     );
-    *described = Some(environment.clone());
     let (socket, stream) = match opened {
         Ok(opened) => opened,
         Err(why) => {
@@ -1848,7 +1827,6 @@ async fn session_call(
         }
     };
     let pack = pack.map_err(|e| ExchangeError::Snapshot(e.to_string()))?;
-    let hello = frames::with_environment(hello, environment);
     let outcome = frames::exchange_run(
         socket,
         &hello,
@@ -2203,15 +2181,14 @@ async fn run_stream<F, Fut>(
     data: &Value,
     snapshot: Option<&CheckoutSnapshot>,
     client: &ContextStreamClient,
-    workspace_id: Option<&str>,
-    project_id: Option<&str>,
+    session: &SessionManager,
     call_again: F,
 ) -> (Streamed, Option<Unmade>)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<Value, String>>,
 {
-    let call = match stream_call(data) {
+    let mut call = match stream_call(data) {
         Ok(call) => call,
         Err(message) => {
             let result = ToolResult::error(format!("{name}: {message}"));
@@ -2224,6 +2201,9 @@ where
         ));
         return (Streamed::NotRun(result), None);
     };
+    let workspace_id = workspace_of(client, session).await;
+    let project_id = project_of(client, session).await;
+    call.note_check(name, client, session, snapshot).await;
     let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
     // The service's heartbeats keep the caller's own clock from running out
     // (clients that reset their timeout on progress). Plain heartbeats pass on
@@ -2300,8 +2280,8 @@ where
                 enrich_frame_diagnostics(
                     client,
                     call_id_of(answered),
-                    workspace_id,
-                    project_id,
+                    workspace_id.as_deref(),
+                    project_id.as_deref(),
                     repo_key_of(answered),
                     &mut frame,
                 )
@@ -3786,7 +3766,7 @@ pub async fn fire_and_forget_prepare_with(
 const SPECULATIVE_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const SPECULATIVE_STREAM_TIMEOUT: Duration = Duration::from_secs(120);
 pub fn speculative_opt_in(identity: &str, api_url: &str) -> bool {
-    if command_hints::switched_off(std::env::var(ENV_SWITCH).ok().as_deref()) {
+    if command_hints::off_in_env() || local_speculative_override() == Some(false) {
         return false;
     }
     let Some(cache) = command_hints::read(identity, api_url) else {
@@ -3836,7 +3816,7 @@ pub async fn run_speculative_check_with_snapshot(
     credit_limit: u32,
 ) -> SpeculativeCallStatus {
     let mut arguments = serde_json::json!({
-        "command": command.trim(),
+        "command": command,
         "speculative": true,
         "speculative_credit_limit": credit_limit,
         "wait_seconds": 1,
@@ -3844,9 +3824,8 @@ pub async fn run_speculative_check_with_snapshot(
     if local_speculative_override() == Some(true) {
         arguments["speculative_local_opt_in"] = Value::Bool(true);
     }
-    let norm_cwd = cwd_rel.trim().trim_matches('/');
-    if !norm_cwd.is_empty() {
-        arguments["cwd"] = Value::String(norm_cwd.to_string());
+    if !cwd_rel.is_empty() {
+        arguments["cwd"] = Value::String(cwd_rel.to_string());
     }
     let mut body = serde_json::json!({
         "arguments": arguments,
@@ -3886,7 +3865,11 @@ pub async fn run_speculative_check_with_snapshot(
     let Ok(call) = stream_call(&answer.data) else {
         return SpeculativeCallStatus::NotStarted;
     };
-    if !answer.is_success() || call.request["speculative"] != true {
+    if !answer.is_success()
+        || call.request["speculative"] != true
+        || call.command != command
+        || call.cwd != cwd_rel
+    {
         return SpeculativeCallStatus::NotStarted;
     }
     let (events, _inbox) = tokio::sync::mpsc::unbounded_channel();

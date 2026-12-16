@@ -424,7 +424,7 @@ pub fn read(identity: &str, api_url: &str) -> Option<Cache> {
     Some(cache)
 }
 
-/// Per-account hook files contain only digests, counters and Git object identities.
+/// Scope the hook files by digest. The private checks file also holds command text and cwd.
 pub fn speculative_path(kind: &str, scope: &[&str]) -> Option<std::path::PathBuf> {
     let digest = hex::encode(Sha256::digest(scope.join("\0")));
     dirs::home_dir().map(|dir| {

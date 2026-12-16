@@ -30,6 +30,9 @@ const CALL: &str = "/api/v1/mcp/hosted-tools/check/call";
 const CALL_ID: &str = "22222222-2222-4222-8222-222222222222";
 const COMMAND: &str = "printf local-output && exit 7";
 
+#[path = "hosted_run/run_ahead.rs"]
+mod run_ahead;
+
 struct Cli {
     url: String,
     home: tempfile::TempDir,
@@ -1077,6 +1080,8 @@ enum Act {
     /// The first answer to a call that comes back for its run: joined, from the bytes its
     /// hello says it holds.
     Joined,
+    /// Ask for an overlay blob when the initial pack was empty.
+    NeedOverlay,
     /// End the connection with no closing frame.
     Cut,
 }
@@ -1115,6 +1120,7 @@ fn held(acts: &[Act]) -> u64 {
 #[derive(Debug, Clone, Default)]
 struct Opened {
     hello: Value,
+    pack_bytes: usize,
     /// The code and word of the closing frame the client ended the socket with.
     closed: Option<(u16, String)>,
     /// The worker read the end of the socket: what it saw of it is complete.
@@ -1170,6 +1176,7 @@ async fn scripted_worker(scripts: Vec<Vec<Act>>) -> (String, Arc<Mutex<Vec<Opene
                     let mut log = log.lock().unwrap();
                     log.push(Opened {
                         hello: hello.clone(),
+                        pack_bytes: received[1].1.len(),
                         closed: None,
                         ended: false,
                     });
@@ -1187,6 +1194,29 @@ async fn scripted_worker(scripts: Vec<Vec<Act>>) -> (String, Arc<Mutex<Vec<Opene
                             .to_string()
                             .as_bytes(),
                         ),
+                        Act::NeedOverlay => {
+                            let need = json!({"type": "need", "blobs": [hello["overlay"][0][1]]});
+                            socket
+                                .send(Message::binary(encode_frame(
+                                    b'J',
+                                    need.to_string().as_bytes(),
+                                )))
+                                .await
+                                .unwrap();
+                            loop {
+                                let Message::Binary(bytes) = socket.next().await.unwrap().unwrap()
+                                else {
+                                    panic!("expected a pack");
+                                };
+                                buffer.push(&bytes);
+                                if let Some((kind, pack)) = buffer.next_frame().unwrap() {
+                                    assert_eq!(kind, b'D');
+                                    assert!(pack.starts_with(b"PACK"));
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
                         Act::Cut => return,
                     };
                     let _ = socket.send(Message::binary(bytes)).await;

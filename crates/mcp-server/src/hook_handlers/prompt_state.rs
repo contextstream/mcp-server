@@ -418,6 +418,8 @@ pub(super) struct SpeculativeEdit {
     pub repo_key: String,
     pub target_tree: String,
     pub last_checked_tree: String,
+    #[serde(default)]
+    pub last_checked_command: String,
     pub claimed: bool,
 }
 

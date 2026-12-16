@@ -768,7 +768,7 @@ async fn try_remote_inner(
                 write_stderr_line(&format!("contextstream: remote call {id}"));
             }
         }
-        let call = match stream_call(&data) {
+        let mut call = match stream_call(&data) {
             Ok(call) => call,
             Err(message) => return Remote::Here(Some(Declined::for_now(message))),
         };
@@ -788,6 +788,8 @@ async fn try_remote_inner(
             )));
         };
 
+        call.note_check(&tool.name, &client, &session, snapshot)
+            .await;
         let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
         let writer = async {
             let mut wrote = false;

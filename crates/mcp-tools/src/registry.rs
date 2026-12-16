@@ -2915,6 +2915,10 @@ fn discovery_hints(name: &str, metadata: &ToolMetadata) -> DiscoveryHints {
         },
         "questions" => DiscoveryHints {
             aliases: &[
+                "decision tables",
+                "decision table",
+                "rubric",
+                "saved rubric",
                 "saved questions",
                 "saved question",
                 "ask about every row",
@@ -2930,10 +2934,12 @@ fn discovery_hints(name: &str, metadata: &ToolMetadata) -> DiscoveryHints {
                 "check requirements against a document",
                 "nightly watch",
             ],
-            tags: &["questions", "lists", "rows", "answers", "review", "runs"],
+            tags: &["questions", "tables", "rubrics", "lists", "rows", "answers", "review", "runs"],
             when_to_use: "Ask a saved question with fixed answers about every row of a list (leads, tickets, Jira issues, your own mail, contracts): find or save one, label rows with the person's answers, try it, activate it, run it on a list or answer one row, check a list of requirements against a document, read which rows are Sure and which a person checks, export a run as a CSV, write its answers back to a Google Sheet, an Excel workbook or an audience, and read the nightly watch's checks of its answers.",
             avoid_when: "Do not use for questions about the codebase or memory (search, answer, memory), or to label rows with your own guesses: labels are the person's answers.",
             examples: &[
+                "use my saved question as a rubric in a skill",
+                "list decision tables in this workspace",
                 "which saved questions does this workspace have",
                 "run the lead fit question on this CSV",
                 "show the rows of that run a person needs to check",
@@ -3202,7 +3208,7 @@ const CONSOLIDATED_TOOLS: &[&str] = &[
     "coordination",
     // Live run progress (report, get, list).
     "progress",
-    // Saved questions (list, templates, get, create, version, label, sample,
+    // Saved questions (list, templates, tables, get, create, version, label, sample,
     // try, activate, describe, run, status, results, export, answer, cancel,
     // resume, write_back, watch, checks, take_check): the hosted gateway
     // serves it as stdio does.

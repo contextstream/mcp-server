@@ -184,6 +184,8 @@ fn the_tool_is_listed_with_its_actions_and_a_portable_description() {
     let tool = QuestionsTool::new(client, session, Arc::new(QuestionsGate::new()));
     let metadata = tool.metadata();
     assert_eq!(metadata.name, TOOL_NAME);
+    assert!(metadata.title.contains("Decision Tables"));
+    assert!(metadata.description.contains("rubric"));
     assert!(!metadata.annotations.destructive);
     assert!(!metadata.annotations.read_only);
     assert!(metadata.annotations.requires_confirmation);
@@ -195,6 +197,15 @@ fn the_tool_is_listed_with_its_actions_and_a_portable_description() {
     let schema = tool.input_schema();
     assert_eq!(schema["properties"]["action"]["enum"], json!(VALID_ACTIONS));
     assert_eq!(schema["required"], json!(["action"]));
+    let properties = &schema["properties"];
+    assert!(properties["source"]["description"]
+        .as_str()
+        .unwrap()
+        .contains("table_id"));
+    assert!(properties["question_id"]["description"]
+        .as_str()
+        .unwrap()
+        .contains("but tables"));
     assert_eq!(
         schema["properties"]["which"]["enum"],
         json!(["all", "check", "sure"])
@@ -1129,7 +1140,10 @@ async fn a_workspace_given_wins_over_the_sessions() {
         only(&api).target,
         format!("/api/v1/questions?workspace_id={other}")
     );
-    assert!(text_of(&result).contains("No saved questions here"));
+    let text = text_of(&result);
+    assert!(text.contains("No saved questions here"));
+    assert!(text.contains(r#"questions(action="templates")"#));
+    assert!(!text.contains(r#"action="create""#));
 }
 
 // ============================================================================
@@ -2566,6 +2580,39 @@ async fn only_not_switched_on_takes_the_tool_out() {
 // ============================================================================
 // Decision tables
 // ============================================================================
+
+#[tokio::test]
+async fn a_table_without_questions_guides_a_skill_to_read_before_spending() {
+    let f = Fixture::new();
+    let data = json!({"tables": [{"id": Uuid::new_v4(), "name": "Issues", "row_count": 2, "question_count": 0}]});
+    let api = Api::start(vec![(
+        "GET /api/v1/decision-tables",
+        200,
+        envelope(data.clone()),
+    )])
+    .await;
+    let result = f
+        .tool(&api)
+        .execute(json!({"action": "tables"}))
+        .await
+        .unwrap();
+    assert_eq!(only(&api).method, "GET");
+    assert_eq!(result.structured_content.as_ref(), Some(&data));
+    let text = text_of(&result);
+    for hint in [
+        "No questions attached",
+        r#"questions(action="list")"#,
+        r#"questions(action="describe""#,
+        r#"source={"kind": "table""#,
+        "credits",
+    ] {
+        assert!(text.contains(hint), "{hint}: {text}");
+    }
+    assert!(!text.contains(r#"action="run""#));
+    assert!(!text.contains("No saved questions"));
+    assert!(!tables_text(&json!({"tables": [{"id":"a"}]})).contains("No questions attached"));
+    assert!(!tables_text(&json!({"tables":[{"archived":true}]})).contains("describe"));
+}
 
 #[tokio::test]
 async fn tables_lists_the_workspaces_decision_tables_and_how_to_run_over_one() {

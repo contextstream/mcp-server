@@ -108,7 +108,7 @@ const EXPORT_ROWS_SHOWN: usize = 50;
 const EXPORT_CHARS_SHOWN: usize = 16_000;
 
 /// Routing summary advertised as the tool description (<= 1024 chars).
-pub(crate) const TOOL_DESCRIPTION: &str = "Saved questions: a question with fixed answers, asked about every row of a list (leads, tickets, contracts). Each row gets an answer, Sure or Check; a person settles Check rows.\n\nFind one (list, get) or save one (create, from a spec or a starter template: templates; version for a change). Make it ready: label rows with the person's answers (sample picks rows to ask about), try it, then activate the ready version. An active question runs on a list or a decision table (tables) (run, with document for a requirement check; describe shows columns) or answers one row (answer). Follow a run with status, read its rows with results (which=check: decisions and Sure spot checks) or as a CSV (export), cancel or resume it, and write_back its answers to the sheet, workbook or audience it read. Nightly watch: watch, checks, take_check (when the person says so).\n\nworkspace_id defaults to the session's. When a call says saved questions are not switched on here, stop and tell the person. Full reference: the `action` parameter.";
+pub(crate) const TOOL_DESCRIPTION: &str = "Decision Tables and saved questions. Use an active question as a rubric in a skill. Find tables with questions(action=\"tables\") and saved questions with list. A table holds the rows. A question defines the fixed answers. Inspect it with get and preview columns with describe.\n\nTo save a new question, use create with a spec or starter template (templates). For changes use version. Label sample rows with the person's answers, try, then activate a ready version. With confirmation, run on a table or list (document for a requirement check), or answer one row. A run spends credits. Follow with status, results (which=check for decisions and Sure spot checks), export CSV, cancel, resume or write_back. A person settles Check rows. Nightly watch, checks and take_check (when requested).\n\nworkspace_id defaults to the session's. If unavailable, stop and tell the person. See action for the full reference.";
 
 /// Complete tool reference, advertised on the `action` parameter; see
 /// [`crate::schema::with_full_reference`].
@@ -656,7 +656,7 @@ impl ToolHandler for QuestionsTool {
         static METADATA: OnceLock<ToolMetadata> = OnceLock::new();
         METADATA.get_or_init(|| ToolMetadata {
             name: TOOL_NAME.to_string(),
-            title: "Saved Questions".to_string(),
+            title: "Decision Tables and Saved Questions".to_string(),
             description: TOOL_DESCRIPTION.to_string(),
             category: ToolCategory::Ai,
             // Saves questions, labels and runs that spend credits, so a person
@@ -669,11 +669,11 @@ impl ToolHandler for QuestionsTool {
 
     fn input_schema(&self) -> Value {
         SchemaBuilder::new()
-            .description("Saved questions asked about every row of a list")
+            .description("Decision Tables and saved questions for scoring rows")
             .string_enum(
                 "action",
                 &crate::schema::with_full_reference(
-                    "What to do: list, templates, get, create, version, label, sample, try, activate, describe, run, status, results, export, answer, cancel, resume, write_back, watch, checks or take_check",
+                    "Find Decision Tables with tables and saved rubrics with list. Preview with describe before starting a run.",
                     TOOL_REFERENCE,
                 ),
                 VALID_ACTIONS,
@@ -681,7 +681,7 @@ impl ToolHandler for QuestionsTool {
             )
             .uuid(
                 "question_id",
-                "The saved question (list shows ids); every action but list, templates, create and watch",
+                "The saved question (list shows ids); every action but tables, list, templates, create and watch",
                 false,
             )
             .uuid(
@@ -738,7 +738,7 @@ impl ToolHandler for QuestionsTool {
             .integer("pick", "sample: how many rows to offer (default 25)", false)
             .object(
                 "source",
-                "describe, run: the list, {kind: rows|csv|audience|sheet|excel|notion|linear|issues|jira|mail, ...} (see action); mail is your own, and a run over it yours alone",
+                "describe, run: {kind: table, table_id} from tables, or {kind: rows|csv|audience|sheet|excel|notion|linear|issues|jira|mail, ...} (see action). A mail run is yours alone.",
                 false,
             )
             .object(
@@ -770,12 +770,12 @@ impl ToolHandler for QuestionsTool {
             )
             .integer(
                 "limit",
-                "list, results: how many (results default 25)",
+                "tables, list, results: how many (results default 25)",
                 false,
             )
             .boolean(
                 "archived",
-                "list: the questions put away instead",
+                "tables, list: include archived tables or questions",
                 false,
             )
             .string(
@@ -1398,17 +1398,27 @@ fn question_line(question: &Value) -> String {
     line
 }
 
-/// The decision tables a workspace keeps, each on one line, and how to run a
-/// question over one.
+/// Listing a table never starts a run. A question may exist even when no
+/// question has run on this table, so look it up separately.
 fn tables_text(result: &Value) -> String {
     let tables = items(result, "tables");
     if tables.is_empty() {
-        return "[DECISION_TABLES] No decision tables here. A person makes one in the Decision Tables tab from a CSV file, pasted cells, a typed list, a Google Sheet or an Excel range.".to_string();
+        return r#"[DECISION_TABLES] No decision tables here. Make one in the Decision Tables tab from a CSV, pasted cells, a typed list, a Google Sheet or an Excel range. A skill can also use rows directly with a saved question. Find one with questions(action="list")."#.into();
     }
-    let mut lines = vec![format!(
-        "[DECISION_TABLES] {} table(s). Run an active question over one with questions(action=\"run\", question_id=\"<id>\", source={{\"kind\": \"table\", \"table_id\": \"<table id>\"}}, mapping={{<field>: <column>}}); its answers become that question's column of the table.",
-        tables.len()
-    )];
+    let mut lines = vec![format!("[DECISION_TABLES] {} table(s).", tables.len())];
+    // archived=true includes active tables too. Only suggest scoring current ones.
+    let mut current = tables
+        .iter()
+        .filter(|table| table["archived"] != true)
+        .peekable();
+    if current.peek().is_none() {
+        lines.push("All listed tables are archived.".into());
+    } else {
+        if current.all(|table| int_field(table, "question_count") == Some(0)) {
+            lines.push("No questions attached to the current tables shown yet.".into());
+        }
+        lines.push(r#"Find an active rubric with questions(action="list"). Preview the mapping with questions(action="describe", question_id="<id>", source={"kind": "table", "table_id": "<table id>"}). A new run spends credits. Confirm before starting it."#.into());
+    }
     lines.extend(
         tables
             .iter()
@@ -1448,7 +1458,7 @@ fn table_line(table: &Value) -> String {
 fn list_text(result: &Value) -> String {
     let questions = items(result, "questions");
     if questions.is_empty() {
-        return "[QUESTIONS] No saved questions here. Save one with questions(action=\"create\", name=\"...\", spec={...}).".to_string();
+        return r#"[QUESTIONS] No saved questions here. Browse starter rubrics with questions(action="templates") or ask the person what to check. Save one with create only when requested. Nothing has been scored."#.into();
     }
     let mut lines = vec![format!(
         "[QUESTIONS] {} saved question(s). Read one with questions(action=\"get\", question_id=\"<id>\").",

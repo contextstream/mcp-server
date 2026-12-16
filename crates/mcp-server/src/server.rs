@@ -412,6 +412,7 @@ fn contextstream_status_metadata(name: &str, title: &str, read_only: bool) -> se
         metadata["actions"] = serde_json::json!({
             "list": "Listing saved questions",
             "templates": "Listing starter questions",
+            "tables": "Listing decision tables",
             "get": "Loading a saved question",
             "create": "Saving a question to ContextStream",
             "version": "Saving a new version of a question",
@@ -4911,6 +4912,15 @@ mod tests {
         // own listing. A write that destroys nothing and asks for a person's
         // confirmation (a run spends credits).
         let registry = test_registry(Config::default());
+        for query in [
+            "decision tables",
+            "use my saved question as a rubric in this skill",
+        ] {
+            let hits = registry.search_catalog(query, None, 1);
+            assert_eq!(hits[0]["name"], "questions", "{query}: {hits:?}");
+        }
+        let decisions = registry.search_catalog("project decisions", None, 1);
+        assert_ne!(decisions[0]["name"], "questions");
         assert!(!listed_names(&contextstream_tools_list(&registry, None)).contains(&"questions"));
         let tools = tools_with_questions(&registry);
         let questions = tool_by_name(&tools, "questions");

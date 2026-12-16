@@ -9435,8 +9435,28 @@ mod tests {
                 .any(|tool| tool["name"] == "questions")
         };
 
+        // A streamable client can first list before choosing its workspace.
+        assert!(!has_questions(&list_as("questions-pilot", None).await));
         let listed = list_as("questions-pilot", Some(pilot)).await;
-        assert!(has_questions(&listed));
+        let questions = listed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "questions")
+            .expect("questions after selecting workspace");
+        assert!(questions["description"]
+            .as_str()
+            .unwrap()
+            .contains("Decision Tables"));
+        assert_eq!(
+            questions["_meta"]["contextstream"]["status"]["actions"]["tables"],
+            "Listing decision tables"
+        );
+        assert!(questions["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|action| action == "tables"));
         // Another caller, another workspace: not listed, and nothing leaks across.
         let other = list_as("questions-elsewhere", Some(elsewhere)).await;
         assert!(!has_questions(&other));

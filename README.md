@@ -186,12 +186,17 @@ If the worker declines the check, `run` runs the command on your machine for fre
   `CONTEXTSTREAM_HOSTED_TOOLS=off` to send none.
 - **Check saves in the background.** Speculative checks are off until you
   opt in. With remote checks enabled, set `CONTEXTSTREAM_SPECULATIVE_CHECKS=on`
-  for the editor hooks, or set `speculative_checks` with `enabled` in
-  `PUT /api/v1/mcp/hosted-tools/enabled` for your account. After a supported
-  edit and a pause, the hook can run up to three checks. A matching cached
-  result costs no credits. The hosted service defaults to 100 speculative
-  credits per account per hour in addition to the client's limits below.
-  Explicit checks can still run when the speculative budget is spent.
+  for the runner and editor hooks, or set `speculative_checks` with `enabled`
+  in `PUT /api/v1/mcp/hosted-tools/enabled` for your account. After 250 ms
+  without another edit, the hook can start one check, the latest eligible
+  check this session asked for in this checkout. It needs a shared session
+  ID and a changed checkout. There is no planning request. Sessions share a
+  limit of two starts per checkout in any 10 seconds. A matching explicit
+  check can join the run or use its cached result. Explicit checks remain
+  available when the speculative budget is spent.
+  [Local history](docs/data-handling.md#preparation-and-speculative-checks)
+  keeps up to three distinct commands and working directories for an hour
+  after use. Transfer hints expire after one minute.
 - **Require a passing receipt.** Workspace owners and admins can set a gate
   for pushes, pull-request creation or completion through the API.
   Gates start off.
@@ -212,7 +217,7 @@ that runs the check.
 | `CONTEXTSTREAM_QUEUE_WRAPPERS` | Unset, so no command is read as a wrapper | Comma-separated names of local queue wrappers: programs that take no options or arguments of their own, wait for a free slot on a shared machine, then run the rest of the line as the command (`queue-slot cargo test`). A check that starts with a listed wrapper that is a program on `PATH` is routed as the check alone and sent without the wrapper. When it runs locally, it runs as typed and waits for its slot. Set it where both your editor's hooks and the shell that runs the command see it (for Claude Code, the environment Claude Code starts in). Names use ASCII letters, digits, `.`, `_` and `-`; other entries are ignored. So is an entry that names `env`, `timeout`, a shell, `sudo` or another program that runs as another user, or `xargs`: none of them is a queue wrapper. The MCP `check` tool sends its command as given. |
 | `CONTEXTSTREAM_CONTRACT_CHECK` | On | `off` skips the consumer check. |
 | `CONTEXTSTREAM_SPECULATIVE_CHECKS` | Follows the account setting, which starts off | `on` opts in locally when `check` is available. `off` overrides the account setting. |
-| `CONTEXTSTREAM_SPECULATIVE_DEBOUNCE_MS` | `3000` | Milliseconds to wait after a supported edit. `0` removes the wait. |
+| `CONTEXTSTREAM_SPECULATIVE_DEBOUNCE_MS` | `250` | Milliseconds to wait after a supported edit. `0` removes the wait. |
 | `CONTEXTSTREAM_SPECULATIVE_HOURLY_CAP` | `30` | Local speculative credits per hour across repositories for the configured credential and API. `0` stops background execution. |
 | `CONTEXTSTREAM_SPECULATIVE_REPO_HOURLY_CAP` | `15` | Local speculative credits per repository per hour. `0` stops background execution. |
 | `CONTEXTSTREAM_CHECKOUT_SNAPSHOT` | Allowed when a local call needs a snapshot | `off` disables checkout snapshots for hosted checks, speculative checks and `:prepare`. |

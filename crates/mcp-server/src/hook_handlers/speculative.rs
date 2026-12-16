@@ -10,7 +10,7 @@ use mcp_client::{command_hints, ContextStreamClient};
 use mcp_session::SessionManager;
 use mcp_tools::domains::hosted_tools::run_ahead::{self, History};
 use mcp_tools::domains::hosted_tools::{
-    local_speculative_override, prepare_repo_key, run_speculative_check_with_snapshot,
+    local_speculative_override, prepare_repo_key, run_speculative_check_noting_upload,
     SpeculativeCallStatus,
 };
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,8 @@ const REPO_HOURLY_CAP_ENV: &str = "CONTEXTSTREAM_SPECULATIVE_REPO_HOURLY_CAP";
 const DEFAULT_GLOBAL_HOURLY_CAP: u32 = 30;
 const DEFAULT_REPO_HOURLY_CAP: u32 = 15;
 const DEFAULT_COOLDOWN_SECS: u64 = 300;
+const BURST_WINDOW_NS: u64 = 10_000_000_000;
+const BURST_LIMIT: usize = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SpeculativeJobPayload {
@@ -141,7 +143,7 @@ pub(crate) fn maybe_spawn(cwd: &str, edited_paths: &[String], host_session: Opti
     if cfg!(test) || !edited_paths.iter().any(|p| !is_noise_path(p)) {
         return;
     }
-    let Some(host_session) = host_session.or_else(run_ahead::host_session) else {
+    let Some(host_session) = run_ahead::host_session().or(host_session) else {
         return;
     };
     let Some(config) = speculative_config(cwd) else {
@@ -258,6 +260,21 @@ pub(crate) fn record_speculative_cooldown_at(path: &Path, now_secs: u64, retry_a
     });
 }
 
+/// Count dispatches, independently of how soon the credits are refunded.
+/// All sessions in this checkout share one rolling window.
+fn claim_start(path: &Path, clock: impl FnOnce() -> u64) -> bool {
+    command_hints::update_speculative_state(path, |starts: &mut Vec<u64>| {
+        let now = clock();
+        starts.retain(|&at| now.saturating_sub(at) < BURST_WINDOW_NS);
+        if starts.len() >= BURST_LIMIT {
+            return false;
+        }
+        starts.push(now);
+        true
+    })
+    .unwrap_or(false)
+}
+
 pub(crate) async fn run_speculative_job_with(
     client: &ContextStreamClient,
     session: &SessionManager,
@@ -312,6 +329,19 @@ pub(crate) async fn run_speculative_job_with(
     let Ok(snapshot) = start.complete().await else {
         return 0;
     };
+    let mut changes = snapshot
+        .overlay
+        .iter()
+        .map(|entry| &entry.path)
+        .chain(snapshot.deletes.iter());
+    if !changes.any(|path| !snapshot.withheld.iter().any(|hidden| hidden.path == *path)) {
+        return 0;
+    }
+    let Some(starts) =
+        command_hints::speculative_path("starts", &[&snapshot.root.to_string_lossy()])
+    else {
+        return 0;
+    };
     let repo_key = prepare_repo_key(&snapshot.repo_name, &snapshot.origin_sha256);
     let digest = command_hints::command_digest(&check.cwd, &check.command);
     let claimed = command_hints::update_speculative_state(
@@ -345,33 +375,55 @@ pub(crate) async fn run_speculative_job_with(
     else {
         return 0;
     };
-    if !current() || !history.offer(&check, &snapshot.target_tree) {
+    if !current() || !history.clear_offer(&check) || !claim_start(&starts, now_unix_nanos) {
         refund(credit_path, &repo_key, now_s, reserved);
         return 0;
     }
-    match run_speculative_check_with_snapshot(
+    let status = run_speculative_check_noting_upload(
         client,
         session,
         &snapshot,
         &check.cwd,
         &check.command,
         reserved,
+        || {
+            if current() {
+                history.offer(&check, &snapshot.target_tree, payload.edit_ns);
+            }
+        },
     )
-    .await
-    {
-        SpeculativeCallStatus::Completed { ran, exit, credits } => {
+    .await;
+    if !matches!(
+        status,
+        SpeculativeCallStatus::Completed {
+            ran: true,
+            exit: Some(0),
+            ..
+        }
+    ) {
+        history.withdraw_offer(payload.edit_ns).await;
+    }
+    match status {
+        SpeculativeCallStatus::Completed {
+            ran: true,
+            exit,
+            credits,
+        } => {
             refund(
                 credit_path,
                 &repo_key,
                 now_s,
                 reserved.saturating_sub(credits),
             );
-            if !ran || exit.is_none_or(|e| matches!(e, 75 | 124 | 126 | 127 | 134 | 137)) {
+            if exit.is_none_or(|e| matches!(e, 75 | 124 | 126 | 127 | 134 | 137)) {
                 return 0;
             }
         }
-        SpeculativeCallStatus::RateLimited { .. } => {
-            record_speculative_cooldown_at(credit_path, now_s, DEFAULT_COOLDOWN_SECS);
+        // A machine that declines background work needs no further calls
+        // during the cooldown. Explicit checks have their own budget.
+        SpeculativeCallStatus::Completed { ran: false, .. }
+        | SpeculativeCallStatus::RateLimited { .. } => {
+            record_speculative_cooldown_at(credit_path, now_unix_secs(), DEFAULT_COOLDOWN_SECS);
             refund(credit_path, &repo_key, now_s, reserved);
             return 0;
         }
@@ -519,6 +571,19 @@ mod tests {
         cache.speculative_checks = Some(true);
         assert!(may_schedule(None, Some(&cache)));
         assert!(!may_schedule(Some(false), Some(&cache)));
+    }
+
+    #[test]
+    fn start_limit_rolls_forward_one_dispatch_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("starts.json");
+        let start = |millis: u64| claim_start(&path, || millis * 1_000_000);
+        assert!(start(9_900));
+        assert!(start(10_250));
+        assert!(!start(19_899));
+        assert!(start(19_900));
+        assert!(!start(20_249));
+        assert!(start(20_250));
     }
 
     #[test]

@@ -1080,6 +1080,8 @@ enum Act {
     /// The first answer to a call that comes back for its run: joined, from the bytes its
     /// hello says it holds.
     Joined,
+    /// Keep the check running while another call opens.
+    Wait(std::sync::Arc<tokio::sync::Notify>),
     /// Ask for an overlay blob when the initial pack was empty.
     NeedOverlay,
     /// End the connection with no closing frame.
@@ -1194,6 +1196,10 @@ async fn scripted_worker(scripts: Vec<Vec<Act>>) -> (String, Arc<Mutex<Vec<Opene
                             .to_string()
                             .as_bytes(),
                         ),
+                        Act::Wait(release) => {
+                            release.notified().await;
+                            continue;
+                        }
                         Act::NeedOverlay => {
                             let need = json!({"type": "need", "blobs": [hello["overlay"][0][1]]});
                             socket

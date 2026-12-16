@@ -91,6 +91,8 @@ pub struct HostedTool {
     pub attachments: Vec<Attachment>,
     /// The shell commands the tool says it takes, when it says.
     pub command_hints: Option<Hints>,
+    /// Account setting from the same catalog that supplied the tool.
+    pub speculative_checks: Option<bool>,
 }
 
 /// Something a call carries beyond its arguments.
@@ -132,6 +134,7 @@ fn valid_name(name: &str) -> bool {
 /// valid name, a description and an object input schema, or with a transport
 /// this client doesn't know, is left out, as is a repeated name.
 pub fn parse_catalog(data: &Value) -> Vec<HostedTool> {
+    let speculative_checks = parse_speculative_checks(data);
     let mut tools: Vec<HostedTool> = Vec::new();
     for item in data
         .get("tools")
@@ -197,6 +200,7 @@ pub fn parse_catalog(data: &Value) -> Vec<HostedTool> {
                 })
                 .collect(),
             command_hints: Hints::from_definition(item),
+            speculative_checks,
         });
         if tools.len() == MAX_TOOLS {
             break;
@@ -929,6 +933,7 @@ pub struct PendingSnapshot {
     pub identity: Value,
     /// The folder the call is about, relative to the repository's root (`""` for the root).
     pub folder: String,
+    root: std::path::PathBuf,
     task: Option<tokio::task::JoinHandle<Result<CheckoutSnapshot, SnapshotError>>>,
 }
 
@@ -981,10 +986,12 @@ pub async fn begin_snapshot(
     };
     let identity = start.identity();
     let folder = start.folder().to_string();
+    let root = start.root().to_owned();
     let task = tokio::spawn(start.complete());
     Ok(Some(PendingSnapshot {
         identity,
         folder,
+        root,
         task: Some(task),
     }))
 }
@@ -1166,6 +1173,9 @@ async fn run_as(
         Ok(pending) => pending,
         Err(refusal) => return refusal,
     };
+    let history = tool
+        .check_history(client, session, pending.as_ref(), &arguments)
+        .await;
     let mut snapshot: Option<CheckoutSnapshot> = None;
     let mut checkout: Option<Value> = None;
     // A call to a tool that answers on a stream carries only who the repository
@@ -1230,6 +1240,7 @@ async fn run_as(
         }
         let (ran, unmade) = run_stream(
             &tool.name,
+            history.as_ref(),
             &data,
             snapshot.as_ref(),
             client,
@@ -1293,6 +1304,7 @@ async fn run_as(
             None => {
                 run_stream(
                     &tool.name,
+                    history.as_ref(),
                     &data,
                     snapshot.as_ref(),
                     client,
@@ -1979,6 +1991,7 @@ impl SessionGrant {
         if tool.transport != Transport::Stream
             || tool.name != "check"
             || verification_trace_id.is_some()
+            || tool.sensitive_arguments(arguments)
             || arguments.get("speculative").and_then(Value::as_bool) == Some(true)
             || arguments.get("prepare").and_then(Value::as_bool) == Some(true)
         {
@@ -2039,6 +2052,8 @@ impl SessionGrant {
             || repo_key_in(call.request).is_empty()
             || says("speculative")
             || says("prepare")
+            || command_hints::sensitive_command(call.command)
+            || command_hints::sensitive_command(call.cwd)
         {
             return;
         }
@@ -2178,6 +2193,7 @@ async fn fetch_grant(client: &ContextStreamClient, body: &Value) -> Result<Grant
 /// on a session with a grant: why the session did not carry it, when it did not.
 async fn run_stream<F, Fut>(
     name: &str,
+    history: Option<&run_ahead::History>,
     data: &Value,
     snapshot: Option<&CheckoutSnapshot>,
     client: &ContextStreamClient,
@@ -2203,7 +2219,7 @@ where
     };
     let workspace_id = workspace_of(client, session).await;
     let project_id = project_of(client, session).await;
-    call.note_check(name, client, session, snapshot).await;
+    call.note_check(history, snapshot);
     let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
     // The service's heartbeats keep the caller's own clock from running out
     // (clients that reset their timeout on progress). Plain heartbeats pass on
@@ -2221,7 +2237,12 @@ where
                 // What the service says for the person (`Event::Info`) keeps the caller's
                 // clock going as a heartbeat does, and is passed on no more than one is: a
                 // tool call's answer is the one the service makes.
-                Event::Heartbeat | Event::Info(_) => {
+                Event::Restarted | Event::Heartbeat | Event::Info(_) => {
+                    // Only the final tool_result answers this call. A previous
+                    // attempt's step count no longer describes its progress.
+                    if event == Event::Restarted {
+                        active_stage = None;
+                    }
                     let (progress, total) = match active_stage {
                         Some((step, total)) => (step as f64, Some(total as f64)),
                         None => (started.elapsed().as_secs_f64().clamp(0.1, 0.9), None),
@@ -2248,7 +2269,11 @@ where
                     peer.progress(progress, total, Some(&text)).await;
                 }
                 // A tool call takes nothing back: only `contextstream-mcp run` asks for files.
-                Event::Output(_) | Event::Artifact(_) | Event::ArtifactData(_) => {}
+                Event::SpeculativeHelloSent
+                | Event::SpeculativePackSent
+                | Event::Output(_)
+                | Event::Artifact(_)
+                | Event::ArtifactData(_) => {}
             }
         }
     };
@@ -3764,20 +3789,6 @@ pub async fn fire_and_forget_prepare_with(
 }
 
 const SPECULATIVE_CALL_TIMEOUT: Duration = Duration::from_secs(15);
-const SPECULATIVE_STREAM_TIMEOUT: Duration = Duration::from_secs(120);
-pub fn speculative_opt_in(identity: &str, api_url: &str) -> bool {
-    if command_hints::off_in_env() || local_speculative_override() == Some(false) {
-        return false;
-    }
-    let Some(cache) = command_hints::read(identity, api_url) else {
-        return false;
-    };
-    if !cache.is_fresh(KNOWN_TTL) || cache.tool_named("check").is_none() {
-        return false;
-    }
-    local_speculative_override().unwrap_or(cache.speculative_checks == Some(true))
-}
-
 pub fn local_speculative_override() -> Option<bool> {
     match std::env::var(command_hints::SPECULATIVE_ENV_SWITCH)
         .unwrap_or_default()
@@ -3815,6 +3826,32 @@ pub async fn run_speculative_check_with_snapshot(
     command: &str,
     credit_limit: u32,
 ) -> SpeculativeCallStatus {
+    run_speculative_check_noting_upload(
+        client,
+        session,
+        snapshot,
+        cwd_rel,
+        command,
+        credit_limit,
+        || {},
+    )
+    .await
+}
+
+/// Notify the hook once the initial upload succeeded, even while the
+/// machine is still running the check. The snapshot can answer later needs.
+pub async fn run_speculative_check_noting_upload(
+    client: &ContextStreamClient,
+    session: &SessionManager,
+    snapshot: &CheckoutSnapshot,
+    cwd_rel: &str,
+    command: &str,
+    credit_limit: u32,
+    uploaded: impl Fn(),
+) -> SpeculativeCallStatus {
+    if command_hints::sensitive_command(command) || command_hints::sensitive_command(cwd_rel) {
+        return SpeculativeCallStatus::NotStarted;
+    }
     let mut arguments = serde_json::json!({
         "command": command,
         "speculative": true,
@@ -3872,17 +3909,30 @@ pub async fn run_speculative_check_with_snapshot(
     {
         return SpeculativeCallStatus::NotStarted;
     }
-    let (events, _inbox) = tokio::sync::mpsc::unbounded_channel();
-    match tokio::time::timeout(
-        SPECULATIVE_STREAM_TIMEOUT,
+    let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+    // drive_stream uses the service's own timeout and wait allowance.
+    let (result, dispatched) = tokio::join!(
         drive_stream(&call, snapshot, Delivery::ToolResult, events),
-    )
-    .await
-    {
-        Ok(Ok(frame)) => {
-            let ran = frame["ran"].as_bool() == Some(true);
+        async {
+            let mut dispatched = false;
+            while let Some(event) = inbox.recv().await {
+                match event {
+                    Event::SpeculativeHelloSent => dispatched = true,
+                    Event::SpeculativePackSent => uploaded(),
+                    _ => {}
+                }
+            }
+            dispatched
+        }
+    );
+    match result {
+        Ok(frame) => {
+            let Some(ran) = frame["ran"].as_bool() else {
+                // An incomplete result is not confirmation of a free refusal.
+                return SpeculativeCallStatus::Failed;
+            };
             let exit = frame["exit"].as_i64();
-            let credits = if frame["ran"] == false || frame["cache"] == "hit" || exit == Some(75) {
+            let credits = if !ran || frame["cache"] == "hit" {
                 0
             } else if let Some(seconds) = frame["ran_seconds"].as_f64().filter(|s| *s >= 0.0) {
                 // Same millisecond rounding and whole-credit ceiling as gateway usage and billing.
@@ -3897,7 +3947,8 @@ pub async fn run_speculative_check_with_snapshot(
                 credits: credits as u32,
             }
         }
-        _ => SpeculativeCallStatus::Failed,
+        Err(_) if dispatched => SpeculativeCallStatus::Failed,
+        Err(_) => SpeculativeCallStatus::NotStarted,
     }
 }
 

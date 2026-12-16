@@ -103,6 +103,12 @@ pub enum ExchangeError {
 pub enum Event {
     /// Output text, as it arrives.
     Output(Vec<u8>),
+    /// A speculative hello was sent. A later disconnect leaves usage unknown.
+    SpeculativeHelloSent,
+    /// The entire initial pack has been written to the speculative stream.
+    SpeculativePackSent,
+    /// A run this call waited for could not answer it. Discard its output.
+    Restarted,
     /// The service is still working on it.
     Heartbeat,
     /// Stage progress from a multi-step check.
@@ -119,7 +125,7 @@ pub enum Event {
     /// no part of it: the text of an `info` frame that is only its text, as
     /// one plain line of [`INFO_TEXT_MAX`] characters at most. An `info` frame
     /// that carries anything besides is the service's word to this client,
-    /// and comes as [`Event::Heartbeat`] or [`Event::StageProgress`] as before.
+    /// and comes as progress, a restart or a heartbeat.
     Info(String),
     /// A file the service sends back after the run, when the hello asked for
     /// it (`take`): the `artifact` frame that names it, or the `artifact_end`
@@ -1072,9 +1078,16 @@ where
     let acknowledged = run.as_ref().and_then(|run| run.acknowledged.clone());
     let _sender = AbortOnDrop(tokio::spawn({
         let sink = sink.clone();
+        let dispatch = (hello["speculative"] == true).then(|| events.clone());
         async move {
             send_frame(&sink, b'J', &hello_bytes).await?;
+            if let Some(dispatch) = &dispatch {
+                let _ = dispatch.send(Event::SpeculativeHelloSent);
+            }
             send_frame(&sink, b'D', &first_pack).await?;
+            if let Some(dispatch) = dispatch {
+                let _ = dispatch.send(Event::SpeculativePackSent);
+            }
             // From here to the call's end: what the caller takes of the files that come back.
             match acknowledged {
                 Some(acknowledged) => send_acknowledgements(&sink, &acknowledged).await,
@@ -1248,6 +1261,9 @@ where
                                 .await
                                 .map_err(|e| open(ExchangeError::Snapshot(e.to_string())))?;
                             send_frame(sink, b'D', &data).await.map_err(open)?;
+                        }
+                        Some("info") if message["restarted"] == true => {
+                            let _ = events.send(Event::Restarted);
                         }
                         Some("info") => {
                             let event = stage_progress_from_info(&message)

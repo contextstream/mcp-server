@@ -279,3 +279,54 @@ fn cache_preserves_version_1_compatibility_and_speculative_checks_opt_in() {
     let read_disabled = read_from(&path, "local:aaaa", "https://api.example.com").unwrap();
     assert_eq!(read_disabled.speculative_checks, Some(false));
 }
+
+#[test]
+fn command_history_excludes_assignments_and_credential_arguments() {
+    for command in [
+        "FOO=a cargo test",
+        "cd pkg&&_x='two words' pytest",
+        "env x1= pytest",
+        "pytest;export lowercase+=x",
+        "pytest|A[0]=x test",
+        "(A[indices[0]]=x pytest)",
+        "x=1 cargo test && FOO=2 cargo check",
+        "pytest\nname=word test",
+        "pytest --token value",
+        "pytest --password='word'",
+        "pytest --KEY value",
+        "pytest --api-key=value",
+        "pytest --auth_token=x",
+        "pytest --authorization value",
+        "pytest --header 'Authorization: Bearer dummy'",
+        "pytest --header='Authorization: dummy'",
+        "pytest -H'Authorization: dummy'",
+        "pytest -H 'X-Api-Key: dummy'",
+        "pytest --credentials=value",
+        "pytest --passphrase word",
+        "pytest --pass'word' abc",
+        "pytest --to\\ken value",
+        "pytest --url=https://person@example.invalid/path",
+        "pytest https://person:word@example.invalid",
+        "pytest //name@example.invalid",
+        "pytest https://example.invalid/?access_token=word",
+        "pytest https://example.invalid/0123456789abcdef0123456789abcdef",
+        "pytest --arg=0123456789abcdef0123456789abcdef",
+        "pytest Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8",
+        "pytest 'Aa1Bb2Cc3Dd4''Ee5Ff6Gg7Hh8'",
+        "pytest Aa1Bb2Cc3Dd4:Ee5Ff6Gg7Hh8",
+    ] {
+        assert!(sensitive_command(command));
+    }
+    for command in [
+        "pytest -q -k 'one or two' tests/test_api.py",
+        "cargo test --color=always",
+        "cd app && pytest --maxfail=2",
+        "pytest -k token",
+        "pytest --keyboard",
+        "pytest https://example.invalid/@path",
+        "pytest aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "pytest Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh",
+    ] {
+        assert!(!sensitive_command(command));
+    }
+}

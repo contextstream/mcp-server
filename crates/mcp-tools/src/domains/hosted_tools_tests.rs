@@ -559,6 +559,7 @@ struct SocketSeen {
 enum Step {
     Json(Value),
     Pause(u64),
+    Advance(Duration),
     Output(&'static str),
     /// End the connection, with no closing frame.
     Close,
@@ -667,6 +668,12 @@ async fn scripted_service(scripts: Vec<Vec<Step>>) -> (String, Arc<StdMutex<Vec<
                             let _ = ws.send(Message::binary(frame)).await;
                         }
                         Step::Pause(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                        Step::Advance(duration) => {
+                            // The socket and first frame have crossed on the host clock.
+                            tokio::time::pause();
+                            tokio::time::advance(duration).await;
+                            tokio::time::resume();
+                        }
                         Step::Close => return,
                         Step::Raw(bytes) => {
                             let _ = ws.send(Message::binary(bytes)).await;
@@ -3950,3 +3957,90 @@ async fn a_check_whose_stream_is_cut_is_joined_and_returns_what_the_run_made() {
 
 #[path = "hosted_tools_grant_tests.rs"]
 mod grant;
+
+#[tokio::test]
+async fn restarted_check_returns_only_the_final_tool_result_and_resets_progress() {
+    let (ws_url, _) = frames_service(vec![
+        Step::Json(json!({"type":"info","stage":"first step","step":2,"total":3})),
+        Step::Output("discarded"),
+        Step::Json(json!({"type":"info","restarted":true,"text":"starting over"})),
+        Step::Json(json!({"type":"info","beat":true})),
+        Step::Output("already summarized"),
+        Step::Json(made_result()),
+    ])
+    .await;
+    let (url, _) = stream_api(stream_answer(&ws_url, "frames/1")).await;
+    let client = client_in_workspace(&url);
+    let (_repo, session) = changed_checkout(&client).await;
+    let tool = check_tool(&client, &session).await;
+    let channel = Arc::new(Recording::default());
+    let peer = crate::peer::CallPeer::new(channel.clone(), Some(json!("progress")), false);
+    let result = crate::peer::run_with_call_peer(
+        peer,
+        run(
+            &client,
+            &session,
+            &tool,
+            json!({"command": "run the thing"}),
+        ),
+    )
+    .await;
+    assert_eq!(text_of(&result), ["1 test failed"]);
+    assert_eq!(result.structured_content.unwrap()["exit"], 1);
+    let sent = channel.sent.lock().unwrap();
+    assert!(sent.last().unwrap().1.get("total").is_none());
+}
+
+async fn speculative_status(ws_url: &str, protocol: &str) -> SpeculativeCallStatus {
+    let mut answer = stream_answer(ws_url, protocol);
+    answer["stream"]["request"]["speculative"] = json!(true);
+    answer["stream"]["request"]["timeout_s"] = json!(180);
+    answer["call"]["speculative_credit_limit"] = json!(15);
+    answer["call"]["credits_per_10s"] = json!(1);
+    let (url, _) = stream_api(answer).await;
+    let client = client_in_workspace(&url);
+    let (repo, session) = changed_checkout(&client).await;
+    let snapshot = CheckoutSnapshot::capture(repo.path()).await.unwrap();
+    run_speculative_check_with_snapshot(&client, &session, &snapshot, "pkg", "run the thing", 15)
+        .await
+}
+
+#[tokio::test]
+async fn speculative_stream_respects_the_issued_deadline_beyond_two_minutes() {
+    let (ws_url, _) = frames_service(vec![
+        accepted(),
+        Step::Pause(50),
+        Step::Advance(Duration::from_secs(130)),
+        Step::Pause(20),
+        Step::Json(json!({"type":"result", "ran":true, "exit":0, "ran_seconds":130})),
+    ])
+    .await;
+    assert_eq!(
+        speculative_status(&ws_url, frames::PROTOCOL).await,
+        SpeculativeCallStatus::Completed {
+            ran: true,
+            exit: Some(0),
+            credits: 13
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_speculative_failure_is_free_only_before_dispatch() {
+    let (ws_url, opened) = frames_service(vec![Step::Close]).await;
+    assert_eq!(
+        speculative_status(&ws_url, "unsupported").await,
+        SpeculativeCallStatus::NotStarted
+    );
+    assert!(opened.lock().unwrap().is_empty());
+    assert_eq!(
+        speculative_status(&ws_url, frames::PROTOCOL).await,
+        SpeculativeCallStatus::Failed
+    );
+    assert_eq!(opened.lock().unwrap().len(), 1);
+    let (ws_url, _) = frames_service(vec![Step::Json(json!({"type":"result"}))]).await;
+    assert_eq!(
+        speculative_status(&ws_url, frames::PROTOCOL).await,
+        SpeculativeCallStatus::Failed
+    );
+}

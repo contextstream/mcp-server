@@ -805,6 +805,9 @@ pub fn remember(cwd: &Path, command: &str, outcome: Outcome) {
 
 /// [`remember`], with the store's path and the time given.
 pub fn remember_at(path: &Path, cwd: &Path, command: &str, outcome: Outcome, now: SystemTime) {
+    if crate::command_hints::sensitive_command(command) {
+        return;
+    }
     let mut store = Store::read(path);
     store.record(&checkout_key(cwd), command, outcome, now);
     let _ = store.write(path);

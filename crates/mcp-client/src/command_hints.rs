@@ -439,6 +439,25 @@ pub fn update_speculative_state<S: Serialize + serde::de::DeserializeOwned + Def
     path: &std::path::Path,
     update: impl FnOnce(&mut S) -> T,
 ) -> std::io::Result<T> {
+    update_state(path, false, |state: &mut Option<S>| {
+        update(state.get_or_insert_default())
+    })
+}
+
+/// Optional command history can be discarded when stale or unreadable. A
+/// foreground check must never wait for the editor or a suspended process.
+pub fn try_update_history<S: Serialize + serde::de::DeserializeOwned, T>(
+    path: &std::path::Path,
+    update: impl FnOnce(&mut Option<S>) -> T,
+) -> std::io::Result<T> {
+    update_state(path, true, update)
+}
+
+fn update_state<S: Serialize + serde::de::DeserializeOwned, T>(
+    path: &std::path::Path,
+    optional_history: bool,
+    update: impl FnOnce(&mut Option<S>) -> T,
+) -> std::io::Result<T> {
     let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
     std::fs::create_dir_all(parent)?;
     let lock = std::fs::OpenOptions::new()
@@ -447,16 +466,35 @@ pub fn update_speculative_state<S: Serialize + serde::de::DeserializeOwned + Def
         .read(true)
         .write(true)
         .open(path.with_extension("lock"))?;
-    fs2::FileExt::lock_exclusive(&lock)?;
-    let mut state = match std::fs::read(path) {
-        Ok(raw) => serde_json::from_slice(&raw).map_err(std::io::Error::other)?,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => S::default(),
+    if optional_history {
+        fs2::FileExt::try_lock_exclusive(&lock)?;
+    } else {
+        fs2::FileExt::lock_exclusive(&lock)?;
+    }
+    let raw = match std::fs::read(path) {
+        Ok(raw) => Some(raw),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => return Err(err),
     };
+    let mut state = match raw.as_deref().map(serde_json::from_slice).transpose() {
+        Ok(state) => state,
+        Err(_) if optional_history => None,
+        Err(err) => return Err(std::io::Error::other(err)),
+    };
     let result = update(&mut state);
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(tmp.as_file_mut(), &state)?;
-    tmp.persist(path).map_err(|e| e.error)?;
+    if let Some(state) = state {
+        let bytes = serde_json::to_vec(&state)?;
+        if raw.as_ref() != Some(&bytes) {
+            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+            std::io::Write::write_all(&mut tmp, &bytes)?;
+            tmp.persist(path).map_err(|e| e.error)?;
+        }
+    } else if raw.is_some() {
+        std::fs::remove_file(path)?;
+    }
+    // A concurrent child process can briefly inherit the file descriptor.
+    // Release the lock here, even if that process has not yet called exec.
+    fs2::FileExt::unlock(&lock)?;
     Ok(result)
 }
 
@@ -471,6 +509,58 @@ pub fn command_digest(cwd: &str, command: &str) -> String {
 /// Quote `text` as one word for a POSIX shell.
 pub fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Reject shell assignments, credential options and URL logins anywhere in
+/// the line. Inspect adjacent quoted fragments as one word. Escapes and
+/// expansions can hide word boundaries, so leave those commands out too.
+pub fn sensitive_command(text: &str) -> bool {
+    use std::sync::LazyLock;
+    static PRIVATE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)(?:^|[\s;&|()<>={}\x60])(?:",
+            r"[a-z_][a-z0-9_]*(?:\[[^\n]*\])?\+?=|",
+            r"-{1,2}[\w.-]*(?:token|pass(?:word|wd|phrase)?|secret|key|credentials?|auth(?:orization)?|bearer)(?:$|[^\w]|_))",
+            r"|(?:^|[\s=])(?:-H)?(?:authorization|proxy-authorization|x-api-key)\s*:",
+            r"|[?&][\w.-]*(?:token|password|secret|key|auth|signature)=",
+            r"|//[^/?#\s]*@",
+        )).unwrap()
+    });
+    if text.contains(['\\', '$', '\x60']) || text.len() > MAX_COMMAND_LEN {
+        return true;
+    }
+    let plain = text.replace(['\'', '"'], "");
+    PRIVATE.is_match(&plain)
+        || plain.split_whitespace().any(|word| {
+            // Punctuation can be part of a token or can introduce one.
+            (!word.contains("://") && high_entropy(word))
+                || word
+                    .split([
+                        '=', ',', ';', ':', '&', '|', '(', ')', '[', ']', '{', '}', '<', '>', '?',
+                        '#', '/',
+                    ])
+                    .any(high_entropy)
+        })
+}
+
+// Shannon entropy in bits per byte. Hex has at most four bits per digit.
+fn high_entropy(word: &str) -> bool {
+    if word.len() < 24 {
+        return false;
+    }
+    let mut counts = [0usize; 256];
+    for byte in word.bytes() {
+        counts[byte as usize] += 1;
+    }
+    let entropy: f64 = counts
+        .into_iter()
+        .filter(|&n| n > 0)
+        .map(|n| {
+            let p = n as f64 / word.len() as f64;
+            -p * p.log2()
+        })
+        .sum();
+    entropy >= 3.5 || (entropy >= 3.0 && word.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 #[cfg(test)]

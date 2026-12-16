@@ -10,8 +10,8 @@
 //! out of what is matched and sent; wherever the command runs here, it runs as
 //! typed, wrapper included. A command a tool takes as typed is sent as typed.
 //! The call describes the checkout to the API and sends it on its stream,
-//! just as a tool call does. Output is written as it arrives, with a first
-//! line on stderr, and the process ends with the command's own exit status.
+//! just as a tool call does. A check that can join a background run holds
+//! its output until the answer. The process returns the command's exit status.
 //! When the host declines or says a failure was its own, the command runs
 //! here after a line that says why, unless a program it needs is not
 //! installed here: then nothing runs, a line says so, and it ends with 75.
@@ -666,7 +666,7 @@ async fn try_remote_inner(
     let Some(cached) = cached else {
         return Remote::Here(None);
     };
-    let Some(tool) = hosted_tool(cached) else {
+    let Some(tool) = hosted_tool(cached, cache.speculative_checks) else {
         return Remote::Here(None);
     };
 
@@ -706,6 +706,9 @@ async fn try_remote_inner(
     } else {
         None
     };
+    let history = tool
+        .check_history(&client, &session, Some(&pending), &arguments)
+        .await;
     let mut pending = Some(pending);
     let mut taken: Option<mcp_client::checkout_snapshot::CheckoutSnapshot> = None;
     let mut session_tried = false;
@@ -788,36 +791,47 @@ async fn try_remote_inner(
             )));
         };
 
-        call.note_check(&tool.name, &client, &session, snapshot)
-            .await;
+        call.note_check(history.as_ref(), snapshot);
         let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        // The machine can join another session's run even when this session
+        // started none. There is no advance notice of a join. A restart, unlike
+        // a reconnect, replaces everything the previous attempt printed.
+        let hold = take.is_none() && may_join_background(call.command);
+        let mut pending_output = Vec::new();
+        let mut wrote = false;
+        let mut said = Said::default();
+        let stdout = std::io::stdout();
+        let mut show = |event, wrote: &mut bool| {
+            match event {
+                Event::Output(bytes) => {
+                    if !*wrote && !hold {
+                        if let Some(mark) = output_mark(DELIVERY) {
+                            write_stderr_line(mark);
+                        }
+                    }
+                    let mut out = stdout.lock();
+                    // A reader that went away is no reason to stop the run.
+                    let _ = out.write_all(&bytes).and_then(|_| out.flush());
+                    *wrote = true;
+                }
+                // The stream broke and the run is being joined again: one line, where the output stopped.
+                Event::Notice(text) => write_stderr_line(&format!("contextstream: {text}")),
+                // What the service says for the person and is no part of the output: a line of
+                // `run`'s own, where it came.
+                Event::Info(text) => {
+                    if let Some(line) = said.line(text) {
+                        write_stderr_line(&line);
+                    }
+                }
+                _ => {}
+            }
+        };
         let writer = async {
-            let mut wrote = false;
-            let mut said = Said::default();
-            let stdout = std::io::stdout();
             while let Some(event) = inbox.recv().await {
                 match event {
-                    Event::Output(bytes) => {
-                        if !wrote {
-                            if let Some(mark) = output_mark(DELIVERY) {
-                                write_stderr_line(mark);
-                            }
-                        }
-                        let mut out = stdout.lock();
-                        // A reader that went away is no reason to stop the run.
-                        let _ = out.write_all(&bytes).and_then(|_| out.flush());
-                        wrote = true;
-                    }
-                    // The stream broke and the run is being joined again: one line, where the output stopped.
-                    Event::Notice(text) => write_stderr_line(&format!("contextstream: {text}")),
-                    // What the service says for the person and is no part of the output: a line of
-                    // `run`'s own, where it came.
-                    Event::Info(text) => {
-                        if let Some(line) = said.line(text) {
-                            write_stderr_line(&line);
-                        }
-                    }
-                    // The files a call takes back, and the rest the receiver has no use for.
+                    Event::Restarted => pending_output.clear(),
+                    Event::Output(_) | Event::Info(_) if hold => pending_output.push(event),
+                    Event::Output(_) | Event::Info(_) | Event::Notice(_) => show(event, &mut wrote),
                     event => {
                         if let Some(take) = take.as_deref_mut() {
                             take.receive(event);
@@ -825,7 +839,6 @@ async fn try_remote_inner(
                     }
                 }
             }
-            wrote
         };
         // A call that comes back for the run is a new call of the same tool with the same arguments.
         let call_again = || async {
@@ -847,7 +860,7 @@ async fn try_remote_inner(
             None => stopping.insert(stop_on_signal()).clone(),
         };
         let mut unmade = None;
-        let (result, wrote) = tokio::join!(
+        let (result, ()) = tokio::join!(
             drive_run_noting(
                 &call,
                 snapshot,
@@ -869,7 +882,6 @@ async fn try_remote_inner(
             // This process makes no other call: its session ends with a closing frame.
             grant_session::Sessions::global().end_all().await;
         }
-        *wrote_output = wrote;
         if let Some(take) = take {
             take.ended(&result, wrote);
         }
@@ -896,12 +908,38 @@ async fn try_remote_inner(
             }
             Err(failure) => Err(failure),
         };
-        return outcome(result, wrote);
+        // A broken connection after output is evidence the command started.
+        // Holding those bytes must not turn a disconnect into a second run
+        // here. A refusal, on the other hand, can still fall back cleanly.
+        let interrupted = result.is_err()
+            && pending_output
+                .iter()
+                .any(|event| matches!(event, Event::Output(_)));
+        let remote = outcome(result, wrote || interrupted);
+        if matches!(remote, Remote::Ran(..)) {
+            for event in pending_output {
+                show(event, &mut wrote);
+            }
+        }
+        *wrote_output = wrote;
+        return remote;
     }
 }
 
-/// Stream output so a failure is visible while the check runs. If the host later
-/// rejects the result, `outcome` explains the fallback after the streamed output.
+/// The machine only runs a single command ahead, optionally after `cd`.
+/// Leave chains streaming. Do not guess which tools the machine allows.
+fn may_join_background(command: &str) -> bool {
+    let command = command.trim();
+    let body = if command.split_whitespace().next() == Some("cd") {
+        command.split_once("&&").map_or(command, |(_, rest)| rest)
+    } else {
+        command
+    };
+    !body.contains("&&") && !body.contains(';')
+}
+
+/// Request the same stream for every run. The writer holds provisional bytes
+/// locally so reconnects keep their original frame offsets.
 const DELIVERY: Delivery = Delivery::Streamed;
 
 /// The line said on stderr before the first byte of the run's output, when it is shown as it prints.
@@ -1025,7 +1063,7 @@ fn outcome(result: Result<Value, NoResult>, wrote: bool) -> Remote {
 }
 
 /// The tool a cached entry describes, when this command can use it (a stream).
-fn hosted_tool(cached: &CachedTool) -> Option<HostedTool> {
+fn hosted_tool(cached: &CachedTool, speculative_checks: Option<bool>) -> Option<HostedTool> {
     if cached.transport != "stream" {
         return None;
     }
@@ -1043,6 +1081,7 @@ fn hosted_tool(cached: &CachedTool) -> Option<HostedTool> {
             .map(|_| Attachment::CheckoutSnapshot)
             .collect(),
         command_hints: Some(cached.hints.clone()),
+        speculative_checks,
     })
 }
 
@@ -1089,6 +1128,9 @@ fn receipt_path_in(dir: &Path, command: &str) -> PathBuf {
 }
 
 fn write_remote_receipt(receipt: &RemoteRunReceipt) {
+    if command_hints::sensitive_command(&receipt.command) {
+        return;
+    }
     if let Some(dir) = receipt_dir() {
         write_remote_receipt_in(&dir, receipt);
     }
@@ -2823,9 +2865,9 @@ mod tests {
             attachments: vec!["checkout_snapshot".to_string(), "other".to_string()],
             hints,
         };
-        assert!(hosted_tool(&cached).is_none());
+        assert!(hosted_tool(&cached, None).is_none());
         cached.transport = "stream".to_string();
-        let tool = hosted_tool(&cached).unwrap();
+        let tool = hosted_tool(&cached, None).unwrap();
         assert_eq!(tool.attachments, vec![Attachment::CheckoutSnapshot]);
         assert_eq!(tool.transport, Transport::Stream);
     }

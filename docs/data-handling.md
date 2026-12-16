@@ -16,7 +16,7 @@ wizard summarizes its data controls before writing configuration.
 | Tools the API defines for your account | Available according to the account's settings. `check` runs when called or when an enabled hook schedules work | Tool arguments and workspace scope. A streamed tool can also send the checkout and the environment described below. See [Tool calls and environment](#tool-calls-and-environment) | `CONTEXTSTREAM_HOSTED_TOOLS=off` or turn off remote checks for your account. `CONTEXTSTREAM_HOSTED_ENV=off` omits the environment description and version probes |
 | Command routing (Claude Code) | With the managed hook and a tool whose command hints match | The hook passes the command to `contextstream-mcp run`, which sends it with the normal hosted-check payload when a tool takes it. A local queue wrapper named in `CONTEXTSTREAM_QUEUE_WRAPPERS` is left out of the command sent. See [Tool calls and environment](#tool-calls-and-environment) | `CONTEXTSTREAM_HOSTED_TOOLS=off` or `CONTEXTSTREAM_HOOK_ENABLED=false` |
 | Preparation (`:prepare`) | Background call from supported local hooks when `check` is available | Repository identity, workspace scope when known, detected language IDs and the normal snapshot stream | `CONTEXTSTREAM_HOSTED_TOOLS=off` or disable checkout snapshots |
-| Speculative checks | Off until opted in | Changed paths for planning and the normal snapshot stream for each admitted check | `CONTEXTSTREAM_SPECULATIVE_CHECKS=off` overrides the account setting. The hosted-tool and snapshot switches also apply |
+| Speculative checks | Off until opted in | The latest eligible command, its working directory and the normal snapshot stream for an admitted check | `CONTEXTSTREAM_SPECULATIVE_CHECKS=off` overrides the account setting. The hosted-tool and snapshot switches also apply |
 | Contract checks | On for eligible hosted MCP checks | Changed path names and bounded, filtered file contents for consumer checks | `CONTEXTSTREAM_CONTRACT_CHECK=off` skips the consumer check. The primary check keeps its normal payload |
 | Verification gates | Off until set in workspace or project policy | Scope for the policy lookup. An enabled gate also sends the gate name, target tree ID and repository key when known | `GET` and `PUT /api/v1/mcp/hosted-tools/gate-policy`. `CONTEXTSTREAM_HOSTED_TOOLS=off` disables the local receipt lookups |
 | Verification maps | Read when the project is planned or the map is opened | Planning sends paths and scope. Saving a map sends its directory rules and revision | Edit the project's Verification Map in Capsules or through the API |
@@ -125,8 +125,10 @@ within the time limit.
 In Claude Code, the managed hook can route a matching shell command through
 `contextstream-mcp run`. It uses command hints cached locally by credential
 digest and API address for up to 12 hours and leaves shell permissions to the
-client. The hook shows the rewritten command. The runner prints remote
-output as it arrives and returns the command's exit status. If the remote
+client. The hook shows the rewritten command. A check that can join a
+background run holds its output in memory until the service confirms the
+answer, even if another session started that run. The runner discards earlier
+output on a restart and returns the answering command's exit status. If the remote
 check declines or is unavailable, `run` runs the command locally with Bash
 on macOS and Linux or `cmd` on Windows. If you stop `run` (Ctrl-C, or a
 caller's timeout that sends a hang-up or termination signal) while the
@@ -258,18 +260,52 @@ above. The worker can fetch missing base tree data over that stream,
 materialize the checkout and prepare dependencies. Preparation costs no
 credits and failures are silent.
 
-Opted-in speculative checks start after the post-tool hook sees a successful
-edit and the debounce period elapses. The snapshot is of the checkout at that
-point, so it can include other uncommitted changes. When a workspace is
-configured, the planner receives its ID, the project ID when configured, the
-repository key, up to 128 repository-relative changed or deleted paths from
-the snapshot, and targeted scope. The client sends no file contents to the
-planner. A background check admitted to run sends the selected command,
-working directory when applicable, speculative flag and credit limit, local
-opt-in when used, a one-second worker wait, repository identity and workspace
-scope. Each check then uses the normal snapshot and environment stream.
-The local credit limits control execution. The planning request can still
-happen when those limits have been reached.
+With speculative checks enabled, the hook waits for 250 ms of quiet after
+a successful edit. It considers one candidate, the last eligible hosted
+check explicitly requested by this session in this checkout and workspace.
+An empty change set or missing history stops it. No planner receives a
+request. The hook and runner need the same conversation ID. They use
+`CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, `GEMINI_SESSION_ID` or
+`CURSOR_CONVERSATION_ID` when exported. A hook can also receive the ID in
+its input. A runner without one skips history.
+
+The client keeps these files under `~/.contextstream` with a digest in each
+name and a sibling lock file.
+
+- `speculative-checks-*.json` holds up to three distinct commands and
+  repository-relative working directories with their last use times.
+  The scope includes the credential, API, workspace, conversation, checkout
+  root and repository origin. Each entry expires an hour after the last
+  explicit request or successful upload. An upload of the initial pack
+  saves a transfer hint with the tree ID, edit time and upload time for 60
+  seconds. A refusal or failure clears that upload's hint. The next access
+  removes expired entries and deletes an empty history file. If another
+  process holds the history lock, an explicit check sends its full pack
+  and skips recording.
+- `speculative-edit-*.json` stores an edit time, repository key, tree IDs,
+  command digest and whether the edit has been claimed. Later edits update
+  this file. `speculative-starts-*.json` tracks up to two starts per checkout
+  across sessions. Starts leave the rolling 10-second window on the next
+  attempt. `speculative-credits-*.json` holds hourly counters by credential,
+  API and repository, and any cooldown time. Counters reset on the first
+  reservation in a new hour. These files and the locks can remain on disk.
+
+Commands with inline assignments, credential flags such as `--token`,
+`--password` or `--key`, URL user information, or long high-entropy
+arguments clear the previous candidate. The entropy check covers words
+of at least 24 bytes with at least 3.5 bits of Shannon entropy per byte
+(3 for hexadecimal). The client also skips commands with shell escapes,
+variable expansions or backticks. The filter can exclude ordinary long
+names. It runs again before reuse and also skips local timing and receipt
+writes and session grant reuse for those commands. Avoid putting secrets
+on command lines. No filter recognizes every possible secret.
+
+The background call sends the command, working directory when applicable,
+speculative flag and credit limit, local opt-in when used, a one-second
+worker wait, repository identity and workspace scope. It uses the normal
+snapshot and environment stream, which can include other uncommitted
+changes. A refusal pauses background checks for five minutes or until the
+next hour, whichever comes first. It leaves explicit checks available.
 
 ### Contract checks
 

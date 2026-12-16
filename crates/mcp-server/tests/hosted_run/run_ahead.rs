@@ -11,6 +11,8 @@ struct Fixture {
     opened: Arc<Mutex<Vec<Opened>>>,
     calls: Arc<Mutex<Vec<Value>>>,
     fail_refresh: Arc<AtomicBool>,
+    enable_during_call: Arc<Mutex<Option<std::path::PathBuf>>>,
+    reject_before_stream: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 }
 
 impl Fixture {
@@ -20,6 +22,10 @@ impl Fixture {
         let log = calls.clone();
         let fail_refresh = Arc::new(AtomicBool::new(false));
         let fail = fail_refresh.clone();
+        let enable_during_call = Arc::new(Mutex::new(None::<std::path::PathBuf>));
+        let enable = enable_during_call.clone();
+        let reject_before_stream = Arc::new(Mutex::new(None::<Arc<tokio::sync::Notify>>));
+        let reject = reject_before_stream.clone();
         let api = serve(Router::new()
             .route(CATALOG, get(move || async move {
                 if fail.swap(false, Ordering::SeqCst) {
@@ -32,6 +38,11 @@ impl Fixture {
                 (StatusCode::OK, Json(json!({"success": true, "data": tools})))
             }))
             .route(CALL, post(move |Json(body): Json<Value>| async move {
+                if let Some(path) = enable.lock().unwrap().take() {
+                    let mut cache: Cache = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    cache.speculative_checks = Some(true);
+                    std::fs::write(path, serde_json::to_vec(&cache).unwrap()).unwrap();
+                }
                 let args = &body["arguments"];
                 let id = {
                     let mut log = log.lock().unwrap();
@@ -42,14 +53,25 @@ impl Fixture {
                     "id": id, "repo_key": "test-repo", "command": args["command"],
                     "cwd": args["cwd"], "env_names": ["CI"], "timeout_s": 60, "wait_s": 10
                 });
+                if args["command"] == "true --key unused" {
+                    // A call that ends at the API never gets a stream.
+                    return Json(json!({"call":{"id":id}}));
+                }
                 if args["speculative"] == true {
                     request["speculative"] = json!(true);
                     request["wait_s"] = args["wait_seconds"].clone();
                 }
+                let reject = reject.lock().unwrap().take();
+                let protocol = if let Some(release) = reject {
+                    release.notified().await;
+                    "unsupported"
+                } else {
+                    "frames/1"
+                };
                 Json(json!({
                     "call": {"id": id, "credits_per_10s": 1,
                              "speculative_credit_limit": args["speculative_credit_limit"]},
-                    "stream": {"url": worker_url, "token": "one-call", "protocol": "frames/1", "request": request}
+                    "stream": {"url": worker_url, "token": "one-call", "protocol": protocol, "request": request}
                 }))
             }))).await;
         let cli = Cli::new(api);
@@ -59,6 +81,8 @@ impl Fixture {
             opened,
             calls,
             fail_refresh,
+            enable_during_call,
+            reject_before_stream,
         }
     }
 
@@ -125,6 +149,25 @@ impl Fixture {
         assert!(result.status.success(), "{result:?}");
     }
 
+    async fn wait_for_offer(&self) {
+        self.wait_for_hook().await;
+        let path = self
+            .cli
+            .cache_file("speculative-checks-")
+            .with_extension("json");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                if state["offer"]["tree"].is_string() || state["offered_tree"].is_string() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("tree confirmed");
+    }
+
     async fn wait_for_hook(&self) {
         tokio::time::timeout(Duration::from_secs(15), async {
             while !self
@@ -144,16 +187,19 @@ impl Fixture {
 
 #[tokio::test]
 async fn exact_tree_uses_the_real_hello_and_sends_the_pack_only_with_the_edit() {
+    let release = Arc::new(tokio::sync::Notify::new());
     let fixture = Fixture::new(vec![
         vec![ran()],
-        vec![ran()],
+        vec![Act::Wait(release.clone()), short_run(0)],
         vec![output("answer"), ran()],
     ])
     .await;
     fixture.seed().await;
     fixture.edit("editor", "x = 1", true).await;
-    fixture.wait_for_hook().await;
+    fixture.wait_for_offer().await;
     let result = fixture.ask("editor", CHECK).output().await.unwrap();
+    release.notify_one();
+    fixture.credits_after_refund().await;
     assert!(result.status.success());
     assert_eq!(result.stdout, b"answer");
     let opened = fixture.opened.lock().unwrap();
@@ -198,7 +244,7 @@ async fn exact_tree_uses_the_real_hello_and_sends_the_pack_only_with_the_edit() 
 
 #[tokio::test]
 async fn ten_edits_start_at_most_two_checks() {
-    let fixture = Fixture::new(vec![vec![ran()]; 12]).await;
+    let fixture = Fixture::new(vec![vec![short_run(0)]; 12]).await;
     fixture.seed().await;
     for n in 0..10 {
         let cwd = fixture.cli.repo.path().join(format!("app/part{n}"));
@@ -381,4 +427,373 @@ async fn a_failed_catalog_refresh_leaves_the_real_check_free_to_try_again() {
             .file_name()
             .to_string_lossy()
             .contains("catalog-unreachable")));
+}
+
+#[tokio::test]
+async fn only_the_answering_attempt_reaches_stdout_and_stderr() {
+    let answer = vec![
+        info("answering check"),
+        Act::Frame(b'O', vec![0xff, 0, b'a']),
+        output("nswer\n"),
+        json_frame(json!({"type": "result", "ran": true, "exit": 23, "seconds": 1.5})),
+    ];
+    let restart = json_frame(json!({"type": "info", "restarted": true, "text": "starting over"}));
+    let fixture = Fixture::new(vec![
+        answer.clone(),
+        [
+            vec![info("discard this"), output("partial"), restart.clone()],
+            answer.clone(),
+        ]
+        .concat(),
+        vec![accepted(), kept(), output("before disconnect"), Act::Cut],
+        [
+            vec![Act::Joined, output("more"), restart.clone()],
+            answer.clone(),
+        ]
+        .concat(),
+        [
+            vec![
+                output("first"),
+                restart.clone(),
+                info("second"),
+                output("second"),
+                restart,
+            ],
+            answer,
+        ]
+        .concat(),
+    ])
+    .await;
+    let ordinary = fixture.ask("editor", CHECK).output().await.unwrap();
+    assert_eq!(ordinary.status.code(), Some(23));
+    assert_eq!(ordinary.stdout, b"\xff\0answer\n");
+    let restarted = fixture.ask("editor", CHECK).output().await.unwrap();
+    assert_eq!(restarted.status, ordinary.status);
+    assert_eq!(restarted.stdout, ordinary.stdout);
+    assert_eq!(restarted.stderr, ordinary.stderr);
+    let rejoined = fixture.ask("editor", CHECK).output().await.unwrap();
+    assert_eq!(rejoined.status, ordinary.status);
+    assert_eq!(rejoined.stdout, ordinary.stdout);
+    assert_eq!(
+        stderr_lines(&rejoined)
+            .into_iter()
+            .filter(|line| line != BROKE)
+            .collect::<Vec<_>>(),
+        stderr_lines(&ordinary)
+    );
+    // An explicit check can join another session's work even with local
+    // speculation disabled. A leading change of directory is still eligible.
+    let other = fixture
+        .ask("other", "cd src && pytest -q")
+        .env("CONTEXTSTREAM_SPECULATIVE_CHECKS", "off")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(other.status, ordinary.status);
+    assert_eq!(other.stdout, ordinary.stdout);
+    assert_eq!(other.stderr, ordinary.stderr);
+}
+
+#[tokio::test]
+async fn a_cut_after_provisional_output_neither_prints_it_nor_runs_again_here() {
+    let fixture = Fixture::new(vec![vec![
+        accepted(),
+        info("unconfirmed"),
+        output("partial"),
+        Act::Cut,
+    ]])
+    .await;
+    let result = fixture
+        .ask("editor", "printf repeated")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert!(!stderr.contains("unconfirmed"));
+    assert!(stderr.contains("ended without a result"));
+    assert_eq!(fixture.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn skipping_an_unsafe_command_forgets_the_previous_candidate() {
+    let fixture = Fixture::new(vec![vec![ran()]; 4]).await;
+    fixture.seed().await;
+    let path = fixture
+        .cli
+        .cache_file("speculative-checks-")
+        .with_extension("json");
+    let result = fixture
+        .ask("editor", "pytest --token dummy-value")
+        .output()
+        .await
+        .unwrap();
+    assert!(result.status.success());
+    assert!(!path.exists());
+    for file in std::fs::read_dir(fixture.cli.hints_dir())
+        .unwrap()
+        .flatten()
+    {
+        if let Ok(contents) = std::fs::read_to_string(file.path()) {
+            assert!(!contents.contains("dummy-value"));
+        }
+    }
+    fixture.edit("editor", "x = 1", true).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(fixture.calls.lock().unwrap().len(), 2);
+    fixture.seed().await;
+    assert!(path.exists());
+    let local = fixture
+        .ask("editor", "true --key unused")
+        .output()
+        .await
+        .unwrap();
+    assert!(local.status.success());
+    assert!(
+        !path.exists(),
+        "the API never opened a stream for this command"
+    );
+    assert_eq!(fixture.opened.lock().unwrap().len(), 3);
+}
+
+impl Fixture {
+    async fn credits_after_refund(&self) -> Value {
+        let file = self
+            .cli
+            .cache_file("speculative-credits-")
+            .with_extension("json");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let credits: Value =
+                    serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                if credits["global_used"].as_u64().unwrap() < 15 {
+                    return credits;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("reservation settled")
+    }
+}
+
+#[tokio::test]
+async fn refusal_cools_down_background_checks_and_leaves_real_checks_alone() {
+    let refused = json_frame(json!({"type":"result", "ran":false, "exit":75,
+        "refused":"background checks are disabled"}));
+    let fixture = Fixture::new(vec![vec![ran()], vec![refused], vec![ran()]]).await;
+    fixture.seed().await;
+    fixture.edit("editor", "x = 1", true).await;
+    fixture.wait_for_hook().await;
+    let credits = fixture.credits_after_refund().await;
+    assert_eq!(credits["global_used"], 0);
+    assert!(credits["cooldown_until_epoch_s"].is_u64());
+    fixture.edit("editor", "x = 2", true).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    fixture.seed().await;
+    let calls = fixture.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[1]["arguments"]["speculative"], true);
+    assert_ne!(calls[2]["arguments"]["speculative"], true);
+}
+
+#[tokio::test]
+async fn a_check_uses_the_opt_in_from_its_original_catalog_read() {
+    let fixture = Fixture::new(vec![vec![ran()]; 3]).await;
+    let ask = || {
+        let mut cmd = fixture.ask("editor", CHECK);
+        cmd.env_remove("CONTEXTSTREAM_SPECULATIVE_CHECKS");
+        cmd
+    };
+    assert!(ask().output().await.unwrap().status.success());
+    *fixture.enable_during_call.lock().unwrap() =
+        Some(fixture.cli.cache_file(command_hints::CACHE_FILE));
+    assert!(ask().output().await.unwrap().status.success());
+    let files = || {
+        std::fs::read_dir(fixture.cli.hints_dir())
+            .unwrap()
+            .flatten()
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("speculative-")
+            })
+    };
+    assert!(
+        !files(),
+        "a setting changed during the call affects only the next check"
+    );
+    assert!(ask().output().await.unwrap().status.success());
+    assert!(files());
+}
+
+#[tokio::test]
+async fn a_locked_history_does_not_delay_a_real_check_or_defer_its_pack() {
+    let fixture = Fixture::new(vec![vec![ran()]; 3]).await;
+    fixture.seed().await;
+    fixture.edit("editor", "x = 1", true).await;
+    fixture.wait_for_offer().await;
+    wait_until_ended(&fixture.opened, 1).await;
+    let path = fixture
+        .cli
+        .cache_file("speculative-checks-")
+        .with_extension("json");
+    let lock = std::fs::File::open(path.with_extension("lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.ask("editor", CHECK).output(),
+    )
+    .await
+    .expect("the real check did not wait")
+    .unwrap();
+    assert!(result.status.success());
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    assert!(fixture.opened.lock().unwrap()[2].pack_bytes > 0);
+}
+
+fn short_run(exit: i32) -> Act {
+    json_frame(json!({"type":"result", "ran":true, "exit":exit,
+                      "cache":"miss", "ran_seconds":0.18, "seconds":0.25}))
+}
+
+#[tokio::test]
+async fn spaced_edits_across_sessions_share_two_starts_even_after_refunds() {
+    let fixture = Fixture::new(vec![vec![short_run(0)]; 12]).await;
+    for session in ["editor", "second"] {
+        assert!(fixture
+            .ask(session, CHECK)
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success());
+    }
+    for n in 0..10 {
+        fixture
+            .edit(["editor", "second"][n % 2], &format!("x = {n}"), true)
+            .await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    let credits = fixture.credits_after_refund().await;
+    assert_eq!(credits["global_used"], 2);
+    let calls = fixture.calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c["arguments"]["speculative"] == true)
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn an_edit_reverted_before_the_snapshot_starts_nothing() {
+    let fixture = Fixture::new(vec![vec![short_run(0)]; 2]).await;
+    fixture.seed().await;
+    fixture.edit("editor", "x = 1", true).await;
+    std::fs::remove_file(fixture.cli.repo.path().join("app/source.py")).unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(fixture.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_executed_exit_75_costs_the_metered_time() {
+    let fixture = Fixture::new(vec![vec![ran()], vec![short_run(75)]]).await;
+    fixture.seed().await;
+    fixture.edit("editor", "x = 1", true).await;
+    fixture.wait_for_hook().await;
+    let credits = fixture.credits_after_refund().await;
+    assert_eq!(credits["global_used"], 1);
+    assert!(credits["cooldown_until_epoch_s"].is_null());
+}
+
+#[tokio::test]
+async fn a_conversation_exported_to_the_shell_matches_the_edit_hook() {
+    let fixture = Fixture::new(vec![vec![short_run(0)]; 2]).await;
+    let result = fixture
+        .ask("unused", CHECK)
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env("CURSOR_CONVERSATION_ID", "conversation")
+        .output()
+        .await
+        .unwrap();
+    assert!(result.status.success());
+    fixture.edit("conversation", "x = 1", true).await;
+    fixture.wait_for_hook().await;
+    assert_eq!(fixture.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn before_the_hello_there_is_no_offer_and_a_failure_refunds_every_credit() {
+    let fixture = Fixture::new(vec![vec![ran()]]).await;
+    fixture.seed().await;
+    let release = Arc::new(tokio::sync::Notify::new());
+    *fixture.reject_before_stream.lock().unwrap() = Some(release.clone());
+    fixture.edit("editor", "x = 1", true).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while fixture.calls.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a background call reached the API");
+    let path = fixture
+        .cli
+        .cache_file("speculative-checks-")
+        .with_extension("json");
+    let history: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    release.notify_one();
+    assert!(history["offer"].is_null() && history["offered_tree"].is_null());
+    assert_eq!(fixture.credits_after_refund().await["global_used"], 0);
+    assert_eq!(fixture.opened.lock().unwrap().len(), 1);
+    let history: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert!(history["offer"].is_null());
+}
+
+#[tokio::test]
+async fn a_failed_or_refused_upload_never_defers_the_next_real_pack() {
+    for end in [
+        Act::Cut,
+        json_frame(json!({"type":"result","ran":false,"exit":75})),
+        short_run(1),
+    ] {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let fixture = Fixture::new(vec![
+            vec![ran()],
+            vec![Act::Wait(release.clone()), end],
+            vec![ran()],
+        ])
+        .await;
+        fixture.seed().await;
+        fixture.edit("editor", "x = 1", true).await;
+        fixture.wait_for_offer().await;
+        release.notify_one();
+        let path = fixture
+            .cli
+            .cache_file("speculative-checks-")
+            .with_extension("json");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let history: Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                if history["offer"].is_null() && history["offered_tree"].is_null() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the failed check withdrew its offer");
+        fixture.seed().await;
+        let opened = fixture.opened.lock().unwrap();
+        assert_eq!(
+            opened[1].hello["target_tree"],
+            opened[2].hello["target_tree"]
+        );
+        assert!(opened[2].pack_bytes > 0);
+    }
 }

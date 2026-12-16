@@ -79,7 +79,11 @@ fn stamp_in(
         .and_then(|tool_input| tool_input.get("run_in_background"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if rewrite.output.is_some() || in_background || cwd.trim().is_empty() {
+    if rewrite.output.is_some()
+        || in_background
+        || cwd.trim().is_empty()
+        || mcp_client::command_hints::sensitive_command(check)
+    {
         return;
     }
     let Some(key) = call_key(input) else {
@@ -223,6 +227,9 @@ mod tests {
             &kept(&["go build ./...", "go test ./..."]),
             1_000,
         );
+        assert!(none_left(&dir));
+        // Do not write private arguments even to a short-lived stamp.
+        stamp_in(&dir, &input, "/work", &kept(&["pytest --key dummy"]), 1_000);
         assert!(none_left(&dir));
         // No check kept here.
         stamp_in(&dir, &input, "/work/gitea", &kept(&[]), 1_000);

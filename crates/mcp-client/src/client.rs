@@ -16915,19 +16915,40 @@ impl ContextStreamClient {
         self.search_with_cache("/search/hybrid", body).await
     }
 
+    /// Send one Explore request. The search tool owns compatibility fallback
+    /// and needs to distinguish a server-ranked page from a client fallback.
+    pub async fn search_explore_once(
+        &self,
+        params: SearchParams,
+    ) -> Result<(SearchResponse, Option<String>)> {
+        let body = params.explore_body(&*self.config.read().await);
+        let reply: serde_json::Value = self.post_once("/search/explore", body).await?;
+        let mode = [
+            "executed_mode",
+            "mode_used",
+            "selected_mode",
+            "mode",
+            "search_type",
+        ]
+        .into_iter()
+        .find_map(|field| {
+            reply
+                .get(field)?
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_owned);
+        Ok((search_answer_from_reply(reply)?, mode))
+    }
+
     /// Explore search with server-side mode routing.
     ///
     /// Falls back to `/search/hybrid` on older API versions that do not expose
     /// `/search/explore`.
     pub async fn search_explore(&self, params: SearchParams) -> Result<SearchResponse> {
         let fallback_params = params.clone();
-        let config = self.config.read().await;
-        let mut body = params.with_defaults(&config, "hybrid");
-        drop(config);
-
-        if let Some(obj) = body.as_object_mut() {
-            obj.insert("auto_mode".to_string(), serde_json::Value::Bool(true));
-        }
+        let body = params.explore_body(&*self.config.read().await);
 
         match self
             .post::<serde_json::Value, _>("/search/explore", body)
@@ -23966,6 +23987,12 @@ fn default_project_for(config: &Config, workspace_id: Option<&str>) -> Option<Uu
 }
 
 impl SearchParams {
+    fn explore_body(self, config: &Config) -> serde_json::Value {
+        let mut body = self.with_defaults(config, "hybrid");
+        body["auto_mode"] = serde_json::Value::Bool(true);
+        body
+    }
+
     fn with_defaults(self, config: &Config, search_type: &str) -> serde_json::Value {
         let workspace_id = self.workspace_id.or(config.default_workspace_id);
         // The default project belongs to the default workspace: a search that
@@ -35836,6 +35863,60 @@ mod tests {
         assert!(json.get("session_id").is_none());
         // workspace_id is never duplicated into the body.
         assert!(json.get("workspace_id").is_none());
+    }
+
+    #[test]
+    fn search_explore_preserves_the_full_hybrid_body_and_requests_auto() {
+        let params = SearchParams {
+            query: "filter by extension".into(),
+            project_id: Some(Uuid::new_v4()),
+            installation_id: Some(Uuid::new_v4()),
+            checkout_locator: Some("opaque".into()),
+            session_id: Some("search-session".into()),
+            hot_paths_hint: Some(HotPathsHint {
+                entries: vec![HotPathHintEntry {
+                    path: "src/filter.rs".into(),
+                    score: 0.8,
+                    source: "recent".into(),
+                }],
+                confidence: 0.7,
+                generated_at: "2026-10-01T00:00:00Z".into(),
+                profile_version: 1,
+            }),
+            ..SearchParams::default()
+        };
+        let config = Config::default();
+        let mut expected = params.clone().with_defaults(&config, "hybrid");
+        expected["auto_mode"] = serde_json::json!(true);
+        assert_eq!(params.explore_body(&config), expected);
+    }
+
+    #[tokio::test]
+    async fn search_explore_once_returns_the_mode_and_never_falls_back_in_the_client() {
+        let (client, server) = client_with_raw_responses(
+            vec![
+                raw_response("200 OK", "", r#"{"paths":["z","a"],"mode":"keyword"}"#),
+                raw_response("200 OK", "", r#"{"count":3,"search_type":"semantic"}"#),
+                raw_response("404 Not Found", "", r#"{"error":"route not found"}"#),
+            ],
+            Duration::from_millis(100),
+        )
+        .await;
+        let (page, mode) = client
+            .search_explore_once(SearchParams::default())
+            .await
+            .unwrap();
+        assert_eq!(mode.as_deref(), Some("keyword"));
+        assert_eq!(page.paths, ["z", "a"]);
+        let (page, mode) = client
+            .search_explore_once(SearchParams::default())
+            .await
+            .unwrap();
+        assert_eq!(mode.as_deref(), Some("semantic"));
+        assert_eq!(page.count, Some(3));
+        let failure = client.search_explore_once(SearchParams::default()).await;
+        assert!(matches!(failure, Err(Error::Http { status: 404, .. })));
+        assert_eq!(server.await.unwrap(), 3);
     }
 
     #[tokio::test]

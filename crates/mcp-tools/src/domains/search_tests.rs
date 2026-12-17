@@ -14983,6 +14983,204 @@ mod scope_widening_tests {
             .collect()
     }
 
+    async fn auto_route_tool(route: Route) -> (RoutedServer, SearchTool, Uuid, Uuid) {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let server = RoutedServer::spawn(Box::new(move |line, body| {
+            if line.contains("/search/") {
+                return route(line, body);
+            }
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        (server, tool, workspace, project)
+    }
+
+    fn search_routes(server: &RoutedServer) -> Vec<String> {
+        searches_sent(server)
+            .into_iter()
+            .map(|(path, _)| path.rsplit('/').next().unwrap().to_string())
+            .collect()
+    }
+
+    fn auto_page() -> String {
+        json!({
+            "executed_mode": "hybrid",
+            "results": [
+                {"id": "a", "file_path": "src/first.rs", "content": "fn unrelated() {}", "score": 0.0},
+                {"id": "b", "file_path": "src/second.rs", "content": "fn partial() {}", "score": 0.1},
+                {"id": "c", "file_path": "src/last.rs", "content": "upload size limit validation", "score": 0.4}
+            ],
+            "total": 3
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn auto_route_posts_once_with_the_resolved_parameters_and_keeps_server_order() {
+        let (server, tool, workspace, project) =
+            auto_route_tool(Box::new(|_, _| (200, auto_page()))).await;
+        let query = "upload size limit validation";
+        let result = tool
+            .execute(json!({
+                "query": query, "limit": 3, "output_format": "full", "context_lines": 2,
+                "include_content": true, "file_types": ["rs"], "explain": true, "offset": 0,
+                "content_max_chars": 500, "exact_match_boost": 1.2
+            }))
+            .await
+            .unwrap();
+        assert_eq!(search_routes(&server), ["explore"]);
+        let body = &server.search_bodies()[0];
+        for (key, value) in json!({
+            "query": query, "workspace_id": workspace, "project_id": project, "limit": 3,
+            "output_format": "full", "context_lines": 2, "include_content": true,
+            "file_types": ["rs"], "include_memory": false, "explain": true,
+            "auto_mode": true, "content_max_chars": 500, "exact_match_boost": 1.2
+        })
+        .as_object()
+        .unwrap()
+        {
+            assert_eq!(&body[key], value, "{key}: {body}");
+        }
+        assert_eq!(body["filters"]["file_types"], json!(["rs"]));
+        let structured = result.structured_content.as_ref().unwrap();
+        let info = &structured["search_explainability"];
+        assert_eq!(info["executed_mode"], "hybrid");
+        assert_eq!(info["token_demotions"], 0);
+        assert_eq!(info["broad_fallbacks_enabled"], false);
+        let paths: Vec<_> = structured["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["file_path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, ["src/first.rs", "src/second.rs", "src/last.rs"]);
+        let text = text_of(&result);
+        assert!(text.find("first.rs").unwrap() < text.find("second.rs").unwrap());
+        assert!(text.find("second.rs").unwrap() < text.find("last.rs").unwrap());
+    }
+
+    #[tokio::test]
+    async fn auto_route_empty_is_final_and_an_unnamed_mode_is_auto() {
+        let (server, tool, _, _) = auto_route_tool(Box::new(|_, _| {
+            (200, json!({"results": [], "total": 0}).to_string())
+        }))
+        .await;
+        let result = tool
+            .execute(
+                json!({"query": "upload size limit validation", "mode": "auto", "explain": true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_routes(&server), ["explore"]);
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["search_explainability"]["executed_mode"], "auto");
+        assert_eq!(structured["total"], 0);
+    }
+
+    #[tokio::test]
+    async fn auto_route_quoted_miss_only_tries_exhaustive_for_the_literal() {
+        let (server, tool, _, _) = auto_route_tool(Box::new(|line, _| {
+            if line.contains("/search/exhaustive") {
+                (200, json!({"paths": ["src/one.rs"]}).to_string())
+            } else {
+                (200, json!({"results": [], "total": 0}).to_string())
+            }
+        }))
+        .await;
+        let result = tool
+            .execute(json!({"query": r#""a literal""#, "output_format": "paths", "explain": true}))
+            .await
+            .unwrap();
+        assert_eq!(search_routes(&server), ["explore", "exhaustive"]);
+        assert_eq!(server.search_bodies()[1]["query"], "a literal");
+        assert!(text_of(&result).contains("src/one.rs"));
+        let info = &result.structured_content.unwrap()["search_explainability"];
+        assert_eq!(info["executed_mode"], "exhaustive");
+        assert!(info["fallback_note"].as_str().unwrap().contains("literal"));
+    }
+
+    #[tokio::test]
+    async fn auto_route_failure_returns_to_client_routing_once_and_says_so() {
+        for (status, error) in [
+            (500, "broken"),
+            (503, "busy"),
+            (404, "not found"),
+            (422, "unknown field auto_mode"),
+        ] {
+            let (server, tool, _, _) = auto_route_tool(Box::new(move |line, _| {
+                if line.contains("/search/explore") {
+                    (status, json!({"error": error}).to_string())
+                } else {
+                    (200, json!({"paths": ["src/upload.rs"]}).to_string())
+                }
+            }))
+            .await;
+            let result = tool
+                .execute(json!({"query": "upload_limit", "mode": "auto", "explain": true}))
+                .await
+                .unwrap();
+            assert_eq!(search_routes(&server), ["explore", "keyword"], "{status}");
+            let info = &result.structured_content.unwrap()["search_explainability"];
+            assert_eq!(info["executed_mode"], "keyword");
+            assert!(info["fallback_note"]
+                .as_str()
+                .unwrap()
+                .contains("/search/explore"));
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_route_leaves_explicit_modes_and_continuations_alone() {
+        for (input, expected) in [
+            (
+                json!({"query": "upload size limit validation", "mode": "hybrid"}),
+                "hybrid",
+            ),
+            (
+                json!({"query": "upload_limit", "mode": "refactor", "cursor": "opaque"}),
+                "refactor",
+            ),
+            (json!({"query": "upload_limit", "offset": 10}), "keyword"),
+            (
+                json!({"query": "upload_limit", "include_memory": true}),
+                "keyword",
+            ),
+        ] {
+            let (server, tool, _, _) = auto_route_tool(Box::new(|_, _| {
+                (
+                    200,
+                    json!({"results": [{"id": "a", "file_path": "a.rs", "score": 1.0}]})
+                        .to_string(),
+                )
+            }))
+            .await;
+            tool.execute(input.clone()).await.unwrap();
+            assert_eq!(search_routes(&server), [expected], "{input}");
+            let body = &server.search_bodies()[0];
+            assert!(body.get("auto_mode").is_none());
+            assert_eq!(body["cursor"], input["cursor"]);
+            assert_eq!(body["offset"], input["offset"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_route_client_switch_uses_the_original_mode() {
+        if !in_a_child_process(
+            "auto_route_client_switch_uses_the_original_mode",
+            &[("CONTEXTSTREAM_SEARCH_AUTO_ROUTE", "client")],
+        ) {
+            return;
+        }
+        let (server, tool, _, _) = auto_route_tool(Box::new(|_, _| (200, auto_page()))).await;
+        tool.execute(json!({"query": "upload_limit"}))
+            .await
+            .unwrap();
+        assert_eq!(search_routes(&server), ["keyword"]);
+    }
+
     /// Review of the keyword route (R-M1): a callers question the graph does
     /// not answer was searched by keyword as written, so the API checked the
     /// sentence literally and the answer opened with "no indexed file

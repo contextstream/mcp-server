@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.171
+
+- **Auto search in a project now uses ContextStream's server-side auto search in a single request and keeps its ranking, so the best-matching files come first.**
+  - It applies to the first page of an auto search scoped to a project, without memory results. Explicit modes, later pages and memory searches are unchanged.
+  - If the server's auto search times out or the route is not available, the search falls back once to the previous client-side routing; refusals and invalid queries are reported as before.
+  - Set `CONTEXTSTREAM_SEARCH_AUTO_ROUTE=client` to restore the previous client-side routing. For the hosted HTTP server, set it on the gateway.
+
 ## 1.0.170
 
 - **Find Decision Tables and saved questions by asking for a rubric in a skill. Preview the columns before starting a run.** A search of the tool catalogue for "decision tables", or for using a saved question as a rubric in a skill, now leads to the `questions` tool, whose title and description name Decision Tables first.

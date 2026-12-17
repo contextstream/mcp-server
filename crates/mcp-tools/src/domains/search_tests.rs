@@ -14993,6 +14993,93 @@ mod scope_widening_tests {
             .collect()
     }
 
+    #[test]
+    fn auto_route_only_serves_ordinary_project_first_pages() {
+        let project = Some(Uuid::new_v4());
+        let mut params = SearchParams {
+            query: "upload size limit validation".into(),
+            include_memory: Some(false),
+            ..Default::default()
+        };
+        let eligible = |params: &SearchParams, input: Option<&str>| {
+            let (mode, auto, _) = resolve_mode(input, &params.query, None);
+            explore_project(true, auto, mode, project, params, false)
+        };
+        assert_eq!(eligible(&params, None), project);
+        params.offset = Some(0);
+        assert_eq!(eligible(&params, Some(" AUTO ")), project);
+        for mode in [
+            "keyword",
+            "hybrid",
+            "semantic",
+            "refactor",
+            "pattern",
+            "exhaustive",
+            "team",
+            "crawl",
+            "guided",
+            "fuzzy",
+            "vector",
+        ] {
+            assert_eq!(eligible(&params, Some(mode)), None, "{mode}");
+        }
+        for (enabled, mode, scope, graph) in [
+            (false, SearchMode::Hybrid, project, false),
+            (true, SearchMode::Team, project, false),
+            (true, SearchMode::Hybrid, None, false),
+            (true, SearchMode::Keyword, project, true),
+        ] {
+            assert_eq!(
+                explore_project(enabled, true, mode, scope, &params, graph),
+                None
+            );
+        }
+        params.offset = Some(1);
+        assert_eq!(eligible(&params, None), None);
+        params.offset = None;
+        params.cursor = Some("opaque".into());
+        assert_eq!(eligible(&params, None), None);
+        params.cursor = None;
+        params.include_memory = Some(true);
+        assert_eq!(eligible(&params, None), None);
+    }
+
+    #[test]
+    fn auto_route_falls_back_only_on_timeout_server_or_compatibility_errors() {
+        assert!(explore_can_fall_back(&Error::Timeout(12)));
+        assert!(explore_can_fall_back(&Error::route_not_found("missing")));
+        for (status, message) in [
+            (400, "unsupported parameter auto_mode"),
+            (400, "search_type is not supported"),
+            (404, "Cannot POST /api/v1/search/explore"),
+            (405, "method not allowed"),
+            (408, "request timeout"),
+            (410, "route no longer supported"),
+            (422, "unknown field explain"),
+            (500, "error"),
+            (504, "gateway timeout"),
+        ] {
+            assert!(
+                explore_can_fall_back(&Error::http(status, message)),
+                "{status}"
+            );
+        }
+        for (status, message) in [
+            (400, "query is required"),
+            (401, "invalid key"),
+            (403, "access denied"),
+            (404, "project not found"),
+            (404, "project not found for /search/explore"),
+            (422, "invalid workspace"),
+            (429, "too many requests"),
+        ] {
+            assert!(
+                !explore_can_fall_back(&Error::http(status, message)),
+                "{status}"
+            );
+        }
+    }
+
     async fn auto_route_tool(route: Route) -> (RoutedServer, SearchTool, Uuid, Uuid) {
         let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
         let server = RoutedServer::spawn(Box::new(move |line, body| {
@@ -15073,6 +15160,106 @@ mod scope_widening_tests {
     }
 
     #[tokio::test]
+    async fn auto_route_compact_symbol_results_keep_the_server_prefix() {
+        let (server, tool, _, _) = auto_route_tool(Box::new(|_, _| {
+            (
+                200,
+                json!({
+                    "mode": "keyword",
+                    "results": [
+                        {"id": "a", "file_path": "web/users/u/projects/p/src/build/one.rs", "content": "unrelated"},
+                        {"id": "b", "file_path": "src/two.rs", "content": "other"},
+                        {"id": "c", "file_path": "src/three.rs", "content": "Repo::save()"}
+                    ]
+                })
+                .to_string(),
+            )
+        }))
+        .await;
+        let result = tool
+            .execute(json!({"query": "Repo::save()", "limit": 2}))
+            .await
+            .unwrap();
+        assert_eq!(search_routes(&server), ["explore"]);
+        let text = text_of(&result);
+        assert!(
+            text.find("one.rs").unwrap() < text.find("two.rs").unwrap(),
+            "{text}"
+        );
+        assert!(!text.contains("three.rs"), "{text}");
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["mode"], "keyword");
+        assert_eq!(structured["results"].as_array().unwrap().len(), 2);
+        assert_eq!(structured["results"][0]["file_path"], "src/build/one.rs");
+        assert_eq!(structured["results"][1]["file_path"], "src/two.rs");
+    }
+
+    #[tokio::test]
+    async fn auto_route_does_not_retry_a_refusal_or_a_bad_query() {
+        for status in [400, 401, 403, 404, 422, 429] {
+            let (server, tool, _, _) = auto_route_tool(Box::new(move |_, _| {
+                (
+                    status,
+                    json!({"error": "project not found or invalid query"}).to_string(),
+                )
+            }))
+            .await;
+            let result = tool.execute(json!({"query": "upload_limit"})).await;
+            assert!(result.is_err(), "{status}");
+            assert_eq!(search_routes(&server), ["explore"], "{status}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_route_on_stdio_neither_prunes_remote_rows_nor_adds_local_matches() {
+        let (server, _, workspace, project) = auto_route_tool(Box::new(|_, _| {
+            (
+                200,
+                json!({"paths": ["remote/z.rs", "remote/a.rs"]}).to_string(),
+            )
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("other.rs"), "fn upload_limit() {}").unwrap();
+        let tool = local_checkout_tool(&server.base_url, workspace, project, root.path()).await;
+        let result = tool
+            .execute(json!({"query": "upload_limit", "output_format": "paths"}))
+            .await
+            .unwrap();
+        assert_eq!(search_routes(&server), ["explore"]);
+        let text = text_of(&result);
+        assert!(
+            text.find("z.rs").unwrap() < text.find("a.rs").unwrap(),
+            "{text}"
+        );
+        assert!(!text.contains("other.rs"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn auto_route_compact_failure_names_the_fallback_in_both_answers() {
+        let (server, tool, _, _) = auto_route_tool(Box::new(|line, _| {
+            if line.contains("/search/explore") {
+                (500, json!({"error": "broken"}).to_string())
+            } else {
+                (200, json!({"paths": ["src/upload.rs"]}).to_string())
+            }
+        }))
+        .await;
+        let result = tool
+            .execute(json!({"query": "upload_limit"}))
+            .await
+            .unwrap();
+        assert_eq!(search_routes(&server), ["explore", "keyword"]);
+        assert!(text_of(&result).contains("/search/explore"));
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["mode"], "keyword");
+        assert!(structured["mode_note"]
+            .as_str()
+            .unwrap()
+            .contains("/search/explore"));
+    }
+
+    #[tokio::test]
     async fn auto_route_empty_is_final_and_an_unnamed_mode_is_auto() {
         let (server, tool, _, _) = auto_route_tool(Box::new(|_, _| {
             (200, json!({"results": [], "total": 0}).to_string())
@@ -15105,11 +15292,50 @@ mod scope_widening_tests {
             .await
             .unwrap();
         assert_eq!(search_routes(&server), ["explore", "exhaustive"]);
+        assert_eq!(server.search_bodies()[0]["query"], "a literal");
         assert_eq!(server.search_bodies()[1]["query"], "a literal");
         assert!(text_of(&result).contains("src/one.rs"));
         let info = &result.structured_content.unwrap()["search_explainability"];
         assert_eq!(info["executed_mode"], "exhaustive");
         assert!(info["fallback_note"].as_str().unwrap().contains("literal"));
+    }
+
+    #[tokio::test]
+    async fn auto_route_timeout_gives_the_client_router_one_turn() {
+        use crate::testing::{within_real_time, FrozenClock};
+
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let sent = arrived.clone();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let server = RoutedServer::spawn_concurrent(Box::new(move |line, _| {
+            if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
+                return (200, project_body(project, workspace));
+            }
+            if line.contains("/search/explore") {
+                sent.notify_one();
+                let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(60));
+            }
+            if line.contains("/search/") {
+                return (200, json!({"paths": ["src/upload.rs"]}).to_string());
+            }
+            (404, json!({"error": "not found"}).to_string())
+        }));
+        let tool = hosted_graph_tool(&server, workspace, project).await;
+        let _clock = FrozenClock::stop();
+        let call =
+            tokio::spawn(async move { tool.execute(json!({"query": "upload_limit"})).await });
+        let limit = Duration::from_secs(60);
+        within_real_time(limit, "the Explore request", arrived.notified()).await;
+        tokio::time::advance(HYBRID_FAST_FALLBACK + Duration::from_millis(1)).await;
+        let result = within_real_time(limit, "the fallback", call)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(release);
+        assert_eq!(search_routes(&server), ["explore", "keyword"]);
+        assert!(text_of(&result).contains("/search/explore"));
     }
 
     #[tokio::test]
@@ -15174,6 +15400,26 @@ mod scope_widening_tests {
             assert_eq!(body["cursor"], input["cursor"]);
             assert_eq!(body["offset"], input["offset"]);
         }
+    }
+
+    #[tokio::test]
+    async fn auto_route_honors_inferred_memory_and_explicit_code_only() {
+        let (server, tool, _, _) = auto_route_tool(Box::new(|_, _| {
+            (
+                200,
+                json!({"results":[{"id":"1","file_path":"a.rs","score":1.0}]}).to_string(),
+            )
+        }))
+        .await;
+        let query = "simplify reading files in memory";
+        tool.execute(json!({"query": query})).await.unwrap();
+        tool.execute(json!({"query": query, "include_memory": false}))
+            .await
+            .unwrap();
+        assert_eq!(search_routes(&server), ["hybrid", "explore"]);
+        let bodies = server.search_bodies();
+        assert_eq!(bodies[0]["include_memory"], true);
+        assert_eq!(bodies[1]["include_memory"], false);
     }
 
     #[tokio::test]

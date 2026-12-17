@@ -11460,10 +11460,10 @@ mod scope_widening_tests {
         let (_, named) = ask(json!({"query": question, "mode": "hybrid"})).await;
         assert!(named.get("mode").is_none(), "{named}");
         let (_, chosen) = ask(json!({"query": question})).await;
-        assert_eq!(chosen["mode"], "hybrid", "{chosen}");
+        assert_eq!(chosen["mode"], "auto", "{chosen}");
         let question = "shrink an uploaded avatar image file";
         let (_, chosen) = ask(json!({"query": question})).await;
-        assert_eq!(chosen["mode"], "hybrid", "{chosen}");
+        assert_eq!(chosen["mode"], "auto", "{chosen}");
         let (_, named) = ask(json!({"query": question, "mode": "hybrid"})).await;
         assert!(named.get("mode").is_none(), "{named}");
     }
@@ -11899,12 +11899,14 @@ mod scope_widening_tests {
 
         // A backtick-wrapped command is exact text, sent without backticks.
         let sent = searches("`cargo build --release`").await;
-        assert!(sent[0].0.contains("keyword"), "{sent:?}");
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].0.contains("/search/explore"), "{sent:?}");
         assert_eq!(sent[0].1, "cargo build --release", "{sent:?}");
 
         // An escaped quote inside a quoted literal is part of the literal.
         let sent = searches("\"log \\\"file\\\" missing\"").await;
-        assert!(sent[0].0.contains("keyword"), "{sent:?}");
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].0.contains("/search/explore"), "{sent:?}");
         assert_eq!(sent[0].1, "log \"file\" missing", "{sent:?}");
     }
 
@@ -12157,6 +12159,11 @@ mod scope_widening_tests {
             if line.contains(&format!("/projects/{project}")) && !line.contains("/index") {
                 return (200, project_body(project, workspace));
             }
+            // These retries are part of the client router. Exercise them on
+            // an older API that has no Explore route.
+            if line.contains("/search/explore") {
+                return (405, json!({"error": "method not allowed"}).to_string());
+            }
             let request: Value = serde_json::from_str(body).unwrap_or_default();
             let answers = line.contains(&format!("/search/{endpoint}"))
                 && query.is_none_or(|query| request["query"] == query);
@@ -12190,6 +12197,9 @@ mod scope_widening_tests {
         })
         .await
         .expect("the search answers");
+        let routes = search_routes(&server);
+        assert_eq!(routes[0], "explore");
+        assert_eq!(routes.iter().filter(|route| *route == "explore").count(), 1);
         (
             text_of(&result),
             result.structured_content.clone().unwrap_or_default(),
@@ -21183,13 +21193,15 @@ mod scope_widening_tests {
                 .await
                 .expect("the search answers");
                 let bodies = server.search_bodies();
-                assert_eq!(bodies[0]["search_type"], "refactor", "{}", bodies[0]);
-                assert_eq!(bodies[0]["limit"], 15, "{arguments}: {}", bodies[0]);
-                assert!(
-                    bodies[0].get("output_format").is_none(),
-                    "{arguments}: {}",
-                    bodies[0]
-                );
+                // This fixture only implements concrete endpoints. The
+                // original refactor defaults apply to both requests.
+                assert_eq!(search_routes(&server), ["explore", "refactor"]);
+                assert_eq!(bodies[0]["auto_mode"], true);
+                assert_eq!(bodies[1]["search_type"], "refactor");
+                for body in bodies {
+                    assert_eq!(body["limit"], 15, "{arguments}: {body}");
+                    assert!(body.get("output_format").is_none(), "{arguments}: {body}");
+                }
             }
             // Named by the caller, the same word gets line rows and 50.
             let (_, _, bodies) =
@@ -21503,7 +21515,8 @@ mod scope_widening_tests {
                         .to_string(),
                     );
                 }
-                let exhaustive = line.contains("/search/exhaustive");
+                let explore = line.contains("/search/explore");
+                let exhaustive = line.contains("/search/exhaustive") || explore;
                 let refactor = line.contains("/search/refactor");
                 let query = request["query"].as_str().unwrap_or_default();
                 if !(exhaustive || refactor)
@@ -21522,6 +21535,9 @@ mod scope_widening_tests {
                     &exhaustive_rows
                 };
                 let mut answer = line_rows_data(&request, refactor, rows, 137);
+                if explore {
+                    answer["executed_mode"] = json!("exhaustive");
+                }
                 let later_page = request["offset"].as_u64().unwrap_or(0) > 0
                     || request
                         .get("cursor")
@@ -23850,7 +23866,9 @@ mod scope_widening_tests {
                                     let body: Value = serde_json::from_str(body).ok()?;
                                     if line.contains("/search/refactor") {
                                         Some((true, body))
-                                    } else if line.contains("/search/exhaustive") {
+                                    } else if line.contains("/search/exhaustive")
+                                        || line.contains("/search/explore")
+                                    {
                                         Some((false, body))
                                     } else {
                                         None
@@ -24885,12 +24903,15 @@ mod scope_widening_tests {
                 let server = keyword_by_text_server(project, workspace);
                 let tool = hosted_graph_tool(&server, workspace, project).await;
                 let _ = take(&tool, &server, json!({"query": query})).await;
-                let texts = keyword_texts(&server);
-                assert_eq!(
-                    texts.first().map(String::as_str),
-                    Some(sent),
-                    "{query}: {texts:?}"
-                );
+                // A quoted question is ordinary literal text. Quoting only
+                // the name keeps the special callers lookup.
+                let endpoint = if query.starts_with('"') {
+                    "explore"
+                } else {
+                    "keyword"
+                };
+                assert_eq!(search_routes(&server)[0], endpoint, "{query}");
+                assert_eq!(server.search_bodies()[0]["query"], sent, "{query}");
             }
         }
     }
@@ -25375,8 +25396,10 @@ mod exhaustive_without_a_project {
         let guard = source
             .find("if requested_mode == SearchMode::Exhaustive\n            && candidate_project_ids.iter().all(Option::is_none)")
             .expect("the exhaustive guard");
+        let explore = source.find("match run_explore(").expect("auto dispatch");
+        assert!(guard < explore);
         let first_search = source
-            .find("for (idx, candidate_project_id) in candidate_project_ids.iter().enumerate()")
+            .find("for (idx, candidate_project_id) in client_candidates.iter().enumerate()")
             .expect("the candidate loop");
         assert!(guard < first_search);
     }
@@ -25803,13 +25826,13 @@ mod related_pass_tests {
     }
 
     #[test]
-    fn the_pass_starts_before_the_primary_search_and_is_collected_after_it() {
+    fn the_pass_starts_before_the_primary_client_search_and_is_collected_after_it() {
         let source = include_str!("search.rs");
         let start = source
             .find("let mut related_pass = related_pass_allowed")
             .expect("the related pass starts in execute_inner");
         let first_search = source
-            .find("for (idx, candidate_project_id) in candidate_project_ids.iter().enumerate()")
+            .find("for (idx, candidate_project_id) in client_candidates.iter().enumerate()")
             .expect("the candidate loop");
         let collected = source
             .find(".finish_within(RELATED_GRACE_AFTER_PRIMARY)")

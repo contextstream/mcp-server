@@ -1301,6 +1301,8 @@ fn build_hot_paths_hint(query: &str, active_paths: &[String]) -> Option<HotPaths
 /// Search mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SearchMode {
+    /// Explore returned an answer without naming its concrete mode.
+    Auto,
     #[default]
     Hybrid,
     Semantic,
@@ -1326,7 +1328,12 @@ pub enum SearchMode {
 
 impl SearchMode {
     pub fn from_str(s: &str) -> Self {
-        match s.to_lowercase().as_str() {
+        Self::parse(s).unwrap_or(Self::Hybrid)
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s.to_lowercase().as_str() {
+            "hybrid" => Self::Hybrid,
             "semantic" => Self::Semantic,
             "keyword" | "text" => Self::Keyword,
             "pattern" | "regex" => Self::Pattern,
@@ -1337,12 +1344,13 @@ impl SearchMode {
             "guided" | "navigate" => Self::Guided,
             "fuzzy" | "typo" => Self::Fuzzy,
             "vector" | "knn" => Self::Vector,
-            _ => Self::Hybrid,
-        }
+            _ => return None,
+        })
     }
 
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Hybrid => "hybrid",
             Self::Semantic => "semantic",
             Self::Keyword => "keyword",
@@ -8536,7 +8544,7 @@ async fn execute_api_search_attempt(
         SearchMode::Refactor => client.search_refactor(params).await?,
         SearchMode::Team => client.search_team(params).await?,
         SearchMode::Crawl => client.search_crawl(params).await?,
-        SearchMode::Guided | SearchMode::Fuzzy | SearchMode::Vector => {
+        SearchMode::Auto | SearchMode::Guided | SearchMode::Fuzzy | SearchMode::Vector => {
             return Err(Error::Validation(format!(
                 "{} is not a direct API search attempt mode",
                 mode.as_str()
@@ -14017,6 +14025,119 @@ fn append_related_project_results_in_format(
     notes
 }
 
+/// Only the primary API search can enter Explore. Local work, graph
+/// questions (including their name-based fallback) and secondary searches
+/// have their own contracts. Memory here includes inferred memory intent.
+fn explore_project(
+    enabled: bool,
+    auto: bool,
+    mode: SearchMode,
+    project: Option<Uuid>,
+    params: &SearchParams,
+    graph_question: bool,
+) -> Option<Uuid> {
+    project.filter(|_| {
+        enabled
+            && auto
+            && mode != SearchMode::Team
+            && !graph_question
+            && params.cursor.is_none()
+            && params.offset.unwrap_or(0) == 0
+            && params.include_memory == Some(false)
+    })
+}
+
+/// Older deployments can reject the endpoint or its parameters. A refused
+/// key, an inaccessible project or a malformed query must still surface.
+fn explore_can_fall_back(error: &Error) -> bool {
+    let Error::Http {
+        status, message, ..
+    } = error
+    else {
+        return matches!(error, Error::Timeout(_));
+    };
+    match *status {
+        405 | 408 | 500..=599 => return true,
+        401..=403 | 429 => return false,
+        400..=499 => {}
+        _ => return false,
+    }
+    let message = message.trim().to_ascii_lowercase();
+    if *status == 404
+        && (error.is_route_not_found()
+            || matches!(
+                message.as_str(),
+                "not found" | "404 not found" | "404 page not found"
+            )
+            || message.contains("route not found")
+            || message.contains("endpoint not found")
+            || (message.contains("cannot post") && message.contains("/search/explore")))
+    {
+        return true;
+    }
+    let mentions = |words: &[&str]| words.iter().any(|word| message.contains(word));
+    mentions(&[
+        "unsupported",
+        "not supported",
+        "no longer supported",
+        "unknown",
+        "unrecognized",
+        "unexpected",
+        "not allowed",
+    ]) && mentions(&[
+        "parameter",
+        "field",
+        "argument",
+        "auto_mode",
+        "search_type",
+        "route",
+        "endpoint",
+        "/search/explore",
+    ])
+}
+
+const EXPLORE_FALLBACK_NOTE: &str =
+    "Server auto search (/search/explore) was unavailable. Used client routing.";
+
+async fn run_explore(
+    client: &ContextStreamClient,
+    mut params: SearchParams,
+) -> Result<(SearchResponse, SearchMode, Option<String>)> {
+    // Surrounding quotes are tool syntax. Use the same normalized literal
+    // as keyword, and keep it for the one completeness attempt on a miss.
+    let quoted_params = extract_quoted_literal(&params.query).map(|literal| {
+        params.query = literal;
+        params.clone()
+    });
+    let (answer, mode) =
+        tokio::time::timeout(HYBRID_FAST_FALLBACK, client.search_explore_once(params))
+            .await
+            .map_err(|_| Error::Timeout(HYBRID_FAST_FALLBACK.as_secs()))??;
+    let result = normalize_response(answer);
+    let executed = mode
+        .as_deref()
+        .and_then(SearchMode::parse)
+        .unwrap_or(SearchMode::Auto);
+    let mut note = scope_remediation_note(&result);
+
+    if let Some(exhaustive) = quoted_params {
+        note = append_note(note, "Normalized surrounding quotes before auto search.");
+        if result.scope_is_valid() && !response_has_hits(&result) {
+            // Call the endpoint directly so its own client mode retries
+            // cannot turn an empty literal into a broader search.
+            if let Ok(page) =
+                execute_api_search_attempt(client, SearchMode::Exhaustive, exhaustive).await
+            {
+                if response_has_hits(&page) {
+                    note = append_note(note, "Auto search returned no results. Retried exhaustive search for complete literal coverage.");
+                    return Ok((page, SearchMode::Exhaustive, note));
+                }
+            }
+        }
+    }
+    Ok((result, executed, note))
+}
+
 /// The note of a routed callers question's keyword search: which name it
 /// looked for. The compact answer keeps it even when keyword answered as
 /// asked, since the header quotes the question and the rows are the name's.
@@ -14061,10 +14182,15 @@ async fn run_search_for_mode(
     let strict_symbol_first_pass = looks_like_symbol_anchor_query(&normalized_retry_query);
 
     // Route to the appropriate search endpoint.
-    // Auto-selected and explicit hybrid both use /search/hybrid (matching TypeScript).
+    // Client routing, including compatibility fallback, uses concrete endpoints.
     let semantic_prefers_hybrid = requested_mode == SearchMode::Semantic
         && prefers_hybrid_for_code_location_query(original_query);
     let (mut result, mut executed_mode, mut mode_fallback_note) = match requested_mode {
+        SearchMode::Auto => {
+            return Err(Error::Validation(
+                "client routing requires a concrete search mode".into(),
+            ));
+        }
         SearchMode::Hybrid => {
             if strict_symbol_first_pass {
                 if let Ok(keyword_attempt) =
@@ -15712,6 +15838,7 @@ async fn finalize_guided_search_result(
 /// Unified search tool handler.
 pub struct SearchTool {
     client: ContextStreamClient,
+    server_auto_route: bool,
     session: Arc<SessionManager>,
     index_keeper: Arc<super::index_keeper::IndexKeeper>,
     /// Atlas product layer for premium MongoDB Atlas-backed search
@@ -15732,8 +15859,14 @@ impl SearchTool {
         index_keeper: Arc<super::index_keeper::IndexKeeper>,
         atlas_layer: mcp_types::atlas_layer::AtlasLayer,
     ) -> Self {
+        static SERVER_AUTO_ROUTE: OnceLock<bool> = OnceLock::new();
+        let server_auto_route = *SERVER_AUTO_ROUTE.get_or_init(|| {
+            !std::env::var("CONTEXTSTREAM_SEARCH_AUTO_ROUTE")
+                .is_ok_and(|route| route.trim().eq_ignore_ascii_case("client"))
+        });
         Self {
             client,
+            server_auto_route,
             session,
             index_keeper,
             atlas_layer,
@@ -17294,6 +17427,7 @@ impl SearchTool {
         if !graph_can_serve {
             not_asked_why(GraphFallback::RequestShape);
         }
+        let graph_question = structure_question.is_some();
         let structure_question = structure_question.clone().filter(|_| graph_can_serve);
         // The session's own workspace and project: what init (or a project
         // tool, scope recovery, a search with a folder) bound, else what the
@@ -17478,6 +17612,41 @@ impl SearchTool {
                 }
             }
         }
+        type SelectedSearchAttempt = (
+            usize,
+            Option<Uuid>,
+            SearchResponse,
+            SearchMode,
+            Option<String>,
+        );
+        record_stage_ms("pre_search_ms", handler_started.elapsed());
+        let primary_started = Instant::now();
+        let mut selected: Option<SelectedSearchAttempt> = None;
+        // Try the primary project once, before any legacy candidate or
+        // related-project fan-out. A successful page, even empty, is final.
+        let auto_project = explore_project(
+            self.server_auto_route,
+            mode_auto_selected,
+            requested_mode,
+            searched_first.filter(|_| prefers_project_scope),
+            &base_params,
+            graph_question,
+        );
+        if let Some(project) = auto_project {
+            let params = SearchParams {
+                project_id: Some(project),
+                ..base_params.clone()
+            };
+            match run_explore(&self.client, params).await {
+                Ok((page, mode, note)) => selected = Some((0, Some(project), page, mode, note)),
+                Err(err) if explore_can_fall_back(&err) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let server_answer = selected.is_some();
+        let explore_fell_back = auto_project.is_some() && !server_answer;
+        let allow_broad_fallbacks = !server_answer && allow_broad_fallbacks;
+        let related_pass_allowed = !server_answer && related_pass_allowed;
         let mut related_pass = related_pass_allowed
             .then(|| candidate_project_ids.iter().flatten().next().copied())
             .flatten()
@@ -17491,53 +17660,61 @@ impl SearchTool {
                     primary,
                 )
             });
+        // Keep the concrete client mode available for every compatibility
+        // attempt, including a related pass after project recovery.
+        let reported_request = if auto_project.is_some() {
+            SearchMode::Auto
+        } else {
+            requested_mode
+        };
         let mut fallback_stages: Vec<String> = Vec::new();
         push_fallback_stage(
             &mut fallback_stages,
-            format!("requested:{}", requested_mode.as_str()),
+            format!("requested:{}", reported_request.as_str()),
         );
+        if let Some((_, _, _, mode, _)) = selected.as_ref() {
+            push_fallback_stage(&mut fallback_stages, format!("explore:{}", mode.as_str()));
+        } else if explore_fell_back {
+            push_fallback_stage(&mut fallback_stages, "explore:client_fallback".to_string());
+        }
 
         // Phase 3: For identifier queries, spawn local ripgrep in parallel with
         // the API call so we have local results ready without extra latency.
-        let parallel_local_handle = if local_files_allowed && is_identifier_query(&input.query) {
-            if let Some(ref sfp) = session_folder_path {
-                let folder = PathBuf::from(sfp.clone());
-                let query_clone = input.query.clone();
-                let file_type_filter_clone =
-                    normalize_file_type_filter(input.file_types.as_deref());
-                let ctx_lines = resolved_context_lines.unwrap_or(0) as usize;
-                let max_chars = resolved_content_max_chars.max(50) as usize;
-                Some(tokio::task::spawn_blocking(move || {
-                    local_keyword_enrich_checked(
-                        &folder,
-                        &query_clone,
-                        &HashSet::new(),
-                        file_type_filter_clone.as_ref(),
-                        ctx_lines,
-                        max_chars,
-                        false,
-                    )
-                }))
+        let parallel_local_handle =
+            if !server_answer && local_files_allowed && is_identifier_query(&input.query) {
+                if let Some(ref sfp) = session_folder_path {
+                    let folder = PathBuf::from(sfp.clone());
+                    let query_clone = input.query.clone();
+                    let file_type_filter_clone =
+                        normalize_file_type_filter(input.file_types.as_deref());
+                    let ctx_lines = resolved_context_lines.unwrap_or(0) as usize;
+                    let max_chars = resolved_content_max_chars.max(50) as usize;
+                    Some(tokio::task::spawn_blocking(move || {
+                        local_keyword_enrich_checked(
+                            &folder,
+                            &query_clone,
+                            &HashSet::new(),
+                            file_type_filter_clone.as_ref(),
+                            ctx_lines,
+                            max_chars,
+                            false,
+                        )
+                    }))
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
 
-        type SelectedSearchAttempt = (
-            usize,
-            Option<Uuid>,
-            SearchResponse,
-            SearchMode,
-            Option<String>,
-        );
-        record_stage_ms("pre_search_ms", handler_started.elapsed());
-        let primary_started = Instant::now();
-        let mut selected: Option<SelectedSearchAttempt> = None;
         let mut explicit_scope_had_no_results = false;
         let mut last_candidate_error: Option<(Option<Uuid>, String)> = None;
-        for (idx, candidate_project_id) in candidate_project_ids.iter().enumerate() {
+        let client_candidates = if server_answer {
+            &[][..]
+        } else {
+            &candidate_project_ids[..]
+        };
+        for (idx, candidate_project_id) in client_candidates.iter().enumerate() {
             let mut params = base_params.clone();
             params.project_id = *candidate_project_id;
 
@@ -17712,6 +17889,9 @@ impl SearchTool {
                     Error::Validation(base.to_string())
                 }
             })?;
+        if explore_fell_back {
+            mode_fallback_note = append_note(mode_fallback_note, EXPLORE_FALLBACK_NOTE);
+        }
         ensure_search_query_echo(&mut result, &input.query);
         tag_api_rows(&mut result);
         normalize_count_index_trust(&mut result, base_params.output_format.as_deref());
@@ -17938,7 +18118,10 @@ impl SearchTool {
         // Exhaustive and refactor rows are the index's answer: from here to
         // the finished answer no step changes a line row's path, adds, drops
         // or reorders one, or changes the total (see the module doc).
+        // Explore owns its ranking, including ties, zero scores and repeated
+        // paths. Apply the same row-preserving path handling to its pages.
         let line_rows = matches!(executed_mode, SearchMode::Exhaustive | SearchMode::Refactor);
+        let keep_api_rows = server_answer || line_rows;
         let include_memory = base_params.include_memory.unwrap_or(false);
         if !include_memory && !result.results.is_empty() {
             let before = result.results.len();
@@ -17960,7 +18143,7 @@ impl SearchTool {
         }
         // Exhaustive and refactor rows are the index's answer: a path that
         // looks like build output (`src/build/mod.rs`) is not taken out.
-        let removed = if line_rows {
+        let removed = if keep_api_rows {
             0
         } else {
             suppress_artifact_rows(
@@ -17979,14 +18162,10 @@ impl SearchTool {
                 ),
             );
         }
-        // Mirror-prefix paths, the last-page clamp, twin removal and the
-        // file-level fold rewrite ranked rows only: a line row's path, its
-        // place among the rows and the total are the index's.
+        // Display ranked paths relative to the repo in every format, even
+        // when the server gave an internal storage path. A line row always
+        // keeps the index's path.
         if !line_rows {
-            // Duplicate suppression: collapse mirror-prefix duplicates (requirement #5)
-            // First, canonicalize file paths so internal storage paths
-            // (e.g. web/users/.../projects/.../apps/...) are resolved to
-            // repo-relative paths for all output formats, not just paths/minimal.
             for item in &mut result.results {
                 if let Some(ref fp) = item.file_path {
                     let canonical = crate::domains::scope::canonicalize_repo_path(fp);
@@ -17995,6 +18174,8 @@ impl SearchTool {
                     }
                 }
             }
+        }
+        if !keep_api_rows {
             // Clamp before any row is folded: the last-page test compares the
             // rows the server sent with the limit asked for.
             crate::domains::scope::clamp_total_to_final_page(
@@ -18050,7 +18231,7 @@ impl SearchTool {
                 // A process that may read the folder joins a path only in the
                 // searched project's checkout (the folder is that project's
                 // root) and only where the joined path is a file.
-                let dropped = if line_rows {
+                let dropped = if keep_api_rows {
                     let searched = resolved_project_id.map(|id| id.to_string());
                     // The hosted server joins to the client's folder and reads
                     // nothing; a local process joins to the searched project's
@@ -18266,9 +18447,8 @@ impl SearchTool {
         // Whether the first answer was the server's literal scan: the local
         // twin removal after an escalation keys on it, as it always has.
         let first_answer_literal_scan = server_literal_page(&result, executed_mode);
-        let literal_page = first_answer_literal_scan
-            || matches!(executed_mode, SearchMode::Exhaustive | SearchMode::Refactor);
-        let parallel_local_handle = if literal_page {
+        let literal_page = first_answer_literal_scan || line_rows;
+        let parallel_local_handle = if keep_api_rows {
             if let Some(handle) = parallel_local_handle {
                 handle.abort();
             }
@@ -18282,7 +18462,7 @@ impl SearchTool {
         // files that no longer exist. Guarded to local directories only, and
         // to a project search: a workspace-wide search's rows are other
         // projects' files, not this folder's (#284).
-        if !scope_invalid && local_files_allowed && !literal_page && target_project_id.is_some() {
+        if !scope_invalid && local_files_allowed && !keep_api_rows && target_project_id.is_some() {
             if let Some(ref fp) = folder_path {
                 let folder = Path::new(fp);
                 if folder.is_dir() {
@@ -18300,7 +18480,9 @@ impl SearchTool {
             }
         }
 
-        drop_zero_score_rows(&mut result, executed_mode);
+        if !server_answer {
+            drop_zero_score_rows(&mut result, executed_mode);
+        }
         if count_only_output && search_answer_is_strict(&input) {
             strict_count_response(&mut result);
         }
@@ -18350,7 +18532,7 @@ impl SearchTool {
         let mut local_enrichment_diagnostic: Option<LocalEnrichDiagnostic> = None;
         // Local filesystem enrichment: supplement API results with live filesystem scanning.
         // Apply only when scope is stable and the query shape is likely to benefit.
-        if !scope_invalid && local_files_allowed && !literal_page {
+        if !scope_invalid && local_files_allowed && !keep_api_rows {
             if let Some(ref fp) = folder_path {
                 let folder = PathBuf::from(fp);
                 let existing_paths: HashSet<String> = result
@@ -18524,7 +18706,7 @@ impl SearchTool {
         }
 
         let api_order_kept = keeps_api_order(executed_mode, &input.query);
-        if literal_page {
+        if keep_api_rows {
             // nothing to rerank
         } else if api_order_kept {
             // The API's order, with the rows it labels exact first when its
@@ -18543,7 +18725,7 @@ impl SearchTool {
             mode_fallback_note = append_note(mode_fallback_note, &note);
         }
 
-        if supports_token_fusion(executed_mode) && !literal_page && !api_order_kept {
+        if supports_token_fusion(executed_mode) && !keep_api_rows && !api_order_kept {
             if let Some(note) = apply_post_rank_fusion(&mut result, &input.query) {
                 push_fallback_stage(&mut fallback_stages, "post_rank_fusion".to_string());
                 mode_fallback_note = append_note(mode_fallback_note, &note);
@@ -18556,7 +18738,7 @@ impl SearchTool {
         let mut token_demotions = 0usize;
         if supports_token_fusion(executed_mode)
             && !result.results.is_empty()
-            && !literal_page
+            && !keep_api_rows
             && !api_order_kept
         {
             let demoted = demote_keyword_false_positives(&mut result, &input.query);
@@ -18589,7 +18771,7 @@ impl SearchTool {
         if no_hits
             && !scope_invalid
             && local_files_allowed
-            && !literal_page
+            && !keep_api_rows
             && is_local_keyword_enrichment_query(&input.query)
         {
             if let Some(ref fp) = folder_path {
@@ -18698,18 +18880,19 @@ impl SearchTool {
             }
         }
 
-        let docs_fallback = if !scope_invalid && no_hits && is_doc_lookup_query(&input.query) {
-            find_docs_fallback(
-                &self.client,
-                workspace_id,
-                &candidate_project_ids,
-                &input.query,
-                input.limit,
-            )
-            .await
-        } else {
-            None
-        };
+        let docs_fallback =
+            if !server_answer && !scope_invalid && no_hits && is_doc_lookup_query(&input.query) {
+                find_docs_fallback(
+                    &self.client,
+                    workspace_id,
+                    &candidate_project_ids,
+                    &input.query,
+                    input.limit,
+                )
+                .await
+            } else {
+                None
+            };
 
         // Skills enrichment: keep this explicit and high-signal. We only fetch
         // skills when the user query appears to ask for a reusable workflow.
@@ -18811,7 +18994,7 @@ impl SearchTool {
         // quoted-literal and symbol fallbacks): those are the index's answer
         // too, whatever mode the search started in.
         let line_rows = matches!(executed_mode, SearchMode::Exhaustive | SearchMode::Refactor);
-        if local_files_allowed && !first_answer_literal_scan && !line_rows {
+        if local_files_allowed && !server_answer && !first_answer_literal_scan && !line_rows {
             if let Some(folder) = folder_path.as_deref() {
                 deduplicate_local_result_locations(&mut result, Path::new(folder));
             }
@@ -19109,10 +19292,18 @@ impl SearchTool {
         // always shown, so a zero is never read as "search missed it, grep".
         // Text that holds the marks of a pattern and was searched as text
         // says so, with the way to ask for a pattern.
-        let searched_as_text = mode_auto_selected
+        let searched_as_text = (mode_auto_selected
+            && !(server_answer && executed_mode == SearchMode::Pattern))
             .then(|| crate::domains::search_query_kind::searched_as_text_hint(&input.query))
             .flatten();
         if let Some(hint) = searched_as_text {
+            // With no concrete mode in the reply, keep the advice without
+            // claiming that the server chose text over pattern.
+            let hint = if executed_mode == SearchMode::Auto {
+                hint.trim_start_matches("Searched as text. ")
+            } else {
+                hint
+            };
             text.push_str(hint);
             text.push('\n');
         }
@@ -19167,10 +19358,20 @@ impl SearchTool {
         } else {
             mode_fallback_note
         };
+        let mode_reason = if server_answer {
+            "The server chose the search mode and result order."
+        } else {
+            mode_reason
+        };
         if mode_auto_selected && !concise_text {
+            let selected_mode = if server_answer {
+                executed_mode
+            } else {
+                requested_mode
+            };
             text.push_str(&format!(
                 "Mode auto-selected: `{}`. {}\n",
-                requested_mode.as_str(),
+                selected_mode.as_str(),
                 mode_reason
             ));
         }
@@ -19190,7 +19391,7 @@ impl SearchTool {
             })
             .filter(|note| !note.is_empty());
         let fallback_note_shown = mode_fallback_note.is_some()
-            && (!concise_text || no_hits || (strict_answer && executed_mode != requested_mode));
+            && (!concise_text || no_hits || (strict_answer && executed_mode != reported_request));
         if let Some(note) = mode_fallback_note
             .as_deref()
             .filter(|_| fallback_note_shown)
@@ -20292,7 +20493,7 @@ impl SearchTool {
             obj.insert(
                 "search_explainability".to_string(),
                 serde_json::json!({
-                    "requested_mode": requested_mode.as_str(),
+                    "requested_mode": reported_request.as_str(),
                     "executed_mode": executed_mode.as_str(),
                     "mode_reason": mode_reason,
                     "fallback_note": mode_fallback_note,
@@ -20592,27 +20793,27 @@ impl SearchTool {
         let telemetry_outcome = if no_hits { "no_hits" } else { "hits" };
         metrics::counter!(
             "mcp_search_calls_total",
-            "requested_mode" => requested_mode.as_str(),
+            "requested_mode" => reported_request.as_str(),
             "executed_mode" => executed_mode.as_str(),
             "outcome" => telemetry_outcome,
         )
         .increment(1);
         metrics::histogram!(
             "mcp_search_fallback_depth",
-            "requested_mode" => requested_mode.as_str(),
+            "requested_mode" => reported_request.as_str(),
             "executed_mode" => executed_mode.as_str(),
         )
         .record(fallback_depth as f64);
         metrics::histogram!(
             "mcp_search_latency_ms",
-            "requested_mode" => requested_mode.as_str(),
+            "requested_mode" => reported_request.as_str(),
             "executed_mode" => executed_mode.as_str(),
         )
         .record(result.query_time_ms.unwrap_or(0) as f64);
         if local_enrichment_count_total > 0 {
             metrics::counter!(
                 "mcp_search_local_enrich_hits_total",
-                "requested_mode" => requested_mode.as_str(),
+                "requested_mode" => reported_request.as_str(),
                 "executed_mode" => executed_mode.as_str(),
             )
             .increment(local_enrichment_count_total as u64);
@@ -20620,7 +20821,7 @@ impl SearchTool {
         if token_demotions > 0 {
             metrics::counter!(
                 "mcp_search_demotions_total",
-                "requested_mode" => requested_mode.as_str(),
+                "requested_mode" => reported_request.as_str(),
                 "executed_mode" => executed_mode.as_str(),
             )
             .increment(token_demotions as u64);
@@ -20628,7 +20829,7 @@ impl SearchTool {
         if result.recovered_via_rewrite == Some(true) {
             metrics::counter!(
                 "mcp_search_rewrite_recovery_total",
-                "requested_mode" => requested_mode.as_str(),
+                "requested_mode" => reported_request.as_str(),
                 "executed_mode" => executed_mode.as_str(),
             )
             .increment(1);
@@ -20665,7 +20866,7 @@ impl SearchTool {
                 structured,
                 &StrictAnswer {
                     mode_auto_selected,
-                    requested_mode,
+                    requested_mode: reported_request,
                     executed_mode,
                     // Exact-text rows asked the API for `minimal` rows for
                     // their lines: the answer's format is still unnamed. An
@@ -20724,6 +20925,7 @@ impl SearchTool {
         if use_search_cache
             && checkout_scope_confirmed
             && graph_note.is_none()
+            && !explore_fell_back
             && search_answer_is_cacheable(&result)
         {
             let mut cached = structured.clone();

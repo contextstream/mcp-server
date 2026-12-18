@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.172
+
+- The hosted gateway uses a new sign-in's access token when a request also carries an old API key header, so signing in again works even when an editor config still holds a revoked key.
+
 ## 1.0.171
 
 - **Auto search in a project now uses ContextStream's server-side auto search in a single request and keeps its ranking, so the best-matching files come first.**

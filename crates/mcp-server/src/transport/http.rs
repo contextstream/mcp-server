@@ -3042,8 +3042,8 @@ fn initialize_key_verdicts() -> &'static std::sync::Mutex<HashMap<String, (bool,
 /// (#252, #303). A bearer token is checked the same way unless the gateway
 /// verified it itself (it has the JWT secret). An unreachable, slow or failing
 /// API lets the request through. The API is asked with this request's own
-/// credentials (the middleware's task-local auth override), and its verdict is
-/// remembered per credential. Returns what to tell the client.
+/// credentials (`credential_verdict`), and its verdict is remembered per
+/// credential. Returns what to tell the client.
 async fn credential_refused(state: &HttpState, headers: &HeaderMap) -> Option<&'static str> {
     if !state.require_auth {
         return None;
@@ -3052,16 +3052,23 @@ async fn credential_refused(state: &HttpState, headers: &HeaderMap) -> Option<&'
     if auth.is_review_credential_only() {
         return None;
     }
-    let (identity, refusal) = match (auth.jwt.as_deref(), auth.api_key.as_deref()) {
+    let refusal = match (auth.jwt.as_deref(), auth.api_key.as_deref()) {
         (Some(_), _) if state.jwt_secret.is_some() => return None,
-        (Some(token), _) => (
-            SessionKey::Jwt(token.to_string()).atlas_user_scope_token(),
-            INITIALIZE_TOKEN_REFUSED_MESSAGE,
-        ),
-        (None, Some(api_key)) => (
-            SessionKey::ApiKey(api_key.to_string()).atlas_user_scope_token(),
-            INITIALIZE_KEY_REFUSED_MESSAGE,
-        ),
+        (Some(_), _) => INITIALIZE_TOKEN_REFUSED_MESSAGE,
+        (None, Some(_)) => INITIALIZE_KEY_REFUSED_MESSAGE,
+        (None, None) => return None,
+    };
+    (credential_verdict(state, auth).await == Some(false)).then_some(refusal)
+}
+
+/// What the API says of the credential in `auth`, asked with that override
+/// (`GET /auth/me`): accepted, refused (a definite 401), or `None` when it
+/// could not say (unreachable, slow or failing). The answer is remembered per
+/// credential, a JWT's before a key's.
+async fn credential_verdict(state: &HttpState, auth: AuthOverride) -> Option<bool> {
+    let identity = match (auth.jwt.as_deref(), auth.api_key.as_deref()) {
+        (Some(token), _) => SessionKey::Jwt(token.to_string()).atlas_user_scope_token(),
+        (None, Some(api_key)) => SessionKey::ApiKey(api_key.to_string()).atlas_user_scope_token(),
         (None, None) => return None,
     };
     let now = Instant::now();
@@ -3078,12 +3085,16 @@ async fn credential_refused(state: &HttpState, headers: &HeaderMap) -> Option<&'
                 INITIALIZE_KEY_REFUSED_TTL
             };
             if now.duration_since(at) < ttl {
-                return (!accepted).then_some(refusal);
+                return Some(accepted);
             }
         }
     }
-    let accepted = match tokio::time::timeout(INITIALIZE_KEY_CHECK_TIMEOUT, state.client.me()).await
-    {
+    let answer = tokio::time::timeout(
+        INITIALIZE_KEY_CHECK_TIMEOUT,
+        run_with_auth_override(auth, || state.client.me()),
+    )
+    .await;
+    let accepted = match answer {
         Ok(Ok(_)) => true,
         Ok(Err(mcp_types::Error::Http { status: 401, .. })) => false,
         _ => return None,
@@ -3100,7 +3111,157 @@ async fn credential_refused(state: &HttpState, headers: &HeaderMap) -> Option<&'
         }
         verdicts.insert(identity, (accepted, now));
     }
-    (!accepted).then_some(refusal)
+    Some(accepted)
+}
+
+/// The credential headers an editor's MCP config sets (`contextstream-mcp
+/// setup` writes `X-ContextStream-API-Key`), as against the `Authorization:
+/// Bearer` token of an OAuth sign-in.
+const STATIC_CREDENTIAL_HEADERS: [&str; 3] = [
+    "x-api-key",
+    "x-contextstream-api-key",
+    "x-contextstream-jwt",
+];
+
+/// The workspace and project pinned beside a static key (setup writes them
+/// with it). They name the key's account's workspace, so they go with the key.
+const STATIC_SCOPE_HEADERS: [&str; 4] = [
+    "x-contextstream-workspace-id",
+    "x-workspace-id",
+    "x-contextstream-project-id",
+    "x-project-id",
+];
+
+const BOTH_CREDENTIALS_REFUSED_MESSAGE: &str =
+    "ContextStream did not accept the access token (invalid or \
+    expired) or the API key (invalid, expired or revoked) sent with this connection. Reconnect to \
+    sign in again, and remove or update the X-ContextStream-API-Key header in the editor's MCP \
+    config.";
+
+/// Which of a request's two credentials the gateway authenticates it with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChosenCredential {
+    /// The OAuth sign-in's Bearer token.
+    Bearer,
+    /// The static key header of the editor's MCP config.
+    Key,
+}
+
+impl ChosenCredential {
+    /// Takes the other credential off the request, with the workspace and
+    /// project pinned beside the key when the Bearer token is used, so that
+    /// everything the request is attributed to (account, workspace, session,
+    /// caches kept per credential) follows the credential used.
+    fn keep_only(self, headers: &mut HeaderMap) {
+        match self {
+            Self::Bearer => {
+                for name in STATIC_CREDENTIAL_HEADERS
+                    .iter()
+                    .chain(&STATIC_SCOPE_HEADERS)
+                {
+                    headers.remove(*name);
+                }
+            }
+            Self::Key => {
+                headers.remove(header::AUTHORIZATION);
+            }
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Bearer => "bearer",
+            Self::Key => "key",
+        }
+    }
+}
+
+/// A request may carry a static key header from the editor's MCP config and
+/// the `Authorization: Bearer` token of an OAuth sign-in done later for the
+/// same server: Claude Code sends both. The sign-in is the newer credential
+/// and replaces the old one, so the Bearer token is used unless it is refused
+/// for sure, and the key only then (a stored, expired token beside a working
+/// key). Reading the key first left a revoked key in charge however often the
+/// person signed in again. Both refused: the request is refused with the
+/// OAuth challenge. Only the hosted gateway (`require_auth`), which checks
+/// credentials, chooses; a request with one credential is left as it is.
+async fn choose_between_key_and_bearer(
+    state: &HttpState,
+    headers: &HeaderMap,
+) -> Result<Option<ChosenCredential>, &'static str> {
+    if !state.require_auth {
+        return Ok(None);
+    }
+    let (Some(bearer), Some(key)) = (bearer_credential(headers), static_credential(headers)) else {
+        return Ok(None);
+    };
+    // The API is asked with the key alone where the static headers carry a key
+    // and a JWT, as the client would send it.
+    let key = AuthOverride {
+        jwt: key.jwt.filter(|_| key.api_key.is_none()),
+        ..key
+    };
+    let chosen = if !refused_for_sure(state, bearer).await {
+        Some(ChosenCredential::Bearer)
+    } else if !refused_for_sure(state, key).await {
+        Some(ChosenCredential::Key)
+    } else {
+        None
+    };
+    let used = chosen.map_or("neither", ChosenCredential::label);
+    metrics::counter!("mcp_http_key_and_bearer_total", "used" => used).increment(1);
+    debug!(
+        used,
+        "request carried a static key header and a Bearer token"
+    );
+    chosen.map(Some).ok_or(BOTH_CREDENTIALS_REFUSED_MESSAGE)
+}
+
+/// Whether one credential is refused for sure: a JWT past its expiry, one
+/// the gateway verified itself and found invalid, or a definite 401 from the
+/// API. One the API could not say about is not.
+async fn refused_for_sure(state: &HttpState, credential: AuthOverride) -> bool {
+    if let Some(token) = credential.jwt.as_deref() {
+        if jwt_expired(token) {
+            return true;
+        }
+        if let Some(secret) = state.jwt_secret.as_deref() {
+            return verified_jwt_subject(secret, token).is_err();
+        }
+    }
+    credential_verdict(state, credential).await == Some(false)
+}
+
+/// Whether a JWT's `exp` has passed, read without verifying the token: used
+/// only to set a token aside, never to accept one.
+fn jwt_expired(token: &str) -> bool {
+    let Some(payload) = token.split('.').nth(1) else {
+        return false;
+    };
+    let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload) else {
+        return false;
+    };
+    let Some(exp) = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|claims| claims.get("exp").and_then(Value::as_f64))
+    else {
+        return false;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+    exp <= now
+}
+
+/// The subject of a JWT the gateway verifies with its own secret.
+fn verified_jwt_subject(secret: &str, token: &str) -> jsonwebtoken::errors::Result<String> {
+    let validation = Validation::new(Algorithm::HS256);
+    // jsonwebtoken 12 refuses an empty HMAC key. An empty
+    // CONTEXTSTREAM_JWT_SECRET verifies nothing, so every token fails
+    // closed (11 accepted tokens signed with the empty key).
+    DecodingKey::from_secret(secret.as_bytes())
+        .and_then(|key| decode::<Claims>(token, &key, &validation))
+        .map(|data| data.claims.sub)
 }
 
 async fn handle_initialize_method(
@@ -3477,52 +3638,65 @@ fn has_mixed_review_and_member_credentials(headers: &HeaderMap) -> bool {
     has_member_header || has_bearer
 }
 
-fn extract_auth_override(headers: &HeaderMap) -> Option<AuthOverride> {
-    let mut api_key: Option<String> = None;
-    let mut jwt: Option<String> = None;
+/// A credential header's value. An empty or blank one (what an editor config
+/// sends when the variable it names is unset) is no credential (#303).
+fn header_credential(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|h| h.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
 
-    // An empty or blank credential header (what an editor config sends when
-    // the variable it names is unset) is no credential (#303).
-    let credential = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|h| h.to_str().ok())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    };
+/// The credentials of the explicit key and JWT headers, if any.
+fn static_credential(headers: &HeaderMap) -> Option<AuthOverride> {
+    let api_key = header_credential(headers, "x-api-key")
+        .or_else(|| header_credential(headers, "x-contextstream-api-key"));
+    let jwt = header_credential(headers, "x-contextstream-jwt");
+    (api_key.is_some() || jwt.is_some()).then(|| AuthOverride {
+        api_key,
+        jwt,
+        ..AuthOverride::default()
+    })
+}
 
-    let capsule_credential = credential("x-capsule-credential");
-
-    // Explicit API-key headers
-    if let Some(v) = credential("x-api-key").or_else(|| credential("x-contextstream-api-key")) {
-        api_key = Some(v);
-    }
-
-    // Explicit JWT header
-    if let Some(v) = credential("x-contextstream-jwt") {
-        jwt = Some(v);
-    }
-
-    // Authorization: Bearer – could be an API key or a JWT
-    if api_key.is_none() && jwt.is_none() {
-        if let Some(bearer) = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|h| h.to_str().ok())
-            .and_then(|h| h.strip_prefix("Bearer "))
-            .map(str::trim)
-            .filter(|token| !token.is_empty())
-        {
-            let token = bearer.to_string();
-            // Heuristic: JWTs have three dot-separated base64 segments
-            let parts: Vec<&str> = token.split('.').collect();
-            if parts.len() == 3 && parts.iter().all(|p| !p.is_empty()) {
-                jwt = Some(token);
-            } else {
-                api_key = Some(token);
-            }
+/// The credential of `Authorization: Bearer`, an API key or a JWT.
+fn bearer_credential(headers: &HeaderMap) -> Option<AuthOverride> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|token| !token.is_empty())?
+        .to_string();
+    // Heuristic: JWTs have three dot-separated base64 segments
+    let parts: Vec<&str> = token.split('.').collect();
+    let credential = if parts.len() == 3 && parts.iter().all(|p| !p.is_empty()) {
+        AuthOverride {
+            jwt: Some(token),
+            ..AuthOverride::default()
         }
-    }
+    } else {
+        AuthOverride {
+            api_key: Some(token),
+            ..AuthOverride::default()
+        }
+    };
+    Some(credential)
+}
+
+fn extract_auth_override(headers: &HeaderMap) -> Option<AuthOverride> {
+    let capsule_credential = header_credential(headers, "x-capsule-credential");
+
+    // The explicit API-key and JWT headers, else `Authorization: Bearer`. When
+    // a request carries both kinds, the hosted gateway has already chosen one
+    // and taken the other off it (`choose_between_key_and_bearer`).
+    let (api_key, jwt) = static_credential(headers)
+        .or_else(|| bearer_credential(headers))
+        .map_or((None, None), |credential| {
+            (credential.api_key, credential.jwt)
+        });
 
     let review_cred_only = capsule_credential.is_some() && api_key.is_none() && jwt.is_none();
 
@@ -3887,11 +4061,12 @@ fn oauth_unauthorized_response(
 /// Authentication middleware that supports API keys, JWTs, and header-based auth.
 pub async fn auth_middleware(
     State(state): State<HttpState>,
-    headers: HeaderMap,
-    request: Request<Body>,
+    mut headers: HeaderMap,
+    mut request: Request<Body>,
     next: Next,
 ) -> Result<Response, Response> {
-    let path = request.uri().path();
+    let path = request.uri().path().to_owned();
+    let path = path.as_str();
     if is_streamable_mcp_path(path) && !mcp_origin_is_allowed(&headers) {
         return Err(stateless_protocol_error_response(
             StatusCode::FORBIDDEN,
@@ -3933,6 +4108,22 @@ pub async fn auth_middleware(
             .into_response());
     }
 
+    // A static key header beside the Bearer token of a later sign-in: one is
+    // chosen and the other taken off the request, here and for the handlers,
+    // so everything after this reads the credential used.
+    match choose_between_key_and_bearer(&state, &headers).await {
+        Ok(Some(chosen)) => {
+            chosen.keep_only(&mut headers);
+            chosen.keep_only(request.headers_mut());
+        }
+        Ok(None) => {}
+        Err(refusal) => {
+            return Err(oauth_unauthorized_response(
+                &headers, path, refusal, refusal,
+            ));
+        }
+    }
+
     let auth = extract_auth_override(&headers);
     let review_cred_only = auth.as_ref().is_some_and(|a| a.is_review_credential_only());
     let config_override = if review_cred_only {
@@ -3962,15 +4153,9 @@ pub async fn auth_middleware(
     let mut jwt_subject: Option<String> = None;
     if let (Some(secret), Some(ref a)) = (&state.jwt_secret, &auth) {
         if let Some(ref token) = a.jwt {
-            let validation = Validation::new(Algorithm::HS256);
-            // jsonwebtoken 12 refuses an empty HMAC key. An empty
-            // CONTEXTSTREAM_JWT_SECRET verifies nothing, so every token fails
-            // closed (11 accepted tokens signed with the empty key).
-            let verified = DecodingKey::from_secret(secret.as_bytes())
-                .and_then(|key| decode::<Claims>(token, &key, &validation));
-            match verified {
-                Ok(data) => {
-                    jwt_subject = Some(data.claims.sub);
+            match verified_jwt_subject(secret, token) {
+                Ok(subject) => {
+                    jwt_subject = Some(subject);
                 }
                 Err(_) => {
                     warn!("JWT validation failed");
@@ -9836,6 +10021,389 @@ mod initialize_key_tests {
         let body = initialize(hosted_gateway(api_url), "transient-key-252").await;
         assert!(body.get("result").is_some(), "{body}");
         assert!(body.get("error").is_none(), "{body}");
+    }
+
+    /// What the stub API saw: each request's path and headers.
+    type Seen = Arc<std::sync::Mutex<Vec<(String, HeaderMap)>>>;
+
+    /// An API that accepts the keys and tokens given and refuses anything
+    /// else with a 401: `GET /auth/me` answers a user, every other call an
+    /// empty list. It records each request's path and headers.
+    async fn api_accepting(keys: &[&str], tokens: &[&str]) -> (String, Seen) {
+        let keys: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
+        let tokens: Vec<String> = tokens.iter().map(|token| token.to_string()).collect();
+        let seen: Seen = Arc::default();
+        let record = seen.clone();
+        let app = axum::Router::new().fallback(move |request: Request<Body>| {
+            let (keys, tokens, record) = (keys.clone(), tokens.clone(), record.clone());
+            async move {
+                let path = request.uri().path().to_owned();
+                let headers = request.headers().clone();
+                record.lock().unwrap().push((path.clone(), headers.clone()));
+                let key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
+                let token = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "));
+                let accepted = key.is_some_and(|key| keys.iter().any(|k| k == key))
+                    || token.is_some_and(|token| tokens.iter().any(|t| t == token));
+                if !accepted {
+                    let refusal = json!({"success": false, "error": "Unauthorized"});
+                    return (StatusCode::UNAUTHORIZED, Json(refusal)).into_response();
+                }
+                if path.ends_with("/auth/me") {
+                    let user = json!({
+                        "id": Uuid::nil(),
+                        "email": "person@example.com",
+                        "created_at": "2026-12-18T00:00:00Z"
+                    });
+                    return Json(json!({"success": true, "data": user})).into_response();
+                }
+                Json(json!({"success": true, "data": {"items": [], "total": 0}})).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind api");
+        let address = listener.local_addr().expect("api address");
+        tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+        (format!("http://{address}"), seen)
+    }
+
+    /// A JWT-shaped token expiring at `exp` (seconds since the epoch). Each
+    /// test names its own: the gateway remembers verdicts per credential.
+    fn token_expiring(exp: u64, name: &str) -> String {
+        let segment = |value: Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
+        };
+        format!(
+            "{}.{}.{name}",
+            segment(json!({"alg": "HS256", "typ": "JWT"})),
+            segment(json!({"sub": name, "exp": exp}))
+        )
+    }
+
+    fn now_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after the epoch")
+            .as_secs()
+    }
+
+    /// A token valid for the next hour.
+    fn live_token(name: &str) -> String {
+        token_expiring(now_secs() + 3600, name)
+    }
+
+    /// A request under the stateless contract, as Claude Code 2.1.353 sends
+    /// it, with the headers given (a `tools/call` names its tool).
+    async fn claude_code_request(
+        router: axum::Router,
+        method: &str,
+        mut params: Value,
+        headers: &[(&str, String)],
+    ) -> Response {
+        let version = "2026-07-28";
+        params["_meta"] = json!({
+            mcp_types::MCP_META_PROTOCOL_VERSION: version,
+            mcp_types::MCP_META_CLIENT_INFO: {"name": "claude-code", "version": "2.1.353"},
+            mcp_types::MCP_META_CLIENT_CAPABILITIES: {}
+        });
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("host", "mcp.contextstream.io")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header(MCP_PROTOCOL_VERSION_HEADER, version)
+            .header(MCP_METHOD_HEADER, method);
+        if let Some(name) = params.get("name").and_then(Value::as_str) {
+            builder = builder.header(MCP_NAME_HEADER, name);
+        }
+        for (name, value) in headers {
+            builder = builder.header(*name, value.as_str());
+        }
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        router
+            .oneshot(builder.body(Body::from(body.to_string())).expect("request"))
+            .await
+            .expect("response")
+    }
+
+    /// The workspace list, a tool call that reaches the API with the
+    /// request's credential.
+    async fn list_workspaces(router: axum::Router, headers: &[(&str, String)]) -> Response {
+        let params = json!({"name": "workspace", "arguments": {"action": "list"}});
+        claude_code_request(router, "tools/call", params, headers).await
+    }
+
+    /// The headers of the calls that reached the API other than the gateway's
+    /// own `/auth/me` checks: the tool's, and any work it detached.
+    fn api_calls(seen: &Seen) -> Vec<HeaderMap> {
+        let seen = seen.lock().unwrap();
+        seen.iter()
+            .filter(|(path, _)| !path.ends_with("/auth/me"))
+            .map(|(_, headers)| headers.clone())
+            .collect()
+    }
+
+    fn value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+        headers.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    /// The tool reached the API with `name: expected`, and no call carried
+    /// any of `absent`.
+    fn sent_with(seen: &Seen, name: &str, expected: &str, absent: &[&str]) {
+        let calls = api_calls(seen);
+        assert!(
+            calls.iter().any(|call| value(call, name) == Some(expected)),
+            "no call to the API carried the credential used"
+        );
+        for other in absent {
+            assert!(
+                calls.iter().all(|call| !call.contains_key(*other)),
+                "a call to the API carried {other}"
+            );
+        }
+    }
+
+    /// How often the gateway asked `/auth/me` with this header value.
+    fn checks_with(seen: &Seen, name: &str, value: &str) -> usize {
+        let seen = seen.lock().unwrap();
+        seen.iter()
+            .filter(|(path, headers)| {
+                path.ends_with("/auth/me")
+                    && headers.get(name).and_then(|v| v.to_str().ok()) == Some(value)
+            })
+            .count()
+    }
+
+    fn bearer(token: &str) -> String {
+        format!("Bearer {token}")
+    }
+
+    #[tokio::test]
+    async fn a_new_sign_in_is_used_beside_a_revoked_key_in_the_config() {
+        // Claude Code sends the config's X-ContextStream-API-Key with the
+        // Bearer token of the sign-in; a revoked key used to win, and every
+        // sign-in ended "rejected them on reconnect".
+        let token = live_token("bearer-beside-revoked-key");
+        let (api_url, seen) = api_accepting(&[], &[&token]).await;
+        let workspace = Uuid::from_u128(0x5eed_0001).to_string();
+        let headers = [
+            (
+                "x-contextstream-api-key",
+                "revoked-key-beside-bearer".to_string(),
+            ),
+            ("x-contextstream-workspace-id", workspace.clone()),
+            ("authorization", bearer(&token)),
+        ];
+
+        let response = list_workspaces(hosted_gateway(api_url.clone()), &headers).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert!(body["result"]["isError"] != json!(true), "{body}");
+        sent_with(
+            &seen,
+            "authorization",
+            &bearer(&token),
+            &["x-api-key", "x-workspace-id"],
+        );
+        assert_eq!(checks_with(&seen, "authorization", &bearer(&token)), 1);
+        assert_eq!(
+            checks_with(&seen, "x-api-key", "revoked-key-beside-bearer"),
+            0
+        );
+
+        // Its health check passes too, from the remembered verdict.
+        let response = claude_code_request(
+            hosted_gateway(api_url),
+            "server/discover",
+            json!({}),
+            &headers,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(checks_with(&seen, "authorization", &bearer(&token)), 1);
+    }
+
+    #[tokio::test]
+    async fn a_valid_sign_in_wins_over_a_valid_key_with_its_own_workspace() {
+        let token = live_token("bearer-beside-valid-key");
+        let key = "valid-key-beside-bearer";
+        let (api_url, seen) = api_accepting(&[key], &[&token]).await;
+        let headers = [
+            ("x-contextstream-api-key", key.to_string()),
+            (
+                "x-contextstream-workspace-id",
+                Uuid::from_u128(0x5eed_0002).to_string(),
+            ),
+            (
+                "x-contextstream-project-id",
+                Uuid::from_u128(0x5eed_0003).to_string(),
+            ),
+            ("authorization", bearer(&token)),
+        ];
+
+        let response = list_workspaces(hosted_gateway(api_url), &headers).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        // The workspace and project pinned beside the key are the key's
+        // account's; the request is the sign-in's.
+        sent_with(
+            &seen,
+            "authorization",
+            &bearer(&token),
+            &["x-api-key", "x-workspace-id", "x-project-id"],
+        );
+        assert_eq!(checks_with(&seen, "x-api-key", key), 0);
+    }
+
+    #[tokio::test]
+    async fn a_working_key_is_used_beside_an_expired_or_revoked_sign_in() {
+        let key = "valid-key-beside-stale-bearer";
+        let revoked = live_token("revoked-bearer-beside-valid-key");
+        let expired = token_expiring(now_secs() - 60, "expired-bearer-beside-valid-key");
+        let (api_url, seen) = api_accepting(&[key], &[]).await;
+        let workspace = Uuid::from_u128(0x5eed_0004).to_string();
+
+        for token in [&expired, &revoked] {
+            let headers = [
+                ("x-contextstream-api-key", key.to_string()),
+                ("x-contextstream-workspace-id", workspace.clone()),
+                ("authorization", bearer(token)),
+            ];
+            let response = list_workspaces(hosted_gateway(api_url.clone()), &headers).await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
+        sent_with(&seen, "x-api-key", key, &["authorization"]);
+        // The key's own workspace goes with it.
+        assert!(api_calls(&seen).iter().any(|call| {
+            value(call, "x-api-key") == Some(key)
+                && value(call, "x-workspace-id") == Some(workspace.as_str())
+        }));
+        // An expired token is set aside without asking; a revoked one is asked once.
+        assert_eq!(checks_with(&seen, "authorization", &bearer(&expired)), 0);
+        assert_eq!(checks_with(&seen, "authorization", &bearer(&revoked)), 1);
+        assert_eq!(checks_with(&seen, "x-api-key", key), 1);
+    }
+
+    #[tokio::test]
+    async fn both_refused_is_the_oauth_challenge_naming_both_without_their_values() {
+        let key = "revoked-key-beside-revoked-bearer";
+        let token = live_token("revoked-bearer-beside-revoked-key");
+        let (api_url, seen) = api_accepting(&[], &[]).await;
+        let headers = [
+            ("x-contextstream-api-key", key.to_string()),
+            ("authorization", bearer(&token)),
+        ];
+
+        for method in ["server/discover", "tools/list"] {
+            let response =
+                claude_code_request(hosted_gateway(api_url.clone()), method, json!({}), &headers)
+                    .await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method}");
+            let challenge = response.headers()[header::WWW_AUTHENTICATE]
+                .to_str()
+                .expect("a challenge")
+                .to_string();
+            assert!(challenge.contains("resource_metadata="), "{challenge}");
+            let body = json_body(response).await;
+            let description = body["error_description"].as_str().expect("a description");
+            assert!(description.contains("access token"), "{description}");
+            assert!(description.contains("API key"), "{description}");
+            let text = body.to_string();
+            assert!(!text.contains(key) && !text.contains(&token), "{text}");
+        }
+        // Each verdict was asked once and remembered.
+        assert_eq!(checks_with(&seen, "authorization", &bearer(&token)), 1);
+        assert_eq!(checks_with(&seen, "x-api-key", key), 1);
+    }
+
+    #[tokio::test]
+    async fn one_credential_alone_is_used_as_before() {
+        let key = "valid-key-alone";
+        let token = live_token("valid-bearer-alone");
+        let (api_url, seen) = api_accepting(&[key], &[&token]).await;
+        let workspace = Uuid::from_u128(0x5eed_0005).to_string();
+
+        let key_only = [
+            ("x-contextstream-api-key", key.to_string()),
+            ("x-contextstream-workspace-id", workspace.clone()),
+        ];
+        let response = list_workspaces(hosted_gateway(api_url.clone()), &key_only).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        sent_with(&seen, "x-api-key", key, &["authorization"]);
+        assert!(api_calls(&seen).iter().any(|call| {
+            value(call, "x-api-key") == Some(key)
+                && value(call, "x-workspace-id") == Some(workspace.as_str())
+        }));
+        seen.lock().unwrap().clear();
+
+        let bearer_only = [
+            ("authorization", bearer(&token)),
+            ("x-contextstream-workspace-id", workspace.clone()),
+        ];
+        let response = list_workspaces(hosted_gateway(api_url), &bearer_only).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        sent_with(&seen, "authorization", &bearer(&token), &["x-api-key"]);
+        // A workspace sent with a sign-in alone is the sign-in's to name.
+        assert!(api_calls(&seen).iter().any(|call| {
+            value(call, "authorization") == Some(bearer(&token).as_str())
+                && value(call, "x-workspace-id") == Some(workspace.as_str())
+        }));
+    }
+
+    #[tokio::test]
+    async fn a_gateway_that_checks_no_credentials_keeps_reading_the_key_first() {
+        // Without require_auth the gateway asks the API nothing about a
+        // credential, so it has nothing to choose by.
+        let key = "key-on-an-open-gateway";
+        let token = live_token("bearer-on-an-open-gateway");
+        let (api_url, seen) = api_accepting(&[key], &[&token]).await;
+        let config = Config {
+            api_url,
+            api_key: None,
+            is_http_transport: true,
+            ..Config::default()
+        };
+        let client = ContextStreamClient::new(config.clone());
+        let session = Arc::new(SessionManager::new(client.clone(), config.clone()));
+        let registry = build_registry(&config, client.clone(), session.clone());
+        let open_gateway = create_router(HttpState {
+            registry: Arc::new(registry),
+            client: client.clone(),
+            session: session.clone(),
+            jwt_secret: None,
+            require_auth: false,
+            telemetry: AgenticTelemetry::new(client, session),
+            tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
+            concurrency_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            metrics_handle: None,
+        });
+        let headers = [
+            ("x-contextstream-api-key", key.to_string()),
+            ("authorization", bearer(&token)),
+        ];
+
+        let response = list_workspaces(open_gateway, &headers).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        sent_with(&seen, "x-api-key", key, &["authorization"]);
+        assert_eq!(checks_with(&seen, "authorization", &bearer(&token)), 0);
+    }
+
+    #[test]
+    fn a_tokens_expiry_is_read_from_its_claims() {
+        assert!(jwt_expired(&token_expiring(1, "long-gone")));
+        assert!(jwt_expired(&token_expiring(now_secs() - 1, "just-gone")));
+        assert!(!jwt_expired(&live_token("still-good")));
+        // Anything unreadable is not called expired: the API is asked instead.
+        for unreadable in ["not-a-jwt", "a.b.c", "a.e30.c", "a..c", ""] {
+            assert!(!jwt_expired(unreadable), "{unreadable}");
+        }
     }
 }
 

@@ -56,6 +56,27 @@ pub(super) fn account_choice_notice(input: &Value) -> Option<String> {
     crate::active_account::take_notice(&super::folder::context())
 }
 
+/// What a session start tells the person, once for each release the
+/// background update installed into the copy the editor runs
+/// (`crate::helper_update`): that the copy the shell runs is older, and the
+/// one command that updates it. Local files only, nothing is run. Told where
+/// [`account_choice_notice`] is told: not at a compaction, and not to a
+/// client with no place for a message to the person, which leaves it for a
+/// session that has one.
+fn shell_copy_notice(input: &Value) -> Option<crate::helper_update::PendingNotice> {
+    let source = input
+        .get("trigger")
+        .or_else(|| input.get("source"))
+        .and_then(Value::as_str)
+        .unwrap_or("startup");
+    let no_place_for_it = super::input_is_cursor(input)
+        || super::host::named_host().is_some_and(|host| !host.shows_system_message());
+    if source == "compact" || no_place_for_it {
+        return None;
+    }
+    crate::helper_update::pending_notice()
+}
+
 /// The line this session start tells the person first: that it linked the
 /// folder, which is on now (`crate::first_session`). Set by the dispatcher
 /// before the handler runs; one hook process serves one session start.
@@ -473,13 +494,16 @@ pub async fn handle() -> Result<()> {
     };
     super::prewarm::maybe_spawn(&cwd);
     // For the person only: that this session start linked the folder, the
-    // credit hold, once a change of the choice this machine follows, and
-    // once an old key found in this folder's editor configs.
+    // credit hold, once a change of the choice this machine follows, once an
+    // old key found in this folder's editor configs, and once that the copy
+    // of contextstream-mcp the shell runs is older than the editor's.
+    let shell_copy = shell_copy_notice(&input);
     let user_message = [
         take_told_first(),
         credit_hold.as_ref().map(super::credit_notice::user_message),
         account_choice_notice(&input),
         old_keys.as_ref().and_then(|notice| notice.message()),
+        shell_copy.as_ref().map(|notice| notice.line()),
     ]
     .into_iter()
     .flatten()
@@ -493,6 +517,9 @@ pub async fn handle() -> Result<()> {
         notice.mark_told(chrono::Utc::now());
     }
     if let Some(notice) = old_keys {
+        notice.mark_told();
+    }
+    if let Some(notice) = shell_copy {
         notice.mark_told();
     }
     // After the text, so it waits on nothing: the first session start in a

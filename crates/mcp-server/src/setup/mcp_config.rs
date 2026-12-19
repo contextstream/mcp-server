@@ -2634,6 +2634,81 @@ pub fn editor_supports_remote_mcp(editor: &Editor) -> bool {
     editor_supports_hosted_remote(editor)
 }
 
+/// How an editor's global MCP config connects it to ContextStream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GlobalConnection {
+    /// A local server the editor starts (its entry has a `command`): it
+    /// updates itself, from `init`.
+    LocalServer,
+    /// The hosted server: an address, or the relay, which runs no tool and
+    /// no update of its own.
+    Hosted,
+}
+
+/// The connection the `contextstream` entry of `editor`'s global MCP config
+/// names, `None` without one. For Claude Code a local server registered for
+/// a single folder (`projects.<folder>.mcpServers` of `~/.claude.json`)
+/// counts as a local server too. A file that cannot be read or parsed names
+/// none.
+pub(crate) fn global_connection(editor: &Editor) -> Option<GlobalConnection> {
+    let path = editor.mcp_config_path()?;
+    let content = std::fs::read_to_string(&path).ok()?;
+    global_connection_in(editor, &content)
+}
+
+/// [`global_connection`] for the content of `editor`'s global config.
+pub(crate) fn global_connection_in(editor: &Editor, content: &str) -> Option<GlobalConnection> {
+    let dialect = editor.descriptor().dialect;
+    if dialect == ConfigDialect::CodexToml {
+        let document = content.parse::<DocumentMut>().ok()?;
+        let entry = contextstream_toml_item(&document)?;
+        return if relay::codex_is_relay(entry) {
+            Some(GlobalConnection::Hosted)
+        } else if toml_item_string(entry, "command").is_some() {
+            Some(GlobalConnection::LocalServer)
+        } else if toml_item_string(entry, "url").is_some() {
+            Some(GlobalConnection::Hosted)
+        } else {
+            None
+        };
+    }
+    let path = dialect.server_path();
+    if path.is_empty() {
+        return None;
+    }
+    let config = try_parse_json_like(content).ok()?;
+    let global = path
+        .iter()
+        .try_fold(&config, |node, key| node.get(*key))
+        .and_then(|servers| servers.get("contextstream"))
+        .and_then(json_connection);
+    let for_a_folder = (*editor == Editor::ClaudeCode)
+        .then(|| config.get("projects").and_then(Value::as_object))
+        .flatten()
+        .into_iter()
+        .flat_map(|projects| projects.values())
+        .filter_map(|project| project.get("mcpServers")?.get("contextstream"))
+        .filter_map(json_connection)
+        .find(|connection| *connection == GlobalConnection::LocalServer);
+    for_a_folder.or(global)
+}
+
+/// The connection a JSON `contextstream` entry names.
+fn json_connection(entry: &Value) -> Option<GlobalConnection> {
+    if relay::json_is_relay(entry) {
+        Some(GlobalConnection::Hosted)
+    } else if entry.get("command").is_some() {
+        Some(GlobalConnection::LocalServer)
+    } else if ["url", "serverUrl", "httpUrl"]
+        .iter()
+        .any(|field| entry.get(*field).is_some())
+    {
+        Some(GlobalConnection::Hosted)
+    } else {
+        None
+    }
+}
+
 /// Generate MCP config JSON for an editor without writing any files.
 ///
 /// Returns a JSON object with:
@@ -13262,3 +13337,89 @@ mod client_contract_tests;
 /// tells a local server its session's folder.
 #[path = "relay_entry.rs"]
 pub(crate) mod relay;
+
+#[cfg(test)]
+mod global_connection_tests {
+    use super::*;
+
+    const MANAGED: &str = "/home/ada/.contextstream/bin/contextstream-mcp";
+
+    #[test]
+    fn a_global_entry_with_a_command_is_a_local_server_and_an_address_or_the_relay_is_hosted() {
+        let hosted = json!({"mcpServers": {"contextstream": {
+            "type": "http", "url": "https://mcp.contextstream.io/mcp"
+        }}});
+        assert_eq!(
+            global_connection_in(&Editor::ClaudeCode, &hosted.to_string()),
+            Some(GlobalConnection::Hosted)
+        );
+        let local = json!({"mcpServers": {"contextstream": {
+            "command": MANAGED, "args": []
+        }}});
+        assert_eq!(
+            global_connection_in(&Editor::ClaudeCode, &local.to_string()),
+            Some(GlobalConnection::LocalServer)
+        );
+        let launcher = json!({"mcpServers": {"contextstream": {
+            "command": "npx", "args": ["-y", "@contextstream/mcp-server"]
+        }}});
+        assert_eq!(
+            global_connection_in(&Editor::Cursor, &launcher.to_string()),
+            Some(GlobalConnection::LocalServer)
+        );
+        let relay = json!({"mcpServers": {"contextstream": {
+            "command": MANAGED, "args": ["relay"]
+        }}});
+        assert_eq!(
+            global_connection_in(&Editor::ClaudeCode, &relay.to_string()),
+            Some(GlobalConnection::Hosted)
+        );
+        // No entry of ours, another server's only, or a file that does not
+        // parse: none.
+        let other = json!({"mcpServers": {"other": {"command": "other-server"}}});
+        assert_eq!(
+            global_connection_in(&Editor::ClaudeCode, &other.to_string()),
+            None
+        );
+        assert_eq!(global_connection_in(&Editor::ClaudeCode, "{not json"), None);
+    }
+
+    #[test]
+    fn a_local_server_claude_code_runs_for_one_folder_counts() {
+        let config = json!({
+            "mcpServers": {"contextstream": {"type": "http", "url": "https://mcp.contextstream.io/mcp"}},
+            "projects": {
+                "/home/ada/notes": {"mcpServers": {}},
+                "/home/ada/app": {"mcpServers": {"contextstream": {"command": MANAGED}}}
+            }
+        });
+        assert_eq!(
+            global_connection_in(&Editor::ClaudeCode, &config.to_string()),
+            Some(GlobalConnection::LocalServer)
+        );
+    }
+
+    #[test]
+    fn codex_says_it_in_toml() {
+        let hosted = "[mcp_servers.contextstream]\nurl = \"https://mcp.contextstream.io/mcp\"\n";
+        assert_eq!(
+            global_connection_in(&Editor::Codex, hosted),
+            Some(GlobalConnection::Hosted)
+        );
+        let local = format!("[mcp_servers.contextstream]\ncommand = \"{MANAGED}\"\nargs = []\n");
+        assert_eq!(
+            global_connection_in(&Editor::Codex, &local),
+            Some(GlobalConnection::LocalServer)
+        );
+        let relay =
+            format!("[mcp_servers.contextstream]\ncommand = \"{MANAGED}\"\nargs = [\"relay\"]\n");
+        assert_eq!(
+            global_connection_in(&Editor::Codex, &relay),
+            Some(GlobalConnection::Hosted)
+        );
+        assert_eq!(
+            global_connection_in(&Editor::Codex, "[mcp_servers.other]\ncommand = \"x\"\n"),
+            None
+        );
+    }
+}

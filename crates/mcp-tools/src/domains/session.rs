@@ -1749,22 +1749,18 @@ fn should_schedule_auto_update_check() -> bool {
 fn self_update_disabled() -> bool {
     self_update_disabled_for(
         mcp_client::runtime_self_update_disabled(),
-        std::env::var("CONTEXTSTREAM_DISABLE_SELF_UPDATE")
+        std::env::var(mcp_types::config::DISABLE_SELF_UPDATE_ENV)
             .ok()
             .as_deref(),
     )
 }
 
 /// Self-update is off when this process is the hosted HTTP gateway (its binary
-/// is pinned by its release) or when a launcher manages the runtime.
+/// is pinned by its release) or when a launcher manages the runtime
+/// (`CONTEXTSTREAM_DISABLE_SELF_UPDATE`, which also turns off the background
+/// update of the copy the editor runs).
 fn self_update_disabled_for(runtime_disabled: bool, launcher_env: Option<&str>) -> bool {
-    runtime_disabled
-        || launcher_env.is_some_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on" | "enabled"
-            )
-        })
+    runtime_disabled || mcp_types::config::self_update_disabled_by(launcher_env)
 }
 
 fn maybe_schedule_version_manifest_check() {

@@ -700,6 +700,13 @@ enum Commands {
         allow_downgrade: bool,
     },
 
+    /// Internal: the background update of the copy the editor runs
+    /// (~/.contextstream/bin), which a hook starts at most once a day on a
+    /// machine on the hosted connection. It never uses sudo.
+    /// CONTEXTSTREAM_DISABLE_SELF_UPDATE=1 turns it off.
+    #[command(name = "update-helper", hide = true)]
+    UpdateHelper,
+
     /// Detect installed editors and output as JSON (non-interactive)
     #[command(
         long_about = "Detect installed editors and emit JSON for scripting.\n\nPair with generate-configs in CI or team bootstrap scripts."
@@ -1984,6 +1991,14 @@ async fn run_command(command: Option<Commands>) -> Result<()> {
             }
         }
 
+        Some(Commands::UpdateHelper) => {
+            // Its output is the update's log; nobody waits for its status.
+            if let Err(error) = run_update_helper().await {
+                eprintln!("The update of the editor's copy failed: {error:#}");
+                std::process::exit(1);
+            }
+        }
+
         Some(Commands::Link {
             path,
             all,
@@ -2789,10 +2804,48 @@ fn should_refresh_project_rules_after_update(cwd: &std::path::Path) -> bool {
     })
 }
 
+/// Which configs the refresh after an update covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshScope {
+    /// A typed update, or a server's: the global configs, the project
+    /// configs of the folder it runs in, and that project's rules when it is
+    /// a set-up project.
+    Typed { refresh_project_rules: bool },
+    /// The background update of the copy the editor runs
+    /// (`mcp_server::helper_update`): the global configs only, as that update
+    /// belongs to no folder.
+    GlobalOnly,
+}
+
+/// The hosted migration of the editors setup configured, global configs
+/// only: `migrate-remote --scope=global`, which refreshes their global hooks
+/// too.
+const MIGRATE_REMOTE_GLOBAL_ARGS: &[&str] =
+    &["migrate-remote", "--scope=global", "--only-configured"];
+
 async fn refresh_editor_integrations_after_update(
     remote_flow: bool,
     refresh_project_rules: bool,
 ) -> Result<()> {
+    refresh_editor_integrations(
+        remote_flow,
+        RefreshScope::Typed {
+            refresh_project_rules,
+        },
+    )
+    .await
+}
+
+/// What every update runs after it installed: the hosted migration, the
+/// hooks and the rules of the editors setup configured, run by the binary it
+/// installed (`UPDATED_BINARY`), within `scope`.
+async fn refresh_editor_integrations(remote_flow: bool, scope: RefreshScope) -> Result<()> {
+    let refresh_project_rules = match scope {
+        RefreshScope::Typed {
+            refresh_project_rules,
+        } => refresh_project_rules,
+        RefreshScope::GlobalOnly => false,
+    };
     update_step("Editor integrations");
 
     let mut api_key = setup::get_api_key_result()?;
@@ -2822,8 +2875,14 @@ async fn refresh_editor_integrations_after_update(
     let migrated = api_key.is_some();
     if migrated {
         update_detail("Ensuring MCP configs use the hosted remote gateway");
+        let migrate_args = match scope {
+            RefreshScope::Typed { .. } => {
+                migrate_remote_args(setup::account_switch::switch_allowed())
+            }
+            RefreshScope::GlobalOnly => MIGRATE_REMOTE_GLOBAL_ARGS.to_vec(),
+        };
         run_post_update_command_with_installed_binary(
-            &migrate_remote_args(setup::account_switch::switch_allowed()),
+            &migrate_args,
             "hosted remote migration",
             bridge_off,
         )
@@ -2846,8 +2905,10 @@ async fn refresh_editor_integrations_after_update(
             Err(e) => update_warn(format!("{}: {}", command.warning_message, e)),
         }
     }
-    if let Some(note) = project_rules_refresh_note(refresh_project_rules) {
-        update_skip(note);
+    if matches!(scope, RefreshScope::Typed { .. }) {
+        if let Some(note) = project_rules_refresh_note(refresh_project_rules) {
+            update_skip(note);
+        }
     }
 
     Ok(())
@@ -3822,14 +3883,11 @@ async fn run_update(
 ) -> Result<()> {
     use std::io::IsTerminal;
 
-    let launcher_managed = std::env::var("CONTEXTSTREAM_DISABLE_SELF_UPDATE")
-        .ok()
-        .is_some_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on" | "enabled"
-            )
-        });
+    let launcher_managed = mcp_types::config::self_update_disabled_by(
+        std::env::var(mcp_types::config::DISABLE_SELF_UPDATE_ENV)
+            .ok()
+            .as_deref(),
+    );
     if launcher_managed && !check_only {
         anyhow::bail!(
             "This ContextStream runtime is managed by the npm package launcher. Update the pinned @contextstream/mcp-server package version instead of mutating its verified cache."
@@ -3990,6 +4048,9 @@ async fn run_update(
     // An install the plan made that failed after the copy the editor runs
     // was updated: said after that copy refreshed the editors.
     let mut failed_install: Option<anyhow::Error> = None;
+    // Held while this update writes the copy the editor runs, so it and the
+    // background update of that copy never install over each other.
+    let mut _editor_copy_lock: Option<mcp_server::helper_update::Lock> = None;
     let installed = if cfg!(windows) {
         if older_servers_auto_update && latest.is_empty() {
             anyhow::bail!(unchecked);
@@ -4085,6 +4146,24 @@ async fn run_update(
         }
         update_detail("Downloading binary");
         let bytes = download_release_binary(&client, &latest).await?;
+        let writes_editor_copy = matches!(editor_copy, update_install::EditorCopy::Install(_))
+            || matches!(&plan, update_install::InstallPlan::User { dir }
+                if managed.parent().is_some_and(|managed_dir| same_folder(dir, managed_dir)));
+        if let (true, Some(paths)) = (
+            writes_editor_copy,
+            mcp_server::helper_update::Paths::current(),
+        ) {
+            _editor_copy_lock = match mcp_server::helper_update::try_lock(&paths) {
+                Ok(Some(lock)) => Some(lock),
+                _ => {
+                    update_detail(format!(
+                        "Waiting for the background update of {} to finish",
+                        managed.display()
+                    ));
+                    mcp_server::helper_update::lock_waiting(&paths, EDITOR_COPY_LOCK_WAIT)
+                }
+            };
+        }
         // The copy the editor runs first: it needs no sudo, and every hook
         // runs it.
         if let update_install::EditorCopy::Install(path) = &editor_copy {
@@ -4227,6 +4306,133 @@ async fn run_update(
     update_ok("Update complete");
 
     Ok(())
+}
+
+/// `contextstream-mcp update-helper`: the background update of the copy the
+/// editor runs, which a hook starts at most once a day
+/// (`mcp_server::helper_update`). Its output is the update's log; what it did
+/// is recorded in the update's state, for the next session start and for
+/// support.
+async fn run_update_helper() -> Result<()> {
+    use mcp_server::helper_update as helper;
+    let Some(paths) = helper::Paths::current() else {
+        return Ok(());
+    };
+    if helper::opted_out() {
+        eprintln!("{}.", helper::Skip::OptedOut);
+        return Ok(());
+    }
+    let Some(_lock) = helper::try_lock(&paths)? else {
+        eprintln!("Another update of the copy the editor runs is running.");
+        return Ok(());
+    };
+    helper::start_log(&paths);
+    let checked_at = helper::now_secs();
+    if !helper::stale(
+        helper::read_stamp(&paths.checked()),
+        checked_at,
+        helper::CHECK_EVERY,
+    ) {
+        eprintln!("The copy the editor runs was checked less than a day ago.");
+        return Ok(());
+    }
+    // Stamped before anything else: whatever happens next, the next check is
+    // a day away.
+    helper::write_stamp(&paths.checked(), checked_at)?;
+    let mut state = helper::State {
+        checked_at,
+        // A notice not told yet stays until a later install replaces it.
+        notice: helper::read_state(&paths).and_then(|state| state.notice),
+        ..helper::State::default()
+    };
+    if let Err(error) = update_editor_copy(&paths, &mut state).await {
+        state.result = "failed".to_string();
+        state.detail = format!("{error:#}");
+    }
+    state.finished_at = helper::now_secs();
+    eprintln!("{}: {}", state.result, state.detail);
+    helper::write_state(&paths, &state)?;
+    Ok(())
+}
+
+/// [`run_update_helper`]'s check and install, under the update's lock.
+async fn update_editor_copy(
+    paths: &mcp_server::helper_update::Paths,
+    state: &mut mcp_server::helper_update::State,
+) -> Result<()> {
+    use mcp_server::helper_update as helper;
+    let facts = helper::Facts::gather();
+    let installed = match helper::plan_before_check(&facts, &update_install::RealDirs) {
+        Ok(installed) => installed,
+        Err(skip) => {
+            state.result = skip.result().to_string();
+            state.detail = skip.to_string();
+            return Ok(());
+        }
+    };
+    state.from = Some(installed.clone());
+    let editor_copy = facts.editor_copy.clone();
+    if let Some(dir) = editor_copy.parent() {
+        helper::remove_old_copies(dir);
+    }
+
+    let client = mcp_client::http::update_client_builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?;
+    let latest_url = latest_version_url_from(
+        std::env::var("CONTEXTSTREAM_RELEASE_BASE_URL")
+            .ok()
+            .as_deref(),
+    );
+    let manifest = fetch_release_file(&client, &latest_url, std::time::Duration::from_secs(10))
+        .await
+        .map_err(|error| anyhow::anyhow!("Could not check the latest version: {error:#}"))?;
+    let latest = serde_json::from_slice::<serde_json::Value>(&manifest)
+        .ok()
+        .and_then(|body| body.get("version")?.as_str().map(str::to_string))
+        .ok_or_else(|| anyhow::anyhow!("The release's version.json names no version"))?;
+    if let Err(skip) = helper::plan_with_latest(&installed, &latest) {
+        state.result = skip.result().to_string();
+        state.detail = skip.to_string();
+        return Ok(());
+    }
+
+    eprintln!(
+        "Updating {} from v{installed} to v{latest}, as this user.",
+        editor_copy.display()
+    );
+    // The release's checksum, then the version the staged copy reports,
+    // before the copy is replaced in one step.
+    let bytes = download_release_binary(&client, &latest).await?;
+    setup::install_binary_bytes_checked(&editor_copy, &bytes, |reported| {
+        update_install::check_reported_version(reported, &latest)
+    })?;
+    state.result = "installed".to_string();
+    state.to = Some(latest.clone());
+    state.detail = format!("installed v{latest} into {}", editor_copy.display());
+    state.notice = helper::ShellCopy::first_on(std::env::var_os("PATH").as_deref(), &editor_copy)
+        .and_then(|shell| helper::notice_for(&latest, &shell, &update_install::RealDirs));
+    // Recorded before the refresh, which may take a while.
+    helper::write_state(paths, state)?;
+
+    // What a typed update runs after installing, run by the new binary, for
+    // the global configs: this update belongs to no folder.
+    let _ = UPDATED_BINARY.set(editor_copy);
+    if let Err(error) = refresh_editor_integrations(false, RefreshScope::GlobalOnly).await {
+        state.detail = format!("{}; refreshing the editors failed: {error:#}", state.detail);
+    }
+    Ok(())
+}
+
+/// How long `update` waits for the background update of the copy the editor
+/// runs before it writes that copy itself.
+const EDITOR_COPY_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether `a` and `b` name the same folder.
+fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let canonical =
+        |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical(a) == canonical(b)
 }
 
 /// The `--version` line of the copy `update` left at `left`: this binary's
@@ -5510,6 +5716,40 @@ mod tests {
         assert!(args.contains(&UPDATE_HOOKS_ARGS));
         assert!(args.contains(&UPDATE_GLOBAL_RULES_ARGS));
         assert!(!args.contains(&UPDATE_PROJECT_RULES_ARGS));
+    }
+
+    #[test]
+    fn the_background_update_refreshes_the_global_configs_only() {
+        // It belongs to no folder: a migration with project scope would
+        // write the project configs of whichever folder it runs in.
+        assert_eq!(
+            MIGRATE_REMOTE_GLOBAL_ARGS,
+            &["migrate-remote", "--scope=global", "--only-configured"]
+        );
+        // As `--scope=all`, it refreshes the global hooks as its last step,
+        // so the steps after it are the same, without the project's rules.
+        let steps = post_update_steps(false, true);
+        let args: Vec<&[&str]> = steps.iter().map(|command| command.args).collect();
+        assert_eq!(args, vec![UPDATE_GLOBAL_RULES_ARGS]);
+    }
+
+    #[test]
+    fn the_background_update_is_a_hidden_command_of_its_own() {
+        let cli = Cli::try_parse_from(["contextstream-mcp", "update-helper"])
+            .expect("update-helper parses");
+        assert!(matches!(cli.command, Some(Commands::UpdateHelper)));
+        assert_eq!(
+            mcp_server::helper_update::COMMAND,
+            "update-helper",
+            "the command a hook starts is this one"
+        );
+        use clap::CommandFactory;
+        let command = Cli::command();
+        let helper = command
+            .get_subcommands()
+            .find(|subcommand| subcommand.get_name() == "update-helper")
+            .expect("update-helper");
+        assert!(helper.is_hide_set());
     }
 
     #[test]

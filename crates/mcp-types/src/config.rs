@@ -28,6 +28,24 @@ pub const UPDATE_LEFT_FOR_RESTART_EXIT_CODE: i32 = 4;
 /// own auto-update. An unmarked one with no terminal is an older server's.
 pub const SERVER_AUTO_UPDATE_ENV: &str = "CONTEXTSTREAM_SERVER_AUTO_UPDATE";
 
+/// Turns every automatic update off: a local server's own, and the
+/// background update of the copy the editor runs (`~/.contextstream/bin`).
+/// The npm launcher sets it for the runtime it pins; a person can set it too.
+/// With it a typed `update` installs nothing either (`update --check` still
+/// answers).
+pub const DISABLE_SELF_UPDATE_ENV: &str = "CONTEXTSTREAM_DISABLE_SELF_UPDATE";
+
+/// Whether a value of [`DISABLE_SELF_UPDATE_ENV`] turns automatic updates
+/// off: `1`, `true`, `yes`, `on` or `enabled`, in any case.
+pub fn self_update_disabled_by(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on" | "enabled"
+        )
+    })
+}
+
 /// The search limit setup writes into every client it configures: into a
 /// local server's `CONTEXTSTREAM_SEARCH_LIMIT` and a hosted client's
 /// `X-ContextStream-Search-Limit` header. A search that sees this value
@@ -995,6 +1013,17 @@ fn default_api_url() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_self_update_switch_takes_the_launchers_values_and_nothing_else() {
+        for off in ["1", "true", "TRUE", " yes ", "On", "enabled"] {
+            assert!(self_update_disabled_by(Some(off)), "{off}");
+        }
+        for on in ["0", "false", "no", "off", "", "disabled"] {
+            assert!(!self_update_disabled_by(Some(on)), "{on}");
+        }
+        assert!(!self_update_disabled_by(None));
+    }
 
     #[test]
     fn traffic_class_only_accepts_the_canonical_synthetic_probe_value() {

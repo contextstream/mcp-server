@@ -958,7 +958,14 @@ pub async fn dispatch_hook(name: &str) -> Result<()> {
     // On in this folder: a machine set up before setup saved its workspace
     // may have it filled in from its editors' entries.
     common::allow_machine_workspace_fill_in();
-    run_handler(name).await
+    let answered = run_handler(name).await;
+    // Once a day, the hook of a session start or a prompt that the copy the
+    // editor runs answers starts that copy's background update, and waits
+    // for nothing (`crate::helper_update`).
+    if crate::helper_update::starts_an_update(name) {
+        crate::helper_update::start_if_due();
+    }
+    answered
 }
 
 /// What the client of a session start can be told

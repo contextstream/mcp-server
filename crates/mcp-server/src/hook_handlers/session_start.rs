@@ -99,17 +99,13 @@ pub async fn handle() -> Result<()> {
         .and_then(|v| v.as_str())
         .unwrap_or("startup");
 
-    // Read cwd from input (not just current_dir)
-    let cwd = input
-        .get("cwd")
-        .and_then(|v| v.as_str())
-        .map(String::from)
-        .or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .and_then(|p| p.to_str().map(String::from))
-        })
-        .unwrap_or_default();
+    // Read cwd from input (not just current_dir). Cursor's `sessionStart`
+    // names no `cwd`, only its `workspace_roots`, and the process of a hook
+    // in `~/.cursor/hooks.json` need not run in the workspace: the session's
+    // folder is its first root, as for every other hook of Cursor's and for
+    // the dispatcher's decision of whether ContextStream is on
+    // (`super::folder`).
+    let cwd = super::common::extract_cwd(&input);
 
     // Startup, resume or compact (the installed matcher; /clear starts a new
     // session id, which has no state): what the prompt hook showed earlier
@@ -630,14 +626,44 @@ pub(super) fn without_claude_tool_prefix(text: &str) -> String {
 ///
 /// A session that loaded the rules gets the call and that one fact about it.
 fn linked_init_line(cwd: &str, config: &ApiConfig, rules_loaded: bool) -> Option<String> {
-    let id = |value: &Option<String>| {
+    linked_init_line_for(
+        cwd,
+        config.workspace_id.as_deref(),
+        config.project_id.as_deref(),
+        rules_loaded,
+    )
+}
+
+/// The line [`linked_init_line`] gives for a client with no session-start
+/// hook whose prompt hook's text reaches the model (Cline, Roo Code): the
+/// `init` call of `cwd` with the workspace and project its link names
+/// (`common::folder_scope`; the machine's workspace names no project), the
+/// tools named without Claude Code's prefix. `None` where the folder is
+/// linked to no project. Local files only.
+///
+/// The hosted gateway cannot read the folder, and an `init` that names only
+/// `folder_path` finds no project that has no path and no repository, as
+/// `contextstream-mcp on` makes for a plain folder: the ids find it.
+pub(super) fn folder_init_line(cwd: &str) -> Option<String> {
+    let (workspace_id, project_id) = super::common::folder_scope(cwd);
+    linked_init_line_for(cwd, workspace_id.as_deref(), project_id.as_deref(), false)
+        .map(|line| without_claude_tool_prefix(&line))
+}
+
+/// [`linked_init_line`] for the ids given: both must be UUIDs.
+fn linked_init_line_for(
+    cwd: &str,
+    workspace_id: Option<&str>,
+    project_id: Option<&str>,
+    rules_loaded: bool,
+) -> Option<String> {
+    let id = |value: Option<&str>| {
         value
-            .as_deref()
             .map(str::trim)
             .filter(|value| uuid::Uuid::parse_str(value).is_ok())
             .map(str::to_string)
     };
-    let (workspace, project) = (id(&config.workspace_id)?, id(&config.project_id)?);
+    let (workspace, project) = (id(workspace_id)?, id(project_id)?);
     // A path that would end the quoting is not written into a call.
     if cwd.trim().is_empty() || cwd.contains(['"', '`', '\n', '\\']) {
         return None;

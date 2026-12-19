@@ -421,6 +421,28 @@ fn build_context_message_for(
     )
 }
 
+/// `workflow` and, for Cline and Roo Code (`ClineLike`), in a folder linked
+/// to a project, the folder's `init` call with its workspace and project
+/// (`session_start::folder_init_line`). They have no session-start hook:
+/// this prompt's text is the one a hook gives their model, as Claude Code's,
+/// Codex's and the named clients' session start gives theirs. `other_client`:
+/// Codex or a client with hook names of its own, whose session start names
+/// the call.
+fn with_folder_init_line(
+    editor: EditorFormat,
+    other_client: bool,
+    cwd: &str,
+    workflow: String,
+) -> String {
+    if editor != EditorFormat::ClineLike || other_client {
+        return workflow;
+    }
+    match super::session_start::folder_init_line(cwd) {
+        Some(line) => format!("{workflow}\n\n{line}"),
+        None => workflow,
+    }
+}
+
 /// [`build_context_message_for`], given the workflow reminder itself: a
 /// client with hook names of its own (`super::host`) has its own names for
 /// the tools in it.
@@ -822,6 +844,7 @@ pub async fn handle() -> Result<()> {
                 .rendered_guidance
         }
     };
+    let workflow = with_folder_init_line(editor, named.is_some() || codex, &cwd, workflow);
     // How long a record made after the answer waits for the session's state:
     // as long as it takes for the clients that wait as released (Codex, the
     // named clients), `RECORD_LOCK_WAIT` for every other.
@@ -1892,6 +1915,85 @@ mod tests {
         assert!(supports_hard_first_call_enforcement(
             EditorFormat::ClineLike
         ));
+    }
+
+    /// Cline and Roo Code have no session-start hook: in a folder linked to
+    /// a project their prompt's text names the folder's `init` call with its
+    /// workspace and project, as Claude Code's and Codex's session start
+    /// does. Unlinked folders, and the other formats, keep their text.
+    #[test]
+    fn cline_and_roo_are_given_a_linked_folders_init_call() {
+        let _guard = crate::env_test_mutex()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let saved = ["CONTEXTSTREAM_WORKSPACE_ID", "CONTEXTSTREAM_PROJECT_ID"]
+            .map(|key| (key, std::env::var_os(key)));
+        for (key, _) in &saved {
+            std::env::remove_var(key);
+        }
+        let workspace = "550e8400-e29b-41d4-a716-446655440000";
+        let project = "11111111-1111-4111-8111-111111111111";
+        let base = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(base.path()).unwrap();
+        let linked = base.join("notes");
+        std::fs::create_dir_all(linked.join(".contextstream")).unwrap();
+        std::fs::write(
+            linked.join(".contextstream").join("config.json"),
+            serde_json::json!({"workspace_id": workspace, "project_id": project}).to_string(),
+        )
+        .unwrap();
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let (linked, plain) = (linked.to_str().unwrap(), plain.to_str().unwrap());
+        let workflow = || "the workflow".to_string();
+
+        let text = with_folder_init_line(EditorFormat::ClineLike, false, linked, workflow());
+        assert_eq!(
+            text,
+            format!(
+                "the workflow\n\nThis folder is linked to a project. Start with exactly this call: `init(folder_path=\"{linked}\", workspace_id=\"{workspace}\", project_id=\"{project}\", context_hint=\"<the user's message>\")`. With the project id, `repository_url` and a `git remote` call are not needed."
+            )
+        );
+        // The whole prompt text carries it beside the workflow.
+        let input = serde_json::json!({"hookName": "UserPromptSubmit", "workspaceRoots": [linked]});
+        let message = build_context_message_from(
+            detect_editor(&input),
+            text,
+            "base".to_string(),
+            &input,
+            false,
+            |standing| standing,
+        );
+        assert!(
+            message.contains(&format!("project_id=\"{project}\"")),
+            "{message}"
+        );
+
+        // Unlinked: as before.
+        assert_eq!(
+            with_folder_init_line(EditorFormat::ClineLike, false, plain, workflow()),
+            workflow()
+        );
+        // Claude Code, Codex and the named clients are told at session start;
+        // Cursor's and Windsurf's prompt answers carry no text.
+        for (editor, other_client) in [
+            (EditorFormat::Claude, false),
+            (EditorFormat::Claude, true),
+            (EditorFormat::ClineLike, true),
+            (EditorFormat::Cursor, false),
+            (EditorFormat::Windsurf, false),
+        ] {
+            assert_eq!(
+                with_folder_init_line(editor, other_client, linked, workflow()),
+                workflow(),
+                "{editor:?}"
+            );
+        }
+        for (key, value) in saved {
+            if let Some(value) = value {
+                std::env::set_var(key, value);
+            }
+        }
     }
 }
 

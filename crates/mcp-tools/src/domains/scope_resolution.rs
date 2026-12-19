@@ -507,6 +507,11 @@ impl UnreadableFolderScope<'_> {
     }
 
     /// Text form for the init response. `compact` keeps it to the decision.
+    ///
+    /// The projects named like the folder (`candidates`) are listed, so the
+    /// text says the folder may belong to one of them: a name alone does not
+    /// decide a folder's project. Only with none does it say that the name
+    /// matches no project.
     pub(crate) fn notice(&self, compact: bool) -> String {
         let folder_name = folder_display_name(self.folder_path);
         let workspace = match (self.workspace_name, self.workspace_id) {
@@ -514,8 +519,15 @@ impl UnreadableFolderScope<'_> {
             (None, Some(id)) => format!(" in workspace {id}"),
             _ => String::new(),
         };
+        let why = if self.candidates.is_empty() {
+            format!("its name matches no project{workspace}.")
+        } else {
+            format!(
+                "a name alone does not decide its project. It may belong to one of the projects named like it{workspace}, listed below."
+            )
+        };
         let mut text = format!(
-            "[SCOPE_RESOLUTION] No project is set for folder `{folder_name}`, and none was created: this server cannot read that folder, and its name matches no project{workspace}. Project-scoped search and memory are off until one is set."
+            "[SCOPE_RESOLUTION] No project is set for folder `{folder_name}`, and none was created: this server cannot read that folder, and {why} Project-scoped search and memory are off until one is set."
         );
         text.push_str(&format!(
             "\nRun `{}` and call init again with its output:\n  {}",
@@ -782,6 +794,70 @@ mod tests {
             candidates: &[],
         };
         assert!(!unscoped.notice(true).contains("workspace_id"));
+    }
+
+    /// With projects named like the folder listed, the notice does not say
+    /// the folder's name matches no project: as seen on the hosted gateway,
+    /// it listed a project named exactly like the folder right after saying
+    /// so. It says the folder may belong to one of them, in the text and in
+    /// the structured form's note alike.
+    #[test]
+    fn an_unreadable_folder_notice_with_candidates_says_the_folder_may_be_theirs() {
+        let workspace_id = Uuid::new_v4();
+        let candidate = ProjectCandidate {
+            id: Uuid::new_v4(),
+            name: "onoff-plain-zvkwmq".to_string(),
+            score: 1.0,
+        };
+        let scope = UnreadableFolderScope {
+            folder_path: "/home/someone/onoff-plain-zvkwmq",
+            workspace_id: Some(workspace_id),
+            workspace_name: Some("Engineering"),
+            candidates: std::slice::from_ref(&candidate),
+        };
+
+        for compact in [true, false] {
+            let notice = scope.notice(compact);
+            assert!(!notice.contains("matches no project"), "{notice}");
+            assert!(
+                notice.starts_with(&format!(
+                    "[SCOPE_RESOLUTION] No project is set for folder `onoff-plain-zvkwmq`, and none was created: this server cannot read that folder, and a name alone does not decide its project. It may belong to one of the projects named like it in workspace Engineering ({workspace_id}), listed below. Project-scoped search and memory are off until one is set.\n"
+                )),
+                "{notice}"
+            );
+            assert!(
+                notice.contains(&format!(
+                    "\n  1. onoff-plain-zvkwmq ({}) -> init(",
+                    candidate.id
+                )),
+                "{notice}"
+            );
+        }
+        let value = scope.to_value();
+        let note = value["note"].as_str().expect("a note");
+        assert_eq!(note, scope.notice(true));
+        assert!(note.contains("may belong to one of the projects"), "{note}");
+        assert_eq!(value["candidates"][0]["name"], "onoff-plain-zvkwmq");
+        assert_eq!(
+            value["candidates"][0]["project_id"],
+            candidate.id.to_string()
+        );
+
+        // With none listed, the name matches no project, as before.
+        let alone = UnreadableFolderScope {
+            candidates: &[],
+            ..scope
+        };
+        let notice = alone.notice(true);
+        assert!(
+            notice.starts_with(&format!(
+                "[SCOPE_RESOLUTION] No project is set for folder `onoff-plain-zvkwmq`, and none was created: this server cannot read that folder, and its name matches no project in workspace Engineering ({workspace_id}). Project-scoped search and memory are off until one is set.\n"
+            )),
+            "{notice}"
+        );
+        assert!(!notice.contains("may belong"), "{notice}");
+        assert_eq!(alone.to_value()["note"], notice);
+        assert_eq!(alone.to_value()["candidates"], json!([]));
     }
 
     fn project(name: &str) -> Project {

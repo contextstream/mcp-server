@@ -138,7 +138,7 @@ fn where_off_and_on_in_a_linked_checkout() {
         "{said}"
     );
     assert!(
-        said.contains("Nothing was deleted: the project and its memory stay, and other machines are not affected."),
+        said.contains(&format!("Nothing was deleted: the project app ({PROJECT}) and its memory stay, and other machines are not affected.")),
         "{said}"
     );
     assert!(
@@ -657,6 +657,55 @@ fn on_writes_the_rules_a_folder_needs_without_changing_git_status() {
         .contains("<contextstream>"));
     assert_ne!(files_in(&app), before);
     assert_eq!(git(&app, &["status", "--porcelain"]), status);
+}
+
+/// `on` then `off` in a folder linked to no project, for an editor that
+/// reads the rules file `on` writes in `.contextstream/` (Gemini CLI): the
+/// folder is as it was, with no empty `.contextstream/` left, and `off`
+/// names no project, since the folder has none.
+#[test]
+fn on_then_off_leaves_the_folder_as_it_was() {
+    let machine = Machine::new();
+    machine.set_up_for(&["gemini"]);
+    let app = machine.committed_checkout("work/notes");
+    assert!(machine
+        .run(&app, &["configure", "--active", "projects"], &[PATH])
+        .status
+        .success());
+    let before = files_in(&app);
+    let status = git(&app, &["status", "--porcelain"]);
+
+    let output = machine.run(&app, &["on"], &[PATH]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let shared = app.join(".contextstream").join("rules.md");
+    assert!(shared.is_file(), "{}", text(&output.stdout));
+
+    let output = machine.run(&app, &["off"], &[PATH]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let said = text(&output.stdout);
+    assert!(
+        said.contains("\nNothing was deleted, and other machines are not affected.\n"),
+        "{said}"
+    );
+    assert!(!said.contains("Nothing was deleted: the project"), "{said}");
+    assert!(!app.join(".contextstream").exists(), "{said}");
+    assert_eq!(files_in(&app), before);
+    assert_eq!(git(&app, &["status", "--porcelain"]), status);
+
+    // `on` puts the rules back, folder and all.
+    let output = machine.run(&app, &["on"], &[PATH]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(shared.is_file(), "{}", text(&output.stdout));
+
+    // A `.contextstream/` that holds anything else stays, with it.
+    std::fs::write(app.join(".contextstream").join("notes.txt"), "mine").unwrap();
+    let output = machine.run(&app, &["off"], &[PATH]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(!shared.exists());
+    assert_eq!(
+        std::fs::read_to_string(app.join(".contextstream").join("notes.txt")).unwrap(),
+        "mine"
+    );
 }
 
 #[test]

@@ -14,7 +14,7 @@ use mcp_session::active::{
     has_glob_characters, has_own_off_entry, read_active_file, remove_glob_entries,
     remove_own_off_entry, resolve_active_in, set_entry, turn_on_in_list, ActiveContext,
     ActiveDecision, ActiveEntry, ActiveFile, ActiveReason, ActiveSetting, ActiveState, LinkSource,
-    SettingSource, ACTIVE_ENV,
+    ProjectLink, SettingSource, ACTIVE_ENV,
 };
 use mcp_session::project_link::{load_candidates, ProjectCandidate, ScoredProject, Verdict};
 use mcp_types::api::Workspace;
@@ -26,8 +26,9 @@ use uuid::Uuid;
 
 const AUDIT_FILE_NAME: &str = "active-audit.json";
 const MAX_AUDIT_ENTRIES: usize = 500;
-const NOTHING_DELETED: &str =
-    "Nothing was deleted: the project and its memory stay, and other machines are not affected.";
+/// What the setting `projects` leaves: every project, and the memory of each.
+const PROJECTS_STAY: &str =
+    "Nothing was deleted: your projects and their memory stay, and other machines are not affected.";
 
 // ============================================================================
 // The file and its record of changes
@@ -628,7 +629,7 @@ fn setting_lines(setting: ActiveSetting, previous: Option<ActiveSetting>) -> Vec
         ActiveSetting::Projects => vec![
             "ContextStream is now on only in your projects on this machine: folders linked to a project, and folders you turn on with `contextstream-mcp on`."
                 .to_string(),
-            NOTHING_DELETED.to_string(),
+            PROJECTS_STAY.to_string(),
         ],
     };
     if undo != ActiveChoice::Setting(setting) {
@@ -969,9 +970,46 @@ fn off_lines(outcome: &OffOutcome) -> Vec<String> {
         lines.push("It was already off there: nothing changed.".to_string());
     }
     lines.extend(outcome.notes.iter().cloned());
-    lines.push(NOTHING_DELETED.to_string());
+    lines.push(nothing_deleted(
+        outcome
+            .decision
+            .as_ref()
+            .and_then(|decision| decision.link.as_ref()),
+    ));
     lines.push(format!("Undo: contextstream-mcp on {}", shell_word(target)));
     lines
+}
+
+/// What `off` leaves: everything. The project is named only for a folder
+/// linked to one; a folder linked to none has no project to keep, and a
+/// pattern names no folder.
+fn nothing_deleted(link: Option<&ProjectLink>) -> String {
+    let Some(link) = link else {
+        return "Nothing was deleted, and other machines are not affected.".to_string();
+    };
+    let project = match &link.project_name {
+        Some(name) => format!("the project {name} ({})", link.project_id),
+        None => format!("the project {}", link.project_id),
+    };
+    format!(
+        "Nothing was deleted: {project} and its memory stay, and other machines are not affected."
+    )
+}
+
+/// Remove `root`'s `.contextstream/` folder when it is empty: what `on`
+/// wrote there (the rules file Gemini CLI and Aider read) is gone with
+/// `off`, and an empty folder left in the checkout is of no use. A
+/// `.contextstream/` that holds anything (the folder's link among them), or
+/// that is a link itself, stays. `on` makes the folder again for what it
+/// puts back. Whether it was removed.
+fn remove_empty_contextstream_folder(root: &Path) -> bool {
+    let folder = root.join(".contextstream");
+    let is_folder = std::fs::symlink_metadata(&folder).is_ok_and(|metadata| metadata.is_dir());
+    let empty =
+        is_folder && std::fs::read_dir(&folder).is_ok_and(|mut entries| entries.next().is_none());
+    // `remove_dir` removes only an empty folder: a file written there since
+    // keeps it.
+    empty && std::fs::remove_dir(&folder).is_ok()
 }
 
 /// Run `contextstream-mcp off [path-or-glob]`.
@@ -1017,6 +1055,7 @@ pub fn run_off(target: Option<String>) -> Result<()> {
             }
             Err(error) => eprintln!("Could not change this folder's own MCP entries: {error:#}"),
         }
+        remove_empty_contextstream_folder(&decision.root);
     }
     Ok(())
 }
@@ -2384,7 +2423,13 @@ mod tests {
         assert!(lines
             .iter()
             .any(|line| line.contains("is inside the checkout")));
-        assert!(lines.contains(&NOTHING_DELETED.to_string()));
+        // The project the folder is linked to is named.
+        assert!(
+            lines.contains(&format!(
+                "Nothing was deleted: the project app ({PROJECT}) and its memory stay, and other machines are not affected."
+            )),
+            "{lines:?}"
+        );
         assert_eq!(
             lines.last().unwrap(),
             &format!("Undo: {}", on_command(&linked))
@@ -2398,6 +2443,79 @@ mod tests {
         assert!(off_lines(&again)
             .iter()
             .any(|line| line.contains("already off")));
+    }
+
+    /// A folder linked to no project has no project to keep, and a pattern
+    /// names no folder: `off` says only that nothing was deleted.
+    #[test]
+    fn off_names_a_project_only_for_a_folder_linked_to_one() {
+        let machine = Machine::new();
+        let plain = machine.checkout("work/notes");
+        let outcome = turn_off(&machine.context, None, &plain).unwrap();
+        assert!(outcome.decision.as_ref().unwrap().link.is_none());
+        let lines = off_lines(&outcome);
+        assert!(
+            lines
+                .contains(&"Nothing was deleted, and other machines are not affected.".to_string()),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("project")),
+            "{lines:?}"
+        );
+
+        let pattern = format!("{}/work/client-*", machine.base.display());
+        let lines = off_lines(&turn_off(&machine.context, Some(&pattern), &machine.base).unwrap());
+        assert!(
+            lines
+                .contains(&"Nothing was deleted, and other machines are not affected.".to_string()),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("project")),
+            "{lines:?}"
+        );
+    }
+
+    /// `off` takes out the rules file `on` wrote in `.contextstream/`: the
+    /// folder left empty goes too, and one that holds anything stays.
+    #[test]
+    fn off_removes_a_contextstream_folder_only_when_it_is_left_empty() {
+        let machine = Machine::new();
+        let app = machine.checkout("work/app");
+        // None there: nothing to do.
+        assert!(!remove_empty_contextstream_folder(&app));
+
+        machine.dir("work/app/.contextstream");
+        assert!(remove_empty_contextstream_folder(&app));
+        assert!(!app.join(".contextstream").exists());
+
+        // Something of the person's, or the folder's link, keeps it.
+        for kept in ["notes.txt", "config.json"] {
+            machine.write(&format!("work/app/.contextstream/{kept}"), "kept");
+            assert!(!remove_empty_contextstream_folder(&app));
+            assert_eq!(
+                std::fs::read_to_string(app.join(".contextstream").join(kept)).unwrap(),
+                "kept"
+            );
+            std::fs::remove_file(app.join(".contextstream").join(kept)).unwrap();
+        }
+        let nested = machine.dir("work/app/.contextstream/cache");
+        assert!(!remove_empty_contextstream_folder(&app));
+        assert!(nested.is_dir());
+        std::fs::remove_dir(&nested).unwrap();
+
+        // A link named `.contextstream` is not this folder's own: it stays,
+        // and so does the empty folder it points at.
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir(app.join(".contextstream")).unwrap();
+            let elsewhere = machine.dir("elsewhere");
+            std::os::unix::fs::symlink(&elsewhere, app.join(".contextstream")).unwrap();
+            assert!(!remove_empty_contextstream_folder(&app));
+            assert!(elsewhere.is_dir());
+            assert!(std::fs::symlink_metadata(app.join(".contextstream")).is_ok());
+        }
     }
 
     #[test]
@@ -2578,7 +2696,7 @@ mod tests {
     fn the_setting_lines_say_what_changed_and_how_to_undo_it() {
         let lines = setting_lines(ActiveSetting::Projects, Some(ActiveSetting::Everywhere));
         assert!(lines[0].contains("only in your projects"));
-        assert!(lines.contains(&NOTHING_DELETED.to_string()));
+        assert!(lines.contains(&PROJECTS_STAY.to_string()));
         assert!(
             lines.contains(&"Undo: contextstream-mcp configure --active everywhere".to_string())
         );
@@ -2677,7 +2795,7 @@ mod tests {
             lines[0],
             "This machine now follows your account's choice: ContextStream is on only in your projects."
         );
-        assert!(lines.contains(&NOTHING_DELETED.to_string()), "{lines:?}");
+        assert!(lines.contains(&PROJECTS_STAY.to_string()), "{lines:?}");
         assert!(lines[1].starts_with("ContextStream is now on only in your projects"));
         assert_eq!(
             lines[lines.len() - 2],

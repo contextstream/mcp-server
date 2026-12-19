@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.178
+
+- **A prompt stays in the session's transcript even when the machine is busy.** On a slow or heavily loaded machine the prompt hook could end before it had saved the prompt, and the prompt was missing from the transcript. The hook now saves the prompt as soon as it starts and does not end before it is saved, within the editor's own time limit for the hook.
+- **Saved conversations go to the right workspace.** When more than one editor on a machine was set up with ContextStream, the hooks could save a session's conversation with another editor's workspace, and sometimes its key, for example Codex's in a Claude Code session. The conversation was then refused and lost, or filed where your own searches could not find it. It is now saved with the same workspace, project and key the session's context uses.
+
 ## 1.0.177
 
 - **A project `on` or setup makes for a folder is the folder's own, not a workspace hosted on ContextStream.** The API makes a project created with neither a repository nor a path a scratch workspace hosted on ContextStream, with ContextCode's edit mode on. `on --yes` and setup sent no path, so a plain folder's project became one. They now send the folder's path, and its repository's address when it has one.

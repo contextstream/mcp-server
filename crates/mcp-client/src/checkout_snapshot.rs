@@ -190,6 +190,10 @@ pub struct CheckoutSnapshot {
     pub overlay: Vec<Entry>,
     pub deletes: Vec<String>,
     pub withheld: Vec<Withheld>,
+    /// Paths from the root, ignored by git, whose content the call's tree
+    /// gives whole: the request's `exact`
+    /// ([`CheckoutSnapshot::carry_type_check_inputs`]). Empty for most calls.
+    pub exact: Vec<String>,
     git: GitEnv,
     _objects: tempfile::TempDir,
 }
@@ -712,6 +716,7 @@ impl SnapshotStart {
             overlay,
             deletes,
             withheld,
+            exact: Vec::new(),
             git: env,
             _objects: temp,
         })
@@ -816,7 +821,115 @@ impl CheckoutSnapshot {
         fields.insert("deletes".into(), json!(self.deletes));
         // Output then names this checkout's files, not the service's copy of them.
         fields.insert("root".into(), json!(self.root.to_string_lossy()));
+        if !self.exact.is_empty() {
+            fields.insert("exact".into(), json!(self.exact));
+        }
         fields
+    }
+
+    /// A type check's inputs that git ignores ([`crate::type_check_inputs`]):
+    /// when `command`, run in `folder` (from the root; the snapshot's own
+    /// folder when `None`, or when it is not a folder below the root), is a
+    /// plain type check whose config names paths git ignores, the compiler's
+    /// files under them go into this snapshot's tree (as every changed file
+    /// does, through the same screens), and the paths into the request's
+    /// `exact`, so the service's run has exactly what this checkout has there.
+    /// Any other command leaves the snapshot as it is. `Err` says why the
+    /// check runs here instead.
+    pub async fn carry_type_check_inputs(
+        &mut self,
+        folder: Option<&str>,
+        command: &str,
+    ) -> Result<(), String> {
+        let folder = match folder {
+            Some(f)
+                if !f.starts_with('/')
+                    && !f.contains('\\')
+                    && !f.split('/').any(|part| part == "..") =>
+            {
+                f.trim_matches('/').to_string()
+            }
+            _ => self.folder.clone(),
+        };
+        let mut privacy = PrivacyIgnore::new(&self.root);
+        let mut screen = |path: &str, full: &Path, size: u64| {
+            privacy
+                .reason(path)
+                .or_else(|| secret_reason(path, full, size))
+        };
+        let found = crate::type_check_inputs::find(
+            &self.root,
+            &folder,
+            command,
+            crate::type_check_inputs::session_unheard(),
+            &mut screen,
+        )
+        .await;
+        let (exact, carry) = match found {
+            crate::type_check_inputs::Found::Nothing => return Ok(()),
+            crate::type_check_inputs::Found::StayHere(why) => return Err(why),
+            crate::type_check_inputs::Found::Inputs { exact, carry } => (exact, carry),
+        };
+        let mut entries = Vec::with_capacity(carry.len());
+        // A name git cannot list on a line goes through alone.
+        let (plain, odd): (Vec<_>, Vec<_>) = carry
+            .into_iter()
+            .partition(|path| !path.contains('\n') && !path.starts_with('"'));
+        let mode_of = |path: &str| -> Result<String, String> {
+            std::fs::symlink_metadata(self.root.join(path))
+                .map(|meta| file_mode(&meta))
+                .map_err(|error| format!("{path} could not be read: {error}"))
+        };
+        if !plain.is_empty() {
+            let list = plain.join("\n") + "\n";
+            let out = git(
+                &self.git.repo,
+                &self.git.objects,
+                Some(list.into_bytes()),
+                &["hash-object", "-w", "--stdin-paths"],
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            let oids: Vec<String> = text(&out).split_whitespace().map(str::to_string).collect();
+            if oids.len() != plain.len() {
+                return Err("git gave a wrong count of ids for the files it carries".to_string());
+            }
+            for (path, oid) in plain.into_iter().zip(oids) {
+                entries.push(Entry {
+                    mode: mode_of(&path)?,
+                    oid,
+                    path,
+                });
+            }
+        }
+        for path in odd {
+            let out = git(
+                &self.git.repo,
+                &self.git.objects,
+                None,
+                &["hash-object", "-w", "--", &path],
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            entries.push(Entry {
+                mode: mode_of(&path)?,
+                oid: text(&out),
+                path,
+            });
+        }
+        if !entries.is_empty() {
+            self.overlay.extend(entries);
+            let scratch = self._objects.path().to_path_buf();
+            prepare_scratch_index(&self.git, &scratch, &self.base_tree)
+                .await
+                .map_err(|error| error.to_string())?;
+            self.target_tree =
+                finish_target_tree(&self.git, &scratch, &self.overlay, &self.deletes)
+                    .await
+                    .map_err(|error| error.to_string())?;
+        }
+        self.exact = exact;
+        Ok(())
     }
 
     /// The `checkout` of a call to a service that asked for a snapshot: who

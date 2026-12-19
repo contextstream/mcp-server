@@ -36,6 +36,7 @@ use mcp_client::frames::{self, Delivery, Event, ExchangeError};
 use mcp_client::grant_session::{self, CallEnd, Ending, Grant, NoGrant, Unmade};
 use mcp_client::grant_store;
 use mcp_client::hosted_tools::{HostedToolsAnswer, KNOWN_TTL, UNREACHABLE_RETRY};
+use mcp_client::type_check_inputs;
 use mcp_client::ContextStreamClient;
 use mcp_session::SessionManager;
 use mcp_types::tool::{ContentItem, ToolResult};
@@ -939,6 +940,28 @@ impl Drop for PendingSnapshot {
 }
 
 impl PendingSnapshot {
+    /// [`PendingSnapshot::finish`] for a call with `arguments`: when it runs a
+    /// `command` (in its `cwd`, from the root, when it names one), a type
+    /// check's inputs that git ignores go with it, exactly as they are here
+    /// ([`CheckoutSnapshot::carry_type_check_inputs`]), or the result says why
+    /// the check is for the caller to run.
+    pub async fn finish_for(
+        self,
+        tool: &str,
+        arguments: &Value,
+    ) -> Result<CheckoutSnapshot, ToolResult> {
+        let mut snapshot = self.finish(tool).await?;
+        if let Some(command) = arguments["command"].as_str() {
+            let folder = arguments["cwd"].as_str();
+            if let Err(why) = snapshot.carry_type_check_inputs(folder, command).await {
+                return Err(ToolResult::error(format!(
+                    "{tool} was not run: {why}. Do what it was for yourself."
+                )));
+            }
+        }
+        Ok(snapshot)
+    }
+
     /// The finished snapshot, or the result that tells the caller why there is none.
     pub async fn finish(mut self, tool: &str) -> Result<CheckoutSnapshot, ToolResult> {
         let Some(task) = self.task.take() else {
@@ -1176,7 +1199,7 @@ async fn run_as(
             checkout = Some(begun.identity.clone());
             pending = Some(begun);
         } else {
-            let taken = match begun.finish(&tool.name).await {
+            let taken = match begun.finish_for(&tool.name, &arguments).await {
                 Ok(taken) => taken,
                 Err(refusal) => return refusal,
             };
@@ -1221,7 +1244,7 @@ async fn run_as(
     };
     if let Some(data) = held {
         if let Some(begun) = pending.take() {
-            snapshot = match begun.finish(&tool.name).await {
+            snapshot = match begun.finish_for(&tool.name, &arguments).await {
                 Ok(taken) => Some(taken),
                 Err(refusal) => return refusal,
             };
@@ -1282,7 +1305,7 @@ async fn run_as(
         }
     };
     if let Some(begun) = pending.take() {
-        snapshot = match begun.finish(&tool.name).await {
+        snapshot = match begun.finish_for(&tool.name, &arguments).await {
             Ok(taken) => Some(taken),
             Err(refusal) => return refusal,
         };
@@ -1431,6 +1454,7 @@ pub async fn drive_stream(
 ) -> Result<Value, String> {
     stream_usable(call)?;
     let hello = hello_of(call, snapshot, delivery)?;
+    let named = named_exact(&hello);
     let deadline = frames::deadline_of(call.request);
     let outcome = async {
         let (socket, pack, environment) = tokio::join!(
@@ -1444,7 +1468,18 @@ pub async fn drive_stream(
         frames::exchange_with_pack(socket, &hello, pack, snapshot, deadline, events).await
     }
     .await;
-    outcome.map_err(|error| reason_of(&error).to_string())
+    match outcome {
+        Ok(frame) if type_check_inputs::unheard(&named, &frame) => {
+            type_check_inputs::note_unheard();
+            Err(type_check_inputs::UNHEARD.to_string())
+        }
+        other => other.map_err(|error| reason_of(&error).to_string()),
+    }
+}
+
+/// What [`type_check_inputs::unheard`] reads of a hello: the paths it named in `exact`.
+fn named_exact(hello: &Value) -> Value {
+    serde_json::json!({ "exact": hello.get("exact").cloned().unwrap_or(Value::Null) })
 }
 
 /// Whether the call's stream is one this client opens: a protocol it knows,
@@ -1637,6 +1672,9 @@ where
 {
     stream_usable(call).map_err(NoResult::plain)?;
     let hello = hello_of(call, snapshot, delivery).map_err(NoResult::plain)?;
+    // A call that named paths git ignores (a type check's generated inputs) is believed only
+    // when its answer says what the run had there.
+    let named = named_exact(&hello);
     let mut stopping = stop.clone();
     let mut run = frames::Run::new(stop);
     if let Some(acknowledged) = acknowledged {
@@ -1648,6 +1686,10 @@ where
     let mut joins = 0;
     loop {
         let error = match outcome {
+            Ok(frame) if type_check_inputs::unheard(&named, &frame) => {
+                type_check_inputs::note_unheard();
+                return Err(NoResult::plain(type_check_inputs::UNHEARD));
+            }
             Ok(frame) => return Ok(Driven { frame, joined_call }),
             Err(error) => error,
         };

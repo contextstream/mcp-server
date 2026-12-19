@@ -1174,3 +1174,114 @@ async fn compute_target_tree_excludes_python_caches_and_virtualenvs() {
         Some(expected.as_str())
     );
 }
+
+/// A Next.js-shaped checkout: its config includes the framework's file and
+/// generated types, which git ignores, and the framework has written them.
+fn next_checkout() -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    git_ok(dir, &["init", "-q"]);
+    write(dir, ".gitignore", "node_modules/\nnext-env.d.ts\n.next/\n");
+    write(
+        dir,
+        "tsconfig.json",
+        r#"{ "include": ["next-env.d.ts", "**/*.ts", ".next/types/**/*.ts"] }"#,
+    );
+    write(dir, "app/page.ts", "export {}\n");
+    commit_all(dir, "app");
+    write(dir, "next-env.d.ts", "/// <reference types=\"next\" />\n");
+    write(dir, ".next/types/routes.d.ts", "export {}\n");
+    write(dir, ".next/cache/build.bin", "warm\n");
+    temp
+}
+
+#[tokio::test]
+async fn a_type_check_carries_the_ignored_files_its_config_names_and_names_their_paths() {
+    let temp = next_checkout();
+    let dir = temp.path();
+    let mut snapshot = CheckoutSnapshot::capture(dir).await.unwrap();
+    let before = snapshot.target_tree.clone();
+    assert_eq!(
+        before,
+        reference_tree(dir, &[], &[]),
+        "ignored files are in no plain snapshot"
+    );
+
+    // Any other command leaves the snapshot as it is.
+    snapshot
+        .carry_type_check_inputs(None, "npx eslint .")
+        .await
+        .unwrap();
+    assert_eq!(
+        (snapshot.target_tree.as_str(), snapshot.exact.len()),
+        (before.as_str(), 0)
+    );
+    assert!(!snapshot.request_fields().contains_key("exact"));
+
+    snapshot
+        .carry_type_check_inputs(None, "npx tsc --noEmit 2>&1 | tail -30")
+        .await
+        .unwrap();
+    assert_eq!(snapshot.exact, vec!["next-env.d.ts", ".next/types"]);
+    assert_eq!(
+        snapshot.target_tree,
+        reference_tree(dir, &["next-env.d.ts", ".next/types/routes.d.ts"], &[]),
+        "the tree is the checkout's with the compiler's ignored files, and nothing else of .next"
+    );
+    let fields = snapshot.request_fields();
+    assert_eq!(fields["exact"], json!(["next-env.d.ts", ".next/types"]));
+    assert_eq!(fields["target_tree"], json!(snapshot.target_tree));
+    // The carried blobs go with the first pack, as every change's do.
+    let unpacked = unpack(&snapshot.initial_pack().await.unwrap());
+    let carried: Vec<&Entry> = snapshot
+        .overlay
+        .iter()
+        .filter(|e| e.path == "next-env.d.ts" || e.path.starts_with(".next/"))
+        .collect();
+    assert_eq!(carried.len(), 2);
+    for entry in carried {
+        git_ok(unpacked.path(), &["cat-file", "-e", &entry.oid]);
+    }
+}
+
+#[tokio::test]
+async fn a_type_check_in_its_own_folder_or_with_an_ignored_file_never_sent_says_so() {
+    let temp = next_checkout();
+    let dir = temp.path();
+    // The call's folder, from the root, decides where its config is.
+    write(
+        dir,
+        "web/tsconfig.json",
+        r#"{ "include": ["next-env.d.ts"] }"#,
+    );
+    write(dir, "web/next-env.d.ts", "// web's own\n");
+    let mut snapshot = CheckoutSnapshot::capture(dir).await.unwrap();
+    snapshot
+        .carry_type_check_inputs(Some("web"), "npx tsc --noEmit")
+        .await
+        .unwrap();
+    assert_eq!(snapshot.exact, vec!["web/next-env.d.ts"]);
+    // A folder that is not one below the root is the snapshot's own.
+    let mut snapshot = CheckoutSnapshot::capture(dir).await.unwrap();
+    snapshot
+        .carry_type_check_inputs(Some("../elsewhere"), "npx tsc --noEmit")
+        .await
+        .unwrap();
+    assert_eq!(snapshot.exact, vec!["next-env.d.ts", ".next/types"]);
+
+    // A file the person keeps from ContextStream keeps the check here, with why.
+    write(dir, ".contextignore", ".next/types/private.ts\n");
+    write(dir, ".next/types/private.ts", "export {}\n");
+    let mut snapshot = CheckoutSnapshot::capture(dir).await.unwrap();
+    let tree = snapshot.target_tree.clone();
+    let why = snapshot
+        .carry_type_check_inputs(None, "npx tsc --noEmit")
+        .await
+        .unwrap_err();
+    assert!(why.contains("it is listed in .contextignore"), "{why}");
+    assert_eq!(
+        (snapshot.target_tree, snapshot.exact.len()),
+        (tree, 0),
+        "nothing carried"
+    );
+}

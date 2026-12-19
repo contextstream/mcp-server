@@ -781,6 +781,16 @@ async fn try_remote_inner(
                     )))
                 }
             };
+            // A type check's inputs that git ignores go with it, exactly as they are here: read
+            // from the command the service is sent.
+            let sent = arguments[cached.hints.argument.as_str()]
+                .as_str()
+                .unwrap_or(command);
+            if let Some(snapshot) = taken.as_mut() {
+                if let Err(why) = snapshot.carry_type_check_inputs(None, sent).await {
+                    return Remote::Here(Some(Declined::for_now(why)));
+                }
+            }
         }
         let Some(snapshot) = taken.as_ref() else {
             return Remote::Here(Some(Declined::for_now(

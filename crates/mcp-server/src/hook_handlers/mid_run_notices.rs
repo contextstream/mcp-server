@@ -1063,7 +1063,12 @@ pub(crate) fn resolve_hook_scope(input: &Value, cwd: &str) -> ResolvedHookScope 
     // 1. If the session initialized via MCP (`init`/`context`), trust that scope.
     if config.workspace_id.is_none() || config.project_id.is_none() {
         if let Some((ws, proj)) = host_session_id.as_deref().and_then(session_primary_scope) {
-            if config.workspace_id.is_none() {
+            // The workspace setup chose for this machine stands in only for
+            // a folder that names none: the project the session resolved
+            // comes with its own workspace.
+            let machine_workspace_only =
+                config.project_id.is_none() && common::folder_scope(cwd) == (None, None);
+            if config.workspace_id.is_none() || machine_workspace_only {
                 config.workspace_id = Some(ws.to_string());
             }
             if config.project_id.is_none() {
@@ -3576,6 +3581,80 @@ mod tests {
             workspace_from_codex_toml("[mcp_servers.contextstream]\nurl = \"x\"\n"),
             None
         );
+    }
+
+    /// The workspace setup chose for the machine stands in for a folder that
+    /// names none, and only there: the project a session resolved keeps its
+    /// own workspace, and a folder's config keeps its own.
+    #[test]
+    fn the_machines_workspace_stands_in_only_for_a_folder_that_names_none() {
+        with_temp_home(|| {
+            let saved: Vec<_> = ["CONTEXTSTREAM_WORKSPACE_ID", "CONTEXTSTREAM_PROJECT_ID"]
+                .into_iter()
+                .map(|key| (key, std::env::var_os(key)))
+                .collect();
+            for (key, _) in &saved {
+                std::env::remove_var(key);
+            }
+            let home = dirs::home_dir().expect("a home");
+            let (machine, other, project) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+            std::fs::create_dir_all(home.join(".contextstream")).unwrap();
+            std::fs::write(
+                home.join(".contextstream").join("installation.json"),
+                serde_json::json!({
+                    "schema_version": 1,
+                    "installation_id": Uuid::new_v4(),
+                    "created_at": "2026-11-03T00:00:00Z",
+                    "configured_clients": ["claude"],
+                    "workspace_id": machine,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let notes = home.join("notes");
+            std::fs::create_dir_all(&notes).unwrap();
+            let cwd = notes.to_str().unwrap();
+
+            let input = serde_json::json!({"session_id": "machine-scope-session", "cwd": cwd});
+            let scope = resolve_hook_scope(&input, cwd);
+            assert_eq!(scope.config.workspace_id, Some(machine.to_string()));
+            assert_eq!(scope.config.project_id, None);
+
+            // The session resolved a project of another workspace: both come
+            // from it.
+            super::super::durable_capture::record_session_scope(
+                "machine-scope-session",
+                cwd,
+                other,
+                Some(project),
+                None,
+            );
+            let scope = resolve_hook_scope(&input, cwd);
+            assert_eq!(scope.config.workspace_id, Some(other.to_string()));
+            assert_eq!(scope.config.project_id, Some(project.to_string()));
+
+            // A folder whose config names a workspace keeps it.
+            let shared = home.join("shared");
+            std::fs::create_dir_all(shared.join(".contextstream")).unwrap();
+            let named = Uuid::new_v4();
+            std::fs::write(
+                shared.join(".contextstream").join("config.json"),
+                serde_json::json!({"workspace_id": named}).to_string(),
+            )
+            .unwrap();
+            let cwd = shared.to_str().unwrap();
+            let input = serde_json::json!({"session_id": "machine-scope-session", "cwd": cwd});
+            assert_eq!(
+                resolve_hook_scope(&input, cwd).config.workspace_id,
+                Some(named.to_string())
+            );
+
+            for (key, value) in saved {
+                if let Some(value) = value {
+                    std::env::set_var(key, value);
+                }
+            }
+        });
     }
 
     #[test]

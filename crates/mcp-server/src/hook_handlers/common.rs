@@ -181,16 +181,39 @@ pub(crate) fn scope_ids(
 
 /// The workspace and project every hook works in, for a hook run in `cwd`:
 /// `CONTEXTSTREAM_WORKSPACE_ID` and `CONTEXTSTREAM_PROJECT_ID`, else the
-/// nearest folder config, as one scope ([`scope_ids`]). Session start, the
-/// prompt hook (and the `init` the prompt hook has run) and the transcript
-/// hooks read the same ids.
+/// nearest folder config, as one scope ([`scope_ids`]); when neither names a
+/// workspace or a project, the workspace setup chose for this machine
+/// ([`machine_workspace`]), with no project. Session start, the prompt hook
+/// (and the `init` the prompt hook has run) and the transcript hooks read the
+/// same ids.
 pub(crate) fn hook_scope(cwd: &str) -> (Option<String>, Option<String>) {
+    match folder_scope(cwd) {
+        (None, None) => (machine_workspace(), None),
+        scope => scope,
+    }
+}
+
+/// The workspace setup chose for this machine, as it saved it in
+/// `~/.contextstream/installation.json`: the one its editors' ContextStream
+/// entries carry. A folder that names none (one not linked to a project) is
+/// asked about in that workspace, not in whichever the API would pick.
+/// `None` when setup saved none.
+fn machine_workspace() -> Option<String> {
+    mcp_client::activation::machine_workspace()
+        .ok()
+        .flatten()
+        .map(|id| id.to_string())
+}
+
+/// [`hook_scope`] without the machine's workspace: what the environment and
+/// the folder's own config name.
+pub(crate) fn folder_scope(cwd: &str) -> (Option<String>, Option<String>) {
     let env = |key: &str| {
         std::env::var(key)
             .ok()
             .and_then(|value| nonempty_trimmed(&value))
     };
-    let folder_scope = if cwd.is_empty() {
+    let nearest = if cwd.is_empty() {
         None
     } else {
         nearest_folder_scope(Path::new(cwd))
@@ -198,7 +221,7 @@ pub(crate) fn hook_scope(cwd: &str) -> (Option<String>, Option<String>) {
     scope_ids(
         env("CONTEXTSTREAM_WORKSPACE_ID"),
         env("CONTEXTSTREAM_PROJECT_ID"),
-        folder_scope,
+        nearest,
     )
 }
 
@@ -459,7 +482,9 @@ pub fn load_transcript_hook_config(
         .ok()
         .and_then(|v| nonempty_trimmed(&v));
     let mut api_url: Option<String> = explicit_api_url.clone();
-    let (mut workspace_id, mut project_id) = hook_scope(cwd);
+    // The machine's workspace comes last (below): a project-level MCP config
+    // names its workspace and project together.
+    let (mut workspace_id, mut project_id) = folder_scope(cwd);
 
     let env_hook_override = (!hook_override_env.is_empty())
         .then(|| std::env::var(hook_override_env).ok())
@@ -596,6 +621,9 @@ pub fn load_transcript_hook_config(
             }
         }
     }
+    if workspace_id.is_none() && project_id.is_none() {
+        workspace_id = machine_workspace();
+    }
 
     // 5. Transcript policy resolution:
     //    - Explicit process env wins.
@@ -719,7 +747,9 @@ pub fn load_config(cwd: &str) -> ApiConfig {
     let mut api_key = std::env::var("CONTEXTSTREAM_API_KEY").unwrap_or_default();
     let mut api_url = std::env::var("CONTEXTSTREAM_API_URL")
         .unwrap_or_else(|_| "https://api.contextstream.io".to_string());
-    let (mut workspace_id, mut project_id) = hook_scope(cwd);
+    // As `hook_scope`, with the machine's workspace last (below): the MCP
+    // configs read without credentials name a workspace and project together.
+    let (mut workspace_id, mut project_id) = folder_scope(cwd);
 
     let mut search_dir = PathBuf::from(cwd);
     for _ in 0..8 {
@@ -777,6 +807,9 @@ pub fn load_config(cwd: &str) -> ApiConfig {
         if project_id.is_none() {
             project_id = fallback.project_id;
         }
+    }
+    if workspace_id.is_none() && project_id.is_none() {
+        workspace_id = machine_workspace();
     }
 
     ApiConfig {

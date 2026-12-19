@@ -1821,6 +1821,7 @@ async fn update_configs_scoped_with_interactivity(
             };
             match write_result {
                 Ok(()) => {
+                    save_machine_workspace(workspace_id_ref);
                     // Some clients' config files cannot reach the hosted
                     // server (Claude Desktop launches local servers only).
                     let local_only =
@@ -2051,6 +2052,7 @@ pub async fn update_transcript_defaults_scoped(
             ) {
                 Ok(()) => {
                     updates += 1;
+                    save_machine_workspace(workspace_id_ref);
                     let name = editor.display_name();
                     note!(
                         "{}",
@@ -2202,6 +2204,7 @@ pub async fn migrate_remote_scoped(
             ) {
                 Ok(()) => {
                     migrated += 1;
+                    save_machine_workspace(workspace_id_ref);
                     let name = editor.display_name();
                     note!(
                         "{}",
@@ -5122,6 +5125,19 @@ pub fn print_project_git_summary(project_path: Option<&Path>, editors: &[editors
     project_git::print_project_git_summary(project_path, editors);
 }
 
+/// Keep the workspace a global ContextStream entry was written with where
+/// what reads no editor config finds it (`contextstream-mcp on`, the hooks):
+/// `~/.contextstream/installation.json`. An entry written without one keeps
+/// the workspace it had, and so does the saved one.
+fn save_machine_workspace(workspace_id: Option<&str>) {
+    let Some(id) = workspace_id.and_then(|id| uuid::Uuid::parse_str(id.trim()).ok()) else {
+        return;
+    };
+    if let Err(error) = mcp_client::activation::set_machine_workspace(id) {
+        warn!("Could not save this machine's workspace in installation.json: {error}");
+    }
+}
+
 pub async fn configure_editor_with_workspace(
     client: &ContextStreamClient,
     editor: &editors::Editor,
@@ -5262,6 +5278,7 @@ pub(crate) async fn configure_editor_with_workspace_and_project_name(
         match global_config_result {
             Ok(()) => {
                 mcp_targets.push("global");
+                save_machine_workspace(workspace_id);
                 if let Some(line) = mcp_config::relay::take_new_session_line() {
                     note!("{} {line}", info_label());
                 }

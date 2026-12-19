@@ -524,6 +524,26 @@ fn machine_workspace_at(path: &Path) -> std::io::Result<Option<Uuid>> {
     Ok(read_state(path)?.and_then(|state| state.workspace_id))
 }
 
+/// Record the workspace setup configured this machine's editors with, so
+/// what reads no editor config finds it ([`machine_workspace`]). Nothing is
+/// written in a dry run, or before the setup wizard saves.
+pub fn set_machine_workspace(workspace_id: Uuid) -> std::io::Result<()> {
+    if !installation_state_persistence_enabled() {
+        return Ok(());
+    }
+    set_machine_workspace_at(&installation_path(), workspace_id)
+}
+
+fn set_machine_workspace_at(path: &Path, workspace_id: Uuid) -> std::io::Result<()> {
+    let _lock = lock_state(path)?;
+    let mut state = read_state(path)?.unwrap_or_else(new_installation_state);
+    if state.workspace_id == Some(workspace_id) {
+        return Ok(());
+    }
+    state.workspace_id = Some(workspace_id);
+    write_state(path, &state)
+}
+
 /// Record whether setup opted in to keeping Claude Code auto memory enabled.
 pub fn set_keep_claude_auto_memory_preference(keep: bool) -> std::io::Result<()> {
     if !installation_state_persistence_enabled() {
@@ -1695,6 +1715,46 @@ mod tests {
         assert!(
             raw.get("keep_claude_auto_memory").is_none(),
             "false preference should omit field: {raw}"
+        );
+    }
+
+    #[test]
+    fn the_machine_workspace_is_saved_beside_what_the_state_holds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(".contextstream/installation.json");
+        assert_eq!(
+            machine_workspace_at(&path).expect("absent reads none"),
+            None
+        );
+        assert!(!path.exists(), "reading must not create files");
+
+        replace_configured_clients_at(&path, &["claude".to_string()]).expect("save clients");
+        let id = existing_installation_id_at(&path)
+            .expect("read id")
+            .expect("id present");
+        assert_eq!(machine_workspace_at(&path).expect("read"), None);
+
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        set_machine_workspace_at(&path, first).expect("save");
+        assert_eq!(machine_workspace_at(&path).expect("read"), Some(first));
+        set_machine_workspace_at(&path, second).expect("change");
+        assert_eq!(machine_workspace_at(&path).expect("read"), Some(second));
+
+        // The rest of the state stays, and a later change of the clients
+        // keeps the workspace.
+        replace_configured_clients_at(&path, &["claude".to_string(), "codex".to_string()])
+            .expect("update clients");
+        assert_eq!(machine_workspace_at(&path).expect("read"), Some(second));
+        assert_eq!(
+            existing_installation_id_at(&path).expect("read id"),
+            Some(id)
+        );
+        let raw: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("raw json")).unwrap();
+        assert_eq!(raw["workspace_id"], second.to_string());
+        assert_eq!(
+            raw["configured_clients"],
+            serde_json::json!(["claude", "codex"])
         );
     }
 }

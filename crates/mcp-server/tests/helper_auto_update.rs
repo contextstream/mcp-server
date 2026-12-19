@@ -148,6 +148,61 @@ fn two_sessions_starting_at_once_install_once() {
 }
 
 #[test]
+fn an_install_whose_refresh_was_stopped_is_refreshed_at_the_next_check() {
+    let machine = Machine::new();
+    let release = machine.release("99.0.0", Checksums::Right);
+    // The last update installed 99.0.0 and was stopped before the editors
+    // were refreshed (the machine slept, or the editor that started it
+    // closed).
+    let installed = std::fs::read_to_string(release.join("v99.0.0").join(release_artifact()))
+        .expect("the release");
+    std::fs::remove_file(&machine.managed).expect("the copy before");
+    script(&machine.managed, &installed);
+    std::fs::create_dir_all(machine.state_dir()).expect("state folder");
+    let day_ago = now() - 25 * 60 * 60;
+    std::fs::write(
+        machine.state_dir().join("state.json"),
+        json!({
+            "checked_at": day_ago,
+            "finished_at": 0,
+            "result": "installed",
+            "detail": "installed v99.0.0",
+            "to": "99.0.0",
+            "refresh_pending": "99.0.0",
+        })
+        .to_string(),
+    )
+    .expect("state");
+    std::fs::write(machine.state_dir().join("checked"), day_ago.to_string()).expect("stamp");
+
+    // The next check, a day later, as a hook starts it.
+    let output = output_of(
+        machine
+            .command(Path::new(env!("CARGO_BIN_EXE_contextstream-mcp")), &release)
+            .arg("update-helper"),
+    );
+    assert!(output.status.success(), "{}", said(&output));
+
+    let state = machine.state();
+    assert_eq!(state["result"], "up_to_date", "{state}\n{}", machine.log());
+    assert!(state.get("refresh_pending").is_none(), "{state}");
+    assert!(
+        state["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.starts_with("refreshed the editors for v99.0.0")),
+        "{state}"
+    );
+    let calls = machine.new_binary_calls();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.starts_with("update-hooks --scope=global")),
+        "{calls:?}\n{}",
+        machine.log()
+    );
+}
+
+#[test]
 fn the_background_update_runs_at_most_once_a_day() {
     let machine = Machine::new();
     let release = machine.release("99.0.0", Checksums::Right);

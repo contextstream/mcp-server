@@ -646,6 +646,22 @@ pub struct State {
     /// The notice of the last install, kept until a later install replaces it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<Notice>,
+    /// The release installed whose refresh of the editors has not finished:
+    /// the process was stopped (the machine slept, the editor that started
+    /// it closed), or the refresh failed. The next check refreshes them
+    /// while the copy still reports it ([`refresh_still_due`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_pending: Option<String>,
+}
+
+/// Whether the editors are still to be refreshed for the copy that reports
+/// `installed`: the last install of that release did not finish refreshing
+/// them (`pending`, [`State::refresh_pending`]).
+pub fn refresh_still_due(pending: Option<&str>, installed: &str) -> bool {
+    pending.is_some_and(|pending| {
+        update_install::release_number(pending).is_some()
+            && update_install::release_number(pending) == update_install::release_number(installed)
+    })
 }
 
 pub fn read_state(paths: &Paths) -> Option<State> {
@@ -1052,6 +1068,26 @@ mod tests {
         .unwrap();
         assert!(pending_notice_in(&paths).is_none());
         assert!(pending_notice_in(&paths).is_none());
+    }
+
+    #[test]
+    fn a_refresh_left_pending_is_due_while_the_copy_reports_that_release() {
+        assert!(refresh_still_due(Some("1.0.178"), "1.0.178"));
+        assert!(refresh_still_due(Some("v1.0.178"), "1.0.178"));
+        // A later install replaced it: its own refresh is what counts.
+        assert!(!refresh_still_due(Some("1.0.178"), "1.0.179"));
+        assert!(!refresh_still_due(None, "1.0.178"));
+        assert!(!refresh_still_due(Some("not a release"), "not a release"));
+        // Kept in the state across runs until done.
+        let state = State {
+            refresh_pending: Some("1.0.178".to_string()),
+            ..State::default()
+        };
+        let text = serde_json::to_string(&state).unwrap();
+        assert_eq!(serde_json::from_str::<State>(&text).unwrap(), state);
+        assert!(!serde_json::to_string(&State::default())
+            .unwrap()
+            .contains("refresh_pending"));
     }
 
     #[test]

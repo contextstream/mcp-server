@@ -4339,10 +4339,13 @@ async fn run_update_helper() -> Result<()> {
     // Stamped before anything else: whatever happens next, the next check is
     // a day away.
     helper::write_stamp(&paths.checked(), checked_at)?;
+    let previous = helper::read_state(&paths).unwrap_or_default();
     let mut state = helper::State {
         checked_at,
-        // A notice not told yet stays until a later install replaces it.
-        notice: helper::read_state(&paths).and_then(|state| state.notice),
+        // A notice not told yet stays until a later install replaces it, and
+        // a refresh not finished until it is done.
+        notice: previous.notice,
+        refresh_pending: previous.refresh_pending,
         ..helper::State::default()
     };
     if let Err(error) = update_editor_copy(&paths, &mut state).await {
@@ -4375,6 +4378,25 @@ async fn update_editor_copy(
     if let Some(dir) = editor_copy.parent() {
         helper::remove_old_copies(dir);
     }
+    // The last install of this very release did not finish refreshing the
+    // editors: that comes first, whatever the network says.
+    let mut earlier = None;
+    if helper::refresh_still_due(state.refresh_pending.as_deref(), &installed) {
+        eprintln!(
+            "Refreshing the editors for v{installed}, which the last update installed in {} \
+             and did not finish refreshing.",
+            editor_copy.display()
+        );
+        earlier = Some(match refresh_with_editor_copy(&editor_copy, state).await {
+            Ok(()) => format!("refreshed the editors for v{installed}"),
+            Err(error) => format!("refreshing the editors for v{installed} failed again: {error}"),
+        });
+    }
+    // What this run says, after what it finished of the last one.
+    let said = |text: String| match &earlier {
+        Some(earlier) => format!("{earlier}; {text}"),
+        None => text,
+    };
 
     let client = mcp_client::http::update_client_builder()
         .timeout(std::time::Duration::from_secs(10))
@@ -4393,7 +4415,7 @@ async fn update_editor_copy(
         .ok_or_else(|| anyhow::anyhow!("The release's version.json names no version"))?;
     if let Err(skip) = helper::plan_with_latest(&installed, &latest) {
         state.result = skip.result().to_string();
-        state.detail = skip.to_string();
+        state.detail = said(skip.to_string());
         return Ok(());
     }
 
@@ -4409,19 +4431,36 @@ async fn update_editor_copy(
     })?;
     state.result = "installed".to_string();
     state.to = Some(latest.clone());
-    state.detail = format!("installed v{latest} into {}", editor_copy.display());
+    state.detail = said(format!(
+        "installed v{latest} into {}",
+        editor_copy.display()
+    ));
     state.notice = helper::ShellCopy::first_on(std::env::var_os("PATH").as_deref(), &editor_copy)
         .and_then(|shell| helper::notice_for(&latest, &shell, &update_install::RealDirs));
-    // Recorded before the refresh, which may take a while.
+    state.refresh_pending = Some(latest.clone());
+    // Recorded before the refresh, which may take a while or be stopped: the
+    // next check finishes it then.
     helper::write_state(paths, state)?;
-
-    // What a typed update runs after installing, run by the new binary, for
-    // the global configs: this update belongs to no folder.
-    let _ = UPDATED_BINARY.set(editor_copy);
-    if let Err(error) = refresh_editor_integrations(false, RefreshScope::GlobalOnly).await {
-        state.detail = format!("{}; refreshing the editors failed: {error:#}", state.detail);
+    if let Err(error) = refresh_with_editor_copy(&editor_copy, state).await {
+        state.detail = format!("{}; refreshing the editors failed: {error}", state.detail);
     }
     Ok(())
+}
+
+/// What a typed update runs after installing, run by the copy the editor
+/// runs, which reports the release just installed, for the global configs:
+/// the background update belongs to no folder. Done, it is no longer pending
+/// ([`mcp_server::helper_update::State::refresh_pending`]); failed, it stays
+/// pending, and the error says why.
+async fn refresh_with_editor_copy(
+    editor_copy: &std::path::Path,
+    state: &mut mcp_server::helper_update::State,
+) -> std::result::Result<(), String> {
+    let _ = UPDATED_BINARY.set(editor_copy.to_path_buf());
+    refresh_editor_integrations(false, RefreshScope::GlobalOnly)
+        .await
+        .map(|()| state.refresh_pending = None)
+        .map_err(|error| format!("{error:#}"))
 }
 
 /// How long `update` waits for the background update of the copy the editor

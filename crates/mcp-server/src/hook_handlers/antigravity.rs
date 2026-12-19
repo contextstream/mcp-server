@@ -10,12 +10,14 @@
 //! budget:
 //! - `SessionStart` (`agy-session-start`): records the repository and agent
 //!   handle the first message names, and adds a system message with the
-//!   workflow for this workspace.
+//!   workflow for this workspace. Its `init` call names the folder, and in a
+//!   folder linked to a project the workspace and project too
+//!   ([`LinkedProject`]).
 //! - `PreInvocation` (`agy-pre-invocation`): runs before each model call.
 //!   Shows notices a background poll fetched as a system message, which stays
 //!   in the conversation, and starts the next poll when one is due. Then, as
 //!   an ephemeral message: until a ContextStream call grounds the request, a
-//!   reminder to call `init` (once) and `context` (at most
+//!   reminder to call `init` (once, with the same arguments) and `context` (at most
 //!   [`MAX_GROUNDING_REMINDERS`] per request); after a local code search in an
 //!   indexed folder before any ContextStream `search` for the request, the
 //!   `search` call to make instead (at most [`MAX_SEARCH_NUDGES`]).
@@ -137,11 +139,17 @@ impl Conversation {
         }
     }
 
-    /// The ephemeral message for the next model call, if one is due.
-    fn next_guidance(&mut self, workspace: &str) -> Option<String> {
+    /// The ephemeral message for the next model call, if one is due. The
+    /// folder's link is read only for a reminder that names `init`.
+    fn next_guidance(
+        &mut self,
+        workspace: &str,
+        linked: impl FnOnce() -> Option<LinkedProject>,
+    ) -> Option<String> {
         if !self.grounded && self.grounding_reminders < MAX_GROUNDING_REMINDERS {
             self.grounding_reminders += 1;
-            return Some(grounding_reminder(workspace, !self.initialized));
+            let init = (!self.initialized).then(|| init_arguments(workspace, linked().as_ref()));
+            return Some(grounding_reminder(init.as_deref()));
         }
         let search = self.local_search.take()?;
         if self.searched || self.search_nudges >= MAX_SEARCH_NUDGES {
@@ -156,24 +164,80 @@ fn json_string(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
 }
 
-fn session_guidance(workspace: &str) -> String {
-    let folder = json_string(workspace);
+/// The workspace and project a session's folder is linked to: both ids, as
+/// the environment or the folder's `.contextstream/config.json` names them
+/// (`common::folder_scope`), which are the ids the session-start text of
+/// Claude Code and Codex puts in its `init` call
+/// (`session_start::linked_init_line`). The hosted gateway and the relay
+/// cannot read the folder, and an `init` that names only `folder_path` finds
+/// no project that has no path and no repository, as `contextstream-mcp on`
+/// makes for a plain folder. The machine's workspace is never one of them: a
+/// folder linked to no project is not given one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LinkedProject {
+    workspace_id: String,
+    project_id: String,
+}
+
+impl LinkedProject {
+    /// The link a scope names: both ids, each a UUID.
+    fn of(scope: (Option<String>, Option<String>)) -> Option<Self> {
+        let id = |value: Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| uuid::Uuid::parse_str(value).is_ok())
+                .map(str::to_string)
+        };
+        let (workspace_id, project_id) = scope;
+        Some(Self {
+            workspace_id: id(workspace_id)?,
+            project_id: id(project_id)?,
+        })
+    }
+
+    /// The link of the session's folder `folder`. Local files only.
+    fn of_folder(folder: &str) -> Option<Self> {
+        if folder.trim().is_empty() {
+            return None;
+        }
+        Self::of(common::folder_scope(folder))
+    }
+}
+
+/// The `Arguments` of the `init` call the hooks name for the session's
+/// folder: its path, and the workspace and project it is linked to. Each
+/// value is a JSON string, so any path keeps the object valid.
+fn init_arguments(folder: &str, linked: Option<&LinkedProject>) -> String {
+    let folder = json_string(folder);
+    match linked {
+        Some(linked) => format!(
+            "{{\"folder_path\": {folder}, \"workspace_id\": {}, \"project_id\": {}}}",
+            json_string(&linked.workspace_id),
+            json_string(&linked.project_id)
+        ),
+        None => format!("{{\"folder_path\": {folder}}}"),
+    }
+}
+
+fn session_guidance(workspace: &str, linked: Option<&LinkedProject>) -> String {
+    let init = init_arguments(workspace, linked);
     format!(
         "ContextStream is connected for this workspace as the `contextstream` MCP server. Call its tools with `call_mcp_tool` (`ServerName` \"contextstream\"):\n\
-         - First, `init` with {{\"folder_path\": {folder}}}. Then, at the start of each request and before other tools, `context` with {{\"user_message\": \"<the request>\", \"session_id\": \"<from init>\"}}, and act on the lessons, preferences and prior work it returns.\n\
+         - First, `init` with {init}. Then, at the start of each request and before other tools, `context` with {{\"user_message\": \"<the request>\", \"session_id\": \"<from init>\"}}, and act on the lessons, preferences and prior work it returns.\n\
          - Find code with `search` ({{\"query\": \"...\", \"mode\": \"auto\"}}) before `grep_search`, `find_by_name`, or grep/rg/find in `run_command`; open the files it returns with `view_file`.\n\
          - Keep decisions, lessons and plans in ContextStream (`session`, `memory`), not in local files. The `contextstream` skill is the full reference."
     )
 }
 
-fn grounding_reminder(workspace: &str, needs_init: bool) -> String {
-    let init = if needs_init {
-        format!(
-            "`call_mcp_tool(ServerName=\"contextstream\", ToolName=\"init\", Arguments={{\"folder_path\": {}}})`, then ",
-            json_string(workspace)
-        )
-    } else {
-        String::new()
+/// The reminder to ground a request; with `init`'s arguments
+/// ([`init_arguments`]) while the conversation has not called it.
+fn grounding_reminder(init_arguments: Option<&str>) -> String {
+    let init = match init_arguments {
+        Some(arguments) => format!(
+            "`call_mcp_tool(ServerName=\"contextstream\", ToolName=\"init\", Arguments={arguments})`, then "
+        ),
+        None => String::new(),
     };
     format!(
         "[ContextStream] Ground this request before other tools: {init}`call_mcp_tool(ServerName=\"contextstream\", ToolName=\"context\", Arguments={{\"user_message\": \"<this request>\", \"session_id\": \"<from init>\"}})`. Then find code with ContextStream `search` before `grep_search`, `find_by_name`, or grep/rg/find in `run_command`."
@@ -335,7 +399,8 @@ pub async fn handle_session_start() -> Result<()> {
     remove_stale_state();
     let mut steps = Vec::new();
     if session_init_enabled() && has_key() && !cwd.trim().is_empty() {
-        steps.push(json!({"systemMessage": {"systemMessage": session_guidance(&cwd)}}));
+        let guidance = session_guidance(&cwd, LinkedProject::of_folder(&cwd).as_ref());
+        steps.push(json!({"systemMessage": {"systemMessage": guidance}}));
     }
     write_agy_steps(steps)
 }
@@ -354,7 +419,7 @@ pub async fn handle_pre_invocation() -> Result<()> {
     let request = request_key(&input);
     let guidance = update_conversation(&input, &cwd, |conversation| {
         conversation.begin_request(&request, first_invocation);
-        conversation.next_guidance(&cwd)
+        conversation.next_guidance(&cwd, || LinkedProject::of_folder(&cwd))
     })
     .flatten();
     if let Some(guidance) = guidance {
@@ -547,29 +612,37 @@ mod tests {
         );
     }
 
+    /// A folder linked to no project, for the reminders.
+    fn unlinked() -> Option<LinkedProject> {
+        None
+    }
+
     #[test]
     fn a_request_is_reminded_until_contextstream_grounds_it() {
         let mut conversation = Conversation::default();
         conversation.begin_request("r1", true);
-        let first = conversation.next_guidance("/repo").expect("first reminder");
+        let first = conversation
+            .next_guidance("/repo", unlinked)
+            .expect("first reminder");
         assert!(first.contains("ToolName=\"init\""), "{first}");
         assert!(first.contains("\"folder_path\": \"/repo\""), "{first}");
         assert!(first.contains("ToolName=\"context\""), "{first}");
 
         // Ignored: asked again, up to the cap.
-        assert!(conversation.next_guidance("/repo").is_some());
-        assert!(conversation.next_guidance("/repo").is_some());
-        assert_eq!(conversation.next_guidance("/repo"), None);
+        assert!(conversation.next_guidance("/repo", unlinked).is_some());
+        assert!(conversation.next_guidance("/repo", unlinked).is_some());
+        assert_eq!(conversation.next_guidance("/repo", unlinked), None);
 
-        // The next request starts over, and no longer asks for init once it ran.
+        // The next request starts over, and no longer asks for init once it
+        // ran: the folder's link is not even read then.
         conversation.observe(ToolCall::ContextStream("init".into()));
         conversation.begin_request("r2", true);
         let next = conversation
-            .next_guidance("/repo")
+            .next_guidance("/repo", || panic!("the link is read only for init"))
             .expect("reminder for r2");
         assert!(!next.contains("ToolName=\"init\""), "{next}");
         conversation.observe(ToolCall::ContextStream("context".into()));
-        assert_eq!(conversation.next_guidance("/repo"), None);
+        assert_eq!(conversation.next_guidance("/repo", unlinked), None);
     }
 
     #[test]
@@ -577,28 +650,162 @@ mod tests {
         let mut conversation = Conversation::default();
         conversation.begin_request("r1", true);
         conversation.observe(ToolCall::ContextStream("context".into()));
-        assert_eq!(conversation.next_guidance("/repo"), None);
+        assert_eq!(conversation.next_guidance("/repo", unlinked), None);
 
         let grep = LocalSearch {
             tool: "grep".into(),
             query: "mcp_config_path".into(),
         };
         conversation.observe(ToolCall::LocalSearch(grep.clone()));
-        let nudge = conversation.next_guidance("/repo").expect("nudge");
+        let nudge = conversation
+            .next_guidance("/repo", unlinked)
+            .expect("nudge");
         assert!(nudge.contains("ToolName=\"search\""), "{nudge}");
         assert!(nudge.contains("\"query\": \"mcp_config_path\""), "{nudge}");
-        assert_eq!(conversation.next_guidance("/repo"), None, "shown once");
+        assert_eq!(
+            conversation.next_guidance("/repo", unlinked),
+            None,
+            "shown once"
+        );
 
         conversation.observe(ToolCall::LocalSearch(grep.clone()));
-        assert!(conversation.next_guidance("/repo").is_some());
+        assert!(conversation.next_guidance("/repo", unlinked).is_some());
         conversation.observe(ToolCall::LocalSearch(grep.clone()));
-        assert_eq!(conversation.next_guidance("/repo"), None, "capped");
+        assert_eq!(
+            conversation.next_guidance("/repo", unlinked),
+            None,
+            "capped"
+        );
 
         // After a ContextStream search, local search is the agent's call.
         conversation.begin_request("r2", true);
         conversation.observe(ToolCall::ContextStream("search".into()));
         conversation.observe(ToolCall::LocalSearch(grep));
-        assert_eq!(conversation.next_guidance("/repo"), None);
+        assert_eq!(conversation.next_guidance("/repo", unlinked), None);
+    }
+
+    const WORKSPACE: &str = "11111111-1111-4111-8111-111111111111";
+    const PROJECT: &str = "22222222-2222-4222-8222-222222222222";
+
+    /// `folder`, with a `.contextstream/config.json` of `config` when given.
+    fn folder_with(folder: &Path, config: Option<Value>) -> String {
+        std::fs::create_dir_all(folder).unwrap();
+        if let Some(config) = config {
+            std::fs::create_dir_all(folder.join(".contextstream")).unwrap();
+            std::fs::write(
+                folder.join(".contextstream").join("config.json"),
+                config.to_string(),
+            )
+            .unwrap();
+        }
+        folder.to_string_lossy().into_owned()
+    }
+
+    /// The link the hooks read for `folder`: its own config's ids, as
+    /// [`LinkedProject::of_folder`] reads them with no ids in the
+    /// environment.
+    fn link_of(folder: &str) -> Option<LinkedProject> {
+        LinkedProject::of(common::scope_ids(
+            None,
+            None,
+            common::nearest_folder_scope(Path::new(folder)),
+        ))
+    }
+
+    /// The `Arguments` object a text gives `init`, parsed.
+    fn init_arguments_in(text: &str, opening: &str) -> Value {
+        let start = text.find(opening).expect("the init call") + opening.len();
+        let mut stream =
+            serde_json::Deserializer::from_str(&text[start..]).into_iter::<serde_json::Value>();
+        stream
+            .next()
+            .expect("an arguments object")
+            .expect("valid JSON")
+    }
+
+    #[test]
+    fn a_linked_folder_is_initialized_with_its_workspace_and_project() {
+        let base = tempfile::tempdir().unwrap();
+        // A path that would end the quoting if it were written as it is.
+        let folder = folder_with(
+            &base.path().join("a \"quoted\" dir"),
+            Some(
+                json!({"workspace_id": WORKSPACE, "project_id": PROJECT, "project_name": "notes"}),
+            ),
+        );
+        let linked = link_of(&folder).expect("a linked folder");
+        assert_eq!(
+            linked,
+            LinkedProject {
+                workspace_id: WORKSPACE.to_string(),
+                project_id: PROJECT.to_string(),
+            }
+        );
+        let expected =
+            json!({"folder_path": folder, "workspace_id": WORKSPACE, "project_id": PROJECT});
+
+        let guidance = session_guidance(&folder, Some(&linked));
+        assert_eq!(
+            init_arguments_in(&guidance, "First, `init` with "),
+            expected,
+            "{guidance}"
+        );
+
+        let mut conversation = Conversation::default();
+        conversation.begin_request("r1", true);
+        let reminder = conversation
+            .next_guidance(&folder, || Some(linked.clone()))
+            .expect("a reminder");
+        assert_eq!(
+            init_arguments_in(&reminder, "ToolName=\"init\", Arguments="),
+            expected,
+            "{reminder}"
+        );
+
+        // A folder inside it is in the same project, as for Claude Code.
+        let inner = folder_with(&Path::new(&folder).join("src"), None);
+        assert_eq!(link_of(&inner), Some(linked));
+    }
+
+    #[test]
+    fn an_unlinked_folder_is_initialized_with_its_path_alone() {
+        let base = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(base.path()).unwrap();
+        // No config; a config that names only a workspace (a project of a
+        // parent folder is not the folder's, and the machine's workspace
+        // names no project); ids that are not ids.
+        for (name, config) in [
+            ("plain", None),
+            ("workspace-only", Some(json!({"workspace_id": WORKSPACE}))),
+            ("project-only", Some(json!({"project_id": PROJECT}))),
+            (
+                "not-ids",
+                Some(json!({"workspace_id": "<workspace>", "project_id": PROJECT})),
+            ),
+        ] {
+            let folder = folder_with(&canonical.join(name), config);
+            assert_eq!(link_of(&folder), None, "{name}");
+        }
+        assert_eq!(LinkedProject::of((Some(WORKSPACE.into()), None)), None);
+        assert_eq!(LinkedProject::of((None, Some(PROJECT.into()))), None);
+        assert_eq!(LinkedProject::of_folder(" "), None);
+
+        // The texts are the ones the hooks gave before folders were linked.
+        assert_eq!(
+            session_guidance("/repo", None),
+            "ContextStream is connected for this workspace as the `contextstream` MCP server. Call its tools with `call_mcp_tool` (`ServerName` \"contextstream\"):\n\
+             - First, `init` with {\"folder_path\": \"/repo\"}. Then, at the start of each request and before other tools, `context` with {\"user_message\": \"<the request>\", \"session_id\": \"<from init>\"}, and act on the lessons, preferences and prior work it returns.\n\
+             - Find code with `search` ({\"query\": \"...\", \"mode\": \"auto\"}) before `grep_search`, `find_by_name`, or grep/rg/find in `run_command`; open the files it returns with `view_file`.\n\
+             - Keep decisions, lessons and plans in ContextStream (`session`, `memory`), not in local files. The `contextstream` skill is the full reference."
+        );
+        let mut conversation = Conversation::default();
+        conversation.begin_request("r1", true);
+        assert_eq!(
+            conversation.next_guidance("/repo", unlinked).as_deref(),
+            Some(
+                "[ContextStream] Ground this request before other tools: `call_mcp_tool(ServerName=\"contextstream\", ToolName=\"init\", Arguments={\"folder_path\": \"/repo\"})`, then `call_mcp_tool(ServerName=\"contextstream\", ToolName=\"context\", Arguments={\"user_message\": \"<this request>\", \"session_id\": \"<from init>\"})`. Then find code with ContextStream `search` before `grep_search`, `find_by_name`, or grep/rg/find in `run_command`."
+            )
+        );
     }
 
     #[test]
@@ -757,7 +964,7 @@ mod tests {
 
     #[test]
     fn messages_are_valid_for_any_workspace_path() {
-        let guidance = session_guidance("/tmp/a \"quoted\" dir");
+        let guidance = session_guidance("/tmp/a \"quoted\" dir", None);
         assert!(
             guidance.contains(r#"{"folder_path": "/tmp/a \"quoted\" dir"}"#),
             "{guidance}"

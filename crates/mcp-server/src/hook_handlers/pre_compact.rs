@@ -26,6 +26,12 @@ pub async fn handle() -> Result<()> {
 
     let input = read_stdin_json()?;
 
+    // The compaction goes in the session's journal, which is kept on this
+    // machine and only where it is turned on (`journal`).
+    if let Some(session) = super::common::host_session_key(&input) {
+        super::journal::record(&session, super::journal::Event::Compacted);
+    }
+
     let session_id = input
         .get("session_id")
         .and_then(|v| v.as_str())

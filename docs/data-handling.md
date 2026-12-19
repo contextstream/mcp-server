@@ -29,6 +29,7 @@ wizard summarizes its data controls before writing configuration.
 | Session header (Claude Code, hosted server) | on where setup wrote Claude Code's hosted entry; the agent name only where you also turned on signs of life (`CONTEXTSTREAM_RUN_PROGRESS_SIGNS=on`; off by default) | One header, `X-ContextStream-Client-Session`, with a random id that `contextstream-mcp hook mcp-headers` prints when Claude Code connects (its `headersHelper`). Never derived from a hostname, username, path, key or the editor's session id. With signs of life on, also `X-ContextStream-Agent-Name` with your agent's name (`CONTEXTSTREAM_AGENT_NAME`, else `AGENT_NAME`, else the name in an `agent-<name>` working folder), on every request of that session whatever the workspace. See [The session header](#the-session-header-claude-code) | `CONTEXTSTREAM_RUN_PROGRESS=off` (the command then prints no header); without `CONTEXTSTREAM_RUN_PROGRESS_SIGNS=on` no name is sent |
 | Local Git capture | on | Event type; commit SHA/time; branch/ref names; aggregate additions, deletions and files changed; first-line commit subject bounded to 256 characters and redacted; opaque `checkout-v1:<uuid>`; canonical credential-free repository remote; optional session/agent label | `CONTEXTSTREAM_GIT_CAPTURE=off`, or set `.contextstream/config.json` `git_capture.enabled=false`; restrict `git_capture.events`. Either also keeps the branch name out of the prompt hook's and the mid-run poll's requests |
 | On or off by folder | `everywhere` on a machine set up before (unless the account chose); the first setup on a machine asks, offering the account's choice, else `projects` | In a folder where ContextStream is off, nothing from the hooks, the sync bridge, Git capture, the local server or the relay. Claude Code's connect command and the relay send `x-contextstream-active` (`on` or `off`, never a path). The account's choice (`GET /api/v1/users/me/active`) and, under `projects`, the project listing are read with no folder. See [Folders where ContextStream is off](#folders-where-contextstream-is-off) | `contextstream-mcp configure --active everywhere` or `projects`; `contextstream-mcp off` and `on`; `CONTEXTSTREAM_ACTIVE`; `"active": false` in a checkout's `.contextstream/config.json`; `contextstream-mcp configure --offers off`. `CONTEXTSTREAM_ACTIVE_ACCOUNT_REFRESH=off` stops the two reads |
+| Session journal | Off | Nothing. It is a local record of the session's tool calls and stays on this machine | `CONTEXTSTREAM_SESSION_JOURNAL=on` turns it on. Delete `~/.contextstream/journal` to clear it |
 
 ## Remote checks and verification
 
@@ -669,6 +670,14 @@ The npm launcher stores only the exact-version binary and verification metadata
 in the user cache. Cache files are not transcript or project content. The files
 kept for on or off by folder are listed under
 [Folders where ContextStream is off](#local-files).
+
+- **Local state:** with `CONTEXTSTREAM_SESSION_JOURNAL=on`, the hooks keep a journal of each session's tool calls in
+  `~/.contextstream/journal/<digest of the editor's session id>/`. `state.json` holds the session's counters (turns,
+  compactions and edits), for each file read or edited when it was last read and the SHA-256 of its last edit, and for
+  each failing command, by a digest, how many times it failed since it last succeeded. `entries.jsonl` holds one line,
+  with its time and the tool's name, for each file read (the file's path), edit (its path and SHA-256), shell command
+  (the command, whether it succeeded, its exit status and how long the editor says it took), compaction and turn's
+  end. Once it passes 2 MiB it is renamed `entries.1.jsonl`, replacing the one before. Nothing in the journal is sent.
 
 ## Deletion and unbinding
 

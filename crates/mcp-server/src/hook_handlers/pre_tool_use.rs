@@ -3287,6 +3287,23 @@ pub async fn handle() -> Result<()> {
         compliance::emit_for_hook(&compliance_config, Some(&input), Some("PreToolUse"), event);
     };
 
+    // A file the call reads goes in the session's journal, which is kept on
+    // this machine and only where it is turned on (`journal`).
+    if super::run_step_labels::step_for_tool(&tool).0 == "read" {
+        if let (Some(session), Some(path)) = (
+            super::common::host_session_key(&input),
+            super::post_tool_use::extract_file_path(&input),
+        ) {
+            super::journal::record(
+                &session,
+                super::journal::Event::Read {
+                    tool: tool.clone(),
+                    path: super::journal::full_path(&cwd, &path),
+                },
+            );
+        }
+    }
+
     // Coordination notices that reached this session since its last prompt
     // (headless sessions have no later prompt). `context`, `init`, and
     // `coordination` calls return notices themselves.

@@ -31,6 +31,7 @@ pub mod git_pre_push;
 pub(crate) mod hook_init;
 pub mod host;
 pub mod instructions_loaded;
+pub(crate) mod journal;
 pub(crate) mod mcp_headers;
 pub mod mid_run_notices;
 pub mod notification;

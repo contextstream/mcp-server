@@ -219,6 +219,29 @@ pub async fn handle() -> Result<()> {
     super::check_timing::settle(&input);
     let command = extract_command(&input);
 
+    // A command that succeeded goes in the session's journal, which is kept
+    // on this machine and only where it is turned on (`journal`). Claude Code
+    // runs this hook after a successful call; Cursor runs it after every
+    // shell command, failed ones too, so its commands are not journalled.
+    if !super::input_is_cursor(&input) && !command.trim().is_empty() {
+        if let Some(session) = common::host_session_key(&input) {
+            super::journal::record(
+                &session,
+                super::journal::Event::Shell {
+                    tool: input
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    command: command.clone(),
+                    ok: true,
+                    exit_code: Some(0),
+                    duration_ms: super::journal::duration_ms(&input),
+                },
+            );
+        }
+    }
+
     let cwd = common::extract_cwd(&input);
     let tag_session = async {
         if command.trim().is_empty() {

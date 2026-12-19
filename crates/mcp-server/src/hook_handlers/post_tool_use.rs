@@ -900,7 +900,7 @@ fn start_local_git_hooks_install(folder_path: &str) {
 }
 
 /// Extract file path from hook input, handling different editor formats.
-fn extract_file_path(input: &Value) -> Option<String> {
+pub(crate) fn extract_file_path(input: &Value) -> Option<String> {
     // Claude Code: tool_input.file_path or tool_input.notebook_path
     if let Some(tool_input) = input.get("tool_input") {
         if let Some(fp) = tool_input.get("file_path").and_then(|v| v.as_str()) {
@@ -1125,6 +1125,7 @@ pub async fn handle() -> Result<()> {
     let absolute_paths = edited_paths(&cwd, &tool_name, &input, &tool_input);
     if !absolute_paths.is_empty() && tool_call_succeeded(&tool_response) {
         super::speculative::maybe_spawn(&cwd, &absolute_paths);
+        journal_edits(&input, &tool_name, &absolute_paths);
     }
 
     // Disabling file indexing must not disable initialization receipts while
@@ -1255,6 +1256,29 @@ pub async fn handle() -> Result<()> {
         super::write_context_for_input(&input, mirror_notes.join("\n"))?;
     }
     Ok(())
+}
+
+/// Each file a successful edit changed goes in the session's journal, which
+/// is kept on this machine and only where it is turned on (`journal`), with
+/// its SHA-256 when it is 2 MiB or smaller. With the journal off no file is
+/// read.
+fn journal_edits(input: &Value, tool_name: &str, paths: &[String]) {
+    if !super::journal::enabled() {
+        return;
+    }
+    let Some(session) = super::common::host_session_key(input) else {
+        return;
+    };
+    for path in paths {
+        super::journal::record(
+            &session,
+            super::journal::Event::Edit {
+                tool: tool_name.to_string(),
+                path: path.clone(),
+                sha256: super::journal::file_sha256(Path::new(path)),
+            },
+        );
+    }
 }
 
 fn edited_paths(cwd: &str, tool_name: &str, input: &Value, tool_input: &Value) -> Vec<String> {

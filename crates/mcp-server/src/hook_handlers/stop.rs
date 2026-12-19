@@ -77,6 +77,14 @@ pub async fn handle() -> Result<()> {
     }
     let cwd = extract_cwd(&input);
     let host_session = host_session_key(&input);
+    // The turn's end goes in the session's journal, which is kept on this
+    // machine and only where it is turned on (`journal`), once the answer is
+    // printed.
+    if let Some(session) = host_session.clone().filter(|_| super::journal::enabled()) {
+        answer::after_the_answer(std::sync::Arc::new(move || {
+            super::journal::record(&session, super::journal::Event::TurnEnded)
+        }));
+    }
     // The reply and the checkpoint are saved where the session's context
     // comes from: the scope and key the prompt hook asks for it with.
     let transcript_config =

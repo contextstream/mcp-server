@@ -49,6 +49,27 @@ pub async fn handle() -> Result<()> {
     }
 
     let error_text = extract_error_text(&input);
+    // A shell command that failed goes in the session's journal, which is
+    // kept on this machine and only where it is turned on (`journal`).
+    if let (Some(session), Some(command)) = (
+        super::common::host_session_key(&input),
+        super::verification_gate::extract_shell_command(
+            &input,
+            &tool_name.to_ascii_lowercase(),
+            input.get("tool_input").unwrap_or(&Value::Null),
+        ),
+    ) {
+        super::journal::record(
+            &session,
+            super::journal::Event::Shell {
+                tool: tool_name.to_string(),
+                command: command.to_string(),
+                ok: false,
+                exit_code: extract_exit_code(&error_text.to_lowercase()),
+                duration_ms: super::journal::duration_ms(&input),
+            },
+        );
+    }
     let tool_use_id = input
         .get("tool_use_id")
         .or_else(|| input.get("toolUseId"))

@@ -135,6 +135,10 @@ fn run_prompt_hook(
         .env("HOME", home)
         .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
         .env("CONTEXTSTREAM_API_URL", api_url)
+        // The prompt hook's longest deadline: these tests read what it sends,
+        // and on a host as busy as the release gate's (six builds beside the
+        // tests) the default deadline can pass before the request goes out.
+        .env("CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS", "4500")
         .env("CONTEXTSTREAM_API_KEY", "loopback-test-key")
         .current_dir(cwd)
         .stdin(Stdio::piped())

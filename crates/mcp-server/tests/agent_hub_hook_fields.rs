@@ -175,15 +175,16 @@ fn claude_prompt(cwd: &Path, prompt: &str) -> Value {
     })
 }
 
-/// The prompt hook's request to `/context/hook`.
+/// The prompt hook's request to `/context/hook`. The bodies are locked once:
+/// a second lock in the panic message, taken while the first guard still
+/// lives, waited on itself for ever and turned a failure into a hang.
 fn prompt_body(bodies: &Arc<Mutex<Vec<Value>>>) -> Value {
+    let bodies = bodies.lock().unwrap();
     bodies
-        .lock()
-        .unwrap()
         .iter()
         .find(|body| body["hook_type"] == "user_prompt_submit")
         .cloned()
-        .unwrap_or_else(|| panic!("no prompt hook request in {:?}", bodies.lock().unwrap()))
+        .unwrap_or_else(|| panic!("no prompt hook request in {:?}", *bodies))
 }
 
 /// Cold look at 2457ccfb: a session in a worktree is on the worktree's

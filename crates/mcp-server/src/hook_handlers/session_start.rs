@@ -651,6 +651,11 @@ pub(super) fn folder_init_line(cwd: &str) -> Option<String> {
 }
 
 /// [`linked_init_line`] for the ids given: both must be UUIDs.
+///
+/// The folder is written as a JSON string, as the Antigravity hook writes
+/// its `init` arguments: a Windows path (`C:\Users\ada\notes`) keeps its
+/// backslashes, written `\\`, and a quote, a newline or another control
+/// character is escaped. A path with none of them is written as it is.
 fn linked_init_line_for(
     cwd: &str,
     workspace_id: Option<&str>,
@@ -664,12 +669,14 @@ fn linked_init_line_for(
             .map(str::to_string)
     };
     let (workspace, project) = (id(workspace_id)?, id(project_id)?);
-    // A path that would end the quoting is not written into a call.
-    if cwd.trim().is_empty() || cwd.contains(['"', '`', '\n', '\\']) {
+    // A backtick would end the code span the call is written in, and a JSON
+    // string has no escape of its own for it: such a path is not written.
+    if cwd.trim().is_empty() || cwd.contains('`') {
         return None;
     }
+    let folder_path = serde_json::to_string(cwd).ok()?;
     let call = format!(
-        "`mcp__contextstream__init(folder_path=\"{cwd}\", workspace_id=\"{workspace}\", project_id=\"{project}\", context_hint=\"<the user's message>\")`"
+        "`mcp__contextstream__init(folder_path={folder_path}, workspace_id=\"{workspace}\", project_id=\"{project}\", context_hint=\"<the user's message>\")`"
     );
     Some(if rules_loaded {
         format!("Start with: {call}. No `repository_url` or `git remote` call is needed.")
@@ -1813,11 +1820,91 @@ mod tests {
             linked_init_line("", &config(Some(workspace), Some(project)), false),
             None
         );
-        // A folder name that would end the quoting is never written into a call.
+        // A backtick would end the code span the call is written in.
         assert_eq!(
-            linked_init_line("/work/a\"b", &config(Some(workspace), Some(project)), false),
+            linked_init_line("/work/a`b", &config(Some(workspace), Some(project)), false),
             None
         );
+        // Spaces and letters beyond ASCII are written as they are.
+        assert_eq!(
+            linked_init_line(
+                "/work/my notes/café",
+                &config(Some(workspace), Some(project)),
+                true
+            ),
+            Some(format!(
+                "Start with: `mcp__contextstream__init(folder_path=\"/work/my notes/café\", workspace_id=\"{workspace}\", project_id=\"{project}\", context_hint=\"<the user's message>\")`. No `repository_url` or `git remote` call is needed."
+            ))
+        );
+    }
+
+    /// A Windows folder gets its `init` call: the path is written as a JSON
+    /// string, its backslashes doubled, as the Antigravity hook writes it.
+    /// The ids are what a session needs to find a plain folder's project,
+    /// which has no repository.
+    #[test]
+    fn a_linked_windows_folder_gets_the_init_call_with_its_path_escaped() {
+        let workspace = "550e8400-e29b-41d4-a716-446655440000";
+        let project = "11111111-1111-4111-8111-111111111111";
+        let line =
+            linked_init_line_for(r"C:\Users\ada\notes", Some(workspace), Some(project), true)
+                .expect("a Windows folder gets its call");
+        assert_eq!(
+            line,
+            format!(
+                r#"Start with: `mcp__contextstream__init(folder_path="C:\\Users\\ada\\notes", workspace_id="{workspace}", project_id="{project}", context_hint="<the user's message>")`. No `repository_url` or `git remote` call is needed."#
+            )
+        );
+        // Read back as the JSON string it is, it is the folder again.
+        let written = line
+            .split("folder_path=")
+            .nth(1)
+            .and_then(|rest| rest.split(", workspace_id=").next())
+            .expect("the folder_path argument");
+        assert_eq!(
+            serde_json::from_str::<String>(written).unwrap(),
+            r"C:\Users\ada\notes"
+        );
+        // A network share too.
+        let share = linked_init_line_for(
+            r"\\server\share\notes",
+            Some(workspace),
+            Some(project),
+            false,
+        )
+        .expect("a share gets its call");
+        assert!(
+            share.contains(r#"folder_path="\\\\server\\share\\notes", workspace_id"#),
+            "{share}"
+        );
+    }
+
+    /// A quote in the folder's name is escaped, not taken for the end of the
+    /// path; a newline is written `\n`, on the call's one line.
+    #[test]
+    fn a_linked_folder_with_a_quote_in_its_name_gets_the_init_call_escaped() {
+        let workspace = "550e8400-e29b-41d4-a716-446655440000";
+        let project = "11111111-1111-4111-8111-111111111111";
+        let line = linked_init_line_for(
+            r#"/work/the "big" one"#,
+            Some(workspace),
+            Some(project),
+            false,
+        )
+        .expect("a quoted folder gets its call");
+        assert!(
+            line.contains(&format!(
+                r#"`mcp__contextstream__init(folder_path="/work/the \"big\" one", workspace_id="{workspace}", project_id="{project}", context_hint="<the user's message>")`"#
+            )),
+            "{line}"
+        );
+        let line = linked_init_line_for("/work/two\nlines", Some(workspace), Some(project), true)
+            .expect("a folder with a newline gets its call");
+        assert!(
+            line.contains(r#"folder_path="/work/two\nlines", workspace_id"#),
+            "{line}"
+        );
+        assert_eq!(line.lines().count(), 1, "{line}");
     }
 
     #[test]

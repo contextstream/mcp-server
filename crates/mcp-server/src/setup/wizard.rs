@@ -154,6 +154,9 @@ struct Choices {
     transport: SetupTransportPreference,
     project_path: Option<PathBuf>,
     account_only: bool,
+    /// Editors only, chosen from a folder too broad to be a project: the
+    /// workspace this machine uses is still asked for when there are several.
+    ask_machine_workspace: bool,
     workspace: Option<WorkspaceInfo>,
     project: ProjectPlan,
     index: IndexPlan,
@@ -307,13 +310,28 @@ pub(super) async fn run(
         where_on.answer = Some(ActiveChoice::Setting(where_on::ask(offered, account)?));
     }
     let cwd = std::env::current_dir()?;
-    let (project_path, account_only) =
+    // A folder too broad to be a project (the home folder, Downloads, the
+    // temporary folder): the person names one, or sets up editors only. Then
+    // the workspace this machine uses is still asked for: the editors'
+    // entries carry it, and the hooks use it in every folder linked to no
+    // project.
+    let (project_path, account_only, ask_machine_workspace) =
         match super::resolve_setup_project_path(&cwd, explicit_project_path, account_only)? {
-            Some(path) => (Some(path), false),
-            None if account_only => (None, true),
-            None => prompt_project_path(&cwd)?,
+            Some(path) => (Some(path), false, false),
+            None if account_only => (None, true, false),
+            None => {
+                let (path, editors_only) = prompt_project_path(&cwd)?;
+                (path, editors_only, editors_only)
+            }
         };
-    let workspace = choose_workspace(&client, project_path.as_deref(), true, account_only).await?;
+    let workspace = choose_workspace(
+        &client,
+        project_path.as_deref(),
+        true,
+        account_only,
+        ask_machine_workspace,
+    )
+    .await?;
     let project = plan_project(&client, project_path.as_deref(), workspace.as_ref()).await?;
     let index = default_index_plan(project_path.as_deref(), &project);
 
@@ -345,6 +363,7 @@ pub(super) async fn run(
         transport,
         project_path,
         account_only,
+        ask_machine_workspace,
         workspace,
         project,
         index,
@@ -407,6 +426,7 @@ pub(super) async fn run(
                 choices.workspace = choose_workspace(
                     &choices.client,
                     choices.project_path.as_deref(),
+                    false,
                     false,
                     false,
                 )
@@ -475,6 +495,7 @@ pub(super) async fn run(
                     choices.project_path.as_deref(),
                     true,
                     choices.account_only,
+                    choices.ask_machine_workspace,
                 )
                 .await?;
                 choices.project = plan_project(
@@ -775,31 +796,35 @@ fn prompt_project_path(cwd: &Path) -> Result<(Option<PathBuf>, bool)> {
 
 /// Resolve the workspace. With `auto`, the folder's previous workspace, the
 /// only workspace, or a newly created first workspace is chosen without a
-/// prompt; otherwise the user picks.
+/// prompt; otherwise the user picks. With `auto` and `account_only`, the only
+/// workspace is chosen, and with several the user picks only when
+/// `ask_when_several` (editors only, from a folder too broad to be a
+/// project); no workspace is made.
 async fn choose_workspace(
     client: &ContextStreamClient,
     project_path: Option<&Path>,
     auto: bool,
     account_only: bool,
+    ask_when_several: bool,
 ) -> Result<Option<WorkspaceInfo>> {
     let previous = project_path
         .filter(|_| !account_only)
         .and_then(|path| super::read_project_config(path).ok().flatten());
     let workspaces = ui::spin("Loading workspaces", client.list_all_workspaces()).await?;
 
-    if auto {
-        if account_only {
-            return Ok(match workspaces.as_slice() {
-                [only] => {
-                    ui::say(Mark::Ok, "Workspace", Some(&only.name));
-                    Some(WorkspaceInfo {
-                        id: only.id.to_string(),
-                        name: only.name.clone(),
-                    })
-                }
-                _ => None,
-            });
+    if auto && account_only {
+        match workspaces.as_slice() {
+            [only] => {
+                ui::say(Mark::Ok, "Workspace", Some(&only.name));
+                return Ok(Some(WorkspaceInfo {
+                    id: only.id.to_string(),
+                    name: only.name.clone(),
+                }));
+            }
+            [_, _, ..] if ask_when_several => {}
+            _ => return Ok(None),
         }
+    } else if auto {
         let linked = previous.as_ref().and_then(|config| {
             config.workspace_id.as_ref().and_then(|id| {
                 workspaces
@@ -841,7 +866,12 @@ async fn choose_workspace(
     labels.push("Create a new workspace".to_string());
     labels.push("None · set up editors only".to_string());
     let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let choice = prompts::select("Which workspace?", &label_refs)?;
+    let question = if account_only {
+        "Which workspace should this machine use?"
+    } else {
+        "Which workspace?"
+    };
+    let choice = prompts::select(question, &label_refs)?;
     if let Some(workspace) = workspaces.get(choice) {
         return Ok(Some(WorkspaceInfo {
             id: workspace.id.to_string(),
@@ -1074,6 +1104,7 @@ async fn finish(
         transport,
         project_path,
         mut account_only,
+        ask_machine_workspace: _,
         workspace,
         project,
         index,
@@ -1697,6 +1728,7 @@ mod tests {
             transport: SetupTransportPreference::HostedRemote,
             project_path: dirs::home_dir().map(|home| home.join("code").join("acme-web")),
             account_only: false,
+            ask_machine_workspace: false,
             workspace: Some(WorkspaceInfo {
                 id: uuid::Uuid::nil().to_string(),
                 name: "Personal".into(),

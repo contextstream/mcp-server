@@ -50,6 +50,28 @@ async fn spawn_api(account: Option<&'static str>) -> Api {
 
 /// [`spawn_api`] with the account's projects `projects` to begin with.
 async fn spawn_api_with_projects(account: Option<&'static str>, projects: Vec<Value>) -> Api {
+    spawn_api_with_workspaces(account, projects, vec![("Testing", WORKSPACE_ID)]).await
+}
+
+/// [`spawn_api_with_projects`] for an account with `workspaces`, each a name
+/// and an id.
+async fn spawn_api_with_workspaces(
+    account: Option<&'static str>,
+    projects: Vec<Value>,
+    workspaces: Vec<(&'static str, &'static str)>,
+) -> Api {
+    let workspaces: Vec<Value> = workspaces
+        .into_iter()
+        .map(|(name, id)| {
+            json!({
+                "id": id,
+                "name": name,
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z"
+            })
+        })
+        .collect();
+    let (listed, named) = (workspaces.clone(), workspaces);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let projects: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(projects));
@@ -117,36 +139,39 @@ async fn spawn_api_with_projects(account: Option<&'static str>, projects: Vec<Va
         )
         .route(
             "/api/v1/workspaces",
-            get(move |headers: HeaderMap| async move {
-                if !authorized(&headers) {
-                    return unauthorized();
+            get(move |headers: HeaderMap| {
+                let listed = listed.clone();
+                async move {
+                    if !authorized(&headers) {
+                        return unauthorized();
+                    }
+                    (StatusCode::OK, Json(json!({"data": {"items": listed}})))
                 }
-                (
-                    StatusCode::OK,
-                    Json(json!({"data": {"items": [{
-                        "id": WORKSPACE_ID,
-                        "name": "Testing",
-                        "created_at": "2026-01-01T00:00:00Z",
-                        "updated_at": "2026-01-01T00:00:00Z"
-                    }]}})),
-                )
             }),
         )
         .route(
             "/api/v1/workspaces/{id}",
-            get(move |headers: HeaderMap, AxumPath(id): AxumPath<String>| async move {
-                if !authorized(&headers) {
-                    return unauthorized();
+            get(move |headers: HeaderMap, AxumPath(id): AxumPath<String>| {
+                let named = named.clone();
+                async move {
+                    if !authorized(&headers) {
+                        return unauthorized();
+                    }
+                    // Any other id is answered as `Testing`, as the stub
+                    // always did.
+                    let found = named
+                        .into_iter()
+                        .find(|workspace| workspace["id"] == id)
+                        .unwrap_or_else(|| {
+                            json!({
+                                "id": id,
+                                "name": "Testing",
+                                "created_at": "2026-01-01T00:00:00Z",
+                                "updated_at": "2026-01-01T00:00:00Z"
+                            })
+                        });
+                    (StatusCode::OK, Json(json!({ "data": found })))
                 }
-                (
-                    StatusCode::OK,
-                    Json(json!({"data": {
-                        "id": id,
-                        "name": "Testing",
-                        "created_at": "2026-01-01T00:00:00Z",
-                        "updated_at": "2026-01-01T00:00:00Z"
-                    }})),
-                )
             }),
         )
         .route(
@@ -774,6 +799,62 @@ async fn answering_everywhere_in_the_wizard_saves_it_for_this_machine() {
         machine.where_json(&elsewhere, &api.url).await["state"],
         "on"
     );
+}
+
+/// From a folder too broad to be a project (the home folder, Downloads),
+/// the wizard asks which workspace this machine uses when the account has
+/// several, after the person chose to set up editors only: the editors'
+/// entries carry it, and it is saved for the hooks and `on`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn from_a_folder_too_broad_to_be_a_project_the_wizard_asks_for_the_machines_workspace() {
+    const TEAM: &str = "77777777-7777-4777-8777-777777777777";
+    let api = spawn_api_with_workspaces(
+        None,
+        Vec::new(),
+        vec![("Testing", WORKSPACE_ID), ("Team", TEAM)],
+    )
+    .await;
+    for folder in ["", "Downloads"] {
+        let machine = Machine::new();
+        let cwd = machine.home().join(folder);
+        std::fs::create_dir_all(&cwd).unwrap();
+        let (code, transcript) = run_wizard_in_pty(
+            &machine,
+            &cwd,
+            &api.url,
+            &["setup", "--editors=claude"],
+            json!([
+                ["select", QUESTION, "Only in my projects"],
+                [
+                    "select",
+                    "Which project should ContextStream learn?",
+                    "None yet"
+                ],
+                ["select", "Which workspace should this machine use?", "Team"],
+                [
+                    "select",
+                    "Ready to set up ContextStream?",
+                    "Save and finish"
+                ]
+            ]),
+        )
+        .await;
+        machine.stop_watch_helper();
+        assert_eq!(code, 0, "{folder:?}: setup failed:\n{transcript}");
+        assert!(
+            flat(&transcript).contains("is too broad to link as a project"),
+            "{folder:?}: {transcript}"
+        );
+        assert_eq!(
+            machine.json("installation.json")["workspace_id"],
+            TEAM,
+            "{folder:?}: {transcript}"
+        );
+        let claude = std::fs::read_to_string(machine.home().join(".claude.json")).unwrap();
+        assert!(claude.contains(TEAM), "{folder:?}: {claude}");
+        // No folder was linked.
+        assert!(!cwd.join(".contextstream/config.json").exists());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

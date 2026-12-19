@@ -3,6 +3,8 @@
 
 use super::*;
 use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
 
 const OLD: &str = "csk_test_old_key_0000000000000000";
 const SAVED: &str = "csk_test_saved_key_1111111111111111";
@@ -10,6 +12,15 @@ const OTHER: &str = "csk_test_other_key_2222222222222222";
 const GATEWAY: &str = "https://mcp.contextstream.io/mcp?default_context_mode=fast";
 const WORKSPACE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const USER_WORKSPACE: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+/// The accounts the stand-in API names.
+const PERSON: (&str, &str) = (
+    "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "person@example.invalid",
+);
+const SOMEONE_ELSE: (&str, &str) = (
+    "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    "other@example.invalid",
+);
 
 /// The variables a test sets or clears, back as they were when it ends.
 const VARIABLES: [&str; 8] = [
@@ -89,6 +100,164 @@ impl Home {
         let path = self.folder(relative);
         git(&path, &["init", "-q"]);
         path
+    }
+
+    /// Save each of `keys` in turn, as a sign-in or `configure` does, ending
+    /// with [`SAVED`]: each one before is then a key this machine saved.
+    fn saved_in_turn(&self, keys: &[&str]) {
+        let api_url = std::env::var("CONTEXTSTREAM_API_URL").ok();
+        for key in keys.iter().chain([&SAVED]) {
+            credentials::write_saved_credentials(key, api_url.as_deref()).expect("save a key");
+        }
+    }
+
+    /// Point this machine's API and gateway at `api`.
+    fn use_api(&self, api: &StubApi) {
+        self.set("CONTEXTSTREAM_API_URL", &api.url);
+        self.set("CONTEXTSTREAM_MCP_HTTP_URL", &api.gateway());
+    }
+
+    fn state(&self) -> String {
+        std::fs::read_to_string(self.path.join(".contextstream/old-keys.json")).unwrap_or_default()
+    }
+}
+
+/// A stand-in for the API, on this machine: `GET /api/v1/auth/me` answers
+/// 200 with the account of a key it knows, 401 for a key it refuses (with
+/// the API's JSON error, or a page as a proxy would), and 500 for any other;
+/// each answer `delay` late. It counts the keys asked about.
+struct StubApi {
+    url: String,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl StubApi {
+    fn start(
+        accounts: &[(&'static str, (&'static str, &'static str))],
+        refused: &[&'static str],
+    ) -> Self {
+        Self::start_slow(accounts, refused, Duration::ZERO)
+    }
+
+    fn start_slow(
+        accounts: &[(&'static str, (&'static str, &'static str))],
+        refused: &[&'static str],
+        delay: Duration,
+    ) -> Self {
+        Self::start_with(accounts, refused, &[], delay)
+    }
+
+    fn start_with(
+        accounts: &[(&'static str, (&'static str, &'static str))],
+        refused: &[&'static str],
+        refused_by_a_page: &[&'static str],
+        delay: Duration,
+    ) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (accounts, refused, paged, seen) = (
+            accounts.to_vec(),
+            refused.to_vec(),
+            refused_by_a_page.to_vec(),
+            asked.clone(),
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                let (accounts, refused, paged, seen) = (
+                    accounts.clone(),
+                    refused.clone(),
+                    paged.clone(),
+                    seen.clone(),
+                );
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut head = Vec::new();
+                    let mut buffer = [0_u8; 2048];
+                    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match stream.read(&mut buffer) {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => head.extend_from_slice(&buffer[..read]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let key = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("x-api-key")
+                                .then(|| value.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    seen.lock().unwrap().push(key.clone());
+                    std::thread::sleep(delay);
+                    if paged.contains(&key.as_str()) {
+                        let body = "<html>Sign in to the proxy</html>";
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        return;
+                    }
+                    let (status, body) = if !head.starts_with("GET /api/v1/auth/me ") {
+                        ("404 Not Found", json!({}))
+                    } else if let Some((_, (id, email))) =
+                        accounts.iter().find(|(known, _)| *known == key)
+                    {
+                        (
+                            "200 OK",
+                            json!({ "success": true, "data": {
+                                "id": id, "email": email, "created_at": "2026-01-01T00:00:00Z"
+                            } }),
+                        )
+                    } else if refused.contains(&key.as_str()) {
+                        (
+                            "401 Unauthorized",
+                            json!({ "success": false, "error": { "code": "UNAUTHORIZED" } }),
+                        )
+                    } else {
+                        ("500 Internal Server Error", json!({}))
+                    };
+                    let body = body.to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                });
+            }
+        });
+        Self { url, asked }
+    }
+
+    fn gateway(&self) -> String {
+        format!("{}/mcp", self.url)
+    }
+
+    /// The keys asked about so far, in order (made-up keys, in memory only).
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    /// An entry that connects to this stand-in's gateway with `key`.
+    fn entry(&self, key: &str) -> Value {
+        json!({
+            "type": "http",
+            "url": self.gateway(),
+            "headers": {
+                "X-ContextStream-API-Key": key,
+                "X-ContextStream-Workspace-Id": WORKSPACE
+            }
+        })
+    }
+
+    fn project_config(&self, key: &str) -> Value {
+        json!({ "mcpServers": { "contextstream": self.entry(key) } })
     }
 }
 
@@ -419,6 +588,16 @@ fn a_new_saved_key_takes_the_old_ones_place_wherever_it_was_held_exactly() {
         assert!(counted.contains(path), "{} not counted", path.display());
     }
     assert!(!counted.contains(&tracked.join(".mcp.json")));
+
+    // The replaced key is kept as a digest: found anywhere later, it is old.
+    let state = home.state();
+    assert_no_key(&state);
+    let state: State = serde_json::from_str(&state).unwrap();
+    assert_eq!(state.saved_before, vec![digest(OLD)]);
+    // Saving it again makes it current, not old.
+    credentials::write_saved_credentials(OLD, None).unwrap();
+    let state: State = serde_json::from_str(&home.state()).unwrap();
+    assert_eq!(state.saved_before, vec![digest(SAVED)]);
 }
 
 #[test]
@@ -442,9 +621,10 @@ fn a_rotation_never_writes_a_project_config_that_git_tracks() {
 }
 
 #[test]
-fn a_session_start_puts_the_saved_key_in_an_untracked_project_config_and_says_so() {
+fn a_session_start_puts_the_saved_key_in_an_untracked_project_config_and_says_so_once() {
     let home = Home::new();
-    home.save_key(SAVED);
+    // OLD was this machine's saved key before SAVED: old wherever it is.
+    home.saved_in_turn(&[OLD]);
     let project = home.repository("work/app");
     let config = project.join(".mcp.json");
     write_json(&config, &project_config(OLD));
@@ -484,12 +664,21 @@ fn a_session_start_puts_the_saved_key_in_an_untracked_project_config_and_says_so
         at_session_start(&cwd, "startup", true, true).is_none(),
         "nothing old is left"
     );
+
+    // Something puts the old key back: it is replaced again, without a word.
+    write_json(&config, &project_config(OLD));
+    let again = at_session_start(&cwd, "startup", true, true).expect("found");
+    assert_eq!(again.message(), None, "said once per file and key");
+    assert_eq!(
+        header_key(&read_json(&config)["mcpServers"]["contextstream"]),
+        Some(SAVED)
+    );
 }
 
 #[test]
 fn a_tracked_mcp_json_stays_as_it_is_and_claude_code_gets_a_personal_override_once() {
     let home = Home::new();
-    home.save_key(SAVED);
+    home.saved_in_turn(&[OLD]);
     let claude = home.path.join(".claude.json");
     // The person's own user entry, which the override takes its form from.
     let mut user_entry = hosted_entry(SAVED);
@@ -571,10 +760,14 @@ fn a_tracked_mcp_json_stays_as_it_is_and_claude_code_gets_a_personal_override_on
         .iter()
         .find(|check| check.surface == "api_key_in_git")
         .expect("leak");
-    assert!(leak
-        .fix
-        .as_deref()
-        .is_some_and(|fix| fix.contains("git rm --cached")));
+    let fix = leak.fix.as_deref().unwrap();
+    assert!(
+        fix.starts_with(
+            "Removing the contextstream entry from that file lets Claude Code use your own ContextStream entry, with your saved key. Commit that."
+        ),
+        "{fix}"
+    );
+    assert!(!fix.contains("git rm"), "the file stays tracked: {fix}");
 
     // A person who takes the override out keeps it out.
     let mut taken = read_json(&claude);
@@ -602,14 +795,9 @@ fn a_tracked_mcp_json_stays_as_it_is_and_claude_code_gets_a_personal_override_on
     let state = std::fs::read_to_string(home.path.join(".contextstream/old-keys.json")).unwrap();
     assert_no_key(&state);
     assert!(!state.contains("shared"));
-    let state: Value = serde_json::from_str(&state).unwrap();
-    for pair in state["told"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .chain(state["overrides"].as_array().unwrap())
-    {
-        let pair = pair.as_str().unwrap();
+    let state: State = serde_json::from_str(&state).unwrap();
+    assert!(!state.told.is_empty() && !state.overrides.is_empty());
+    for pair in state.told.iter().chain(&state.overrides) {
         let (place, key) = pair.split_once(':').unwrap();
         assert!(place.len() == 64 && key.len() == 64, "{pair}");
         assert!(
@@ -617,12 +805,17 @@ fn a_tracked_mcp_json_stays_as_it_is_and_claude_code_gets_a_personal_override_on
             "{pair}"
         );
     }
+    assert_eq!(state.saved_before, vec![digest(OLD)]);
+    assert!(
+        state.verdicts.is_empty(),
+        "a key saved before needs no lookup"
+    );
 }
 
 #[test]
 fn claude_codes_override_goes_only_to_a_gateway_known_for_the_saved_key() {
     let home = Home::new();
-    home.save_key(SAVED);
+    home.saved_in_turn(&[OLD]);
     let claude = home.path.join(".claude.json");
     write_json(&claude, &json!({ "numStartups": 1 }));
     let folder_entry = |folder: &str| {
@@ -671,12 +864,12 @@ fn claude_codes_override_goes_only_to_a_gateway_known_for_the_saved_key() {
     commit_all(&own);
     let own_key = own.to_string_lossy().into_owned();
     let notice = at_session_start(&own_key, "startup", true, true).expect("a notice");
-    let message = notice.message().expect("a line");
-    assert!(
-        message.contains("Claude Code there still sends the old key"),
-        "{message}"
+    assert_eq!(
+        notice.message().as_deref(),
+        Some(
+            "ContextStream: this folder's .mcp.json has an old ContextStream key, and Git tracks it, so it was left as it is. Removing the contextstream entry from that file lets Claude Code use your own ContextStream entry, with your saved key."
+        )
     );
-    assert!(message.contains("`git rm --cached .mcp.json`"), "{message}");
     assert!(folder_entry(&own_key).is_null());
     assert_eq!(repair(&own).len(), 1, "doctor --repair says why");
 
@@ -691,7 +884,7 @@ fn claude_codes_override_goes_only_to_a_gateway_known_for_the_saved_key() {
 #[test]
 fn a_folders_own_claude_code_entry_with_an_old_key_takes_the_saved_one() {
     let home = Home::new();
-    home.save_key(SAVED);
+    home.saved_in_turn(&[OLD, OTHER]);
     let project = home.repository("work/pinned");
     write_json(&project.join(".mcp.json"), &project_config(OLD));
     commit_all(&project);
@@ -721,7 +914,7 @@ fn a_folders_own_claude_code_entry_with_an_old_key_takes_the_saved_one() {
 #[test]
 fn another_editors_tracked_config_is_left_alone_and_the_person_is_told_the_fix_once() {
     let home = Home::new();
-    home.save_key(SAVED);
+    home.saved_in_turn(&[OLD]);
     let project = home.repository("work/cursor-app");
     let config = project.join(".cursor/mcp.json");
     write_json(
@@ -740,17 +933,38 @@ fn another_editors_tracked_config_is_left_alone_and_the_person_is_told_the_fix_o
     assert_eq!(quiet.message(), None);
     quiet.mark_told();
 
+    // A local server's key in another editor's tracked file.
+    let roo = project.join(".roo/mcp.json");
+    write_json(
+        &roo,
+        &json!({ "mcpServers": { "contextstream": {
+            "command": "contextstream-mcp",
+            "env": { "CONTEXTSTREAM_API_KEY": OLD }
+        } } }),
+    );
+    commit_all(&project);
+    let roo_before = std::fs::read(&roo).unwrap();
+
     let notice = at_session_start(&cwd, "startup", true, true).expect("a notice");
     let message = notice.message().expect("a line for the person");
-    assert!(
-        message.contains("Cursor") && message.contains("`git rm --cached .cursor/mcp.json`"),
-        "{message}"
-    );
+    let expected = [
+        format!(
+            "ContextStream: .cursor/mcp.json has an old ContextStream key, and Git tracks it, so it was left as it is. {}",
+            take_it_out_line(Editor::Cursor, false)
+        ),
+        format!(
+            "ContextStream: .roo/mcp.json has an old ContextStream key, and Git tracks it, so it was left as it is. {}",
+            take_it_out_line(Editor::RooCode, true)
+        ),
+    ];
+    assert_eq!(message, expected.join("\n"));
+    assert!(!message.contains("git rm"), "the files stay tracked");
     assert_no_key(&message);
     notice.mark_told();
     let again = at_session_start(&cwd, "startup", true, true).expect("found");
-    assert_eq!(again.message(), None, "told once");
+    assert_eq!(again.message(), None, "told once per file and key");
     assert_eq!(std::fs::read(&config).unwrap(), before);
+    assert_eq!(std::fs::read(&roo).unwrap(), roo_before);
 
     let checks = doctor_checks(&project);
     assert_no_key(&serde_json::to_string(&checks).unwrap());
@@ -811,5 +1025,313 @@ fn claude_code_files_a_folders_entries_under_its_checkout_root() {
         claude_project_key(&link),
         Some(plain.to_string_lossy().into_owned()),
         "symlinks resolved"
+    );
+}
+
+/// Make every verdict kept `seconds` older.
+fn age_verdicts(home: &Home, seconds: u64) {
+    let path = home.path.join(".contextstream/old-keys.json");
+    let mut state: State = serde_json::from_str(&home.state()).unwrap();
+    for verdict in &mut state.verdicts {
+        verdict.at -= seconds;
+    }
+    std::fs::write(&path, serde_json::to_string_pretty(&state).unwrap()).unwrap();
+}
+
+fn sorted(mut keys: Vec<String>) -> Vec<String> {
+    keys.sort();
+    keys
+}
+
+#[test]
+fn a_key_the_api_refuses_is_old_and_the_refusal_is_kept() {
+    let home = Home::new();
+    let api = StubApi::start(&[(SAVED, PERSON)], &[OLD]);
+    home.use_api(&api);
+    home.save_key(SAVED);
+    let first = home.repository("work/first");
+    let config = first.join(".cursor/mcp.json");
+    write_json(&config, &api.project_config(OLD));
+    let cwd = first.to_string_lossy().into_owned();
+
+    let notice = at_session_start(&cwd, "startup", true, true).expect("a notice");
+    assert_eq!(
+        notice.message().as_deref(),
+        Some("ContextStream replaced an old API key in .cursor/mcp.json with your current key.")
+    );
+    notice.mark_told();
+    let entry = read_json(&config)["mcpServers"]["contextstream"].clone();
+    assert_eq!(header_key(&entry), Some(SAVED));
+    assert_eq!(entry["headers"]["X-ContextStream-Workspace-Id"], WORKSPACE);
+    assert_eq!(
+        sorted(api.asked()),
+        sorted(vec![OLD.to_string(), SAVED.to_string()]),
+        "each key once, at the same time"
+    );
+
+    // The same key in another folder: replaced on the refusal kept, with no
+    // request.
+    let second = home.folder("work/second");
+    write_json(&second.join(".mcp.json"), &api.project_config(OLD));
+    let notice =
+        at_session_start(&second.to_string_lossy(), "startup", true, true).expect("a notice");
+    assert!(notice.message().is_some());
+    assert_eq!(
+        header_key(&read_json(&second.join(".mcp.json"))["mcpServers"]["contextstream"]),
+        Some(SAVED)
+    );
+    assert_eq!(api.asked().len(), 2, "no new request");
+
+    // What is kept: digests and times.
+    let state = home.state();
+    assert_no_key(&state);
+    let state: State = serde_json::from_str(&state).unwrap();
+    let refused = state
+        .verdicts
+        .iter()
+        .find(|verdict| verdict.key == digest(OLD))
+        .expect("the refusal");
+    assert!(refused.refused && refused.account.is_none());
+    assert_eq!(refused.api, api_digest(&api.url));
+    let accepted = state
+        .verdicts
+        .iter()
+        .find(|verdict| verdict.key == digest(SAVED))
+        .expect("the saved key's account");
+    assert!(!accepted.refused);
+    assert_eq!(accepted.account, Some(digest(PERSON.0)));
+}
+
+#[test]
+fn the_owners_case_a_revoked_key_in_a_tracked_mcp_json_gets_claude_codes_override() {
+    let home = Home::new();
+    let api = StubApi::start(&[(SAVED, PERSON)], &[OLD]);
+    home.use_api(&api);
+    home.save_key(SAVED);
+    let claude = home.path.join(".claude.json");
+    write_json(&claude, &json!({ "numStartups": 1 }));
+    let project = home.repository("work/app");
+    let config = project.join(".mcp.json");
+    write_json(&config, &api.project_config(OLD));
+    commit_all(&project);
+    let before = std::fs::read(&config).unwrap();
+    let cwd = project.to_string_lossy().into_owned();
+    let folder_override =
+        || read_json(&claude)["projects"][&cwd]["mcpServers"]["contextstream"].clone();
+
+    let notice = at_session_start(&cwd, "startup", true, true).expect("a notice");
+    assert_eq!(
+        notice.message().as_deref(),
+        Some(
+            "ContextStream: this folder's .mcp.json has an old ContextStream key, and Git tracks it, so it was left as it is; a personal override with your current key was added for this folder. Reconnect with /mcp, or start a new session."
+        )
+    );
+    notice.mark_told();
+    assert_eq!(std::fs::read(&config).unwrap(), before, "byte for byte");
+    let entry = folder_override();
+    assert_eq!(header_key(&entry), Some(SAVED));
+    assert_eq!(entry["url"], api.gateway());
+    assert_eq!(api.asked().len(), 2);
+
+    // The next session: nothing said, nothing asked.
+    let again = at_session_start(&cwd, "startup", true, true).expect("found");
+    assert_eq!(again.message(), None);
+    assert_eq!(api.asked().len(), 2);
+    assert_no_key(&home.state());
+}
+
+#[test]
+fn another_accounts_working_key_is_left_alone_and_said_once_per_folder() {
+    let home = Home::new();
+    let api = StubApi::start(&[(SAVED, PERSON), (OTHER, SOMEONE_ELSE)], &[]);
+    home.use_api(&api);
+    home.save_key(SAVED);
+    let project = home.repository("work/theirs");
+    let config = project.join(".mcp.json");
+    write_json(&config, &api.project_config(OTHER));
+    let before = std::fs::read(&config).unwrap();
+    let cwd = project.to_string_lossy().into_owned();
+
+    let notice = at_session_start(&cwd, "startup", true, true).expect("a notice");
+    let message = notice.message().expect("a line for the person");
+    assert_eq!(
+        message,
+        "ContextStream: this folder's .mcp.json uses a different ContextStream account's key (other@example.invalid), so it was left as it is."
+    );
+    assert_no_key(&message);
+    notice.mark_told();
+    assert_eq!(std::fs::read(&config).unwrap(), before, "byte for byte");
+    assert_eq!(api.asked().len(), 2);
+
+    // The next session says nothing and asks nothing: the answer is kept.
+    let again = at_session_start(&cwd, "startup", true, true).expect("found");
+    assert_eq!(again.message(), None);
+    assert_eq!(api.asked().len(), 2);
+
+    // A day later the API is asked again; still nothing is said or changed.
+    age_verdicts(&home, ACCEPTED_FOR + 1);
+    let later = at_session_start(&cwd, "startup", true, true).expect("found");
+    assert_eq!(later.message(), None);
+    assert_eq!(api.asked().len(), 4);
+    assert_eq!(std::fs::read(&config).unwrap(), before);
+
+    // `doctor` names it, and repairs nothing.
+    let checks = doctor_checks(&project);
+    assert_no_key(&serde_json::to_string(&checks).unwrap());
+    assert!(checks
+        .iter()
+        .any(|check| check.surface == "other_account_api_key"
+            && check.status == CheckStatus::Warn
+            && check
+                .detail
+                .contains("a different ContextStream account's key")));
+    assert!(!checks.iter().any(|check| check.surface == "old_api_key"));
+    assert!(repair(&project).is_empty());
+    assert_eq!(std::fs::read(&config).unwrap(), before);
+}
+
+#[test]
+fn a_second_key_of_the_same_account_is_left_alone_without_a_word() {
+    let home = Home::new();
+    let api = StubApi::start(&[(SAVED, PERSON), (OTHER, PERSON)], &[]);
+    home.use_api(&api);
+    home.save_key(SAVED);
+    let project = home.folder("work/mine");
+    let config = project.join(".mcp.json");
+    write_json(&config, &api.project_config(OTHER));
+    let before = std::fs::read(&config).unwrap();
+
+    let notice =
+        at_session_start(&project.to_string_lossy(), "startup", true, true).expect("found");
+    assert_eq!(notice.message(), None);
+    assert_eq!(std::fs::read(&config).unwrap(), before);
+}
+
+#[test]
+fn no_answer_changes_nothing_and_a_later_session_asks_again() {
+    let home = Home::new();
+    // OLD gets a server error.
+    let api = StubApi::start(&[(SAVED, PERSON)], &[]);
+    home.use_api(&api);
+    home.save_key(SAVED);
+    let project = home.folder("work/offline");
+    let config = project.join(".mcp.json");
+    write_json(&config, &api.project_config(OLD));
+    let before = std::fs::read(&config).unwrap();
+    let cwd = project.to_string_lossy().into_owned();
+
+    let notice = at_session_start(&cwd, "startup", true, true).expect("found");
+    assert_eq!(notice.message(), None);
+    assert_eq!(std::fs::read(&config).unwrap(), before);
+    let state: State = serde_json::from_str(&home.state()).unwrap();
+    assert!(!state
+        .verdicts
+        .iter()
+        .any(|verdict| verdict.key == digest(OLD)));
+    let asked = api.asked().len();
+    at_session_start(&cwd, "startup", true, true).expect("found");
+    assert_eq!(
+        api.asked().len(),
+        asked + 1,
+        "asked again; the saved key's answer is kept"
+    );
+    assert_eq!(std::fs::read(&config).unwrap(), before);
+
+    // Too slow an answer is no answer, and the session does not wait for it.
+    let slow = StubApi::start_slow(&[(SAVED, PERSON)], &[OLD], Duration::from_secs(4));
+    home.use_api(&slow);
+    write_json(&config, &slow.project_config(OLD));
+    let before = std::fs::read(&config).unwrap();
+    let started = std::time::Instant::now();
+    let notice = at_session_start(&cwd, "startup", true, true).expect("found");
+    assert!(
+        started.elapsed() < Duration::from_millis(3000),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(notice.message(), None);
+    assert_eq!(std::fs::read(&config).unwrap(), before);
+}
+
+#[test]
+fn a_refusal_that_is_not_the_apis_is_no_verdict() {
+    let home = Home::new();
+    let api = StubApi::start_with(&[(SAVED, PERSON)], &[], &[OLD], Duration::ZERO);
+    home.use_api(&api);
+    home.save_key(SAVED);
+    let project = home.folder("work/behind-a-proxy");
+    let config = project.join(".mcp.json");
+    write_json(&config, &api.project_config(OLD));
+    let before = std::fs::read(&config).unwrap();
+
+    let notice =
+        at_session_start(&project.to_string_lossy(), "startup", true, true).expect("found");
+    assert_eq!(notice.message(), None);
+    assert_eq!(std::fs::read(&config).unwrap(), before);
+    let state: State = serde_json::from_str(&home.state()).unwrap();
+    assert!(!state
+        .verdicts
+        .iter()
+        .any(|verdict| verdict.key == digest(OLD)));
+}
+
+#[test]
+fn nothing_is_replaced_with_a_saved_key_the_api_refuses() {
+    let home = Home::new();
+    let api = StubApi::start(&[], &[OLD, SAVED]);
+    home.use_api(&api);
+    home.save_key(SAVED);
+    let project = home.folder("work/both-refused");
+    let config = project.join(".mcp.json");
+    write_json(&config, &api.project_config(OLD));
+    let before = std::fs::read(&config).unwrap();
+
+    let notice =
+        at_session_start(&project.to_string_lossy(), "startup", true, true).expect("found");
+    assert_eq!(notice.message(), None);
+    assert_eq!(std::fs::read(&config).unwrap(), before);
+    let checks = doctor_checks(&project);
+    assert!(checks
+        .iter()
+        .any(|check| check.surface == "saved_api_key_refused"
+            && check.path.is_none()
+            && check
+                .detail
+                .contains("refuses your saved ContextStream key")));
+}
+
+#[test]
+fn a_folders_own_claude_code_entry_with_another_accounts_working_key_is_left_alone() {
+    let home = Home::new();
+    let api = StubApi::start(&[(SAVED, PERSON), (OTHER, SOMEONE_ELSE)], &[OLD]);
+    home.use_api(&api);
+    home.save_key(SAVED);
+    let project = home.repository("work/pinned-elsewhere");
+    let config = project.join(".mcp.json");
+    write_json(&config, &api.project_config(OLD));
+    commit_all(&project);
+    let folder = project.to_string_lossy().into_owned();
+    // The person's own entry for the folder, another account's on purpose:
+    // Claude Code uses it in place of the project's.
+    let claude = home.path.join(".claude.json");
+    write_json(
+        &claude,
+        &json!({ "projects": { &folder: { "mcpServers": { "contextstream": api.entry(OTHER) } } } }),
+    );
+    let claude_before = std::fs::read(&claude).unwrap();
+
+    let notice = at_session_start(&folder, "startup", true, true).expect("found");
+    assert_eq!(notice.message(), None);
+    assert_eq!(std::fs::read(&claude).unwrap(), claude_before);
+
+    // Taken out, the project's old key would be used: the override is added.
+    write_json(&claude, &json!({ "numStartups": 1 }));
+    let notice = at_session_start(&folder, "startup", true, true).expect("a notice");
+    assert!(notice
+        .message()
+        .is_some_and(|message| message.contains("a personal override")));
+    assert_eq!(
+        header_key(&read_json(&claude)["projects"][&folder]["mcpServers"]["contextstream"]),
+        Some(SAVED)
     );
 }

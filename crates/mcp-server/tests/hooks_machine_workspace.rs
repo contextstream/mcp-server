@@ -5,9 +5,18 @@
 //! `GET /api/v1/context` with no workspace before, and the API answered with
 //! a workspace of its own choosing: decisions of another workspace of the
 //! account reached the model. A linked folder keeps its own workspace and
-//! project, and a machine setup saved no workspace for asks as before. The
-//! built program against temporary home folders and a local stub in place of
-//! the API that keeps each request's first line.
+//! project, and a machine setup saved no workspace for asks as before.
+//!
+//! A machine set up before setup saved the workspace (1.0.175) has an
+//! installation state that names none: the first hook that needs it, in a
+//! folder where ContextStream is on, fills it in from Claude Code's, Codex's
+//! and Antigravity's ContextStream entries when they name one workspace and
+//! no other. Entries that disagree or name none, a state that is not there,
+//! a state that names a workspace already, and a folder where ContextStream
+//! is off leave the state as it was.
+//!
+//! The built program against temporary home folders and a local stub in
+//! place of the API that keeps each request's first line.
 #![cfg(unix)]
 
 use serde_json::{json, Value};
@@ -125,12 +134,10 @@ impl Machine {
         dir
     }
 
-    /// The request line of the `GET /api/v1/context` that Claude Code's
-    /// session start in `folder` makes.
-    fn context_request(&self, folder: &Path) -> String {
-        self.seen.lock().unwrap().clear();
+    /// Run hook `name` in `folder` with `input`.
+    fn hook(&self, name: &str, folder: &Path, input: &Value) {
         let mut child = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"))
-            .args(["hook", "session-start", "--contextstream-managed-hook=v1"])
+            .args(["hook", name, "--contextstream-managed-hook=v1"])
             .current_dir(folder)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -145,12 +152,6 @@ impl Machine {
             .stderr(Stdio::piped())
             .spawn()
             .expect("the hook starts");
-        let input = json!({
-            "session_id": "11111111-2222-4333-8444-555555555555",
-            "cwd": folder,
-            "hook_event_name": "SessionStart",
-            "source": "startup"
-        });
         child
             .stdin
             .take()
@@ -160,9 +161,16 @@ impl Machine {
         let output = child.wait_with_output().expect("the hook ends");
         assert!(
             output.status.success(),
-            "{}",
+            "{name}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    /// The request line of the `GET /api/v1/context` that Claude Code's
+    /// session start in `folder` makes.
+    fn context_request(&self, folder: &Path) -> String {
+        self.seen.lock().unwrap().clear();
+        self.hook("session-start", folder, &session_start(folder));
         // The stub records a request on a thread of its own, which a busy
         // host may run after the hook has exited: a minute at most.
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -181,7 +189,64 @@ impl Machine {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+
+    /// `~/.contextstream/installation.json`.
+    fn installation(&self) -> PathBuf {
+        self.home
+            .path()
+            .join(".contextstream")
+            .join("installation.json")
+    }
+
+    /// The installation state as JSON.
+    fn state(&self) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(self.installation()).unwrap()).unwrap()
+    }
+
+    /// Claude Code's, Codex's and Antigravity's ContextStream entries as
+    /// setup writes them, each with the workspace given, if any.
+    fn entries(&self, claude: Option<&str>, codex: Option<&str>, antigravity: Option<&str>) {
+        let home = self.home.path();
+        let json_entry = |url_key: &str, workspace: Option<&str>| {
+            let mut entry = json!({ url_key: format!("{}/mcp", self.url) });
+            if let Some(id) = workspace {
+                entry["headers"] = json!({ "X-ContextStream-Workspace-Id": id });
+            }
+            json!({ "mcpServers": { "contextstream": entry } }).to_string()
+        };
+        std::fs::write(home.join(".claude.json"), json_entry("url", claude)).unwrap();
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        let mut toml = format!("[mcp_servers.contextstream]\nurl = \"{}/mcp\"\n", self.url);
+        if let Some(id) = codex {
+            toml.push_str(&format!(
+                "http_headers = {{ \"X-ContextStream-Workspace-Id\" = \"{id}\" }}\n"
+            ));
+        }
+        std::fs::write(home.join(".codex").join("config.toml"), toml).unwrap();
+        let gemini = home.join(".gemini").join("config");
+        std::fs::create_dir_all(&gemini).unwrap();
+        std::fs::write(
+            gemini.join("mcp_config.json"),
+            json_entry("serverUrl", antigravity),
+        )
+        .unwrap();
+    }
 }
+
+/// What Claude Code gives its session-start hook in `folder`.
+fn session_start(folder: &Path) -> Value {
+    json!({
+        "session_id": "11111111-2222-4333-8444-555555555555",
+        "cwd": folder,
+        "hook_event_name": "SessionStart",
+        "source": "startup"
+    })
+}
+
+/// A workspace the editors' entries name.
+const ENTRIES: &str = "88888888-8888-4888-8888-888888888888";
+/// Another one.
+const OTHER: &str = "99999999-9999-4999-8999-999999999999";
 
 #[test]
 fn a_folder_linked_to_no_project_starts_in_the_machines_workspace() {
@@ -223,4 +288,116 @@ fn without_a_saved_workspace_the_session_start_asks_as_before() {
     let request = machine.context_request(&notes);
     assert!(!request.contains("workspace_id="), "{request}");
     assert!(!request.contains("project_id="), "{request}");
+}
+
+#[test]
+fn entries_that_name_one_workspace_fill_in_a_state_that_names_none() {
+    // Setup of 1.0.174: the entries carry the workspace, the state does not.
+    let machine = Machine::new(None);
+    machine.entries(Some(ENTRIES), Some(ENTRIES), None);
+    let before = machine.state();
+    let notes = machine.folder("notes", None);
+    let request = machine.context_request(&notes);
+    assert!(
+        request.contains(&format!("&workspace_id={ENTRIES}")),
+        "{request}"
+    );
+    assert!(!request.contains("project_id="), "{request}");
+    // Saved, beside what the state held.
+    let mut expected = before.clone();
+    expected["workspace_id"] = json!(ENTRIES);
+    assert_eq!(machine.state(), expected);
+
+    // From now on the state says it, whatever the entries say.
+    machine.entries(Some(OTHER), Some(ENTRIES), None);
+    let request = machine.context_request(&notes);
+    assert!(
+        request.contains(&format!("&workspace_id={ENTRIES}")),
+        "{request}"
+    );
+    assert_eq!(machine.state(), expected);
+}
+
+#[test]
+fn entries_that_disagree_or_name_none_leave_the_state_alone() {
+    for (claude, codex, antigravity) in [
+        (Some(ENTRIES), Some(OTHER), None),
+        (Some(ENTRIES), None, Some(OTHER)),
+        (None, None, None),
+    ] {
+        let machine = Machine::new(None);
+        machine.entries(claude, codex, antigravity);
+        let before = std::fs::read(machine.installation()).unwrap();
+        let notes = machine.folder("notes", None);
+        let request = machine.context_request(&notes);
+        assert!(!request.contains("workspace_id="), "{request}");
+        assert_eq!(std::fs::read(machine.installation()).unwrap(), before);
+    }
+}
+
+#[test]
+fn a_saved_workspace_is_never_replaced() {
+    let machine = Machine::new(Some(MACHINE));
+    machine.entries(Some(ENTRIES), Some(ENTRIES), Some(ENTRIES));
+    let before = std::fs::read(machine.installation()).unwrap();
+    let notes = machine.folder("notes", None);
+    let request = machine.context_request(&notes);
+    assert!(
+        request.contains(&format!("&workspace_id={MACHINE}")),
+        "{request}"
+    );
+    assert!(!request.contains(ENTRIES), "{request}");
+    assert_eq!(std::fs::read(machine.installation()).unwrap(), before);
+}
+
+#[test]
+fn a_hook_makes_no_installation_state_to_fill_in() {
+    let machine = Machine::new(None);
+    machine.entries(Some(ENTRIES), Some(ENTRIES), Some(ENTRIES));
+    std::fs::remove_file(machine.installation()).unwrap();
+    let notes = machine.folder("notes", None);
+    let request = machine.context_request(&notes);
+    assert!(!request.contains("workspace_id="), "{request}");
+    // Whatever made a state in this run did not fill in a workspace.
+    if machine.installation().exists() {
+        assert_eq!(machine.state().get("workspace_id"), None);
+    }
+}
+
+#[test]
+fn a_folder_where_contextstream_is_off_fills_in_nothing() {
+    let machine = Machine::new(None);
+    machine.entries(Some(ENTRIES), Some(ENTRIES), Some(ENTRIES));
+    // Under the setting `projects`, a folder linked to no project is off.
+    std::fs::write(
+        machine
+            .home
+            .path()
+            .join(".contextstream")
+            .join("active.json"),
+        json!({"version": 1, "active": "projects", "folders": []}).to_string(),
+    )
+    .unwrap();
+    let before = std::fs::read(machine.installation()).unwrap();
+    let notes = machine.folder("notes", None);
+    let session = "11111111-2222-4333-8444-555555555555";
+    machine.hook("session-start", &notes, &session_start(&notes));
+    machine.hook(
+        "user-prompt-submit",
+        &notes,
+        &json!({"session_id": session, "cwd": notes, "hook_event_name": "UserPromptSubmit",
+            "prompt": "Explain this module."}),
+    );
+    machine.hook(
+        "pre-tool-use",
+        &notes,
+        &json!({"session_id": session, "cwd": notes, "hook_event_name": "PreToolUse",
+            "tool_name": "Read", "tool_input": {"file_path": notes.join("README.md")}}),
+    );
+    machine.hook(
+        "kimi-session-start",
+        &notes,
+        &json!({"hook_event_name": "SessionStart", "session_id": session, "cwd": notes}),
+    );
+    assert_eq!(std::fs::read(machine.installation()).unwrap(), before);
 }

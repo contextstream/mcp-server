@@ -409,6 +409,8 @@ pub(super) async fn run(host: HookHost, event: HostEvent) -> Result<()> {
         }
         return Ok(());
     }
+    // On in this folder (`super::dispatch_hook` does the same).
+    super::common::allow_machine_workspace_fill_in();
     let result = match event {
         HostEvent::SessionStart => super::session_start::handle().await,
         HostEvent::Prompt => super::user_prompt_submit::handle().await,

@@ -955,6 +955,9 @@ pub async fn dispatch_hook(name: &str) -> Result<()> {
         session_start::tell_the_person_first(line);
     }
 
+    // On in this folder: a machine set up before setup saved its workspace
+    // may have it filled in from its editors' entries.
+    common::allow_machine_workspace_fill_in();
     run_handler(name).await
 }
 

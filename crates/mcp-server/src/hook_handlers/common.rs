@@ -197,12 +197,98 @@ pub(crate) fn hook_scope(cwd: &str) -> (Option<String>, Option<String>) {
 /// `~/.contextstream/installation.json`: the one its editors' ContextStream
 /// entries carry. A folder that names none (one not linked to a project) is
 /// asked about in that workspace, not in whichever the API would pick.
-/// `None` when setup saved none.
+/// Where setup saved none (it saves it since 1.0.175), a hook in a folder
+/// where ContextStream is on fills it in once from the editors' entries
+/// ([`fill_in_machine_workspace`]). `None` when there is none to use.
 fn machine_workspace() -> Option<String> {
-    mcp_client::activation::machine_workspace()
-        .ok()
-        .flatten()
-        .map(|id| id.to_string())
+    match mcp_client::activation::machine_workspace() {
+        Ok(Some(id)) => Some(id.to_string()),
+        Ok(None) if MACHINE_WORKSPACE_FILL_IN.load(std::sync::atomic::Ordering::Relaxed) => {
+            fill_in_machine_workspace().map(|id| id.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Whether this process may fill in the machine's workspace
+/// ([`allow_machine_workspace_fill_in`]).
+static MACHINE_WORKSPACE_FILL_IN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Let this hook process fill in the machine's workspace where setup saved
+/// none ([`machine_workspace`]). The dispatcher calls it once ContextStream
+/// is on in the hook's folder, just before the handler runs: a hook in a
+/// folder where it is off, and a command that is not a hook, read the
+/// installation state as before and nothing else.
+pub(crate) fn allow_machine_workspace_fill_in() {
+    MACHINE_WORKSPACE_FILL_IN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The workspace of a machine set up before setup saved it: the one
+/// workspace Claude Code's, Codex's and Antigravity's ContextStream entries
+/// name (`mid_run_notices::configured_mcp_workspaces`, as `active`'s
+/// `machine_workspace` reads them for `contextstream-mcp on`), saved in the
+/// installation state so later hooks read it there. Only into a state that
+/// exists, which a hook never makes (it holds the installation's id), and
+/// never over a workspace it names (`fill_in_machine_workspace` of
+/// mcp-client). `None`, and nothing saved, where the entries name none or
+/// more than one, or there is no installation state. The entries are read
+/// at most once in a hook process.
+fn fill_in_machine_workspace() -> Option<uuid::Uuid> {
+    static FILLED_IN: MachineWorkspaceFillIn = MachineWorkspaceFillIn::new();
+    FILLED_IN.workspace(
+        || {
+            mcp_client::activation::existing_installation_id()
+                .ok()
+                .flatten()
+                .is_some()
+        },
+        super::mid_run_notices::configured_mcp_workspaces,
+        |id| {
+            let _ = mcp_client::activation::fill_in_machine_workspace(id);
+            // What the state names now: this one, or one another process
+            // saved first.
+            mcp_client::activation::machine_workspace().ok().flatten()
+        },
+    )
+}
+
+/// [`fill_in_machine_workspace`] of one process: decided on its first call,
+/// the same answer after it.
+struct MachineWorkspaceFillIn(std::sync::OnceLock<Option<uuid::Uuid>>);
+
+impl MachineWorkspaceFillIn {
+    const fn new() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+
+    /// Where the installation state exists (`state_exists`), the one
+    /// workspace the editors' entries name (`entries`), saved (`save`, which
+    /// answers what the state names after it); else `None`.
+    fn workspace(
+        &self,
+        state_exists: impl FnOnce() -> bool,
+        entries: impl FnOnce() -> Vec<uuid::Uuid>,
+        save: impl FnOnce(uuid::Uuid) -> Option<uuid::Uuid>,
+    ) -> Option<uuid::Uuid> {
+        *self.0.get_or_init(|| {
+            if !state_exists() {
+                return None;
+            }
+            let id = one_workspace(entries())?;
+            save(id).or(Some(id))
+        })
+    }
+}
+
+/// The workspace `ids` name when they name one and no other.
+fn one_workspace(mut ids: Vec<uuid::Uuid>) -> Option<uuid::Uuid> {
+    ids.sort_unstable();
+    ids.dedup();
+    match ids.as_slice() {
+        [only] => Some(*only),
+        _ => None,
+    }
 }
 
 /// [`hook_scope`] without the machine's workspace: what the environment and
@@ -1406,6 +1492,85 @@ mod account_scrub_tests {
         let messages = vec![json!({"role": "user", "content": "issue 123456 and cbiq_secret"})];
         let out = scrub_account_setup_messages(messages);
         assert_eq!(out[0]["content"], "issue 123456 and [redacted-credential]");
+    }
+}
+
+#[cfg(test)]
+mod machine_workspace_fill_in_tests {
+    use super::*;
+    use std::cell::Cell;
+    use uuid::Uuid;
+
+    const A: Uuid = Uuid::from_u128(0x6666_6666_6666_4666_8666_6666_6666_6666);
+    const B: Uuid = Uuid::from_u128(0x7777_7777_7777_4777_8777_7777_7777_7777);
+
+    #[test]
+    fn the_entries_must_name_one_workspace() {
+        assert_eq!(one_workspace(vec![A]), Some(A));
+        // Claude Code, Codex and Antigravity all with the same one.
+        assert_eq!(one_workspace(vec![A, A, A]), Some(A));
+        assert_eq!(one_workspace(vec![A, B]), None);
+        assert_eq!(one_workspace(vec![B, A, A]), None);
+        assert_eq!(one_workspace(Vec::new()), None);
+    }
+
+    /// The entries are read once in a process, whatever asks again; only an
+    /// installation state that exists is filled in; what is saved is what
+    /// the state names after the save.
+    #[test]
+    fn the_entries_are_read_once_and_only_for_a_state_that_exists() {
+        let (reads, saves) = (Cell::new(0), Cell::new(Vec::new()));
+        let entries = |ids: Vec<Uuid>| {
+            let reads = &reads;
+            move || {
+                reads.set(reads.get() + 1);
+                ids
+            }
+        };
+        let save = |id: Uuid| {
+            let mut saved = saves.take();
+            saved.push(id);
+            saves.set(saved);
+            Some(id)
+        };
+
+        // They agree: saved and used, and the next ask reads nothing.
+        let fill_in = MachineWorkspaceFillIn::new();
+        assert_eq!(
+            fill_in.workspace(|| true, entries(vec![A, A]), save),
+            Some(A)
+        );
+        assert_eq!(
+            fill_in.workspace(|| true, || panic!("read again"), |_| panic!("saved again")),
+            Some(A)
+        );
+        assert_eq!((reads.get(), saves.take()), (1, vec![A]));
+
+        // Another process saved its own first: that one is used.
+        let fill_in = MachineWorkspaceFillIn::new();
+        assert_eq!(
+            fill_in.workspace(|| true, entries(vec![A]), |_| Some(B)),
+            Some(B)
+        );
+
+        // They disagree, or name none: nothing saved, none used, and the
+        // answer stays for the process.
+        for ids in [vec![A, B], Vec::new()] {
+            reads.set(0);
+            let fill_in = MachineWorkspaceFillIn::new();
+            assert_eq!(fill_in.workspace(|| true, entries(ids), save), None);
+            assert_eq!(fill_in.workspace(|| true, entries(vec![A]), save), None);
+            assert_eq!(reads.get(), 1);
+        }
+        assert!(saves.take().is_empty());
+
+        // No installation state: the entries are not even read.
+        let fill_in = MachineWorkspaceFillIn::new();
+        assert_eq!(
+            fill_in.workspace(|| false, || panic!("no state to fill in"), save),
+            None
+        );
+        assert!(saves.take().is_empty());
     }
 }
 

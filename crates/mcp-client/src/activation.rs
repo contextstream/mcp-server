@@ -544,6 +544,35 @@ fn set_machine_workspace_at(path: &Path, workspace_id: Uuid) -> std::io::Result<
     write_state(path, &state)
 }
 
+/// Record `workspace_id` as the machine's workspace where the installation
+/// state names none: what a hook does on a machine set up before setup
+/// saved the workspace, with the one workspace its editors' ContextStream
+/// entries name. Unlike [`set_machine_workspace`], an installation state
+/// that is not there is not made (it holds the installation's id), and a
+/// workspace it names is never replaced. Whether it was written.
+pub fn fill_in_machine_workspace(workspace_id: Uuid) -> std::io::Result<bool> {
+    if !installation_state_persistence_enabled() {
+        return Ok(false);
+    }
+    fill_in_machine_workspace_at(&installation_path(), workspace_id)
+}
+
+fn fill_in_machine_workspace_at(path: &Path, workspace_id: Uuid) -> std::io::Result<bool> {
+    let names_none = |state: &Option<InstallationState>| matches!(state, Some(state) if state.workspace_id.is_none());
+    // Read before the lock as well: taking it would make the lock file.
+    if !names_none(&read_state(path)?) {
+        return Ok(false);
+    }
+    let _lock = lock_state(path)?;
+    let mut state = match read_state(path)? {
+        Some(state) if state.workspace_id.is_none() => state,
+        _ => return Ok(false),
+    };
+    state.workspace_id = Some(workspace_id);
+    write_state(path, &state)?;
+    Ok(true)
+}
+
 /// Record whether setup opted in to keeping Claude Code auto memory enabled.
 pub fn set_keep_claude_auto_memory_preference(keep: bool) -> std::io::Result<()> {
     if !installation_state_persistence_enabled() {
@@ -1756,5 +1785,50 @@ mod tests {
             raw["configured_clients"],
             serde_json::json!(["claude", "codex"])
         );
+    }
+
+    /// A hook fills in the workspace of a machine set up before setup saved
+    /// it: into a state that names none, keeping the rest of it; never into
+    /// a state that is not there, nor over a workspace it names.
+    #[test]
+    fn the_machine_workspace_is_filled_in_only_where_the_state_names_none() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join(".contextstream");
+        let path = state_dir.join("installation.json");
+        let (found, saved) = (Uuid::new_v4(), Uuid::new_v4());
+
+        // No state: nothing is made, not even the folder or the lock.
+        assert!(!fill_in_machine_workspace_at(&path, found).expect("no state"));
+        assert!(!state_dir.exists(), "a missing state must not be created");
+
+        // A state setup wrote before it saved the workspace: filled in, the
+        // rest of it as it was (fields this version does not know included).
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let before = serde_json::json!({
+            "schema_version": ACTIVATION_SCHEMA_VERSION,
+            "installation_id": "550e8400-e29b-41d4-a716-446655440000",
+            "created_at": "2026-11-03T00:00:00Z",
+            "configured_clients": ["claude", "codex"],
+            "last_install_completed_at": "2026-11-03T00:00:00Z",
+            "a_later_field": {"kept": true},
+        });
+        std::fs::write(&path, before.to_string()).unwrap();
+        assert!(fill_in_machine_workspace_at(&path, found).expect("fill in"));
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("raw json")).unwrap();
+        let mut expected = before.clone();
+        expected["workspace_id"] = Value::String(found.to_string());
+        assert_eq!(after, expected);
+        assert_eq!(machine_workspace_at(&path).expect("read"), Some(found));
+
+        // Once it names one, it is never replaced.
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!fill_in_machine_workspace_at(&path, saved).expect("named"));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        // A state that cannot be read is an error, and stays as it was.
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(fill_in_machine_workspace_at(&path, found).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
     }
 }

@@ -2071,6 +2071,9 @@ fn read_mcp_json_credentials(path: &Path) -> Option<(String, Option<String>)> {
         .get("CONTEXTSTREAM_API_URL")
         .and_then(|u| u.as_str())
         .map(String::from);
+    if crate::setup::mcp_config::old_keys::known_old(&key, url.as_deref()) {
+        return None;
+    }
     Some((key, url))
 }
 

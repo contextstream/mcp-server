@@ -1335,3 +1335,53 @@ fn a_folders_own_claude_code_entry_with_another_accounts_working_key_is_left_alo
         Some(SAVED)
     );
 }
+
+#[test]
+fn the_hooks_pass_over_a_local_servers_key_known_to_be_old() {
+    let home = Home::new();
+    let api = StubApi::start(&[(SAVED, PERSON)], &[OTHER]);
+    home.use_api(&api);
+    home.saved_in_turn(&[OLD]);
+    let project = home.repository("work/local-server");
+    let config = project.join(".mcp.json");
+    let local_server = |key: &str| {
+        json!({ "mcpServers": { "contextstream": {
+            "command": "contextstream-mcp",
+            "env": { "CONTEXTSTREAM_API_KEY": key, "CONTEXTSTREAM_API_URL": api.url }
+        } } })
+    };
+    let cwd = project.to_string_lossy().into_owned();
+    let hooks_key = || crate::hook_handlers::common::load_config(&cwd).api_key;
+    let transcript_key =
+        || crate::hook_handlers::common::load_transcript_hook_config(&cwd, "", true).api_key;
+
+    // A key this machine saved before, in a file Git tracks: the hooks use
+    // the saved key, and the file stays as it is.
+    write_json(&config, &local_server(OLD));
+    commit_all(&project);
+    let before = std::fs::read(&config).unwrap();
+    assert!(known_old(OLD, Some(&api.url)));
+    assert_eq!(hooks_key(), SAVED);
+    assert_eq!(transcript_key(), SAVED);
+    assert_eq!(std::fs::read(&config).unwrap(), before);
+
+    // A key nothing is known of yet is used as it is: the hooks ask nothing.
+    write_json(&config, &local_server(OTHER));
+    assert!(!known_old(OTHER, Some(&api.url)));
+    assert_eq!(hooks_key(), OTHER);
+    assert_eq!(transcript_key(), OTHER);
+    assert!(api.asked().is_empty());
+
+    // Once a session start had the API refuse it, it is passed over too,
+    // for that API only.
+    at_session_start(&cwd, "startup", true, true).expect("found");
+    assert!(api.asked().contains(&OTHER.to_string()));
+    assert!(known_old(OTHER, Some(&api.url)));
+    assert!(!known_old(OTHER, Some("https://api.example.test")));
+    assert_eq!(hooks_key(), SAVED);
+    assert_eq!(transcript_key(), SAVED);
+
+    // The saved key is never old.
+    assert!(!known_old(SAVED, None));
+    assert!(!known_old(SAVED, Some(&api.url)));
+}

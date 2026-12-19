@@ -531,7 +531,9 @@ pub fn load_transcript_hook_config(
     // 1. Local stdio `env` credentials in project -> global MCP configs.
     for snap in project_snapshots.iter().chain(global_snapshots.iter()) {
         if api_key.is_empty() {
-            if let Some(ref key) = snap.env_api_key {
+            if let Some(key) = snap.env_api_key.as_ref().filter(|key| {
+                !crate::setup::mcp_config::old_keys::known_old(key, snap.env_api_url.as_deref())
+            }) {
                 api_key = key.clone();
                 if api_url.is_none() {
                     api_url = snap.env_api_url.clone();
@@ -797,6 +799,9 @@ fn read_mcp_json_credentials(path: &Path) -> Option<(String, Option<String>)> {
         .get("CONTEXTSTREAM_API_URL")
         .and_then(|u| u.as_str())
         .map(String::from);
+    if crate::setup::mcp_config::old_keys::known_old(&key, url.as_deref()) {
+        return None;
+    }
     Some((key, url))
 }
 

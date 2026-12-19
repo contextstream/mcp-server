@@ -36,6 +36,9 @@
 //!   the person's own user entry and never from the repository's
 //!   ([`override_entry`]); for another editor the person is told how to take
 //!   the old key out of the file. Each of these is said once per file and key.
+//! - **The hooks' own API calls** ([`known_old`]): a local server's key in an
+//!   editor config's `env` that is known to be old is passed over for the
+//!   saved key, so the hooks work in a folder whose old key stays in a file.
 //!
 //! Keys are compared as they are and kept only as SHA-256 digests
 //! (`~/.contextstream/old-keys.json`): no key, nor any part of one, is
@@ -787,6 +790,32 @@ fn json_entry_remote_url(entry: &Value) -> Option<&str> {
     ["url", "serverUrl", "httpUrl"]
         .into_iter()
         .find_map(|field| entry.get(field).and_then(Value::as_str))
+}
+
+/// For the hooks' own API calls (`hook_handlers::common::load_config` and
+/// the loaders like it): whether `key`, a local server's key in an editor
+/// config's `env`, sent to `api_url` (this machine's API when the entry
+/// names none), is known to be old: this machine saved it before, or the
+/// API refused it ([`judge`]'s kept verdicts). The hooks then use the saved
+/// key in its place. Reads the state file only: asks nothing.
+pub(crate) fn known_old(key: &str, api_url: Option<&str>) -> bool {
+    let key = key.trim();
+    if key.is_empty() {
+        return false;
+    }
+    let state = State::load();
+    let key_digest = digest(key);
+    let api = api_digest(
+        &match api_url.map(str::trim).filter(|url| !url.is_empty()) {
+            Some(url) => credentials::normalize_api_url(url),
+            None => credentials::configured_api_url(),
+        },
+    );
+    let old = state.saved_before.contains(&key_digest)
+        || state
+            .verdict(&key_digest, &api, now_secs())
+            .is_some_and(|verdict| verdict.refused);
+    old && saved_key().is_some_and(|saved| saved != key)
 }
 
 /// The keys that are current: the saved key, and `CONTEXTSTREAM_API_KEY`

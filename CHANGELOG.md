@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.175
+
+- **`contextstream-mcp on` makes the project it used to promise.**
+  - In a folder none of your projects fits, `on` said a project would be created at the first session there. With Claude Code's default connection, and with Codex CLI and Antigravity through the relay, that session cannot read the folder, so none was made.
+  - Now `on` makes it at once, as `setup --project-path` does: named after the folder, with its Git repository's address without credentials, and links the folder to it. In a terminal it asks "Create a project for <folder>?" (yes by default); `on --yes` makes it without asking.
+  - The project goes in the workspace given with `--workspace-id`, else the one this machine's setup chose, else your only workspace. With several and none chosen, `on` asks which in a terminal, and otherwise prints the command for each.
+  - Without a terminal or `--yes`, or when you answer no, `on` prints "It is not linked to a project yet." with the command that makes the project (`contextstream-mcp on <folder> --yes`) and the one that links an existing one. The command 1.0.174 printed to create one did not run.
+  - `on` does not make a second project with the name of one already in the workspace: it prints the command that links the folder to it instead.
+- **A session in a folder linked to no project starts with the context of your machine's workspace.** Before, it asked without a workspace, and decisions of another of your workspaces could reach the AI. Setup now also saves the workspace it gives your editors in `~/.contextstream/installation.json`; the hooks use it where the folder names none. A linked folder keeps its own. A machine set up before gets it the next time setup runs.
+- **`off` says only what is true, and leaves no empty folder.** It names the project only in a folder linked to one; elsewhere it says "Nothing was deleted, and other machines are not affected." It removes a folder's `.contextstream/` when taking out the rules file `on` wrote there leaves it empty; one that holds anything else stays.
+- **The setup wizard, run from a folder too broad to be a project, asks which workspace this machine uses.** After "None yet", with several workspaces it asks "Which workspace should this machine use?"; before, it chose none and your editors' entries carried no workspace. Since 1.0.174 this also happened in Downloads, Desktop, Documents and a temporary folder itself.
+
 ## 1.0.174
 
 - **ContextStream can be on only in your projects, and you can turn it off or on in one folder.**

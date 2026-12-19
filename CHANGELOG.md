@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.176
+
+- **A folder `on` linked to a project it made works in Antigravity, Cursor, Cline and Roo Code.** A plain folder's project has no path and no repository, so a session whose connection cannot read the folder finds it only by its id. Claude Code and Codex were already given the ids.
+  - Antigravity's start message and its reminders now give `init` the folder's workspace and project ids. Before, they named the folder alone, and `init` answered that no project was set.
+  - Cursor's session start now reads the folder from the workspace Cursor names. Before, it read the folder its hook ran in, so a linked workspace got no `init` call with its ids.
+  - Cline and Roo Code, which have no session start, get the same `init` call with each prompt in a linked folder.
+  - A folder linked to no project gets the same text as before.
+- **A machine set up before 1.0.175 gets its workspace without running setup again.** The first hook that needs it, in a folder where ContextStream is on, reads the ContextStream entries of Claude Code, Codex and Antigravity once. When they name one workspace, it is saved in `~/.contextstream/installation.json`, and sessions in folders linked to no project start with its context. Entries that name different workspaces, or none, change nothing. A hook never creates `installation.json` and never replaces a workspace saved there.
+
 ## 1.0.175
 
 - **`contextstream-mcp on` makes the project it used to promise.**

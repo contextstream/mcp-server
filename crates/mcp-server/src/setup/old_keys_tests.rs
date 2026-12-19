@@ -68,22 +68,13 @@ impl Home {
         );
     }
 
-    /// The managed binary the helper line runs (a stand-in: it is never run).
-    /// The managed copy, as a script that reports this release.
+    /// The managed binary the helper line names (a stand-in: never run).
     fn managed_binary(&self) -> PathBuf {
-        self.managed_binary_reporting(mcp_types::config::VERSION)
-    }
-
-    fn managed_binary_reporting(&self, version: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = crate::setup::hooks::managed_binary_path();
         assert!(path.starts_with(&self.path));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(
-            &path,
-            format!("#!/bin/sh\necho \"contextstream-mcp {version}\"\n"),
-        )
-        .unwrap();
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
     }
@@ -194,6 +185,10 @@ fn the_helper_sends_the_saved_key_only_when_its_line_asks_and_only_to_the_gatewa
     assert_eq!(sent(), None, "a line without the word sends no key");
     home.set("CONTEXTSTREAM_HOOK_ARGS", SEND_SAVED_KEY);
     assert_eq!(sent().as_deref(), Some(SAVED));
+    // The saved key, as the entry holds it: not a key the editor runs with.
+    home.set("CONTEXTSTREAM_API_KEY", OTHER);
+    assert_eq!(sent().as_deref(), Some(SAVED));
+    std::env::remove_var("CONTEXTSTREAM_API_KEY");
 
     home.set(
         "CLAUDE_CODE_MCP_SERVER_URL",
@@ -226,7 +221,7 @@ fn the_helper_sends_the_saved_key_only_when_its_line_asks_and_only_to_the_gatewa
 }
 
 #[test]
-fn claude_codes_user_entry_holds_no_key_when_its_helper_sends_the_saved_one() {
+fn claude_codes_user_entry_keeps_its_key_and_its_helper_sends_the_saved_one_under_that_name() {
     let home = Home::new();
     home.save_key(SAVED);
     let managed = home.managed_binary();
@@ -234,27 +229,40 @@ fn claude_codes_user_entry_holds_no_key_when_its_helper_sends_the_saved_one() {
     let mut entry = hosted_entry(SAVED);
     entry[HEADERS_HELPER_FIELD] = json!(line);
 
-    let shaped = user_entry_form(&entry, Some(SAVED)).expect("the new form");
-    assert_eq!(header_key(&shaped), None);
+    let shaped = user_entry_form(&entry, Some(SAVED)).expect("the line asks for the saved key");
     assert_eq!(
-        shaped["headers"]["X-ContextStream-Workspace-Id"], WORKSPACE,
-        "everything else stays"
+        header_key(&shaped),
+        Some(SAVED),
+        "the entry's own key stays, for a helper that sends none"
     );
+    assert_eq!(shaped["headers"], entry["headers"], "everything else stays");
     let sending = format!("{line} {SEND_SAVED_KEY}");
     assert_eq!(shaped[HEADERS_HELPER_FIELD], json!(sending));
     assert!(is_managed_headers_helper(&sending));
     assert!(!is_managed_headers_helper(&format!("{line} --other")));
     assert_eq!(user_entry_form(&shaped, Some(SAVED)), None, "already so");
 
-    // A bearer key goes the same way.
-    let mut bearer = entry.clone();
-    bearer["headers"]
-        .as_object_mut()
-        .unwrap()
-        .remove(HEADER_API_KEY);
-    bearer["headers"]["Authorization"] = json!(format!("Bearer {SAVED}"));
-    let shaped_bearer = user_entry_form(&bearer, Some(SAVED)).expect("the new form");
-    assert!(shaped_bearer["headers"].get("Authorization").is_none());
+    // A helper found on the PATH may ask too: an older copy sends no key,
+    // and the entry's own is sent.
+    let mut bare = entry.clone();
+    bare[HEADERS_HELPER_FIELD] = json!("contextstream-mcp hook mcp-headers");
+    assert_eq!(
+        user_entry_form(&bare, Some(SAVED)).unwrap()[HEADERS_HELPER_FIELD],
+        json!(format!(
+            "contextstream-mcp hook mcp-headers {SEND_SAVED_KEY}"
+        ))
+    );
+
+    // The gateway this machine names takes the saved key too; another does not.
+    let mut custom = entry.clone();
+    custom["url"] = json!("https://gateway.example.test/mcp");
+    assert_eq!(user_entry_form(&custom, Some(SAVED)), None);
+    home.set(
+        "CONTEXTSTREAM_MCP_HTTP_URL",
+        "https://gateway.example.test/mcp",
+    );
+    assert!(user_entry_form(&custom, Some(SAVED)).is_some());
+    std::env::remove_var("CONTEXTSTREAM_MCP_HTTP_URL");
 
     // Another account's key, kept on purpose: it stays, and the helper
     // stops sending the saved key over it.
@@ -264,33 +272,41 @@ fn claude_codes_user_entry_holds_no_key_when_its_helper_sends_the_saved_one() {
     assert_eq!(header_key(&kept), Some(OTHER));
     assert_eq!(kept[HEADERS_HELPER_FIELD], json!(line));
 
-    // Left as they are: a key held by reference, another gateway, a helper
-    // found on the PATH, a managed copy older than this release (it would
-    // send no key), one that does not run, and one that is not there.
+    // The helper's header would be sent in place of, or beside, a key held
+    // any other way: a key held by reference, a bearer token, the header
+    // spelled otherwise, and no key at all (a sign-in).
     let mut reference = entry.clone();
     reference["headers"][HEADER_API_KEY] = json!("${CONTEXTSTREAM_API_KEY}");
-    assert_eq!(user_entry_form(&reference, Some(SAVED)), None);
-    let mut custom = entry.clone();
-    custom["url"] = json!("https://gateway.example.test/mcp");
-    assert_eq!(user_entry_form(&custom, Some(SAVED)), None);
-    let mut bare = entry.clone();
-    bare[HEADERS_HELPER_FIELD] = json!("contextstream-mcp hook mcp-headers");
-    assert_eq!(user_entry_form(&bare, Some(SAVED)), None);
-    home.managed_binary_reporting("1.0.1");
-    assert_eq!(user_entry_form(&entry, Some(SAVED)), None);
-    home.managed_binary_reporting("99.0.0");
-    assert!(
-        user_entry_form(&entry, Some(SAVED)).is_some(),
-        "a newer copy"
-    );
-    std::fs::write(&managed, "not a program\n").unwrap();
-    assert_eq!(user_entry_form(&entry, Some(SAVED)), None);
-    std::fs::remove_file(&managed).unwrap();
-    assert_eq!(user_entry_form(&entry, Some(SAVED)), None);
+    let mut bearer = entry.clone();
+    let headers = bearer["headers"].as_object_mut().unwrap();
+    headers.remove(HEADER_API_KEY);
+    headers.insert("Authorization".into(), json!(format!("Bearer {SAVED}")));
+    let mut lower = entry.clone();
+    let headers = lower["headers"].as_object_mut().unwrap();
+    headers.remove(HEADER_API_KEY);
+    headers.insert(HEADER_API_KEY.to_ascii_lowercase(), json!(SAVED));
+    let mut signed_in = entry.clone();
+    signed_in["headers"]
+        .as_object_mut()
+        .unwrap()
+        .remove(HEADER_API_KEY);
+    for other in [reference, bearer, lower, signed_in] {
+        assert_eq!(user_entry_form(&other, Some(SAVED)), None, "{other}");
+        let mut asking = other.clone();
+        asking[HEADERS_HELPER_FIELD] = json!(sending);
+        assert_eq!(
+            user_entry_form(&asking, Some(SAVED)).unwrap()[HEADERS_HELPER_FIELD],
+            json!(line),
+            "{other}"
+        );
+    }
+
+    // No saved key: nothing to send.
+    assert_eq!(user_entry_form(&entry, None), None);
 }
 
 #[test]
-fn setup_writes_claude_codes_user_entry_without_a_key() {
+fn setup_writes_claude_codes_user_entry_with_its_key_and_a_helper_that_sends_the_saved_one() {
     let home = Home::new();
     home.save_key(SAVED);
     home.managed_binary();
@@ -308,11 +324,9 @@ fn setup_writes_claude_codes_user_entry_without_a_key() {
     )
     .expect("write Claude Code's user entry");
 
-    let raw = std::fs::read_to_string(&claude).unwrap();
-    assert_no_key(&raw);
     let entry = read_json(&claude)["mcpServers"]["contextstream"].clone();
     assert_eq!(entry["type"], "http");
-    assert_eq!(header_key(&entry), None);
+    assert_eq!(header_key(&entry), Some(SAVED));
     assert_eq!(entry["headers"]["X-ContextStream-Workspace-Id"], WORKSPACE);
     assert!(entry[HEADERS_HELPER_FIELD]
         .as_str()

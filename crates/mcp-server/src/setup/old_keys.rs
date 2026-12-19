@@ -2,14 +2,17 @@
 //! old one everywhere by itself, and an old key in a folder's project config
 //! never blocks ContextStream.
 //!
-//! - **Claude Code's user entry holds no key.** Claude Code runs the entry's
-//!   `headersHelper` on every connect and every reconnect, and a header the
-//!   helper prints replaces the entry's own header of the same name, spelled
-//!   the same (one spelled otherwise is sent beside it, both values joined
-//!   into one the gateway refuses). The line setup writes in the user entry
-//!   ends with [`SEND_SAVED_KEY`], so `hook mcp-headers` prints the saved key
-//!   ([`add_saved_key`]) and the next connect sends a new key with nothing
-//!   rewritten ([`with_helper_sending_saved_key`]).
+//! - **Claude Code's user entry keeps its key, and its helper sends the saved
+//!   one.** Claude Code runs the entry's `headersHelper` on every connect and
+//!   every reconnect, and a header the helper prints replaces the entry's own
+//!   header of the same name, spelled the same (one spelled otherwise is sent
+//!   beside it, both values joined into one the gateway refuses). When the
+//!   entry holds the saved key as `X-ContextStream-API-Key`, the line setup
+//!   writes ends with [`SEND_SAVED_KEY`], and `hook mcp-headers` prints the
+//!   saved key under that name ([`add_saved_key`]): a connect sends a new
+//!   saved key even before the entry is rewritten. A helper that fails,
+//!   prints nothing, runs past its deadline or is an older copy leaves the
+//!   entry's own key to be sent ([`with_helper_sending_saved_key`]).
 //! - **A new saved key** ([`saved_key_replaced`]): every config that holds
 //!   exactly the old key takes the new one: each editor's user-level file,
 //!   Claude Code's per-folder entries, and the project configs of the folders
@@ -70,9 +73,10 @@ const RETRIES: usize = 4;
 // ---------------------------------------------------------------------------
 
 /// `hook mcp-headers` run from a line that ends with [`SEND_SAVED_KEY`]: add
-/// the saved key's header to `body` when Claude Code connects to the gateway
-/// the key belongs to ([`gateway_takes_saved_key`]). The header is spelled as
-/// setup spells it, so it replaces an entry's own.
+/// the saved key's header (`~/.contextstream/credentials.json`) to `body`
+/// when Claude Code connects to the gateway the key belongs to
+/// ([`gateway_takes_saved_key`]). The header is spelled as setup spells it,
+/// so it replaces the entry's own key.
 pub(crate) fn add_saved_key(body: &mut Value) {
     let asked = std::env::var(HOOK_ARGS_ENV).is_ok_and(|args| {
         args.split('\u{1f}')
@@ -87,10 +91,7 @@ pub(crate) fn add_saved_key(body: &mut Value) {
     if !gateway_takes_saved_key(&url) {
         return;
     }
-    let Some(key) = credentials::get_api_key()
-        .map(|key| key.trim().to_string())
-        .filter(|key| !key.is_empty())
-    else {
+    let Some(key) = saved_key() else {
         return;
     };
     if let Some(fields) = body.as_object_mut() {
@@ -127,13 +128,12 @@ fn url_base(url: &str) -> String {
 // Claude Code's user entry
 // ---------------------------------------------------------------------------
 
-/// `~/.claude.json` as a write leaves it, its user entry in the form setup
-/// writes now: an entry at the hosted gateway, whose helper is the managed
-/// binary and which holds the saved key and nothing else, holds no key of
-/// its own, and its helper line ends with [`SEND_SAVED_KEY`]. An entry that
-/// holds another key (one `account_switch` kept, a key held by reference)
-/// keeps it, and its line loses the word, so the helper never replaces that
-/// key. `None` when nothing changes.
+/// `~/.claude.json` as a write leaves it: its user entry's helper line ends
+/// with [`SEND_SAVED_KEY`] exactly when the helper may send the saved key in
+/// place of the entry's own ([`helper_may_send_saved_key`]). The entry keeps
+/// its key either way, so a helper that fails, prints nothing, runs past its
+/// deadline or is an older copy that ignores the word still leaves a key to
+/// be sent. `None` when nothing changes.
 pub(super) fn with_helper_sending_saved_key(config: &Value) -> Option<Value> {
     let entry = server_map(config, &["mcpServers"])?.get("contextstream")?;
     let updated = user_entry_form(entry, saved_key().as_deref())?;
@@ -147,126 +147,44 @@ fn user_entry_form(entry: &Value, saved: Option<&str>) -> Option<Value> {
     if !is_managed_headers_helper(line) {
         return None;
     }
-    let held = json_entry_held_keys(entry);
-    if held.is_empty() {
-        return None;
-    }
-    let sends = helper_line_sends(line);
-    let Some(saved) = saved.filter(|saved| held.iter().all(|key| key.value.trim() == *saved))
-    else {
-        // Another key: the entry's own, and the helper must not replace it.
-        let mut entry = entry.clone();
-        entry[HEADERS_HELPER_FIELD] = json!(helper_line_with(line, false));
-        return sends.then_some(entry);
-    };
-    let hosted_here = entry.get("type").and_then(Value::as_str) == Some("http")
-        && entry
-            .get("url")
-            .and_then(Value::as_str)
-            .is_some_and(is_default_contextstream_remote_url)
-        && account_switch::same_api_url(&credentials::configured_api_url(), DEFAULT_API_URL);
-    if !hosted_here
-        || env_key().is_some_and(|env| env != saved)
-        || !helper_runs_managed_binary(line)
-    {
+    let sends = saved.is_some_and(|saved| helper_may_send_saved_key(entry, saved));
+    if helper_line_sends(line) == sends {
         return None;
     }
     let mut entry = entry.clone();
-    entry
-        .get_mut("headers")
-        .and_then(Value::as_object_mut)?
-        .retain(|name, value| {
-            !value
-                .as_str()
-                .is_some_and(|raw| header_holds_key(name, raw, saved))
-        });
-    if !json_entry_held_keys(&entry).is_empty() {
-        return None;
-    }
-    entry[HEADERS_HELPER_FIELD] = json!(helper_line_with(line, true));
+    entry[HEADERS_HELPER_FIELD] = json!(helper_line_with(line, sends));
     Some(entry)
 }
 
-/// Whether the helper line runs the managed binary, and that copy knows
-/// [`SEND_SAVED_KEY`]. A bare command name could find an older copy on the
-/// PATH, which would send no key.
-fn helper_runs_managed_binary(line: &str) -> bool {
-    let managed = super::super::hooks::managed_binary_path();
-    let expected = headers_helper_line(&managed.to_string_lossy(), cfg!(windows));
-    helper_line_with(line, false) == expected
-        && !expected.starts_with("contextstream-mcp ")
-        && managed.is_file()
-        && managed_copy_sends_saved_key(&managed)
-}
-
-/// Whether the managed copy is this binary, or reports this release or a
-/// newer one. An older copy would print no key, and the entry would connect
-/// with none; asked only when an entry is about to lose its own key.
-fn managed_copy_sends_saved_key(managed: &Path) -> bool {
-    let canonical = managed.canonicalize().ok();
-    let running_exe = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.canonicalize().ok());
-    if canonical.is_some() && running_exe == canonical {
-        return true;
-    }
-    let Some(running) = release(mcp_types::config::VERSION) else {
+/// Whether the helper may print the saved key for `entry`: one that connects
+/// over HTTP to a gateway the saved key belongs to
+/// ([`gateway_takes_saved_key`]) and holds the saved key, and no other, as
+/// `X-ContextStream-API-Key` spelled so. The helper's header then replaces
+/// that one. Beside a key held otherwise (another account's, kept on
+/// purpose; one held by reference; a bearer token; a header spelled
+/// otherwise) it would be sent in its place or joined to it, so the line
+/// does not ask for it.
+fn helper_may_send_saved_key(entry: &Value, saved: &str) -> bool {
+    let Some(headers) = entry.get("headers").and_then(Value::as_object) else {
         return false;
     };
-    let mut busy = 0;
-    let output = loop {
-        match Command::new(managed)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        {
-            Err(error) if text_file_busy(&error) && busy < 20 => {
-                busy += 1;
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            other => break other,
-        }
-    };
-    output
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| release(&String::from_utf8_lossy(&output.stdout)))
-        .is_some_and(|reported| reported >= running)
-}
-
-/// The `major.minor.patch` release a version line names.
-fn release(text: &str) -> Option<(u64, u64, u64)> {
-    text.split_whitespace().find_map(|token| {
-        let mut parts = token.trim_start_matches('v').split('.');
-        let release = (
-            parts.next()?.parse().ok()?,
-            parts.next()?.parse().ok()?,
-            parts.next()?.parse().ok()?,
-        );
-        parts.next().is_none().then_some(release)
-    })
-}
-
-/// A program file another process still holds open for writing.
-fn text_file_busy(error: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    {
-        error.raw_os_error() == Some(libc::ETXTBSY)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = error;
-        false
-    }
-}
-
-/// Whether the header `name: raw` carries `key`.
-fn header_holds_key(name: &str, raw: &str, key: &str) -> bool {
-    if name.eq_ignore_ascii_case(HEADER_API_KEY) || name.eq_ignore_ascii_case("x-api-key") {
-        return raw.trim() == key;
-    }
-    name.eq_ignore_ascii_case("authorization") && extract_bearer_api_key(raw) == Some(key)
+    let spelled_so = headers
+        .get(HEADER_API_KEY)
+        .and_then(Value::as_str)
+        .is_some_and(|key| key.trim() == saved);
+    let spelled_otherwise = headers
+        .keys()
+        .any(|name| name != HEADER_API_KEY && name.eq_ignore_ascii_case(HEADER_API_KEY));
+    entry.get("type").and_then(Value::as_str) == Some("http")
+        && entry
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(gateway_takes_saved_key)
+        && spelled_so
+        && !spelled_otherwise
+        && json_entry_held_keys(entry)
+            .iter()
+            .all(|key| key.value.trim() == saved)
 }
 
 fn helper_line_sends(line: &str) -> bool {
@@ -1027,7 +945,8 @@ fn override_entry(config: &Value, saved: &str) -> Result<Option<Value>> {
         Some(saved),
         &ManagedConfigIdentity::for_write()?,
     )?;
-    // The user entry's line may ask its helper for the key; this one holds it.
+    // The user entry's line may ask its helper for the saved key; this one
+    // sends its own, which a new saved key replaces (`saved_key_replaced`).
     if let Some(line) = built.get(HEADERS_HELPER_FIELD).and_then(Value::as_str) {
         if helper_line_sends(line) {
             built[HEADERS_HELPER_FIELD] = json!(helper_line_with(line, false));
